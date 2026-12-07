@@ -17,7 +17,8 @@
 //! one that lost a race to the lock) is dropped, and a newer one replaces
 //! the one waiting. So an older report never runs after a newer one. A
 //! report from an agent that does not stamp its reports is ordered by
-//! arrival, as before. Memory is bounded by the number of nodes times one
+//! arrival, and handed on with its receipt time
+//! ([`ObservationOrder::Received`]), which never outranks a stamp. Memory is bounded by the number of nodes times one
 //! report, itself bounded by
 //! [`super::node_service::MAX_REPORTED_OVERLAY_ADDRESSES`], plus one stamp
 //! per node.
@@ -28,7 +29,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use temps_dns::ServiceAddressFollower;
-use temps_service_protocol::ObservationStamp;
+use temps_service_protocol::{ObservationOrder, ObservationStamp};
 use tracing::{debug, warn};
 
 /// Longest one report is followed before it is given up and the node's
@@ -40,8 +41,9 @@ const FOLLOW_DEADLINE: Duration = Duration::from_secs(60);
 /// One report: `(container name, overlay address)` pairs.
 type Report = Vec<(String, IpAddr)>;
 
-/// A report and the stamp its agent gave it, if any.
-type Received = (Report, Option<ObservationStamp>);
+/// A report and its order: the stamp its agent gave it, or when it was
+/// submitted.
+type Received = (Report, ObservationOrder);
 
 /// The queue's state, under one lock.
 #[derive(Default)]
@@ -93,7 +95,7 @@ impl StandaloneAddressQueue {
                 }
                 state.newest.insert(node_id, stamp.clone());
             }
-            let observed = (observed, stamp);
+            let observed = (observed, ObservationOrder::of(stamp, chrono::Utc::now()));
             if let Some(waiting) = state.running.get_mut(&node_id) {
                 *waiting = Some(observed);
                 return;
@@ -117,7 +119,7 @@ impl StandaloneAddressQueue {
         tokio::spawn(async move {
             let mut observed = observed;
             loop {
-                follow(follower.as_ref(), node_id, &observed.0, observed.1.as_ref()).await;
+                follow(follower.as_ref(), node_id, &observed.0, &observed.1).await;
                 match slot.next_report() {
                     Some(next) => observed = next,
                     None => break,
@@ -170,11 +172,11 @@ async fn follow(
     follower: &dyn ServiceAddressFollower,
     node_id: i32,
     observed: &[(String, IpAddr)],
-    stamp: Option<&ObservationStamp>,
+    order: &ObservationOrder,
 ) {
     match tokio::time::timeout(
         FOLLOW_DEADLINE,
-        follower.follow_service_addresses(node_id, observed, stamp),
+        follower.follow_service_addresses(node_id, observed, order),
     )
     .await
     {
@@ -203,7 +205,7 @@ mod tests {
     /// Records every report it is asked to follow, with its stamp; the
     /// first one waits for `release`, and each takes `takes`.
     struct Recording {
-        calls: Mutex<Vec<(Report, Option<ObservationStamp>)>>,
+        calls: Mutex<Vec<(Report, ObservationOrder)>>,
         release: Notify,
         takes: Duration,
     }
@@ -229,7 +231,15 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .map(|(_, stamp)| stamp.clone())
+                .map(|(_, order)| order.stamp().cloned())
+                .collect()
+        }
+        fn orders(&self) -> Vec<ObservationOrder> {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, order)| order.clone())
                 .collect()
         }
     }
@@ -240,11 +250,11 @@ mod tests {
             &self,
             _node_id: i32,
             observed: &[(String, IpAddr)],
-            stamp: Option<&ObservationStamp>,
+            order: &ObservationOrder,
         ) -> Result<Vec<ServiceAddressDrift>, ServiceAddressFollowError> {
             let first = {
                 let mut calls = self.calls.lock().unwrap();
-                calls.push((observed.to_vec(), stamp.cloned()));
+                calls.push((observed.to_vec(), order.clone()));
                 calls.len() == 1
             };
             if first {
@@ -372,20 +382,36 @@ mod tests {
     }
 
     /// An agent that does not stamp its reports is followed in arrival
-    /// order, as before.
+    /// order, each handed on with when it was submitted, so an address
+    /// stored after that time is not replaced by it.
     #[tokio::test(start_paused = true)]
     async fn unstamped_reports_are_followed_in_arrival_order() {
         let follower = Recording::new(Duration::ZERO);
         let queue = StandaloneAddressQueue::new(follower.clone());
+        let before = chrono::Utc::now();
         queue.submit(4, report("10.0.4.1"), None);
         settle().await;
         queue.submit(4, report("10.0.4.3"), None);
         queue.submit(4, report("10.0.4.2"), None);
+        let after = chrono::Utc::now();
         follower.release.notify_one();
         settle().await;
         assert_eq!(
             follower.calls(),
             vec![report("10.0.4.1"), report("10.0.4.2")]
+        );
+        let received: Vec<_> = follower
+            .orders()
+            .into_iter()
+            .map(|order| match order {
+                ObservationOrder::Received(at) => at,
+                stamped => panic!("an unstamped report was handed on as {stamped:?}"),
+            })
+            .collect();
+        assert!(
+            received.windows(2).all(|pair| pair[0] <= pair[1])
+                && received.iter().all(|at| (before..=after).contains(at)),
+            "{received:?} not within {before}..={after} in order"
         );
     }
 

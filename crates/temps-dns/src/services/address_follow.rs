@@ -12,7 +12,7 @@
 
 use async_trait::async_trait;
 use std::net::IpAddr;
-use temps_service_protocol::ObservationStamp;
+use temps_service_protocol::ObservationOrder;
 use thiserror::Error;
 
 /// A standalone service whose recorded overlay address differed from the
@@ -42,16 +42,17 @@ pub enum ServiceAddressFollowError {
 /// move, and returns them. A service that could not be followed is logged
 /// and the others still go ahead.
 ///
-/// `stamp` is the [`ObservationStamp`] the agent gave the report when it
-/// listed its containers (`None` from an agent that does not stamp). An
-/// address stored from a later observation of the same agent process (its
-/// answer to a status call, a create) is not replaced by it.
+/// `order` is the [`ObservationStamp`](temps_service_protocol::ObservationStamp) the agent gave the report when it
+/// listed its containers, or, from an agent that does not stamp, when the
+/// report was received ([`ObservationOrder`]). An address stored from a
+/// later observation (the agent's answer to a status call, a create) is not
+/// replaced by it, and an unstamped report never replaces a stamped address.
 #[async_trait]
 pub trait ServiceAddressFollower: Send + Sync {
     async fn follow_service_addresses(
         &self,
         node_id: i32,
         observed: &[(String, IpAddr)],
-        stamp: Option<&ObservationStamp>,
+        order: &ObservationOrder,
     ) -> Result<Vec<ServiceAddressDrift>, ServiceAddressFollowError>;
 }

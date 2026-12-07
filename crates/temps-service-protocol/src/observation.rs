@@ -18,7 +18,16 @@
 //! only the running process can answer a status or create call (a report
 //! from a process that has since restarted can only be a heartbeat already
 //! in flight, and the next report corrects it).
+//!
+//! An agent that does not stamp (one older than the control plane, during a
+//! rolling upgrade) still has its observations ordered, by
+//! [`ObservationOrder::Received`]: when the control plane received them. That
+//! is all there is to go on for those, and it never outranks a stamp: an
+//! unstamped observation never replaces a stamped one, and a stamped one
+//! always replaces an unstamped one, since an agent that stamps runs after
+//! the one that did not.
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -64,6 +73,50 @@ impl ObservationStamp {
     }
 }
 
+/// Where an observation of an overlay address stands against the one
+/// stored before it. See the [module documentation](self).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ObservationOrder {
+    /// Stamped by the agent that made it.
+    Stamped(ObservationStamp),
+    /// From an agent that does not stamp: when the control plane received
+    /// it (a heartbeat, an answer to a status or create call).
+    Received(DateTime<Utc>),
+}
+
+impl ObservationOrder {
+    /// The order of a report the agent stamped `stamp`, or, unstamped, of
+    /// one received at `received_at`.
+    pub fn of(stamp: Option<ObservationStamp>, received_at: DateTime<Utc>) -> Self {
+        match stamp {
+            Some(stamp) => Self::Stamped(stamp),
+            None => Self::Received(received_at),
+        }
+    }
+
+    /// Whether this observation may replace what was observed at `stored`:
+    /// nothing recorded; two stamps as [`ObservationStamp::may_replace`];
+    /// a stamp over a receipt time; and a receipt time over a receipt time
+    /// no later. Never a receipt time over a stamp.
+    pub fn may_replace(&self, stored: Option<&ObservationOrder>) -> bool {
+        match (self, stored) {
+            (_, None) => true,
+            (Self::Stamped(this), Some(Self::Stamped(stored))) => this.may_replace(Some(stored)),
+            (Self::Stamped(_), Some(Self::Received(_))) => true,
+            (Self::Received(_), Some(Self::Stamped(_))) => false,
+            (Self::Received(this), Some(Self::Received(stored))) => this >= stored,
+        }
+    }
+
+    /// The agent's stamp, if it gave one.
+    pub fn stamp(&self) -> Option<&ObservationStamp> {
+        match self {
+            Self::Stamped(stamp) => Some(stamp),
+            Self::Received(_) => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,5 +159,21 @@ mod tests {
         for bad in ["", "42", "/42", "a/", "a/x", "a/-1"] {
             assert_eq!(ObservationStamp::from_parameter(bad), None, "{bad:?}");
         }
+    }
+
+    /// An agent that does not stamp (an older one, mid upgrade) is ordered
+    /// by receipt among its own kind, and never outranks a stamp.
+    #[test]
+    fn an_unstamped_observation_never_replaces_a_stamped_one() {
+        let at = |s: i64| ObservationOrder::Received(DateTime::from_timestamp(s, 0).unwrap());
+        let stamped = ObservationOrder::Stamped(stamp("a", 1));
+        assert!(!at(2_000_000_000).may_replace(Some(&stamped)));
+        assert!(stamped.may_replace(Some(&at(2_000_000_000))));
+        assert!(at(100).may_replace(None));
+        assert!(at(100).may_replace(Some(&at(100))));
+        assert!(at(101).may_replace(Some(&at(100))));
+        assert!(!at(99).may_replace(Some(&at(100))));
+        assert_eq!(stamped.stamp(), Some(&stamp("a", 1)));
+        assert_eq!(at(1).stamp(), None);
     }
 }

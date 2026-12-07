@@ -285,20 +285,13 @@ impl ExternalServiceManager {
         {
             inferred.insert("compute_ip".to_string(), compute_ip.to_string());
         }
-        // When the agent read it: a heartbeat report it made before this
-        // (re)create, still waiting to be followed, is older and does not
-        // move it back. Removed below when the agent does not stamp.
-        let observed = response
-            .compute_ip
-            .as_ref()
-            .and(response.observed.as_ref())
-            .map(temps_service_protocol::ObservationStamp::to_parameter);
-        if let Some(observed) = &observed {
-            inferred.insert(
-                super::service_addresses::COMPUTE_IP_OBSERVED.to_string(),
-                observed.clone(),
-            );
-        }
+        // When the agent read it (its stamp, or when its answer was received
+        // from an agent that does not stamp): a heartbeat report it made
+        // before this (re)create, still waiting to be followed, is older and
+        // does not move it back.
+        let observed = response.compute_ip.as_ref().map(|_| {
+            temps_service_protocol::ObservationOrder::of(response.observed.clone(), Utc::now())
+        });
         inferred.insert(
             "container_name".to_string(),
             response.container_name.clone(),
@@ -311,9 +304,7 @@ impl ExternalServiceManager {
 
         // Persist inferred parameters
         let mut current_params = self.get_service_parameters(service_id).await?;
-        if observed.is_none() {
-            current_params.remove(super::service_addresses::COMPUTE_IP_OBSERVED);
-        }
+        super::service_addresses::record_observation(&mut current_params, observed.as_ref());
         for (key, value) in inferred {
             if Self::is_inferred_parameter(&key) || !current_params.contains_key(&key) {
                 current_params.insert(key, serde_json::Value::String(value));
