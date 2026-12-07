@@ -47,6 +47,20 @@ pub struct ParsedSentryEnvelope {
     pub unsupported: std::collections::BTreeMap<&'static str, usize>,
 }
 
+impl ParsedSentryEnvelope {
+    /// The envelope still carries telemetry: feedback, logs, check-ins,
+    /// spans, metrics or a replay. Read again after a limit or a project
+    /// setting dropped some, since what is dropped needs no permit.
+    pub(crate) fn has_telemetry(&self) -> bool {
+        !self.feedback.is_empty()
+            || !self.logs.is_empty()
+            || !self.check_ins.is_empty()
+            || !self.spans.is_empty()
+            || !self.metrics.is_empty()
+            || self.replay.is_some()
+    }
+}
+
 impl SentryProvider {
     pub fn parse_envelope(
         &self,

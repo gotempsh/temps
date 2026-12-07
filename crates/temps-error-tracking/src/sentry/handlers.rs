@@ -1419,12 +1419,7 @@ async fn process_parsed_envelope(
                 .into_response();
         }
     };
-    let has_telemetry = !batch.feedback.is_empty()
-        || !batch.logs.is_empty()
-        || !batch.check_ins.is_empty()
-        || !batch.spans.is_empty()
-        || !batch.metrics.is_empty()
-        || batch.replay.is_some();
+    let has_telemetry = batch.has_telemetry();
     if (has_telemetry || !batch.client_outcomes.is_empty()) && !dsn_authenticated {
         return (
             StatusCode::UNAUTHORIZED,
@@ -1493,7 +1488,7 @@ async fn process_parsed_envelope(
     // its telemetry and says so in `X-Sentry-Rate-Limits` on the 200; one
     // with telemetry alone is refused with 429 and the same header.
     let mut telemetry_limited: Option<&'static str> = None;
-    if has_telemetry {
+    if batch.has_telemetry() {
         let admitted = match state.otel_service.check_rate_limit(auth.project_id) {
             Ok(()) => state.otel_service.check_quota(auth.project_id).await,
             Err(error) => Err(error),
@@ -1535,8 +1530,9 @@ async fn process_parsed_envelope(
     // envelope carrying any still takes the ingest permit OTel shares, before
     // anything is written: a refusal leaves nothing for the retry to
     // duplicate. Error-only envelopes, the burst case, are bounded by the
-    // spool instead.
-    let writes_synchronously = has_telemetry
+    // spool instead. Read from what is left: telemetry a limit or the
+    // cookieless setting dropped above is not written.
+    let writes_synchronously = batch.has_telemetry()
         || !batch.client_outcomes.is_empty()
         || !sessions.is_empty()
         || !session_aggregates.is_empty()
@@ -4413,6 +4409,25 @@ mod tests {
                 .contains("error"),
             "errors stay accepted"
         );
+
+        // The dropped telemetry is not written, so it waits for no permit:
+        // with every permit OTel shares taken, the error is still stored.
+        let permits: Vec<_> = (0
+            ..temps_otel::services::otel_service::DEFAULT_MAX_CONCURRENT_INGEST_REQUESTS)
+            .map(|_| {
+                ctx.app_state
+                    .otel_service
+                    .try_acquire_ingest_permit()
+                    .unwrap()
+            })
+            .collect();
+        let mut busy = b"{\"event_id\":\"33333333333333333333333333333333\"}\n{\"type\":\"event\"}\n{\"level\":\"error\",\"message\":\"Synthetic limited telemetry, busy permits\",\"platform\":\"other\"}\n".to_vec();
+        busy.extend_from_slice(&synthetic_log_envelope()[3..]);
+        let response = server.post(&path).bytes(Bytes::from(busy)).await;
+        response.assert_status_ok();
+        assert_eq!(response.header("x-temps-sentry-errors-stored"), "1");
+        assert_eq!(response.header("x-sentry-rate-limits"), expected);
+        drop(permits);
 
         let logs_only = server.post(&path).bytes(synthetic_log_envelope()).await;
         assert_eq!(logs_only.status_code(), StatusCode::TOO_MANY_REQUESTS);
