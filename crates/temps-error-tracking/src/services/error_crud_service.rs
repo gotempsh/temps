@@ -478,6 +478,11 @@ impl ErrorCRUDService {
 
         super::group_workflow::short_id::attach_short_ids(self.db.as_ref(), &mut domain_groups)
             .await?;
+        super::group_workflow::auto_resolve::attach_auto_resolution(
+            self.db.as_ref(),
+            &mut domain_groups,
+        )
+        .await?;
         Ok((domain_groups, total))
     }
 
@@ -775,6 +780,11 @@ impl ErrorCRUDService {
             deployment,
         };
         super::group_workflow::short_id::attach_short_ids(
+            self.db.as_ref(),
+            std::slice::from_mut(&mut domain),
+        )
+        .await?;
+        super::group_workflow::auto_resolve::attach_auto_resolution(
             self.db.as_ref(),
             std::slice::from_mut(&mut domain),
         )

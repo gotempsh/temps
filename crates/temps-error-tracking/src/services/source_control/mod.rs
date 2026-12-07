@@ -865,6 +865,28 @@ impl SourceControlService {
         .map_err(Into::into)
     }
 
+    /// Whether an issue is being opened for the group: a claim on it is
+    /// held, so the issue is not linked yet.
+    pub async fn issue_opening(
+        &self,
+        project_id: i32,
+        group_id: i32,
+    ) -> Result<bool, ErrorTrackingError> {
+        let row = self
+            .db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT EXISTS (SELECT 1 FROM error_group_issue_claims \
+                 WHERE project_id = $1 AND error_group_id = $2) AS opening",
+                [project_id.into(), group_id.into()],
+            ))
+            .await?;
+        Ok(match row {
+            Some(row) => row.try_get("", "opening")?,
+            None => false,
+        })
+    }
+
     /// Claim opening the group's issue, durably.
     async fn claim_issue(
         &self,

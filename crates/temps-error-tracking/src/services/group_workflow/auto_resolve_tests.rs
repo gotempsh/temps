@@ -137,6 +137,38 @@ async fn only_groups_idle_past_the_window_of_an_opted_in_project_are_resolved() 
     assert_eq!(entry.actor_user_id, None);
     assert_eq!(entry.details.inactive_hours, Some(24));
 
+    // Read back, the group says it resolved itself; resolved by hand
+    // afterwards, it no longer does.
+    let crud = crate::services::error_crud_service::ErrorCRUDService::new(db.clone());
+    let read = crud.get_error_group(idle, project).await.expect("group");
+    assert_eq!(
+        read.resolution.and_then(|r| r.auto_resolved_after_hours),
+        Some(24)
+    );
+    assert!(
+        crud.get_error_group(recent, project)
+            .await
+            .expect("group")
+            .resolution
+            .is_none(),
+        "an unresolved group has none"
+    );
+    service
+        .record_activity(
+            project,
+            &[idle],
+            ActivityKind::StatusChanged,
+            None,
+            ActivityDetails {
+                status: Some("resolved".into()),
+                ..ActivityDetails::default()
+            },
+        )
+        .await
+        .expect("resolved by hand");
+    let by_hand = crud.get_error_group(idle, project).await.expect("group");
+    assert_eq!(by_hand.resolution, None, "the newest status entry decides");
+
     let again = service.run_auto_resolve().await.expect("second pass");
     assert!(again.resolved.is_empty(), "nothing left to resolve");
 

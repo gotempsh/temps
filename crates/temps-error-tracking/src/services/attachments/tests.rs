@@ -290,6 +290,13 @@ mod storage {
             .expect("list");
         let names: Vec<&str> = listed.iter().map(|a| a.filename.as_str()).collect();
         assert_eq!(names, ["first.txt", "second.txt"]);
+        let counts =
+            crate::services::error_tracking_service::ErrorTrackingService::new(f.db.clone())
+                .attachment_counts(f.project_id, &[event_id, event_id + 1000])
+                .await
+                .expect("counts");
+        assert_eq!(counts.get(&event_id), Some(&2), "stored files are counted");
+        assert_eq!(counts.len(), 1, "an event without any is absent");
         let (view, bytes) = f
             .service
             .content(f.project_id, listed[1].id)

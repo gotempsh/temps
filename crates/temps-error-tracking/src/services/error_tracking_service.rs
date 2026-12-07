@@ -400,6 +400,37 @@ impl ErrorTrackingService {
         }
     }
 
+    /// How many stored attachments each of the project's `event_ids` has, in
+    /// one query; an event without any is absent.
+    pub async fn attachment_counts(
+        &self,
+        project_id: i32,
+        event_ids: &[i64],
+    ) -> Result<std::collections::HashMap<i64, u32>, ErrorTrackingError> {
+        if event_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let rows = sea_orm::ConnectionTrait::query_all(
+            self.db.as_ref(),
+            sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT owner_id, COUNT(*) AS n FROM error_attachments \
+                 WHERE project_id = $1 AND owner_kind = 'error' AND owner_id = ANY($2) \
+                   AND stored_at IS NOT NULL \
+                 GROUP BY owner_id",
+                [project_id.into(), event_ids.to_vec().into()],
+            ),
+        )
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                let id: i64 = row.try_get("", "owner_id")?;
+                let n: i64 = row.try_get("", "n")?;
+                Ok((id, u32::try_from(n).unwrap_or(u32::MAX)))
+            })
+            .collect()
+    }
+
     /// The group's short ID, `SLUG-12`; `None` for a group an older binary
     /// inserted. A group of another project is not found.
     pub async fn group_short_id(

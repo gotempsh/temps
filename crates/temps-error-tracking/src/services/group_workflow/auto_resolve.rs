@@ -57,6 +57,56 @@ pub struct AutoResolveRun {
 }
 
 /// Fails unless `hours` is a valid window.
+/// Mark the resolved groups of a page that were last resolved by the
+/// auto-resolve pass, in one query: the newest status entry of each says.
+/// Groups resolved in a release keep that resolution.
+pub(crate) async fn attach_auto_resolution<C: ConnectionTrait>(
+    db: &C,
+    groups: &mut [crate::services::types::ErrorGroupDomain],
+) -> Result<(), ErrorTrackingError> {
+    let ids: Vec<i32> = groups
+        .iter()
+        .filter(|group| group.status == "resolved" && group.resolution.is_none())
+        .map(|group| group.id)
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let rows = db
+        .query_all(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT DISTINCT ON (error_group_id) error_group_id, kind, \
+                    (details->>'inactive_hours')::int AS inactive_hours \
+             FROM error_group_activity \
+             WHERE error_group_id = ANY($1) \
+               AND kind IN ('status_changed', 'auto_resolved', 'resolved_by_commit', 'regressed') \
+             ORDER BY error_group_id, created_at DESC, id DESC",
+            [ids.into()],
+        ))
+        .await?;
+    let mut auto = std::collections::HashMap::new();
+    for row in rows {
+        let kind: String = row.try_get("", "kind")?;
+        if kind == "auto_resolved" {
+            let id: i32 = row.try_get("", "error_group_id")?;
+            let hours: Option<i32> = row.try_get("", "inactive_hours")?;
+            auto.insert(id, hours);
+        }
+    }
+    for group in groups {
+        if let Some(hours) = auto.get(&group.id) {
+            group.resolution = Some(crate::services::types::GroupResolutionState {
+                in_next_release: false,
+                after_release_id: None,
+                after_release: None,
+                in_release: None,
+                auto_resolved_after_hours: *hours,
+            });
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_auto_resolve_hours(hours: Option<i32>) -> Result<(), ErrorTrackingError> {
     match hours {
         Some(h) if !(MIN_AUTO_RESOLVE_HOURS..=MAX_AUTO_RESOLVE_HOURS).contains(&h) => {

@@ -713,6 +713,13 @@ mod database {
         // A fresh server (no in-memory state) is asked again.
         let service = service(&db);
         service.set_source_control(fake.clone());
+        assert!(
+            service
+                .issue_opening(project, group)
+                .await
+                .expect("opening"),
+            "the claim says an issue is being opened"
+        );
         let outcome = service
             .auto_open_issue(project, group, None)
             .await
@@ -727,6 +734,13 @@ mod database {
             "nothing posted"
         );
         assert_eq!(fake.opened.lock().expect("lock").len(), 1);
+        assert!(
+            !service
+                .issue_opening(project, group)
+                .await
+                .expect("opening"),
+            "linked, it is no longer being opened"
+        );
     }
 
     #[test]

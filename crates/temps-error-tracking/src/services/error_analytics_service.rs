@@ -526,6 +526,8 @@ impl ErrorAnalyticsService {
             })
             .collect();
         super::group_workflow::short_id::attach_short_ids(self.db.as_ref(), &mut domain).await?;
+        super::group_workflow::auto_resolve::attach_auto_resolution(self.db.as_ref(), &mut domain)
+            .await?;
         Ok(domain)
     }
 }

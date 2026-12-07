@@ -299,6 +299,9 @@ pub struct ErrorEventResponse {
     /// The group's short ID (`SLUG-12`), on a single event; `null` in a
     /// list of one group's events, and for a group an older binary inserted.
     pub group_short_id: Option<String>,
+    /// Stored attachments of the event, in a list of a group's events;
+    /// `null` on a single event, whose attachments are listed on their own.
+    pub attachment_count: Option<u32>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -387,6 +390,7 @@ impl From<ErrorEventDomain> for ErrorEventResponse {
             source: event.source,
             data: event.data,
             group_short_id: None,
+            attachment_count: None,
         }
     }
 }
@@ -1157,8 +1161,24 @@ pub async fn list_error_events(
         0
     };
 
+    let attachments = state
+        .error_tracking_service
+        .attachment_counts(
+            project_id,
+            &events.iter().map(|event| event.id).collect::<Vec<_>>(),
+        )
+        .await?;
     Ok(Json(PaginatedErrorEventsResponse {
-        data: events.into_iter().map(ErrorEventResponse::from).collect(),
+        data: events
+            .into_iter()
+            .map(|event| {
+                let attachment_count = Some(attachments.get(&event.id).copied().unwrap_or(0));
+                ErrorEventResponse {
+                    attachment_count,
+                    ..ErrorEventResponse::from(event)
+                }
+            })
+            .collect(),
         pagination: PaginationMeta {
             page,
             page_size,

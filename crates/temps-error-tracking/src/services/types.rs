@@ -802,8 +802,9 @@ pub struct GroupListRefinement {
     pub issue_type: Option<String>,
 }
 
-/// A group resolved in the next release (ADR 111, D1.5) or in a given
-/// release (by a commit message that names it).
+/// A group resolved in the next release (ADR 111, D1.5), in a given
+/// release (by a commit message that names it), or automatically after a
+/// window without events.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct GroupResolutionState {
     /// Resolved in the next release.
@@ -817,6 +818,10 @@ pub struct GroupResolutionState {
     /// from this release or a newer one reopen it.
     #[serde(default)]
     pub in_release: Option<String>,
+    /// Resolved automatically after this many hours without an event (the
+    /// project's auto-resolve window when it ran). A new event reopens it.
+    #[serde(default)]
+    pub auto_resolved_after_hours: Option<i32>,
 }
 
 impl GroupResolutionState {
@@ -832,6 +837,7 @@ impl GroupResolutionState {
                 after_release_id: None,
                 after_release: None,
                 in_release: Some(release.clone()),
+                auto_resolved_after_hours: None,
             });
         }
         group.resolved_in_next_release.then_some(Self {
@@ -839,6 +845,7 @@ impl GroupResolutionState {
             after_release_id: group.resolved_in_release_after_id,
             after_release: None,
             in_release: None,
+            auto_resolved_after_hours: None,
         })
     }
 }
