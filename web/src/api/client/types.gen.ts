@@ -28382,6 +28382,75 @@ export type OverprovisioningAssessment = {
 export type OverprovisioningVerdict = 'severe' | 'moderate' | 'reasonable' | 'unknown';
 
 /**
+ * The overview's headline numbers for one window. Crawlers are excluded.
+ */
+export type OverviewSummaryCounts = {
+    /**
+     * Sessions that viewed exactly one page, as a percentage of sessions
+     * (0 to 100). Absent when the window has no session.
+     */
+    bounce_rate?: number | null;
+    /**
+     * Page view events.
+     */
+    page_views: number;
+    /**
+     * Distinct sessions with a page view.
+     */
+    sessions: number;
+    /**
+     * Distinct visitors with a page view.
+     */
+    visitors: number;
+};
+
+/**
+ * Query parameters of the overview summary.
+ */
+export type OverviewSummaryQuery = {
+    /**
+     * End of the window (exclusive), ISO 8601. At most 366 days after
+     * `start_date`.
+     */
+    end_date: string;
+    /**
+     * Only this environment of the project.
+     */
+    environment_id?: number | null;
+    /**
+     * Start of the window (inclusive), ISO 8601.
+     */
+    start_date: string;
+};
+
+/**
+ * Response of `GET /projects/{project_id}/analytics/overview-summary`: a
+ * window and the window of the same length just before it, so each number
+ * can be shown with its change.
+ */
+export type OverviewSummaryResponse = {
+    current: OverviewSummaryCounts;
+    previous: OverviewSummaryCounts;
+    /**
+     * `[start - (end - start), start)`.
+     */
+    previous_window: OverviewSummaryWindow;
+    /**
+     * Visitors in `window` who had a page view before it.
+     */
+    returning_visitors: number;
+    window: OverviewSummaryWindow;
+};
+
+/**
+ * A half-open window `[start, end)` of the overview summary.
+ */
+export type OverviewSummaryWindow = {
+    end: string;
+    start: string;
+};
+
+/**
  * The project's ownership rules, in order.
  */
 export type OwnershipRuleList = {
@@ -87131,6 +87200,60 @@ export type RotateAnalyticsIngestKeyResponses = {
 };
 
 export type RotateAnalyticsIngestKeyResponse = RotateAnalyticsIngestKeyResponses[keyof RotateAnalyticsIngestKeyResponses];
+
+export type GetAnalyticsOverviewSummaryData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query: {
+        /**
+         * Start of the window (inclusive), ISO 8601.
+         */
+        start_date: string;
+        /**
+         * End of the window (exclusive), ISO 8601. At most 366 days after
+         * `start_date`.
+         */
+        end_date: string;
+        /**
+         * Only this environment of the project.
+         */
+        environment_id?: number;
+    };
+    url: '/projects/{project_id}/analytics/overview-summary';
+};
+
+export type GetAnalyticsOverviewSummaryErrors = {
+    /**
+     * The window ends before it starts or is longer than 366 days
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * No analytics:read permission, or no access to the project
+     */
+    403: unknown;
+    /**
+     * A count failed
+     */
+    500: unknown;
+};
+
+export type GetAnalyticsOverviewSummaryResponses = {
+    /**
+     * The window's numbers and the previous window's
+     */
+    200: OverviewSummaryResponse;
+};
+
+export type GetAnalyticsOverviewSummaryResponse = GetAnalyticsOverviewSummaryResponses[keyof GetAnalyticsOverviewSummaryResponses];
 
 export type SearchAnalyticsPersonsData = {
     body?: never;
