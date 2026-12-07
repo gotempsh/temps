@@ -158,6 +158,8 @@ Change a person's role on a project
 
 Take away a person's direct access to a project
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `access unshare <person> [options]`
 
 **Options:**
