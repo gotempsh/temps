@@ -466,11 +466,16 @@ describe('projectPageWidth', () => {
     expect(widthOf('errors')).toBe('full')
   })
 
-  test('an experiment form is narrow, the experiments it belongs to are not', () => {
+  test('an experiment, survey or conversion form is narrow, the pages it belongs to are not', () => {
     const width = (route: string) =>
       projectPageWidth(resolveProjectLocation(route), '', route)
     expect(width('analytics/experiments/new')).toBe('form')
     expect(width('analytics/experiments/12/edit')).toBe('form')
+    expect(width('analytics/surveys/new')).toBe('form')
+    expect(width('analytics/surveys/12/edit')).toBe('form')
+    expect(width('analytics/surveys/12')).toBe('full')
+    expect(width('analytics/conversions/new')).toBe('form')
+    expect(width('analytics/conversions/12/edit')).toBe('form')
     expect(width('analytics/experiments/12')).toBe('full')
     expect(width('analytics/experiments')).toBe('full')
   })

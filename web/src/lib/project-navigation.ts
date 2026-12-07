@@ -644,6 +644,8 @@ const ENVIRONMENT_SETTINGS_VIEW = 'settings'
  */
 const FORM_SUBPAGES: readonly RegExp[] = [
   /^analytics\/experiments\/(new|\d+\/edit)$/,
+  /^analytics\/surveys\/(new|\d+\/edit)$/,
+  /^analytics\/conversions\/(new|\d+\/edit)$/,
 ]
 
 /**

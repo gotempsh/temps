@@ -7,14 +7,6 @@ import {
   updateSurveyMutation,
 } from '@/api/client/@tanstack/react-query.gen'
 import { Button } from '@/components/ui/button'
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import {
@@ -47,48 +39,29 @@ import {
   type SurveyDraft,
 } from './survey-form'
 
-interface SurveyEditorDialogProps {
+interface SurveyEditorFormProps {
   projectId: number
   /** The survey to edit; omit to create one. */
   survey?: SurveyResponse
-  open: boolean
-  onOpenChange: (open: boolean) => void
+  onCancel: () => void
   onSaved: (survey: SurveyResponse) => void
 }
 
-export function SurveyEditorDialog({
+/**
+ * The survey's name, questions and targeting, on its own page
+ * (`analytics/surveys/new`, `analytics/surveys/:id/edit`). Mounted once the
+ * survey is loaded, so the draft starts from the stored survey.
+ */
+export function SurveyEditorForm({
   projectId,
   survey,
-  open,
-  onOpenChange,
+  onCancel,
   onSaved,
-}: SurveyEditorDialogProps) {
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-2xl">
-        {/* The content unmounts when the dialog closes, so each opening
-            starts from the stored survey (or a blank draft). */}
-        <SurveyEditorForm
-          projectId={projectId}
-          survey={survey}
-          onOpenChange={onOpenChange}
-          onSaved={onSaved}
-        />
-      </DialogContent>
-    </Dialog>
-  )
-}
-
-function SurveyEditorForm({
-  projectId,
-  survey,
-  onOpenChange,
-  onSaved,
-}: Omit<SurveyEditorDialogProps, 'open'>) {
+}: SurveyEditorFormProps) {
   const [draft, setDraft] = useState<SurveyDraft>(() =>
     survey ? draftFromSurvey(survey) : emptyDraft()
   )
-  // The revision the draft was made from. A refetch while the dialog is open
+  // The revision the draft was made from. A refetch while the form is open
   // updates `survey`, but the draft still holds the older state: saving it
   // under the newer revision would silently replace someone else's edit,
   // while the original one makes the server refuse it with 409.
@@ -101,7 +74,6 @@ function SurveyEditorForm({
     ...createSurveyMutation(),
     onSuccess: (saved) => {
       toast.success(`Survey "${saved.name}" created as a draft`)
-      onOpenChange(false)
       onSaved(saved)
     },
     onError,
@@ -110,7 +82,6 @@ function SurveyEditorForm({
     ...updateSurveyMutation(),
     onSuccess: (saved) => {
       toast.success(`Survey "${saved.name}" saved`)
-      onOpenChange(false)
       onSaved(saved)
     },
     onError,
@@ -155,16 +126,6 @@ function SurveyEditorForm({
 
   return (
     <form onSubmit={handleSubmit} className="space-y-6" noValidate>
-      <DialogHeader>
-        <DialogTitle>
-          {survey ? `Edit ${survey.name}` : 'New survey'}
-        </DialogTitle>
-        <DialogDescription>
-          Ask visitors a question inside your app. Answers arrive as analytics
-          events and are summarised on the survey&apos;s page.
-        </DialogDescription>
-      </DialogHeader>
-
       <div className="space-y-2">
         <Label htmlFor="survey-name">Name</Label>
         <Input
@@ -317,19 +278,15 @@ function SurveyEditorForm({
         </div>
       </section>
 
-      <DialogFooter>
-        <Button
-          type="button"
-          variant="outline"
-          onClick={() => onOpenChange(false)}
-        >
-          Cancel
-        </Button>
+      <div className="flex flex-wrap gap-2">
         <Button type="submit" disabled={pending}>
           {pending && <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />}
           {survey ? 'Save' : 'Create draft'}
         </Button>
-      </DialogFooter>
+        <Button type="button" variant="outline" onClick={onCancel}>
+          Cancel
+        </Button>
+      </div>
     </form>
   )
 }

@@ -7,7 +7,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { SurveyResponse } from '@/api/client'
 import { client } from '@/api/client/client.gen'
 import { installBrowserWindow } from '@/test/dom'
-import { SurveyEditorDialog } from './SurveyEditorDialog'
+import { SurveyEditorForm } from './SurveyEditorForm'
 
 installBrowserWindow()
 const realFetch = globalThis.fetch
@@ -47,17 +47,16 @@ test('a save carries the revision the draft was opened from, not a newer one', a
   })
   const tree = (current: SurveyResponse) => (
     <QueryClientProvider client={queryClient}>
-      <SurveyEditorDialog
+      <SurveyEditorForm
         projectId={1}
         survey={current}
-        open
-        onOpenChange={() => {}}
+        onCancel={() => {}}
         onSaved={() => {}}
       />
     </QueryClientProvider>
   )
   const view = render(tree(survey('Ours', '2026-11-20T10:00:00Z')))
-  // Another operator saves; the detail query refreshes under the open dialog.
+  // Another operator saves; the survey refreshes under the open form.
   view.rerender(tree(survey('Theirs', '2026-11-20T10:05:00Z')))
 
   await act(async () => {
