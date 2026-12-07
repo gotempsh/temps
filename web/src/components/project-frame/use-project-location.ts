@@ -46,6 +46,7 @@ export function useProjectTabNamesPage(project: ProjectRef): boolean {
 /** How wide the body of the current page may grow (form or full). */
 export function useProjectPageWidth(project: ProjectRef): PageWidth {
   const location = useProjectLocation(project)
+  const route = useProjectRoute(project.slug)
   const { search } = useLocation()
-  return projectPageWidth(location, search)
+  return projectPageWidth(location, search, route)
 }

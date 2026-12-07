@@ -466,6 +466,15 @@ describe('projectPageWidth', () => {
     expect(widthOf('errors')).toBe('full')
   })
 
+  test('an experiment form is narrow, the experiments it belongs to are not', () => {
+    const width = (route: string) =>
+      projectPageWidth(resolveProjectLocation(route), '', route)
+    expect(width('analytics/experiments/new')).toBe('form')
+    expect(width('analytics/experiments/12/edit')).toBe('form')
+    expect(width('analytics/experiments/12')).toBe('full')
+    expect(width('analytics/experiments')).toBe('full')
+  })
+
   test("an environment's settings view is a form, its dashboard is not", () => {
     expect(widthOf('environments', '?view=settings&env=production')).toBe(
       'form'

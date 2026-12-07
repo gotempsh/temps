@@ -639,6 +639,14 @@ export function projectRoot(slug: string): string {
 const ENVIRONMENT_SETTINGS_VIEW = 'settings'
 
 /**
+ * Forms below a full-width tab (creating or editing one of its records):
+ * the tab is a list, the form keeps a readable measure.
+ */
+const FORM_SUBPAGES: readonly RegExp[] = [
+  /^analytics\/experiments\/(new|\d+\/edit)$/,
+]
+
+/**
  * How wide the body of a project page may grow. Every page of a service is
  * in one column with one left edge, so its tabs and header stay where they
  * are from page to page; `form` only keeps a form's body to a readable
@@ -647,8 +655,11 @@ const ENVIRONMENT_SETTINGS_VIEW = 'settings'
  */
 export function projectPageWidth(
   location: ProjectNavLocation,
-  search: string
+  search: string,
+  route = ''
 ): PageWidth {
+  const normalized = route.replace(/^\/+|\/+$/g, '')
+  if (FORM_SUBPAGES.some((page) => page.test(normalized))) return 'form'
   const width = location.view?.width ?? location.tab.width
   if (width) return width
   if (
