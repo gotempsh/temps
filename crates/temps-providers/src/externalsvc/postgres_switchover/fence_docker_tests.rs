@@ -604,6 +604,60 @@ async fn a_restore_decided_before_a_fence_leaves_it_alone() {
     }
 }
 
+/// A fence whose caller stopped waiting can still run after a later
+/// switchover fenced the member. It keeps that switchover's token, so a late
+/// lift of the earlier switchover still leaves the fence alone, and the
+/// later switchover's own lift still opens it.
+#[tokio::test]
+async fn a_late_fence_keeps_the_newer_switchovers_token() {
+    let Some(docker) = docker_or_skip().await else {
+        return;
+    };
+    let name = postgres(&docker).await;
+    let token = |switchover| FenceToken {
+        process: 7,
+        switchover,
+    };
+    let result = std::panic::AssertUnwindSafe(async {
+        for t in [token(2), token(1)] {
+            let (code, out) = exec(&docker, &name, "postgres", &fence_script(t)).await;
+            assert_eq!(code, 0, "{out}");
+            parse_fence(&out).expect("a fence report");
+        }
+        let (_, line) = exec(
+            &docker,
+            &name,
+            "postgres",
+            "grep '^# temps-fence begin' \"$(psql -X -At -d postgres -c 'SHOW hba_file')\"",
+        )
+        .await;
+        assert!(
+            line.contains(&format!("fenced-by={:016x}.2:", 7)),
+            "the late fence replaced the newer token: {line}"
+        );
+
+        let (code, out) = exec(&docker, &name, "postgres", &unfence_script(token(1))).await;
+        assert_eq!(code, 0, "{out}");
+        assert!(parse_unfence(&out).is_err(), "{out}");
+        assert_eq!(
+            read_only(&docker, &name).await,
+            "on",
+            "a stale lift opened it"
+        );
+
+        let (code, out) = exec(&docker, &name, "postgres", &unfence_script(token(2))).await;
+        assert_eq!(code, 0, "{out}");
+        parse_unfence(&out).expect("lifted");
+        assert_eq!(read_only(&docker, &name).await, "off");
+    })
+    .catch_unwind()
+    .await;
+    remove(&docker, &name).await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
 /// A lift cut short (its command killed between removing the fence's rule
 /// and reloading) leaves the server still enforcing the fence. The fence's
 /// record is still there, so the next lift finds it and finishes: the app

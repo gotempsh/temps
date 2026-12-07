@@ -168,11 +168,11 @@ impl SwitchoverRegistry {
         f(clusters.entry(service_id).or_default())
     }
 
-    /// Record a new switchover to `target`, unless one is running: then the
-    /// running one. Waits for a write-guard restore in flight on the cluster
+    /// Record a new switchover to `target` and return its number, unless one
+    /// is running: then the running one. Waits for a write-guard restore in flight on the cluster
     /// ([`Self::unless_switchover_began`]), so that restore cannot lift the
     /// fence this switchover sets.
-    pub async fn begin(&self, service_id: i32, target: &str) -> Result<(), Box<SwitchoverStatus>> {
+    pub async fn begin(&self, service_id: i32, target: &str) -> Result<u64, Box<SwitchoverStatus>> {
         let gate = self.with(service_id, |state| state.gate.clone());
         let _held = gate.lock().await;
         self.with(service_id, |state| {
@@ -190,13 +190,23 @@ impl SwitchoverRegistry {
                 started_at: now,
                 updated_at: now,
             });
-            Ok(())
+            Ok(state.begun)
         })
     }
 
-    /// Change the running switchover's status.
-    pub fn update(&self, service_id: i32, change: impl FnOnce(&mut SwitchoverStatus)) {
+    /// Change the status of switchover number `switchover` (what
+    /// [`Self::begin`] returned), unless a later one has begun since: a task
+    /// that outlived its switchover never changes the next one's status.
+    pub fn update(
+        &self,
+        service_id: i32,
+        switchover: u64,
+        change: impl FnOnce(&mut SwitchoverStatus),
+    ) {
         self.with(service_id, |state| {
+            if state.begun != switchover {
+                return;
+            }
             if let Some(status) = state.switchover.as_mut() {
                 change(status);
                 status.updated_at = Utc::now();
@@ -606,6 +616,7 @@ fn held_promotion_outcome(
 fn spawn_switchover<T, F>(
     registry: Arc<SwitchoverRegistry>,
     service_id: i32,
+    switchover: u64,
     run: impl FnOnce(tokio::sync::oneshot::Sender<T>) -> F,
 ) -> impl Future<Output = Option<T>>
 where
@@ -615,23 +626,28 @@ where
     struct EndRecorded {
         registry: Arc<SwitchoverRegistry>,
         service_id: i32,
+        switchover: u64,
     }
     impl Drop for EndRecorded {
         fn drop(&mut self) {
-            if self.registry.active(self.service_id) {
+            // Only this task's own switchover: once it recorded its end a
+            // new one may have begun, which this must never fail.
+            let now = self.registry.epoch(self.service_id);
+            if now.active && now.begun == self.switchover {
                 error!(
                     service_id = self.service_id,
                     "A switchover's task ended before it recorded an outcome"
                 );
-                self.registry.update(self.service_id, |status| {
-                    status.phase = SwitchoverPhase::Failed;
-                    status.detail = format!(
+                self.registry
+                    .update(self.service_id, self.switchover, |status| {
+                        status.phase = SwitchoverPhase::Failed;
+                        status.detail = format!(
                         "{} Temps stopped following it unexpectedly, so the old primary may still \
                          be read-only; the write guard lifts its fence once the failover monitor \
                          confirms it may take writes",
                         status.detail
                     );
-                });
+                    });
             }
         }
     }
@@ -640,6 +656,7 @@ where
     let ended = EndRecorded {
         registry,
         service_id,
+        switchover,
     };
     let task = tokio::spawn(async move {
         let _ended = ended;
@@ -809,25 +826,29 @@ impl ExternalServiceManager {
             .map_err(|reason| invalid(format!("{reason}; start it before promoting")))?;
 
         let target = member.container_name.clone();
-        if let Err(running) = self.switchovers.begin(service_id, &target).await {
-            return Err(ExternalServiceError::SwitchoverRefused {
-                service_id,
-                member: target,
-                reason: format!(
-                    "a switchover to '{}' is already running ({})",
-                    running.target, running.detail
-                ),
-            });
-        }
+        let switchover = match self.switchovers.begin(service_id, &target).await {
+            Ok(switchover) => switchover,
+            Err(running) => {
+                return Err(ExternalServiceError::SwitchoverRefused {
+                    service_id,
+                    member: target,
+                    reason: format!(
+                        "a switchover to '{}' is already running ({})",
+                        running.target, running.detail
+                    ),
+                })
+            }
+        };
         // From here the switchover runs in its own task: see
         // `spawn_switchover`. The request waits for it to start or stop.
         let manager = self.clone();
         let answered = spawn_switchover(
             self.switchovers.clone(),
             service_id,
+            switchover,
             move |answer| async move {
                 manager
-                    .run_switchover(service_id, member, target, answer)
+                    .run_switchover(service_id, switchover, member, target, answer)
                     .await
             },
         );
@@ -846,6 +867,7 @@ impl ExternalServiceManager {
     async fn run_switchover(
         &self,
         service_id: i32,
+        switchover: u64,
         member: service_members::Model,
         target: String,
         answer: tokio::sync::oneshot::Sender<Result<SwitchoverStatus, ExternalServiceError>>,
@@ -853,7 +875,7 @@ impl ExternalServiceManager {
         let member_id = member.id;
         let registry = self.switchovers.clone();
         let refuse = |reason: String| {
-            registry.update(service_id, |status| {
+            registry.update(service_id, switchover, |status| {
                 status.phase = SwitchoverPhase::Refused;
                 status.detail =
                     format!("Switchover to '{target}' refused, nothing changed: {reason}");
@@ -878,7 +900,7 @@ impl ExternalServiceManager {
         let names = monitor_names(&member);
         let timings = SwitchoverTimings::default();
         let on_stage = |stage: SwitchoverStage| {
-            registry.update(service_id, |status| {
+            registry.update(service_id, switchover, |status| {
                 status.phase = stage.into();
                 status.detail = match stage {
                     SwitchoverStage::Preflight => {
@@ -908,7 +930,7 @@ impl ExternalServiceManager {
             Ok(started) => started,
             Err(error) => {
                 let (phase, detail) = failure_status(&error, &target);
-                registry.update(service_id, |status| {
+                registry.update(service_id, switchover, |status| {
                     status.phase = phase;
                     status.detail = detail.clone();
                 });
@@ -950,7 +972,7 @@ impl ExternalServiceManager {
             sessions_ended = started.sessions_ended,
             "Switchover: the monitor took the promotion; the old primary stays read-only until it is demoted"
         );
-        registry.update(service_id, |status| {
+        registry.update(service_id, switchover, |status| {
             status.phase = SwitchoverPhase::WaitingForPromotion;
             status.previous_primary = Some(started.primary.clone());
             status.fence_lsn = Some(fence_lsn.clone());
@@ -989,7 +1011,7 @@ impl ExternalServiceManager {
             SwitchoverPhase::Completed => info!(service_id, %detail, "Switchover completed"),
             _ => warn!(service_id, %detail, "Switchover did not complete"),
         }
-        registry.update(service_id, |status| {
+        registry.update(service_id, switchover, |status| {
             status.phase = phase;
             status.detail = detail;
         });
@@ -1234,14 +1256,14 @@ mod tests {
     #[tokio::test]
     async fn only_one_switchover_runs_per_cluster() {
         let registry = SwitchoverRegistry::default();
-        registry.begin(7, "pg-2").await.expect("first");
+        let first = registry.begin(7, "pg-2").await.expect("first");
         let running = registry.begin(7, "pg-3").await.expect_err("second refused");
         assert_eq!(running.target, "pg-2");
         assert!(registry.active(7));
         // Another cluster is independent.
         registry.begin(8, "other").await.expect("other cluster");
 
-        registry.update(7, |s| s.phase = SwitchoverPhase::Completed);
+        registry.update(7, first, |s| s.phase = SwitchoverPhase::Completed);
         assert!(!registry.active(7));
         registry
             .begin(7, "pg-3")
@@ -1290,7 +1312,7 @@ mod tests {
 
         release.send(()).expect("release");
         assert_eq!(restore.await.expect("joined"), Some("restored"));
-        begin.await.expect("joined").expect("begins after it");
+        let begun = begin.await.expect("joined").expect("begins after it");
 
         // The switchover owns the fence while it runs...
         let ran = std::sync::atomic::AtomicBool::new(false);
@@ -1302,7 +1324,7 @@ mod tests {
         assert!(during.is_none());
         // ...and a restore decided before it began stays skipped after it
         // ended: the guard reads the epoch again first.
-        registry.update(7, |s| s.phase = SwitchoverPhase::Failed);
+        registry.update(7, begun, |s| s.phase = SwitchoverPhase::Failed);
         let stale = registry
             .unless_switchover_began(7, seen, async {
                 ran.store(true, std::sync::atomic::Ordering::SeqCst)
@@ -1326,11 +1348,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_restore_waits_until_an_abandoned_promotion_call_can_no_longer_commit() {
         let registry = SwitchoverRegistry::default();
-        registry.begin(7, "pg-2").await.expect("begins");
+        let begun = registry.begin(7, "pg-2").await.expect("begins");
         let call = PromotionCall::new(&registry, 7);
         tokio::time::advance(std::time::Duration::from_secs(8)).await;
         drop(call);
-        registry.update(7, |s| s.phase = SwitchoverPhase::Failed);
+        registry.update(7, begun, |s| s.phase = SwitchoverPhase::Failed);
         let seen = registry.epoch(7);
 
         tokio::time::advance(PROMOTION_OUTCOME_SETTLES - std::time::Duration::from_secs(1)).await;
@@ -1433,15 +1455,15 @@ mod tests {
     #[tokio::test]
     async fn a_dropped_request_does_not_stop_its_switchover() {
         let registry = Arc::new(SwitchoverRegistry::default());
-        registry.begin(7, "pg-2").await.expect("begun");
+        let begun = registry.begin(7, "pg-2").await.expect("begun");
         let (release, released) = tokio::sync::oneshot::channel::<()>();
         let (done, finished) = tokio::sync::oneshot::channel::<()>();
-        let request = spawn_switchover(registry.clone(), 7, {
+        let request = spawn_switchover(registry.clone(), 7, begun, {
             let registry = registry.clone();
             move |answer: tokio::sync::oneshot::Sender<()>| async move {
                 let _ = released.await;
                 let _ = answer.send(());
-                registry.update(7, |s| s.phase = SwitchoverPhase::Completed);
+                registry.update(7, begun, |s| s.phase = SwitchoverPhase::Completed);
                 let _ = done.send(());
             }
         });
@@ -1460,10 +1482,11 @@ mod tests {
     #[tokio::test]
     async fn a_switchover_task_that_dies_is_recorded_failed() {
         let registry = Arc::new(SwitchoverRegistry::default());
-        registry.begin(7, "pg-2").await.expect("begun");
+        let begun = registry.begin(7, "pg-2").await.expect("begun");
         let answer = spawn_switchover(
             registry.clone(),
             7,
+            begun,
             |_answer: tokio::sync::oneshot::Sender<()>| async move {
                 panic!("the switchover task died");
             },
@@ -1481,6 +1504,50 @@ mod tests {
             .begin(7, "pg-3")
             .await
             .expect("a new switchover may start");
+    }
+
+    /// A switchover task that outlives its switchover (it recorded its end,
+    /// and a new switchover began before the task finished) never changes or
+    /// fails the new one: its status updates and its end guard are keyed on
+    /// its own switchover's number.
+    #[tokio::test]
+    async fn a_task_that_outlives_its_switchover_never_ends_the_next_one() {
+        let registry = Arc::new(SwitchoverRegistry::default());
+        let first = registry.begin(7, "pg-2").await.expect("begun");
+        let (recorded, ended) = tokio::sync::oneshot::channel::<()>();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let old_task = spawn_switchover(registry.clone(), 7, first, {
+            let registry = registry.clone();
+            move |answer: tokio::sync::oneshot::Sender<()>| async move {
+                let _ = answer.send(());
+                registry.update(7, first, |s| s.phase = SwitchoverPhase::Completed);
+                let _ = recorded.send(());
+                // Still running when the next switchover begins, then a
+                // late update, then it dies.
+                let _ = released.await;
+                registry.update(7, first, |s| s.detail = "stale".to_string());
+                panic!("the old switchover's task died late");
+            }
+        });
+        assert_eq!(old_task.await, Some(()));
+        ended.await.expect("the first switchover recorded its end");
+
+        let second = registry.begin(7, "pg-3").await.expect("the next begins");
+        assert_ne!(first, second);
+        release.send(()).expect("the old task still runs");
+        // Wait until the old task has finished, its end guard included.
+        for _ in 0..100 {
+            if Arc::strong_count(&registry) == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(Arc::strong_count(&registry), 1, "the old task finished");
+        let status = registry.switchover(7).expect("recorded");
+        assert_eq!(status.target, "pg-3");
+        assert_eq!(status.phase, SwitchoverPhase::Preflight, "{status:?}");
+        assert_ne!(status.detail, "stale");
+        assert!(registry.active(7), "the next switchover still runs");
     }
 
     #[test]
