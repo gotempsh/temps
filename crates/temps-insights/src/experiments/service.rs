@@ -147,6 +147,33 @@ pub struct Definition {
     pub planned_days: i32,
 }
 
+/// The name of a run-again copy: "Checkout (2)", then "Checkout (3)" for
+/// a copy of the copy, kept within [`MAX_NAME_LEN`].
+pub fn run_again_name(name: &str) -> String {
+    let trimmed = name.trim();
+    let (base, n) = match trimmed
+        .strip_suffix(')')
+        .and_then(|rest| rest.rsplit_once(" ("))
+    {
+        Some((base, digits))
+            if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            (
+                base,
+                digits.parse::<u32>().map_or(2, |n| n.saturating_add(1)),
+            )
+        }
+        _ => (trimmed, 2),
+    };
+    let suffix = format!(" ({n})");
+    let room = MAX_NAME_LEN.saturating_sub(suffix.len());
+    let mut cut = base.len().min(room);
+    while !base.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}{suffix}", &base[..cut])
+}
+
 /// A stop that no longer holds its claim: it was paused past
 /// [`STOP_CLAIM_SECS`] and another stop took the experiment over.
 fn lost_claim(project_id: i32, experiment_id: i32) -> InsightsError {
@@ -553,6 +580,163 @@ impl ExperimentService {
             "Experiment created"
         );
         Ok(to_response(model, flag.key))
+    }
+
+    /// Copy a stopped or completed experiment into a new draft, so it can
+    /// be run again. A stop is final: a second run is a new experiment with
+    /// its own exposure window, not a resumed one.
+    ///
+    /// The definition is checked against the flag and metrics as they are
+    /// now. What no longer holds (a deleted goal or funnel, a variant the
+    /// flag dropped) is left out of the copy and listed in `needs_fixing`
+    /// rather than failing: the draft is created, and the edit form shows
+    /// what to fix before it can start.
+    pub async fn duplicate(
+        &self,
+        project_id: i32,
+        experiment_id: i32,
+        created_by: Option<i32>,
+        now: DateTime<Utc>,
+    ) -> Result<DuplicateExperimentResponse, InsightsError> {
+        let (model, flag_key) = self.load(project_id, experiment_id).await?;
+        if model.status != ExperimentStatus::Stopped.as_str()
+            && model.status != ExperimentStatus::Completed.as_str()
+        {
+            return Err(InsightsError::Conflict {
+                project_id,
+                message: format!(
+                    "experiment {experiment_id} is {}; only a stopped or completed experiment can \
+                     be run again",
+                    model.status
+                ),
+            });
+        }
+        crate::common::ensure_persistent_identity(self.db.as_ref(), project_id, "Experiments")
+            .await?;
+        let (flag, flag_variants) = self.flag_variants(project_id, &flag_key).await?;
+        let mut needs_fixing = Vec::new();
+
+        let mut variants: Vec<String> = model
+            .variants
+            .iter()
+            .filter(|v| flag_variants.contains(v))
+            .cloned()
+            .collect();
+        for gone in model.variants.iter().filter(|v| !flag_variants.contains(v)) {
+            needs_fixing.push(format!(
+                "Variant '{gone}' is no longer declared by flag '{flag_key}' and was left out"
+            ));
+        }
+        if variants.len() < 2 {
+            variants = flag_variants.clone();
+            needs_fixing.push(format!(
+                "Fewer than two of the original variants remain; the draft compares every \
+                 variant flag '{flag_key}' declares now"
+            ));
+        }
+        let mut control_variant = model.control_variant.clone();
+        if !variants.contains(&control_variant) {
+            control_variant = variants.first().cloned().unwrap_or_default();
+            needs_fixing.push(format!(
+                "The control '{}' is gone; '{control_variant}' was picked, choose the control",
+                model.control_variant
+            ));
+        }
+        if variants.len() < 2 {
+            // The flag itself declares fewer than two variants now.
+            return Err(InsightsError::validation(
+                project_id,
+                format!(
+                    "flag '{flag_key}' declares fewer than two variants; add variants to the flag \
+                     to run experiment {experiment_id} again"
+                ),
+            ));
+        }
+
+        let goal_exists = |goal_id: i32| async move {
+            match self.goals.get(project_id, goal_id).await {
+                Ok(_) => Ok(true),
+                Err(AnalyticsGoalError::NotFound { .. }) => Ok(false),
+                Err(other) => Err(InsightsError::Dependency {
+                    project_id,
+                    service: "analytics goals",
+                    operation: format!("load goal {goal_id}"),
+                    reason: other.to_string(),
+                }),
+            }
+        };
+        let mut primary_goal_id = model.primary_goal_id;
+        if let Some(goal_id) = primary_goal_id {
+            if !goal_exists(goal_id).await? {
+                primary_goal_id = None;
+            }
+        }
+        let mut primary_funnel_id = model.primary_funnel_id;
+        if let Some(funnel_id) = primary_funnel_id {
+            let found = funnels::Entity::find_by_id(funnel_id)
+                .filter(funnels::Column::ProjectId.eq(project_id))
+                .one(self.db.as_ref())
+                .await
+                .map_err(InsightsError::db(
+                    project_id,
+                    format!("load funnel {funnel_id}"),
+                ))?;
+            if found.is_none() {
+                primary_funnel_id = None;
+            }
+        }
+        if primary_goal_id.is_none() && primary_funnel_id.is_none() {
+            needs_fixing.push(
+                "The primary goal or funnel was deleted; pick the metric to measure".to_string(),
+            );
+        }
+        let mut secondary_goal_ids = Vec::with_capacity(model.secondary_goal_ids.len());
+        for goal_id in &model.secondary_goal_ids {
+            if goal_exists(*goal_id).await? {
+                secondary_goal_ids.push(*goal_id);
+            } else {
+                needs_fixing.push(format!(
+                    "Secondary goal {goal_id} was deleted and was left out"
+                ));
+            }
+        }
+
+        let name = run_again_name(&model.name);
+        let draft = experiments::ActiveModel {
+            project_id: Set(project_id),
+            flag_id: Set(flag.id),
+            name: Set(name),
+            hypothesis: Set(model.hypothesis.clone()),
+            status: Set(ExperimentStatus::Draft.as_str().to_string()),
+            control_variant: Set(control_variant),
+            variants: Set(variants),
+            primary_goal_id: Set(primary_goal_id),
+            primary_funnel_id: Set(primary_funnel_id),
+            secondary_goal_ids: Set(secondary_goal_ids),
+            exposure_sample_rate: Set(model.exposure_sample_rate),
+            planned_days: Set(model.planned_days),
+            created_by: Set(created_by),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(self.db.as_ref())
+        .await
+        .map_err(InsightsError::db(
+            project_id,
+            format!("copy experiment {experiment_id} into a new draft"),
+        ))?;
+        info!(
+            project_id,
+            experiment_id = draft.id,
+            copied_from = experiment_id,
+            needs_fixing = needs_fixing.len(),
+            "Experiment copied into a new draft"
+        );
+        Ok(DuplicateExperimentResponse {
+            experiment: to_response(draft, flag.key),
+            needs_fixing,
+        })
     }
 
     /// Change a draft.
@@ -1362,6 +1546,17 @@ mod tests {
     fn a_flag_without_variants_says_to_add_them() {
         let error = validate_definition(5, &definition(), &[]).unwrap_err();
         assert!(error.to_string().contains("add variants to the flag first"));
+    }
+
+    #[test]
+    fn a_run_again_copy_counts_up_and_stays_within_the_name_limit() {
+        assert_eq!(run_again_name("Checkout"), "Checkout (2)");
+        assert_eq!(run_again_name("Checkout (2)"), "Checkout (3)");
+        assert_eq!(run_again_name("Plan (beta)"), "Plan (beta) (2)");
+        let long = "x".repeat(MAX_NAME_LEN);
+        let copied = run_again_name(&long);
+        assert_eq!(copied.len(), MAX_NAME_LEN);
+        assert!(copied.ends_with(" (2)"));
     }
 
     #[test]

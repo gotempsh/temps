@@ -1586,6 +1586,9 @@ pub const AI_WRITE_ALLOWLIST: &[&str] = &[
     "create_experiment",
     "update_experiment",
     "start_experiment",
+    // Run again: copies a stopped experiment into a new draft; nothing
+    // runs until the draft is started.
+    "duplicate_experiment",
     "stop_experiment",
     "delete_experiment",
     "update_experiment_safety_settings",

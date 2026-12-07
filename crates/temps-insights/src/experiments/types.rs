@@ -161,6 +161,18 @@ pub struct ReplacedEnvironment {
     pub enabled: Option<bool>,
 }
 
+/// A stopped or completed experiment copied into a new draft ("Run
+/// again").
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct DuplicateExperimentResponse {
+    /// The new draft.
+    pub experiment: ExperimentResponse,
+    /// What could not be copied as it was and must be fixed before the
+    /// draft can start (a goal since deleted, a variant the flag no longer
+    /// declares). Empty when the copy is ready to start.
+    pub needs_fixing: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct ExperimentResponse {
     pub id: i32,

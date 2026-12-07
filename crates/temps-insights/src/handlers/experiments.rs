@@ -41,6 +41,7 @@ use crate::funnels::UnavailableSection;
         delete_experiment,
         start_experiment,
         stop_experiment,
+        duplicate_experiment,
         get_experiment_results,
         get_experiment_safety_settings,
         update_experiment_safety_settings,
@@ -52,6 +53,7 @@ use crate::funnels::UnavailableSection;
         StopExperimentRequest,
         ReplacedEnvironment,
         ExperimentResponse,
+        DuplicateExperimentResponse,
         ExperimentListResponse,
         VariantResult,
         MetricResult,
@@ -83,6 +85,10 @@ pub fn routes() -> Router<Arc<InsightsAppState>> {
         .route(
             "/projects/{project_id}/experiments/{experiment_id}/stop",
             post(stop_experiment),
+        )
+        .route(
+            "/projects/{project_id}/experiments/{experiment_id}/duplicate",
+            post(duplicate_experiment),
         )
         .route(
             "/projects/{project_id}/experiments/{experiment_id}/results",
@@ -515,6 +521,74 @@ pub async fn stop_experiment(
     .await;
     Ok(Json(
         visible_to(&auth, project_id, &state, experiment).await,
+    ))
+}
+
+/// Run a stopped or completed experiment again, as a new draft.
+///
+/// A stop is final: running again is a new experiment with its own
+/// exposure window. The definition (flag, control, variants, metrics,
+/// sample rate, planned days, hypothesis) is copied into a draft named
+/// "<name> (2)". What no longer holds (a deleted goal, a variant the flag
+/// dropped) is left out and listed in `needs_fixing`; edit the draft, then
+/// start it. Example: `POST /projects/12/experiments/5/duplicate`.
+#[utoipa::path(
+    tag = "Experiments",
+    post,
+    path = "/projects/{project_id}/experiments/{experiment_id}/duplicate",
+    operation_id = "duplicate_experiment",
+    params(
+        ("project_id" = i32, Path, description = "Project ID"),
+        ("experiment_id" = i32, Path, description = "Experiment ID")
+    ),
+    responses(
+        (status = 201, description = "The new draft, and what to fix before it can start", body = DuplicateExperimentResponse),
+        (status = 400, description = "The flag declares fewer than two variants now"),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Insufficient permissions (requires flags:write)"),
+        (status = 404, description = "Experiment not found in the project"),
+        (status = 409, description = "The experiment is a draft, running or stopping; or its flag is archived"),
+        (status = 422, description = "The project tracks visitors in cookieless mode"),
+        (status = 500, description = "Internal server error")
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn duplicate_experiment(
+    RequireAuth(auth): RequireAuth,
+    State(state): State<Arc<InsightsAppState>>,
+    Extension(metadata): Extension<RequestMetadata>,
+    Path((project_id, experiment_id)): Path<(i32, i32)>,
+) -> Result<impl IntoResponse, Problem> {
+    deny_deployment_token!(auth);
+    project_scope_guard!(auth, project_id);
+    project_permission_guard!(auth, FlagsWrite, project_id, &state.project_access_checker);
+    let copy = state
+        .experiments
+        .duplicate(project_id, experiment_id, Some(auth.user_id()), Utc::now())
+        .await?;
+    let detail = Some(if copy.needs_fixing.is_empty() {
+        format!("copied from experiment {experiment_id}")
+    } else {
+        format!(
+            "copied from experiment {experiment_id}; to fix: {}",
+            copy.needs_fixing.join("; ")
+        )
+    });
+    audit(
+        &state,
+        "EXPERIMENT_DUPLICATED",
+        audit_context(&auth, &metadata),
+        &copy.experiment,
+        detail,
+    )
+    .await;
+    let experiment = visible_to(&auth, project_id, &state, copy.experiment).await;
+    Ok((
+        StatusCode::CREATED,
+        Json(DuplicateExperimentResponse {
+            experiment,
+            needs_fixing: copy.needs_fixing,
+        }),
     ))
 }
 

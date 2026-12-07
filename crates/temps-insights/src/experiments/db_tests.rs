@@ -2248,3 +2248,141 @@ async fn a_flag_cannot_be_archived_while_its_experiment_runs() {
         .expect("archived once the experiment stopped");
     assert!(archived.archived_at.is_some());
 }
+
+#[tokio::test]
+async fn a_stopped_experiment_runs_again_as_a_new_draft() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db: Arc<DatabaseConnection> = test_db.connection_arc();
+    let real = Arc::new(FlagService::new(db.clone()));
+    let (project_id, experiment_id, service, _split) =
+        running_experiment(&db, "run-again", real.clone()).await;
+    let conflict = |result: Result<DuplicateExperimentResponse, crate::error::InsightsError>| {
+        matches!(result, Err(crate::error::InsightsError::Conflict { .. }))
+    };
+    // Running: refused.
+    assert!(conflict(
+        service
+            .duplicate(project_id, experiment_id, None, Utc::now())
+            .await
+    ));
+    // Unknown: 404 naming the id.
+    let missing = service
+        .duplicate(project_id, 987_654, None, Utc::now())
+        .await
+        .expect_err("no such experiment");
+    assert!(
+        matches!(&missing, crate::error::InsightsError::ResourceNotFound { id, .. } if id == "987654"),
+        "{missing}"
+    );
+
+    // A secondary goal that will be deleted before the copy.
+    let goals = AnalyticsGoalService::new(db.clone());
+    let secondary = goals
+        .create(
+            project_id,
+            AnalyticsGoalInput {
+                name: "Upgrade".into(),
+                kind: AnalyticsGoalKind::Event,
+                event_name: Some("upgrade".into()),
+                event_filter: vec![],
+                page_path: None,
+                revenue_property: None,
+                revenue_currency: None,
+            },
+        )
+        .await
+        .expect("goal")
+        .id;
+    db.execute(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "UPDATE experiments SET secondary_goal_ids = ARRAY[$1]::int[], \
+             hypothesis = 'Green converts more' WHERE id = $2",
+        [secondary.into(), experiment_id.into()],
+    ))
+    .await
+    .expect("secondary goal");
+
+    // Stopping (a stop that did not finish): refused.
+    db.execute(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "UPDATE experiments SET status = 'stopping' WHERE id = $1",
+        [experiment_id.into()],
+    ))
+    .await
+    .expect("stopping");
+    assert!(conflict(
+        service
+            .duplicate(project_id, experiment_id, None, Utc::now())
+            .await
+    ));
+    db.execute(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "UPDATE experiments SET status = 'running' WHERE id = $1",
+        [experiment_id.into()],
+    ))
+    .await
+    .expect("running again");
+    let original = service
+        .end(
+            project_id,
+            experiment_id,
+            StopIntent {
+                outcome: ExperimentStatus::Stopped,
+                reason: Some("Error rate up".into()),
+                serve_control: false,
+                by: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .expect("stop");
+    goals
+        .delete(project_id, secondary)
+        .await
+        .expect("delete goal");
+
+    let copy = service
+        .duplicate(project_id, experiment_id, None, Utc::now())
+        .await
+        .expect("run again");
+    let draft = &copy.experiment;
+    assert_ne!(draft.id, experiment_id);
+    assert_eq!(draft.status, ExperimentStatus::Draft);
+    assert_eq!(draft.name, "Checkout button (2)");
+    assert_eq!(draft.hypothesis.as_deref(), Some("Green converts more"));
+    assert_eq!(
+        (&draft.flag_key, &draft.control_variant, &draft.variants),
+        (
+            &original.flag_key,
+            &original.control_variant,
+            &original.variants
+        )
+    );
+    assert_eq!(draft.primary_goal_id, original.primary_goal_id);
+    assert_eq!(
+        (draft.exposure_sample_rate, draft.planned_days),
+        (original.exposure_sample_rate, original.planned_days)
+    );
+    assert!(
+        draft.secondary_goal_ids.is_empty(),
+        "the deleted goal is left out"
+    );
+    assert_eq!(
+        copy.needs_fixing,
+        vec![format!(
+            "Secondary goal {secondary} was deleted and was left out"
+        )]
+    );
+    assert!(draft.started_at.is_none() && draft.stopped_at.is_none());
+
+    // A draft is not run again; the copy of the copy is "(3)".
+    assert!(conflict(
+        service
+            .duplicate(project_id, draft.id, None, Utc::now())
+            .await
+    ));
+    let original_still = service.get(project_id, experiment_id).await.unwrap();
+    assert_eq!(original_still.status, ExperimentStatus::Stopped);
+}
