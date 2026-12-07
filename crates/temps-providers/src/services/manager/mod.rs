@@ -52,6 +52,8 @@ pub use healthcheck::{
     ServiceHealthcheckUpdate,
 };
 pub(crate) use lost_members::monitor_lost_member;
+#[cfg(all(test, feature = "docker-tests"))]
+pub(crate) use lost_members::{members_to_drop, monitor_has_live_writer};
 pub use lost_members::{LostClusterMember, LostMemberSweep};
 pub use member_addresses::{MemberAddressError, CONTROL_PLANE_MEMBER_FOLLOW_INTERVAL};
 pub use member_watch::{
