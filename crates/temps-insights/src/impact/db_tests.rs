@@ -369,31 +369,26 @@ async fn visitor_impact(slug: &str, extra_after: i64) -> Option<ImpactComparison
         let key = format!("extra-{n}");
         let visitor =
             create_visitor(db.as_ref(), project_id, environment_id, &key, None, None, 0).await;
-        create_event(
-            db.as_ref(),
-            project_id,
-            environment_id,
-            visitor,
-            "page_view",
-            None,
-            "/",
-            "Firefox",
-            0,
-        )
-        .await;
+        // Inserted at its time: `events` is a hypertable, and an update
+        // cannot move a row into another chunk.
         sea_orm::ConnectionTrait::execute(
             db.as_ref(),
             sea_orm::Statement::from_sql_and_values(
                 sea_orm::DatabaseBackend::Postgres,
-                "UPDATE events SET timestamp = $2 WHERE visitor_id = $1",
+                "INSERT INTO events (project_id, environment_id, visitor_id, session_id, event_type, pathname, \
+                                     page_path, hostname, href, timestamp, is_crawler, is_entry, is_exit, is_bounce) \
+                 VALUES ($1, $2, $3, 's-' || $3::text, 'page_view', '/', '/', 'site.example', \
+                         'https://site.example/', $4, false, true, true, true)",
                 [
+                    project_id.into(),
+                    environment_id.into(),
                     visitor.into(),
                     (anchor - Duration::minutes(5 + 7 * n)).into(),
                 ],
             ),
         )
         .await
-        .expect("move into the after window");
+        .expect("an event in the after window");
     }
     // Deployed at midnight; five hours later, at night all along.
     let deployment = create_deployment(
