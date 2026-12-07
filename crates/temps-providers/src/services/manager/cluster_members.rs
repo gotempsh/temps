@@ -127,6 +127,8 @@ impl ExternalServiceManager {
                 compute_ip: m.compute_ip,
                 provisioning_step: m.provisioning_step,
                 provisioning_error: m.provisioning_error,
+                monitor_dropped_at: m.monitor_dropped_at,
+                created_at: m.created_at,
                 // Pure DB read — monitor enrichment is the caller's
                 // responsibility via `get_service_members_with_live_state`.
                 // Cheap callers (cluster_health, reconciler) avoid the
@@ -693,6 +695,8 @@ impl ExternalServiceManager {
             compute_ip: member_model.compute_ip,
             provisioning_step: member_model.provisioning_step,
             provisioning_error: member_model.provisioning_error,
+            monitor_dropped_at: member_model.monitor_dropped_at,
+            created_at: member_model.created_at,
             // Just-created members never have an FSM state to report
             // yet. The next polling cycle picks it up.
             live_state: None,
@@ -1545,6 +1549,8 @@ impl ExternalServiceManager {
             compute_ip: member.compute_ip,
             provisioning_step: member.provisioning_step,
             provisioning_error: member.provisioning_error,
+            monitor_dropped_at: member.monitor_dropped_at,
+            created_at: member.created_at,
             // Single-member fetch path. Callers that need live state for
             // a single member should use `member_is_live_primary` or
             // `get_service_members_with_live_state` instead.

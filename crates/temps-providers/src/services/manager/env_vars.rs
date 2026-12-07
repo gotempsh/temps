@@ -1488,6 +1488,8 @@ mod tests {
             compute_ip: None,
             provisioning_step: None,
             provisioning_error: None,
+            monitor_dropped_at: None,
+            created_at: chrono::Utc::now(),
             live_state: None,
         }
     }
