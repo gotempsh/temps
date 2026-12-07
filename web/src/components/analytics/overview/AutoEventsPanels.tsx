@@ -49,12 +49,12 @@ function EmptyLine({
     <span className="space-x-3">
       <span>{children}</span>
       {setupHref && (
-        <Link className="text-primary hover:underline" to={setupHref}>
+        <Link className="text-primary hover:text-primary/80" to={setupHref}>
           Tracker setup
         </Link>
       )}
       <a
-        className="inline-flex items-center gap-1 text-primary hover:underline"
+        className="inline-flex items-center gap-1 text-primary hover:text-primary/80"
         href={DOCS_URL}
         target="_blank"
         rel="noreferrer"

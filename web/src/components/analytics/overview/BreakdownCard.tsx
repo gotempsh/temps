@@ -77,7 +77,7 @@ export function BreakdownCard({
               <Link
                 to={viewAll.href}
                 aria-label={viewAll.label}
-                className="text-sm text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm"
+                className="text-sm text-primary hover:text-primary/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm"
               >
                 View all
               </Link>

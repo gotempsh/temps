@@ -123,7 +123,7 @@ export function OverviewHighlights({
           <Link
             to={`/projects/${project.slug}/analytics/insights/what-changed?metric=visitors&window=${whyWindow}`}
             aria-label="Why did it change? Open What changed"
-            className="text-sm text-primary hover:underline"
+            className="text-sm text-primary hover:text-primary/80"
           >
             Why?
           </Link>

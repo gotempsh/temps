@@ -286,7 +286,7 @@ function ConversionsBody(props: ConversionsBodyProps) {
             Define your first conversion
           </Button>
           <a
-            className="text-primary hover:underline"
+            className="text-primary hover:text-primary/80"
             href={DOCS_URL}
             target="_blank"
             rel="noreferrer"
@@ -324,7 +324,7 @@ function ConversionsBody(props: ConversionsBodyProps) {
             <TableCell className="min-w-0">
               <button
                 type="button"
-                className="text-left hover:underline"
+                className="text-left"
                 aria-expanded={row.goal_id === props.selectedId}
                 onClick={() => props.onSelect(row.goal_id)}
               >

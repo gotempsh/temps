@@ -90,7 +90,7 @@ function TileBody({
             <Link
               to={tile.link.href}
               aria-label={tile.link.label}
-              className="shrink-0 text-primary hover:underline"
+              className="shrink-0 text-primary hover:text-primary/80"
             >
               {tile.link.text}
             </Link>
