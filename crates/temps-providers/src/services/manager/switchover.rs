@@ -140,6 +140,60 @@ struct ClusterSwitchoverState {
     /// The primary the health check last found refusing the app's writes,
     /// and when it first did (F-ha-23).
     refusing: Option<(String, DateTime<Utc>)>,
+    /// The members a switchover's fence is still on, by member: set when
+    /// it fences them, removed once that fence is known lifted. The cause a
+    /// refusal is reported with, never inferred from the last switchover's
+    /// status, which outlives its fence.
+    switchover_fences: BTreeMap<String, SwitchoverFence>,
+}
+
+/// A fence a switchover put on a member and has not lifted.
+#[derive(Debug, Clone)]
+struct SwitchoverFence {
+    switchover: u64,
+    target: String,
+    since: DateTime<Utc>,
+    state: SwitchoverFenceState,
+}
+
+/// Why a switchover's fence is still on its member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchoverFenceState {
+    /// The monitor is promoting the target.
+    Promoting,
+    /// The target was promoted; the member had not come back as a standby
+    /// whose fence could be lifted.
+    Completed,
+    /// The monitor kept the member as primary, and the fence could not be
+    /// lifted (or may have been applied again after the lift).
+    Abandoned,
+    /// The promotion did not finish in time; the member stays read-only.
+    Stalled,
+}
+
+impl SwitchoverFence {
+    fn cause(&self) -> String {
+        let at = self.since.format("%Y-%m-%dT%H:%M:%SZ");
+        let target = &self.target;
+        match self.state {
+            SwitchoverFenceState::Promoting => format!(
+                "Temps fenced it at {at} for the switchover to '{target}', which is promoting \
+                 '{target}'"
+            ),
+            SwitchoverFenceState::Completed => format!(
+                "Temps fenced it at {at} as the old primary of the switchover to '{target}', \
+                 and it was promoted again before the fence was lifted"
+            ),
+            SwitchoverFenceState::Abandoned => format!(
+                "Temps fenced it at {at} for the switchover to '{target}', which the failover \
+                 monitor abandoned, and the fence is still on it"
+            ),
+            SwitchoverFenceState::Stalled => format!(
+                "Temps fenced it at {at} for the switchover to '{target}', whose promotion did \
+                 not finish, so it cannot take writes the new primary would lose"
+            ),
+        }
+    }
 }
 
 /// Each cluster's last switchover and fenced members, in memory: a
@@ -328,12 +382,61 @@ impl SwitchoverRegistry {
         self.with(service_id, |state| state.fenced.values().cloned().collect())
     }
 
+    /// Record that switchover number `switchover` (to `target`, begun at
+    /// `since`) left its fence on `member`, and why. Replaces what an
+    /// earlier switchover recorded for it.
+    pub fn switchover_fence_kept(
+        &self,
+        service_id: i32,
+        switchover: u64,
+        member: &str,
+        target: &str,
+        since: DateTime<Utc>,
+        state: SwitchoverFenceState,
+    ) {
+        self.with(service_id, |state_of| {
+            state_of.switchover_fences.insert(
+                member.to_string(),
+                SwitchoverFence {
+                    switchover,
+                    target: target.to_string(),
+                    since,
+                    state,
+                },
+            );
+        })
+    }
+
+    /// Record that the fence switchover number `switchover` put on `member`
+    /// is gone. A later switchover's record is left alone.
+    pub fn switchover_fence_lifted(&self, service_id: i32, switchover: u64, member: &str) {
+        self.with(service_id, |state| {
+            if state
+                .switchover_fences
+                .get(member)
+                .is_some_and(|fence| fence.switchover == switchover)
+            {
+                state.switchover_fences.remove(member);
+            }
+        })
+    }
+
+    /// Record that whatever switchover fence `member` carried is gone (a
+    /// switchover's preflight lifted it before promoting the member).
+    pub fn forget_switchover_fence(&self, service_id: i32, member: &str) {
+        self.with(service_id, |state| {
+            state.switchover_fences.remove(member);
+        })
+    }
+
     /// Record what the health check's app login to `primary` found
     /// (`access`, `None` when it said nothing either way), and, while it
     /// refuses the app's writes, since when and why (F-ha-23): when Temps
-    /// fenced it, if this process did (the write guard fenced it while it
-    /// was being demoted, or it was the old primary of the last switchover),
-    /// otherwise when the health check first saw it refusing.
+    /// fenced it, if this process did and that fence is still on it (the
+    /// write guard fenced it while it was being demoted, or a switchover
+    /// did and has not lifted it), otherwise when the health check first
+    /// saw it refusing. A writable primary carries no fence, so it clears
+    /// both what was seen and any switchover fence recorded for it.
     pub fn note_primary_access(
         &self,
         service_id: i32,
@@ -347,7 +450,12 @@ impl SwitchoverRegistry {
                 }
                 // Nothing learned: keep what was seen.
                 (Some(_), None) => return None,
-                _ => {
+                (Some(primary), Some(PrimaryAppAccess::Writable)) => {
+                    state.switchover_fences.remove(primary);
+                    state.refusing = None;
+                    return None;
+                }
+                (None, _) => {
                     state.refusing = None;
                     return None;
                 }
@@ -371,20 +479,9 @@ impl SwitchoverRegistry {
                 )
             });
             let switchover_fence = state
-                .switchover
-                .as_ref()
-                .filter(|s| s.previous_primary.as_deref() == Some(primary))
-                .map(|s| {
-                    (
-                        s.started_at,
-                        format!(
-                            "Temps fenced it at {} as the old primary of the switchover to '{}', \
-                             and it was promoted again before the fence was lifted",
-                            s.started_at.format("%Y-%m-%dT%H:%M:%SZ"),
-                            s.target
-                        ),
-                    )
-                });
+                .switchover_fences
+                .get(primary)
+                .map(|fence| (fence.since, fence.cause()));
             Some(match guard_fence.or(switchover_fence) {
                 Some((fenced_at, cause)) => PrimaryRefusal {
                     since: fenced_at.min(seen),
@@ -1056,6 +1153,21 @@ impl ExternalServiceManager {
             }
         };
 
+        // The preflight lifted any fence the target carried (or refused);
+        // the primary now carries this switchover's.
+        let fenced_since = registry
+            .switchover(service_id)
+            .map_or_else(Utc::now, |status| status.started_at);
+        registry.forget_switchover_fence(service_id, &started.target);
+        registry.switchover_fence_kept(
+            service_id,
+            switchover,
+            &started.primary,
+            &started.target,
+            fenced_since,
+            SwitchoverFenceState::Promoting,
+        );
+
         let fence_lsn = format_lsn(started.fence_lsn);
         info!(
             service_id,
@@ -1109,6 +1221,25 @@ impl ExternalServiceManager {
             status.phase = phase;
             status.detail = detail.clone();
         });
+        let fence_state = match &end {
+            PromotionEnd::Completed => Some(SwitchoverFenceState::Completed),
+            PromotionEnd::Abandoned {
+                primary_after: PrimaryAfterFailure::WritableAgain | PrimaryAfterFailure::Untouched,
+            } => None,
+            PromotionEnd::Abandoned { .. } => Some(SwitchoverFenceState::Abandoned),
+            PromotionEnd::Stalled { .. } => Some(SwitchoverFenceState::Stalled),
+        };
+        match fence_state {
+            Some(state) => registry.switchover_fence_kept(
+                service_id,
+                switchover,
+                &started.primary,
+                &started.target,
+                fenced_since,
+                state,
+            ),
+            None => registry.switchover_fence_lifted(service_id, switchover, &started.primary),
+        }
         if end != PromotionEnd::Completed {
             return;
         }
@@ -1121,6 +1252,7 @@ impl ExternalServiceManager {
         let sentence = old_primary.describe(&started.primary);
         match &old_primary {
             OldPrimaryFence::Lifted | OldPrimaryFence::NoFence | OldPrimaryFence::Newer => {
+                registry.switchover_fence_lifted(service_id, switchover, &started.primary);
                 info!(service_id, old_primary = %started.primary, %sentence, "Switchover: the old primary is a standby");
             }
             OldPrimaryFence::NotStandby | OldPrimaryFence::Kept { .. } => {
@@ -1759,19 +1891,27 @@ mod tests {
             .expect("refusing again");
         assert!(later.since >= first.since);
 
-        // The old primary of the last switchover, promoted again since.
+        // The old primary of the last switchover, promoted again before its
+        // fence was lifted.
         let switchover = registry.begin(8, "pg-2").await.expect("begun");
-        registry.update(8, switchover, |status| {
-            status.previous_primary = Some("pg-1".to_string());
-            status.phase = SwitchoverPhase::Completed;
-        });
         let started_at = registry.switchover(8).expect("status").started_at;
+        registry.switchover_fence_kept(
+            8,
+            switchover,
+            "pg-1",
+            "pg-2",
+            started_at,
+            SwitchoverFenceState::Completed,
+        );
         let refusal = registry
             .note_primary_access(8, Some("pg-1"), Some(PrimaryAppAccess::Rejected))
             .expect("refusing");
         assert_eq!(refusal.since, started_at);
         let cause = refusal.cause.expect("a cause");
-        assert!(cause.contains("switchover to 'pg-2'"), "{cause}");
+        assert!(
+            cause.contains("switchover to 'pg-2'") && cause.contains("promoted again"),
+            "{cause}"
+        );
 
         // A member the write guard fenced.
         registry.fenced(9, "pg-3", "being demoted".to_string());
@@ -1780,6 +1920,87 @@ mod tests {
             .and_then(|r| r.cause)
             .expect("a cause");
         assert!(cause.contains("write guard fenced it") && cause.contains("being demoted"));
+    }
+
+    /// A switchover's fence is a refusal's cause only while it is on the
+    /// member: not once the switchover was abandoned and lifted it, its
+    /// lift succeeded, or a health check found the member writable; and a
+    /// later switchover's record outlives an earlier one's late lift.
+    #[tokio::test]
+    async fn an_ended_switchover_is_not_blamed_for_a_later_refusal() {
+        let registry = SwitchoverRegistry::default();
+        let refusal_cause = |member: &str| {
+            registry
+                .note_primary_access(8, Some(member), Some(PrimaryAppAccess::ReadOnly))
+                .expect("refusing")
+                .cause
+        };
+
+        // Abandoned, its fence lifted: the status still names the old
+        // primary, and is no cause.
+        let first = registry.begin(8, "pg-2").await.expect("begun");
+        let since = registry.switchover(8).expect("status").started_at;
+        registry.update(8, first, |status| {
+            status.previous_primary = Some("pg-1".to_string());
+            status.phase = SwitchoverPhase::Abandoned;
+        });
+        assert_eq!(refusal_cause("pg-1"), None);
+
+        // While promoting, the fence is the cause; once lifted it is not.
+        registry.switchover_fence_kept(
+            8,
+            first,
+            "pg-1",
+            "pg-2",
+            since,
+            SwitchoverFenceState::Promoting,
+        );
+        let cause = refusal_cause("pg-1").expect("a cause");
+        assert!(cause.contains("is promoting 'pg-2'"), "{cause}");
+        registry.switchover_fence_lifted(8, first, "pg-1");
+        assert_eq!(refusal_cause("pg-1"), None);
+
+        // Kept after an abandoned promotion; a writable check clears it.
+        registry.switchover_fence_kept(
+            8,
+            first,
+            "pg-1",
+            "pg-2",
+            since,
+            SwitchoverFenceState::Abandoned,
+        );
+        let cause = refusal_cause("pg-1").expect("a cause");
+        assert!(cause.contains("abandoned"), "{cause}");
+        assert_eq!(
+            registry.note_primary_access(8, Some("pg-1"), Some(PrimaryAppAccess::Writable)),
+            None
+        );
+        let after_writable = registry
+            .note_primary_access(8, Some("pg-1"), Some(PrimaryAppAccess::ReadOnly))
+            .expect("refusing");
+        assert_eq!(after_writable.cause, None);
+        assert!(after_writable.since > since, "dated from the new refusal");
+
+        // A later switchover fenced the member again: the earlier one's
+        // late lift leaves that record alone.
+        registry.switchover_fence_kept(
+            8,
+            first + 1,
+            "pg-1",
+            "pg-3",
+            since,
+            SwitchoverFenceState::Stalled,
+        );
+        registry.switchover_fence_lifted(8, first, "pg-1");
+        let cause = refusal_cause("pg-1").expect("a cause");
+        assert!(
+            cause.contains("switchover to 'pg-3'") && cause.contains("did not finish"),
+            "{cause}"
+        );
+
+        // A switchover that promotes the member lifted its fence first.
+        registry.forget_switchover_fence(8, "pg-1");
+        assert_eq!(refusal_cause("pg-1"), None);
     }
 
     #[test]

@@ -161,26 +161,33 @@ async fn switch_over(
 }
 
 /// Read on the member listening on `port` as the app's user, retrying for
-/// up to 60 s while it restarts as a standby.
+/// up to 60 s while it restarts as a standby. Each attempt is bounded as a
+/// whole, like the writer's: `connect_timeout` covers only the TCP connect,
+/// and a member that accepts it but never answers the startup would
+/// otherwise hold the attempt past the deadline.
 async fn app_reads_on(port: u16) {
     let started = Instant::now();
     loop {
         let read = async {
             let (client, connection) =
-                tokio_postgres::connect(&app_conn_string(port), tokio_postgres::NoTls).await?;
+                tokio_postgres::connect(&app_conn_string(port), tokio_postgres::NoTls)
+                    .await
+                    .map_err(|error| error.to_string())?;
             let driver = tokio::spawn(connection);
             let read = client.query_one("SELECT count(*) FROM timed", &[]).await;
             drop(client);
-            let _ = driver.await;
-            read
+            driver.abort();
+            read.map_err(|error| error.to_string())
         };
-        match read.await {
-            Ok(_) => return,
-            Err(error) => assert!(
-                started.elapsed() < Duration::from_secs(60),
-                "the app cannot read on the standby at port {port}: {error}"
-            ),
-        }
+        let error = match tokio::time::timeout(Duration::from_secs(5), read).await {
+            Ok(Ok(_)) => return,
+            Ok(Err(error)) => error,
+            Err(_) => "no answer within 5s".to_string(),
+        };
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the app cannot read on the standby at port {port}: {error}"
+        );
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
@@ -296,7 +303,12 @@ async fn a_switchover_leaves_no_fence_behind_and_a_switch_back_stops_writes_for_
         );
         // The longest stretch without an acknowledged write around the
         // switch-back: from the last write before it to the first after
-        // each gap.
+        // each gap. Without a write before it, the first stretch would go
+        // unmeasured.
+        assert!(
+            acked.iter().any(|(at, _)| *at <= switch_back),
+            "no write was acknowledged before the switch-back, so its gap cannot be measured"
+        );
         let longest = acked
             .windows(2)
             .filter(|pair| pair[1].0 > switch_back)
@@ -313,7 +325,29 @@ async fn a_switchover_leaves_no_fence_behind_and_a_switch_back_stops_writes_for_
         );
 
         // ---- 3. a fenced primary is "Not accepting writes" ----
+        //
+        // First the same fixture with the primary writable: "Protected"
+        // once the standby is `secondary`, so the verdict below comes from
+        // the refused login and nothing else.
         let primary_port = member_ports[0];
+        let started = Instant::now();
+        loop {
+            let (_, access) =
+                probe_app_access("127.0.0.1", primary_port, "appuser", APP_PASSWORD, "appdb").await;
+            assert_eq!(access, Some(PrimaryAppAccess::Writable));
+            let mut health = monitor_report(&cluster).await;
+            health.primary_app_access = access;
+            let protection = health.protection();
+            if protection.state == ClusterProtectionState::Protected {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(120),
+                "the cluster never read as protected with {n1} writable: {}",
+                protection.detail
+            );
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
         let report = run(
             &host,
             &n1,
@@ -604,11 +638,16 @@ async fn a_fenced_standby_promoted_while_the_old_primarys_keeper_is_frozen_takes
         // second to see when the failover settles.
         let fence = GuardFence { host: &host };
         let memory = std::sync::Mutex::new(GuardMemory::default());
+        // The clock starts no later than the promotion settled: at the
+        // start of the last monitor read that still showed it unsettled,
+        // not at the first read that shows it settled.
         let mut promoted_at: Option<Instant> = None;
         let mut last_pass: Option<Instant> = None;
         let started = Instant::now();
+        let mut last_unsettled_read = started;
         let n2_port = member_ports[1].to_string();
         loop {
+            let read_at = Instant::now();
             let nodes = host.monitor_nodes().await.expect("read the monitor");
             let seen = nodes
                 .iter()
@@ -616,22 +655,21 @@ async fn a_fenced_standby_promoted_while_the_old_primarys_keeper_is_frozen_takes
                 .collect::<Vec<_>>()
                 .join(", ");
             eprintln!("{:>4}s: {seen}", started.elapsed().as_secs());
-            if promoted_at.is_none()
-                && nodes.iter().any(|n| {
-                    n.nodename == n2
-                        && n.reported_state == n.goal_state
-                        && matches!(n.reported_state.as_str(), "wait_primary" | "primary")
-                })
-            {
-                eprintln!(
-                    "the monitor promoted {n2}: {}",
-                    nodes
-                        .iter()
-                        .map(|n| format!("{} {} -> {}", n.nodename, n.reported_state, n.goal_state))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                );
-                promoted_at = Some(Instant::now());
+            let settled = nodes.iter().any(|n| {
+                n.nodename == n2
+                    && n.reported_state == n.goal_state
+                    && matches!(n.reported_state.as_str(), "wait_primary" | "primary")
+            });
+            if promoted_at.is_none() {
+                if settled {
+                    eprintln!(
+                        "the monitor promoted {n2} at most {:?} ago: {seen}",
+                        last_unsettled_read.elapsed()
+                    );
+                    promoted_at = Some(last_unsettled_read);
+                } else {
+                    last_unsettled_read = read_at;
+                }
             }
             if last_pass.is_none_or(|at| at.elapsed() >= GUARD_TICK) {
                 last_pass = Some(Instant::now());
