@@ -171,7 +171,8 @@ pub enum StepOutcome {
 pub struct LeaveReport {
     /// Steps that failed.
     pub failed: usize,
-    /// Steps never tried because the agent could not be stopped.
+    /// Steps never tried because the agent or the standby resolver could
+    /// not be stopped.
     pub not_attempted: usize,
 }
 
@@ -357,7 +358,8 @@ fn is_agent_config(step: &LeaveStep) -> bool {
 }
 
 /// Run `steps` on `host`, saying what happened to each. If the agent cannot
-/// be stopped, or is still running afterwards, nothing else is tried; an
+/// be stopped, or is still running afterwards, or the standby resolver is
+/// not confirmed stopped, nothing after that step is tried; an
 /// overlay Docker network that could not be removed keeps its interfaces;
 /// `agent.json` and the unit files are kept when anything before them
 /// failed. `retry` is the command that runs `leave` again for this data
@@ -441,13 +443,20 @@ pub fn run_plan(
         };
         tracing::info!(step = %step, outcome = ?outcome, "temps agent leave");
         let _ = writeln!(out, "{line}");
-        if *step == LeaveStep::AgentService && matches!(outcome, StepOutcome::Failed(_)) {
+        // Something that may still run keeps what it runs on: the agent its
+        // network, the standby resolver its socket, lock and zone in `dns/`.
+        let still_running = match step {
+            LeaveStep::AgentService => Some("the agent may still be running"),
+            LeaveStep::StandbyResolver => Some("the standby DNS resolver may still be running"),
+            _ => None,
+        };
+        if let (Some(still_running), StepOutcome::Failed(_)) = (still_running, &outcome) {
             let rest = &steps[index + 1..];
             report.not_attempted = rest.len();
             let _ = writeln!(
                 out,
-                "Stopped: the agent may still be running, so nothing else was removed and it \
-                 keeps its network. Left untouched:"
+                "Stopped: {still_running}, so nothing else was removed and it keeps what it \
+                 uses. Left untouched:"
             );
             for untouched in rest {
                 let _ = writeln!(out, "  - {untouched}");
@@ -521,8 +530,8 @@ impl LeaveArgs {
         let report = run_plan(&mut host, &steps, &retry, &mut std::io::stdout());
         if report.not_attempted > 0 {
             anyhow::bail!(
-                "the temps-agent service could not be stopped, so nothing else was removed; fix \
-                 the cause above and run `{retry}` again"
+                "something still running could not be stopped (see above), so nothing after it \
+                 was removed; fix the cause and run `{retry}` again"
             );
         }
         if report.failed > 0 {
@@ -1272,6 +1281,9 @@ mod tests {
         running: Option<String>,
         /// Why the agent's lock could not be taken, if it could not.
         claim_refused: Option<String>,
+        /// The standby resolver is not confirmed stopped (still
+        /// `deactivating` after its stop timed out).
+        standby_running: bool,
     }
 
     impl LeaveHost for FakeHost {
@@ -1308,6 +1320,9 @@ mod tests {
                 } if self.fail_interface.as_deref() == Some(interface) => {
                     StepOutcome::Failed("Operation not permitted".to_string())
                 }
+                LeaveStep::StandbyResolver if self.standby_running => StepOutcome::Failed(
+                    "temps-dns-standby.service did not stop (it is deactivating)".to_string(),
+                ),
                 LeaveStep::Path(path) => remove_path(path),
                 _ => StepOutcome::Removed,
             }
@@ -1401,6 +1416,37 @@ mod tests {
                 "{printed}"
             );
         }
+    }
+
+    /// A standby resolver not confirmed stopped keeps its files: its
+    /// socket, lock and saved zone in `dns/` are never removed under it, and
+    /// nothing after it is tried.
+    #[test]
+    fn a_resolver_not_confirmed_stopped_keeps_its_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("dns")).expect("dns");
+        std::fs::write(dir.path().join("dns").join("zone.json"), "{}").expect("zone");
+        std::fs::write(dir.path().join("agent.json"), "{}").expect("config");
+        let steps = leave_plan(dir.path(), Ok(None), false);
+        let standby = steps
+            .iter()
+            .position(|step| *step == LeaveStep::StandbyResolver)
+            .expect("a standby step");
+        let mut host = FakeHost {
+            standby_running: true,
+            ..FakeHost::default()
+        };
+        let mut out = Vec::new();
+
+        let report = run_plan(&mut host, &steps, BARE_RETRY, &mut out);
+
+        assert_eq!(report.failed, 1);
+        assert_eq!(report.not_attempted, steps.len() - standby - 1);
+        assert!(dir.path().join("dns").join("zone.json").exists());
+        assert!(dir.path().join("agent.json").exists());
+        let printed = String::from_utf8(out).expect("utf-8");
+        assert!(printed.contains("it is deactivating"), "{printed}");
+        assert!(printed.contains("nothing else was removed"), "{printed}");
     }
 
     /// No agent may start from the config `leave` is removing: one that
