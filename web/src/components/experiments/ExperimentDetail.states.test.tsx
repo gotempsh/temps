@@ -153,3 +153,32 @@ test('a stop that did not finish offers a retry', () => {
   expect(html).toContain('A stop did not finish.')
   expect(html).toContain('Retry stop')
 })
+
+test('replaced rules say whether each environment had an override, and if it was on', () => {
+  const html = render(
+    <ExperimentView
+      project={project}
+      experiment={experiment({
+        status: 'stopped',
+        stop_source: 'safety_check',
+        stopped_at: '2026-12-03T10:00:00Z',
+        replaced_rules: [
+          { environment_id: 1, rules: [], value_json: null, enabled: true },
+          { environment_id: 2, rules: [], value_json: null, enabled: null },
+          {
+            environment_id: 3,
+            rules: [],
+            value_json: '"test"',
+            enabled: false,
+          },
+        ],
+      })}
+      results={results({ status: 'stopped' })}
+    />
+  )
+  expect(html).toContain('Replaced flag rules')
+  expect(html).toContain('Before')
+  expect(html).toContain('>On<')
+  expect(html).toContain('No override')
+  expect(html).toContain('Off, served default')
+})

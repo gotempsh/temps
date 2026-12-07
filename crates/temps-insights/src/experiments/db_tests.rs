@@ -1874,3 +1874,268 @@ async fn scalar_i32(db: &DatabaseConnection, sql: &str, value: i32) -> i32 {
     .try_get::<i32>("", "n")
     .expect("n")
 }
+
+/// Another environment of the project, with no flag override.
+async fn add_environment(db: &DatabaseConnection, project_id: i32, name: &str) -> i32 {
+    temps_entities::environments::ActiveModel {
+        project_id: Set(project_id),
+        name: Set(name.to_string()),
+        slug: Set(format!("p{project_id}-{name}")),
+        subdomain: Set(format!("p{project_id}-{name}.temps.localhost")),
+        host: Set("localhost".to_string()),
+        upstreams: Set(temps_entities::upstream_config::UpstreamList::default()),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("environment")
+    .id
+}
+
+#[tokio::test]
+async fn serving_the_control_covers_environments_that_serve_the_default() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db: Arc<DatabaseConnection> = test_db.connection_arc();
+    let real = Arc::new(FlagService::new(db.clone()));
+    let (project_id, experiment_id, service, split) =
+        running_experiment(&db, "stop-defaults", real.clone()).await;
+    let ruled = real.get(project_id, "checkout-button").await.unwrap().environments[0]
+        .environment_id;
+    // The default is the test variant, so an environment without an
+    // override, or with its override switched off, serves the test.
+    real.update(
+        project_id,
+        "checkout-button",
+        temps_flags::services::flag_service::UpdateFlag {
+            default_value: Some(serde_json::json!("test")),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("default");
+    let bare = add_environment(db.as_ref(), project_id, "staging").await;
+    let switched_off = add_environment(db.as_ref(), project_id, "preview").await;
+    real.set_environment_value(
+        project_id,
+        "checkout-button",
+        switched_off,
+        temps_flags::services::flag_service::SetEnvironmentValue {
+            value: Some(Some(serde_json::json!("test"))),
+            enabled: Some(false),
+        },
+    )
+    .await
+    .expect("disabled override");
+
+    let stopped = service
+        .end(
+            project_id,
+            experiment_id,
+            StopIntent {
+                outcome: ExperimentStatus::Stopped,
+                reason: Some("Error rate up".into()),
+                serve_control: true,
+                by: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .expect("stop");
+
+    let context = temps_flags::eval::EvalContext {
+        key: Some("visitor-1".into()),
+        ..Default::default()
+    };
+    for environment_id in [ruled, bare, switched_off] {
+        let served = real
+            .evaluate_for_console(project_id, "checkout-button", environment_id, &context)
+            .await
+            .expect("evaluate");
+        assert_eq!(
+            served.value,
+            serde_json::json!("control"),
+            "environment {environment_id} serves the control"
+        );
+    }
+    let mut replaced = stopped.replaced_rules.unwrap_or_default();
+    replaced.sort_by_key(|r| r.environment_id);
+    assert_eq!(
+        replaced,
+        vec![
+            ReplacedEnvironment {
+                environment_id: ruled,
+                rules: split,
+                value_json: None,
+                enabled: Some(true),
+            },
+            ReplacedEnvironment {
+                environment_id: bare,
+                rules: vec![],
+                value_json: None,
+                enabled: None,
+            },
+            ReplacedEnvironment {
+                environment_id: switched_off,
+                rules: vec![],
+                value_json: Some("\"test\"".into()),
+                enabled: Some(false),
+            },
+        ]
+    );
+}
+
+/// The flag service, but the first `set_environment_value` after `pause`
+/// is armed waits until `resume`: a stop paused past its claim.
+struct PausingFlags {
+    inner: Arc<FlagService>,
+    pause: std::sync::atomic::AtomicBool,
+    reached: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl super::flags::ExperimentFlags for PausingFlags {
+    async fn get(
+        &self,
+        project_id: i32,
+        key: &str,
+    ) -> Result<temps_flags::services::flag_service::FlagWithEnvironments, temps_flags::FlagError>
+    {
+        self.inner.get(project_id, key).await
+    }
+
+    async fn update(
+        &self,
+        project_id: i32,
+        key: &str,
+        request: temps_flags::services::flag_service::UpdateFlag,
+    ) -> Result<(), temps_flags::FlagError> {
+        super::flags::ExperimentFlags::update(self.inner.as_ref(), project_id, key, request).await
+    }
+
+    async fn set_rules(
+        &self,
+        project_id: i32,
+        key: &str,
+        environment_id: i32,
+        request: SetRules,
+    ) -> Result<(), temps_flags::FlagError> {
+        super::flags::ExperimentFlags::set_rules(
+            self.inner.as_ref(),
+            project_id,
+            key,
+            environment_id,
+            request,
+        )
+        .await
+    }
+
+    async fn set_environment_value(
+        &self,
+        project_id: i32,
+        key: &str,
+        environment_id: i32,
+        request: temps_flags::services::flag_service::SetEnvironmentValue,
+    ) -> Result<(), temps_flags::FlagError> {
+        if self.pause.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.reached.notify_one();
+            self.resume.notified().await;
+        }
+        super::flags::ExperimentFlags::set_environment_value(
+            self.inner.as_ref(),
+            project_id,
+            key,
+            environment_id,
+            request,
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+async fn a_stop_that_lost_its_claim_changes_nothing_more() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db: Arc<DatabaseConnection> = test_db.connection_arc();
+    let real = Arc::new(FlagService::new(db.clone()));
+    let pausing = Arc::new(PausingFlags {
+        inner: real.clone(),
+        pause: std::sync::atomic::AtomicBool::new(false),
+        reached: tokio::sync::Notify::new(),
+        resume: tokio::sync::Notify::new(),
+    });
+    let (project_id, experiment_id, service, _split) =
+        running_experiment(&db, "stop-takeover", pausing.clone()).await;
+    let now = Utc::now();
+    let intent = |reason: &str| StopIntent {
+        outcome: ExperimentStatus::Stopped,
+        reason: Some(reason.into()),
+        serve_control: true,
+        by: None,
+    };
+
+    // The first stop claims the experiment, then stalls past its claim.
+    pausing
+        .pause
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let first = {
+        let service = service.clone();
+        let intent = intent("First");
+        tokio::spawn(async move {
+            service
+                .end(
+                    project_id,
+                    experiment_id,
+                    intent,
+                    now - Duration::seconds(super::service::STOP_CLAIM_SECS + 60),
+                )
+                .await
+        })
+    };
+    pausing.reached.notified().await;
+
+    // A second stop takes the expired claim over and finishes.
+    let second = service
+        .end(project_id, experiment_id, intent("Second"), now)
+        .await
+        .expect("the takeover finishes the stop");
+    assert_eq!(second.status, ExperimentStatus::Stopped);
+    // Newer work on the flag after the stop: another experiment raised its
+    // rate.
+    super::flags::ExperimentFlags::update(
+        real.as_ref(),
+        project_id,
+        "checkout-button",
+        temps_flags::services::flag_service::UpdateFlag {
+            exposure_sample_rate: Some(0.7),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("raise");
+
+    // The first stop wakes up and finds it no longer holds the claim.
+    pausing.resume.notify_one();
+    let error = first
+        .await
+        .expect("join")
+        .expect_err("the first stop lost its claim");
+    assert!(
+        matches!(error, crate::error::InsightsError::Conflict { .. }),
+        "{error}"
+    );
+    let flag = real.get(project_id, "checkout-button").await.unwrap();
+    assert_eq!(
+        flag.flag.exposure_sample_rate, 0.7,
+        "the newer rate is not restored over"
+    );
+    let after = service.get(project_id, experiment_id).await.unwrap();
+    assert_eq!(after.status, ExperimentStatus::Stopped);
+    // The takeover resumed the stop as the first request started it.
+    assert_eq!(after.stop_reason.as_deref(), Some("First"));
+}

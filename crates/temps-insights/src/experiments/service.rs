@@ -13,13 +13,13 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, SubsecRound, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait,
     PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use temps_analytics_funnels::goals::{AnalyticsGoalError, AnalyticsGoalService};
-use temps_entities::{experiments, feature_flags, funnels};
+use temps_entities::{environments, experiments, feature_flags, funnels};
 use temps_flags::services::flag_service::{
     parse_rules, parse_variants, SetEnvironmentValue, SetRules, UpdateFlag,
 };
@@ -41,6 +41,45 @@ const MAX_TEXT_LEN: usize = 2_000;
 /// How long a stop holds its claim before another may take it over, for a
 /// process that died mid-stop.
 pub(super) const STOP_CLAIM_SECS: i64 = 300;
+
+/// A stop's hold on its experiment: the `stop_claimed_at` it last wrote.
+/// Every write the stop makes is conditional on that value still being
+/// there, and the stop renews it before each flag change, so a stop whose
+/// claim expired and was taken over by another stop finds out and stops
+/// instead of overwriting the newer stop's work.
+#[derive(Debug, Clone, Copy)]
+struct StopClaim {
+    /// The value in `stop_claimed_at`, at the database's microsecond
+    /// precision so it compares equal.
+    at: DateTime<Utc>,
+    /// The caller's `now` when it claimed, and when that was by the
+    /// monotonic clock: a renewal moves the claim forward by the time
+    /// spent, on the caller's clock.
+    claimed: DateTime<Utc>,
+    started: std::time::Instant,
+}
+
+impl StopClaim {
+    fn new(now: DateTime<Utc>) -> Self {
+        let at = now.trunc_subsecs(6);
+        Self {
+            at,
+            claimed: at,
+            started: std::time::Instant::now(),
+        }
+    }
+
+    /// The value a renewal writes: later than the current one.
+    fn next(&self) -> DateTime<Utc> {
+        let elapsed = Duration::from_std(self.started.elapsed()).unwrap_or_else(|_| Duration::zero());
+        let next = (self.claimed + elapsed).trunc_subsecs(6);
+        if next > self.at {
+            next
+        } else {
+            self.at + Duration::microseconds(1)
+        }
+    }
+}
 
 /// What a stop sets out to do, recorded when it claims the experiment.
 /// How a stop ends an experiment.
@@ -105,6 +144,18 @@ pub struct Definition {
     pub secondary_goal_ids: Vec<i32>,
     pub exposure_sample_rate: f64,
     pub planned_days: i32,
+}
+
+/// A stop that no longer holds its claim: it was paused past
+/// [`STOP_CLAIM_SECS`] and another stop took the experiment over.
+fn lost_claim(project_id: i32, experiment_id: i32) -> InsightsError {
+    InsightsError::Conflict {
+        project_id,
+        message: format!(
+            "the stop of experiment {experiment_id} lost its claim to another stop, or the \
+             experiment changed while it was being stopped; this stop made no further change"
+        ),
+    }
 }
 
 /// Map a flag error onto this crate's, keeping its message.
@@ -759,6 +810,7 @@ impl ExperimentService {
         project_id: i32,
         model: &experiments::Model,
         flag_key: &str,
+        claim: &mut StopClaim,
     ) -> Result<(), InsightsError> {
         let flag = self
             .flags
@@ -777,42 +829,106 @@ impl ExperimentService {
                     ),
                 )
             })?;
-        for environment in &flag.environments {
+        for environment_id in self.project_environments(project_id).await? {
+            let row = flag
+                .environments
+                .iter()
+                .find(|e| e.environment_id == environment_id);
+            // An environment without an override, or with its switch off,
+            // serves the flag's default. It already serves the control when
+            // that is the default; otherwise it gets an override that is on.
+            let serves_default = row.is_none_or(|e| !e.enabled);
+            if serves_default && flag.flag.default_value == control.value {
+                continue;
+            }
+            self.renew_claim(project_id, model.id, claim).await?;
             self.record_original(
                 project_id,
                 model.id,
+                claim,
                 &ReplacedEnvironment {
-                    environment_id: environment.environment_id,
-                    rules: parse_rules(environment).unwrap_or_default(),
-                    value_json: environment.value.as_ref().map(|v| v.to_string()),
+                    environment_id,
+                    rules: row.and_then(parse_rules).unwrap_or_default(),
+                    value_json: row.and_then(|e| e.value.as_ref()).map(|v| v.to_string()),
+                    enabled: row.map(|e| e.enabled),
                 },
             )
             .await?;
-            self.flags
-                .set_rules(
-                    project_id,
-                    flag_key,
-                    environment.environment_id,
-                    SetRules {
-                        rules: Vec::new(),
-                        expected_updated_at: Some(environment.updated_at),
-                    },
-                )
-                .await
-                .map_err(|e| flag_error(project_id, e))?;
+            if let Some(row) = row {
+                self.flags
+                    .set_rules(
+                        project_id,
+                        flag_key,
+                        environment_id,
+                        SetRules {
+                            rules: Vec::new(),
+                            expected_updated_at: Some(row.updated_at),
+                        },
+                    )
+                    .await
+                    .map_err(|e| flag_error(project_id, e))?;
+            }
             self.flags
                 .set_environment_value(
                     project_id,
                     flag_key,
-                    environment.environment_id,
+                    environment_id,
                     SetEnvironmentValue {
                         value: Some(Some(control.value.clone())),
-                        enabled: None,
+                        enabled: Some(true),
                     },
                 )
                 .await
                 .map_err(|e| flag_error(project_id, e))?;
         }
+        Ok(())
+    }
+
+    /// The project's environments, oldest first.
+    async fn project_environments(&self, project_id: i32) -> Result<Vec<i32>, InsightsError> {
+        environments::Entity::find()
+            .select_only()
+            .column(environments::Column::Id)
+            .filter(environments::Column::ProjectId.eq(project_id))
+            .filter(environments::Column::DeletedAt.is_null())
+            .order_by_asc(environments::Column::Id)
+            .into_tuple::<i32>()
+            .all(self.db.as_ref())
+            .await
+            .map_err(InsightsError::db(project_id, "list the project's environments"))
+    }
+
+    /// Move the claim forward, or fail when another stop has taken it over.
+    async fn renew_claim(
+        &self,
+        project_id: i32,
+        experiment_id: i32,
+        claim: &mut StopClaim,
+    ) -> Result<(), InsightsError> {
+        let next = claim.next();
+        let mut b = Binds::default();
+        let sql = format!(
+            "UPDATE experiments SET stop_claimed_at = {next} \
+             WHERE id = {id} AND project_id = {p} AND status = 'stopping' \
+               AND stop_claimed_at = {held}",
+            next = b.push(next),
+            id = b.push(experiment_id),
+            p = b.push(project_id),
+            held = b.push(claim.at),
+        );
+        let renewed = self
+            .db
+            .execute(statement(sql, b))
+            .await
+            .map_err(InsightsError::db(
+                project_id,
+                format!("renew the stop claim on experiment {experiment_id}"),
+            ))?
+            .rows_affected();
+        if renewed == 0 {
+            return Err(lost_claim(project_id, experiment_id));
+        }
+        claim.at = next;
         Ok(())
     }
 
@@ -822,6 +938,7 @@ impl ExperimentService {
         &self,
         project_id: i32,
         experiment_id: i32,
+        claim: &StopClaim,
         original: &ReplacedEnvironment,
     ) -> Result<(), InsightsError> {
         let value = serde_json::to_value(original).map_err(|e| {
@@ -831,11 +948,12 @@ impl ExperimentService {
         let sql = format!(
             "UPDATE experiments \
              SET replaced_rules = COALESCE(replaced_rules, '[]'::jsonb) || jsonb_build_array({value}::jsonb) \
-             WHERE id = {id} AND status = 'stopping' AND NOT EXISTS ( \
+             WHERE id = {id} AND status = 'stopping' AND stop_claimed_at = {held} AND NOT EXISTS ( \
                  SELECT 1 FROM jsonb_array_elements(COALESCE(replaced_rules, '[]'::jsonb)) r \
                  WHERE (r ->> 'environment_id')::int = {environment})",
             value = b.push(value),
             id = b.push(experiment_id),
+            held = b.push(claim.at),
             environment = b.push(original.environment_id),
         );
         self.db
@@ -861,10 +979,11 @@ impl ExperimentService {
         experiment_id: i32,
         intent: &StopIntent,
         now: DateTime<Utc>,
-    ) -> Result<(), InsightsError> {
+    ) -> Result<StopClaim, InsightsError> {
+        let claim = StopClaim::new(now);
         let mut b = Binds::default();
         let sql = format!(
-            "UPDATE experiments SET status = 'stopping', stop_claimed_at = {now}, \
+            "UPDATE experiments SET status = 'stopping', stop_claimed_at = {claimed}, \
                  stop_outcome = {outcome}, stop_reason = {reason}, \
                  stop_serve_control = stop_serve_control OR {serve}, \
                  stop_source = COALESCE({source}::text, stop_source), \
@@ -872,6 +991,7 @@ impl ExperimentService {
                  updated_at = {now} \
              WHERE id = {id} AND project_id = {p} AND (status = 'running' OR ( \
                  status = 'stopping' AND (stop_claimed_at IS NULL OR stop_claimed_at < {stale})))",
+            claimed = b.push(claim.at),
             now = b.push(now),
             outcome = b.push(intent.outcome.as_str()),
             reason = b.push(intent.reason.clone()),
@@ -899,15 +1019,17 @@ impl ExperimentService {
                 ),
             });
         }
-        Ok(())
+        Ok(claim)
     }
 
     /// Let the next stop resume a stop that failed.
-    async fn release_stop(&self, project_id: i32, experiment_id: i32) {
+    async fn release_stop(&self, project_id: i32, experiment_id: i32, claim: &StopClaim) {
         let mut b = Binds::default();
         let sql = format!(
-            "UPDATE experiments SET stop_claimed_at = NULL WHERE id = {} AND status = 'stopping'",
-            b.push(experiment_id)
+            "UPDATE experiments SET stop_claimed_at = NULL \
+             WHERE id = {} AND status = 'stopping' AND stop_claimed_at = {}",
+            b.push(experiment_id),
+            b.push(claim.at)
         );
         if let Err(e) = self.db.execute(statement(sql, b)).await {
             warn!(
@@ -933,25 +1055,31 @@ impl ExperimentService {
         reason: Option<String>,
         serve_control: bool,
         now: DateTime<Utc>,
+        claim: &mut StopClaim,
     ) -> Result<(), InsightsError> {
         // A stop that already began serving the control finishes doing so,
         // so no environment is left half switched.
         if serve_control || !replaced(model).is_empty() {
-            self.serve_control(project_id, model, flag_key).await?;
+            self.serve_control(project_id, model, flag_key, claim).await?;
         }
         // A failed restore keeps the experiment `stopping`, so the stop is
-        // retried instead of leaving the raised rate on for good.
+        // retried instead of leaving the raised rate on for good. A stop
+        // that lost its claim never restores: the stop that took it over
+        // does, and a newer experiment may have raised the rate since.
+        self.renew_claim(project_id, model.id, claim).await?;
         self.restore_rate(project_id, model, flag_key).await?;
         let mut b = Binds::default();
         let sql = format!(
             "UPDATE experiments SET status = {status}, stopped_at = {now}, stop_reason = {reason}, \
                  stop_claimed_at = NULL, updated_at = {now} \
-             WHERE id = {id} AND project_id = {p} AND status = 'stopping'",
+             WHERE id = {id} AND project_id = {p} AND status = 'stopping' \
+               AND stop_claimed_at = {held}",
             status = b.push(outcome.as_str()),
             now = b.push(now),
             reason = b.push(reason),
             id = b.push(model.id),
             p = b.push(project_id),
+            held = b.push(claim.at),
         );
         let result = self
             .db
@@ -962,10 +1090,7 @@ impl ExperimentService {
                 format!("end experiment {}", model.id),
             ))?;
         if result.rows_affected() == 0 {
-            return Err(InsightsError::Conflict {
-                project_id,
-                message: format!("experiment {} changed while it was being stopped", model.id),
-            });
+            return Err(lost_claim(project_id, model.id));
         }
         Ok(())
     }
@@ -1072,7 +1197,8 @@ impl ExperimentService {
             serve_control,
             by,
         };
-        self.claim_stop(project_id, experiment_id, &intent, now)
+        let mut claim = self
+            .claim_stop(project_id, experiment_id, &intent, now)
             .await?;
         let finished = self
             .finish_stop(
@@ -1083,10 +1209,11 @@ impl ExperimentService {
                 reason,
                 serve_control,
                 now,
+                &mut claim,
             )
             .await;
         if finished.is_err() {
-            self.release_stop(project_id, experiment_id).await;
+            self.release_stop(project_id, experiment_id, &claim).await;
         }
         finished?;
         self.refresh_running().await;

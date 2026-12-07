@@ -42,6 +42,13 @@ import {
   stopLine,
 } from './experiment-data'
 
+/** What an environment's override was before the stop replaced it. */
+function overrideBefore(enabled: boolean | null | undefined): string {
+  if (enabled === true) return 'On'
+  if (enabled === false) return 'Off, served default'
+  return 'No override'
+}
+
 function ReplacedRules({
   project,
   experiment,
@@ -69,6 +76,11 @@ function ReplacedRules({
       key: 'env',
       header: 'Environment',
       render: (r) => nameOf(r.environment_id),
+    },
+    {
+      key: 'before',
+      header: 'Before',
+      render: (r) => overrideBefore(r.enabled),
     },
     {
       key: 'rules',

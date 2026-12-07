@@ -155,6 +155,10 @@ pub struct ReplacedEnvironment {
     /// The environment's value override before, as JSON text; `None` when
     /// it inherited the flag's default.
     pub value_json: Option<String>,
+    /// Whether the environment's override was switched on; `None` when the
+    /// environment had no override row and served the flag's default.
+    #[serde(default)]
+    pub enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
