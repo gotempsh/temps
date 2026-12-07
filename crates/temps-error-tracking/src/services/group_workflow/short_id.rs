@@ -237,7 +237,7 @@ impl GroupWorkflowService {
             .query_all(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 "UPDATE error_groups g SET status = 'resolved', updated_at = NOW(), \
-                   ignore_until = NULL, ignore_until_event_count = NULL, \
+                   status_changed_at = NOW(), ignore_until = NULL, ignore_until_event_count = NULL, \
                    ignore_until_user_count = NULL, ignore_user_count = 0, ignore_forever = FALSE, \
                    resolved_in_next_release = FALSE, resolved_in_release_after_id = NULL, \
                    resolved_in_release = refs.sha \

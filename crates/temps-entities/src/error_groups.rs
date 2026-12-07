@@ -87,8 +87,11 @@ pub struct Model {
     /// field out.
     pub short_id_number: Option<i32>,
 
-    /// When a person last changed the status. Auto-resolve leaves the group
-    /// alone for its window after this; automatic changes never set it.
+    /// When the status was last changed: by a person, a commit that fixes
+    /// the group, or auto-resolve. Auto-resolve leaves an unresolved group
+    /// alone for its window after this. A new event that reopens a group
+    /// does not set it (its `last_seen` guards the window instead); `None`
+    /// means no such change since the column was added.
     pub status_changed_at: Option<DBDateTime>,
 
     // Relations

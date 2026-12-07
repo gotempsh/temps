@@ -8,9 +8,10 @@
 //! The setting is `error_project_settings.auto_resolve_after_hours`, off
 //! (`NULL`) by default. A background pass ([`GroupWorkflowService::run_auto_resolve`])
 //! resolves, per opted-in project, unresolved groups whose `last_seen` is
-//! older than the window, in batches of [`AUTO_RESOLVE_BATCH`]. It skips a
-//! group someone changed the status of by hand within the window (a person
-//! reopened it, so it stays open until the window passes again; read from
+//! older than the window, in batches of [`AUTO_RESOLVE_BATCH`], and stamps
+//! `error_groups.status_changed_at` like any other status change. It skips a
+//! group whose status was changed within the window (a person reopened it,
+//! so it stays open until the window passes again; read from
 //! `error_groups.status_changed_at`, set with the status), merged
 //! groups, and anything that is not an error or performance issue. Each
 //! resolved group gets an `auto_resolved` activity entry. A new event
@@ -211,7 +212,7 @@ impl GroupWorkflowService {
                     format!(
                         "WITH resolved AS ( \
                            UPDATE error_groups SET status = 'resolved', updated_at = NOW(), \
-                             resolved_in_next_release = FALSE, resolved_in_release_after_id = NULL, \
+                             status_changed_at = NOW(), resolved_in_next_release = FALSE, resolved_in_release_after_id = NULL, \
                              resolved_in_release = NULL \
                            WHERE id IN (SELECT g.id FROM error_groups g WHERE {ELIGIBLE} \
                                         ORDER BY g.last_seen LIMIT $3 FOR UPDATE SKIP LOCKED) \

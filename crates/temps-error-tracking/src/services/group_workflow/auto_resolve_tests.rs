@@ -10,7 +10,7 @@ use super::tests::{create_group, create_project, status_of, GroupSpec};
 use super::*;
 use crate::services::error_tracking_service::ErrorTrackingService;
 use crate::services::types::CreateErrorEventData;
-use sea_orm::Statement;
+use sea_orm::{EntityTrait, Statement};
 use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
 
 macro_rules! test_db {
@@ -99,6 +99,27 @@ async fn only_groups_idle_past_the_window_of_an_opted_in_project_are_resolved() 
     assert_eq!(run.projects, 1);
     assert_eq!(run.resolved, vec![(project, idle)]);
     assert_eq!(status_of(db.as_ref(), idle).await, "resolved");
+    let changed_at = temps_entities::error_groups::Entity::find_by_id(idle)
+        .one(db.as_ref())
+        .await
+        .expect("load")
+        .expect("exists")
+        .status_changed_at
+        .expect("auto-resolve stamps when the status changed");
+    assert!(
+        (chrono::Utc::now() - changed_at).num_seconds().abs() < 60,
+        "{changed_at}"
+    );
+    assert_eq!(
+        temps_entities::error_groups::Entity::find_by_id(recent)
+            .one(db.as_ref())
+            .await
+            .expect("load")
+            .expect("exists")
+            .status_changed_at,
+        None,
+        "a group left alone keeps its stamp"
+    );
     assert_eq!(
         status_of(db.as_ref(), recent).await,
         "unresolved",

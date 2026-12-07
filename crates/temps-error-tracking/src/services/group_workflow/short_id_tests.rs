@@ -171,6 +171,11 @@ async fn a_push_to_the_main_branch_resolves_the_named_groups_in_the_commits_rele
     );
     let first_model = group(db.as_ref(), first).await;
     assert_eq!(first_model.status, "resolved");
+    assert!(
+        first_model.status_changed_at.is_some(),
+        "resolving by commit stamps when the status changed"
+    );
+    assert_eq!(group(db.as_ref(), second).await.status_changed_at, None);
     assert_eq!(first_model.resolved_in_release.as_deref(), Some("aaa111"));
     assert!(!first_model.resolved_in_next_release);
     let ignored_model = group(db.as_ref(), ignored).await;
