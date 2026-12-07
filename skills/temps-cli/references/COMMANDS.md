@@ -9792,7 +9792,8 @@ List error groups for a project
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <id>` | Project ID | - | Yes |
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--project-id <slug-or-id>` | Same as --project | - | No |
 | `--status <status>` | Filter by status (unresolved, resolved, ignored) | - | No |
 | `--page <page>` | Page number | - | No |
 | `--page-size <size>` | Page size | - | No |
@@ -9815,7 +9816,8 @@ Assign an error group to a user or team, or unassign it
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <id>` | Project ID | - | Yes |
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--project-id <slug-or-id>` | Same as --project | - | No |
 | `--group-id <id>` | Error group ID | - | Yes |
 | `--user-id <id>` | Assign to this user | - | No |
 | `--team-id <id>` | Assign to this team | - | No |
@@ -9833,7 +9835,8 @@ Show error group details
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <id>` | Project ID | - | Yes |
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--project-id <slug-or-id>` | Same as --project | - | No |
 | `--group-id <id>` | Error group ID | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
@@ -9845,7 +9848,8 @@ Update error group status
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <id>` | Project ID | - | Yes |
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--project-id <slug-or-id>` | Same as --project | - | No |
 | `--group-id <id>` | Error group ID | - | Yes |
 | `--status <status>` | New status (unresolved, resolved, ignored) | - | Yes |
 | `--assigned-to <email>` | Assign to the user with this email ("" unassigns); see also errors assign | - | No |
@@ -9866,7 +9870,8 @@ Resolve, reopen or ignore many error groups in one request
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <id>` | Project ID | - | Yes |
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--project-id <slug-or-id>` | Same as --project | - | No |
 | `--action <action>` | Transition to apply (resolve, unresolve, ignore) | - | Yes |
 | `--group-ids <ids>` | Comma-separated group IDs (at most 1000) | - | No |
 | `--status <status>` | Select every group in this status instead of listing IDs | - | No |
@@ -9892,7 +9897,8 @@ Merge other error groups into one surviving group
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <id>` | Project ID | - | Yes |
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--project-id <slug-or-id>` | Same as --project | - | No |
 | `--group-id <id>` | Surviving error group ID | - | Yes |
 | `--source-group-ids <ids>` | Comma-separated group IDs to merge in (at most 50) | - | Yes |
 | `--json` | Output in JSON format | - | No |
@@ -9905,7 +9911,8 @@ Take an error group back out of the merge it is part of
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <id>` | Project ID | - | Yes |
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--project-id <slug-or-id>` | Same as --project | - | No |
 | `--group-id <id>` | Merged-away error group ID | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
@@ -9917,7 +9924,8 @@ Split fingerprints out of an error group into a new one
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <id>` | Project ID | - | Yes |
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--project-id <slug-or-id>` | Same as --project | - | No |
 | `--group-id <id>` | Error group ID | - | Yes |
 | `--fingerprints <hashes>` | Comma-separated fingerprint hashes to move out | - | Yes |
 | `--title <title>` | Title for the new group | - | No |
@@ -9931,7 +9939,8 @@ List the fingerprints routing to an error group
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <id>` | Project ID | - | Yes |
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--project-id <slug-or-id>` | Same as --project | - | No |
 | `--group-id <id>` | Error group ID | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
@@ -10353,7 +10362,8 @@ List events in an error group
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <id>` | Project ID | - | Yes |
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--project-id <slug-or-id>` | Same as --project | - | No |
 | `--group-id <id>` | Error group ID | - | Yes |
 | `--page <page>` | Page number | - | No |
 | `--page-size <size>` | Page size | - | No |
@@ -10371,7 +10381,8 @@ Show a specific error event, by its stored ID or the ID the SDK returned
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <id>` | Project ID | - | Yes |
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--project-id <slug-or-id>` | Same as --project | - | No |
 | `--group-id <id>` | Error group ID (needed with a stored event ID) | - | No |
 | `--event-id <id>` | Stored event ID, or the 32-hex-digit event ID the SDK returned | - | Yes |
 | `--json` | Output in JSON format | - | No |
@@ -10384,7 +10395,8 @@ Get error statistics for a project
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <id>` | Project ID | - | Yes |
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--project-id <slug-or-id>` | Same as --project | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `errors timeline`
@@ -10395,7 +10407,8 @@ Get error time series data
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <id>` | Project ID | - | Yes |
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--project-id <slug-or-id>` | Same as --project | - | No |
 | `--days <days>` | Number of days to show | `7` | No |
 | `--bucket <bucket>` | Time bucket size (e.g., "1h", "15m", "1d") | `1h` | No |
 | `--environment-id <id>` | Filter chart data to a specific environment ID | - | No |
@@ -10409,7 +10422,8 @@ Get error dashboard statistics
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <id>` | Project ID | - | Yes |
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--project-id <slug-or-id>` | Same as --project | - | No |
 | `--days <days>` | Number of days to show | `7` | No |
 | `--compare` | Compare to previous period | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -10434,7 +10448,8 @@ Upload a source map file for a release
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <id>` | Project ID | - | Yes |
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--project-id <slug-or-id>` | Same as --project | - | No |
 | `--release <version>` | Release version (e.g. commit SHA) | - | Yes |
 | `--file <path>` | Path to the .map file | - | Yes |
 | `--file-path <urlpath>` | URL path in stack traces (e.g. ~/assets/main.js) | - | No |
@@ -10448,7 +10463,8 @@ List source maps for a release
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <id>` | Project ID | - | Yes |
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--project-id <slug-or-id>` | Same as --project | - | No |
 | `--release <version>` | Release version | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
@@ -10460,7 +10476,8 @@ List all releases that have source maps
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <id>` | Project ID | - | Yes |
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--project-id <slug-or-id>` | Same as --project | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `errors sourcemaps delete`
@@ -10473,7 +10490,8 @@ Delete all source maps for a release
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <id>` | Project ID | - | Yes |
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--project-id <slug-or-id>` | Same as --project | - | No |
 | `--release <version>` | Release version | - | Yes |
 
 #### `errors sourcemaps delete-one`
@@ -10486,7 +10504,8 @@ Delete a specific source map by ID
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <id>` | Project ID | - | Yes |
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--project-id <slug-or-id>` | Same as --project | - | No |
 | `--source-map-id <id>` | Source map ID | - | Yes |
 
 ### `errors source-files` (alias: `sf`)
@@ -10507,7 +10526,8 @@ Upload source file(s) for a release (single --file or a --dir tree)
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <id>` | Project ID | - | Yes |
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--project-id <slug-or-id>` | Same as --project | - | No |
 | `--release <version>` | Release version (must match the app's SENTRY_RELEASE, e.g. the deployed commit SHA) | - | Yes |
 | `--file <path>` | Path to a single source file | - | No |
 | `--file-path <path>` | Path as it appears in stack frames (e.g. internal/gateway/main.go); defaults to the file name | - | No |
@@ -10522,7 +10542,8 @@ List uploaded source files for a release
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <id>` | Project ID | - | Yes |
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--project-id <slug-or-id>` | Same as --project | - | No |
 | `--release <version>` | Release version | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
@@ -10536,7 +10557,8 @@ Delete all source files for a release
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
-| `--project-id <id>` | Project ID | - | Yes |
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--project-id <slug-or-id>` | Same as --project | - | No |
 | `--release <version>` | Release version | - | Yes |
 
 ### `errors list-global-groups`
@@ -11284,7 +11306,7 @@ Dsn forwarding commands
 **Subcommands:**
 
 - `get` - Show where a DSN's events are also forwarded, and how forwarding is doing
-- `set` - Also forward a DSN's events to another Sentry DSN; omit --forward-dsn to stop
+- `set` - Also forward a DSN's events to another Sentry DSN, read from --forward-dsn-file or --forward-dsn-stdin; pass neither to stop forwarding
 
 #### `errors dsn-forwarding get`
 
@@ -11301,7 +11323,7 @@ Show where a DSN's events are also forwarded, and how forwarding is doing
 
 #### `errors dsn-forwarding set`
 
-Also forward a DSN's events to another Sentry DSN; omit --forward-dsn to stop
+Also forward a DSN's events to another Sentry DSN, read from --forward-dsn-file or --forward-dsn-stdin; pass neither to stop forwarding
 
 **Usage:** `errors dsn-forwarding set <dsn-id> [options]`
 
