@@ -84,7 +84,10 @@ fn valid_release(version: &str) -> bool {
 /// Insert a release unless it is known. `released_at` is the creation time of
 /// the first deployment of the project with this commit SHA, else now; the
 /// event's own deployment is only a link, never an order, because a DSN can
-/// outlive the deployment it was issued for.
+/// outlive the deployment it was issued for. A known release first seen
+/// before any deployment carried it takes that deployment's time once one
+/// does (the trigger sets `ordered_by_deployment` on the attempted row), so
+/// a release named before it shipped is not ordered before older deploys.
 pub(crate) async fn register_release<C: ConnectionTrait>(
     db: &C,
     project_id: i32,
@@ -101,7 +104,10 @@ pub(crate) async fn register_release<C: ConnectionTrait>(
              SELECT id, created_at FROM deployments \
              WHERE project_id = $1 AND commit_sha = $2 \
              ORDER BY created_at, id LIMIT 1) d ON TRUE \
-         ON CONFLICT (project_id, version) DO NOTHING",
+         ON CONFLICT (project_id, version) DO UPDATE SET \
+             released_at = EXCLUDED.released_at, deployment_id = EXCLUDED.deployment_id, \
+             ordered_by_deployment = TRUE \
+         WHERE EXCLUDED.ordered_by_deployment AND NOT error_releases.ordered_by_deployment",
         [project_id.into(), version.into(), deployment_id.into()],
     ))
     .await?;
@@ -126,8 +132,43 @@ pub(crate) async fn register_releases<C: ConnectionTrait>(
              SELECT id, created_at FROM deployments \
              WHERE project_id = $1 AND commit_sha = v.version \
              ORDER BY created_at, id LIMIT 1) d ON TRUE \
-         ON CONFLICT (project_id, version) DO NOTHING",
+         ON CONFLICT (project_id, version) DO UPDATE SET \
+             released_at = EXCLUDED.released_at, deployment_id = EXCLUDED.deployment_id, \
+             ordered_by_deployment = TRUE \
+         WHERE EXCLUDED.ordered_by_deployment AND NOT error_releases.ordered_by_deployment",
         [project_id.into(), versions.to_vec().into()],
+    ))
+    .await?;
+    Ok(())
+}
+
+/// Give the releases an event into a resolved group is compared with the
+/// time of the first deployment that carried them, when they were first seen
+/// before any did: the fix release the group was resolved in or after, and
+/// the event's own release. Without this, a release named in "resolve in
+/// release B" before B shipped keeps the time it was named, and an event from
+/// a deployment made between the naming and B's deployment looks newer than B
+/// and reopens the group. Only rows not yet ordered by a deployment are
+/// touched, so once a release is ordered this matches nothing.
+pub(crate) async fn adopt_deployment_order<C: ConnectionTrait>(
+    tx: &C,
+    group_id: i32,
+    release: Option<&str>,
+) -> Result<(), ErrorTrackingError> {
+    tx.execute(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE error_releases f SET (released_at, deployment_id, ordered_by_deployment) = ( \
+             SELECT d.created_at, d.id, TRUE FROM deployments d \
+             WHERE d.project_id = f.project_id AND d.commit_sha = f.version \
+             ORDER BY d.created_at, d.id LIMIT 1) \
+         FROM error_groups g \
+         WHERE g.id = $1 AND g.status = 'resolved' AND f.project_id = g.project_id \
+           AND (f.version = g.resolved_in_release OR f.id = g.resolved_in_release_after_id \
+                OR f.version = $2) \
+           AND NOT f.ordered_by_deployment \
+           AND EXISTS (SELECT 1 FROM deployments d \
+                       WHERE d.project_id = f.project_id AND d.commit_sha = f.version)",
+        [group_id.into(), release.map(str::trim).into()],
     ))
     .await?;
     Ok(())
@@ -159,7 +200,10 @@ pub(crate) async fn current_release<C: ConnectionTrait>(
                  AND ready_at IS NOT NULL \
                ORDER BY created_at DESC, id DESC LIMIT $2) d \
          ORDER BY d.commit_sha, d.created_at, d.id \
-         ON CONFLICT (project_id, version) DO NOTHING",
+         ON CONFLICT (project_id, version) DO UPDATE SET \
+             released_at = EXCLUDED.released_at, deployment_id = EXCLUDED.deployment_id, \
+             ordered_by_deployment = TRUE \
+         WHERE EXCLUDED.ordered_by_deployment AND NOT error_releases.ordered_by_deployment",
         [project_id.into(), DEPLOYMENTS_SYNCED_ON_RESOLVE.into()],
     ))
     .await?;

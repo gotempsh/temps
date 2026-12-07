@@ -80,6 +80,13 @@ pub(crate) async fn count_event_in_group<C: ConnectionTrait>(
         }
     }
 
+    if previous_status == "resolved" {
+        // Before comparing: a release named before it shipped takes its
+        // deployment's time, so the comparison below sees the real order.
+        super::next_release::adopt_deployment_order(tx, group_id, event.release_version.as_deref())
+            .await?;
+    }
+
     let status: String = tx
         .query_one(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,

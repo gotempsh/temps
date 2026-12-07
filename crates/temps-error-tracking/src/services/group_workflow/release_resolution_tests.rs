@@ -378,3 +378,71 @@ async fn deployment_time_orders_commit_releases_whatever_order_they_were_seen_in
     )
     .await;
 }
+
+#[tokio::test]
+async fn a_release_named_before_it_shipped_is_ordered_by_its_deployment() {
+    let test_db = test_db!("named before deployed");
+    let db = test_db.connection_arc();
+    let project = create_project(db.as_ref()).await;
+    let ingestion = ErrorIngestionService::new(db.clone());
+    let id = ingestion
+        .process_error_event(event(project, None))
+        .await
+        .expect("ingest");
+    // The fix is named while its commit has not shipped yet.
+    resolve(
+        &db,
+        project,
+        id,
+        ReleaseResolution::InRelease("bbb222".into()),
+    )
+    .await
+    .expect("resolve in the upcoming commit");
+    // Then another commit is deployed, and the fix after it.
+    create_deployment(db.as_ref(), project, "aaa111", -60).await;
+    create_deployment(db.as_ref(), project, "bbb222", -120).await;
+
+    // Events from the deployment before the fix do not reopen it; the fix does.
+    expect_after_each(
+        &ingestion,
+        db.as_ref(),
+        project,
+        id,
+        &[
+            (Some("aaa111"), "resolved"),
+            (Some("aaa111"), "resolved"),
+            (Some("bbb222"), "unresolved"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn registering_a_release_again_after_its_deployment_takes_the_deployment_time() {
+    let test_db = test_db!("register after deployment");
+    let db = test_db.connection_arc();
+    let project = create_project(db.as_ref()).await;
+    super::next_release::register_release(db.as_ref(), project, "ccc333", None)
+        .await
+        .expect("register before deployment");
+    create_deployment(db.as_ref(), project, "ccc333", -300).await;
+    super::next_release::register_release(db.as_ref(), project, "ccc333", None)
+        .await
+        .expect("register again");
+    let row = db
+        .query_one(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT r.ordered_by_deployment, r.released_at = d.created_at AS deployment_time \
+             FROM error_releases r JOIN deployments d \
+               ON d.project_id = r.project_id AND d.commit_sha = r.version \
+             WHERE r.project_id = $1 AND r.version = 'ccc333'",
+            [project.into()],
+        ))
+        .await
+        .expect("read release")
+        .expect("release exists");
+    assert!(row
+        .try_get::<bool>("", "ordered_by_deployment")
+        .expect("column"));
+    assert!(row.try_get::<bool>("", "deployment_time").expect("column"));
+}
