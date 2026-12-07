@@ -10655,7 +10655,7 @@ export type CreateS3SourceRequest = {
      * one, `use_tls` decides it (plain `http://` when that is unset too).
      * With `backing_service_id` and no endpoint, the address the control
      * plane reaches the managed service at is used; backups that run in a
-     * container on another host reach it by its internal name instead.
+     * container reach it by its internal name instead, unless both run on the control plane.
      */
     endpoint?: string | null;
     /**
@@ -34999,7 +34999,7 @@ export type S3ConnectionTestResponse = {
     ok: boolean;
     /**
      * With `service_id`: the endpoint that service's backups use, which is
-     * the managed store's internal name when it runs on another host.
+     * the managed store's internal name unless both run on the control plane.
      */
     service_endpoint?: string | null;
 };

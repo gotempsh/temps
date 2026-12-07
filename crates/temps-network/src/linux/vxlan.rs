@@ -737,49 +737,18 @@ pub async fn remove(handle: &Handle, name: &str) -> crate::Result<()> {
 /// disabled.
 ///
 /// We invoke `bridge fdb append` via the `iproute2` toolchain because
-/// netlink's FDB API is awkward; `bridge` is universally available.
+/// netlink's FDB API is awkward; `bridge` is universally available. The
+/// command is [`crate::overlay_unicast::flood_entry`], the one bootstrap
+/// writes.
 pub async fn add_fdb(_handle: &Handle, vxlan_dev: &str, dst: IpAddr) -> crate::Result<()> {
-    run_bridge(&[
-        "fdb",
-        "append",
-        "00:00:00:00:00:00",
-        "dev",
-        vxlan_dev,
-        "dst",
-        &dst.to_string(),
-    ])
-    .await
-    .map_err(|reason| NetworkError::Vxlan {
-        device: vxlan_dev.into(),
-        reason: format!("add_fdb {}: {}", dst, reason),
-    })
-}
-
-/// Remove an FDB entry. Idempotent — silently succeeds if the entry is
-/// already gone.
-pub async fn remove_fdb(_handle: &Handle, vxlan_dev: &str, dst: IpAddr) -> crate::Result<()> {
-    let res = run_bridge(&[
-        "fdb",
-        "delete",
-        "00:00:00:00:00:00",
-        "dev",
-        vxlan_dev,
-        "dst",
-        &dst.to_string(),
-    ])
-    .await;
-
-    match res {
-        Ok(()) => Ok(()),
-        Err(reason) if reason.contains("No such") || reason.contains("Cannot find") => {
-            warn!(vxlan = %vxlan_dev, %dst, "fdb entry already removed");
-            Ok(())
-        }
-        Err(reason) => Err(NetworkError::Vxlan {
+    let entry = crate::overlay_unicast::flood_entry(vxlan_dev, dst);
+    let args: Vec<&str> = entry.args.iter().map(String::as_str).collect();
+    run_bridge(&args)
+        .await
+        .map_err(|reason| NetworkError::Vxlan {
             device: vxlan_dev.into(),
-            reason: format!("remove_fdb {}: {}", dst, reason),
-        }),
-    }
+            reason: format!("add_fdb {}: {}", dst, reason),
+        })
 }
 
 async fn run_bridge(args: &[&str]) -> std::result::Result<(), String> {
