@@ -64,6 +64,7 @@ import { usePageSubject } from '@/components/agent-handoff/page-subject'
 import { useAuth } from '@/contexts/AuthContext'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
+import { ShortId, groupTitle } from '@/components/error-tracking/ShortId'
 import { cn } from '@/lib/utils'
 import { extractSentryEvent } from '@/lib/sentry-utils'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -152,7 +153,7 @@ export function ErrorGroupDetail({ project }: { project: ProjectResponse }) {
     ...getEnvironmentsOptions({ path: { project_id: project.id } }),
   })
 
-  usePageTitle(errorGroup ? `Error: ${errorGroup.title}` : 'Error Details')
+  usePageTitle(errorGroup ? groupTitle(errorGroup, 'Error') : 'Error Details')
 
   useEffect(() => {
     if (errorGroup && projectSlug) {
@@ -160,7 +161,7 @@ export function ErrorGroupDetail({ project }: { project: ProjectResponse }) {
         { label: 'Projects', href: '/projects' },
         { label: projectSlug, href: `/projects/${projectSlug}` },
         { label: 'Error tracking', href: `/projects/${projectSlug}/errors` },
-        { label: errorGroup.title || 'Error Details' },
+        { label: errorGroup.short_id || errorGroup.title || 'Error Details' },
       ])
     }
   }, [setBreadcrumbs, errorGroup, projectSlug])
@@ -311,15 +312,7 @@ export function ErrorGroupDetail({ project }: { project: ProjectResponse }) {
                 {(errorGroup as any).status}
               </Badge>
             )}
-          {errorGroup.short_id && (
-            <Badge
-              variant="outline"
-              className="font-mono text-xs"
-              title="Short ID: paste it in the errors search to come back here"
-            >
-              {errorGroup.short_id}
-            </Badge>
-          )}
+          {errorGroup.short_id && <ShortId value={errorGroup.short_id} />}
           {errorGroup.environment_id != null && (
             <Badge variant="outline" className="capitalize text-xs">
               {environments?.find((e) => e.id === errorGroup.environment_id)
@@ -425,6 +418,7 @@ export function ErrorGroupDetail({ project }: { project: ProjectResponse }) {
                     updateStatus('resolved', undefined, target)
                   }
                   disabled={statusMutation.isPending}
+                  shortId={errorGroup.short_id}
                 />
               )}
               {(errorGroup as any).status !== 'resolved' && (

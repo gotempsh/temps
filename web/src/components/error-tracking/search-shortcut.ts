@@ -59,3 +59,29 @@ export function lookupOutcome<D, T>(
   const value = pick(result.data)
   return value == null ? { kind: 'missing' } : { kind: 'found', value }
 }
+
+/** Where a shortcut leads, or why it leads nowhere. */
+export type ShortcutTarget =
+  | { kind: 'found'; href: string }
+  | { kind: 'missing'; message: string }
+  | { kind: 'failed'; message: string }
+
+/** The toast for a lookup the server refused or could not answer. */
+export function lookupFailedMessage(status?: number): string {
+  return status === 403
+    ? 'You do not have access to look that ID up in this project.'
+    : 'Could not look that ID up. Try again.'
+}
+
+/** The button that opens a typed shortcut, at most three words. */
+export function shortcutLabel(shortcut: SearchShortcut): string {
+  return shortcut.kind === 'short_id' ? `Open ${shortcut.value}` : 'Open event'
+}
+
+/** A group as people name it: its short ID, or `#12` when it is not known. */
+export function shortIdName(
+  id: number,
+  groups: ReadonlyArray<{ id: number; short_id?: string | null }>
+): string {
+  return groups.find((group) => group.id === id)?.short_id ?? `#${id}`
+}

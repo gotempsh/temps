@@ -105,7 +105,7 @@ import {
 import { useAssistantProject } from '@/components/ai/AiAssistantContext'
 import { DeploymentDetails } from '@/pages/DeploymentDetails'
 import { ErrorEventDetail } from './ErrorEventDetail'
-import { ErrorGroupDetail } from './ErrorGroupDetail'
+import { ErrorGroupRoute } from './ErrorGroupRoute'
 import Observe from './Observe'
 import RequestLogs from './RequestLogs'
 import ProjectAiCrawlers from './ProjectAiCrawlers'
@@ -628,7 +628,7 @@ export function ProjectDetail() {
                   />
                   <Route
                     path="errors/:errorGroupId"
-                    element={<ErrorGroupDetail project={project} />}
+                    element={<ErrorGroupRoute project={project} />}
                   />
                   <Route
                     path="errors/:errorGroupId/event/:eventId"
@@ -1152,7 +1152,7 @@ export function ProjectDetail() {
                 />
                 <Route
                   path="errors/:errorGroupId"
-                  element={<ErrorGroupDetail project={project} />}
+                  element={<ErrorGroupRoute project={project} />}
                 />
                 <Route
                   path="errors/:errorGroupId/autofix"

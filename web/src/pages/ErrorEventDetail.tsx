@@ -23,6 +23,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageSubject } from '@/components/agent-handoff/page-subject'
 import { usePageTitle } from '@/hooks/usePageTitle'
+import { ShortId } from '@/components/error-tracking/ShortId'
 import { cn } from '@/lib/utils'
 import { extractSentryEvent, sentryExceptions } from '@/lib/sentry-utils'
 import { readCspReport } from '@/lib/csp-report'
@@ -91,7 +92,7 @@ export function ErrorEventDetail({ project }: { project: ProjectResponse }) {
 
   usePageTitle(
     sentryEvent
-      ? `Event: ${primaryException?.type || 'Event'}`
+      ? `${event?.group_short_id ? `${event.group_short_id} · ` : ''}Event: ${primaryException?.type || 'Event'}`
       : 'Event Details'
   )
 
@@ -102,7 +103,7 @@ export function ErrorEventDetail({ project }: { project: ProjectResponse }) {
         { label: projectSlug, href: `/projects/${projectSlug}` },
         { label: 'Error tracking', href: `/projects/${projectSlug}/errors` },
         {
-          label: 'Error group',
+          label: event.group_short_id ?? 'Error group',
           href: `/projects/${projectSlug}/errors/${errorGroupId}`,
         },
         { label: 'Event details' },
@@ -216,6 +217,7 @@ export function ErrorEventDetail({ project }: { project: ProjectResponse }) {
               >
                 {sentryEvent?.sentry?.level || 'error'}
               </Badge>
+              {event.group_short_id && <ShortId value={event.group_short_id} />}
               <PageTitle className="min-w-0 break-words text-lg font-semibold sm:text-2xl">
                 {primaryException?.value ||
                   sentryEvent?.sentry?.logentry?.formatted ||

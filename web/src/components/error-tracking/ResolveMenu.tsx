@@ -22,8 +22,17 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
-import { CheckCircle2, ChevronDown, PackageCheck, Tag } from 'lucide-react'
 import {
+  CheckCircle2,
+  ChevronDown,
+  GitCommitHorizontal,
+  PackageCheck,
+  Tag,
+} from 'lucide-react'
+import { toast } from 'sonner'
+import { writeToClipboard } from '@/lib/clipboard'
+import {
+  fixesLine,
   MAX_RELEASE_CHARS,
   releaseFormSchema,
   type ReleaseFormData,
@@ -37,6 +46,8 @@ interface ResolveMenuProps {
   disabled?: boolean
   /** Hide the label on narrow screens, as the bulk bar does. */
   compactLabel?: boolean
+  /** The group's short ID: offers copying a "Fixes SHOP-12" line. */
+  shortId?: string | null
 }
 
 function MenuOption({
@@ -137,6 +148,7 @@ export function ResolveMenu({
   onResolve,
   disabled,
   compactLabel,
+  shortId,
 }: ResolveMenuProps) {
   const [releaseOpen, setReleaseOpen] = useState(false)
   return (
@@ -190,6 +202,22 @@ export function ResolveMenu({
             detail="Name the version or commit that has the fix"
             onSelect={() => setReleaseOpen(true)}
           />
+          {shortId && (
+            <MenuOption
+              icon={GitCommitHorizontal}
+              title="Resolve with a commit"
+              detail={`Copy '${fixesLine(shortId)}' for the commit message`}
+              onSelect={() => {
+                writeToClipboard(fixesLine(shortId)).then(
+                  () =>
+                    toast.success(
+                      'Copied. The issue resolves when that commit is pushed.'
+                    ),
+                  () => toast.error('Could not copy. Select the line instead.')
+                )
+              }}
+            />
+          )}
         </DropdownMenuContent>
       </DropdownMenu>
       <ReleaseDialog

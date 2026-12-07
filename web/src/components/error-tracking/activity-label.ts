@@ -9,8 +9,11 @@ const STATUS_WORDS: Record<string, string> = {
   unresolved: 'reopened',
 }
 
-function groupList(ids: number[] | undefined): string {
-  const list = (ids ?? []).map((id) => `#${id}`)
+function groupList(
+  ids: number[] | undefined,
+  shortIds: Record<string, string> | undefined
+): string {
+  const list = (ids ?? []).map((id) => shortIds?.[String(id)] ?? `#${id}`)
   return list.length > 0 ? list.join(', ') : 'another group'
 }
 
@@ -53,11 +56,11 @@ export function describeActivity(entry: ErrorGroupActivityResponse): string {
       }
       return `assigned the group to ${details.assignee_name ?? `user #${details.assignee.id}`}`
     case 'merged':
-      return `merged ${groupList(details.group_ids)} into this group${fingerprints(details.fingerprints)}`
+      return `merged ${groupList(details.group_ids, details.group_short_ids)} into this group${fingerprints(details.fingerprints)}`
     case 'unmerged':
-      return `took the merge with ${groupList(details.group_ids)} apart${fingerprints(details.fingerprints)}`
+      return `took the merge with ${groupList(details.group_ids, details.group_short_ids)} apart${fingerprints(details.fingerprints)}`
     case 'split':
-      return `split fingerprints between this group and ${groupList(details.group_ids)}${fingerprints(details.fingerprints)}`
+      return `split fingerprints between this group and ${groupList(details.group_ids, details.group_short_ids)}${fingerprints(details.fingerprints)}`
     case 'issue_linked':
       return `linked ${details.issue_title ?? details.issue_url ?? 'an issue'}`
     case 'issue_unlinked':

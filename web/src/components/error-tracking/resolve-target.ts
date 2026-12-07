@@ -37,3 +37,8 @@ export const releaseFormSchema = z.object({
     ),
 })
 export type ReleaseFormData = z.output<typeof releaseFormSchema>
+
+/** The commit message line that resolves a group when the commit is pushed. */
+export function fixesLine(shortId: string): string {
+  return `Fixes ${shortId}`
+}

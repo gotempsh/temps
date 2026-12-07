@@ -5,11 +5,12 @@ import { useEnvironmentFilter } from '@/components/project-frame/use-environment
 import { PageHeader } from '@/components/layout/PageContainer'
 import { IngestHealthBanner } from '@/components/error-tracking/IngestHealthBanner'
 import { ProjectResponse } from '@/api/client'
-import { getErrorEventBySdkId, listErrorGroups } from '@/api/client/sdk.gen'
+import { resolveShortcut } from '@/components/error-tracking/resolve-shortcut'
 import {
-  matchShortId,
   parseSearchShortcut,
-  lookupOutcome,
+  shortIdName,
+  shortcutLabel,
+  type SearchShortcut,
 } from '@/components/error-tracking/search-shortcut'
 import {
   resolveReleaseFields,
@@ -373,7 +374,7 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
       toast.success(
         `${response.merged_group_ids.length + 1} error groups merged`,
         {
-          description: `Future events land in #${response.target_group_id}.`,
+          description: `Future events land in ${groupName(response.target_group_id)}.`,
         }
       )
       queryClient.invalidateQueries({
@@ -458,57 +459,21 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
     navigate(`/projects/${project.slug}/errors/${groupId}`)
   }
 
-  // Enter on a pasted event ID or short ID jumps straight to it, across every
-  // status and time range; anything else stays a text search.
-  const [jumping, setJumping] = useState(false)
-  const handleSearchEnter = async () => {
-    const shortcut = parseSearchShortcut(searchText)
-    if (!shortcut || jumping) return
-    setJumping(true)
-    try {
-      const failed = (status?: number) =>
-        toast.error(
-          status === 403
-            ? 'You do not have access to look that ID up in this project.'
-            : 'Could not look that ID up. Try again.'
-        )
-      if (shortcut.kind === 'event') {
-        const found = lookupOutcome(
-          await getErrorEventBySdkId({
-            path: { project_id: project.id, event_id: shortcut.eventId },
-          }),
-          (data) => data
-        )
-        if (found.kind === 'found') {
-          navigate(
-            `/projects/${project.slug}/errors/${found.value.group.id}/event/${found.value.event.id}`
-          )
-        } else if (found.kind === 'missing') {
-          toast.error(`No event ${shortcut.eventId} in this project`)
-        } else {
-          failed(found.status)
-        }
-        return
-      }
-      const found = lookupOutcome(
-        await listErrorGroups({
-          path: { project_id: project.id },
-          query: { search: shortcut.value, page_size: 5 },
-        }),
-        (data) => matchShortId(data.data, shortcut.value)
-      )
-      if (found.kind === 'found') {
-        navigate(`/projects/${project.slug}/errors/${found.value.id}`)
-      } else if (found.kind === 'missing') {
-        toast.error(`No error group ${shortcut.value} in this project`)
-      } else {
-        failed(found.status)
-      }
-    } catch {
-      toast.error('Could not look that ID up. Try again.')
-    } finally {
-      setJumping(false)
-    }
+  // Enter (or the "Open SHOP-12" button) on a pasted event ID or short ID
+  // jumps straight to it, across every status and time range; anything else
+  // stays a text search. The mutation's pending state guards a second jump.
+  const shortcut = parseSearchShortcut(searchText)
+  const jump = useMutation({
+    mutationFn: (target: SearchShortcut) => resolveShortcut(project, target),
+    onSuccess: (target) => {
+      if (target.kind === 'found') navigate(target.href)
+      else toast.error(target.message)
+    },
+    onError: () => toast.error('Could not look that ID up. Try again.'),
+  })
+  const handleSearchEnter = () => {
+    if (!shortcut || jump.isPending) return
+    jump.mutate(shortcut)
   }
 
   const getSeverityColor = (level: string) => {
@@ -578,6 +543,9 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
   }
 
   const visibleGroupIds = (errorGroupsResponse?.data ?? []).map((g) => g.id)
+  // Merge copy names groups as people know them: SHOP-12, or #12 off-page.
+  const groupName = (id: number) =>
+    shortIdName(id, errorGroupsResponse?.data ?? [])
   const emptyCopy = errorListEmptyCopy({
     status: statusFilter,
     rangeLabel,
@@ -890,15 +858,27 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
                 value={searchText}
                 onChange={(e) => setSearchText(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter') void handleSearchEnter()
+                  if (e.key === 'Enter') handleSearchEnter()
                 }}
                 placeholder="Search, or paste an ID"
                 aria-label="Search error groups by title, type or message; press Enter on a short ID or event ID to open it"
                 title="Press Enter on a short ID (SHOP-12) or an event ID to open it"
-                aria-busy={jumping}
-                className="h-9 w-[200px]"
+                aria-busy={jump.isPending}
+                className="h-9 w-full sm:w-[200px]"
                 maxLength={256}
               />
+              {shortcut && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-9"
+                  aria-disabled={jump.isPending || undefined}
+                  onClick={handleSearchEnter}
+                >
+                  {jump.isPending ? 'Opening…' : shortcutLabel(shortcut)}
+                </Button>
+              )}
               <Select
                 value={issueType}
                 onValueChange={(v) =>
@@ -1054,7 +1034,7 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
                 title={`Merge ${selectedGroupIds.length} error groups`}
                 description={
                   mergeTarget !== null
-                    ? `Group #${mergeTarget} survives. The others keep their events and stop being listed, and their future events land in #${mergeTarget}. You can undo this from the surviving group.`
+                    ? `${groupName(mergeTarget)} survives. The others keep their events and stop being listed, and their future events land in ${groupName(mergeTarget)}. You can undo this from the surviving group.`
                     : ''
                 }
                 confirmLabel="Merge"

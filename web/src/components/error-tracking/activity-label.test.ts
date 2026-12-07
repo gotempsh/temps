@@ -117,6 +117,21 @@ describe('describeActivity', () => {
     ).toBe('split fingerprints between this group and #20 (1 fingerprint)')
   })
 
+  it('names the other groups by short ID when they still exist', () => {
+    expect(
+      describeActivity(
+        entry({
+          kind: 'merged',
+          details: {
+            group_ids: [12, 13],
+            group_short_ids: { '12': 'SHOP-12' },
+            fingerprints: 2,
+          },
+        })
+      )
+    ).toBe('merged SHOP-12, #13 into this group (2 fingerprints)')
+  })
+
   it('describes unassigning and falls back for a deleted actor', () => {
     expect(describeActivity(entry({ kind: 'assigned', details: {} }))).toBe(
       'unassigned the group'

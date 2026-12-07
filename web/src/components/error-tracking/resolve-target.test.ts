@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from 'bun:test'
-import { releaseFormSchema, resolveReleaseFields } from './resolve-target'
+import {
+  fixesLine,
+  releaseFormSchema,
+  resolveReleaseFields,
+} from './resolve-target'
 
 describe('resolveReleaseFields', () => {
   test('at most one release field is set for each target', () => {
@@ -41,4 +45,8 @@ describe('releaseFormSchema', () => {
       release: 'abc1234',
     })
   })
+})
+
+test('the commit line that resolves a group names its short ID', () => {
+  expect(fixesLine('SHOP-12')).toBe('Fixes SHOP-12')
 })

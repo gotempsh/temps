@@ -3,9 +3,12 @@
 
 import { describe, expect, test } from 'bun:test'
 import {
+  lookupFailedMessage,
   lookupOutcome,
   matchShortId,
   parseSearchShortcut,
+  shortIdName,
+  shortcutLabel,
 } from './search-shortcut'
 
 describe('parseSearchShortcut', () => {
@@ -92,5 +95,32 @@ describe('lookupOutcome', () => {
       kind: 'failed',
       status: undefined,
     })
+  })
+})
+
+describe('the visible way to open a pasted ID', () => {
+  test('names the short ID, or says event', () => {
+    expect(shortcutLabel({ kind: 'short_id', value: 'SHOP-12' })).toBe(
+      'Open SHOP-12'
+    )
+    expect(shortcutLabel({ kind: 'event', eventId: 'a'.repeat(32) })).toBe(
+      'Open event'
+    )
+  })
+
+  test('a refused lookup says so, anything else asks to retry', () => {
+    expect(lookupFailedMessage(403)).toContain('do not have access')
+    expect(lookupFailedMessage(500)).toBe(
+      'Could not look that ID up. Try again.'
+    )
+  })
+})
+
+describe('shortIdName', () => {
+  test('a known group by its short ID, an unknown one by number', () => {
+    const groups = [{ id: 12, short_id: 'SHOP-12' }, { id: 13 }]
+    expect(shortIdName(12, groups)).toBe('SHOP-12')
+    expect(shortIdName(13, groups)).toBe('#13')
+    expect(shortIdName(99, groups)).toBe('#99')
   })
 })
