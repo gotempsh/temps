@@ -15,7 +15,6 @@ import { ProjectResponse } from '@/api/client'
 import {
   grantProjectAccessMutation,
   listProjectAccessOptions,
-  listProjectAccessQueryKey,
   listTeamsOptions,
   revokeProjectAccessMutation,
 } from '@/api/client/@tanstack/react-query.gen'
@@ -60,6 +59,7 @@ import { Link } from 'react-router'
 import { toast } from 'sonner'
 import { PageHeader, SettingsSurface } from '@temps-sdk/ds'
 import { ProjectPeopleAccess } from './ProjectPeopleAccess'
+import { invalidateProjectAccess } from './ProjectPeopleAccess-shared'
 
 interface ProjectAccessSettingsProps {
   project: ProjectResponse
@@ -72,10 +72,6 @@ export function ProjectAccessSettings({ project }: ProjectAccessSettingsProps) {
   const [role, setRole] = useState<TeamRole>('viewer')
   const [grantToRevoke, setGrantToRevoke] =
     useState<ProjectAccessResponse | null>(null)
-
-  const accessQueryKey = listProjectAccessQueryKey({
-    path: { project_id: project.id },
-  })
 
   const {
     data: grants,
@@ -108,7 +104,7 @@ export function ProjectAccessSettings({ project }: ProjectAccessSettingsProps) {
   const grantMutation = useMutation({
     ...grantProjectAccessMutation(),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: accessQueryKey })
+      void invalidateProjectAccess(queryClient, project.id)
       toast.success('Team access granted')
       setGrantOpen(false)
       setTeamId('')
@@ -122,7 +118,7 @@ export function ProjectAccessSettings({ project }: ProjectAccessSettingsProps) {
   const revokeMutation = useMutation({
     ...revokeProjectAccessMutation(),
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: accessQueryKey })
+      void invalidateProjectAccess(queryClient, project.id)
       toast.success('Team access revoked')
       setGrantToRevoke(null)
     },

@@ -12,8 +12,6 @@
 import { grantDirectAccess, lookupProjectUser } from '@/api/client'
 import {
   getMyProjectAccessOptions,
-  getMyProjectAccessQueryKey,
-  listProjectAccessQueryKey,
   listProjectPeopleOptions,
   revokeDirectAccessMutation,
   updateDirectAccessMutation,
@@ -41,7 +39,10 @@ import { useState } from 'react'
 import { Controller, useForm } from 'react-hook-form'
 import { toast } from 'sonner'
 import { z } from 'zod'
-import { lookupQueryFor } from './ProjectPeopleAccess-shared'
+import {
+  invalidateProjectAccess,
+  lookupQueryFor,
+} from './ProjectPeopleAccess-shared'
 
 const PAGE_SIZE = 20
 
@@ -77,15 +78,7 @@ export function ProjectPeopleAccess({ projectId }: { projectId: number }) {
   const restricted = people.data?.restricted ?? me.data?.restricted ?? false
 
   const refreshAccess = () => {
-    void queryClient.invalidateQueries({
-      queryKey: [peopleOptions.queryKey[0]],
-    })
-    void queryClient.invalidateQueries({
-      queryKey: getMyProjectAccessQueryKey({ path: { project_id: projectId } }),
-    })
-    void queryClient.invalidateQueries({
-      queryKey: listProjectAccessQueryKey({ path: { project_id: projectId } }),
-    })
+    void invalidateProjectAccess(queryClient, projectId)
   }
 
   const form = useForm<ShareValues>({

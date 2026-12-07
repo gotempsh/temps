@@ -7,6 +7,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter } from 'react-router'
 import {
   getMyProjectAccessOptions,
+  listProjectAccessQueryKey,
   listProjectPeopleOptions,
 } from '@/api/client/@tanstack/react-query.gen'
 import type {
@@ -14,7 +15,10 @@ import type {
   ProjectPeopleResponse,
 } from '@/api/client/types.gen'
 import { ProjectPeopleAccess } from './ProjectPeopleAccess'
-import { lookupQueryFor } from './ProjectPeopleAccess-shared'
+import {
+  invalidateProjectAccess,
+  lookupQueryFor,
+} from './ProjectPeopleAccess-shared'
 
 const people: ProjectPeopleResponse = {
   project_id: 2,
@@ -124,4 +128,25 @@ test('an email is looked up by email, anything else by exact name', () => {
     email: 'ana@example.com',
   })
   expect(lookupQueryFor('Ana Ruiz')).toEqual({ name: 'Ana Ruiz' })
+})
+
+test('a change refreshes every page of people, your access and team grants, of that project only', async () => {
+  const client = new QueryClient()
+  const pageKey = (project_id: number, page: number) =>
+    listProjectPeopleOptions({
+      path: { project_id },
+      query: { page, page_size: 20 },
+    }).queryKey
+  const meKey = getMyProjectAccessOptions({ path: { project_id: 2 } }).queryKey
+  const grantsKey = listProjectAccessQueryKey({ path: { project_id: 2 } })
+  const keys = [pageKey(2, 1), pageKey(2, 2), meKey, grantsKey]
+  for (const key of [...keys, pageKey(3, 1)]) client.setQueryData(key, {})
+
+  await invalidateProjectAccess(client, 2)
+
+  for (const key of keys) {
+    expect(client.getQueryState(key)?.isInvalidated).toBe(true)
+  }
+  expect(client.getQueryState(pageKey(3, 1))?.isInvalidated).toBe(false)
+  client.clear()
 })
