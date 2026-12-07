@@ -233,6 +233,25 @@ describe('proxyLogWindow', () => {
     expect(read({ time_range: 'custom:soon/later' }).problem).toBe('invalid')
   })
 
+  test('like the server, an open end gets five minutes of slack and a fixed end none', () => {
+    const minutesPastSevenDays = (minutes: number) =>
+      new Date(now - 7 * 86_400_000 - minutes * 60_000).toISOString()
+    // A start-only bookmark read two minutes late still loads.
+    expect(
+      read({ start_date: minutesPastSevenDays(2) }).problem
+    ).toBeUndefined()
+    expect(read({ start_date: minutesPastSevenDays(6) }).problem).toBe(
+      'too-long'
+    )
+    const end = new Date(now).toISOString()
+    expect(
+      read({ time_range: `custom:${minutesPastSevenDays(0)}/${end}` }).problem
+    ).toBeUndefined()
+    expect(
+      read({ time_range: `custom:${minutesPastSevenDays(1)}/${end}` }).problem
+    ).toBe('too-long')
+  })
+
   test('over seven days needs a service; with one, up to thirty', () => {
     expect(read({ time_range: '7d' }).problem).toBeUndefined()
     expect(read({ time_range: '30d' }).problem).toBe('too-long')

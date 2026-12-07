@@ -27,6 +27,7 @@ import {
 } from '@temps-sdk/ds'
 import {
   getEnvironmentsOptions,
+  getProjectOptions,
   getProjectsOptions,
   getProxyLogsOptions,
 } from '@/api/client/@tanstack/react-query.gen'
@@ -328,21 +329,34 @@ export function ProxyLogsDataTable({
     ...getEnvironmentsOptions({ path: { project_id: projectId ?? 0 } }),
     enabled: projectId !== undefined,
   })
-  // Search results while a search is typed, else the first page; the chosen
-  // service stays listed either way, so its chip keeps its name.
+  // Search results while a search is typed, else the first page.
   const baseProjects = projects.data?.projects ?? []
   const shownProjects =
     serviceQuery !== '' && projectSearch.data
       ? projectSearch.data.projects
       : baseProjects
-  const chosenProject = [...baseProjects, ...shownProjects].find(
+  // The chosen service is loaded on its own when the first page does not hold
+  // it (picked from a search, or linked by id), so its chip and its row keep
+  // the name once the search is cleared or the page reloads.
+  const chosenOnFirstPage = baseProjects.find(
     (project) => project.id === projectId
   )
+  const chosenById = useQuery({
+    ...getProjectOptions({ path: { id: projectId ?? 0 } }),
+    enabled:
+      projectId !== undefined && projects.isSuccess && !chosenOnFirstPage,
+  })
+  const chosenProject =
+    chosenOnFirstPage ??
+    shownProjects.find((project) => project.id === projectId) ??
+    chosenById.data
   const serviceOptions =
     projects.data || projectSearch.data
       ? [
           ...shownProjects,
-          ...(chosenProject && !shownProjects.includes(chosenProject)
+          // Compared by id: the copies come from different responses.
+          ...(chosenProject &&
+          !shownProjects.some((project) => project.id === chosenProject.id)
             ? [chosenProject]
             : []),
         ].map((project) => ({

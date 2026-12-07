@@ -429,6 +429,9 @@ export function proxyLogMaxRangeDays(projectScoped: boolean): number {
 }
 
 const HOUR_MS = 3_600_000
+const DAY_MS = 24 * HOUR_MS
+/** `OPEN_END_SKEW_TOLERANCE` on the server. */
+const OPEN_END_SLACK_MS = 5 * 60_000
 
 function validDate(value: string | null | undefined): string | undefined {
   return value && Number.isFinite(Date.parse(value)) ? value : undefined
@@ -487,11 +490,14 @@ export function proxyLogWindow(
   }
   const from = Date.parse(window.start)
   const to = window.end === null ? now : Date.parse(window.end)
-  if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from) {
+  // The server's rules (`temps_core::time_window`): a start after the end is
+  // refused, and the width may exceed the cap by five minutes when the end is
+  // open (the clock moves between page and server) but not at all when fixed.
+  if (!Number.isFinite(from) || !Number.isFinite(to) || from > to) {
     return { ...window, problem: 'invalid' }
   }
-  // A minute of slack for a "7d" preset read a moment after it was chosen.
-  if (to - from > proxyLogMaxRangeDays(scoped) * 24 * HOUR_MS + 60_000) {
+  const slack = window.end === null ? OPEN_END_SLACK_MS : 0
+  if (to - from > proxyLogMaxRangeDays(scoped) * DAY_MS + slack) {
     return { ...window, problem: 'too-long' }
   }
   return window

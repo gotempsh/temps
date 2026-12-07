@@ -212,6 +212,8 @@ function mountFiltered(
         total: 1,
       })
     },
+    'GET /projects/101': () =>
+      jsonResponse({ id: 101, name: 'billing', slug: 'billing' }),
     'GET /projects/42/environments': () =>
       jsonResponse([{ id: 7, name: 'production' }]),
   })
@@ -436,4 +438,35 @@ test('the Service editor searches every service, not only the first page', async
     ).toContain('Service: billing')
   )
   view.unmount()
+})
+
+test('a service past the first page keeps its name after the search clears and on a link', async () => {
+  const view = mountFiltered('/proxy-logs')
+  await view.findByText('/checkout/1')
+  fireEvent.click(view.getByRole('button', { name: 'Filter' }))
+  fireEvent.change(await view.findByPlaceholderText('Filter by…'), {
+    target: { value: 'serv' },
+  })
+  fireEvent.click(await view.findByRole('option', { name: 'Service' }))
+  fireEvent.change(await view.findByPlaceholderText('Search service…'), {
+    target: { value: 'bill' },
+  })
+  fireEvent.click(await view.findByRole('option', { name: /billing/ }))
+  await waitFor(() => expect(view.location().get('project_id')).toBe('101'))
+  // Opening the field again clears the search; the name must stay.
+  fireEvent.click(view.getByRole('button', { name: 'Edit Service filter' }))
+  await new Promise((resolve) => setTimeout(resolve, 450))
+  expect(
+    view.getByRole('group', { name: 'Service filter' }).textContent
+  ).toContain('Service: billing')
+  expect(view.getByRole('option', { name: /billing/ })).toBeDefined()
+  view.unmount()
+
+  const linked = mountFiltered('/proxy-logs?project_id=101')
+  await waitFor(() =>
+    expect(
+      linked.getByRole('group', { name: 'Service filter' }).textContent
+    ).toContain('Service: billing')
+  )
+  linked.unmount()
 })
