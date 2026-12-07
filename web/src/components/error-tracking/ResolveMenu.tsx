@@ -213,6 +213,11 @@ export function ResolveMenu({
                 value={fixesLine(shortId)}
                 icon={GitCommitHorizontal}
                 label={`Copy '${fixesLine(shortId)}'`}
+                copiedToast={{
+                  title: `Copied '${fixesLine(shortId)}'`,
+                  description:
+                    'Put it in the commit message. The issue resolves when the commit is pushed.',
+                }}
               >
                 <span className="flex flex-1 flex-col">
                   <span>Resolve with a commit</span>

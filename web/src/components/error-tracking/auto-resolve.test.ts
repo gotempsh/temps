@@ -14,7 +14,7 @@ describe('auto-resolve copy', () => {
 
   test('the hint speaks only when auto-resolve is off and 20+ issues are quiet', () => {
     expect(autoResolveHint({ after_hours: null, would_resolve: 34 })).toBe(
-      '34 issues have had no events for 7 days.'
+      '34 issues have had no events for 7 days. Auto-resolve would close them, and any issue quiet for 7 days from now on; a new event reopens it.'
     )
     expect(autoResolveHint({ after_hours: null, would_resolve: 19 })).toBeNull()
     expect(autoResolveHint({ after_hours: 168, would_resolve: 34 })).toBeNull()

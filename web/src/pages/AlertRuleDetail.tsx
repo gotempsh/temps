@@ -100,6 +100,7 @@ export function AlertRuleDetail({
         role="status"
         aria-label="Loading the alert rule"
       >
+        <p className="text-sm text-muted-foreground">Loading the alert rule…</p>
         <Skeleton className="h-8 w-64" />
         <Skeleton className="h-20 w-full" />
         <FireRowsSkeleton />

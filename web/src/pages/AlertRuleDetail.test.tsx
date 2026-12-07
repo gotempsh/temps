@@ -98,6 +98,17 @@ describe('AlertRuleDetail', () => {
     ).toBe('/projects/shop/errors/alert-rules/4/edit')
   })
 
+  test('while the rule loads, the page says so over a skeleton', () => {
+    mockApi({
+      [`GET ${RULE}`]: () => new Promise<Response>(() => undefined),
+      [`GET ${FIRES}`]: () => new Promise<Response>(() => undefined),
+    })
+    const view = renderRule()
+    const loading = view.getByRole('status', { name: 'Loading the alert rule' })
+    expect(loading.textContent).toContain('Loading the alert rule…')
+    expect(loading.querySelectorAll('.animate-pulse').length).toBeGreaterThan(0)
+  })
+
   test('a failed refresh keeps the fires and says they are stale', async () => {
     let failing = false
     mockApi({

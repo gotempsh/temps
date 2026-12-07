@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { afterEach, expect, mock, test } from 'bun:test'
+import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
+import { toast } from 'sonner'
 import { installBrowserWindow } from '@/test/dom'
 import { ResolveMenu } from './ResolveMenu'
 
@@ -14,12 +15,14 @@ const originalClipboard = Object.getOwnPropertyDescriptor(
 )
 afterEach(() => {
   cleanup()
+  spyOn(toast, 'success').mockRestore()
   if (originalClipboard)
     Object.defineProperty(globalThis.navigator, 'clipboard', originalClipboard)
   else Reflect.deleteProperty(globalThis.navigator, 'clipboard')
 })
 
-test('resolving with a commit copies the Fixes line and keeps the menu open', async () => {
+test('resolving with a commit copies the Fixes line, says so, and keeps the menu open', async () => {
+  const copied = spyOn(toast, 'success').mockImplementation(() => 'id')
   const writeText = mock(async (_value: string) => undefined)
   Object.defineProperty(globalThis.navigator, 'clipboard', {
     configurable: true,
@@ -42,6 +45,11 @@ test('resolving with a commit copies the Fixes line and keeps the menu open', as
       'lucide-check'
     )
   )
+  // The check mark sits at the edge of a menu item: a toast confirms it.
+  expect(copied).toHaveBeenCalledWith("Copied 'Fixes SHOP-12'", {
+    description:
+      'Put it in the commit message. The issue resolves when the commit is pushed.',
+  })
   expect(view.getByRole('menu')).toBeTruthy()
   expect(onResolve).not.toHaveBeenCalled()
 })

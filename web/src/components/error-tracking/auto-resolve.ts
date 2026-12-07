@@ -22,7 +22,8 @@ export function autoResolveHint(preview: {
   if (preview.after_hours != null) return null
   const count = preview.would_resolve ?? 0
   if (count < AUTO_RESOLVE_HINT_MIN) return null
-  return `${count.toLocaleString('en-US')} issues have had no events for ${formatQuietPeriod(AUTO_RESOLVE_HINT_HOURS)}.`
+  const period = formatQuietPeriod(AUTO_RESOLVE_HINT_HOURS)
+  return `${count.toLocaleString('en-US')} issues have had no events for ${period}. Auto-resolve would close them, and any issue quiet for ${period} from now on; a new event reopens it.`
 }
 
 /** Added to the toast that turns auto-resolve on: the sweep runs every 10 min. */

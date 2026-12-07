@@ -87,7 +87,7 @@ export function AutoResolveHint({
             })
           }}
         >
-          {turnOn.isPending ? 'Turning on…' : 'Turn on'}
+          {turnOn.isPending ? 'Turning on…' : 'Turn on auto-resolve'}
         </Button>
         <Link
           className="text-sm underline"
