@@ -74,3 +74,9 @@ export function durationLabel(minutes: number): string {
   const rest = Math.round(minutes % 60)
   return rest ? `${hours} h ${rest} min` : `${hours} h`
 }
+
+/** How many earlier weeks the baseline drew on, as a short fact. */
+export function baselineWeeksLabel(weeks: number): string {
+  if (weeks <= 0) return 'No earlier week yet'
+  return weeks === 1 ? '1 earlier week' : `${weeks} earlier weeks`
+}

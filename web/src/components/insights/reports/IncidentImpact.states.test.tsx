@@ -12,7 +12,11 @@ import type {
   ProjectResponse,
 } from '@/api/client/types.gen'
 import { IncidentImpact } from './IncidentImpact'
-import { incidentParams, shortfallLine } from './incident-impact-params'
+import {
+  baselineWeeksLabel,
+  incidentParams,
+  shortfallLine,
+} from './incident-impact-params'
 
 const project = { id: 4, slug: 'shop' } as ProjectResponse
 const URL = '/?source=alarm&id=7'
@@ -142,12 +146,14 @@ test('an incident too short to measure says so', () => {
       status: 'error',
       error: {
         status: 400,
-        detail: 'The incident lasted under 5 minutes.',
+        // The server's own wording (temps-insights incidents service).
+        detail:
+          'Invalid request for project 4: The incident window is 4 minutes (from 2026-12-07 10:55:47 UTC to 2026-12-07 11:00:07 UTC); at least 5 are needed',
       } as unknown as Error,
       fetchStatus: 'idle',
     })
   expect(render(c)).toContain(
-    'This incident lasted under 5 minutes, too short to measure.'
+    'This incident has lasted under 5 minutes, too short to measure yet.'
   )
 })
 
@@ -197,4 +203,10 @@ test('revenue shortfalls read as money', () => {
   expect(shortfallLine(metric({ estimated_shortfall: -3 }))).toBe(
     '≈ 3 more than usual'
   )
+})
+
+test('the baseline fact counts earlier weeks in words', () => {
+  expect(baselineWeeksLabel(0)).toBe('No earlier week yet')
+  expect(baselineWeeksLabel(1)).toBe('1 earlier week')
+  expect(baselineWeeksLabel(4)).toBe('4 earlier weeks')
 })

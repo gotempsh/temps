@@ -27,6 +27,7 @@ import { InsightUnavailable } from '@/components/insights/InsightUnavailable'
 import { fmtRelativeChange } from '@/lib/insights-format'
 import {
   INCIDENT_METRIC_LABEL,
+  baselineWeeksLabel,
   durationLabel,
   fmtIncidentValue,
   incidentParams,
@@ -126,7 +127,7 @@ export function IncidentImpactView({
           label: 'Compared with',
           value: (
             <span className="inline-flex items-center gap-1">
-              {data.baseline_weeks} earlier weeks
+              {baselineWeeksLabel(data.baseline_weeks)}
               <HelpPopover label="How the baseline is built">
                 {data.method}
               </HelpPopover>
@@ -167,7 +168,8 @@ export function IncidentImpactView({
 function isTooShort(error: unknown): boolean {
   const problem = (error ?? {}) as { status?: number; detail?: string }
   return (
-    problem.status === 400 && /5 minutes|too short/i.test(problem.detail ?? '')
+    problem.status === 400 &&
+    /incident window is \d+ minutes?\b/i.test(problem.detail ?? '')
   )
 }
 
@@ -197,7 +199,7 @@ export function IncidentImpact({ project }: { project: ProjectResponse }) {
   } else if (report.error && isTooShort(report.error)) {
     body = (
       <Callout tone="info">
-        This incident lasted under 5 minutes, too short to measure.
+        This incident has lasted under 5 minutes, too short to measure yet.
       </Callout>
     )
   } else if (report.error) {
