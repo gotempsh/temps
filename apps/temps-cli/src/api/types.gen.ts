@@ -42313,6 +42313,11 @@ export type TimelineDetail = {
     type: 'error';
 } | {
     duration_ms?: number | null;
+    /**
+     * The replay's record id, which the console's replay page and
+     * `/visitors/{visitor_id}/session-replays/{id}` take.
+     */
+    id: number;
     replay_id: string;
     type: 'replay';
     url?: string | null;

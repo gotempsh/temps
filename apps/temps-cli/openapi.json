@@ -90117,6 +90117,11 @@
                   "null"
                 ]
               },
+              "id": {
+                "description": "The replay's record id, which the console's replay page and\n`/visitors/{visitor_id}/session-replays/{id}` take.",
+                "format": "int32",
+                "type": "integer"
+              },
               "replay_id": {
                 "type": "string"
               },
@@ -90134,6 +90139,7 @@
               }
             },
             "required": [
+              "id",
               "replay_id",
               "type"
             ],
