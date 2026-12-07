@@ -72,6 +72,7 @@ pub use manager::{
     ServiceLinkedDatabases, MAX_INVENTORY_ENTRIES,
 };
 pub use manager::{LostClusterMember, LostMemberSweep};
+pub use manager::{LostMemberRetirementStopped, RetiredClusterMember};
 pub use manager::{
     MemberAddressError, StandaloneAddressFollower, CONTROL_PLANE_MEMBER_FOLLOW_INTERVAL,
 };

@@ -804,10 +804,25 @@ impl PostgresService {
         docker: &Docker,
         container_id: &str,
     ) -> Result<()> {
+        self.wait_for_container_health_within(docker, container_id, CONTAINER_HEALTH_WAIT)
+            .await
+    }
+
+    /// [`Self::wait_for_container_health`] for at most `max_wait`. A
+    /// container that exits, or keeps restarting until the wait runs out
+    /// (PostgreSQL refusing to start, under a restart policy), fails with
+    /// its state and its last log lines, which say why.
+    pub(super) async fn wait_for_container_health_within(
+        &self,
+        docker: &Docker,
+        container_id: &str,
+        max_wait: Duration,
+    ) -> Result<()> {
         let mut delay = Duration::from_millis(500);
         let mut total_wait = Duration::from_secs(0);
-        let max_wait = Duration::from_secs(90);
         let max_delay = Duration::from_secs(2);
+        let restarts_before =
+            crate::externalsvc::restore_container_state::restart_count(docker, container_id).await;
 
         while total_wait < max_wait {
             let info = docker
@@ -840,13 +855,13 @@ impl PostgresService {
                     || state.status == Some(bollard::models::ContainerStateStatusEnum::DEAD)
                 {
                     let exit_code = state.exit_code.unwrap_or(-1);
-                    return Err(EngineError::failed(
-                        &self.name,
-                        format!(
-                            "PostgreSQL container exited unexpectedly with code {}",
-                            exit_code
-                        ),
-                    ));
+                    let base = format!(
+                        "PostgreSQL container '{container_id}' exited unexpectedly with code \
+                         {exit_code}"
+                    );
+                    return Err(self
+                        .container_health_failure(docker, container_id, restarts_before, base)
+                        .await);
                 }
             } else {
                 info!("Container {} state is None", container_id);
@@ -862,10 +877,31 @@ impl PostgresService {
             "Container {} health check timed out after {:?}",
             container_id, total_wait
         );
-        Err(EngineError::failed(
-            &self.name,
-            "PostgreSQL container health check timed out",
-        ))
+        let base = format!(
+            "PostgreSQL container '{container_id}' health check timed out after {}s",
+            total_wait.as_secs()
+        );
+        Err(self
+            .container_health_failure(docker, container_id, restarts_before, base)
+            .await)
+    }
+
+    /// `base` with the container's state and last log lines when it is not
+    /// serving: a server that refused to start says why in them.
+    async fn container_health_failure(
+        &self,
+        docker: &Docker,
+        container_id: &str,
+        restarts_before: Option<i64>,
+        base: String,
+    ) -> EngineError {
+        let report = crate::externalsvc::restore_container_state::stopped_container_report(
+            docker,
+            container_id,
+            restarts_before,
+        )
+        .await;
+        EngineError::failed(&self.name, container_health_message(base, report))
     }
 
     /// Validate that a database name is safe for use in SQL identifiers.
@@ -1108,6 +1144,31 @@ impl PostgresService {
             }
         }
     }
+}
+
+/// How long [`PostgresService::wait_for_container_health`] waits.
+const CONTAINER_HEALTH_WAIT: Duration = Duration::from_secs(90);
+
+/// A failed health wait's message: `base`, then, for a container that is
+/// not serving, its state and last log lines.
+fn container_health_message(
+    base: String,
+    report: Option<(
+        crate::externalsvc::restore_container_state::StoppedContainer,
+        String,
+    )>,
+) -> String {
+    let Some((stopped, last_logs)) = report else {
+        return base;
+    };
+    format!(
+        "{base}: the container is {}; its last log lines:\n{last_logs}",
+        crate::externalsvc::restore_container_state::describe_stopped(
+            &stopped.status,
+            &stopped.exit_code,
+            &stopped.restarts,
+        )
+    )
 }
 
 /// Internal port used by PostgreSQL inside the container

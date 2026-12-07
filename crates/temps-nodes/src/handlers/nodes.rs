@@ -572,6 +572,11 @@ pub struct NodeInfoResponse {
     /// control plane, or when they could not be counted.
     #[serde(default)]
     pub live_sandboxes: Option<u64>,
+    /// Managed services and cluster members on this node (F-node-2).
+    /// Draining does not move them: a node with any cannot be removed. `None`
+    /// for the control plane, or when they could not be read.
+    #[serde(default)]
+    pub hosted_services: Option<Vec<HostedServiceResponse>>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -649,6 +654,12 @@ pub struct RemoveNodeResponse {
     /// another node serves nothing until it is redeployed.
     #[serde(default)]
     pub lost_environments: Vec<String>,
+    /// Cluster members of managed services that ran on the node, retired with
+    /// it when it was removed as gone (`force=true` on an unreachable node,
+    /// F-node-8): dropped from their cluster's monitor and deleted. Add a
+    /// member on another node to restore each cluster's redundancy.
+    #[serde(default)]
+    pub retired_members: Vec<String>,
 }
 
 /// Query parameters for removing a node.
@@ -664,6 +675,40 @@ pub struct RemoveNodeQuery {
     /// `lost_environments` (ADR 057).
     #[serde(default)]
     pub force: bool,
+}
+
+/// A managed service on a node, or a member of one, that draining does not
+/// move: the node cannot be removed while any remain (F-node-2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct HostedServiceResponse {
+    pub service_id: i32,
+    pub service_name: String,
+    /// `postgres`, `redis`, ...
+    pub service_type: String,
+    /// The cluster member's container on the node; absent for a service that
+    /// runs on the node as a whole.
+    #[serde(default)]
+    pub member: Option<String>,
+    /// The member's role in its cluster (`primary`, `replica`, `monitor`).
+    #[serde(default)]
+    pub member_role: Option<String>,
+    /// One line naming it, e.g. `postgres 'orders' (id 4) member
+    /// 'orders-node-2' (replica)`.
+    pub description: String,
+}
+
+impl From<crate::services::hosted_services::NodeHostedService> for HostedServiceResponse {
+    fn from(hosted: crate::services::hosted_services::NodeHostedService) -> Self {
+        let description = hosted.describe();
+        Self {
+            service_id: hosted.service_id,
+            service_name: hosted.service_name,
+            service_type: hosted.service_type,
+            member: hosted.member,
+            member_role: hosted.member_role,
+            description,
+        }
+    }
 }
 
 /// Progress of a node drain operation.
@@ -684,8 +729,14 @@ pub struct DrainStatusResponse {
     /// Whether the source node is empty and safe to remove. Replacement
     /// deployments may still be converging asynchronously on other nodes.
     pub drain_complete: bool,
-    /// Can the node be safely removed?
+    /// Can the node be safely removed? Never while it hosts sandboxes or
+    /// managed services (`hosted_services`).
     pub can_remove: bool,
+    /// Managed services and cluster members still on the node. Draining does
+    /// not move them; each has to be moved or deleted before the node can be
+    /// removed.
+    #[serde(default)]
+    pub hosted_services: Vec<HostedServiceResponse>,
     pub message: String,
 }
 
@@ -897,6 +948,7 @@ pub struct ClusterDnsStatusResponse {
         RemoveNodeResponse,
         NodePlacementReference,
         DrainStatusResponse,
+        HostedServiceResponse,
         NodeDnsStatusEntry,
         InternalRoutingMode,
         InternalRedirectState,
@@ -1995,6 +2047,10 @@ async fn register_node_inner(
         // Hash the proof-of-possession token (if any) so the service can
         // constant-time compare it against the stored hash. (ADR-020 WS-1.2.)
         prior_token_hash: request.prior_token.as_deref().map(sha256_hex),
+        name_bound: authorized
+            .token
+            .as_ref()
+            .is_some_and(|token| token.bound_node_name.is_some()),
     };
 
     // The service refuses a node claiming the control plane's own identity
@@ -3034,6 +3090,7 @@ fn control_plane_node_response(app_state: &NodeAdminState) -> NodeInfoResponse {
         // Never removed, so nothing to count for its removal.
         serving_containers: None,
         live_sandboxes: None,
+        hosted_services: None,
     }
 }
 
@@ -3076,10 +3133,25 @@ async fn admin_list_nodes(
             None
         }
     };
+    let mut hosted = match app_state.node_service.hosted_services_by_node().await {
+        Ok(by_node) => Some(by_node),
+        Err(error) => {
+            warn!(%error, "could not read the managed services on each node");
+            None
+        }
+    };
 
     let mut node_responses: Vec<NodeInfoResponse> = nodes
         .into_iter()
         .map(|n| NodeInfoResponse {
+            hosted_services: hosted.as_mut().map(|by_node| {
+                by_node
+                    .remove(&n.id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(HostedServiceResponse::from)
+                    .collect()
+            }),
             serving_containers: serving
                 .as_ref()
                 .map(|counts| counts.get(&n.id).map_or(0, |&count| count as u64)),
@@ -3184,10 +3256,23 @@ async fn admin_get_node(
             None
         }
     };
+    let hosted_services = match app_state.node_service.hosted_services(node.id).await {
+        Ok(hosted) => Some(
+            hosted
+                .into_iter()
+                .map(HostedServiceResponse::from)
+                .collect(),
+        ),
+        Err(error) => {
+            warn!(node_id = node.id, %error, "could not read the managed services on a node");
+            None
+        }
+    };
 
     Ok(Json(NodeInfoResponse {
         serving_containers,
         live_sandboxes,
+        hosted_services,
         id: node.id,
         name: node.name,
         address: node.address,
@@ -3916,6 +4001,7 @@ async fn admin_remove_node(
             placements_updated: Vec::new(),
             lost_environments: Vec::new(),
             node_unreachable: serving_containers == ServingContainers::RecordLost,
+            retired_members: Vec::new(),
         };
     // Refused before anything is removed from the host: a placement that
     // names only this node would be left with none. `remove` checks again
@@ -4028,6 +4114,31 @@ async fn admin_remove_node(
 
         let node_name = node.name.clone();
 
+        // F-node-8: a host gone for good takes its cluster members with it.
+        // They are retired first (dropped from their cluster's monitor, their
+        // rows deleted), so the removal below no longer finds them holding
+        // the node. A reachable node keeps the move-it-first rule.
+        let retired_notes = match retire_lost_node_members(
+            app_state.lost_node_members.as_ref(),
+            node_id,
+            serving_containers,
+        )
+        .await
+        {
+            Ok(notes) => notes,
+            Err(error) => {
+                let outcome = if error.member_kept {
+                    "refused_member_kept"
+                } else {
+                    "member_retirement_failed"
+                };
+                let mut stopped_audit = audit_removal(outcome, confirmed_gone, unremoved_count);
+                stopped_audit.retired_members = describe_retired(&error.retired);
+                record_audit(&app_state, &stopped_audit, node_id).await;
+                return Err(member_retirement_problem(&error));
+            }
+        };
+
         let removal = match app_state
             .node_service
             .remove_with(node_id, serving_containers)
@@ -4039,15 +4150,15 @@ async fn admin_remove_node(
                     NodeError::OnlyPlacementTarget { .. } => "refused_only_placement_target",
                     NodeError::StillServing { .. } => "refused_still_serving",
                     NodeError::HostsComposeStacks { .. } => "refused_compose_stack_home",
+                    NodeError::HostsManagedServices { .. } => "refused_hosts_managed_services",
+                    NodeError::ReachableAgain { .. } => "refused_reachable_again",
                     _ => "failed",
                 };
-                record_audit(
-                    &app_state,
-                    &audit_removal(outcome, confirmed_gone, unremoved_count),
-                    node_id,
-                )
-                .await;
-                return Err(still_serving_problem(&app_state, &node, query.force, error).await);
+                let mut refused_audit = audit_removal(outcome, confirmed_gone, unremoved_count);
+                refused_audit.retired_members = retired_notes.clone();
+                record_audit(&app_state, &refused_audit, node_id).await;
+                let problem = still_serving_problem(&app_state, &node, query.force, error).await;
+                return Err(with_retired_members(problem, &retired_notes));
             }
         };
         let placement_notes: Vec<String> = removal
@@ -4058,6 +4169,7 @@ async fn admin_remove_node(
         let mut removed_audit = audit_removal("removed", confirmed_gone, unremoved_count);
         removed_audit.placements_updated = placement_notes.clone();
         removed_audit.lost_environments = removal.lost_environments.clone();
+        removed_audit.retired_members = retired_notes.clone();
         record_audit(&app_state, &removed_audit, node_id).await;
 
         info!(
@@ -4094,12 +4206,20 @@ async fn admin_remove_node(
                 removal.lost_environments.join("; ")
             ));
         }
+        if !retired_notes.is_empty() {
+            message.push_str(&format!(
+                ". Its cluster members were retired with it; add a member on another node to \
+                 restore each cluster's redundancy: {}",
+                retired_notes.join("; ")
+            ));
+        }
         Ok::<_, Problem>(Json(RemoveNodeResponse {
             id: node_id,
             message,
             orphaned_containers: unremoved,
             placements_updated: removal.placements_updated,
             lost_environments: removal.lost_environments,
+            retired_members: retired_notes,
         }))
     }
     .await;
@@ -4118,6 +4238,70 @@ async fn admin_remove_node(
         }
     }
     result
+}
+
+/// Retire the cluster members on `node_id` when it is being removed as gone
+/// for good (`serving_containers` is [`ServingContainers::RecordLost`]), and
+/// describe each for the response and the audit entry. A reachable node
+/// retires nothing: its members are moved first. Each member is retired only
+/// while the node is still lost by a fresh read, so a node that came back
+/// since the removal looked keeps its members.
+async fn retire_lost_node_members(
+    lost_node_members: &dyn crate::services::hosted_services::LostNodeMembers,
+    node_id: i32,
+    serving_containers: ServingContainers,
+) -> Result<Vec<String>, crate::services::hosted_services::MemberRetirementError> {
+    if serving_containers != ServingContainers::RecordLost {
+        return Ok(Vec::new());
+    }
+    let retired = lost_node_members
+        .retire_members_on_lost_node(node_id)
+        .await?;
+    Ok(describe_retired(&retired))
+}
+
+fn describe_retired(retired: &[crate::services::hosted_services::RetiredMember]) -> Vec<String> {
+    retired
+        .iter()
+        .map(crate::services::hosted_services::RetiredMember::describe)
+        .collect()
+}
+
+/// The problem for a removal that stopped because one of the node's cluster
+/// members was not retired (F-node-8): 409 when a safety rule kept it (its
+/// node came back, it is the confirmed primary, the cluster would lose
+/// quorum), 500 when something failed. The node was not removed; members
+/// already retired stay retired and are listed, and removing it again
+/// retries the rest.
+/// `problem` for a removal that failed after cluster members were already
+/// retired: those stay retired, so the answer names them, each with any
+/// manual monitor-drop command, as a successful removal would.
+fn with_retired_members(problem: Problem, retired: &[String]) -> Problem {
+    if retired.is_empty() {
+        problem
+    } else {
+        problem.with_value("retired_members", retired.to_vec())
+    }
+}
+
+fn member_retirement_problem(
+    error: &crate::services::hosted_services::MemberRetirementError,
+) -> Problem {
+    let (status, title) = if error.member_kept {
+        (StatusCode::CONFLICT, "Cluster Member Kept")
+    } else {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Cluster Members Not Retired",
+        )
+    };
+    problemdetails::new(status)
+        .with_title(title)
+        .with_detail(format!(
+            "{error}. The node was not removed; remove it again to retry."
+        ))
+        .with_value("node_id", error.node_id)
+        .with_value("retired_members", describe_retired(&error.retired))
 }
 
 /// The problem for a failed removal. A [`NodeError::StillServing`] refusal
@@ -4222,8 +4406,14 @@ async fn admin_drain_status(
         .await
         .map_err(Problem::from)?;
 
+    let hosted = app_state
+        .node_service
+        .hosted_services(node_id)
+        .await
+        .map_err(Problem::from)?;
+
     let unreachable = crate::services::node_service::node_is_unreachable(&node, chrono::Utc::now());
-    Ok(Json(drain_status(
+    Ok(Json(drain_status_hosting(
         node_id,
         node.name,
         node.status,
@@ -4234,6 +4424,7 @@ async fn admin_drain_status(
             replica_shortfall,
         },
         unreachable,
+        hosted,
     )))
 }
 
@@ -4256,7 +4447,51 @@ struct DrainCounts {
 /// so instead of reporting progress (ADR 057). An active node the control
 /// plane reaches with nothing serving from it is removed in one step, with
 /// no drain first.
+#[cfg(test)]
 fn drain_status(
+    node_id: i32,
+    node_name: String,
+    status: String,
+    counts: DrainCounts,
+    unreachable: bool,
+) -> DrainStatusResponse {
+    drain_status_hosting(node_id, node_name, status, counts, unreachable, Vec::new())
+}
+
+/// [`drain_status`] of a node that also hosts `hosted` managed services or
+/// cluster members (F-node-2). Draining does not move them, so the node is
+/// never removable while any remain, and the message names each one.
+fn drain_status_hosting(
+    node_id: i32,
+    node_name: String,
+    status: String,
+    counts: DrainCounts,
+    unreachable: bool,
+    hosted: Vec<crate::services::hosted_services::NodeHostedService>,
+) -> DrainStatusResponse {
+    let hosted_blocker =
+        crate::services::hosted_services::hosted_services_blocker(&node_name, &hosted);
+    let mut response = drain_progress(node_id, node_name, status, counts, unreachable);
+    if let Some(blocker) = hosted_blocker {
+        // Sandboxes are named first: their message already says the node
+        // cannot be removed. Otherwise a node that would be removable says
+        // what still holds it, and one still draining says so up front.
+        if response.remaining_sandboxes == 0 && response.can_remove {
+            response.message = blocker;
+        } else {
+            response.message = format!("{} {blocker}", response.message);
+        }
+        response.can_remove = false;
+    }
+    response.hosted_services = hosted
+        .into_iter()
+        .map(HostedServiceResponse::from)
+        .collect();
+    response
+}
+
+/// Drain progress from the containers and sandboxes on the node alone.
+fn drain_progress(
     node_id: i32,
     node_name: String,
     status: String,
@@ -4329,6 +4564,7 @@ fn drain_status(
         replica_shortfall,
         drain_complete,
         can_remove,
+        hosted_services: Vec::new(),
         message,
     }
 }
@@ -4686,6 +4922,14 @@ impl From<NodeError> for Problem {
                     .with_value("node_name", node_name.clone())
                     .with_value("services", services)
             }
+            NodeError::ReachableAgain {
+                node_id,
+                ref node_name,
+            } => problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Node Reachable Again")
+                .with_detail(error.to_string())
+                .with_value("node_id", node_id)
+                .with_value("node_name", node_name.clone()),
             NodeError::StillServing {
                 node_id,
                 ref node_name,
@@ -4707,13 +4951,24 @@ impl From<NodeError> for Problem {
                 .with_value("node_id", node_id)
                 .with_value("node_name", node_name.clone())
                 .with_value("compose_stacks", count),
-            NodeError::IdentityConflict { ref name } => problemdetails::new(StatusCode::CONFLICT)
-                .with_title("Node Identity Conflict")
-                .with_detail(format!(
-                    "Node '{}' is currently active; re-registering a different identity requires \
-                     proof of the current token, or the node must be drained/removed first",
-                    name
-                )),
+            NodeError::IdentityConflict {
+                ref name,
+                node_id,
+                ref status,
+                ref suggested_name,
+            } => {
+                let detail = error.to_string();
+                let problem = problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Node Identity Conflict")
+                    .with_detail(detail)
+                    .with_value("node_name", name.clone())
+                    .with_value("node_id", node_id)
+                    .with_value("node_status", status.clone());
+                match suggested_name {
+                    Some(suggested) => problem.with_value("suggested_name", suggested.clone()),
+                    None => problem,
+                }
+            }
             NodeError::IdentityClaimed {
                 ref claimed,
                 ref owner,
@@ -5099,6 +5354,157 @@ mod tests {
         }
     }
 
+    /// F-node-8: removing a gone host retires its cluster members.
+    mod lost_node_member_retirement {
+        use super::super::{
+            member_retirement_problem, retire_lost_node_members, with_retired_members,
+        };
+        use crate::handlers::wireguard_mesh::admin_test_support::RecordingLostNodeMembers;
+        use crate::services::hosted_services::RetiredMember;
+        use crate::services::node_service::NodeError;
+        use crate::services::node_service::ServingContainers;
+        use axum::http::StatusCode;
+        use temps_core::problemdetails::Problem;
+
+        fn retired(member: &str, monitor_drop_error: Option<&str>) -> RetiredMember {
+            RetiredMember {
+                service_id: 7,
+                service_name: "orders".to_string(),
+                member: member.to_string(),
+                monitor_drop_error: monitor_drop_error.map(str::to_string),
+            }
+        }
+
+        #[tokio::test]
+        async fn a_forced_removal_of_a_gone_host_retires_and_names_its_members() {
+            let members = RecordingLostNodeMembers {
+                retired: vec![
+                    retired("orders-node-2", None),
+                    retired(
+                        "orders-node-3",
+                        Some("the monitor did not answer within 20s"),
+                    ),
+                ],
+                ..Default::default()
+            };
+
+            let notes = retire_lost_node_members(&members, 4, ServingContainers::RecordLost)
+                .await
+                .expect("retired");
+
+            assert_eq!(*members.asked.lock().unwrap(), vec![4]);
+            assert_eq!(notes.len(), 2, "{notes:?}");
+            assert!(notes[0].contains("'orders-node-2'"), "{}", notes[0]);
+            assert!(
+                notes[0].contains("dropped from its cluster's monitor"),
+                "{}",
+                notes[0]
+            );
+            assert!(
+                notes[1].contains("did not answer within 20s"),
+                "{}",
+                notes[1]
+            );
+            assert!(
+                notes[1].contains("pg_autoctl drop node --force --name orders-node-3"),
+                "{}",
+                notes[1]
+            );
+        }
+
+        /// A reachable node moves its members first; its removal never
+        /// retires them.
+        #[tokio::test]
+        async fn a_reachable_node_retires_nothing() {
+            let members = RecordingLostNodeMembers {
+                retired: vec![retired("orders-node-2", None)],
+                ..Default::default()
+            };
+
+            let notes = retire_lost_node_members(&members, 4, ServingContainers::Refuse)
+                .await
+                .expect("nothing to do");
+
+            assert!(notes.is_empty());
+            assert!(members.asked.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_failed_retirement_stops_the_removal_with_a_500_naming_the_node() {
+            let members = RecordingLostNodeMembers {
+                fail: true,
+                ..Default::default()
+            };
+
+            let error = retire_lost_node_members(&members, 4, ServingContainers::RecordLost)
+                .await
+                .expect_err("refused");
+            let problem = member_retirement_problem(&error);
+
+            assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+            let body = serde_json::to_string(&problem.body).unwrap();
+            assert!(body.contains("Cluster Members Not Retired"), "{body}");
+            assert!(body.contains("monitor lookup failed"), "{body}");
+            assert!(body.contains("was not removed"), "{body}");
+            assert_eq!(problem.body.get("node_id"), Some(&serde_json::json!(4)));
+        }
+
+        /// A node that heartbeats again partway through keeps the members
+        /// not yet retired: the removal stops with a 409 that names the
+        /// member kept and lists the ones already retired.
+        #[tokio::test]
+        async fn a_node_that_came_back_mid_retirement_keeps_the_rest_with_a_409() {
+            let members = RecordingLostNodeMembers {
+                retired: vec![retired("orders-node-2", None)],
+                fail: true,
+                kept: true,
+                ..Default::default()
+            };
+
+            let error = retire_lost_node_members(&members, 4, ServingContainers::RecordLost)
+                .await
+                .expect_err("kept");
+            let problem = member_retirement_problem(&error);
+
+            assert_eq!(problem.status_code, StatusCode::CONFLICT);
+            let body = serde_json::to_string(&problem.body).unwrap();
+            assert!(body.contains("Cluster Member Kept"), "{body}");
+            assert!(body.contains("reachable again"), "{body}");
+            assert!(body.contains("was not removed"), "{body}");
+            let listed = problem.body.get("retired_members").expect("listed");
+            assert!(listed.to_string().contains("orders-node-2"), "{listed}");
+        }
+
+        /// Members retired before the removal itself was refused stay
+        /// retired: the refusal names them, with their manual monitor-drop
+        /// command, and says nothing of retirement when there were none.
+        #[test]
+        fn a_refusal_after_retirement_names_the_members_retired() {
+            let refusal = || {
+                Problem::from(NodeError::ReachableAgain {
+                    node_id: 4,
+                    node_name: "worker-4".to_string(),
+                })
+            };
+            let notes = vec![
+                "postgres 'orders' (id 4) member 'orders-node-2': run `pg_autoctl drop node \
+                 --force` on the monitor"
+                    .to_string(),
+            ];
+
+            let problem = with_retired_members(refusal(), &notes);
+
+            assert_eq!(problem.status_code, StatusCode::CONFLICT);
+            assert_eq!(
+                problem.body.get("retired_members"),
+                Some(&serde_json::json!(notes))
+            );
+            assert!(!with_retired_members(refusal(), &[])
+                .body
+                .contains_key("retired_members"));
+        }
+    }
+
     // ── Admin routes: who may call them ─────────────────────────────────
 
     fn admin_router(db: MockDatabase) -> Router {
@@ -5372,6 +5778,113 @@ mod tests {
         // An unreachable node keeps the force flow (ADR 057).
         let gone = drain_status(4, "worker-4".into(), "active".into(), counts(0, 0, 0), true);
         assert!(!gone.can_remove);
+    }
+
+    fn ha_member(node_id: i32) -> crate::services::hosted_services::NodeHostedService {
+        crate::services::hosted_services::NodeHostedService {
+            node_id,
+            service_id: 12,
+            service_name: "orders-db".to_string(),
+            service_type: "postgres".to_string(),
+            member: Some("orders-db-node-2".to_string()),
+            member_role: Some("replica".to_string()),
+        }
+    }
+
+    /// F-node-2: a drained node with an HA member still on it is not
+    /// removable, and the status names the member and how to move it.
+    #[test]
+    fn a_drained_node_with_an_ha_member_cannot_be_removed() {
+        let drained = drain_status_hosting(
+            4,
+            "worker-4".into(),
+            "drained".into(),
+            counts(0, 0, 0),
+            false,
+            vec![ha_member(4)],
+        );
+        assert!(drained.drain_complete);
+        assert!(!drained.can_remove);
+        assert_eq!(drained.hosted_services.len(), 1);
+        assert_eq!(
+            drained.hosted_services[0].description,
+            "postgres 'orders-db' (id 12) member 'orders-db-node-2' (replica)"
+        );
+        assert!(
+            drained.message.contains("member 'orders-db-node-2'")
+                && drained.message.contains("Members tab"),
+            "{}",
+            drained.message
+        );
+        assert!(
+            !drained.message.contains("can be safely"),
+            "{}",
+            drained.message
+        );
+
+        // Empty of members it is removable again, with the usual message.
+        let empty = drain_status_hosting(
+            4,
+            "worker-4".into(),
+            "drained".into(),
+            counts(0, 0, 0),
+            false,
+            Vec::new(),
+        );
+        assert!(empty.can_remove && empty.hosted_services.is_empty());
+
+        // An offline node and an empty active one are held the same way.
+        for (status, unreachable) in [("offline", true), ("active", false)] {
+            let held = drain_status_hosting(
+                4,
+                "worker-4".into(),
+                status.into(),
+                counts(0, 0, 0),
+                unreachable,
+                vec![ha_member(4)],
+            );
+            assert!(!held.can_remove, "{status}");
+        }
+    }
+
+    /// Still draining, the status says up front which members it will not
+    /// move; with sandboxes too, the sandbox message comes first.
+    #[test]
+    fn a_draining_node_names_the_members_it_will_not_move() {
+        let draining = drain_status_hosting(
+            4,
+            "worker-4".into(),
+            "draining".into(),
+            counts(2, 2, 0),
+            false,
+            vec![ha_member(4)],
+        );
+        assert!(draining.message.starts_with("Draining: 2 container(s)"));
+        assert!(
+            draining.message.contains("orders-db-node-2"),
+            "{}",
+            draining.message
+        );
+
+        let sandboxes = drain_status_hosting(
+            4,
+            "worker-4".into(),
+            "drained".into(),
+            counts(0, 0, 1),
+            false,
+            vec![ha_member(4)],
+        );
+        assert!(!sandboxes.can_remove);
+        assert!(
+            sandboxes.message.contains("sandbox"),
+            "{}",
+            sandboxes.message
+        );
+        assert!(
+            sandboxes.message.contains("orders-db-node-2"),
+            "{}",
+            sandboxes.message
+        );
     }
 
     /// A drain whose node stopped heartbeating can never move its

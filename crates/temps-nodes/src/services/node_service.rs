@@ -435,6 +435,15 @@ pub enum NodeError {
         services: Vec<NodeServiceReference>,
     },
 
+    /// A removal of a node as gone ([`ServingContainers::RecordLost`]) found
+    /// it heartbeating again under its row lock.
+    #[error(
+        "Node '{node_name}' (id {node_id}) is sending heartbeats again, so it was not removed as \
+         a gone host. Remove it again: a reachable node is removed the normal way, once it runs \
+         nothing"
+    )]
+    ReachableAgain { node_id: i32, node_name: String },
+
     #[error(
         "Node '{node_name}' (id {node_id}) still has {count} container(s) of current or \
          in-progress deployments, or of the deployment a rollout in progress would fall back \
@@ -464,8 +473,27 @@ pub enum NodeError {
     #[error("Invalid node configuration: {message}")]
     Validation { message: String },
 
-    #[error("Node '{name}' is currently active; re-registering a different identity (token/address/WireGuard key) requires proof of the current token, or the node must be drained/removed first")]
-    IdentityConflict { name: String },
+    /// F-node-9: a registration named an existing node but brought another
+    /// identity (token, address or WireGuard key) without proof that it is
+    /// that node. A node is never taken over by its name, whatever its status.
+    #[error(
+        "Node '{name}' (id {node_id}, {status}) already exists, and this machine did not prove it \
+         is that node: it sent no agent token of that node, or one that does not match. A node \
+         is never taken over by its name. Join this machine as a new node under another name{}, \
+         or, if node '{name}' is gone for good, remove it first \
+         (DELETE /internal/nodes/{node_id}?force=true) and join again",
+        suggested_name
+            .as_deref()
+            .map(|name| format!(" (for example '{name}')"))
+            .unwrap_or_default()
+    )]
+    IdentityConflict {
+        name: String,
+        node_id: i32,
+        status: String,
+        /// A name no node holds yet, for joining this machine as a new node.
+        suggested_name: Option<String>,
+    },
 
     #[error("Identity '{claimed}' is already held by node '{owner}'; a node cannot register under another node's name or address")]
     IdentityClaimed { claimed: String, owner: String },
@@ -852,6 +880,9 @@ pub struct RegisterNodeRequest {
     /// `None` for first-time registration or when no proof is offered.
     /// (ADR-020 WS-1.2 / enroll-1.)
     pub prior_token_hash: Option<String>,
+    /// The enrollment token is bound to this name: an identity conflict
+    /// suggests no other name, which that token could not register.
+    pub name_bound: bool,
 }
 
 /// A node's container platform changed (or was reported for the first time).
@@ -1079,11 +1110,6 @@ pub struct DnsResolverHeartbeatUpdate {
     pub record_count: i32,
 }
 
-/// A node whose last heartbeat is within this window (and still marked
-/// "active") is considered live, and its identity may not be silently rebound
-/// by a re-registration. Mirrors the health-check stale threshold.
-const NODE_LIVE_THRESHOLD_SECS: i64 = 90;
-
 /// Merge the ADR-045 advertised Docker socket grant into the capacity JSON a
 /// heartbeat will persist.
 ///
@@ -1202,6 +1228,26 @@ pub async fn proven_rejoin<C: ConnectionTrait>(
         });
     }
     Ok(Some(node))
+}
+
+/// How many numbered names [`NodeService::free_node_name`] tries.
+const MAX_SUGGESTED_NAME_SUFFIX: u32 = 99;
+
+/// `base-N` for the smallest `N >= 2` not in `taken` (lowercased names), if
+/// it is a valid node name. Pure, so the choice is testable.
+fn first_free_name(base: &str, taken: &HashSet<String>) -> Option<String> {
+    (2..=MAX_SUGGESTED_NAME_SUFFIX)
+        .map(|n| format!("{base}-{n}"))
+        .find(|name| !taken.contains(&name.to_lowercase()))
+        .filter(|name| is_valid_node_name(name))
+}
+
+/// `value` with the SQL `LIKE` wildcards and the escape character escaped.
+fn escape_like(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
 }
 
 /// Which of the identities a registration claims collides with `owner`'s.
@@ -1912,35 +1958,58 @@ impl NodeService {
                 || existing_node.wg_public_key != request.wg_public_key;
 
             if identity_change {
-                let proven = match &request.prior_token_hash {
-                    Some(h) => constant_time_eq(h.as_bytes(), existing_node.token_hash.as_bytes()),
-                    None => false,
+                // F-node-9: only the node's current agent token proves the
+                // caller is that node. Its name is the machine's hostname by
+                // default, so a new machine with a dead node's hostname would
+                // otherwise inherit that node's ID, placements and records.
+                // Liveness does not matter: a dead node stays dead until it is
+                // removed, and the machine joins as a new node.
+                //
+                // The current token proves it whether it comes as the prior
+                // token or as the token itself: a join whose answer was lost
+                // after this control plane stored its new token retries with
+                // that same token (`temps join` stages it on disk first),
+                // while `agent.json` still holds the one it replaced. Both
+                // hashes are of raw tokens the handler received.
+                let holds = |hash: &str| {
+                    constant_time_eq(hash.as_bytes(), existing_node.token_hash.as_bytes())
                 };
-                let is_live = existing_node.status == "active"
-                    && existing_node
-                        .last_heartbeat
-                        .map(|h| (chrono::Utc::now() - h).num_seconds() < NODE_LIVE_THRESHOLD_SECS)
-                        .unwrap_or(false);
-
-                if is_live && !proven {
+                let proven = request.prior_token_hash.as_deref().is_some_and(holds)
+                    || holds(&request.token_hash);
+                if !proven {
+                    // A token bound to this name cannot register another, so
+                    // a suggestion would only send the join into a 403.
+                    let suggested_name = if request.name_bound {
+                        None
+                    } else {
+                        self.free_node_name(&existing_node.name).await?
+                    };
                     tracing::warn!(
                         node_id = existing_node.id,
                         node_name = %existing_node.name,
+                        status = %existing_node.status,
+                        prior_token_sent = request.prior_token_hash.is_some(),
                         old_address = %existing_node.address,
                         new_address = %request.address,
-                        "Rejected node re-registration: identity change on a live node with no proof of the current token (possible takeover via shared join token)"
+                        "Refused a registration under an existing node's name without proof of \
+                         its current token; the machine must join as a new node"
                     );
-                    return Err(NodeError::IdentityConflict { name: request.name });
+                    return Err(NodeError::IdentityConflict {
+                        name: request.name,
+                        node_id: existing_node.id,
+                        status: existing_node.status,
+                        suggested_name,
+                    });
                 }
 
                 tracing::warn!(
                     node_id = existing_node.id,
                     node_name = %existing_node.name,
-                    proven,
-                    is_live,
+                    status = %existing_node.status,
                     old_address = %existing_node.address,
                     new_address = %request.address,
-                    "Node identity re-bound (token/address/WireGuard key changed)"
+                    "Node identity re-bound with proof of its current token \
+                     (token/address/WireGuard key changed)"
                 );
             }
 
@@ -2007,6 +2076,30 @@ impl NodeService {
         );
 
         Ok(node)
+    }
+
+    /// The first of `base-2`, `base-3`, ... that no node holds as its name,
+    /// for a machine that must join as a new node because `base` is taken
+    /// (F-node-9). One query; `None` past the [`MAX_SUGGESTED_NAME_SUFFIX`]th,
+    /// or when the result would not be a valid node name.
+    async fn free_node_name(&self, base: &str) -> Result<Option<String>, NodeError> {
+        let prefix = format!("{}-", base.to_lowercase());
+        let taken: HashSet<String> = nodes::Entity::find()
+            .select_only()
+            .column(nodes::Column::Name)
+            .filter(
+                sea_orm::sea_query::Expr::expr(sea_orm::sea_query::Func::lower(
+                    sea_orm::sea_query::Expr::col(nodes::Column::Name),
+                ))
+                .like(format!("{}%", escape_like(&prefix))),
+            )
+            .into_tuple::<String>()
+            .all(self.db.as_ref())
+            .await?
+            .into_iter()
+            .map(|name| name.to_lowercase())
+            .collect();
+        Ok(first_free_name(base, &taken))
     }
 
     /// Update a node's heartbeat timestamp and capacity metrics.
@@ -3115,6 +3208,19 @@ impl NodeService {
                 });
             }
         }
+        // A removal as gone stops once the node is back, even with nothing
+        // serving from it and no stack data on it (those are refused above):
+        // the row read under this lock is the one that counts (F-node-8: a
+        // heartbeat may have arrived after its last cluster member was
+        // retired).
+        if serving_containers == ServingContainers::RecordLost
+            && !node_is_unreachable(&locked, chrono::Utc::now())
+        {
+            return Err(NodeError::ReachableAgain {
+                node_id,
+                node_name: locked.name,
+            });
+        }
         crate::services::compose_placement::release_placements_on_node(&txn, node_id, &released)
             .await?;
 
@@ -3158,6 +3264,7 @@ impl NodeService {
             .await?;
 
         Self::remove_service_access_on(&txn, node_id).await?;
+        Self::reanchor_clusters_off(&txn, node_id).await?;
         nodes::Entity::delete_by_id(node_id).exec(&txn).await?;
         txn.commit().await?;
 
@@ -3732,6 +3839,40 @@ impl NodeService {
 
     /// Managed services placed on `node_id`, or with a cluster member there,
     /// in id order. One query.
+    /// Move the anchor (`external_services.node_id`) of every cluster
+    /// service created on `node_id` to the node of one of its members, so
+    /// the node's deletion does not set it to NULL, which means the control
+    /// plane. The guard above admitted the removal, so no member is on the
+    /// node: the cluster lives on its members' nodes, and with every member
+    /// on the control plane the anchor is NULL, rightly.
+    async fn reanchor_clusters_off<C: sea_orm::ConnectionTrait>(
+        db: &C,
+        node_id: i32,
+    ) -> Result<u64, NodeError> {
+        let moved = db
+            .execute(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DbBackend::Postgres,
+                "UPDATE external_services s \
+                 SET node_id = (SELECT m.node_id FROM service_members m \
+                                WHERE m.service_id = s.id AND m.node_id IS NOT NULL \
+                                  AND m.node_id <> $1 \
+                                ORDER BY m.id LIMIT 1), \
+                     updated_at = NOW() \
+                 WHERE s.node_id = $1 AND s.topology = 'cluster'",
+                [node_id.into()],
+            ))
+            .await?
+            .rows_affected();
+        if moved > 0 {
+            tracing::info!(
+                node_id,
+                services = moved,
+                "Re-anchored cluster services created on a removed node onto their members' nodes"
+            );
+        }
+        Ok(moved)
+    }
+
     async fn managed_services_on<C: sea_orm::ConnectionTrait>(
         db: &C,
         node_id: i32,
@@ -3741,10 +3882,24 @@ impl NodeService {
             .from(service_members::Entity)
             .and_where(service_members::Column::NodeId.eq(node_id))
             .to_owned();
+        // A cluster with members anywhere is held by its members only, not
+        // by the node it was created on (see `hosted_services`); the node's
+        // removal re-anchors it.
+        let any_member = sea_orm::sea_query::Query::select()
+            .column(service_members::Column::ServiceId)
+            .from(service_members::Entity)
+            .to_owned();
+        let anchored_here = Condition::all()
+            .add(external_services::Column::NodeId.eq(node_id))
+            .add(
+                Condition::any()
+                    .add(external_services::Column::Topology.ne("cluster"))
+                    .add(external_services::Column::Id.not_in_subquery(any_member)),
+            );
         let services = external_services::Entity::find()
             .filter(
                 Condition::any()
-                    .add(external_services::Column::NodeId.eq(node_id))
+                    .add(anchored_here)
                     .add(external_services::Column::Id.in_subquery(members_here)),
             )
             .order_by_asc(external_services::Column::Id)
@@ -3758,6 +3913,26 @@ impl NodeService {
                 service_type: s.service_type,
             })
             .collect())
+    }
+
+    /// The managed services and cluster members on `node_id` (F-node-2):
+    /// draining does not move them, and the node cannot be removed while any
+    /// remain.
+    pub async fn hosted_services(
+        &self,
+        node_id: i32,
+    ) -> Result<Vec<crate::services::hosted_services::NodeHostedService>, NodeError> {
+        Ok(crate::services::hosted_services::hosted_services_on(self.db.as_ref(), node_id).await?)
+    }
+
+    /// [`Self::hosted_services`] of every node, by node ID. One query.
+    pub async fn hosted_services_by_node(
+        &self,
+    ) -> Result<
+        std::collections::HashMap<i32, Vec<crate::services::hosted_services::NodeHostedService>>,
+        NodeError,
+    > {
+        Ok(crate::services::hosted_services::hosted_services_by_node(self.db.as_ref()).await?)
     }
 
     async fn live_sandbox_count_on<C: sea_orm::ConnectionTrait>(
@@ -4991,6 +5166,7 @@ mod tests {
             labels: serde_json::json!({}),
             edge_public_key: None,
             prior_token_hash: None,
+            name_bound: false,
         }
     }
 
@@ -5098,6 +5274,11 @@ mod tests {
                 };
                 4
             ])
+            // re-anchor clusters created on the node (none here)
+            .append_exec_results(vec![sea_orm::MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 0,
+            }])
             .append_exec_results(vec![sea_orm::MockExecResult {
                 last_insert_id: 0,
                 rows_affected: 1,
@@ -6547,14 +6728,13 @@ mod tests {
                 .into_connection(),
         );
         let service = NodeService::new(db.clone());
+        let mut request = register_req("worker-1", "new-hash", "https://10.100.0.3:3100");
+        // The worker proves it is the node: it sends its current agent token.
+        request.prior_token_hash = Some("hash123".to_string());
         service
-            .register(register_req(
-                "worker-1",
-                "new-hash",
-                "https://10.100.0.3:3100",
-            ))
+            .register(request)
             .await
-            .expect("an offline node may re-register");
+            .expect("an offline node may re-register with proof of its token");
         drop(service);
 
         let log = Arc::try_unwrap(db)
@@ -6567,9 +6747,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_register_reconnect_offline_node_rebinds() {
-        // An OFFLINE node being re-provisioned with new credentials is the
-        // legitimate re-registration case — it must succeed. (ADR-020 WS-1.2.)
+    async fn test_register_reconnect_offline_node_rebinds_with_proof() {
+        // An offline node re-provisioned with new credentials is rebound when
+        // the worker proves it is that node with its current agent token.
         let mut offline = sample_node();
         offline.status = "offline".to_string();
 
@@ -6580,16 +6760,270 @@ mod tests {
             .into_connection();
         let service = NodeService::new(Arc::new(db));
 
-        let result = service
-            .register(register_req(
-                "worker-1",
-                "new-hash",
-                "https://10.100.0.3:3100",
-            ))
-            .await;
+        let mut request = register_req("worker-1", "new-hash", "https://10.100.0.3:3100");
+        request.prior_token_hash = Some("hash123".to_string());
+        let result = service.register(request).await;
 
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap().name, "worker-1");
+        assert_eq!(result.expect("rebound with proof").name, "worker-1");
+    }
+
+    /// Against the real schema: a cluster created on node A whose members
+    /// all run elsewhere does not hold A (inventory and removal guard), while
+    /// a standalone service and a member-less cluster still do; removing A
+    /// re-anchors the cluster onto a member's node instead of letting the
+    /// foreign key set it to NULL (the control plane).
+    #[tokio::test]
+    async fn a_cluster_created_on_a_node_its_members_left_does_not_hold_it() {
+        use sea_orm::{FromQueryResult, Statement};
+        use temps_test_utils::TestDatabase;
+
+        #[derive(FromQueryResult)]
+        struct Id {
+            id: i32,
+        }
+        #[derive(FromQueryResult)]
+        struct Anchor {
+            node_id: Option<i32>,
+        }
+        let database = match TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error) => {
+                eprintln!("test database unavailable, skipping: {error}");
+                return;
+            }
+        };
+        let conn = database.connection_arc();
+        let c = conn.as_ref();
+        let insert = |sql: String| async move {
+            Id::find_by_statement(Statement::from_string(DatabaseBackend::Postgres, sql))
+                .one(c)
+                .await
+                .expect("insert")
+                .expect("returned id")
+                .id
+        };
+        let node = |name: &'static str, address: &'static str| {
+            insert(format!(
+                "INSERT INTO nodes (name, token_hash, address, private_address, role, status, \
+                     labels, capacity, created_at, updated_at) \
+                 VALUES ('{name}', 'hash-{name}', 'https://{address}:3100', '{address}', \
+                     'worker', 'offline', '{{}}'::jsonb, '{{}}'::jsonb, NOW(), NOW()) \
+                 RETURNING id"
+            ))
+        };
+        let gone = node("gone-1", "10.100.0.11").await;
+        let other = node("other-1", "10.100.0.12").await;
+        let service = |name: &'static str, topology: &'static str, node_id: i32| {
+            insert(format!(
+                "INSERT INTO external_services (name, service_type, status, topology, node_id, \
+                     created_at, updated_at) \
+                 VALUES ('{name}', 'postgres', 'running', '{topology}', {node_id}, NOW(), NOW()) \
+                 RETURNING id"
+            ))
+        };
+        let moved = service("orders", "cluster", gone).await;
+        let empty_cluster = service("ledger", "cluster", gone).await;
+        let standalone = service("cache", "standalone", gone).await;
+        insert(format!(
+            "INSERT INTO service_members (service_id, role, container_name, status, ordinal, \
+                 node_id, created_at, updated_at) \
+             VALUES ({moved}, 'replica', 'orders-node-2', 'running', 2, {other}, NOW(), NOW()) \
+             RETURNING id"
+        ))
+        .await;
+
+        let hosted: Vec<i32> = crate::services::hosted_services::hosted_services_on(c, gone)
+            .await
+            .expect("inventory")
+            .into_iter()
+            .map(|h| h.service_id)
+            .collect();
+        assert_eq!(hosted, vec![empty_cluster, standalone]);
+        let on_other = crate::services::hosted_services::hosted_services_on(c, other)
+            .await
+            .expect("inventory");
+        assert_eq!(on_other.len(), 1);
+        assert_eq!(on_other[0].member.as_deref(), Some("orders-node-2"));
+
+        let guarded: Vec<i32> = NodeService::managed_services_on(c, gone)
+            .await
+            .expect("guard")
+            .into_iter()
+            .map(|s| s.service_id)
+            .collect();
+        assert_eq!(guarded, vec![empty_cluster, standalone]);
+
+        // Once the blocking ones are gone, the removal re-anchors the cluster.
+        c.execute(Statement::from_string(
+            DatabaseBackend::Postgres,
+            format!("DELETE FROM external_services WHERE id IN ({empty_cluster}, {standalone})"),
+        ))
+        .await
+        .expect("delete");
+        assert!(NodeService::managed_services_on(c, gone)
+            .await
+            .expect("guard")
+            .is_empty());
+        assert_eq!(
+            NodeService::reanchor_clusters_off(c, gone)
+                .await
+                .expect("re-anchor"),
+            1
+        );
+        let anchor = Anchor::find_by_statement(Statement::from_string(
+            DatabaseBackend::Postgres,
+            format!("SELECT node_id FROM external_services WHERE id = {moved}"),
+        ))
+        .one(c)
+        .await
+        .expect("read")
+        .expect("row");
+        assert_eq!(anchor.node_id, Some(other));
+    }
+
+    /// F-node-9: a join whose answer was lost after the control plane
+    /// stored its new token retries with that token, from a changed address
+    /// and with the replaced token as its prior one: holding the stored
+    /// token proves it is the node.
+    #[tokio::test]
+    async fn a_retry_with_the_token_already_stored_is_proven() {
+        let mut node = sample_node();
+        node.token_hash = "token-b-hash".to_string();
+
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![node]]) // find by name
+            .append_query_results(vec![Vec::<nodes::Model>::new()]) // unclaimed
+            .append_query_results(vec![vec![sample_node()]]) // update
+            .into_connection();
+        let service = NodeService::new(Arc::new(db));
+
+        let mut request = register_req("worker-1", "token-b-hash", "https://10.100.0.9:3100");
+        request.prior_token_hash = Some("token-a-hash".to_string());
+        let result = service.register(request).await;
+
+        assert_eq!(result.expect("proven by the stored token").name, "worker-1");
+    }
+
+    /// F-node-9: a new machine with a dead node's hostname never takes over
+    /// that node's ID and records, whatever the dead node's status. It is
+    /// told to join as a new node, with a free name to use.
+    #[tokio::test]
+    async fn a_same_name_machine_without_proof_never_takes_over_a_dead_node() {
+        for status in ["offline", "draining", "drained", "pending"] {
+            let mut dead = sample_node();
+            dead.status = status.to_string();
+            dead.last_heartbeat = Some(chrono::Utc::now() - chrono::Duration::hours(6));
+
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results(vec![vec![dead]]) // find by name
+                    .append_query_results(vec![Vec::<nodes::Model>::new()]) // unclaimed
+                    // Names already taken after "worker-1-".
+                    .append_query_results(vec![vec![
+                        name_row("worker-1-2"),
+                        name_row("Worker-1-3"),
+                    ]])
+                    .into_connection(),
+            );
+            let service = NodeService::new(db.clone());
+
+            let mut request = register_req("worker-1", "new-hash", "https://10.100.0.3:3100");
+            // A wrong proof counts as none.
+            request.prior_token_hash = Some("not-the-token".to_string());
+            let error = service.register(request).await.unwrap_err();
+            drop(service);
+
+            let NodeError::IdentityConflict {
+                ref name,
+                node_id,
+                status: ref reported,
+                ref suggested_name,
+            } = error
+            else {
+                panic!("{status}: {error:?}");
+            };
+            assert_eq!((name.as_str(), node_id), ("worker-1", 1));
+            assert_eq!(reported, status);
+            assert_eq!(suggested_name.as_deref(), Some("worker-1-4"));
+            let message = error.to_string();
+            assert!(message.contains("worker-1-4"), "{message}");
+            assert!(
+                message.contains("DELETE /internal/nodes/1?force=true"),
+                "{message}"
+            );
+
+            // Nothing was written: no UPDATE after the refusal.
+            let log = Arc::try_unwrap(db)
+                .expect("service dropped its connection clone")
+                .into_transaction_log();
+            assert_eq!(log.len(), 3, "{status}: {log:?}");
+            assert!(
+                log.iter()
+                    .flat_map(|t| t.statements())
+                    .all(|s| !s.sql.starts_with("UPDATE")),
+                "{log:?}"
+            );
+        }
+    }
+
+    /// Lp1: a join with an enrollment token bound to the name another node
+    /// holds is told of the conflict without a suggested name, which that
+    /// token could not register; nothing is looked up for one.
+    #[tokio::test]
+    async fn a_name_bound_token_gets_no_suggested_name() {
+        let mut held = sample_node();
+        held.name = "worker-1".to_string();
+        held.token_hash = "other-node-token".to_string();
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![held]]) // find by name
+                .append_query_results(vec![Vec::<nodes::Model>::new()]) // unclaimed
+                .into_connection(),
+        );
+        let service = NodeService::new(db.clone());
+
+        let mut request = register_req("worker-1", "new-hash", "https://10.100.0.3:3100");
+        request.name_bound = true;
+        let error = service.register(request).await.unwrap_err();
+        drop(service);
+
+        let NodeError::IdentityConflict {
+            ref suggested_name, ..
+        } = error
+        else {
+            panic!("{error:?}");
+        };
+        assert_eq!(suggested_name, &None);
+        assert!(!error.to_string().contains("for example"), "{error}");
+        let log = Arc::try_unwrap(db)
+            .expect("service dropped its connection clone")
+            .into_transaction_log();
+        assert_eq!(log.len(), 2, "no free-name lookup: {log:?}");
+    }
+
+    fn name_row(name: &str) -> std::collections::BTreeMap<String, sea_orm::Value> {
+        std::collections::BTreeMap::from([(
+            "name".to_string(),
+            sea_orm::Value::String(Some(Box::new(name.to_string()))),
+        )])
+    }
+
+    #[test]
+    fn the_suggested_name_is_the_first_numbered_one_free() {
+        let taken: HashSet<String> = ["web-2", "web-3", "web-5"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(first_free_name("web", &taken).as_deref(), Some("web-4"));
+        assert_eq!(
+            first_free_name("web", &HashSet::new()).as_deref(),
+            Some("web-2")
+        );
+        let all: HashSet<String> = (2..=MAX_SUGGESTED_NAME_SUFFIX)
+            .map(|n| format!("web-{n}"))
+            .collect();
+        assert_eq!(first_free_name("web", &all), None);
+        assert_eq!(escape_like("a_b%c\\"), "a\\_b\\%c\\\\");
     }
 
     #[tokio::test]
@@ -6638,6 +7072,9 @@ mod tests {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results(vec![vec![sample_node()]]) // find by name (live)
             .append_query_results(vec![Vec::<nodes::Model>::new()]) // identity guard: unclaimed
+            .append_query_results(vec![Vec::<
+                std::collections::BTreeMap<String, sea_orm::Value>,
+            >::new()]) // free names
             .into_connection();
         let service = NodeService::new(Arc::new(db));
 
@@ -8239,6 +8676,57 @@ mod tests {
             );
         }
 
+        /// Against Postgres (F-node-8): a removal as gone of a node that runs
+        /// nothing stops once the node heartbeats again under its row lock,
+        /// and goes ahead while it stays silent.
+        #[tokio::test]
+        async fn a_removal_as_gone_stops_for_a_node_that_came_back() {
+            let Some(test_db) = migrated_test_db().await else {
+                return;
+            };
+            let db = test_db.connection_arc();
+            let service = NodeService::new(db.clone());
+            let node = service
+                .register(register_req(
+                    "worker-back",
+                    "hash",
+                    "https://10.100.0.5:3100",
+                ))
+                .await
+                .unwrap();
+            let heartbeat = |seconds_ago: i64| {
+                let mut row: nodes::ActiveModel = node.clone().into();
+                row.last_heartbeat = Set(Some(
+                    chrono::Utc::now() - chrono::Duration::seconds(seconds_ago),
+                ));
+                row
+            };
+
+            let back = heartbeat(5).update(db.as_ref()).await.unwrap();
+            let err = service
+                .remove_with(back.id, ServingContainers::RecordLost)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, NodeError::ReachableAgain { node_id, .. } if node_id == back.id),
+                "{err:?}"
+            );
+            assert!(nodes::Entity::find_by_id(back.id)
+                .one(db.as_ref())
+                .await
+                .unwrap()
+                .is_some());
+
+            heartbeat(NODE_HEARTBEAT_STALE_SECS + 30)
+                .update(db.as_ref())
+                .await
+                .unwrap();
+            service
+                .remove_with(back.id, ServingContainers::RecordLost)
+                .await
+                .expect("a silent node is removed as gone");
+        }
+
         /// Against Postgres (ADR 057): a node still serving a deployment is
         /// removed as gone only while it is unreachable. Then its serving
         /// container is recorded as orphaned and its environment reported;
@@ -9188,6 +9676,7 @@ mod tests {
             edge_public_key: None,
             architecture: None,
             prior_token_hash: None,
+            name_bound: false,
         };
         let joined = serde_json::json!({ "region": "eu" });
         let wanted = serde_json::json!({ "region": "eu", "temps.sh/role": "dedicated" });

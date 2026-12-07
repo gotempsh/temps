@@ -1752,6 +1752,22 @@ impl ExternalServiceManager {
         service_id: i32,
         member_id: i32,
     ) -> Result<ClusterMemberRemoval, ExternalServiceError> {
+        self.remove_cluster_member_scoped(service_id, member_id, None)
+            .await
+    }
+
+    /// [`Self::remove_cluster_member`]. With `only_on_lost_node`, the
+    /// removal of a node gone for good retiring its members (F-node-8): the
+    /// member is removed only while it is on that node and the node is lost
+    /// by a fresh read taken right before the member's monitor drop and row
+    /// deletion. A node that came back keeps its member, which is refused
+    /// with [`ExternalServiceError::DataSafetyRefusal`] and left untouched.
+    pub(super) async fn remove_cluster_member_scoped(
+        &self,
+        service_id: i32,
+        member_id: i32,
+        only_on_lost_node: Option<i32>,
+    ) -> Result<ClusterMemberRemoval, ExternalServiceError> {
         info!(service_id, member_id, "Removing cluster member");
 
         let service = self.get_service(service_id).await?;
@@ -1842,6 +1858,28 @@ impl ExternalServiceManager {
             });
         }
 
+        // Retiring a removed node's members (F-node-8) acts only while the
+        // member is still on that node and the node is lost by the fresh
+        // read just above, taken right before the removal is admitted: a
+        // worker that came back keeps its member, untouched. Once admitted,
+        // a removal finishes even if the node returns meanwhile; its node
+        // is read again before the container step, so a returning node's
+        // container is removed rather than left running without a row.
+        if let Some(retiring_node) = only_on_lost_node {
+            if member.node_id != Some(retiring_node) || lost_node.is_none() {
+                return Err(ExternalServiceError::DataSafetyRefusal {
+                    service_id,
+                    name: service.name.clone(),
+                    reason: format!(
+                        "member '{}' (id {member_id}) was kept: node {retiring_node} is \
+                         reachable again, or not yet marked lost, so its members are not \
+                         retired. Remove the node normally once it is drained, or retry the \
+                         forced removal if the host is really gone",
+                        member.container_name
+                    ),
+                });
+            }
+        }
         // A lost member protects nothing, so it may go with one data member
         // left once the monitor confirms another member is the primary, or
         // once the monitor answered at all: dropping its registration is
@@ -1905,7 +1943,7 @@ impl ExternalServiceManager {
             Some(_) => self.member_node_state(&member).await?.0,
             None => lost_node,
         };
-        let (removal, container) = self
+        let (mut removal, container) = self
             .remove_member_container(service_id, &member, lost_node)
             .await;
         let container_gone = matches!(container, MemberContainer::Gone);
@@ -1951,6 +1989,7 @@ impl ExternalServiceManager {
                  the cluster may need a manual `pg_autoctl drop node --force` after cleanup"
             );
         }
+        removal.monitor_drop_error = final_drop.as_ref().err().map(ToString::to_string);
 
         // 3. Delete the service_members row, unless its container is still
         //    there on a worker that refused or did not answer: that keeps

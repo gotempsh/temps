@@ -1251,7 +1251,7 @@ impl TempsPlugin for DeploymentsPlugin {
         let workflow_planner = Arc::new(WorkflowPlanner::new(
             db.clone(),
             log_service.clone(),
-            external_service_manager,
+            external_service_manager.clone(),
             config_service.clone(),
             dsn_service,
             encryption_service,
@@ -1473,6 +1473,11 @@ impl TempsPlugin for DeploymentsPlugin {
                 config_service.clone(),
                 encryption_service.clone(),
             )),
+            lost_node_members: Arc::new(
+                crate::services::lost_node_members::ManagedLostNodeMembers::new(
+                    external_service_manager.clone(),
+                ),
+            ),
         });
         let ci_admin_routes = handlers::ci_dispatch::admin_routes().with_state(Arc::new(
             handlers::ci_dispatch::CiAdminState {
