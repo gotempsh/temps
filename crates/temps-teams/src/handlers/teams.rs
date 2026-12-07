@@ -18,6 +18,8 @@ use temps_core::problemdetails::Problem;
 use temps_core::SensitiveAction;
 use temps_core::{AuditContext, AuditOperation, RequestMetadata};
 use temps_entities::teams;
+
+use super::project_access::grant_authz;
 use utoipa::ToSchema;
 
 use crate::service::{
@@ -498,6 +500,7 @@ pub async fn list_team_members(
     request_body = CreateTeamMemberRequest,
     responses(
         (status = 201, description = "Member added", body = TeamMemberResponse),
+        (status = 400, description = "The team holds a project's direct access; only an instance administrator changes its members here (others use /projects/{project_id}/access/users)"),
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Team not found"),
         (status = 409, description = "User already a member"),
@@ -517,7 +520,7 @@ pub async fn add_team_member(
     let role = req.role.to_string();
     let member = state
         .team_service
-        .add_member(auth.user_id(), team_id, req)
+        .add_member(auth.user_id(), team_id, req, &grant_authz(&auth))
         .await?;
     let audit = TeamMemberAddedAudit {
         context: AuditContext {
@@ -572,6 +575,7 @@ pub async fn get_team_member(
     request_body = UpdateMemberRoleRequest,
     responses(
         (status = 200, description = "Updated membership", body = TeamMemberResponse),
+        (status = 400, description = "The team holds a project's direct access; only an instance administrator changes its members here (others use /projects/{project_id}/access/users)"),
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Member not found"),
     ),
@@ -591,7 +595,7 @@ pub async fn update_team_member_role(
 
     let member = state
         .team_service
-        .set_member_role(team_id, user_id, req)
+        .set_member_role(team_id, user_id, req, &grant_authz(&auth))
         .await?;
 
     let audit = TeamMemberRoleUpdatedAudit {
@@ -619,6 +623,7 @@ pub async fn update_team_member_role(
     params(("team_id" = i32, Path), ("user_id" = i32, Path)),
     responses(
         (status = 204, description = "Member removed"),
+        (status = 400, description = "The team holds a project's direct access; only an instance administrator changes its members here (others use /projects/{project_id}/access/users)"),
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Member not found"),
     ),
@@ -631,7 +636,10 @@ pub async fn remove_team_member(
     Extension(metadata): Extension<RequestMetadata>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, UsersWrite);
-    state.team_service.remove_member(team_id, user_id).await?;
+    state
+        .team_service
+        .remove_member(team_id, user_id, &grant_authz(&auth))
+        .await?;
     let audit = TeamMemberRemovedAudit {
         context: AuditContext {
             user_id: auth.user_id(),

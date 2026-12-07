@@ -291,7 +291,10 @@ impl UserLookupQuery {
                 ),
             });
         }
-        Ok((field, value.to_lowercase()))
+        // Folded by PostgreSQL on both sides of the comparison, not here:
+        // Rust and a libc collation disagree on some letters (a word-final
+        // capital sigma), and one fold must apply to both.
+        Ok((field, value.to_string()))
     }
 }
 
@@ -637,14 +640,25 @@ impl ProjectDirectAccessService {
         };
         let found = users::Entity::find()
             .filter(users::Column::DeletedAt.is_null())
-            .filter(Expr::expr(Func::lower(Expr::col((users::Entity, column)))).eq(value.clone()))
+            .filter(
+                Expr::expr(Func::lower(Expr::col((users::Entity, column))))
+                    .eq(Func::lower(Expr::val(value.clone()))),
+            )
             .limit(2)
             .all(db)
             .await?;
         match found.as_slice() {
             [] => Err(TeamError::UserLookupNotFound { field, value }),
             [user] => Ok(user.into()),
-            _ => Err(TeamError::UserLookupAmbiguous { name: value }),
+            _ => Err(TeamError::UserLookupAmbiguous {
+                field,
+                value,
+                hint: if field == "email" {
+                    "an instance administrator must tell the accounts apart"
+                } else {
+                    "look them up by email instead"
+                },
+            }),
         }
     }
 
@@ -812,6 +826,24 @@ impl ProjectDirectAccessService {
                             .await?
                     }
                 };
+                if !authz.is_instance_admin && !grants.iter().any(|g| g.team_id == team.id) {
+                    // Restoring the team's grant (revoked by an
+                    // administrator) brings back everyone still in it, so
+                    // it takes authority over each of their roles, as
+                    // granting them one by one would.
+                    let dormant = team_members::Entity::find()
+                        .filter(team_members::Column::TeamId.eq(team.id))
+                        .filter(team_members::Column::UserId.ne(target_user_id))
+                        .all(&txn)
+                        .await?;
+                    for member in &dormant {
+                        authz.check_role_ceiling(parse_stored_role(
+                            "team_members",
+                            member.id,
+                            &member.role,
+                        )?)?;
+                    }
+                }
                 ensure_owner_grant(&txn, &grants, team.id, project_id, caller.user_id, now).await?;
                 if restricts {
                     // Restricting an open project shuts out everyone not in
@@ -908,15 +940,13 @@ impl ProjectDirectAccessService {
                 })?;
         }
 
-        txn.commit().await?;
-        // After the commit, as for team grants: the caches are not a source
-        // of truth, and the write path above never consulted them.
-        self.checker.invalidate_project(project_id).await;
-
+        // The response is built before the commit: a failure reading it
+        // rolls the change back rather than reporting an error for a change
+        // that was made (and then not audited). A soft-deleted person's
+        // membership can be revoked but not changed.
         let access = match membership {
             Some(member) => {
-                let users =
-                    fetch_users(self.db.as_ref(), vec![member.user_id, member.added_by]).await?;
+                let users = fetch_users(&txn, vec![member.user_id, member.added_by]).await?;
                 let user = users.get(&member.user_id).ok_or(TeamError::UserNotFound {
                     user_id: member.user_id,
                 })?;
@@ -931,6 +961,11 @@ impl ProjectDirectAccessService {
             }
             None => None,
         };
+
+        txn.commit().await?;
+        // After the commit, as for team grants: the caches are not a source
+        // of truth, and the write path above never consulted them.
+        self.checker.invalidate_project(project_id).await;
 
         Ok(DirectAccessChange {
             access,
@@ -1008,8 +1043,6 @@ async fn fetch_users<C: ConnectionTrait>(
         .collect())
 }
 
-/// How many live people hold `owner` on the project through an `owner`
-/// grant.
 /// Refuses a change that leaves a restricted project with no owner when it
 /// had one (`owners_before > 0`), so nobody is left who can manage it.
 /// Shared with the team-grant routes, where demoting or revoking an owner
@@ -1054,7 +1087,7 @@ async fn create_direct_access_team<C: ConnectionTrait>(
     actor_user_id: i32,
     now: DateTime<Utc>,
 ) -> Result<teams::Model, TeamError> {
-    let slug = format!("project-{project_id}-direct-access");
+    let slug = free_direct_access_slug(conn, project_id).await?;
     let name: String = format!("{} (direct access)", project.name)
         .chars()
         .take(255)
@@ -1075,10 +1108,41 @@ async fn create_direct_access_team<C: ConnectionTrait>(
     };
     match model.insert(conn).await {
         Ok(team) => Ok(team),
-        // The project row is locked, so this is not a concurrent first
-        // share: another team already holds the slug.
+        // The project row is locked and the slug was free a moment ago:
+        // only a team created concurrently under the same name gets here.
         Err(e) if is_unique_violation(&e) => Err(TeamError::SlugConflict { slug }),
         Err(e) => Err(TeamError::Database(e)),
+    }
+}
+
+/// A slug for a project's direct-access team: `project-{id}-direct-access`,
+/// or with a numeric suffix when an ordinary team already uses that name.
+/// The team is found by `teams.project_id`, never by its slug.
+async fn free_direct_access_slug<C: ConnectionTrait>(
+    conn: &C,
+    project_id: i32,
+) -> Result<String, TeamError> {
+    let base = format!("project-{project_id}-direct-access");
+    let taken: std::collections::HashSet<String> = teams::Entity::find()
+        .select_only()
+        .column(teams::Column::Slug)
+        .filter(teams::Column::Slug.starts_with(base.as_str()))
+        .into_tuple::<String>()
+        .all(conn)
+        .await?
+        .into_iter()
+        .collect();
+    if !taken.contains(&base) {
+        return Ok(base);
+    }
+    // `taken` is finite, so one of its size + 2 candidates is free.
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base}-{suffix}");
+        if !taken.contains(&candidate) {
+            return Ok(candidate);
+        }
+        suffix += 1;
     }
 }
 

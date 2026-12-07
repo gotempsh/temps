@@ -251,7 +251,7 @@ pub async fn list_project_people(
         (status = 401, description = "Not signed in"),
         (status = 403, description = "You may not manage this project's access"),
         (status = 404, description = "Project not found, or no user matches"),
-        (status = 409, description = "More than one user has that name"),
+        (status = 409, description = "More than one user has that name (or email)"),
     ),
     security(("bearer_auth" = []))
 )]
@@ -276,7 +276,10 @@ pub async fn lookup_project_user(
 ///
 /// On a project with no access grants yet (open to everyone), its creator
 /// may do this too: the project becomes restricted to the people with
-/// access, and the creator is made its owner.
+/// access, and the creator is made its owner. Instance administrators are
+/// not bound by your-own-role or owner rules; when one restricts a project,
+/// its recorded creator is kept as owner unless they are the person being
+/// given a role here, in which case that role is the one they get.
 #[utoipa::path(
     tag = "Teams",
     post,
@@ -289,7 +292,7 @@ pub async fn lookup_project_user(
         (status = 401, description = "Not signed in"),
         (status = 403, description = "You may not manage this project's access, or the role is above your own"),
         (status = 404, description = "Project or user not found"),
-        (status = 409, description = "The person already has direct access; change it with PATCH"),
+        (status = 409, description = "The person already has direct access (`project-direct-access-exists`; change it with PATCH), or, for anyone but an instance administrator, the grant would restrict the project with no owner (`project-last-owner`, as when a creator gives themselves a role below owner)"),
     ),
     security(("bearer_auth" = []))
 )]
@@ -332,7 +335,8 @@ pub async fn grant_direct_access(
 }
 
 /// Change a person's role on a project. Neither the new role nor the one it
-/// replaces may be above your own.
+/// replaces may be above your own, and a restricted project keeps an owner.
+/// Instance administrators are not bound by either rule.
 #[utoipa::path(
     tag = "Teams",
     patch,
@@ -344,7 +348,7 @@ pub async fn grant_direct_access(
         (status = 401, description = "Not signed in"),
         (status = 403, description = "You may not manage this project's access, or a role involved is above your own"),
         (status = 404, description = "Project not found, or the person has no direct access"),
-        (status = 409, description = "The change would leave the project with no owner"),
+        (status = 409, description = "The change would take away the last owner of a restricted project (`project-last-owner`); never for an instance administrator"),
     ),
     security(("bearer_auth" = []))
 )]
@@ -386,7 +390,8 @@ pub async fn update_direct_access(
 }
 
 /// Take away a person's direct access to a project. Their role may not be
-/// above your own, and the project must keep an owner.
+/// above your own, and a restricted project keeps an owner. Instance
+/// administrators are not bound by either rule.
 #[utoipa::path(
     tag = "Teams",
     delete,
@@ -397,7 +402,7 @@ pub async fn update_direct_access(
         (status = 401, description = "Not signed in"),
         (status = 403, description = "You may not manage this project's access, or their role is above your own"),
         (status = 404, description = "Project not found, or the person has no direct access"),
-        (status = 409, description = "The change would leave the project with no owner"),
+        (status = 409, description = "The change would take away the last owner of a restricted project (`project-last-owner`); never for an instance administrator"),
     ),
     security(("bearer_auth" = []))
 )]

@@ -245,6 +245,24 @@ fn check_direct_access_team_grant(
     Ok(())
 }
 
+/// The members of a project's direct-access team (`teams.project_id`) are
+/// the people given that project one by one, and their roles are their roles
+/// on it. Only `/projects/{id}/access/users` changes them for anyone but an
+/// instance administrator: it applies the project's role ceiling and keeps
+/// its last owner, which a team-membership write (`users:write`) does not.
+fn check_member_write(team: &teams::Model, authz: &GrantAuthz) -> Result<(), TeamError> {
+    match team.project_id {
+        Some(project_id) if !authz.is_instance_admin => Err(TeamError::Validation {
+            message: format!(
+                "Team {} holds the direct access of project {project_id}; change who has it \
+                 with /projects/{project_id}/access/users",
+                team.id
+            ),
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// Parses a `role` column, reporting corruption with the row it came from.
 ///
 /// Stored roles are never caller input — the API takes roles as a typed
@@ -296,11 +314,15 @@ pub trait TeamService: Send + Sync {
         authz: &GrantAuthz,
     ) -> Result<Vec<project_team_access::Model>, TeamError>;
 
+    /// `authz` decides whether a project's direct-access team may be
+    /// changed here (instance administrators only; see
+    /// [`check_member_write`]).
     async fn add_member(
         &self,
         actor_user_id: i32,
         team_id: i32,
         req: CreateTeamMemberRequest,
+        authz: &GrantAuthz,
     ) -> Result<TeamMember, TeamError>;
 
     async fn list_members(&self, team_id: i32) -> Result<Vec<TeamMember>, TeamError>;
@@ -309,7 +331,12 @@ pub trait TeamService: Send + Sync {
     /// [`Self::list_members`].
     async fn get_member(&self, team_id: i32, user_id: i32) -> Result<TeamMember, TeamError>;
 
-    async fn remove_member(&self, team_id: i32, user_id: i32) -> Result<(), TeamError>;
+    async fn remove_member(
+        &self,
+        team_id: i32,
+        user_id: i32,
+        authz: &GrantAuthz,
+    ) -> Result<(), TeamError>;
 
     /// Changes the fixed role on an existing membership.
     async fn set_member_role(
@@ -317,6 +344,7 @@ pub trait TeamService: Send + Sync {
         team_id: i32,
         user_id: i32,
         req: UpdateMemberRoleRequest,
+        authz: &GrantAuthz,
     ) -> Result<TeamMember, TeamError>;
 
     async fn grant_project_access(
@@ -831,10 +859,12 @@ impl TeamService for DefaultTeamService {
         actor_user_id: i32,
         team_id: i32,
         req: CreateTeamMemberRequest,
+        authz: &GrantAuthz,
     ) -> Result<TeamMember, TeamError> {
         // Make sure the team exists; surface NotFound rather than letting
         // the FK violate-and-rollback path produce a Database error.
-        self.get_team(team_id).await?;
+        let team = self.get_team(team_id).await?;
+        check_member_write(&team, authz)?;
         // Same for the user. Without this, a non-existent user_id violates
         // `fk_team_members_user` and the catch-all below reports it as
         // "already a member" — an error that actively misdirects whoever is
@@ -939,8 +969,18 @@ impl TeamService for DefaultTeamService {
         })
     }
 
-    async fn remove_member(&self, team_id: i32, user_id: i32) -> Result<(), TeamError> {
+    async fn remove_member(
+        &self,
+        team_id: i32,
+        user_id: i32,
+        authz: &GrantAuthz,
+    ) -> Result<(), TeamError> {
         let txn = self.db.begin().await?;
+        if !authz.is_instance_admin {
+            if let Some(team) = teams::Entity::find_by_id(team_id).one(&txn).await? {
+                check_member_write(&team, authz)?;
+            }
+        }
         let result = team_members::Entity::delete_many()
             .filter(team_members::Column::TeamId.eq(team_id))
             .filter(team_members::Column::UserId.eq(user_id))
@@ -972,7 +1012,16 @@ impl TeamService for DefaultTeamService {
         team_id: i32,
         user_id: i32,
         req: UpdateMemberRoleRequest,
+        authz: &GrantAuthz,
     ) -> Result<TeamMember, TeamError> {
+        if !authz.is_instance_admin {
+            if let Some(team) = teams::Entity::find_by_id(team_id)
+                .one(self.db.as_ref())
+                .await?
+            {
+                check_member_write(&team, authz)?;
+            }
+        }
         let existing = team_members::Entity::find()
             .filter(team_members::Column::TeamId.eq(team_id))
             .filter(team_members::Column::UserId.eq(user_id))
@@ -1451,7 +1500,10 @@ mod tests {
             }])
             .into_connection();
         let svc = DefaultTeamService::new(Arc::new(db));
-        let err = svc.remove_member(1, 5).await.unwrap_err();
+        let err = svc
+            .remove_member(1, 5, &GrantAuthz::instance_admin())
+            .await
+            .unwrap_err();
         assert!(matches!(
             err,
             TeamError::MemberNotFound {
@@ -1530,6 +1582,7 @@ mod tests {
                 UpdateMemberRoleRequest {
                     role: TeamRole::Viewer,
                 },
+                &GrantAuthz::instance_admin(),
             )
             .await
             .unwrap_err();
@@ -2152,6 +2205,7 @@ mod tests {
                     user_id: 77,
                     role: TeamRole::Viewer,
                 },
+                &GrantAuthz::instance_admin(),
             )
             .await
             .unwrap_err();

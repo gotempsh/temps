@@ -270,6 +270,7 @@ pub async fn get_project_access(
         (status = 200, description = "Grant updated", body = ProjectAccessResponse),
         (status = 403, description = "Insufficient permissions or no access to this project"),
         (status = 404, description = "Project not found, or the team has no grant on it"),
+        (status = 409, description = "The change would take away the project's last owner (`project-last-owner`); never for an instance administrator"),
     ),
     security(("bearer_auth" = []))
 )]
@@ -317,6 +318,7 @@ pub async fn update_project_access(
         (status = 204, description = "Access revoked"),
         (status = 403, description = "Insufficient permissions or no access to this project"),
         (status = 404, description = "Grant not found"),
+        (status = 409, description = "Revoking it would take away the project's last owner (`project-last-owner`); never for an instance administrator"),
     ),
     security(("bearer_auth" = []))
 )]

@@ -1031,3 +1031,183 @@ async fn a_project_restricted_without_owners_can_still_be_shared() {
         .await
         .expect("and still none after");
 }
+
+/// Restoring a direct-access grant an administrator revoked brings back
+/// everyone still in the team, so it takes authority over each of their roles.
+#[tokio::test]
+async fn restoring_direct_access_needs_authority_over_everyone_it_brings_back() {
+    let Some(fx) = fixture().await else { return };
+    let root = fx.user("Root").await;
+    let ana = fx.user("Ana").await;
+    let bo = fx.user("Bo").await;
+    let carl = fx.user("Carl").await;
+    let dan = fx.user("Dan").await;
+    let project = fx.project("app", Some(ana)).await;
+    fx.grant(ana, project, bo, TeamRole::Owner).await.unwrap();
+    fx.team_on(project, "ops", TeamRole::Admin, &[(carl, TeamRole::Owner)])
+        .await;
+    let direct = teams::Entity::find()
+        .filter(teams::Column::ProjectId.eq(project))
+        .one(fx.db.as_ref())
+        .await
+        .unwrap()
+        .expect("direct-access team");
+    DefaultTeamService::new(fx.db.clone())
+        .with_checker(fx.checker.clone())
+        .revoke_project_access(root, project, direct.id, &GrantAuthz::instance_admin())
+        .await
+        .unwrap();
+    assert_eq!(fx.role_of(project, ana).await, None);
+
+    // Carl is an admin of the project: sharing with Dan would bring Ana and
+    // Bo back as owners.
+    let err = fx
+        .grant(carl, project, dan, TeamRole::Viewer)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, TeamError::RoleCeilingExceeded { .. }),
+        "{err:?}"
+    );
+    assert_eq!(fx.role_of(project, ana).await, None);
+    assert_eq!(fx.role_of(project, dan).await, None);
+
+    // An instance administrator may restore it.
+    fx.svc
+        .grant(
+            &instance_admin(root),
+            project,
+            GrantDirectAccessRequest {
+                user_id: dan,
+                role: TeamRole::Viewer,
+            },
+        )
+        .await
+        .expect("an administrator restores the team");
+    assert_eq!(fx.role_of(project, ana).await, Some(TeamRole::Owner));
+}
+
+/// An ordinary team may already use the name a direct-access team gets; the
+/// first share still works, under the next free name.
+#[tokio::test]
+async fn a_lookalike_team_slug_does_not_block_the_first_share() {
+    let Some(fx) = fixture().await else { return };
+    let ana = fx.user("Ana").await;
+    let bo = fx.user("Bo").await;
+    let project = fx.project("app", Some(ana)).await;
+    let elsewhere = fx.project("elsewhere", None).await;
+    let lookalike = fx
+        .team_on(
+            elsewhere,
+            &format!("project-{project}-direct-access"),
+            TeamRole::Viewer,
+            &[(bo, TeamRole::Viewer)],
+        )
+        .await;
+
+    fx.grant(ana, project, bo, TeamRole::Viewer)
+        .await
+        .expect("the first share finds a free name");
+    let direct = teams::Entity::find()
+        .filter(teams::Column::ProjectId.eq(project))
+        .one(fx.db.as_ref())
+        .await
+        .unwrap()
+        .expect("direct-access team");
+    assert_ne!(direct.id, lookalike);
+    assert_eq!(direct.slug, format!("project-{project}-direct-access-2"));
+    assert_eq!(fx.role_of(project, bo).await, Some(TeamRole::Viewer));
+}
+
+/// The team-membership routes (`users:write`) cannot change a project's
+/// direct members around its owner rules; instance administrators can.
+#[tokio::test]
+async fn direct_members_change_only_through_project_access() {
+    let Some(fx) = fixture().await else { return };
+    let ana = fx.user("Ana").await;
+    let bo = fx.user("Bo").await;
+    let carl = fx.user("Carl").await;
+    let project = fx.project("app", Some(ana)).await;
+    fx.grant(ana, project, bo, TeamRole::Viewer).await.unwrap();
+    let direct = teams::Entity::find()
+        .filter(teams::Column::ProjectId.eq(project))
+        .one(fx.db.as_ref())
+        .await
+        .unwrap()
+        .expect("direct-access team");
+    let teams_svc = DefaultTeamService::new(fx.db.clone()).with_checker(fx.checker.clone());
+    let scoped = GrantAuthz::project_scoped();
+
+    let err = teams_svc
+        .set_member_role(
+            direct.id,
+            ana,
+            crate::service::UpdateMemberRoleRequest {
+                role: TeamRole::Viewer,
+            },
+            &scoped,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, TeamError::Validation { .. }), "{err:?}");
+    let err = teams_svc
+        .remove_member(direct.id, ana, &scoped)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, TeamError::Validation { .. }), "{err:?}");
+    let err = teams_svc
+        .add_member(
+            ana,
+            direct.id,
+            crate::service::CreateTeamMemberRequest {
+                user_id: carl,
+                role: TeamRole::Owner,
+            },
+            &scoped,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, TeamError::Validation { .. }), "{err:?}");
+    assert_eq!(fx.role_of(project, ana).await, Some(TeamRole::Owner));
+    assert_eq!(fx.role_of(project, carl).await, None);
+
+    teams_svc
+        .remove_member(direct.id, bo, &GrantAuthz::instance_admin())
+        .await
+        .expect("instance administrators keep full control");
+    assert_eq!(fx.role_of(project, bo).await, None);
+}
+
+/// A failure building the answer rolls the change back: a soft-deleted
+/// person's direct access can be revoked, not changed.
+#[tokio::test]
+async fn a_soft_deleted_person_can_be_removed_but_not_changed() {
+    let Some(fx) = fixture().await else { return };
+    let ana = fx.user("Ana").await;
+    let bo = fx.user("Bo").await;
+    let project = fx.project("app", Some(ana)).await;
+    fx.grant(ana, project, bo, TeamRole::Viewer).await.unwrap();
+    fx.delete_user(bo).await;
+
+    let err = fx
+        .svc
+        .update(&caller(ana), project, bo, TeamRole::Deployer)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, TeamError::UserNotFound { user_id } if user_id == bo),
+        "{err:?}"
+    );
+    let stored = team_members::Entity::find()
+        .filter(team_members::Column::UserId.eq(bo))
+        .one(fx.db.as_ref())
+        .await
+        .unwrap()
+        .expect("membership kept");
+    assert_eq!(stored.role, "viewer", "the change was rolled back");
+
+    fx.svc
+        .revoke(&caller(ana), project, bo)
+        .await
+        .expect("a stale membership can still be removed");
+}

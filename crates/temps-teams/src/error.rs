@@ -101,8 +101,14 @@ pub enum TeamError {
     #[error("No user has the {field} '{value}'")]
     UserLookupNotFound { field: &'static str, value: String },
 
-    #[error("More than one user is named '{name}'; look them up by email instead")]
-    UserLookupAmbiguous { name: String },
+    #[error("More than one user has the {field} '{value}'; {hint}")]
+    UserLookupAmbiguous {
+        field: &'static str,
+        value: String,
+        /// What to do instead: an email for a shared name; for an email held
+        /// by two accounts in different case, nothing but an administrator.
+        hint: &'static str,
+    },
 
     #[error("User {user_id} has no direct access to project {project_id}")]
     DirectAccessNotFound { project_id: i32, user_id: i32 },
