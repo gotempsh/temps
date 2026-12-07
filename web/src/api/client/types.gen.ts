@@ -11838,7 +11838,8 @@ export type DatabaseBackupResponse = {
     size_bytes?: number | null;
     started_at?: string | null;
     /**
-     * `pending`, `running`, `completed` or `failed`.
+     * `pending`, `running`, `completed`, `failed`, or `deleting` while its
+     * stored dump is being deleted.
      */
     status: string;
     /**

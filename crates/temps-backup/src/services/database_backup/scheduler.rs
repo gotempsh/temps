@@ -18,7 +18,7 @@ use tracing::{debug, error, info, warn};
 
 use super::{
     next_scheduled_run, DatabaseBackupError, DatabaseBackupService, Result, STATUS_COMPLETED,
-    STATUS_FAILED, STATUS_PENDING, STATUS_RUNNING, TRIGGER_SCHEDULED,
+    STATUS_DELETING, STATUS_FAILED, STATUS_PENDING, STATUS_RUNNING, TRIGGER_SCHEDULED,
 };
 
 /// Schedules started, and expired dumps deleted, per tick at most.
@@ -292,7 +292,11 @@ impl DatabaseBackupService {
     async fn delete_expired(&self) -> Result<usize> {
         let expired = database_backups::Entity::find()
             .filter(database_backups::Column::ExpiresAt.lte(Utc::now()))
-            .filter(database_backups::Column::Status.is_in([STATUS_COMPLETED, STATUS_FAILED]))
+            .filter(database_backups::Column::Status.is_in([
+                STATUS_COMPLETED,
+                STATUS_FAILED,
+                STATUS_DELETING,
+            ]))
             .order_by_asc(database_backups::Column::ExpiresAt)
             .limit(TICK_BATCH)
             .all(self.db.as_ref())

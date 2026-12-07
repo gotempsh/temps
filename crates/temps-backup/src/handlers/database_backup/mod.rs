@@ -138,7 +138,8 @@ pub struct DatabaseBackupResponse {
     /// `pg_custom` (`pg_dump -Fc`, restore with `pg_restore`) or `sql_gzip`
     /// (gzipped SQL).
     pub format: String,
-    /// `pending`, `running`, `completed` or `failed`.
+    /// `pending`, `running`, `completed`, `failed`, or `deleting` while its
+    /// stored dump is being deleted.
     pub status: String,
     /// `manual` or `scheduled`.
     pub trigger: String,

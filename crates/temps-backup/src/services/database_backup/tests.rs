@@ -1252,10 +1252,168 @@ mod with_database {
             .await
             .expect("load")
             .expect("kept, its object could not be deleted");
+        assert_eq!(
+            kept.status, STATUS_COMPLETED,
+            "back to completed, so it can still be restored and downloaded"
+        );
         assert!(
             kept.expires_at
                 .is_some_and(|at| at > Utc::now() + chrono::Duration::minutes(50)),
             "retried in an hour, behind the other expired dumps"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dump_left_deleting_is_retried_by_retention() {
+        let Some((_db, service)) = shared_server().await else {
+            return;
+        };
+        let stuck = insert_backup(&service, Some(Utc::now() - chrono::Duration::days(1))).await;
+        let mut deleting = stuck.clone().into_active_model();
+        deleting.status = Set(STATUS_DELETING.to_string());
+        deleting
+            .update(service.db.as_ref())
+            .await
+            .expect("mark deleting");
+
+        service.tick().await.expect("tick");
+        let kept = database_backups::Entity::find_by_id(stuck.id)
+            .one(service.db.as_ref())
+            .await
+            .expect("load")
+            .expect("kept, its object still cannot be deleted");
+        assert_eq!(
+            kept.status, STATUS_DELETING,
+            "never offered for restore again"
+        );
+        assert!(
+            kept.expires_at
+                .is_some_and(|at| at > Utc::now() + chrono::Duration::minutes(50)),
+            "picked up by retention and retried in an hour"
+        );
+    }
+
+    /// Deleting a dump must not hold a pooled connection across the S3 call:
+    /// with a pool of one, loading the storage credentials inside the claim
+    /// would wait for itself until the pool's acquire timeout.
+    #[tokio::test]
+    async fn a_dump_is_deleted_on_a_one_connection_pool() {
+        use crate::test_rustfs::{
+            rustfs_container_request, wait_for_rustfs_ready, RUSTFS_ACCESS_KEY, RUSTFS_S3_PORT,
+            RUSTFS_SECRET_KEY,
+        };
+        use testcontainers::runners::AsyncRunner;
+
+        let Some((test_db, service)) = shared_server().await else {
+            return;
+        };
+        let rustfs = match rustfs_container_request().start().await {
+            Ok(container) => container,
+            Err(error) => {
+                println!("RustFS unavailable, skipping: {error}");
+                return;
+            }
+        };
+        let port = rustfs
+            .get_host_port_ipv4(RUSTFS_S3_PORT)
+            .await
+            .expect("RustFS port");
+        wait_for_rustfs_ready(port).await.expect("RustFS ready");
+        let s3 = aws_sdk_s3::Client::from_conf(
+            crate::engines::v2_common::s3_config_builder(
+                "us-east-1",
+                true,
+                aws_sdk_s3::config::Credentials::new(
+                    RUSTFS_ACCESS_KEY,
+                    RUSTFS_SECRET_KEY,
+                    None,
+                    None,
+                    "database-backup-test",
+                ),
+                Some(&format!("http://127.0.0.1:{port}")),
+            )
+            .build(),
+        );
+        s3.create_bucket()
+            .bucket("dumps")
+            .send()
+            .await
+            .expect("create bucket");
+        let encrypt = |value: &str| {
+            service
+                .encryption
+                .encrypt_string(value)
+                .expect("encrypt credential")
+        };
+        s3_sources::ActiveModel {
+            id: Set(4),
+            name: Set("rustfs".to_string()),
+            bucket_name: Set("dumps".to_string()),
+            region: Set("us-east-1".to_string()),
+            endpoint: Set(Some(format!("http://127.0.0.1:{port}"))),
+            bucket_path: Set(String::new()),
+            access_key_id: Set(encrypt(RUSTFS_ACCESS_KEY)),
+            secret_key: Set(encrypt(RUSTFS_SECRET_KEY)),
+            force_path_style: Set(Some(true)),
+            is_default: Set(false),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(service.db.as_ref())
+        .await
+        .expect("insert the RustFS source");
+        let backup = insert_backup(&service, None).await;
+        let key = backup.s3_key.clone().expect("key");
+        let mut stored = backup.into_active_model();
+        stored.s3_source_id = Set(Some(4));
+        let backup = stored.update(service.db.as_ref()).await.expect("move");
+        s3.put_object()
+            .bucket("dumps")
+            .key(&key)
+            .body(aws_sdk_s3::primitives::ByteStream::from_static(b"dump"))
+            .send()
+            .await
+            .expect("store the dump");
+
+        let one_connection = Arc::new(
+            sea_orm::Database::connect(
+                sea_orm::ConnectOptions::new(test_db.database_url.clone())
+                    .max_connections(1)
+                    .min_connections(1)
+                    .acquire_timeout(std::time::Duration::from_secs(5))
+                    .to_owned(),
+            )
+            .await
+            .expect("connect with a pool of one"),
+        );
+        let narrow = DatabaseBackupService::new(
+            one_connection.clone(),
+            service.manager.clone(),
+            service.encryption.clone(),
+            Arc::new(temps_core::DockerHandle::disabled(
+                "test",
+                "no Docker in these tests",
+            )),
+        );
+        narrow
+            .delete_backup(1, backup.id)
+            .await
+            .expect("deleted without waiting on its own connection");
+
+        assert!(database_backups::Entity::find_by_id(backup.id)
+            .one(service.db.as_ref())
+            .await
+            .expect("load")
+            .is_none());
+        assert!(
+            s3.head_object()
+                .bucket("dumps")
+                .key(&key)
+                .send()
+                .await
+                .is_err(),
+            "the stored dump is gone"
         );
     }
 

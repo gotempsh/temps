@@ -65,6 +65,10 @@ pub const STATUS_PENDING: &str = "pending";
 pub const STATUS_RUNNING: &str = "running";
 pub const STATUS_COMPLETED: &str = "completed";
 pub const STATUS_FAILED: &str = "failed";
+/// A dump whose stored object is being deleted. Restores and downloads need
+/// `completed`, so none can start from it; a delete that did not finish
+/// leaves it here, and the next delete (by hand or by retention) retries it.
+pub const STATUS_DELETING: &str = "deleting";
 pub const TRIGGER_MANUAL: &str = "manual";
 pub const TRIGGER_SCHEDULED: &str = "scheduled";
 
@@ -487,18 +491,60 @@ impl DatabaseBackupService {
         Ok(backup)
     }
 
-    /// Delete a dump's object and row while holding the row's lock, so a
-    /// restore cannot start from it in between (see [`Self::start_restore`]),
-    /// and refuse while a restore that reads it has not finished. A failed
-    /// object delete rolls back and keeps the row.
+    /// Delete a dump's object, then its row.
+    ///
+    /// The dump is first claimed in a short transaction under its row lock,
+    /// which restore admission also takes (see [`Self::start_restore`]): it is
+    /// refused while a restore that reads it has not finished, and otherwise
+    /// marked `deleting`, so no restore or download can start from it. The
+    /// object is then deleted with no transaction or lock held, so a slow or
+    /// failing S3 call never ties up a pooled connection. If it fails, the
+    /// dump goes back to its previous status and keeps its row.
     async fn delete_backup_row(&self, backup: &database_backups::Model) -> Result<()> {
+        let Some(claimed) = self.claim_for_deletion(backup.id).await? else {
+            return Ok(());
+        };
+        let engine =
+            DatabaseEngine::from_stored(&claimed.engine).unwrap_or(DatabaseEngine::Postgres);
+        let object = match (claimed.s3_source_id, claimed.s3_key.as_deref()) {
+            (Some(s3_source_id), Some(key))
+                if engine::key_belongs_to(key, engine, &claimed.database_name, claimed.id) =>
+            {
+                Some((s3_source_id, key))
+            }
+            (Some(_), Some(key)) => {
+                warn!(
+                    backup_id = claimed.id,
+                    key,
+                    "a database backup's stored location is not its own; deleting the row only"
+                );
+                None
+            }
+            _ => None,
+        };
+        if let Some((s3_source_id, key)) = object {
+            if let Err(failure) = self.delete_object(s3_source_id, key).await {
+                self.release_deletion_claim(&claimed).await;
+                return Err(failure);
+            }
+        }
+        database_backups::Entity::delete_by_id(claimed.id)
+            .exec(self.db.as_ref())
+            .await?;
+        Ok(())
+    }
+
+    /// Mark the dump `deleting` under its row lock, unless a pending or
+    /// running restore reads it. Returns the row as it was before the claim,
+    /// or `None` when it is already gone.
+    async fn claim_for_deletion(&self, backup_id: i32) -> Result<Option<database_backups::Model>> {
         let txn = self.db.begin().await?;
-        let Some(locked) = database_backups::Entity::find_by_id(backup.id)
+        let Some(locked) = database_backups::Entity::find_by_id(backup_id)
             .lock_exclusive()
             .one(&txn)
             .await?
         else {
-            return Ok(());
+            return Ok(None);
         };
         if let Some(restore) = database_restores::Entity::find()
             .filter(database_restores::Column::BackupId.eq(locked.id))
@@ -511,42 +557,57 @@ impl DatabaseBackupService {
                 restore_id: restore.id,
             });
         }
-        let engine =
-            DatabaseEngine::from_stored(&locked.engine).unwrap_or(DatabaseEngine::Postgres);
-        let object = match (locked.s3_source_id, locked.s3_key.as_deref()) {
-            (Some(s3_source_id), Some(key))
-                if engine::key_belongs_to(key, engine, &locked.database_name, locked.id) =>
-            {
-                Some((s3_source_id, key))
-            }
-            (Some(_), Some(key)) => {
-                warn!(
-                    backup_id = locked.id,
-                    key,
-                    "a database backup's stored location is not its own; deleting the row only"
-                );
-                None
-            }
-            _ => None,
-        };
-        if let Some((s3_source_id, key)) = object {
-            let (source, client) = self.storage(s3_source_id, "delete the dump").await?;
-            client
-                .delete_object()
-                .bucket(&source.bucket_name)
-                .key(key)
-                .send()
-                .await
-                .map_err(|error| DatabaseBackupError::Storage {
-                    s3_source_id,
-                    operation: "delete the dump",
-                    reason: aws_sdk_s3::error::DisplayErrorContext(&error).to_string(),
-                })?;
-        }
-        database_backups::Entity::delete_by_id(locked.id)
+        database_backups::Entity::update_many()
+            .col_expr(
+                database_backups::Column::Status,
+                Expr::value(STATUS_DELETING),
+            )
+            .filter(database_backups::Column::Id.eq(locked.id))
             .exec(&txn)
             .await?;
         txn.commit().await?;
+        Ok(Some(locked))
+    }
+
+    /// Put a dump whose object could not be deleted back to the status it
+    /// had before [`Self::claim_for_deletion`]. A dump claimed again by a
+    /// retry that was itself interrupted keeps `deleting`, and the next
+    /// delete retries it.
+    async fn release_deletion_claim(&self, claimed: &database_backups::Model) {
+        if claimed.status == STATUS_DELETING {
+            return;
+        }
+        let previous = claimed.status.as_str();
+        if let Err(failure) = database_backups::Entity::update_many()
+            .col_expr(database_backups::Column::Status, Expr::value(previous))
+            .filter(database_backups::Column::Id.eq(claimed.id))
+            .filter(database_backups::Column::Status.eq(STATUS_DELETING))
+            .exec(self.db.as_ref())
+            .await
+        {
+            error!(
+                backup_id = claimed.id,
+                status = previous,
+                error = %failure,
+                "could not return a database backup to its status after its dump could not be \
+                 deleted; it stays 'deleting' until a later delete succeeds"
+            );
+        }
+    }
+
+    async fn delete_object(&self, s3_source_id: i32, key: &str) -> Result<()> {
+        let (source, client) = self.storage(s3_source_id, "delete the dump").await?;
+        client
+            .delete_object()
+            .bucket(&source.bucket_name)
+            .key(key)
+            .send()
+            .await
+            .map_err(|error| DatabaseBackupError::Storage {
+                s3_source_id,
+                operation: "delete the dump",
+                reason: aws_sdk_s3::error::DisplayErrorContext(&error).to_string(),
+            })?;
         Ok(())
     }
 
