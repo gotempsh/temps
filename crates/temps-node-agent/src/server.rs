@@ -1007,6 +1007,9 @@ fn spawn_heartbeat_loop(
             // under the records the control plane holds.
             beats_since_addresses_sent = beats_since_addresses_sent.saturating_add(1);
             let mut addresses_to_send = None;
+            // Taken before listing: an answer made after it is not covered
+            // by this beat's report.
+            let answers_mark = crate::observation::answers_mark();
             if let Some(docker) = docker.as_ref() {
                 // Stamped as listed, in the order of every read of one
                 // container ([`crate::observation::observe_all`]). Bounded: a
@@ -1016,8 +1019,12 @@ fn spawn_heartbeat_loop(
                     .await
                 {
                     Ok((Ok(addresses), stamp)) => {
+                        // Also unchanged ones when a status or create answer
+                        // named another address since the last report: the
+                        // control plane may have published that one.
                         if addresses_sent.as_ref() != Some(&addresses)
                             || beats_since_addresses_sent >= OVERLAY_ADDRESSES_RESEND_BEATS
+                            || crate::observation::answered_other_since_report()
                         {
                             add_overlay_addresses(&mut body, &addresses, &stamp);
                             addresses_to_send = Some(addresses);
@@ -1131,6 +1138,7 @@ fn spawn_heartbeat_loop(
                             occupied_sent = Some(ranges);
                         }
                         if let Some(addresses) = addresses_to_send.clone() {
+                            crate::observation::report_accepted(&addresses, answers_mark);
                             addresses_sent = Some(addresses);
                             beats_since_addresses_sent = 0;
                         }

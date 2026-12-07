@@ -166,6 +166,59 @@ pub async fn observe_all<T>(
     Ok((value, next()))
 }
 
+/// What the control plane last accepted from a heartbeat's address report,
+/// and how many status or create answers have named another address for a
+/// container since: the control plane may have stored and published that
+/// one, so the heartbeat cannot skip an unchanged listing until a report
+/// made after them is accepted.
+#[derive(Default)]
+struct Reported {
+    addresses: HashMap<String, String>,
+    answers_other: u64,
+    covered: u64,
+}
+
+static REPORTED: LazyLock<StdMutex<Reported>> = LazyLock::new(Default::default);
+
+fn reported() -> std::sync::MutexGuard<'static, Reported> {
+    // Never held across an await; a panic while held left plain data.
+    REPORTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A status or create answer named `ip` for `container`.
+pub fn answered(container: &str, ip: &str) {
+    let mut reported = reported();
+    if reported.addresses.get(container).map(String::as_str) != Some(ip) {
+        reported.answers_other += 1;
+    }
+}
+
+/// A mark of the answers made so far, taken before the heartbeat lists the
+/// addresses it may report.
+pub fn answers_mark() -> u64 {
+    reported().answers_other
+}
+
+/// The control plane accepted the heartbeat's report of `addresses`, listed
+/// after `mark` ([`answers_mark`]) was taken.
+pub fn report_accepted(addresses: &[crate::overlay_addresses::OverlayAddress], mark: u64) {
+    let mut reported = reported();
+    reported.addresses = addresses
+        .iter()
+        .map(|a| (a.container_name.clone(), a.ip.clone()))
+        .collect();
+    reported.covered = reported.covered.max(mark);
+}
+
+/// Whether an answer named another address than the last accepted report
+/// since that report was listed.
+pub fn answered_other_since_report() -> bool {
+    let reported = reported();
+    reported.answers_other > reported.covered
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,6 +295,36 @@ mod tests {
             other => panic!("expected the read's own error, got {other:?}"),
         }
         assert!(stamp.is_some());
+    }
+
+    /// A status answer that named another address than the last accepted
+    /// report makes the next listing go out even when it is unchanged; an
+    /// answer naming the reported address does not, and a report listed
+    /// after the answer covers it.
+    #[tokio::test]
+    async fn an_answer_naming_another_address_is_confirmed_by_the_next_report() {
+        let _serial = SERIAL.lock().await;
+        let listed = vec![crate::overlay_addresses::OverlayAddress {
+            container_name: "postgres-confirmed".to_string(),
+            ip: "10.0.4.254".to_string(),
+        }];
+        let mark = answers_mark();
+        report_accepted(&listed, mark);
+        answered("postgres-confirmed", "10.0.4.254");
+        assert!(!answered_other_since_report(), "the reported address");
+
+        answered("postgres-confirmed", "10.0.4.252");
+        assert!(
+            answered_other_since_report(),
+            "another address was answered"
+        );
+        // A report listed before the answer does not cover it.
+        report_accepted(&listed, mark);
+        assert!(answered_other_since_report());
+        // One listed after it does.
+        let mark = answers_mark();
+        report_accepted(&listed, mark);
+        assert!(!answered_other_since_report());
     }
 
     /// A listing that hangs gives up after its own timeout.
