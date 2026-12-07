@@ -251,8 +251,11 @@ const RESERVED_RETRY_SECS: u64 = 30;
 /// backoffs) are removed from the state cache, at most.
 const STATE_SWEEP_INTERVAL_SECS: u64 = ISSUED_MARKER_SECS;
 
-/// One state of the [`HourlyOrderCap`]: its window, the orders sent in it
-/// and the slots reserved in it by attempts that have not sent theirs yet.
+/// One state of the [`HourlyOrderCap`]: its window, the orders sent in it,
+/// and the slots reserved by attempts that have not sent theirs yet. A
+/// reservation is not tied to a window: it stays counted across a rollover
+/// until it is spent or given back, so an order it sends after the rollover
+/// was already counted against the new window's cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CapWindow {
     /// Start of the window, in epoch seconds (32 bits last until 2106).
@@ -274,13 +277,14 @@ impl CapWindow {
         }
     }
 
-    /// This window at `now`: a fresh one once it has ended.
+    /// This window at `now`: once it has ended, a fresh one that carries
+    /// the reservations still outstanding.
     fn at(self, now: u32) -> Self {
         if u64::from(now.saturating_sub(self.start)) >= HOURLY_WINDOW_SECS {
             Self {
                 start: now,
                 spent: 0,
-                reserved: 0,
+                reserved: self.reserved,
             }
         } else {
             self
@@ -306,12 +310,13 @@ struct CapRefusal {
 }
 
 /// The global hourly cap on certificate orders (ADR §4 Layer 3): a fixed
-/// window, the orders sent in it and the slots reserved in it, packed in one
+/// window, the orders sent in it and the slots reserved now, packed in one
 /// atomic ([`CapWindow`]) so the rollover, a reservation, a spend and a
 /// refund each change all of them in a single compare-and-swap. No lock: the
 /// cap sits next to the TLS path. Reserved by an attempt that may send an
-/// order, spent when it sends one, through [`JobBudget`]. Each count has 16
-/// bits, so the cap is at most 65,535 orders an hour.
+/// order, spent when it sends one, through [`JobBudget`]; orders sent plus
+/// slots reserved never pass the cap, so neither do a window's orders. Each
+/// count has 16 bits, so the cap is at most 65,535 orders an hour.
 struct HourlyOrderCap {
     cap: u16,
     window: AtomicU64,
@@ -356,9 +361,8 @@ impl HourlyOrderCap {
         }
     }
 
-    /// Reserve a slot at `now`, returning the start of the window it was
-    /// reserved in, or why there is none.
-    fn try_take(&self, now: u64) -> Result<u32, CapRefusal> {
+    /// Reserve a slot at `now`, or say why there is none.
+    fn try_take(&self, now: u64) -> Result<(), CapRefusal> {
         self.update(now, |window| {
             if u32::from(window.spent) + u32::from(window.reserved) >= u32::from(self.cap) {
                 let retry_at = if window.spent < self.cap {
@@ -372,35 +376,29 @@ impl HourlyOrderCap {
                 reserved: window.reserved + 1,
                 ..window
             };
-            (Some(reserved), Ok(window.start))
+            (Some(reserved), Ok(()))
         })
     }
 
-    /// The order a slot reserved in window `start` was for is being sent. A
-    /// reservation from a window that has since rolled over counts in the
-    /// current one, where its order goes out.
-    fn spend(&self, start: u32, now: u64) {
+    /// The order a reserved slot was for is being sent: the reservation
+    /// becomes an order of the window it goes out in, which already counted
+    /// it.
+    fn spend(&self, now: u64) {
         self.update(now, |window| {
-            let reserved = if window.start == start {
-                window.reserved.saturating_sub(1)
-            } else {
-                window.reserved
-            };
             let spent = CapWindow {
                 spent: window.spent.saturating_add(1),
-                reserved,
+                reserved: window.reserved.saturating_sub(1),
                 ..window
             };
             (Some(spent), ())
         })
     }
 
-    /// Return a slot reserved in window `start` and not spent. One reserved
-    /// in a window that has since rolled over is not returned: it would free
-    /// a slot of the new window.
-    fn give_back(&self, start: u32, now: u64) {
+    /// Return a reserved slot that was not spent, in whichever window is
+    /// current: the reservation was counted there too.
+    fn give_back(&self, now: u64) {
         self.update(now, |window| {
-            if window.start != start || window.reserved == 0 {
+            if window.reserved == 0 {
                 return (None, ());
             }
             let returned = CapWindow {
@@ -418,9 +416,6 @@ impl HourlyOrderCap {
     }
 }
 
-/// No slot held by a [`JobBudget`].
-const NO_SLOT: u64 = u64::MAX;
-
 /// One issuance job's access to the [`HourlyOrderCap`], handed to the
 /// provisioner. Records whether the job sent an order (it spent its slot) or
 /// was refused one and until when, so the manager can tell an issued
@@ -428,8 +423,8 @@ const NO_SLOT: u64 = u64::MAX;
 /// failure. A slot still reserved when the job ends is given back.
 struct JobBudget {
     cap: Arc<HourlyOrderCap>,
-    /// Window of the slot this job holds, or [`NO_SLOT`].
-    held_window: AtomicU64,
+    /// The job holds a reserved slot.
+    holding: AtomicBool,
     spent: AtomicBool,
     /// When the refused host may try again (epoch seconds), or 0.
     refused_until: AtomicU64,
@@ -439,7 +434,7 @@ impl JobBudget {
     fn new(cap: Arc<HourlyOrderCap>) -> Self {
         Self {
             cap,
-            held_window: AtomicU64::new(NO_SLOT),
+            holding: AtomicBool::new(false),
             spent: AtomicBool::new(false),
             refused_until: AtomicU64::new(0),
         }
@@ -459,23 +454,21 @@ impl JobBudget {
         }
     }
 
-    /// The window this job's reservation is in, released from the job.
-    fn release(&self) -> Option<u32> {
-        let window = self.held_window.swap(NO_SLOT, Ordering::AcqRel);
-        u32::try_from(window).ok()
+    /// Release the job's reservation, if it held one: true at most once
+    /// per reservation.
+    fn release(&self) -> bool {
+        self.holding.swap(false, Ordering::AcqRel)
     }
 }
 
 impl AcmeOrderBudget for JobBudget {
     fn try_take(&self) -> bool {
         match self.cap.try_take(now_epoch_secs()) {
-            Ok(window) => {
-                if let Ok(earlier) =
-                    u32::try_from(self.held_window.swap(u64::from(window), Ordering::AcqRel))
-                {
+            Ok(()) => {
+                if self.holding.swap(true, Ordering::AcqRel) {
                     // A second reservation without the first spent or given
                     // back: return the first rather than leak it.
-                    self.cap.give_back(earlier, now_epoch_secs());
+                    self.cap.give_back(now_epoch_secs());
                 }
                 true
             }
@@ -488,15 +481,15 @@ impl AcmeOrderBudget for JobBudget {
     }
 
     fn spend(&self) {
-        if let Some(window) = self.release() {
-            self.cap.spend(window, now_epoch_secs());
+        if self.release() {
+            self.cap.spend(now_epoch_secs());
             self.spent.store(true, Ordering::Release);
         }
     }
 
     fn give_back(&self) {
-        if let Some(window) = self.release() {
-            self.cap.give_back(window, now_epoch_secs());
+        if self.release() {
+            self.cap.give_back(now_epoch_secs());
         }
     }
 }
@@ -1688,49 +1681,89 @@ mod tests {
         }
     }
 
-    /// A slot taken in a window that rolls over while it is given back never
-    /// frees the next window's slot.
+    /// A slot reserved before a rollover and spent after it is counted in
+    /// the new window from the rollover on: the orders sent in a window
+    /// never pass the cap, however the reservation crossed the boundary.
     #[test]
-    fn a_refund_racing_a_rollover_never_frees_the_next_windows_slot() {
+    fn a_reservation_that_crosses_a_rollover_is_counted_in_the_new_window() {
+        let cap = HourlyOrderCap::new(1, 1_000);
+        cap.try_take(4_599).expect("a slot");
+        let rolled = 1_000 + HOURLY_WINDOW_SECS;
+        if cap.try_take(rolled).is_ok() {
+            cap.spend(rolled);
+        }
+        cap.spend(rolled + 1);
+        let window = cap.window_at(rolled + 1);
+        assert_eq!(
+            (window.spent, window.reserved),
+            (1, 0),
+            "a cap of one sent {} orders in one window",
+            window.spent
+        );
+    }
+
+    /// A slot reserved before a rollover, given back or spent while another
+    /// worker takes a slot in the new window: the new window never holds
+    /// more than the cap, in orders sent and slots reserved together.
+    #[test]
+    fn a_refund_or_spend_racing_a_rollover_never_passes_the_cap() {
         for trial in 0..20_000 {
+            let spend = trial % 2 == 0;
             let cap = HourlyOrderCap::new(1, 1_000);
-            let old = cap.try_take(1_000).expect("a slot");
+            cap.try_take(1_000).expect("a slot");
             let next = 1_000 + HOURLY_WINDOW_SECS;
             let barrier = std::sync::Barrier::new(2);
-            std::thread::scope(|scope| {
+            let took = std::thread::scope(|scope| {
                 scope.spawn(|| {
                     barrier.wait();
-                    cap.give_back(old, next);
+                    if spend {
+                        cap.spend(next);
+                    } else {
+                        cap.give_back(next);
+                    }
                 });
-                scope.spawn(|| {
+                let taker = scope.spawn(|| {
                     barrier.wait();
-                    cap.try_take(next).expect("the new window has a slot");
+                    cap.try_take(next).is_ok()
                 });
+                taker.join().expect("taker")
             });
+            let window = cap.window_at(next);
             assert!(
-                cap.try_take(next + 1).is_err(),
-                "trial {trial}: the old refund freed the new window's only slot"
+                window.spent + window.reserved <= 1,
+                "trial {trial}: a cap of one holds {window:?}"
+            );
+            assert_eq!(
+                (window.spent, window.reserved),
+                match (spend, took) {
+                    (true, false) => (1, 0),
+                    (false, true) => (0, 1),
+                    (false, false) => (0, 0),
+                    (true, true) => unreachable!("trial {trial}: two slots in a cap of one"),
+                },
+                "trial {trial}"
             );
         }
     }
 
-    /// A slot given back returns to the window it was taken in, never to a
-    /// later one, and never below zero.
+    /// A slot given back frees one slot, once, in whichever window is
+    /// current, and never takes the count below zero.
     #[test]
-    fn a_slot_is_given_back_only_to_its_own_window() {
+    fn a_slot_given_back_frees_one_slot_and_never_below_zero() {
         let cap = HourlyOrderCap::new(1, 1_000);
-        let window = cap.try_take(1_000).expect("a slot");
+        cap.try_take(1_000).expect("a slot");
         assert!(cap.try_take(1_001).is_err(), "the cap is one");
-        cap.give_back(window, 1_001);
-        assert_eq!(cap.try_take(1_002), Ok(window), "given back");
+        cap.give_back(1_001);
+        assert_eq!(cap.try_take(1_002), Ok(()), "given back");
 
-        // The window rolls over: the old slot is not returned to the new one.
+        // The window rolls over: the reservation is still counted until it
+        // is given back.
         let rolled = 1_000 + HOURLY_WINDOW_SECS;
-        let next = cap.try_take(rolled).expect("new window");
-        cap.give_back(window, rolled);
-        assert_eq!(cap.window_at(rolled).reserved, 1);
-        cap.give_back(next, rolled);
-        cap.give_back(next, rolled);
+        assert!(cap.try_take(rolled).is_err(), "still reserved");
+        cap.give_back(rolled);
+        assert_eq!(cap.try_take(rolled), Ok(()), "given back in the new window");
+        cap.give_back(rolled);
+        cap.give_back(rolled);
         assert_eq!(cap.window_at(rolled).reserved, 0, "never below zero");
     }
 
@@ -1739,15 +1772,15 @@ mod tests {
     #[test]
     fn a_spent_slot_is_counted_where_its_order_went_out() {
         let cap = HourlyOrderCap::new(2, 1_000);
-        let window = cap.try_take(1_000).expect("a slot");
-        cap.spend(window, 1_001);
-        cap.give_back(window, 1_001);
+        cap.try_take(1_000).expect("a slot");
+        cap.spend(1_001);
+        cap.give_back(1_001);
         let now = cap.window_at(1_001);
         assert_eq!((now.spent, now.reserved), (1, 0));
 
-        let late = cap.try_take(1_002).expect("a slot");
+        cap.try_take(1_002).expect("a slot");
         let rolled = 1_000 + HOURLY_WINDOW_SECS;
-        cap.spend(late, rolled);
+        cap.spend(rolled);
         let next = cap.window_at(rolled);
         assert_eq!(
             (next.start, next.spent, next.reserved),
@@ -1761,9 +1794,9 @@ mod tests {
     #[test]
     fn a_refusal_says_when_to_try_again() {
         let cap = HourlyOrderCap::new(2, 1_000);
-        let spent = cap.try_take(1_000).expect("a slot");
-        cap.spend(spent, 1_000);
-        let reserved = cap.try_take(1_010).expect("a slot");
+        cap.try_take(1_000).expect("a slot");
+        cap.spend(1_000);
+        cap.try_take(1_010).expect("a slot");
         assert_eq!(
             cap.try_take(1_020),
             Err(CapRefusal {
@@ -1771,15 +1804,15 @@ mod tests {
             }),
             "one slot is only reserved"
         );
-        cap.give_back(reserved, 1_030);
+        cap.give_back(1_030);
         assert!(
             cap.try_take(1_030 + RESERVED_RETRY_SECS).is_ok(),
             "it came back"
         );
 
         let full = HourlyOrderCap::new(1, 1_000);
-        let window = full.try_take(1_000).expect("a slot");
-        full.spend(window, 1_000);
+        full.try_take(1_000).expect("a slot");
+        full.spend(1_000);
         assert_eq!(
             full.try_take(4_500),
             Err(CapRefusal {
@@ -1805,8 +1838,8 @@ mod tests {
     fn a_job_keeps_its_refusal_deadline_and_returns_an_unspent_slot() {
         let now = now_epoch_secs();
         let cap = Arc::new(HourlyOrderCap::new(1, now));
-        let first = cap.try_take(now).expect("a slot");
-        cap.spend(first, now);
+        cap.try_take(now).expect("a slot");
+        cap.spend(now);
         let refused = JobBudget::new(Arc::clone(&cap));
         assert!(!refused.try_take());
         let deadline = refused.refused_until().expect("refused");
