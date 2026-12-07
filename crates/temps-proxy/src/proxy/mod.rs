@@ -4081,7 +4081,8 @@ impl ProxyHttp for LoadBalancer {
     }
 
     /// Runs before Pingora's response compression sees the header: the only
-    /// point where compression can still be turned off for this response.
+    /// point where compression can still be turned off for this response, or
+    /// given the encoding and level the proxy prefers.
     async fn adjust_upstream_modules(
         &self,
         session: &mut PingoraSession,
@@ -4094,6 +4095,18 @@ impl ProxyHttp for LoadBalancer {
     {
         compression::skip_compression_for_small_body(
             &mut session.upstream_compression,
+            upstream_response,
+        );
+        let client = compression::client_encodings(
+            session
+                .req_header()
+                .headers
+                .get("accept-encoding")
+                .map(|value| value.as_bytes()),
+        );
+        compression::choose_client_encoding(
+            &mut session.upstream_compression,
+            client,
             upstream_response,
         );
         Ok(())

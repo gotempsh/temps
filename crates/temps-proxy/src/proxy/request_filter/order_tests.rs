@@ -3188,11 +3188,20 @@ async fn an_application_cannot_name_the_source_of_its_response() {
 /// What the proxy does to one response header for a client that accepts gzip,
 /// in Pingora's order: `adjust_upstream_modules`, then the compression ctx.
 async fn compress_for_gzip_client(content_length: &str) -> pingora_http::ResponseHeader {
+    compress_for_client("gzip", content_length).await
+}
+
+/// The same for a client that sends `accept_encoding`.
+async fn compress_for_client(
+    accept_encoding: &str,
+    content_length: &str,
+) -> pingora_http::ResponseHeader {
     let fixture = fixture();
     let (mut client, server) = tokio::io::duplex(4096);
     client
         .write_all(
-            format!("GET / HTTP/1.1\r\nHost: {HOST}\r\nAccept-Encoding: gzip\r\n\r\n").as_bytes(),
+            format!("GET / HTTP/1.1\r\nHost: {HOST}\r\nAccept-Encoding: {accept_encoding}\r\n\r\n")
+                .as_bytes(),
         )
         .await
         .unwrap();
@@ -3232,4 +3241,10 @@ async fn a_small_response_reaches_the_client_uncompressed() {
 async fn a_response_of_1_kb_or_more_is_still_compressed() {
     let response = compress_for_gzip_client("2338").await;
     assert_eq!(response.headers.get("content-encoding").unwrap(), "gzip");
+}
+
+#[tokio::test]
+async fn a_browser_gets_zstd_although_it_lists_gzip_first() {
+    let response = compress_for_client("gzip, deflate, br, zstd", "4096").await;
+    assert_eq!(response.headers.get("content-encoding").unwrap(), "zstd");
 }
