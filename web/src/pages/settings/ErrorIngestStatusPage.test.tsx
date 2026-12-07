@@ -59,15 +59,33 @@ const status = (
   ...overrides,
 })
 
-function serve(answer: () => Response) {
+const emptyForwarding = {
+  data: [],
+  page: 1,
+  page_size: 20,
+  total_count: 0,
+  totals: {
+    budget_bytes: 0,
+    dropped: 0,
+    dsns: 0,
+    failed: 0,
+    forwarded: 0,
+    inflight_bytes: 0,
+  },
+}
+
+function serve(
+  answer: () => Response,
+  forwarding: () => Response = () => json(emptyForwarding)
+) {
   client.setConfig({
     baseUrl: 'https://console.example.test/api',
     fetch: Object.assign(
       async (input: RequestInfo | URL) => {
         const request = input instanceof Request ? input : new Request(input)
-        if (new URL(request.url).pathname.endsWith('/ingest-status')) {
-          return answer()
-        }
+        const path = new URL(request.url).pathname
+        if (path.endsWith('/ingest-status')) return answer()
+        if (path.endsWith('/forwarding-status')) return forwarding()
         // Settings and anything else stay pending: the page does not need them.
         return new Promise<Response>(() => {})
       },
@@ -110,7 +128,9 @@ describe('Error ingest status', () => {
     expect(
       view.getByText('Nothing refused since the server started.')
     ).toBeTruthy()
-    expect(view.getByText(/No DSN forwards to another tracker/)).toBeTruthy()
+    expect(
+      await view.findByText('No DSN forwards to another tracker')
+    ).toBeTruthy()
   })
 
   test('lists what was refused or lost, amber when events were dead-lettered', async () => {
@@ -123,6 +143,52 @@ describe('Error ingest status', () => {
       .closest('section')
     expect(section?.className).toContain('border-amber-400')
     expect(section?.className).toContain('bg-amber-50')
+  })
+
+  test('lists every forwarding DSN, each opening its service setting', async () => {
+    serve(
+      () => json(status()),
+      () =>
+        json({
+          ...emptyForwarding,
+          total_count: 1,
+          totals: {
+            ...emptyForwarding.totals,
+            dsns: 1,
+            forwarded: 40,
+            failed: 2,
+          },
+          data: [
+            {
+              dsn_id: 9,
+              dsn_name: 'Production',
+              project_id: 3,
+              project_name: 'Shop',
+              project_slug: 'shop',
+              target_host: 'errors.example.test',
+              forwarded: 40,
+              failed: 2,
+              dropped: 0,
+              last_error: 'HTTP 403',
+              last_error_at: '2026-12-06T10:00:00Z',
+              last_success_at: '2026-12-06T09:00:00Z',
+              stats_since: '2026-12-06T08:00:00Z',
+            },
+          ],
+        })
+    )
+    const view = renderPage()
+    const link = await view.findByRole('link', { name: /Shop/ })
+    expect(link.getAttribute('href')).toBe(
+      '/projects/shop/errors/automation#setting-error-forwarding'
+    )
+    expect(view.getByText('Failing')).toBeTruthy()
+    expect(view.getByText('Last error: HTTP 403')).toBeTruthy()
+    expect(
+      view.getByText(
+        /40 forwarded · 2 failed · 0 dropped since the server started/
+      )
+    ).toBeTruthy()
   })
 
   test('a refused read says access denied, with nothing to retry', async () => {

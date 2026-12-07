@@ -11,6 +11,7 @@ import {
   getSettingsOptions,
 } from '@/api/client/@tanstack/react-query.gen'
 import { StatCard } from '@/components/settings/StatCard'
+import { ForwardingStatusTable } from '@/components/error-tracking/ForwardingStatusTable'
 import {
   anyLost,
   backlogTrend,
@@ -115,7 +116,7 @@ export function ErrorIngestStatusPage() {
         <StatCard label="Retried" value={data?.retried_events} />
       </div>
       <Refusals status={data} />
-      <ForwardingTotals status={data} />
+      <Forwarding pollMs={ingestPollMs(data)} />
       <Limits settings={settings.data?.error_ingest} />
       <Disclosure label="Measure capacity">
         <p>
@@ -254,31 +255,13 @@ function Refusals({ status }: { status: ErrorIngestStatus | undefined }) {
   )
 }
 
-function ForwardingTotals({
-  status,
-}: {
-  status: ErrorIngestStatus | undefined
-}) {
-  if (!status) return <Skeleton className="h-16 w-full" />
-  const totals = status.forwarding
+function Forwarding({ pollMs }: { pollMs: number }) {
   return (
     <section aria-labelledby="ingest-forwarding" className="space-y-2">
       <h2 id="ingest-forwarding" className="text-base font-semibold">
         Forwarding
       </h2>
-      {totals.dsns === 0 ? (
-        <p className="text-sm text-muted-foreground">
-          No DSN forwards to another tracker. Turn it on per service under
-          Errors, Settings, Automation.
-        </p>
-      ) : (
-        <p className="text-sm">
-          {totals.forwarded.toLocaleString()} forwarded ·{' '}
-          {totals.failed.toLocaleString()} failed ·{' '}
-          {totals.dropped.toLocaleString()} dropped, across {totals.dsns}{' '}
-          {totals.dsns === 1 ? 'DSN' : 'DSNs'}
-        </p>
-      )}
+      <ForwardingStatusTable refetchInterval={pollMs} />
     </section>
   )
 }

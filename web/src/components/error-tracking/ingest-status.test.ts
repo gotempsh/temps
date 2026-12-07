@@ -6,6 +6,7 @@ import type { ErrorIngestStatus } from '@/api/client'
 import {
   backlogTrend,
   bannerMessage,
+  forwardingRowState,
   benchCommand,
   ingestPollMs,
   ingestVerdict,
@@ -154,4 +155,22 @@ test('the bench command points at this server', () => {
   expect(command).toContain(
     '--status-url https://temps.example.test/api/error-tracking/ingest-status'
   )
+})
+
+test('a forwarding row fails while its last error is newer than its last send', () => {
+  expect(
+    forwardingRowState({
+      last_error: 'HTTP 403',
+      last_error_at: '2026-12-06T10:00:00Z',
+      last_success_at: '2026-12-06T09:00:00Z',
+    })
+  ).toEqual({ tone: 'error', label: 'Failing' })
+  expect(
+    forwardingRowState({
+      last_error: 'HTTP 403',
+      last_error_at: '2026-12-06T09:00:00Z',
+      last_success_at: '2026-12-06T10:00:00Z',
+    }).label
+  ).toBe('Sending')
+  expect(forwardingRowState({}).label).toBe('Nothing sent yet')
 })

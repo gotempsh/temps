@@ -3,6 +3,7 @@
 
 import type {
   ErrorIngestStatus,
+  ForwardingDsnResponse,
   IngestDegradedReason,
   ProjectIngestStatus,
 } from '@/api/client'
@@ -202,4 +203,22 @@ export function benchCommand(origin: string): string {
   --events 20000 --concurrency 64 \\
   --status-url ${origin}/api/error-tracking/ingest-status \\
   --api-token "$TEMPS_TOKEN"`
+}
+
+/** A forwarding DSN's state on the server status page. */
+export function forwardingRowState(
+  row: Pick<
+    ForwardingDsnResponse,
+    'last_error' | 'last_error_at' | 'last_success_at'
+  >
+): { tone: 'ok' | 'error' | 'idle'; label: string } {
+  const lastError = row.last_error_at ? Date.parse(row.last_error_at) : null
+  const lastSuccess = row.last_success_at
+    ? Date.parse(row.last_success_at)
+    : null
+  if (row.last_error && lastError !== null && (lastSuccess ?? 0) <= lastError) {
+    return { tone: 'error', label: 'Failing' }
+  }
+  if (lastSuccess !== null) return { tone: 'ok', label: 'Sending' }
+  return { tone: 'idle', label: 'Nothing sent yet' }
 }
