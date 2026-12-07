@@ -533,7 +533,7 @@ impl SwitchoverHost for ManagerHost<'_> {
                     standby: nodename.to_string(),
                     reason,
                 },
-                || async { Ok(perform_promotion_on_monitor(&conn, formation, nodename).await) },
+                |_| async { Ok(perform_promotion_on_monitor(&conn, formation, nodename).await) },
             )
             .await;
         held_promotion_outcome(held, nodename)
