@@ -191,6 +191,11 @@ impl FlagExposureSink for ExposureRecorder {
 
 /// Insert a batch, keeping each visitor's earliest exposure. Rows for an
 /// experiment no longer running or a visitor since deleted are skipped.
+/// Exposures land only for experiments that are running, and each locks
+/// its experiment row (`FOR SHARE`) while it inserts: a start that fails and
+/// returns its experiment to a draft either waits for this insert and then
+/// deletes what it wrote, or runs first, so this insert finds a draft and
+/// writes nothing.
 pub async fn write_batch(db: &DatabaseConnection, batch: &[ExposureRow]) -> Result<u64, DbErr> {
     if batch.is_empty() {
         return Ok(0);
@@ -210,6 +215,7 @@ pub async fn write_batch(db: &DatabaseConnection, batch: &[ExposureRow]) -> Resu
                  JOIN experiments x ON x.id = u.experiment_id AND x.status = 'running' \
                  JOIN visitor v ON v.id = u.visitor_id AND v.project_id = x.project_id \
                  ORDER BY u.exposed_at \
+                 FOR SHARE OF x \
                  ON CONFLICT (experiment_id, visitor_id) DO NOTHING"
             ),
             b,

@@ -16,7 +16,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Duration, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use temps_analytics_funnels::goals::{AnalyticsGoalError, AnalyticsGoalService};
 use temps_entities::{experiments, feature_flags, funnels};
@@ -626,16 +626,7 @@ impl ExperimentService {
                 )
                 .await;
             if let Err(e) = raise {
-                // Back to a draft, unless a stop has claimed it meanwhile:
-                // that stop finishes it, and the rate was never changed.
-                let mut b = Binds::default();
-                let sql = format!(
-                    "UPDATE experiments SET status = 'draft', started_at = NULL, ends_at = NULL, \
-                         previous_exposure_sample_rate = NULL \
-                     WHERE id = {} AND status = 'running'",
-                    b.push(experiment_id)
-                );
-                if let Err(revert) = self.db.execute(statement(sql, b)).await {
+                if let Err(revert) = self.revert_failed_start(experiment_id).await {
                     warn!(project_id, experiment_id, error = %revert, "Failed to put a draft back after its flag update failed");
                 }
                 return Err(flag_error(project_id, e));
@@ -683,6 +674,32 @@ impl ExperimentService {
             "Experiment started"
         );
         self.get(project_id, experiment_id).await
+    }
+
+    /// Put an experiment whose start failed back to a draft, unless a stop
+    /// has claimed it meanwhile (that stop finishes it). Exposures recorded
+    /// while it briefly ran go with it, so a later start counts only its own
+    /// visitors; the row lock taken here orders this against any exposure
+    /// batch still inserting (see [`super::exposure::write_batch`]).
+    async fn revert_failed_start(&self, experiment_id: i32) -> Result<(), sea_orm::DbErr> {
+        let txn = self.db.begin().await?;
+        let mut b = Binds::default();
+        let sql = format!(
+            "UPDATE experiments SET status = 'draft', started_at = NULL, ends_at = NULL, \
+                 previous_exposure_sample_rate = NULL \
+             WHERE id = {} AND status = 'running'",
+            b.push(experiment_id)
+        );
+        let reverted = txn.execute(statement(sql, b)).await?.rows_affected();
+        if reverted > 0 {
+            let mut b = Binds::default();
+            let sql = format!(
+                "DELETE FROM experiment_exposures WHERE experiment_id = {}",
+                b.push(experiment_id)
+            );
+            txn.execute(statement(sql, b)).await?;
+        }
+        txn.commit().await
     }
 
     /// Make the flag serve the control in every environment. Each

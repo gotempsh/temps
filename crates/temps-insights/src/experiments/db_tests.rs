@@ -1161,6 +1161,9 @@ struct StopDuringRaise {
     observe: std::sync::atomic::AtomicI32,
     db: Arc<DatabaseConnection>,
     observed: std::sync::Mutex<Option<(String, Option<f64>)>>,
+    /// When set, the next update writes this exposure, as another server
+    /// would while the experiment briefly runs, and then fails.
+    expose_then_fail: std::sync::Mutex<Option<ExposureRow>>,
 }
 
 #[async_trait]
@@ -1189,6 +1192,17 @@ impl super::flags::ExperimentFlags for StopDuringRaise {
                     .expect("read experiment")
                     .expect("experiment");
             *self.observed.lock().unwrap() = Some((row.status, row.previous_exposure_sample_rate));
+        }
+        let exposure = self.expose_then_fail.lock().unwrap().take();
+        if let Some(row) = exposure {
+            let written = write_batch(self.db.as_ref(), &[row])
+                .await
+                .expect("exposure");
+            assert_eq!(written, 1, "the experiment was running when it was exposed");
+            return Err(temps_flags::FlagError::NotFound {
+                project_id,
+                key: format!("{key} (injected failure)"),
+            });
         }
         let id = self.experiment.swap(0, std::sync::atomic::Ordering::SeqCst);
         if id != 0 {
@@ -1260,6 +1274,7 @@ async fn a_stop_during_a_start_never_leaves_a_stopped_experiment_with_a_raised_r
         observe: std::sync::atomic::AtomicI32::new(0),
         db: db.clone(),
         observed: std::sync::Mutex::new(None),
+        expose_then_fail: std::sync::Mutex::new(None),
     });
     let (project_id, id, service, _) =
         running_experiment(&db, "stop-mid-start", flags.clone()).await;
@@ -1333,6 +1348,7 @@ async fn the_rate_to_restore_is_committed_before_the_flag_changes() {
         observe: std::sync::atomic::AtomicI32::new(0),
         db: db.clone(),
         observed: std::sync::Mutex::new(None),
+        expose_then_fail: std::sync::Mutex::new(None),
     });
     let (project_id, id, service, _) =
         running_experiment(&db, "start-crash-safe", flags.clone()).await;
@@ -1397,4 +1413,115 @@ async fn an_experiment_starts_on_a_one_connection_pool() {
             .exposure_sample_rate,
         0.5
     );
+}
+
+#[tokio::test]
+async fn a_failed_start_leaves_no_exposures_for_the_next_run() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db: Arc<DatabaseConnection> = test_db.connection_arc();
+    let real = Arc::new(FlagService::new(db.clone()));
+    let flags = Arc::new(StopDuringRaise {
+        inner: real.clone(),
+        service: std::sync::OnceLock::new(),
+        experiment: std::sync::atomic::AtomicI32::new(0),
+        stop_result: std::sync::Mutex::new(None),
+        observe: std::sync::atomic::AtomicI32::new(0),
+        db: db.clone(),
+        observed: std::sync::Mutex::new(None),
+        expose_then_fail: std::sync::Mutex::new(None),
+    });
+    let (project_id, id, service, _) =
+        running_experiment(&db, "failed-start-exposures", flags.clone()).await;
+    let environment_id = scalar_i32(
+        &db,
+        "SELECT id AS n FROM environments WHERE project_id = $1 LIMIT 1",
+        project_id,
+    )
+    .await;
+    let visitor = create_visitor(
+        db.as_ref(),
+        project_id,
+        environment_id,
+        "early",
+        None,
+        None,
+        0,
+    )
+    .await;
+    db.execute(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "UPDATE experiments SET status = 'draft', started_at = NULL, ends_at = NULL, \
+         previous_exposure_sample_rate = NULL WHERE id = $1",
+        [id.into()],
+    ))
+    .await
+    .expect("draft");
+    super::flags::ExperimentFlags::update(
+        real.as_ref(),
+        project_id,
+        "checkout-button",
+        temps_flags::services::flag_service::UpdateFlag {
+            exposure_sample_rate: Some(0.1),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("rate back");
+    *flags.expose_then_fail.lock().unwrap() = Some(ExposureRow {
+        experiment_id: id,
+        visitor_id: visitor,
+        variant: "test".into(),
+        at: Utc::now(),
+    });
+
+    service
+        .start(project_id, id, Utc::now())
+        .await
+        .expect_err("the flag update failed");
+    assert_eq!(
+        service.get(project_id, id).await.unwrap().status,
+        ExperimentStatus::Draft
+    );
+    let exposures = |db: Arc<DatabaseConnection>| async move {
+        scalar_i32(
+            &db,
+            "SELECT COUNT(*)::int AS n FROM experiment_exposures WHERE experiment_id = $1",
+            id,
+        )
+        .await
+    };
+    assert_eq!(
+        exposures(db.clone()).await,
+        0,
+        "the failed run's exposures are gone"
+    );
+    // A batch still queued from the failed run finds a draft and writes nothing.
+    let late = write_batch(
+        db.as_ref(),
+        &[ExposureRow {
+            experiment_id: id,
+            visitor_id: visitor,
+            variant: "control".into(),
+            at: Utc::now(),
+        }],
+    )
+    .await
+    .expect("late batch");
+    assert_eq!(late, 0);
+    assert_eq!(exposures(db.clone()).await, 0);
+}
+
+async fn scalar_i32(db: &DatabaseConnection, sql: &str, value: i32) -> i32 {
+    db.query_one(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        sql,
+        [value.into()],
+    ))
+    .await
+    .expect("query")
+    .expect("row")
+    .try_get::<i32>("", "n")
+    .expect("n")
 }
