@@ -154,9 +154,18 @@ impl OverviewSummaryService {
         end: UtcDateTime,
         metric: &'static str,
     ) -> Result<i64, OverviewSummaryError> {
+        // Both backends count up to and including `end`; the windows are
+        // half-open, so the previous window would also count an event at the
+        // current window's start. A microsecond earlier is exclusive on both:
+        // Postgres stores microseconds and ClickHouse compares whole
+        // milliseconds, flooring this to the one before `end`.
+        let inclusive_end = end - chrono::Duration::microseconds(1);
         self.events
             .query_unique_counts(UniqueCountsSpec {
-                range: TimeRange { start, end },
+                range: TimeRange {
+                    start,
+                    end: inclusive_end,
+                },
                 scope,
                 metric: metric.to_string(),
             })
@@ -474,16 +483,52 @@ mod tests {
             .collect();
         assert_eq!(returning.len(), 1);
         assert_eq!(returning[0].start, start);
-        for metric in ["visitors", "sessions", "page_views", "bounce_sessions"] {
+        // Counts end a microsecond early (their queries include the end);
+        // the bounce query already excludes it.
+        let micro = chrono::Duration::microseconds(1);
+        for (metric, cut) in [
+            ("visitors", micro),
+            ("sessions", micro),
+            ("page_views", micro),
+            ("bounce_sessions", chrono::Duration::zero()),
+        ] {
             let windows: Vec<_> = asked
                 .iter()
                 .filter(|a| a.metric == metric)
                 .map(|a| (a.start, a.end))
                 .collect();
             assert_eq!(windows.len(), 2, "{metric} is asked once per window");
-            assert!(windows.contains(&(start, end)));
-            assert!(windows.contains(&(start - chrono::Duration::days(1), start)));
+            assert!(windows.contains(&(start, end - cut)), "{metric}");
+            assert!(
+                windows.contains(&(start - chrono::Duration::days(1), start - cut)),
+                "{metric}"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn an_event_on_the_boundary_counts_in_one_window_only() {
+        let (start, end) = day();
+        // One visit exactly at the current window's start, answered the way
+        // both backends count: `start <= t <= end`.
+        let at = start;
+        let events = Arc::new(FakeEvents::new(move |asked: &Asked| {
+            Ok(match asked.metric.as_str() {
+                "visitors" | "sessions" | "page_views" | "returning_visitors" => {
+                    i64::from(asked.start <= at && at <= asked.end)
+                }
+                _ => 0,
+            })
+        }));
+
+        let summary = OverviewSummaryService::new(events)
+            .summary(7, None, start, end)
+            .await
+            .expect("the summary succeeds");
+
+        assert_eq!(summary.current.visitors, 1);
+        assert_eq!(summary.previous.visitors, 0);
+        assert_eq!(summary.previous.page_views, 0);
     }
 
     #[tokio::test]
