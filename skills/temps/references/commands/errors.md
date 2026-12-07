@@ -1170,6 +1170,7 @@ Alert rules commands
 - `create` - Create a new alert rule
 - `delete` - Delete an alert rule
 - `get` - Get a specific alert rule
+- `fires` - List the times an alert rule fired, newest first, with the issue each fired for
 - `update` - Update an existing alert rule
 
 #### `errors alert-rules list`
@@ -1236,6 +1237,21 @@ Get a specific alert rule
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `errors alert-rules fires`
+
+List the times an alert rule fired, newest first, with the issue each fired for
+
+**Usage:** `errors alert-rules fires <rule-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--page <n>` | Page number, from 1 | - | No |
+| `--page-size <n>` | Fires per page, 1 to 100; default 20 | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `errors alert-rules update`

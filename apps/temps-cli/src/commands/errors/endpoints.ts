@@ -27,6 +27,7 @@ import {
   getProjectFeedback,
   getRun,
   hasErrorGroups,
+  listAlertRuleFires,
   listAlertRules,
   listAutofixIncidentEvents,
   listAutofixIncidents,
@@ -251,6 +252,16 @@ export function registerErrorsEndpoints(program: Command): void {
     name: "alert-rules get",
     description: "Get a specific alert rule",
     path: { project_id: 'project', rule_id: 'int' },
+  })
+
+  endpoint(group, listAlertRuleFires, {
+    name: "alert-rules fires",
+    description: "List the times an alert rule fired, newest first, with the issue each fired for",
+    path: { project_id: 'project', rule_id: 'int' },
+    query: {
+      page: { kind: 'int', help: "Page number, from 1" },
+      page_size: { kind: 'int', help: "Fires per page, 1 to 100; default 20" },
+    },
   })
 
   endpoint(group, updateAlertRule, {
