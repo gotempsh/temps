@@ -35,11 +35,16 @@
 //! monitor is demoting but which still reports a writable state (see
 //! [`stuck_demotions`]) is made read-only by the role reconciler.
 
+pub mod command;
 pub mod driver;
 pub mod fence;
+#[cfg(test)]
+#[cfg(feature = "docker-tests")]
+mod fence_docker_tests;
 
 use super::postgres_role_reconciler::MonitorNode;
 use super::PgAutoFailoverState;
+use command::CommandError;
 
 /// How far (bytes of WAL) the target may trail the primary when a switchover
 /// starts: one WAL segment. The fence then waits for the exact position, so
@@ -69,6 +74,13 @@ const WRITABLE_STATES: [&str; 5] = [
 pub enum SwitchoverRefusal {
     #[error("the failover monitor does not list member '{target}'")]
     TargetNotListed { target: String },
+
+    #[error(
+        "the failover monitor shows '{node}' as '{state}', not a standby: if the switchover \
+         stopped part way, Temps could not confirm the primary may take writes again and would \
+         have to leave it read-only, so it does not start"
+    )]
+    UnrestorableMember { node: String, state: String },
 
     #[error(
         "the failover monitor shows '{node}' moving from '{reported}' to '{goal}'; a switchover \
@@ -203,6 +215,21 @@ pub fn preflight<'a>(
         return Err(SwitchoverRefusal::StaleReport {
             node: primary.nodename.clone(),
             seconds: primary.seconds_since_report,
+        });
+    }
+    // A switchover that stops part way lifts its fence only if the cluster
+    // is back as it is now and [`primary_may_resume_writes`] holds: start
+    // only from a cluster where it does.
+    if let Some(other) = nodes.iter().find(|n| {
+        n.nodename != primary.nodename
+            && !matches!(
+                n.goal(),
+                PgAutoFailoverState::Secondary | PgAutoFailoverState::Catchingup
+            )
+    }) {
+        return Err(SwitchoverRefusal::UnrestorableMember {
+            node: other.nodename.clone(),
+            state: other.goal_state.clone(),
         });
     }
     promotion_is_safe(primary, target, MAX_PREFLIGHT_LAG_BYTES)?;
@@ -346,6 +373,29 @@ pub fn promotion_is_safe(
     max_lag_bytes: u64,
 ) -> Result<(), SwitchoverRefusal> {
     let primary_lsn = primary_allows_promotion(primary)?;
+    let target_lsn = target_allows_promotion(target)?;
+    let lag_bytes = primary_lsn.saturating_sub(target_lsn);
+    if lag_bytes > max_lag_bytes {
+        return Err(SwitchoverRefusal::TargetBehind {
+            target: target.nodename().to_string(),
+            primary: primary.nodename().to_string(),
+            target_lsn,
+            primary_lsn,
+            lag_bytes,
+            max: max_lag_bytes,
+        });
+    }
+    Ok(())
+}
+
+/// Whether `target` may be promoted, whatever the primary: it passes its
+/// health check, reported within the last 30 s (the cluster health view's
+/// bound), is a settled `secondary` in the replication quorum, the monitor
+/// may promote it (candidate priority above 0), and the monitor has its WAL
+/// position, which it returns. Part of [`promotion_is_safe`], and checked
+/// again on its own after a switchover's fence, when the primary may no
+/// longer replicate synchronously.
+pub fn target_allows_promotion(target: &impl PromotionMember) -> Result<u64, SwitchoverRefusal> {
     let name = || target.nodename().to_string();
     if target.health() != 1 {
         return Err(SwitchoverRefusal::Unhealthy {
@@ -371,21 +421,9 @@ pub fn promotion_is_safe(
     if !target.replication_quorum() {
         return Err(SwitchoverRefusal::TargetNotInQuorum { target: name() });
     }
-    let target_lsn = target
+    target
         .reported_lsn()
-        .ok_or_else(|| SwitchoverRefusal::NoWalPosition { node: name() })?;
-    let lag_bytes = primary_lsn.saturating_sub(target_lsn);
-    if lag_bytes > max_lag_bytes {
-        return Err(SwitchoverRefusal::TargetBehind {
-            target: name(),
-            primary: primary.nodename().to_string(),
-            target_lsn,
-            primary_lsn,
-            lag_bytes,
-            max: max_lag_bytes,
-        });
-    }
-    Ok(())
+        .ok_or_else(|| SwitchoverRefusal::NoWalPosition { node: name() })
 }
 
 /// Nodes the monitor is demoting (goal `draining`, `demote_timeout` or
@@ -417,14 +455,35 @@ pub fn settled_writable(node: &MonitorNode) -> bool {
     node.reported_state == node.goal_state && node.state().is_primary()
 }
 
+/// Whether the monitor's `nodes` confirm that `primary`, which Temps fenced,
+/// may take writes again: it is the settled writable primary, and every
+/// other member is a standby (goal `secondary` or `catchingup`), so nothing
+/// is being promoted in its place. The one rule for lifting a fence a
+/// switchover set: anything else, or a monitor that cannot be read, keeps
+/// the fence, because a fence lifted under a promotion that goes ahead lets
+/// the old primary acknowledge writes the new one never gets.
+pub fn primary_may_resume_writes(nodes: &[MonitorNode], primary: &str) -> bool {
+    nodes
+        .iter()
+        .any(|n| n.nodename == primary && settled_writable(n))
+        && nodes.iter().filter(|n| n.nodename != primary).all(|n| {
+            matches!(
+                n.goal(),
+                PgAutoFailoverState::Secondary | PgAutoFailoverState::Catchingup
+            )
+        })
+}
+
 /// Where a promotion stands, from the monitor's view of the old primary and
 /// the target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromotionProgress {
-    /// The target is settled writable: the switchover is done.
+    /// The target is settled writable and passes the monitor's health
+    /// check: the switchover is done.
     Promoted,
-    /// The monitor gave the old primary back its writable goal and the
-    /// target is not being promoted: the promotion was undone.
+    /// The monitor gave the old primary back its writable goal and nothing
+    /// is being promoted ([`primary_may_resume_writes`]): the promotion was
+    /// undone.
     Abandoned,
     /// Still moving.
     InProgress,
@@ -437,16 +496,12 @@ pub fn promotion_progress(
     target: &str,
 ) -> PromotionProgress {
     let find = |name: &str| nodes.iter().find(|n| n.nodename == name);
-    if find(target).is_some_and(settled_writable) {
+    if find(target).is_some_and(|n| {
+        settled_writable(n) && n.health == 1 && keeper_reported_recently(n.seconds_since_report)
+    }) {
         return PromotionProgress::Promoted;
     }
-    let target_moving = find(target).is_some_and(|n| {
-        !matches!(
-            n.goal(),
-            PgAutoFailoverState::Secondary | PgAutoFailoverState::Catchingup
-        )
-    });
-    if find(old_primary).is_some_and(settled_writable) && !target_moving {
+    if primary_may_resume_writes(nodes, old_primary) {
         return PromotionProgress::Abandoned;
     }
     PromotionProgress::InProgress
@@ -482,60 +537,64 @@ const PROMOTION_CALL_ATTEMPTS: u32 = 3;
 
 /// Call `pgautofailover.perform_promotion(formation, nodename)` on the
 /// monitor at `conn_str` (the `autoctl_node` login every keeper uses), with
-/// a 10 s statement timeout. `Ok(true)` when the monitor started a
-/// promotion. Unlike `pg_autoctl perform promotion`, it does not wait for the
-/// promotion to finish (that waited up to 60 s and left the API hanging):
-/// the caller follows it on the monitor.
+/// a [`command::MONITOR_STATEMENT_TIMEOUT`] statement timeout. `Ok(true)`
+/// when the monitor started a promotion. Unlike `pg_autoctl perform
+/// promotion`, it does not wait for the promotion to finish (that waited up
+/// to 60 s and left the API hanging): the caller follows it on the monitor.
+///
+/// A failure says what it may have done: no connection, or the statement
+/// timeout not set, is [`CommandError::NotStarted`]; an error the monitor
+/// answered (the call rolled back) is [`CommandError::Refused`]; a
+/// connection lost while the call ran is [`CommandError::OutcomeUnknown`].
 pub async fn perform_promotion_on_monitor(
     conn_str: &str,
     formation: &str,
     nodename: &str,
-) -> Result<bool, String> {
+) -> Result<bool, CommandError> {
+    let command = || format!("pgautofailover.perform_promotion('{formation}', '{nodename}')");
     let mut attempt = 0;
     loop {
         attempt += 1;
-        let result = async {
-            let client = temps_providers_postgres::query::connect_with_self_signed_tls(conn_str)
-                .await
-                .map_err(|e| {
-                    (
-                        None,
-                        format!("could not connect to the failover monitor: {e}"),
-                    )
-                })?;
-            let sql_error = |e: tokio_postgres::Error| {
-                let detail = e
-                    .as_db_error()
-                    .map(|db| db.message().to_string())
-                    .unwrap_or_else(|| e.to_string());
-                (e.code().cloned(), detail)
-            };
-            client
-                .batch_execute("SET statement_timeout = '10s'")
-                .await
-                .map_err(sql_error)?;
-            request_promotion(&client, formation, nodename)
-                .await
-                .map_err(sql_error)
-        }
-        .await;
-        match result {
+        let client = temps_providers_postgres::query::connect_with_self_signed_tls(conn_str)
+            .await
+            .map_err(|e| CommandError::NotStarted {
+                command: command(),
+                reason: format!("could not connect to the failover monitor: {e}"),
+            })?;
+        client
+            .batch_execute(&format!(
+                "SET statement_timeout = '{}s'",
+                command::MONITOR_STATEMENT_TIMEOUT.as_secs()
+            ))
+            .await
+            .map_err(|e| CommandError::NotStarted {
+                command: command(),
+                reason: format!("could not set its statement timeout: {e}"),
+            })?;
+        let error = match request_promotion(&client, formation, nodename).await {
             Ok(started) => return Ok(started),
-            Err((Some(code), reason))
-                if attempt < PROMOTION_CALL_ATTEMPTS
-                    && (code == tokio_postgres::error::SqlState::T_R_DEADLOCK_DETECTED
-                        || code == tokio_postgres::error::SqlState::T_R_SERIALIZATION_FAILURE) =>
-            {
-                tracing::warn!(formation, nodename, attempt, %reason, "The failover monitor aborted perform_promotion; retrying");
-                tokio::time::sleep(std::time::Duration::from_millis(200 * u64::from(attempt)))
-                    .await;
-            }
-            Err((_, reason)) => {
-                return Err(format!(
-                    "pgautofailover.perform_promotion('{formation}', '{nodename}') failed: {reason}"
-                ))
-            }
+            Err(error) => error,
+        };
+        let Some(db) = error.as_db_error() else {
+            // No answer from the monitor: the call may have committed.
+            return Err(CommandError::OutcomeUnknown {
+                command: command(),
+                reason: error.to_string(),
+            });
+        };
+        let code = db.code();
+        if attempt < PROMOTION_CALL_ATTEMPTS
+            && (*code == tokio_postgres::error::SqlState::T_R_DEADLOCK_DETECTED
+                || *code == tokio_postgres::error::SqlState::T_R_SERIALIZATION_FAILURE)
+        {
+            tracing::warn!(formation, nodename, attempt, reason = %db.message(), "The failover monitor aborted perform_promotion; retrying");
+            tokio::time::sleep(std::time::Duration::from_millis(200 * u64::from(attempt))).await;
+            continue;
         }
+        return Err(CommandError::Refused {
+            command: command(),
+            reason: db.message().to_string(),
+        });
     }
 }
 
@@ -856,6 +915,56 @@ mod tests {
         assert_eq!(
             promotion_progress(&starting, "old", "new"),
             PromotionProgress::InProgress
+        );
+    }
+
+    /// A target the monitor shows settled writable but failing its health
+    /// check is not yet a primary the operator can be told about: the
+    /// switchover stays in progress until it passes.
+    /// A third member in `maintenance` would keep the primary read-only if
+    /// the switchover stopped part way (the lift rule wants every other
+    /// member a standby), so the switchover does not start; once it is a
+    /// standby again, it may.
+    #[test]
+    fn a_formation_a_rollback_could_not_restore_is_refused_before_the_fence() {
+        let mut nodes = protected();
+        nodes.push(node(3, "pg-3", "maintenance", "maintenance"));
+        assert!(
+            matches!(
+                preflight(&nodes, "pg-2", is("pg-2")),
+                Err(SwitchoverRefusal::UnrestorableMember { node, state })
+                    if node == "pg-3" && state == "maintenance"
+            ),
+            "{:?}",
+            preflight(&nodes, "pg-2", is("pg-2")).err()
+        );
+        nodes[2].reported_state = "secondary".to_string();
+        nodes[2].goal_state = "secondary".to_string();
+        assert!(preflight(&nodes, "pg-2", is("pg-2")).is_ok());
+    }
+
+    #[test]
+    fn an_unhealthy_writable_target_is_not_reported_promoted() {
+        let mut nodes = vec![
+            node(1, "old", "demoted", "catchingup"),
+            node(2, "new", "wait_primary", "wait_primary"),
+        ];
+        nodes[1].health = 0;
+        assert_eq!(
+            promotion_progress(&nodes, "old", "new"),
+            PromotionProgress::InProgress
+        );
+        nodes[1].health = 1;
+        // A keeper that stopped reporting: its row no longer describes it.
+        nodes[1].seconds_since_report = crate::services::cluster_state::STALE_MONITOR_REPORT_SECS;
+        assert_eq!(
+            promotion_progress(&nodes, "old", "new"),
+            PromotionProgress::InProgress
+        );
+        nodes[1].seconds_since_report = 0;
+        assert_eq!(
+            promotion_progress(&nodes, "old", "new"),
+            PromotionProgress::Promoted
         );
     }
 

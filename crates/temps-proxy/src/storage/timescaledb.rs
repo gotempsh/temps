@@ -42,6 +42,9 @@ use crate::traffic_aggregation::{
 /// database (and the JSON document built for it) can get.
 const TIMESCALE_ROWS_PER_INSERT: usize = 1_000;
 
+/// Run inside each access-log batch transaction: see `write_batch`.
+const ACCESS_LOG_ASYNC_COMMIT: &str = "SET LOCAL synchronous_commit = off";
+
 /// The exact column list (and order) used by the prior `batch_insert`. Kept
 /// verbatim so the INSERT is byte-for-byte identical to the original hard-coded
 /// path. NOTE: `trace_id` and `error_group_id` are intentionally omitted here to
@@ -269,6 +272,7 @@ impl TimescaleDbProxyLogStore {
         Self { db, reader }
     }
 
+    #[cfg(test)]
     /// Multi-row batch INSERT, identical to the original
     /// `ProxyLogBatchWriter::batch_insert` except that rows are inserted in
     /// [`fk_lock_order`] rather than arrival order. Entries are expected to be
@@ -277,6 +281,7 @@ impl TimescaleDbProxyLogStore {
         self.insert_in_order(entries, fk_lock_order(entries)).await
     }
 
+    #[cfg(test)]
     /// Insert `entries` as one statement, rows in the order given by `order`
     /// (indices into `entries`). One statement means one implicit transaction:
     /// the batch lands whole or not at all, which is what makes re-running it
@@ -323,9 +328,7 @@ impl ProxyLogStorage for TimescaleDbProxyLogStore {
         &self,
         entries: &[CreateProxyLogRequest],
     ) -> Result<(), ProxyLogServiceError> {
-        if entries.len() <= TIMESCALE_ROWS_PER_INSERT {
-            // One statement is already one implicit transaction.
-            self.batch_insert(entries).await?;
+        if entries.is_empty() {
             return Ok(());
         }
         // Postgres caps a statement at 65 535 bind parameters, so a large
@@ -336,6 +339,16 @@ impl ProxyLogStorage for TimescaleDbProxyLogStore {
         // taking parent locks in the same global order.
         let order = fk_lock_order(entries);
         let transaction = self.db.begin().await?;
+        // Access-log rows are telemetry, written in bulk. Waiting for each
+        // commit's WAL flush made the inserts wait on the disk (WalSync)
+        // rather than on Postgres, and capped how many requests per second
+        // reach the log. With this off, a crash of the database host can lose
+        // the last fraction of a second of access-log rows (never a partial
+        // batch, never another table's data); every other write keeps the
+        // server's setting, because SET LOCAL ends with this transaction.
+        transaction
+            .execute_unprepared(ACCESS_LOG_ASYNC_COMMIT)
+            .await?;
         for chunk in order.chunks(TIMESCALE_ROWS_PER_INSERT) {
             insert_rows(&transaction, entries, chunk).await?;
         }
@@ -889,6 +902,48 @@ mod tests {
             Arc::new(temps_geo::GeoIpService::new().expect("Failed to create mock GeoIpService"));
         let ip_service = Arc::new(temps_geo::IpAddressService::new(db.clone(), geoip));
         TimescaleDbProxyLogStore::new(db, ip_service)
+    }
+
+    // The batch commits without waiting for its WAL flush, and only that
+    // transaction does: SET LOCAL runs inside it, before the inserts.
+    #[tokio::test]
+    async fn access_log_batches_commit_without_waiting_for_the_wal_flush() {
+        use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
+        let exec = || MockExecResult {
+            last_insert_id: 0,
+            rows_affected: 1,
+        };
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_exec_results([exec(), exec()])
+                .into_connection(),
+        );
+        unsafe { std::env::set_var("TEMPS_GEO_MOCK", "true") };
+        let geoip =
+            Arc::new(temps_geo::GeoIpService::new().expect("Failed to create mock GeoIpService"));
+        let ip_service = Arc::new(temps_geo::IpAddressService::new(db.clone(), geoip));
+        let store = TimescaleDbProxyLogStore::new(db.clone(), ip_service.clone());
+
+        store
+            .write_batch(&[entry_with_parents("req-1", Some(1), Some(1), Some(1))])
+            .await
+            .expect("the batch is written");
+        drop((store, ip_service));
+
+        let db = Arc::try_unwrap(db).expect("only the test holds the connection");
+        let log = db.into_transaction_log();
+        assert_eq!(log.len(), 1, "one transaction per batch: {log:?}");
+        let statements = format!("{:?}", log[0]);
+        let set_local = statements
+            .find("SET LOCAL synchronous_commit = off")
+            .expect("the transaction turns off its own commit wait");
+        let insert = statements
+            .find("INSERT INTO")
+            .expect("the transaction inserts the batch");
+        assert!(
+            set_local < insert,
+            "SET LOCAL must precede the insert: {statements}"
+        );
     }
 
     #[tokio::test]

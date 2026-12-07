@@ -400,15 +400,14 @@ pub(crate) fn classify_cluster_states(
                 "Cluster is not accepting writes — writes will fail. Primary {} fails the \
                  monitor's health check while its keeper still reports {}, so pg_auto_failover \
                  has not failed over (it does only once the keeper stops reporting). A full \
-                 disk on the primary's node is the usual cause. Node states: {}. Temps asks \
-                 the monitor to fail over to an in-sync standby once this lasts {}s; to fail \
-                 over now, promote a running standby \
-                 (POST /external-services/{}/members/{{member_id}}/promote).",
+                 disk on the primary's node is the usual cause. Node states: {}. Once this \
+                 lasts {}s Temps asks the monitor to fail over, if a standby is in sync and \
+                 eligible; the cluster's failover protection says whether one is, and why \
+                 not.",
                 primary.name,
                 primary.state,
                 listed(states),
                 crate::services::UNWRITABLE_PRIMARY_FAILOVER_AFTER.as_secs(),
-                service_id
             )
         } else {
             format!(
@@ -1012,6 +1011,7 @@ mod tests {
         let unhealthy_report = ClusterHealthReport {
             configured_standbys: 0,
             down_members: Vec::new(),
+            data_members: Vec::new(),
             checked_at: chrono::Utc::now(),
             monitor_response_ms: 5,
             monitor_error: None,
@@ -1028,6 +1028,7 @@ mod tests {
         let stale_report = ClusterHealthReport {
             configured_standbys: 0,
             down_members: Vec::new(),
+            data_members: Vec::new(),
             checked_at: chrono::Utc::now(),
             monitor_response_ms: 5,
             monitor_error: None,
@@ -1041,6 +1042,7 @@ mod tests {
         let ambiguous = ClusterHealthReport {
             configured_standbys: 0,
             down_members: Vec::new(),
+            data_members: Vec::new(),
             checked_at: chrono::Utc::now(),
             monitor_response_ms: 5,
             monitor_error: None,
@@ -1054,6 +1056,7 @@ mod tests {
         let unreachable = ClusterHealthReport {
             configured_standbys: 0,
             down_members: Vec::new(),
+            data_members: Vec::new(),
             checked_at: chrono::Utc::now(),
             monitor_response_ms: 0,
             monitor_error: Some("monitor unavailable".to_string()),
@@ -1212,8 +1215,14 @@ mod tests {
             "got: {msg}"
         );
         assert!(msg.contains("has not failed over"), "got: {msg}");
-        assert!(msg.contains("once this lasts 60s"), "got: {msg}");
-        assert!(msg.contains("/external-services/3/members/"), "got: {msg}");
+        assert!(msg.contains("Once this lasts 60s"), "got: {msg}");
+        // CodeRabbit on #2323: whether a standby may be promoted is the
+        // protection verdict's to say; the probe never advises it.
+        assert!(
+            msg.contains("if a standby is in sync and eligible"),
+            "got: {msg}"
+        );
+        assert!(!msg.contains("promote"), "got: {msg}");
         assert!(
             !msg.contains("No node is in a writable state"),
             "got: {msg}"

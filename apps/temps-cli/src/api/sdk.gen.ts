@@ -4676,8 +4676,10 @@ export const getClusterMember = <ThrowOnError extends boolean = false>(options: 
  * replicating synchronously and the member a healthy, caught-up standby.
  * The primary is then made read-only, the member waits until it has flushed
  * the primary's last write, and the monitor is asked to promote it. Answers
- * once the monitor took the promotion (within seconds, never a minute); the
- * rest shows in the cluster health report's `switchover`.
+ * once the promotion was requested (within seconds, never a minute): if the
+ * monitor's answer was lost, `detail` says so. The switchover runs on if
+ * the client disconnects; its outcome shows in the cluster health report's
+ * `switchover`.
  */
 export const promoteClusterMember = <ThrowOnError extends boolean = false>(options: Options<PromoteClusterMemberData, ThrowOnError>): RequestResult<PromoteClusterMemberResponses, PromoteClusterMemberErrors, ThrowOnError> => (options.client ?? client).post<PromoteClusterMemberResponses, PromoteClusterMemberErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],

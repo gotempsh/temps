@@ -24,6 +24,7 @@ const PHASE_TITLE: Record<SwitchoverStatus['phase'], string> = {
   refused: 'Switchover refused',
   failed: 'Switchover stopped',
   abandoned: 'Switchover undone',
+  abandoned_read_only: 'Switchover undone, primary still read-only',
   stalled: 'Switchover not finished',
 }
 
@@ -44,6 +45,7 @@ function toneOf(
       return 'warning'
     case 'failed':
     case 'stalled':
+    case 'abandoned_read_only':
       return 'danger'
   }
 }

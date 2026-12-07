@@ -8,6 +8,23 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use super::*;
+use crate::externalsvc::postgres_switchover::fence::{is_fence_script, is_unfence_script};
+
+/// A command that never reached the monitor or the member.
+fn not_started(reason: &str) -> CommandError {
+    CommandError::NotStarted {
+        command: "the call".to_string(),
+        reason: reason.to_string(),
+    }
+}
+
+/// A command whose answer was lost.
+fn lost(reason: &str) -> CommandError {
+    CommandError::OutcomeUnknown {
+        command: "the call".to_string(),
+        reason: reason.to_string(),
+    }
+}
 
 fn node(id: i64, name: &str, reported: &str, goal: &str) -> MonitorNode {
     MonitorNode {
@@ -63,7 +80,7 @@ fn stuck() -> Vec<MonitorNode> {
     ]
 }
 
-fn ok(stdout: &str) -> Result<ScriptOutput, String> {
+fn ok(stdout: &str) -> Result<ScriptOutput, CommandError> {
     Ok(ScriptOutput {
         exit_code: 0,
         stdout: stdout.to_string(),
@@ -73,12 +90,14 @@ fn ok(stdout: &str) -> Result<ScriptOutput, String> {
 
 /// A host whose answers are queued; the last answer of a queue repeats.
 struct Scripted {
-    monitor: Mutex<VecDeque<Result<Vec<MonitorNode>, String>>>,
-    fence: Mutex<VecDeque<Result<ScriptOutput, String>>>,
-    catch_up: Mutex<VecDeque<Result<ScriptOutput, String>>>,
-    unfence: Mutex<VecDeque<Result<ScriptOutput, String>>>,
-    promotion: Mutex<VecDeque<Result<bool, String>>>,
+    monitor: Mutex<VecDeque<Result<Vec<MonitorNode>, CommandError>>>,
+    fence: Mutex<VecDeque<Result<ScriptOutput, CommandError>>>,
+    catch_up: Mutex<VecDeque<Result<ScriptOutput, CommandError>>>,
+    unfence: Mutex<VecDeque<Result<ScriptOutput, CommandError>>>,
+    promotion: Mutex<VecDeque<Result<bool, CommandError>>>,
     calls: Mutex<Vec<String>>,
+    /// How long each monitor read takes to answer.
+    monitor_delay: Mutex<Duration>,
 }
 
 fn next<T: Clone>(queue: &Mutex<VecDeque<T>>) -> T {
@@ -99,6 +118,7 @@ impl Scripted {
             unfence: Mutex::new([ok("temps-unfenced\n")].into()),
             promotion: Mutex::new([Ok(true)].into()),
             calls: Mutex::new(Vec::new()),
+            monitor_delay: Mutex::new(Duration::ZERO),
         }
     }
 
@@ -113,15 +133,25 @@ impl Scripted {
 
 #[async_trait::async_trait]
 impl SwitchoverHost for Scripted {
-    async fn monitor_nodes(&self) -> Result<Vec<MonitorNode>, String> {
+    async fn monitor_nodes(&self) -> Result<Vec<MonitorNode>, CommandError> {
         self.record("monitor".to_string());
-        next(&self.monitor)
+        // The rows are as of when the read began; the answer comes later.
+        let rows = next(&self.monitor);
+        let delay = *self.monitor_delay.lock().unwrap();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        rows
     }
 
-    async fn run_in_member(&self, nodename: &str, script: &str) -> Result<ScriptOutput, String> {
-        let (kind, queue) = if script == FENCE_SCRIPT {
+    async fn run_in_member(
+        &self,
+        nodename: &str,
+        script: &str,
+    ) -> Result<ScriptOutput, CommandError> {
+        let (kind, queue) = if is_fence_script(script) {
             ("fence", &self.fence)
-        } else if script == UNFENCE_SCRIPT {
+        } else if is_unfence_script(script) {
             ("unfence", &self.unfence)
         } else if script.contains("pg_stat_replication") {
             ("catch-up", &self.catch_up)
@@ -132,9 +162,17 @@ impl SwitchoverHost for Scripted {
         next(queue)
     }
 
-    async fn perform_promotion(&self, formation: &str, nodename: &str) -> Result<bool, String> {
+    async fn perform_promotion(
+        &self,
+        formation: &str,
+        nodename: &str,
+    ) -> Result<bool, CommandError> {
         self.record(format!("promote:{formation}/{nodename}"));
         next(&self.promotion)
+    }
+
+    fn fence_token(&self) -> FenceToken {
+        FenceToken::default()
     }
 }
 
@@ -144,6 +182,7 @@ fn fast() -> SwitchoverTimings {
         catch_up: Duration::from_millis(50),
         poll: Duration::from_millis(1),
         promotion: Duration::from_millis(50),
+        promotion_outcome_settles: Duration::ZERO,
     }
 }
 
@@ -224,10 +263,138 @@ async fn a_primary_leaving_synchronous_mode_during_the_fence_aborts_and_unfences
     assert_eq!(stage, SwitchoverStage::Fence);
     assert_eq!(primary_after, PrimaryAfterFailure::WritableAgain);
     assert!(reason.contains("wait_primary"), "{reason}");
+    // The recheck read, then the read that confirms the primary may write.
     assert_eq!(
         host.calls(),
-        ["monitor", "fence:pg-1", "monitor", "unfence:pg-1"]
+        [
+            "monitor",
+            "fence:pg-1",
+            "monitor",
+            "monitor",
+            "unfence:pg-1"
+        ]
     );
+}
+
+/// After the fence the primary's replication may read asynchronous, which
+/// the catch-up wait covers, but the target must still be one the monitor
+/// may promote: one whose candidate priority dropped to 0 is refused, and
+/// the fence lifted, since the same primary is still the only writer.
+#[tokio::test]
+async fn a_target_the_monitor_may_no_longer_promote_is_refused_after_the_fence() {
+    let mut after = protected();
+    after[0].replication_state = "async".to_string();
+    after[1].candidate_priority = 0;
+    let host = Scripted::new(vec![protected(), after]);
+    let error = start(&host).await.expect_err("refused");
+    let SwitchoverError::Failed {
+        stage,
+        primary_after,
+        reason,
+        ..
+    } = error
+    else {
+        panic!("expected a failure, got {error}");
+    };
+    assert_eq!(stage, SwitchoverStage::Fence);
+    assert_eq!(primary_after, PrimaryAfterFailure::WritableAgain);
+    assert!(reason.contains("candidate priority 0"), "{reason}");
+    assert!(
+        !host.calls().iter().any(|c| c.starts_with("promote")),
+        "{:?}",
+        host.calls()
+    );
+}
+
+/// The monitor made another member primary while Temps fenced `pg-1`: the
+/// fence position bounds only `pg-1`'s writes, so promoting the target over
+/// the new primary could lose what that one acknowledged. Refused, and
+/// `pg-1`'s fence kept, since it is no longer the primary.
+#[tokio::test]
+async fn a_different_primary_after_the_fence_is_refused() {
+    let mut other = node(3, "pg-3", "primary", "primary");
+    other.replication_state = "async".to_string();
+    let after = vec![
+        node(1, "pg-1", "demoted", "demoted"),
+        node(2, "pg-2", "secondary", "secondary"),
+        other,
+    ];
+    let host = Scripted::new(vec![protected(), after]);
+    let error = start(&host).await.expect_err("refused");
+    let SwitchoverError::Failed {
+        stage,
+        primary_after,
+        reason,
+        ..
+    } = error
+    else {
+        panic!("expected a failure, got {error}");
+    };
+    assert_eq!(stage, SwitchoverStage::Fence);
+    assert!(reason.contains("pg-3"), "{reason}");
+    assert!(
+        matches!(primary_after, PrimaryAfterFailure::KeptReadOnly { .. }),
+        "{primary_after:?}"
+    );
+    assert!(
+        !host
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("promote") || c.starts_with("unfence")),
+        "{:?}",
+        host.calls()
+    );
+}
+
+/// Another promotion started while Temps fenced the primary: the monitor is
+/// replacing it, so lifting the fence would let it acknowledge writes the
+/// new primary never gets. The fence stays, and the failure says why.
+#[tokio::test]
+async fn a_promotion_underway_during_the_fence_keeps_it() {
+    let host = Scripted::new(vec![protected(), promoting()]);
+    let error = start(&host).await.expect_err("aborted");
+    let SwitchoverError::Failed {
+        stage,
+        primary_after,
+        ..
+    } = error
+    else {
+        panic!("expected a failure, got {error}");
+    };
+    assert_eq!(stage, SwitchoverStage::Fence);
+    assert!(
+        matches!(&primary_after, PrimaryAfterFailure::KeptReadOnly { reason } if reason.contains("prepare_promotion")),
+        "{primary_after:?}"
+    );
+    assert!(
+        !host.calls().iter().any(|c| c.starts_with("unfence")),
+        "{:?}",
+        host.calls()
+    );
+}
+
+/// A fence that failed part way is undone only once the monitor can be
+/// read and confirms the primary may write: unread, it stays.
+#[tokio::test]
+async fn a_failed_fence_is_kept_while_the_monitor_cannot_be_read() {
+    let host = Scripted::new(vec![protected()]);
+    *host.monitor.lock().unwrap() = [Ok(protected()), Err(not_started("monitor down"))].into();
+    *host.fence.lock().unwrap() = [Ok(ScriptOutput {
+        exit_code: 6,
+        stdout: String::new(),
+        stderr: "temps: ended sessions had not exited within 5s".to_string(),
+    })]
+    .into();
+    let error = start(&host).await.expect_err("failed");
+    assert!(
+        matches!(
+            &error,
+            SwitchoverError::Failed { primary_after: PrimaryAfterFailure::KeptReadOnly { reason }, .. }
+                if reason.contains("monitor down")
+        ),
+        "{error}"
+    );
+    assert_eq!(host.calls(), ["monitor", "fence:pg-1", "monitor"]);
 }
 
 #[tokio::test]
@@ -248,7 +415,10 @@ async fn a_failed_fence_is_lifted() {
         ),
         "{error}"
     );
-    assert_eq!(host.calls(), ["monitor", "fence:pg-1", "unfence:pg-1"]);
+    assert_eq!(
+        host.calls(),
+        ["monitor", "fence:pg-1", "monitor", "unfence:pg-1"]
+    );
 }
 
 #[tokio::test]
@@ -292,7 +462,7 @@ async fn a_target_that_catches_up_on_a_later_check_is_promoted() {
 #[tokio::test]
 async fn a_lost_promotion_answer_keeps_the_fence_when_the_monitor_is_promoting() {
     let host = Scripted::new(vec![protected(), protected(), promoting()]);
-    *host.promotion.lock().unwrap() = [Err("connection reset".to_string())].into();
+    *host.promotion.lock().unwrap() = [Err(lost("connection reset"))].into();
     start(&host).await.expect("the monitor took it");
     assert!(
         !host.calls().iter().any(|c| c.starts_with("unfence")),
@@ -302,16 +472,16 @@ async fn a_lost_promotion_answer_keeps_the_fence_when_the_monitor_is_promoting()
 }
 
 #[tokio::test]
-async fn a_lost_promotion_answer_keeps_the_fence_while_the_monitor_cannot_be_read() {
+async fn a_lost_promotion_answer_keeps_the_fence_until_supervision_finds_out() {
     let host = Scripted::new(vec![protected()]);
     *host.monitor.lock().unwrap() = [
         Ok(protected()),
         Ok(protected()),
-        Err("monitor connection refused".to_string()),
+        Err(not_started("monitor connection refused")),
         Ok(promoted()),
     ]
     .into();
-    *host.promotion.lock().unwrap() = [Err("connection reset".to_string())].into();
+    *host.promotion.lock().unwrap() = [Err(lost("connection reset"))].into();
     let started = start(&host)
         .await
         .expect("the outcome is unknown, not refused");
@@ -321,10 +491,7 @@ async fn a_lost_promotion_answer_keeps_the_fence_while_the_monitor_cannot_be_rea
         host.calls()
     );
     let why = started.unconfirmed.clone().expect("marked unconfirmed");
-    assert!(
-        why.contains("connection reset") && why.contains("monitor connection refused"),
-        "{why}"
-    );
+    assert!(why.contains("connection reset"), "{why}");
 
     // Supervision then reads the monitor: here the promotion went ahead.
     assert_eq!(
@@ -334,22 +501,26 @@ async fn a_lost_promotion_answer_keeps_the_fence_while_the_monitor_cannot_be_rea
     assert!(!host.calls().iter().any(|c| c.starts_with("unfence")));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn an_unconfirmed_promotion_is_unfenced_only_once_the_monitor_shows_it_abandoned() {
     let host = Scripted::new(vec![protected()]);
     *host.monitor.lock().unwrap() = [
         Ok(protected()),
         Ok(protected()),
-        Err("monitor connection refused".to_string()),
-        Err("monitor connection refused".to_string()),
+        Err(not_started("monitor connection refused")),
+        Err(not_started("monitor connection refused")),
         Ok(protected()),
     ]
     .into();
-    *host.promotion.lock().unwrap() = [Err("connection reset".to_string())].into();
+    *host.promotion.lock().unwrap() = [Err(lost("connection reset"))].into();
     let started = start(&host)
         .await
         .expect("the outcome is unknown, not refused");
-    let end = supervise_promotion(&host, &started, &fast()).await;
+    let timings = SwitchoverTimings {
+        promotion: Duration::from_secs(60),
+        ..fast()
+    };
+    let end = supervise_promotion(&host, &started, &timings).await;
     assert!(matches!(end, PromotionEnd::Abandoned { .. }), "{end:?}");
     // Two failed reads keep the fence; only the read that shows the old
     // primary kept as primary lifts it.
@@ -365,12 +536,130 @@ async fn an_unconfirmed_promotion_is_unfenced_only_once_the_monitor_shows_it_aba
     );
 }
 
+/// A promotion call whose answer was lost may still be running on the
+/// monitor, and commit, after Temps stopped waiting: a monitor read that
+/// shows no promotion yet proves nothing until the monitor's statement
+/// timeout has surely passed. Here the first reads show the cluster as it
+/// was, then the promotion: the fence is never lifted.
+#[tokio::test(start_paused = true)]
+async fn a_lost_promotion_answer_is_not_taken_as_abandoned_while_the_call_may_still_commit() {
+    let host = Scripted::new(vec![
+        protected(),
+        protected(),
+        protected(),
+        promoting(),
+        promoted(),
+    ]);
+    *host.promotion.lock().unwrap() = [Err(lost("connection reset"))].into();
+    let timings = SwitchoverTimings {
+        promotion: Duration::from_secs(60),
+        promotion_outcome_settles: Duration::from_secs(15),
+        ..fast()
+    };
+    let started = start_switchover(&host, "pg-2", |n| n == "pg-2", &timings, &|_| {})
+        .await
+        .expect("the outcome is unknown, not refused");
+    assert!(started.unconfirmed.is_some());
+    assert_eq!(
+        supervise_promotion(&host, &started, &timings).await,
+        PromotionEnd::Completed
+    );
+    assert!(
+        !host.calls().iter().any(|c| c.starts_with("unfence")),
+        "{:?}",
+        host.calls()
+    );
+}
+
+/// After a lost promotion answer, only a monitor read that *began* once
+/// the call's outcome is final may show it abandoned: a slow read that
+/// began earlier can carry rows from before the promotion committed,
+/// however late it answers. Here each read takes 10 s and the outcome is
+/// final 15 s in: the read that began at 0 s and the one that began at
+/// about 10 s (answering after the cutoff) do not lift the fence; the one
+/// that began after it does.
+#[tokio::test(start_paused = true)]
+async fn only_a_read_begun_after_the_cutoff_shows_a_lost_promotion_abandoned() {
+    let host = Scripted::new(vec![protected()]);
+    *host.promotion.lock().unwrap() = [Err(lost("connection reset"))].into();
+    let timings = SwitchoverTimings {
+        step: Duration::from_secs(30),
+        promotion: Duration::from_secs(120),
+        promotion_outcome_settles: Duration::from_secs(15),
+        ..fast()
+    };
+    let started = start_switchover(&host, "pg-2", |n| n == "pg-2", &timings, &|_| {})
+        .await
+        .expect("the outcome is unknown, not refused");
+    *host.monitor_delay.lock().unwrap() = Duration::from_secs(10);
+    let end = supervise_promotion(&host, &started, &timings).await;
+    assert!(matches!(end, PromotionEnd::Abandoned { .. }), "{end:?}");
+    let calls = host.calls();
+    let promote = calls
+        .iter()
+        .position(|c| c.starts_with("promote:"))
+        .expect("promoted");
+    assert_eq!(
+        calls[promote + 1..],
+        ["monitor", "monitor", "monitor", "unfence:pg-1"],
+        "{calls:?}"
+    );
+}
+
+/// A fence that never reached the member changed nothing: no undo runs
+/// (an undo could reset a read-only mode Temps did not set), and the
+/// primary is reported untouched.
+#[tokio::test]
+async fn a_fence_that_never_ran_leaves_the_primary_untouched() {
+    let host = Scripted::new(vec![protected()]);
+    *host.fence.lock().unwrap() = [Err(not_started("node busy"))].into();
+    let error = start(&host).await.expect_err("failed");
+    assert!(
+        matches!(
+            &error,
+            SwitchoverError::Failed {
+                stage: SwitchoverStage::Fence,
+                primary_after: PrimaryAfterFailure::Untouched,
+                ..
+            }
+        ),
+        "{error}"
+    );
+    assert_eq!(host.calls(), ["monitor", "fence:pg-1"]);
+}
+
+/// A fence that did not answer within its bound may still be applying: an
+/// unfence now could run first and be overtaken by it, leaving the primary
+/// read-only while Temps reports it writable. The fence is kept, and said
+/// to be; the write guard lifts it once the monitor confirms the primary.
+#[tokio::test]
+async fn a_fence_whose_answer_was_lost_is_kept_rather_than_raced() {
+    let host = Scripted::new(vec![protected()]);
+    *host.fence.lock().unwrap() = [Err(lost("no answer within 15s"))].into();
+    let error = start(&host).await.expect_err("failed");
+    let SwitchoverError::Failed {
+        stage,
+        primary_after,
+        ..
+    } = error
+    else {
+        panic!("expected a failure, got {error}");
+    };
+    assert_eq!(stage, SwitchoverStage::Fence);
+    assert!(
+        matches!(&primary_after, PrimaryAfterFailure::KeptReadOnly { reason } if reason.contains("may still be applying")),
+        "{primary_after:?}"
+    );
+    assert_eq!(host.calls(), ["monitor", "fence:pg-1"]);
+}
+
 #[tokio::test]
 async fn a_refused_promotion_is_lifted() {
     let host = Scripted::new(vec![protected()]);
-    *host.promotion.lock().unwrap() = [Err(
-        "cannot fail over: primary node is not in a stable state".to_string(),
-    )]
+    *host.promotion.lock().unwrap() = [Err(CommandError::Refused {
+        command: "perform_promotion".to_string(),
+        reason: "cannot fail over: primary node is not in a stable state".to_string(),
+    })]
     .into();
     let error = start(&host).await.expect_err("refused by the monitor");
     assert!(
@@ -394,18 +683,26 @@ async fn a_refused_promotion_is_lifted() {
 async fn a_fence_that_cannot_be_lifted_says_the_primary_is_read_only() {
     let host = Scripted::new(vec![protected()]);
     *host.promotion.lock().unwrap() = [Ok(false)].into();
-    *host.unfence.lock().unwrap() = [Err("agent unreachable".to_string())].into();
+    *host.unfence.lock().unwrap() = [Err(not_started("agent unreachable"))].into();
     let error = start(&host).await.expect_err("failed");
     let SwitchoverError::Failed { primary_after, .. } = error else {
         panic!("expected a failure");
     };
-    assert_eq!(
-        primary_after,
-        PrimaryAfterFailure::StillReadOnly {
-            reason: "agent unreachable".to_string()
-        }
+    assert!(
+        matches!(&primary_after, PrimaryAfterFailure::StillReadOnly { reason } if reason.contains("agent unreachable")),
+        "{primary_after:?}"
     );
-    assert!(primary_after.describe("pg-1").contains("READ-ONLY"));
+    let advice = primary_after.describe("pg-1");
+    assert!(advice.contains("READ-ONLY"), "{advice}");
+    // The fence is a pg_hba.conf block as well as the setting: the advice
+    // removes the block and puts back the value it recorded, rather than a
+    // bare reset that leaves logins rejected and drops an operator's own
+    // setting.
+    assert!(
+        advice.contains("# temps-fence begin") && advice.contains("prior-read-only"),
+        "{advice}"
+    );
+    assert!(!advice.contains("Run `ALTER SYSTEM RESET"), "{advice}");
 }
 
 fn started() -> SwitchoverStarted {
@@ -439,6 +736,36 @@ async fn an_undone_promotion_lifts_the_fence() {
         }
     );
     assert_eq!(host.calls(), ["monitor", "unfence:pg-1"]);
+}
+
+/// A re-fence whose answer was lost may still be waiting for the member's
+/// fence lock and apply after the rollback lifts the fence: the lift is not
+/// reported as the primary writable again, and the console says why.
+#[tokio::test(start_paused = true)]
+async fn a_lift_after_a_re_fence_whose_answer_was_lost_is_not_reported_final() {
+    let mut reads: VecDeque<Result<Vec<MonitorNode>, CommandError>> =
+        std::iter::repeat_with(|| Ok(stuck())).take(14).collect();
+    reads.push_back(Ok(protected()));
+    let host = Scripted::new(vec![]);
+    *host.monitor.lock().unwrap() = reads;
+    *host.fence.lock().unwrap() = [Err(lost("no answer within 15s"))].into();
+    let timings = SwitchoverTimings {
+        promotion: Duration::from_secs(60),
+        ..fast()
+    };
+    let end = supervise_promotion(&host, &started(), &timings).await;
+    let calls = host.calls();
+    assert!(calls.iter().any(|c| c == "fence:pg-1"), "{calls:?}");
+    assert_eq!(calls.last().map(String::as_str), Some("unfence:pg-1"));
+    let PromotionEnd::Abandoned { primary_after } = end else {
+        panic!("expected an abandoned promotion: {end:?}");
+    };
+    assert!(
+        matches!(&primary_after, PrimaryAfterFailure::MayBeFencedAgain { reason }
+            if reason.contains("no answer within 15s")),
+        "{primary_after:?}"
+    );
+    assert!(primary_after.describe("pg-1").contains("READ-ONLY"));
 }
 
 /// The F-ha-21 keeper: stuck writable while the monitor demotes it. The

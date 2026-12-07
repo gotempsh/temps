@@ -75,3 +75,19 @@ test('each read-only member gets a line with its reason', () => {
     ])
   ).toEqual(['db-ha-1 is read-only: the monitor is demoting it'])
 })
+
+// The monitor undid the promotion but the old primary's fence could not be
+// lifted: an error to act on, not the plain "undone" warning that means
+// the primary takes writes again.
+test('an undone switchover that left the primary read-only is an error', () => {
+  const shown = describeSwitchover(
+    status('abandoned_read_only', "'db-ha-1' is still READ-ONLY")
+  )
+  expect(shown.tone).toBe('danger')
+  expect(shown.title).toBe(
+    'Switchover undone, primary still read-only: db-ha-2 from db-ha-1'
+  )
+  expect(shown.body).toBe("'db-ha-1' is still READ-ONLY")
+  expect(switchoverIsActive(status('abandoned_read_only'))).toBe(false)
+  expect(describeSwitchover(status('abandoned')).tone).toBe('warning')
+})

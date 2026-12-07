@@ -24,15 +24,22 @@ use tracing::{error, info, warn};
 use utoipa::ToSchema;
 
 use super::cluster_members::{monitor_names, retry_node_busy, MEMBER_EXEC_BUSY_BACKOFF};
+use super::unwritable_primary::UnwritablePrimaryFailoverError;
 use crate::externalsvc::postgres_role_reconciler::{query_monitor, MonitorNode, SwitchoverEpoch};
+use crate::externalsvc::postgres_switchover::command::{
+    CommandError, MemberScriptError, PROMOTION_OUTCOME_SETTLES,
+};
 use crate::externalsvc::postgres_switchover::driver::{
-    start_switchover, supervise_promotion, PromotionEnd, ScriptOutput, SwitchoverError,
-    SwitchoverHost, SwitchoverStage, SwitchoverTimings,
+    start_switchover, supervise_promotion, PrimaryAfterFailure, PromotionEnd, ScriptOutput,
+    SwitchoverError, SwitchoverHost, SwitchoverStage, SwitchoverStarted, SwitchoverTimings,
 };
 use crate::externalsvc::postgres_switchover::fence::{
-    parse_fence, parse_restore, FenceReport, RestoreOutcome, FENCE_SCRIPT, RESTORE_IF_FENCED_SCRIPT,
+    fence_script, parse_fence, parse_restore, restore_if_fenced_script, FenceReport, FenceToken,
+    RestoreOutcome,
 };
-use crate::externalsvc::postgres_switchover::{format_lsn, perform_promotion_on_monitor};
+use crate::externalsvc::postgres_switchover::{
+    format_lsn, perform_promotion_on_monitor, primary_may_resume_writes,
+};
 use crate::services::*;
 
 /// Where a switchover stands, as the console and the API show it.
@@ -57,6 +64,10 @@ pub enum SwitchoverPhase {
     Failed,
     /// The monitor undid the promotion; the old primary is writable again.
     Abandoned,
+    /// The monitor undid the promotion, but Temps could not lift the old
+    /// primary's fence (or the monitor did not confirm it may take writes):
+    /// it stays read-only until the write guard lifts it. `detail` says why.
+    AbandonedReadOnly,
     /// Not finished in time; the old primary stays read-only.
     Stalled,
 }
@@ -121,6 +132,10 @@ struct ClusterSwitchoverState {
     /// Held by a switchover's start and by the write guard's restore of a
     /// fenced primary, so neither runs inside the other.
     gate: Arc<tokio::sync::Mutex<()>>,
+    /// Until when a promotion call sent to the monitor may still commit
+    /// ([`PromotionCall`]): a restore before then could read the monitor
+    /// from before it did.
+    promotion_may_commit_until: Option<tokio::time::Instant>,
 }
 
 /// Each cluster's last switchover and fenced members, in memory: a
@@ -128,9 +143,20 @@ struct ClusterSwitchoverState {
 /// lives in the member's configuration, not here. Shared by every clone of
 /// the manager. Its lock is never held across an `.await`; each cluster's
 /// `gate` is.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SwitchoverRegistry {
     clusters: std::sync::Mutex<HashMap<i32, ClusterSwitchoverState>>,
+    /// This process's id in every [`FenceToken`] it writes.
+    process: u64,
+}
+
+impl Default for SwitchoverRegistry {
+    fn default() -> Self {
+        Self {
+            clusters: Default::default(),
+            process: rand::random(),
+        }
+    }
 }
 
 impl SwitchoverRegistry {
@@ -191,12 +217,31 @@ impl SwitchoverRegistry {
                 .as_ref()
                 .is_some_and(|s| s.phase.is_active()),
             begun: state.begun,
+            process: self.process,
+        })
+    }
+
+    /// Record that a promotion call of `service_id` is being sent, or has
+    /// just ended or been abandoned: it may commit for
+    /// [`PROMOTION_OUTCOME_SETTLES`] from now.
+    fn promotion_call(&self, service_id: i32) {
+        let until = tokio::time::Instant::now() + PROMOTION_OUTCOME_SETTLES;
+        self.with(service_id, |state| {
+            state.promotion_may_commit_until = Some(
+                state
+                    .promotion_may_commit_until
+                    .map_or(until, |earlier| earlier.max(until)),
+            )
         })
     }
 
     /// Run `restore` unless a switchover of `service_id` is running or began
-    /// after `seen` was read: then `None`, and `restore` never runs. A
-    /// switchover's [`Self::begin`] waits until `restore` has finished.
+    /// after `seen` was read, or a promotion call it sent may still commit:
+    /// then `None`, and `restore` never runs (the write guard tries again on
+    /// its next pass). So a restore's monitor read always begins after any
+    /// promotion's outcome is final, however the switchover that sent it
+    /// ended. A switchover's [`Self::begin`] waits until `restore` has
+    /// finished.
     pub async fn unless_switchover_began<T>(
         &self,
         service_id: i32,
@@ -206,7 +251,12 @@ impl SwitchoverRegistry {
         let gate = self.with(service_id, |state| state.gate.clone());
         let _held = gate.lock().await;
         let now = self.epoch(service_id);
-        if now.active || now.begun != seen.begun {
+        let promotion_may_commit = self.with(service_id, |state| {
+            state
+                .promotion_may_commit_until
+                .is_some_and(|until| tokio::time::Instant::now() < until)
+        });
+        if now.active || now.begun != seen.begun || promotion_may_commit {
             return None;
         }
         Some(restore.await)
@@ -243,6 +293,46 @@ impl SwitchoverRegistry {
     /// The members fenced now.
     pub fn fenced_members(&self, service_id: i32) -> Vec<FencedMemberStatus> {
         self.with(service_id, |state| state.fenced.values().cloned().collect())
+    }
+}
+
+/// The phase and sentence a followed promotion ends with.
+fn promotion_end_status(
+    end: &PromotionEnd,
+    started: &SwitchoverStarted,
+    timings: &SwitchoverTimings,
+) -> (SwitchoverPhase, String) {
+    match end {
+        PromotionEnd::Completed => (
+            SwitchoverPhase::Completed,
+            format!(
+                "'{}' is the primary; '{}' rejoins as its standby",
+                started.target, started.primary
+            ),
+        ),
+        PromotionEnd::Abandoned { primary_after } => (
+            if *primary_after == PrimaryAfterFailure::WritableAgain {
+                SwitchoverPhase::Abandoned
+            } else {
+                SwitchoverPhase::AbandonedReadOnly
+            },
+            format!(
+                "The failover monitor kept '{}' as primary instead of promoting '{}'. {}",
+                started.primary,
+                started.target,
+                primary_after.describe(&started.primary)
+            ),
+        ),
+        PromotionEnd::Stalled { last_seen } => (
+            SwitchoverPhase::Stalled,
+            format!(
+                "The promotion of '{}' did not finish within {}s ({last_seen}). '{}' stays \
+                 read-only so it cannot take writes the new primary would lose",
+                started.target,
+                timings.promotion.as_secs(),
+                started.primary
+            ),
+        ),
     }
 }
 
@@ -323,6 +413,10 @@ fn member_called(
 struct ManagerHost<'a> {
     manager: &'a ExternalServiceManager,
     service_id: i32,
+    /// The member a switchover promotes: its row and the cluster's are held
+    /// through the promotion call, so a removal or a lifecycle action cannot
+    /// start meanwhile, and a member no longer `running` is not promoted.
+    target_member_id: Option<i32>,
     members: Vec<service_members::Model>,
     monitor_host: String,
     monitor_port: i32,
@@ -335,9 +429,56 @@ impl ManagerHost<'_> {
     }
 }
 
+/// The exit status the local exec reports when Docker gave none (the exec
+/// had not finished when its result was read). A worker's agent answers
+/// with an error instead, already an unknown outcome. A script killed by a
+/// signal exits 128 + the signal, never below zero.
+const NO_EXIT_STATUS: i64 = -1;
+
+/// A finished exec as the script's output, or, when Docker gave no exit
+/// status, an outcome unknown: the script may still be running, and a fence
+/// that seemed to stop part way must not be undone as if it had stopped.
+fn script_output(
+    exit_code: i64,
+    stdout: String,
+    stderr: String,
+) -> Result<ScriptOutput, CommandError> {
+    if exit_code == NO_EXIT_STATUS {
+        return Err(CommandError::OutcomeUnknown {
+            command: "the member command".to_string(),
+            reason: format!(
+                "the exec reported no exit status, so the script may still be running \
+                 (stderr: '{}')",
+                stderr.trim()
+            ),
+        });
+    }
+    Ok(ScriptOutput {
+        exit_code,
+        stdout,
+        stderr,
+    })
+}
+
+/// A member command that failed, by what it may have done: a node agent
+/// busy with other work ran nothing; any other failure may have come after
+/// the command started.
+fn member_command_error(error: ExternalServiceError) -> CommandError {
+    match error {
+        ExternalServiceError::NodeBusy { .. } => CommandError::NotStarted {
+            command: "the member command".to_string(),
+            reason: error.to_string(),
+        },
+        other => CommandError::OutcomeUnknown {
+            command: "the member command".to_string(),
+            reason: other.to_string(),
+        },
+    }
+}
+
 #[async_trait::async_trait]
 impl SwitchoverHost for ManagerHost<'_> {
-    async fn monitor_nodes(&self) -> Result<Vec<MonitorNode>, String> {
+    async fn monitor_nodes(&self) -> Result<Vec<MonitorNode>, CommandError> {
         query_monitor(
             self.service_id,
             &self.monitor_host,
@@ -345,35 +486,185 @@ impl SwitchoverHost for ManagerHost<'_> {
             self.auth.as_ref(),
         )
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|error| CommandError::NotStarted {
+            command: "reading the failover monitor".to_string(),
+            reason: error.to_string(),
+        })
     }
 
-    async fn run_in_member(&self, nodename: &str, script: &str) -> Result<ScriptOutput, String> {
-        let member = self.member(nodename).map_err(|e| e.to_string())?;
-        self.manager
-            .run_script_in_member(&member, script)
-            .await
-            .map_err(|e| e.to_string())
+    async fn run_in_member(
+        &self,
+        nodename: &str,
+        script: &str,
+    ) -> Result<ScriptOutput, CommandError> {
+        let member = self
+            .member(nodename)
+            .map_err(|error| CommandError::NotStarted {
+                command: "the member command".to_string(),
+                reason: error.to_string(),
+            })?;
+        self.manager.run_script_in_member(&member, script).await
     }
 
-    async fn perform_promotion(&self, formation: &str, nodename: &str) -> Result<bool, String> {
+    async fn perform_promotion(
+        &self,
+        formation: &str,
+        nodename: &str,
+    ) -> Result<bool, CommandError> {
         let conn = crate::externalsvc::postgres_cluster::monitor_connection_string(
             &self.monitor_host,
             self.monitor_port,
             self.auth.as_ref(),
         );
-        perform_promotion_on_monitor(&conn, formation, nodename).await
+        // Recorded when the call is sent and again when it ends, however it
+        // ends (an answer, an error, or the driver abandoning it).
+        let _call = PromotionCall::new(&self.manager.switchovers, self.service_id);
+        let Some(member_id) = self.target_member_id else {
+            return perform_promotion_on_monitor(&conn, formation, nodename).await;
+        };
+        let held = self
+            .manager
+            .with_running_cluster_held(
+                self.service_id,
+                Some(member_id),
+                |reason| UnwritablePrimaryFailoverError::NotEligible {
+                    service_id: self.service_id,
+                    primary: "the fenced primary".to_string(),
+                    standby: nodename.to_string(),
+                    reason,
+                },
+                |_| async { Ok(perform_promotion_on_monitor(&conn, formation, nodename).await) },
+            )
+            .await;
+        held_promotion_outcome(held, nodename)
+    }
+
+    fn fence_token(&self) -> FenceToken {
+        self.manager.switchovers.epoch(self.service_id).token()
+    }
+}
+
+/// A promotion call in flight: recorded in the registry when it is sent and
+/// again when it is dropped, so the write guard's restore waits until the
+/// call can no longer commit ([`SwitchoverRegistry::unless_switchover_began`]).
+struct PromotionCall<'a> {
+    registry: &'a SwitchoverRegistry,
+    service_id: i32,
+}
+
+impl<'a> PromotionCall<'a> {
+    fn new(registry: &'a SwitchoverRegistry, service_id: i32) -> Self {
+        registry.promotion_call(service_id);
+        Self {
+            registry,
+            service_id,
+        }
+    }
+}
+
+impl Drop for PromotionCall<'_> {
+    fn drop(&mut self) {
+        self.registry.promotion_call(self.service_id);
+    }
+}
+
+/// The promotion call's outcome, run under the cluster's and the target's
+/// row locks: the call's own result once it ran; [`CommandError::NotStarted`]
+/// when the locks could not be taken or the cluster or target no longer
+/// qualified (nothing was asked); [`CommandError::OutcomeUnknown`] when the
+/// call outlived the lock's bound and was abandoned while it may have been
+/// running on the monitor.
+fn held_promotion_outcome(
+    held: Result<Result<bool, CommandError>, UnwritablePrimaryFailoverError>,
+    nodename: &str,
+) -> Result<bool, CommandError> {
+    let command = || format!("promoting '{nodename}'");
+    match held {
+        Ok(called) => called,
+        Err(error @ UnwritablePrimaryFailoverError::LockHeldTooLong { .. }) => {
+            Err(CommandError::OutcomeUnknown {
+                command: command(),
+                reason: error.to_string(),
+            })
+        }
+        Err(error) => Err(CommandError::NotStarted {
+            command: command(),
+            reason: error.to_string(),
+        }),
+    }
+}
+
+/// Run a switchover in its own task, so the request that asked for it can
+/// be dropped (its client disconnected) without stopping it part way: it
+/// always reaches a recorded outcome, keeping or lifting the fence by the
+/// same rules. `run` sends the request's answer once the switchover has
+/// started or stopped, then follows the promotion. If the task ends while
+/// the switchover is still recorded as running (a panic, the runtime
+/// shutting down), it is recorded failed, so the cluster is not left
+/// claimed and the write guard may lift the fence once the monitor
+/// confirms it. Resolves to `None` if the task ended without an answer.
+fn spawn_switchover<T, F>(
+    registry: Arc<SwitchoverRegistry>,
+    service_id: i32,
+    run: impl FnOnce(tokio::sync::oneshot::Sender<T>) -> F,
+) -> impl Future<Output = Option<T>>
+where
+    T: Send + 'static,
+    F: Future<Output = ()> + Send + 'static,
+{
+    struct EndRecorded {
+        registry: Arc<SwitchoverRegistry>,
+        service_id: i32,
+    }
+    impl Drop for EndRecorded {
+        fn drop(&mut self) {
+            if self.registry.active(self.service_id) {
+                error!(
+                    service_id = self.service_id,
+                    "A switchover's task ended before it recorded an outcome"
+                );
+                self.registry.update(self.service_id, |status| {
+                    status.phase = SwitchoverPhase::Failed;
+                    status.detail = format!(
+                        "{} Temps stopped following it unexpectedly, so the old primary may still \
+                         be read-only; the write guard lifts its fence once the failover monitor \
+                         confirms it may take writes",
+                        status.detail
+                    );
+                });
+            }
+        }
+    }
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    let work = run(answer);
+    let ended = EndRecorded {
+        registry,
+        service_id,
+    };
+    let task = tokio::spawn(async move {
+        let _ended = ended;
+        work.await;
+    });
+    async move {
+        let answer = answered.await.ok();
+        if answer.is_none() {
+            // The task ended without answering: once it has, its end is
+            // recorded. Dropping this future still leaves the task running.
+            let _ = task.await;
+        }
+        answer
     }
 }
 
 impl ExternalServiceManager {
     /// Run `script` with `sh -c` as `postgres` in `member`'s container,
-    /// through the node's agent for a member on a worker.
+    /// through the node's agent for a member on a worker, saying what a
+    /// failure may have done.
     pub(super) async fn run_script_in_member(
         &self,
         member: &service_members::Model,
         script: &str,
-    ) -> Result<ScriptOutput, ExternalServiceError> {
+    ) -> Result<ScriptOutput, CommandError> {
         self.run_script_in_member_as(member, "postgres", script)
             .await
     }
@@ -384,9 +675,22 @@ impl ExternalServiceManager {
         member: &service_members::Model,
         user: &str,
         script: &str,
-    ) -> Result<ScriptOutput, ExternalServiceError> {
+    ) -> Result<ScriptOutput, CommandError> {
+        let (exit_code, stdout, stderr) = self
+            .exec_script_in_member(member, user, script)
+            .await
+            .map_err(member_command_error)?;
+        script_output(exit_code, stdout, stderr)
+    }
+
+    async fn exec_script_in_member(
+        &self,
+        member: &service_members::Model,
+        user: &str,
+        script: &str,
+    ) -> Result<(i64, String, String), ExternalServiceError> {
         let cmd = vec!["sh".to_string(), "-c".to_string(), script.to_string()];
-        let (exit_code, stdout, stderr) = if let Some(node_id) = member.node_id {
+        Ok(if let Some(node_id) = member.node_id {
             let client = self.get_remote_client(node_id).await?;
             let params = crate::remote_service_client::RemoteExecParams {
                 container_name: member.container_name.clone(),
@@ -403,11 +707,6 @@ impl ExternalServiceManager {
         } else {
             self.exec_in_local_container(&member.container_name, &cmd, Some(user))
                 .await?
-        };
-        Ok(ScriptOutput {
-            exit_code,
-            stdout,
-            stderr,
         })
     }
 
@@ -444,6 +743,7 @@ impl ExternalServiceManager {
         Ok(ManagerHost {
             manager: self,
             service_id,
+            target_member_id: None,
             members,
             monitor_host,
             monitor_port,
@@ -519,6 +819,38 @@ impl ExternalServiceManager {
                 ),
             });
         }
+        // From here the switchover runs in its own task: see
+        // `spawn_switchover`. The request waits for it to start or stop.
+        let manager = self.clone();
+        let answered = spawn_switchover(
+            self.switchovers.clone(),
+            service_id,
+            move |answer| async move {
+                manager
+                    .run_switchover(service_id, member, target, answer)
+                    .await
+            },
+        );
+        answered.await.unwrap_or_else(|| {
+            Err(ExternalServiceError::InternalError {
+                reason: format!(
+                    "the switchover of cluster service {service_id} ended before it said \
+                         whether it started; its outcome is in the cluster health report"
+                ),
+            })
+        })
+    }
+
+    /// The switchover [`Self::promote_cluster_member`] began: start it, send
+    /// the request its answer, then follow the promotion to its end.
+    async fn run_switchover(
+        &self,
+        service_id: i32,
+        member: service_members::Model,
+        target: String,
+        answer: tokio::sync::oneshot::Sender<Result<SwitchoverStatus, ExternalServiceError>>,
+    ) {
+        let member_id = member.id;
         let registry = self.switchovers.clone();
         let refuse = |reason: String| {
             registry.update(service_id, |status| {
@@ -532,11 +864,17 @@ impl ExternalServiceManager {
                 reason,
             }
         };
-
-        let host = match self.switchover_host(service_id).await {
-            Ok(host) => host,
-            Err(reason) => return Err(refuse(reason.to_string())),
+        // The request may be gone: its answer is then dropped, and the
+        // outcome is in the registry either way.
+        let reply = |answer: tokio::sync::oneshot::Sender<_>, result| {
+            let _ = answer.send(result);
         };
+
+        let mut host = match self.switchover_host(service_id).await {
+            Ok(host) => host,
+            Err(reason) => return reply(answer, Err(refuse(reason.to_string()))),
+        };
+        host.target_member_id = Some(member_id);
         let names = monitor_names(&member);
         let timings = SwitchoverTimings::default();
         let on_stage = |stage: SwitchoverStage| {
@@ -575,25 +913,30 @@ impl ExternalServiceManager {
                     status.detail = detail.clone();
                 });
                 warn!(service_id, member_id, target = %target, %detail, "Switchover did not start");
-                return Err(match error {
-                    SwitchoverError::Refused(refusal) => ExternalServiceError::SwitchoverRefused {
-                        service_id,
-                        member: target,
-                        reason: refusal.to_string(),
-                    },
-                    SwitchoverError::Failed {
-                        stage,
-                        primary,
-                        reason,
-                        primary_after,
-                    } => ExternalServiceError::SwitchoverFailed {
-                        service_id,
-                        member: target,
-                        stage: stage.as_str(),
-                        reason,
-                        outcome: primary_after.describe(&primary),
-                    },
-                });
+                return reply(
+                    answer,
+                    Err(match error {
+                        SwitchoverError::Refused(refusal) => {
+                            ExternalServiceError::SwitchoverRefused {
+                                service_id,
+                                member: target,
+                                reason: refusal.to_string(),
+                            }
+                        }
+                        SwitchoverError::Failed {
+                            stage,
+                            primary,
+                            reason,
+                            primary_after,
+                        } => ExternalServiceError::SwitchoverFailed {
+                            service_id,
+                            member: target,
+                            stage: stage.as_str(),
+                            reason,
+                            outcome: primary_after.describe(&primary),
+                        },
+                    }),
+                );
             }
         };
 
@@ -628,69 +971,28 @@ impl ExternalServiceManager {
                 ),
             };
         });
-        let Some(status) = registry.switchover(service_id) else {
-            return Err(ExternalServiceError::InternalError {
-                reason: format!("the switchover status of cluster service {service_id} vanished"),
-            });
-        };
+        match registry.switchover(service_id) {
+            Some(status) => reply(answer, Ok(status)),
+            None => reply(
+                answer,
+                Err(ExternalServiceError::InternalError {
+                    reason: format!(
+                        "the switchover status of cluster service {service_id} vanished"
+                    ),
+                }),
+            ),
+        }
 
-        // Follow the rest in the background: the request returns now.
-        let manager = self.clone();
-        tokio::spawn(async move {
-            let host = match manager.switchover_host(service_id).await {
-                Ok(host) => host,
-                Err(reason) => {
-                    error!(service_id, %reason, "Cannot follow the switchover; the old primary stays read-only until the monitor demotes it");
-                    manager.switchovers.update(service_id, |status| {
-                        status.phase = SwitchoverPhase::Stalled;
-                        status.detail = format!(
-                            "Temps cannot follow the promotion ({reason}); '{}' stays read-only",
-                            started.primary
-                        );
-                    });
-                    return;
-                }
-            };
-            let end = supervise_promotion(&host, &started, &timings).await;
-            let (phase, detail) = match &end {
-                PromotionEnd::Completed => (
-                    SwitchoverPhase::Completed,
-                    format!(
-                        "'{}' is the primary; '{}' rejoins as its standby",
-                        started.target, started.primary
-                    ),
-                ),
-                PromotionEnd::Abandoned { primary_after } => (
-                    SwitchoverPhase::Abandoned,
-                    format!(
-                        "The failover monitor kept '{}' as primary instead of promoting '{}'. {}",
-                        started.primary,
-                        started.target,
-                        primary_after.describe(&started.primary)
-                    ),
-                ),
-                PromotionEnd::Stalled { last_seen } => (
-                    SwitchoverPhase::Stalled,
-                    format!(
-                        "The promotion of '{}' did not finish within {}s ({last_seen}). '{}' stays \
-                         read-only so it cannot take writes the new primary would lose",
-                        started.target,
-                        timings.promotion.as_secs(),
-                        started.primary
-                    ),
-                ),
-            };
-            match phase {
-                SwitchoverPhase::Completed => info!(service_id, %detail, "Switchover completed"),
-                _ => warn!(service_id, %detail, "Switchover did not complete"),
-            }
-            manager.switchovers.update(service_id, |status| {
-                status.phase = phase;
-                status.detail = detail;
-            });
+        let end = supervise_promotion(&host, &started, &timings).await;
+        let (phase, detail) = promotion_end_status(&end, &started, &timings);
+        match phase {
+            SwitchoverPhase::Completed => info!(service_id, %detail, "Switchover completed"),
+            _ => warn!(service_id, %detail, "Switchover did not complete"),
+        }
+        registry.update(service_id, |status| {
+            status.phase = phase;
+            status.detail = detail;
         });
-
-        Ok(status)
     }
 
     /// The last switchover of `service_id` and the members fenced now.
@@ -727,25 +1029,72 @@ impl ExternalServiceManager {
     }
 }
 
+/// Run `script` in `member` for the write guard and read its result.
+async fn guard_script<T>(
+    manager: &ExternalServiceManager,
+    member: &service_members::Model,
+    nodename: &str,
+    what: &str,
+    script: &str,
+    parse: impl FnOnce(&str) -> Result<T, String>,
+) -> Result<T, MemberScriptError> {
+    let output = manager
+        .run_script_in_member(member, script)
+        .await
+        .map_err(|source| MemberScriptError::Command {
+            what: what.to_string(),
+            member: nodename.to_string(),
+            source,
+        })?;
+    if output.exit_code != 0 {
+        return Err(MemberScriptError::Exited {
+            what: what.to_string(),
+            member: nodename.to_string(),
+            exit_code: output.exit_code,
+            detail: output.stderr.trim().to_string(),
+        });
+    }
+    parse(&output.stdout).map_err(|reason| MemberScriptError::Unparsed {
+        what: what.to_string(),
+        member: nodename.to_string(),
+        reason,
+    })
+}
+
+/// `error` (looking up the member or the monitor) as a guard command that
+/// never ran.
+fn not_run(what: &str, nodename: &str, error: SwitchoverHostError) -> MemberScriptError {
+    MemberScriptError::Command {
+        what: what.to_string(),
+        member: nodename.to_string(),
+        source: CommandError::NotStarted {
+            command: "the member command".to_string(),
+            reason: error.to_string(),
+        },
+    }
+}
+
 #[async_trait::async_trait]
 impl crate::externalsvc::postgres_role_reconciler::MemberFence for ExternalServiceManager {
-    async fn fence(&self, service_id: i32, node: &MonitorNode) -> Result<FenceReport, String> {
+    async fn fence(
+        &self,
+        service_id: i32,
+        node: &MonitorNode,
+    ) -> Result<FenceReport, MemberScriptError> {
+        const WHAT: &str = "the write guard's fence";
         let member = self
             .member_by_monitor_name(service_id, &node.nodename)
             .await
-            .map_err(|e| e.to_string())?;
-        let output = self
-            .run_script_in_member(&member, FENCE_SCRIPT)
-            .await
-            .map_err(|e| e.to_string())?;
-        if output.exit_code != 0 {
-            return Err(format!(
-                "the fence exited with {}: {}",
-                output.exit_code,
-                output.stderr.trim()
-            ));
-        }
-        let report = parse_fence(&output.stdout)?;
+            .map_err(|error| not_run(WHAT, &node.nodename, error))?;
+        let report = guard_script(
+            self,
+            &member,
+            &node.nodename,
+            WHAT,
+            &fence_script(self.switchovers.epoch(service_id).token()),
+            parse_fence,
+        )
+        .await?;
         self.switchovers.fenced(
             service_id,
             &node.nodename,
@@ -763,24 +1112,31 @@ impl crate::externalsvc::postgres_role_reconciler::MemberFence for ExternalServi
         service_id: i32,
         node: &MonitorNode,
         seen: SwitchoverEpoch,
-    ) -> Result<Option<RestoreOutcome>, String> {
-        let member = self
-            .member_by_monitor_name(service_id, &node.nodename)
+    ) -> Result<Option<RestoreOutcome>, MemberScriptError> {
+        const WHAT: &str = "the read-write check";
+        let host = self
+            .switchover_host(service_id)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|error| not_run(WHAT, &node.nodename, error))?;
+        let member = host
+            .member(&node.nodename)
+            .map_err(|error| not_run(WHAT, &node.nodename, error))?;
         let restore = async {
-            let output = self
-                .run_script_in_member(&member, RESTORE_IF_FENCED_SCRIPT)
-                .await
-                .map_err(|e| e.to_string())?;
-            if output.exit_code != 0 {
-                return Err(format!(
-                    "the read-write check exited with {}: {}",
-                    output.exit_code,
-                    output.stderr.trim()
-                ));
+            // The monitor, read again now that no switchover can begin,
+            // must still show this member as the one that may take writes.
+            match host.monitor_nodes().await {
+                Ok(nodes) if primary_may_resume_writes(&nodes, &node.nodename) => {}
+                Ok(_) | Err(_) => return Ok(RestoreOutcome::NotConfirmed),
             }
-            parse_restore(&output.stdout)
+            guard_script(
+                self,
+                &member,
+                &node.nodename,
+                WHAT,
+                &restore_if_fenced_script(seen.token()),
+                parse_restore,
+            )
+            .await
         };
         self.switchovers
             .unless_switchover_began(service_id, seen, restore)
@@ -788,28 +1144,42 @@ impl crate::externalsvc::postgres_role_reconciler::MemberFence for ExternalServi
             .transpose()
     }
 
-    async fn repair_rejoin(&self, service_id: i32, node: &MonitorNode) -> Result<u64, String> {
+    async fn repair_rejoin(
+        &self,
+        service_id: i32,
+        node: &MonitorNode,
+    ) -> Result<u64, MemberScriptError> {
         use crate::externalsvc::postgres_cluster_walg_backup::CLUSTER_PGDATA;
         use crate::externalsvc::postgres_walg_backup::{
             ownership_repair_command, parse_ownership_repair,
         };
+        const WHAT: &str = "the data directory's ownership repair";
         let member = self
             .member_by_monitor_name(service_id, &node.nodename)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|error| not_run(WHAT, &node.nodename, error))?;
         // As root: only root can give back what root owns.
         let output = self
             .run_script_in_member_as(&member, "root", &ownership_repair_command(CLUSTER_PGDATA))
             .await
-            .map_err(|e| e.to_string())?;
-        match (output.exit_code, parse_ownership_repair(&output.stdout)) {
-            (0, Some(repaired)) => Ok(repaired),
-            _ => Err(format!(
-                "the data directory's ownership repair exited with {}: {}",
-                output.exit_code,
-                output.stderr.trim()
-            )),
+            .map_err(|source| MemberScriptError::Command {
+                what: WHAT.to_string(),
+                member: node.nodename.clone(),
+                source,
+            })?;
+        if output.exit_code != 0 {
+            return Err(MemberScriptError::Exited {
+                what: WHAT.to_string(),
+                member: node.nodename.clone(),
+                exit_code: output.exit_code,
+                detail: output.stderr.trim().to_string(),
+            });
         }
+        parse_ownership_repair(&output.stdout).ok_or_else(|| MemberScriptError::Unparsed {
+            what: WHAT.to_string(),
+            member: node.nodename.clone(),
+            reason: format!("no repaired count in {:?}", output.stdout.trim()),
+        })
     }
 
     fn switchover_epoch(&self, service_id: i32) -> SwitchoverEpoch {
@@ -824,6 +1194,29 @@ impl crate::externalsvc::postgres_role_reconciler::MemberFence for ExternalServi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An exec Docker gave no exit status for may still be running: the
+    /// switchover must treat it as maybe applied (keep the fence), never as
+    /// a script that stopped part way (undo it). A real non-zero exit stays
+    /// an ordinary result.
+    #[test]
+    fn an_exec_without_an_exit_status_is_an_unknown_outcome() {
+        let unknown = script_output(
+            NO_EXIT_STATUS,
+            String::new(),
+            "inspect failed\n".to_string(),
+        )
+        .expect_err("no exit status is no result");
+        assert!(
+            matches!(&unknown, CommandError::OutcomeUnknown { reason, .. }
+                if reason.contains("inspect failed")),
+            "{unknown:?}"
+        );
+        assert!(!unknown.changed_nothing());
+        let exited = script_output(3, String::new(), "reload refused".to_string())
+            .expect("a script that exited");
+        assert_eq!(exited.exit_code, 3);
+    }
 
     #[test]
     fn an_unknown_member_error_names_the_cluster_and_the_monitor_name() {
@@ -858,14 +1251,9 @@ mod tests {
             registry.switchover(7).map(|s| s.target),
             Some("pg-3".into())
         );
-        assert_eq!(
-            registry.epoch(7),
-            SwitchoverEpoch {
-                active: true,
-                begun: 2
-            },
-            "a refused begin is not counted"
-        );
+        let epoch = registry.epoch(7);
+        assert!(epoch.active);
+        assert_eq!(epoch.begun, 2, "a refused begin is not counted");
     }
 
     /// The write guard's restore of a fenced primary and a switchover's
@@ -930,6 +1318,171 @@ mod tests {
         );
     }
 
+    /// A switchover that ended while its promotion call may still commit
+    /// (its task died, or it gave up first) must not let the guard read the
+    /// monitor and lift the fence on rows from before the commit: the restore
+    /// waits until the call, counted from when it was abandoned, has surely
+    /// ended.
+    #[tokio::test(start_paused = true)]
+    async fn a_restore_waits_until_an_abandoned_promotion_call_can_no_longer_commit() {
+        let registry = SwitchoverRegistry::default();
+        registry.begin(7, "pg-2").await.expect("begins");
+        let call = PromotionCall::new(&registry, 7);
+        tokio::time::advance(std::time::Duration::from_secs(8)).await;
+        drop(call);
+        registry.update(7, |s| s.phase = SwitchoverPhase::Failed);
+        let seen = registry.epoch(7);
+
+        tokio::time::advance(PROMOTION_OUTCOME_SETTLES - std::time::Duration::from_secs(1)).await;
+        assert_eq!(
+            registry
+                .unless_switchover_began(7, seen, async { "restored" })
+                .await,
+            None,
+            "counted from when the call was abandoned, it may still commit"
+        );
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        assert_eq!(
+            registry
+                .unless_switchover_began(7, seen, async { "restored" })
+                .await,
+            Some("restored")
+        );
+    }
+
+    fn started() -> SwitchoverStarted {
+        SwitchoverStarted {
+            formation: "default".to_string(),
+            primary: "pg-1".to_string(),
+            target: "pg-2".to_string(),
+            fence_lsn: 1,
+            target_flushed: 1,
+            sessions_ended: 0,
+            unconfirmed: None,
+        }
+    }
+
+    /// An abandoned promotion reports the old primary writable only once
+    /// its fence was lifted; otherwise its own phase says it is still
+    /// read-only.
+    #[test]
+    fn an_abandoned_promotion_whose_fence_stayed_has_its_own_phase() {
+        let timings = SwitchoverTimings::default();
+        let (phase, _) = promotion_end_status(
+            &PromotionEnd::Abandoned {
+                primary_after: PrimaryAfterFailure::WritableAgain,
+            },
+            &started(),
+            &timings,
+        );
+        assert_eq!(phase, SwitchoverPhase::Abandoned);
+        for primary_after in [
+            PrimaryAfterFailure::StillReadOnly {
+                reason: "agent unreachable".to_string(),
+            },
+            PrimaryAfterFailure::KeptReadOnly {
+                reason: "monitor unreadable".to_string(),
+            },
+        ] {
+            let (phase, detail) = promotion_end_status(
+                &PromotionEnd::Abandoned { primary_after },
+                &started(),
+                &timings,
+            );
+            assert_eq!(phase, SwitchoverPhase::AbandonedReadOnly);
+            assert!(detail.contains("pg-1"), "{detail}");
+        }
+    }
+
+    /// The promotion runs under the cluster's and the target's row locks:
+    /// when they could not be taken, or the target is no longer running (a
+    /// removal began), nothing was asked; when the call outlived the lock's
+    /// bound, it may have committed.
+    #[test]
+    fn a_promotion_under_the_row_locks_says_what_it_may_have_done() {
+        assert_eq!(held_promotion_outcome(Ok(Ok(true)), "pg-2"), Ok(true));
+        let not_eligible = held_promotion_outcome(
+            Err(UnwritablePrimaryFailoverError::NotEligible {
+                service_id: 7,
+                primary: "pg-1".to_string(),
+                standby: "pg-2".to_string(),
+                reason: "standby member 12 is 'removing', not running".to_string(),
+            }),
+            "pg-2",
+        );
+        assert!(
+            matches!(&not_eligible, Err(CommandError::NotStarted { reason, .. }) if reason.contains("removing")),
+            "{not_eligible:?}"
+        );
+        let too_long = held_promotion_outcome(
+            Err(UnwritablePrimaryFailoverError::LockHeldTooLong {
+                service_id: 7,
+                limit_secs: 10,
+            }),
+            "pg-2",
+        );
+        assert!(
+            matches!(too_long, Err(CommandError::OutcomeUnknown { .. })),
+            "{too_long:?}"
+        );
+    }
+
+    /// A request dropped while its switchover runs (the client disconnected
+    /// during the catch-up wait) does not stop it: the switchover still
+    /// reaches and records its outcome.
+    #[tokio::test]
+    async fn a_dropped_request_does_not_stop_its_switchover() {
+        let registry = Arc::new(SwitchoverRegistry::default());
+        registry.begin(7, "pg-2").await.expect("begun");
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let (done, finished) = tokio::sync::oneshot::channel::<()>();
+        let request = spawn_switchover(registry.clone(), 7, {
+            let registry = registry.clone();
+            move |answer: tokio::sync::oneshot::Sender<()>| async move {
+                let _ = released.await;
+                let _ = answer.send(());
+                registry.update(7, |s| s.phase = SwitchoverPhase::Completed);
+                let _ = done.send(());
+            }
+        });
+        drop(request);
+        release.send(()).expect("the switchover still runs");
+        finished.await.expect("it finished");
+        assert_eq!(
+            registry.switchover(7).map(|s| s.phase),
+            Some(SwitchoverPhase::Completed)
+        );
+    }
+
+    /// A switchover task that ends without recording an outcome (here it
+    /// panics) is recorded failed, so the cluster is not left claimed and a
+    /// new switchover can start.
+    #[tokio::test]
+    async fn a_switchover_task_that_dies_is_recorded_failed() {
+        let registry = Arc::new(SwitchoverRegistry::default());
+        registry.begin(7, "pg-2").await.expect("begun");
+        let answer = spawn_switchover(
+            registry.clone(),
+            7,
+            |_answer: tokio::sync::oneshot::Sender<()>| async move {
+                panic!("the switchover task died");
+            },
+        )
+        .await;
+        assert_eq!(answer, None);
+        let status = registry.switchover(7).expect("recorded");
+        assert_eq!(status.phase, SwitchoverPhase::Failed);
+        assert!(
+            status.detail.contains("stopped following it"),
+            "{}",
+            status.detail
+        );
+        registry
+            .begin(7, "pg-3")
+            .await
+            .expect("a new switchover may start");
+    }
+
     #[test]
     fn every_end_phase_lets_a_new_switchover_start() {
         for phase in [
@@ -937,6 +1490,7 @@ mod tests {
             SwitchoverPhase::Refused,
             SwitchoverPhase::Failed,
             SwitchoverPhase::Abandoned,
+            SwitchoverPhase::AbandonedReadOnly,
             SwitchoverPhase::Stalled,
         ] {
             assert!(!phase.is_active(), "{phase:?}");

@@ -19,6 +19,7 @@ use crate::externalsvc::postgres_cluster_walg_backup::CLUSTER_PGDATA;
 use crate::externalsvc::postgres_role_reconciler::{
     guard_writes, query_monitor, GuardMemory, MemberFence, MonitorNode, SwitchoverEpoch,
 };
+use crate::externalsvc::postgres_switchover::command::{CommandError, MemberScriptError};
 use crate::externalsvc::postgres_switchover::fence::{FenceReport, RestoreOutcome};
 use crate::externalsvc::postgres_walg_backup::repair_pgdata_ownership;
 
@@ -30,7 +31,11 @@ struct RepairingFence {
 
 #[async_trait::async_trait]
 impl MemberFence for RepairingFence {
-    async fn fence(&self, _service_id: i32, _node: &MonitorNode) -> Result<FenceReport, String> {
+    async fn fence(
+        &self,
+        _service_id: i32,
+        _node: &MonitorNode,
+    ) -> Result<FenceReport, MemberScriptError> {
         Ok(FenceReport::InRecovery)
     }
 
@@ -39,11 +44,15 @@ impl MemberFence for RepairingFence {
         _service_id: i32,
         _node: &MonitorNode,
         _seen: SwitchoverEpoch,
-    ) -> Result<Option<RestoreOutcome>, String> {
+    ) -> Result<Option<RestoreOutcome>, MemberScriptError> {
         Ok(Some(RestoreOutcome::AlreadyWritable))
     }
 
-    async fn repair_rejoin(&self, _service_id: i32, node: &MonitorNode) -> Result<u64, String> {
+    async fn repair_rejoin(
+        &self,
+        _service_id: i32,
+        node: &MonitorNode,
+    ) -> Result<u64, MemberScriptError> {
         // Members register under their container names.
         repair_pgdata_ownership(
             &self.docker,
@@ -52,7 +61,14 @@ impl MemberFence for RepairingFence {
             &CancellationToken::new(),
         )
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|error| MemberScriptError::Command {
+            what: "the data directory's ownership repair".to_string(),
+            member: node.nodename.clone(),
+            source: CommandError::OutcomeUnknown {
+                command: "the ownership repair".to_string(),
+                reason: error.to_string(),
+            },
+        })
     }
 
     fn switchover_epoch(&self, _service_id: i32) -> SwitchoverEpoch {
@@ -253,7 +269,7 @@ async fn an_old_primary_walg_left_root_owned_files_in_rejoins_as_a_standby_witho
             {
                 break;
             }
-            guard_writes(&fence, 7, &current, &memory).await;
+            guard_writes(&fence, 7, &current, &memory, fence.switchover_epoch(7)).await;
             assert!(
                 started.elapsed() < Duration::from_secs(240),
                 "{n1} did not rejoin as a standby within 240s:\n{}\n{}",

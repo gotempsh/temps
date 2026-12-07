@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use bollard::container::LogOutput;
 
 use super::*;
+use crate::externalsvc::postgres_switchover::command::{CommandError, MemberScriptError};
 use crate::externalsvc::postgres_switchover::driver::{
     start_switchover, supervise_promotion, PromotionEnd, ScriptOutput, SwitchoverHost,
     SwitchoverTimings,
@@ -102,7 +103,7 @@ impl RacingHost {
 
 #[async_trait::async_trait]
 impl SwitchoverHost for RacingHost {
-    async fn monitor_nodes(&self) -> Result<Vec<MonitorNode>, String> {
+    async fn monitor_nodes(&self) -> Result<Vec<MonitorNode>, CommandError> {
         let nodes = query_monitor(
             7,
             "127.0.0.1",
@@ -110,12 +111,19 @@ impl SwitchoverHost for RacingHost {
             Some(&self.auth),
         )
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| CommandError::NotStarted {
+            command: "reading the failover monitor".to_string(),
+            reason: e.to_string(),
+        })?;
         self.seen.lock().unwrap().push(nodes.clone());
         Ok(nodes)
     }
 
-    async fn run_in_member(&self, nodename: &str, script: &str) -> Result<ScriptOutput, String> {
+    async fn run_in_member(
+        &self,
+        nodename: &str,
+        script: &str,
+    ) -> Result<ScriptOutput, CommandError> {
         // Members register under their container names.
         Ok(exec_split(
             &self.docker,
@@ -126,7 +134,11 @@ impl SwitchoverHost for RacingHost {
         .await)
     }
 
-    async fn perform_promotion(&self, formation: &str, nodename: &str) -> Result<bool, String> {
+    async fn perform_promotion(
+        &self,
+        formation: &str,
+        nodename: &str,
+    ) -> Result<bool, CommandError> {
         let sql = format!(
             "BEGIN; \
              SELECT pgautofailover.perform_promotion('{formation}', '{nodename}'); \
@@ -155,10 +167,17 @@ impl SwitchoverHost for RacingHost {
         )
         .await;
         if out.exit_code != 0 {
-            return Err(format!("{} {}", out.stdout, out.stderr));
+            return Err(CommandError::Refused {
+                command: format!("perform_promotion('{formation}', '{nodename}')"),
+                reason: format!("{} {}", out.stdout, out.stderr),
+            });
         }
         // psql prints the function's result, then the UPDATE's tag.
         Ok(out.stdout.lines().any(|line| line.trim() == "t"))
+    }
+
+    fn fence_token(&self) -> crate::externalsvc::postgres_switchover::fence::FenceToken {
+        Default::default()
     }
 }
 
@@ -269,6 +288,9 @@ async fn a_switchover_the_monitor_races_loses_no_acknowledged_write() {
         let mut primary = n1.clone();
         let mut standby = n2.clone();
         for round in 1..=3 {
+            // Only this round's monitor reads show whether its race left the
+            // old primary stuck: round 3's primary was round 1's too.
+            host.seen.lock().unwrap().clear();
             // Let writes land on the current primary first.
             tokio::time::sleep(Duration::from_secs(3)).await;
             // Wait for the cluster to be protected: the previous old
@@ -348,6 +370,37 @@ async fn a_switchover_the_monitor_races_loses_no_acknowledged_write() {
     }
 }
 
+/// `script` in `nodename` through `host`, its result read with `parse`.
+async fn member_script<T>(
+    host: &RacingHost,
+    nodename: &str,
+    what: &str,
+    script: &str,
+    parse: impl FnOnce(&str) -> Result<T, String>,
+) -> Result<T, MemberScriptError> {
+    let out = host
+        .run_in_member(nodename, script)
+        .await
+        .map_err(|source| MemberScriptError::Command {
+            what: what.to_string(),
+            member: nodename.to_string(),
+            source,
+        })?;
+    if out.exit_code != 0 {
+        return Err(MemberScriptError::Exited {
+            what: what.to_string(),
+            member: nodename.to_string(),
+            exit_code: out.exit_code,
+            detail: out.stderr,
+        });
+    }
+    parse(&out.stdout).map_err(|reason| MemberScriptError::Unparsed {
+        what: what.to_string(),
+        member: nodename.to_string(),
+        reason,
+    })
+}
+
 /// [`RacingHost`] as the reconciler's fence, recording when it first fenced
 /// each member.
 struct RecordingFence<'a> {
@@ -361,16 +414,17 @@ impl super::super::MemberFence for RecordingFence<'_> {
         &self,
         _service_id: i32,
         node: &MonitorNode,
-    ) -> Result<crate::externalsvc::postgres_switchover::fence::FenceReport, String> {
-        use crate::externalsvc::postgres_switchover::fence::{parse_fence, FENCE_SCRIPT};
-        let out = self
-            .host
-            .run_in_member(&node.nodename, FENCE_SCRIPT)
-            .await?;
-        if out.exit_code != 0 {
-            return Err(out.stderr);
-        }
-        let report = parse_fence(&out.stdout)?;
+    ) -> Result<crate::externalsvc::postgres_switchover::fence::FenceReport, MemberScriptError>
+    {
+        use crate::externalsvc::postgres_switchover::fence::{fence_script, parse_fence};
+        let report = member_script(
+            self.host,
+            &node.nodename,
+            "the fence",
+            &fence_script(Default::default()),
+            parse_fence,
+        )
+        .await?;
         self.fenced_at
             .lock()
             .unwrap()
@@ -384,19 +438,29 @@ impl super::super::MemberFence for RecordingFence<'_> {
         _service_id: i32,
         node: &MonitorNode,
         _seen: crate::externalsvc::postgres_role_reconciler::SwitchoverEpoch,
-    ) -> Result<Option<crate::externalsvc::postgres_switchover::fence::RestoreOutcome>, String>
-    {
+    ) -> Result<
+        Option<crate::externalsvc::postgres_switchover::fence::RestoreOutcome>,
+        MemberScriptError,
+    > {
         use crate::externalsvc::postgres_switchover::fence::{
-            parse_restore, RESTORE_IF_FENCED_SCRIPT,
+            parse_restore, restore_if_fenced_script,
         };
-        let out = self
-            .host
-            .run_in_member(&node.nodename, RESTORE_IF_FENCED_SCRIPT)
-            .await?;
-        parse_restore(&out.stdout).map(Some)
+        member_script(
+            self.host,
+            &node.nodename,
+            "the read-write check",
+            &restore_if_fenced_script(Default::default()),
+            parse_restore,
+        )
+        .await
+        .map(Some)
     }
 
-    async fn repair_rejoin(&self, _service_id: i32, _node: &MonitorNode) -> Result<u64, String> {
+    async fn repair_rejoin(
+        &self,
+        _service_id: i32,
+        _node: &MonitorNode,
+    ) -> Result<u64, MemberScriptError> {
         Ok(0)
     }
 
@@ -460,7 +524,11 @@ async fn a_member_stuck_in_a_demotion_takes_no_write_once_the_reconciler_fences_
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
 
-        // A writer that records when each write was acknowledged.
+        // A writer that records, for each acknowledged write, when it
+        // started the attempt: a write acknowledged after the fence may
+        // still have committed before it, but one started after the fence
+        // (on a new connection) must never be acknowledged by the old
+        // primary.
         let stop = Arc::new(AtomicBool::new(false));
         let acks: Arc<std::sync::Mutex<Vec<(Instant, String)>>> = Arc::default();
         let writer = {
@@ -474,6 +542,7 @@ async fn a_member_stuck_in_a_demotion_takes_no_write_once_the_reconciler_fences_
                 let mut seq: i64 = 0;
                 while !stop.load(Ordering::Relaxed) {
                     seq += 1;
+                    let attempt_started = Instant::now();
                     if let Ok((client, connection)) =
                         tokio_postgres::connect(&url, tokio_postgres::NoTls).await
                     {
@@ -486,7 +555,7 @@ async fn a_member_stuck_in_a_demotion_takes_no_write_once_the_reconciler_fences_
                             )
                             .await
                         {
-                            acks.lock().unwrap().push((Instant::now(), row.get(0)));
+                            acks.lock().unwrap().push((attempt_started, row.get(0)));
                         }
                         drop(client);
                         let _ = driver.await;
@@ -519,7 +588,14 @@ async fn a_member_stuck_in_a_demotion_takes_no_write_once_the_reconciler_fences_
         let deadline = Instant::now() + Duration::from_secs(150);
         loop {
             if let Ok(nodes) = host.monitor_nodes().await {
-                super::super::guard_writes(&fence, 7, &nodes, &memory).await;
+                super::super::guard_writes(
+                    &fence,
+                    7,
+                    &nodes,
+                    &memory,
+                    super::super::MemberFence::switchover_epoch(&fence, 7),
+                )
+                .await;
                 if nodes
                     .iter()
                     .any(|n| n.nodename == n2 && crate::externalsvc::postgres_switchover::settled_writable(n))
@@ -542,6 +618,7 @@ async fn a_member_stuck_in_a_demotion_takes_no_write_once_the_reconciler_fences_
         writer.await.expect("the writer ran");
 
         let n1_port = member_ports[0].to_string();
+        // Attempts started after the fence took effect.
         let after_fence: Vec<Duration> = acks
             .lock()
             .unwrap()
@@ -551,7 +628,7 @@ async fn a_member_stuck_in_a_demotion_takes_no_write_once_the_reconciler_fences_
             .collect();
         assert!(
             after_fence.is_empty(),
-            "the fenced old primary acknowledged {} writes after the fence: {after_fence:?}",
+            "the fenced old primary acknowledged {} writes started after the fence: {after_fence:?}",
             after_fence.len()
         );
         assert!(
