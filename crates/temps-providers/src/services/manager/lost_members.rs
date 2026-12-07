@@ -893,6 +893,8 @@ mod tests {
             configured_standbys: 1,
             down_members: Vec::new(),
             data_members: Vec::new(),
+            primary_app_access: None,
+            primary_refusal: None,
             checked_at: Utc::now(),
             monitor_response_ms: 5,
             members,

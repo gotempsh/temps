@@ -30,8 +30,9 @@ use crate::externalsvc::postgres_switchover::command::{
     CommandError, MemberScriptError, PROMOTION_OUTCOME_SETTLES,
 };
 use crate::externalsvc::postgres_switchover::driver::{
-    start_switchover, supervise_promotion, PrimaryAfterFailure, PromotionEnd, ScriptOutput,
-    SwitchoverError, SwitchoverHost, SwitchoverStage, SwitchoverStarted, SwitchoverTimings,
+    lift_fence_once_standby, start_switchover, supervise_promotion, OldPrimaryFence,
+    PrimaryAfterFailure, PromotionEnd, ScriptOutput, SwitchoverError, SwitchoverHost,
+    SwitchoverStage, SwitchoverStarted, SwitchoverTimings,
 };
 use crate::externalsvc::postgres_switchover::fence::{
     fence_script, parse_fence, parse_restore, restore_if_fenced_script, FenceReport, FenceToken,
@@ -136,6 +137,9 @@ struct ClusterSwitchoverState {
     /// ([`PromotionCall`]): a restore before then could read the monitor
     /// from before it did.
     promotion_may_commit_until: Option<tokio::time::Instant>,
+    /// The primary the health check last found refusing the app's writes,
+    /// and when it first did (F-ha-23).
+    refusing: Option<(String, DateTime<Utc>)>,
 }
 
 /// Each cluster's last switchover and fenced members, in memory: a
@@ -323,6 +327,76 @@ impl SwitchoverRegistry {
     pub fn fenced_members(&self, service_id: i32) -> Vec<FencedMemberStatus> {
         self.with(service_id, |state| state.fenced.values().cloned().collect())
     }
+
+    /// Record what the health check's app login to `primary` found
+    /// (`access`, `None` when it said nothing either way), and, while it
+    /// refuses the app's writes, since when and why (F-ha-23): when Temps
+    /// fenced it, if this process did (the write guard fenced it while it
+    /// was being demoted, or it was the old primary of the last switchover),
+    /// otherwise when the health check first saw it refusing.
+    pub fn note_primary_access(
+        &self,
+        service_id: i32,
+        primary: Option<&str>,
+        access: Option<PrimaryAppAccess>,
+    ) -> Option<PrimaryRefusal> {
+        self.with(service_id, |state| {
+            let primary = match (primary, access) {
+                (Some(primary), Some(PrimaryAppAccess::Rejected | PrimaryAppAccess::ReadOnly)) => {
+                    primary
+                }
+                // Nothing learned: keep what was seen.
+                (Some(_), None) => return None,
+                _ => {
+                    state.refusing = None;
+                    return None;
+                }
+            };
+            let seen = match &state.refusing {
+                Some((member, since)) if member == primary => *since,
+                _ => {
+                    let now = Utc::now();
+                    state.refusing = Some((primary.to_string(), now));
+                    now
+                }
+            };
+            let guard_fence = state.fenced.get(primary).map(|fenced| {
+                (
+                    fenced.since,
+                    format!(
+                        "Temps' write guard fenced it at {}: {}",
+                        fenced.since.format("%Y-%m-%dT%H:%M:%SZ"),
+                        fenced.reason
+                    ),
+                )
+            });
+            let switchover_fence = state
+                .switchover
+                .as_ref()
+                .filter(|s| s.previous_primary.as_deref() == Some(primary))
+                .map(|s| {
+                    (
+                        s.started_at,
+                        format!(
+                            "Temps fenced it at {} as the old primary of the switchover to '{}', \
+                             and it was promoted again before the fence was lifted",
+                            s.started_at.format("%Y-%m-%dT%H:%M:%SZ"),
+                            s.target
+                        ),
+                    )
+                });
+            Some(match guard_fence.or(switchover_fence) {
+                Some((fenced_at, cause)) => PrimaryRefusal {
+                    since: fenced_at.min(seen),
+                    cause: Some(cause),
+                },
+                None => PrimaryRefusal {
+                    since: seen,
+                    cause: None,
+                },
+            })
+        })
+    }
 }
 
 /// The phase and sentence a followed promotion ends with.
@@ -335,7 +409,8 @@ fn promotion_end_status(
         PromotionEnd::Completed => (
             SwitchoverPhase::Completed,
             format!(
-                "'{}' is the primary; '{}' rejoins as its standby",
+                "'{}' is the primary; '{}' rejoins as its standby, and its read-only fence is \
+                 lifted once it has",
                 started.target, started.primary
             ),
         ),
@@ -1032,7 +1107,28 @@ impl ExternalServiceManager {
         }
         registry.update(service_id, switchover, |status| {
             status.phase = phase;
-            status.detail = detail;
+            status.detail = detail.clone();
+        });
+        if end != PromotionEnd::Completed {
+            return;
+        }
+
+        // F-ha-22: the old primary keeps the fence until it is a standby
+        // and the fence is lifted. The switchover is already reported
+        // complete (the new primary takes writes), so another may start
+        // meanwhile; the lift never touches a member not in recovery.
+        let old_primary = lift_fence_once_standby(&host, &started.primary, &timings).await;
+        let sentence = old_primary.describe(&started.primary);
+        match &old_primary {
+            OldPrimaryFence::Lifted | OldPrimaryFence::NoFence | OldPrimaryFence::Newer => {
+                info!(service_id, old_primary = %started.primary, %sentence, "Switchover: the old primary is a standby");
+            }
+            OldPrimaryFence::NotStandby | OldPrimaryFence::Kept { .. } => {
+                warn!(service_id, old_primary = %started.primary, %sentence, "Switchover: the old primary's fence was not lifted");
+            }
+        }
+        registry.update(service_id, switchover, |status| {
+            status.detail = format!("'{}' is the primary. {sentence}", started.target);
         });
     }
 
@@ -1629,6 +1725,61 @@ mod tests {
         ] {
             assert!(phase.is_active(), "{phase:?}");
         }
+    }
+
+    /// F-ha-23: while the primary refuses the app's writes the health
+    /// verdict says since when and why: the time Temps fenced it, when this
+    /// process did, otherwise the first time the health check saw it. A
+    /// writable primary clears it; a check that learned nothing keeps it.
+    #[tokio::test]
+    async fn a_refusing_primary_is_reported_with_since_when_and_why() {
+        let registry = SwitchoverRegistry::default();
+        let first = registry
+            .note_primary_access(7, Some("pg-1"), Some(PrimaryAppAccess::Rejected))
+            .expect("refusing");
+        assert_eq!(first.cause, None);
+        let again = registry
+            .note_primary_access(7, Some("pg-1"), Some(PrimaryAppAccess::ReadOnly))
+            .expect("still refusing");
+        assert_eq!(again.since, first.since, "the first time is kept");
+        assert_eq!(registry.note_primary_access(7, Some("pg-1"), None), None);
+        assert_eq!(
+            registry
+                .note_primary_access(7, Some("pg-1"), Some(PrimaryAppAccess::Rejected))
+                .map(|r| r.since),
+            Some(first.since),
+            "a check that learned nothing forgets nothing"
+        );
+        assert_eq!(
+            registry.note_primary_access(7, Some("pg-1"), Some(PrimaryAppAccess::Writable)),
+            None
+        );
+        let later = registry
+            .note_primary_access(7, Some("pg-1"), Some(PrimaryAppAccess::Rejected))
+            .expect("refusing again");
+        assert!(later.since >= first.since);
+
+        // The old primary of the last switchover, promoted again since.
+        let switchover = registry.begin(8, "pg-2").await.expect("begun");
+        registry.update(8, switchover, |status| {
+            status.previous_primary = Some("pg-1".to_string());
+            status.phase = SwitchoverPhase::Completed;
+        });
+        let started_at = registry.switchover(8).expect("status").started_at;
+        let refusal = registry
+            .note_primary_access(8, Some("pg-1"), Some(PrimaryAppAccess::Rejected))
+            .expect("refusing");
+        assert_eq!(refusal.since, started_at);
+        let cause = refusal.cause.expect("a cause");
+        assert!(cause.contains("switchover to 'pg-2'"), "{cause}");
+
+        // A member the write guard fenced.
+        registry.fenced(9, "pg-3", "being demoted".to_string());
+        let cause = registry
+            .note_primary_access(9, Some("pg-3"), Some(PrimaryAppAccess::Rejected))
+            .and_then(|r| r.cause)
+            .expect("a cause");
+        assert!(cause.contains("write guard fenced it") && cause.contains("being demoted"));
     }
 
     #[test]

@@ -79,6 +79,8 @@ pub(super) fn health_report(members: Vec<ClusterMemberHealth>) -> ClusterHealthR
         configured_standbys: 0,
         down_members: Vec::new(),
         data_members: Vec::new(),
+        primary_app_access: None,
+        primary_refusal: None,
         checked_at: chrono::Utc::now(),
         monitor_response_ms: 5,
         monitor_error: None,

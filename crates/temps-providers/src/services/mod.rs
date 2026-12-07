@@ -60,7 +60,8 @@ pub use manager::{
 };
 #[cfg(all(test, feature = "docker-tests"))]
 pub(crate) use manager::{
-    members_to_drop, monitor_has_live_writer, monitor_report_from_rows, MONITOR_NODES_QUERY,
+    members_to_drop, monitor_has_live_writer, monitor_report_from_rows, probe_app_access,
+    MONITOR_NODES_QUERY,
 };
 pub use manager::{routes_to, OverlayRestoreNetwork};
 pub use manager::{
