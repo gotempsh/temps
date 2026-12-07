@@ -40,7 +40,9 @@ import { Controller, useForm } from 'react-hook-form'
 import { toast } from 'sonner'
 import { z } from 'zod'
 import {
+  assignableRoles,
   invalidateProjectAccess,
+  lastPage,
   lookupQueryFor,
 } from './ProjectPeopleAccess-shared'
 
@@ -63,7 +65,12 @@ function teamsLine(person: ProjectPersonResponse): string {
 export function ProjectPeopleAccess({ projectId }: { projectId: number }) {
   const queryClient = useQueryClient()
   const [page, setPage] = useState(1)
-  const [toRemove, setToRemove] = useState<ProjectPersonResponse | null>(null)
+  // The project travels with the person: if the page moves to another
+  // project while the dialog is open, confirming still names this one.
+  const [toRemove, setToRemove] = useState<{
+    projectId: number
+    person: ProjectPersonResponse
+  } | null>(null)
 
   const me = useQuery(
     getMyProjectAccessOptions({ path: { project_id: projectId } })
@@ -76,6 +83,15 @@ export function ProjectPeopleAccess({ projectId }: { projectId: number }) {
 
   const canManage = me.data?.can_manage_access ?? false
   const restricted = people.data?.restricted ?? me.data?.restricted ?? false
+  const roles = assignableRoles(me.data)
+  // A person whose direct role is above your own is shown, not edited.
+  const canEdit = (person: ProjectPersonResponse) =>
+    canManage &&
+    person.direct_role !== null &&
+    person.direct_role !== undefined &&
+    roles.includes(person.direct_role)
+
+  const total = people.data?.total ?? 0
 
   const refreshAccess = () => {
     void invalidateProjectAccess(queryClient, projectId)
@@ -100,9 +116,13 @@ export function ProjectPeopleAccess({ projectId }: { projectId: number }) {
       })
       return data
     },
-    onSuccess: (access) => {
+    onSuccess: (access, submitted) => {
       toast.success(`Shared with ${access.user.name}`)
-      form.reset({ who: '', role: form.getValues('role') })
+      // The fields are locked while sharing; still, only clear what was
+      // shared, never an entry typed since.
+      if (form.getValues('who').trim() === submitted.who.trim()) {
+        form.reset({ who: '', role: submitted.role })
+      }
       refreshAccess()
     },
     onError: (err) => toast.error(getErrorMessage(err, 'Could not share')),
@@ -123,6 +143,9 @@ export function ProjectPeopleAccess({ projectId }: { projectId: number }) {
     onSuccess: () => {
       toast.success('Access removed')
       setToRemove(null)
+      // Removing the only person on the last page leaves it empty: go back
+      // to the last page that still exists.
+      setPage((current) => Math.min(current, lastPage(total - 1, PAGE_SIZE)))
       refreshAccess()
     },
     onError: (err) =>
@@ -130,7 +153,6 @@ export function ProjectPeopleAccess({ projectId }: { projectId: number }) {
   })
 
   const rows = people.data?.people ?? []
-  const total = people.data?.total ?? 0
 
   return (
     <Card>
@@ -160,6 +182,7 @@ export function ProjectPeopleAccess({ projectId }: { projectId: number }) {
                   id="share-who"
                   placeholder="ana@example.com"
                   autoComplete="off"
+                  readOnly={share.isPending}
                   {...form.register('who')}
                 />
                 {form.formState.errors.who && (
@@ -178,6 +201,8 @@ export function ProjectPeopleAccess({ projectId }: { projectId: number }) {
                       id="share-role"
                       value={field.value}
                       onChange={field.onChange}
+                      roles={roles}
+                      disabled={share.isPending}
                     />
                   )}
                 />
@@ -188,6 +213,18 @@ export function ProjectPeopleAccess({ projectId }: { projectId: number }) {
             </form>
           )}
 
+          {people.isError && people.data !== undefined && (
+            <Callout tone="error" title="Could not refresh people with access">
+              Showing the last loaded list.{' '}
+              <Button
+                variant="link"
+                className="h-auto p-0"
+                onClick={() => void people.refetch()}
+              >
+                Retry
+              </Button>
+            </Callout>
+          )}
           {people.isError && people.data === undefined ? (
             <PageState
               variant="failed"
@@ -216,14 +253,6 @@ export function ProjectPeopleAccess({ projectId }: { projectId: number }) {
             />
           ) : (
             <>
-              {people.isError && (
-                <Callout
-                  tone="error"
-                  title="Could not refresh people with access"
-                >
-                  Showing the last loaded list.
-                </Callout>
-              )}
               <DataTable
                 aria-label="People with access"
                 rows={rows}
@@ -256,20 +285,29 @@ export function ProjectPeopleAccess({ projectId }: { projectId: number }) {
                     header: 'Role',
                     className: 'w-[180px]',
                     render: (person) =>
-                      canManage && person.direct_role ? (
-                        <RoleSelect
-                          value={person.direct_role}
-                          disabled={update.isPending}
-                          onChange={(role: TeamRole) =>
-                            update.mutate({
-                              path: {
-                                project_id: projectId,
-                                user_id: person.user.id,
-                              },
-                              body: { role },
-                            })
-                          }
-                        />
+                      canEdit(person) && person.direct_role ? (
+                        <div className="space-y-1">
+                          <RoleSelect
+                            value={person.direct_role}
+                            roles={roles}
+                            disabled={update.isPending}
+                            onChange={(role: TeamRole) =>
+                              update.mutate({
+                                path: {
+                                  project_id: projectId,
+                                  user_id: person.user.id,
+                                },
+                                body: { role },
+                              })
+                            }
+                          />
+                          {person.role !== person.direct_role && (
+                            <div className="text-xs text-muted-foreground">
+                              Direct role. Effective:{' '}
+                              <span className="capitalize">{person.role}</span>
+                            </div>
+                          )}
+                        </div>
                       ) : (
                         <span className="capitalize">{person.role}</span>
                       ),
@@ -279,12 +317,12 @@ export function ProjectPeopleAccess({ projectId }: { projectId: number }) {
                     header: <span className="sr-only">Actions</span>,
                     className: 'w-10',
                     render: (person) =>
-                      canManage && person.direct_role ? (
+                      canEdit(person) ? (
                         <Button
                           variant="ghost"
                           size="icon"
                           aria-label={`Remove access for ${person.user.name}`}
-                          onClick={() => setToRemove(person)}
+                          onClick={() => setToRemove({ projectId, person })}
                         >
                           <Trash2 className="size-4 text-destructive" />
                         </Button>
@@ -315,14 +353,17 @@ export function ProjectPeopleAccess({ projectId }: { projectId: number }) {
         verb="Remove"
         confirmLabel="Remove access"
         resourceType="access for"
-        resourceName={toRemove?.user.name ?? ''}
+        resourceName={toRemove?.person.user.name ?? ''}
         consequences="They lose access to this service immediately, unless a team also gives it to them."
         irreversible={false}
         isPending={revoke.isPending}
         onConfirm={() => {
           if (toRemove) {
             revoke.mutate({
-              path: { project_id: projectId, user_id: toRemove.user.id },
+              path: {
+                project_id: toRemove.projectId,
+                user_id: toRemove.person.user.id,
+              },
             })
           }
         }}

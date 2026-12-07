@@ -16,7 +16,9 @@ import type {
 } from '@/api/client/types.gen'
 import { ProjectPeopleAccess } from './ProjectPeopleAccess'
 import {
+  assignableRoles,
   invalidateProjectAccess,
+  lastPage,
   lookupQueryFor,
 } from './ProjectPeopleAccess-shared'
 
@@ -62,7 +64,11 @@ function me(
   }
 }
 
-function render(access: MyProjectAccessResponse, list: ProjectPeopleResponse) {
+function render(
+  access: MyProjectAccessResponse,
+  list: ProjectPeopleResponse,
+  { refreshFailed = false }: { refreshFailed?: boolean } = {}
+) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: Infinity } },
   })
@@ -70,13 +76,17 @@ function render(access: MyProjectAccessResponse, list: ProjectPeopleResponse) {
     getMyProjectAccessOptions({ path: { project_id: 2 } }).queryKey,
     access
   )
-  client.setQueryData(
-    listProjectPeopleOptions({
-      path: { project_id: 2 },
-      query: { page: 1, page_size: 20 },
-    }).queryKey,
-    list
-  )
+  const peopleKey = listProjectPeopleOptions({
+    path: { project_id: 2 },
+    query: { page: 1, page_size: 20 },
+  }).queryKey
+  client.setQueryData(peopleKey, list)
+  if (refreshFailed) {
+    client
+      .getQueryCache()
+      .find({ queryKey: peopleKey })
+      ?.setState({ status: 'error', error: new Error('down') })
+  }
   const markup = renderToStaticMarkup(
     <QueryClientProvider client={client}>
       <MemoryRouter>
@@ -149,4 +159,47 @@ test('a change refreshes every page of people, your access and team grants, of t
   }
   expect(client.getQueryState(pageKey(3, 1))?.isInvalidated).toBe(false)
   client.clear()
+})
+
+test('you may give and change roles up to your own; an instance administrator any', () => {
+  expect(assignableRoles(me())).toEqual([
+    'owner',
+    'admin',
+    'deployer',
+    'viewer',
+  ])
+  expect(assignableRoles(me({ role: 'admin' }))).toEqual([
+    'admin',
+    'deployer',
+    'viewer',
+  ])
+  expect(
+    assignableRoles(me({ role: 'viewer', is_instance_admin: true }))
+  ).toEqual(['owner', 'admin', 'deployer', 'viewer'])
+  expect(assignableRoles(me({ can_manage_access: false }))).toEqual([])
+  expect(assignableRoles(undefined)).toEqual([])
+})
+
+test('an admin cannot edit or remove an owner, and sees direct and effective roles apart', () => {
+  const markup = render(me({ role: 'admin', is_creator: false }), people)
+  expect(markup).not.toContain('Remove access for Ana')
+  expect(markup).toContain('aria-label="Remove access for Bo"')
+  expect(markup).toContain('Direct role. Effective:')
+})
+
+test('a failed refresh is reported on an open project too, keeping what was loaded', () => {
+  const markup = render(
+    me({ restricted: false }),
+    { ...people, restricted: false, people: [], total: 0 },
+    { refreshFailed: true }
+  )
+  expect(markup).toContain('Could not refresh people with access')
+  expect(markup).toContain('Not shared with anyone yet')
+  expect(markup).toContain('>Retry<')
+})
+
+test('the last page that exists after a removal', () => {
+  expect(lastPage(20, 20)).toBe(1)
+  expect(lastPage(21, 20)).toBe(2)
+  expect(lastPage(0, 20)).toBe(1)
 })
