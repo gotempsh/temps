@@ -394,7 +394,9 @@ impl ExternalServiceManager {
     }
 
     /// Put services and members marked lost back to `running` once their
-    /// node sends heartbeats again, in one transaction.
+    /// node sends heartbeats again, in one transaction. A cluster member
+    /// that was force-dropped from its monitor meanwhile
+    /// (`monitor_dropped_at`) is not: it cannot rejoin, so it stays lost.
     ///
     /// Alarms are not touched here. A service with an open down alarm (the
     /// lost-node one, or an earlier one) has its failure counter raised to
@@ -488,6 +490,11 @@ impl ExternalServiceManager {
             .col_expr(service_members::Column::UpdatedAt, Expr::value(now))
             .filter(service_members::Column::Status.eq(MEMBER_STATUS_UNREACHABLE))
             .filter(service_members::Column::NodeId.is_in(online_nodes))
+            // F-ha-18: a member force-dropped from its monitor while lost
+            // cannot rejoin as it is (its keeper asks for a node id the
+            // monitor no longer knows, over a diverged data directory), so
+            // it stays marked lost until it is removed and replaced.
+            .filter(service_members::Column::MonitorDroppedAt.is_null())
             .exec(&txn)
             .await?
             .rows_affected;
@@ -1032,8 +1039,9 @@ mod tests {
         );
         assert!(
             updates[1].contains("UPDATE \"service_members\"")
-                && updates[1].contains("\"node_id\" IN ($"),
-            "{}",
+                && updates[1].contains("\"node_id\" IN ($")
+                && updates[1].contains("\"monitor_dropped_at\" IS NULL"),
+            "a member dropped from its monitor stays lost (F-ha-18): {}",
             updates[1]
         );
         assert!(
@@ -1402,6 +1410,22 @@ mod tests {
         .insert(db.as_ref())
         .await
         .expect("insert member");
+        // F-ha-18: a member the sweep force-dropped from the monitor while
+        // its node was lost.
+        let dropped = service_members::ActiveModel {
+            service_id: Set(cluster.id),
+            node_id: Set(Some(node.id)),
+            role: Set("replica".to_string()),
+            container_name: Set("orders-ha-1".to_string()),
+            status: Set("running".to_string()),
+            ordinal: Set(1),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("insert dropped member");
         // A service an operator stopped is neither marked nor reported.
         let stopped =
             insert_worker_service(&manager, db.as_ref(), "reports-db", node.id, "standalone").await;
@@ -1413,8 +1437,14 @@ mod tests {
             .mark_services_on_lost_node(node.id, &node.name, node.last_heartbeat)
             .await
             .expect("mark");
-        assert_eq!(affected.len(), 2, "{affected:?}");
+        assert_eq!(affected.len(), 3, "{affected:?}");
         assert!(affected.iter().all(|s| s.service_id != stopped.id));
+        let mut drop_recorded: service_members::ActiveModel = dropped.clone().into();
+        drop_recorded.monitor_dropped_at = Set(Some(Utc::now()));
+        drop_recorded
+            .update(db.as_ref())
+            .await
+            .expect("record the drop");
         let stopped_row = external_services::Entity::find_by_id(stopped.id)
             .one(db.as_ref())
             .await
@@ -1521,5 +1551,23 @@ mod tests {
             .expect("query")
             .expect("member");
         assert_eq!(member_row.status, "running");
+        let dropped_row = service_members::Entity::find_by_id(dropped.id)
+            .one(db.as_ref())
+            .await
+            .expect("query")
+            .expect("dropped member");
+        assert_eq!(
+            dropped_row.status, MEMBER_STATUS_UNREACHABLE,
+            "a member dropped from its monitor is not put back to running"
+        );
+        assert_eq!(
+            manager
+                .restore_services_on_recovered_nodes()
+                .await
+                .expect("restore again")
+                .total(),
+            0,
+            "and later passes leave it lost"
+        );
     }
 }

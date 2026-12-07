@@ -249,6 +249,7 @@ fn member_row(ordinal: i32, role: &str, container: &str, port: u16) -> service_m
         config: None,
         provisioning_step: None,
         provisioning_error: None,
+        monitor_dropped_at: None,
         created_at: now,
         updated_at: now,
     }

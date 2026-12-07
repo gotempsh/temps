@@ -20,14 +20,43 @@ use tracing::{info, warn};
 /// member watch), or failed to provision.
 const DOWN_MEMBER_STATUSES: [&str; 3] = ["stopped", "exited", "failed"];
 
+/// How long after its row was created a running data member may go
+/// unlisted by the monitor and still count as joining. `pg_autoctl create`
+/// registers within the first minute of its container starting, before it
+/// copies any data, so a member unlisted past this was dropped from the
+/// monitor or never joined: it is not being set up.
+pub(crate) const MEMBER_JOIN_WINDOW_SECS: i64 = 30 * 60;
+
+/// Whether running data member `member` is missing from the monitor's
+/// `rows` (read successfully) past [`MEMBER_JOIN_WINDOW_SECS`] (F-ha-18).
+/// Its row says `running`, yet no monitor row carries its name: a member
+/// dropped from the monitor whose node came back (its keeper cannot find
+/// its node id), or one that never registered. Either way it cannot take
+/// over, and waiting does not fix it.
+fn unregistered_past_join_window(
+    member: &ServiceMemberInfo,
+    rows: &[MonitorRow<'_>],
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    let legacy = format!("node-{}", member.ordinal);
+    member.status == "running"
+        && (now - member.created_at).num_seconds() >= MEMBER_JOIN_WINDOW_SECS
+        && !rows
+            .iter()
+            .any(|row| row.name == member.container_name || row.name == legacy)
+}
+
 /// The data members of a cluster that are down, for the protection
 /// verdict: a standby that is down is not "being set up".
 /// A member the node failover marked lost (`unreachable`, see
 /// `mark_services_on_lost_node`) is down and lost, unless the monitor
-/// `rows` vouch for it (see [`member_lost_with_its_node`]).
+/// `rows` vouch for it (see [`member_lost_with_its_node`]). A running
+/// member the monitor does not list past its join window is down too
+/// ([`unregistered_past_join_window`]).
 fn down_data_members(
     members: &[ServiceMemberInfo],
     rows: &[MonitorRow<'_>],
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Vec<DownDataMember> {
     members
         .iter()
@@ -39,11 +68,15 @@ fn down_data_members(
                 // hears its PostgreSQL serving: not down.
                 return None;
             }
-            (lost || DOWN_MEMBER_STATUSES.contains(&m.status.as_str())).then(|| DownDataMember {
-                container_name: m.container_name.clone(),
-                provisioning_failed: !lost && m.status == "failed",
-                lost,
-                ordinal: m.ordinal,
+            let unregistered = !lost && unregistered_past_join_window(m, rows, now);
+            (lost || unregistered || DOWN_MEMBER_STATUSES.contains(&m.status.as_str())).then(|| {
+                DownDataMember {
+                    container_name: m.container_name.clone(),
+                    provisioning_failed: !lost && m.status == "failed",
+                    lost,
+                    unregistered,
+                    ordinal: m.ordinal,
+                }
             })
         })
         .collect()
@@ -61,10 +94,12 @@ pub(crate) struct MonitorRow<'a> {
 
 /// Whether data member `member` is lost with its node, by the one rule
 /// shared with the sweep, removal admission and the member list
-/// ([`lost_with_its_node`]): the node failover marked it `unreachable` and
-/// no fresh, healthy monitor row among `rows` vouches for it. A worker
-/// whose agent stopped reporting while its PostgreSQL keeps serving does
-/// not make its member lost.
+/// ([`lost_with_its_node`]): the node failover marked it `unreachable`, or
+/// the sweep force-dropped it from the monitor (`monitor_dropped_at`,
+/// F-ha-18: whatever its row's status says since), and no fresh, healthy
+/// monitor row among `rows` vouches for it. A worker whose agent stopped
+/// reporting while its PostgreSQL keeps serving does not make its member
+/// lost.
 ///
 /// [`lost_with_its_node`]: crate::services::cluster_state::lost_with_its_node
 fn member_lost_with_its_node(member: &ServiceMemberInfo, rows: &[MonitorRow<'_>]) -> bool {
@@ -74,7 +109,7 @@ fn member_lost_with_its_node(member: &ServiceMemberInfo, rows: &[MonitorRow<'_>]
             && crate::services::cluster_state::monitor_vouches(row.health, row.seconds_since_report)
     });
     crate::services::cluster_state::lost_with_its_node(
-        member.status == MEMBER_STATUS_UNREACHABLE,
+        member.status == MEMBER_STATUS_UNREACHABLE || member.monitor_dropped_at.is_some(),
         vouched,
     )
 }
@@ -93,7 +128,7 @@ fn down_members_in(
             seconds_since_report: row.seconds_since_report,
         })
         .collect();
-    down_data_members(members, &rows)
+    down_data_members(members, &rows, chrono::Utc::now())
 }
 
 /// A cluster whose members include one lost with its node is at best
@@ -126,6 +161,57 @@ fn with_lost_members(
             }),
         ),
     }
+}
+
+/// A cluster with a running data member the monitor does not list past its
+/// join window is at best degraded (F-ha-18): the monitor's states may all
+/// read healthy, yet that member cannot take over.
+fn with_unregistered_members(
+    status: HealthProbeStatus,
+    error_message: Option<String>,
+    unregistered: &[String],
+) -> (HealthProbeStatus, Option<String>) {
+    if unregistered.is_empty() {
+        return (status, error_message);
+    }
+    let note = unregistered_members_note(unregistered);
+    match status {
+        HealthProbeStatus::Operational => (HealthProbeStatus::Degraded, Some(note)),
+        other => (
+            other,
+            Some(match error_message {
+                Some(message) => format!("{note}. {message}"),
+                None => note,
+            }),
+        ),
+    }
+}
+
+/// The sentence naming the running data members the monitor does not list,
+/// and what to do: shared by the probe verdict and the protection detail.
+pub(crate) fn unregistered_members_note(unregistered: &[String]) -> String {
+    let (they, are) = if unregistered.len() == 1 {
+        ("it", "is")
+    } else {
+        ("them", "are")
+    };
+    format!(
+        "Degraded: data member(s) {} {are} running but not registered with the \
+         pg_auto_failover monitor (dropped from it while lost with their node, or never \
+         joined), so {} cannot take over and will not rejoin on {} own; remove {they} and \
+         add a replica",
+        unregistered.join(", "),
+        if unregistered.len() == 1 {
+            "it"
+        } else {
+            "they"
+        },
+        if unregistered.len() == 1 {
+            "its"
+        } else {
+            "their"
+        },
+    )
 }
 
 fn format_pg_error<E: std::error::Error>(err: &E) -> String {
@@ -340,7 +426,16 @@ impl ExternalServiceManager {
             .filter(|m| member_lost_with_its_node(m, rows))
             .map(|m| m.container_name.clone())
             .collect();
-        with_lost_members(status, error_message, &lost, data.len())
+        let now = chrono::Utc::now();
+        let unregistered: Vec<String> = data
+            .iter()
+            .filter(|m| {
+                !member_lost_with_its_node(m, rows) && unregistered_past_join_window(m, rows, now)
+            })
+            .map(|m| m.container_name.clone())
+            .collect();
+        let (status, error_message) = with_lost_members(status, error_message, &lost, data.len());
+        with_unregistered_members(status, error_message, &unregistered)
     }
 
     /// Health-probe a cluster service by fanning out to:
@@ -960,13 +1055,14 @@ mod tests {
         on_lost.status = crate::services::MEMBER_STATUS_UNREACHABLE.to_string();
         let mut elsewhere = service_member_info(3, "app-ha-2", "replica", "running");
         elsewhere.node_id = Some(12);
-        let down = super::down_data_members(&[on_lost, elsewhere], &[]);
+        let down = super::down_data_members(&[on_lost, elsewhere], &[], chrono::Utc::now());
         assert_eq!(
             down,
             vec![crate::services::types::DownDataMember {
                 container_name: "app-ha-1".to_string(),
                 provisioning_failed: false,
                 lost: true,
+                unregistered: false,
                 ordinal: 2,
             }]
         );
@@ -1014,7 +1110,7 @@ mod tests {
             "{message:?}"
         );
         assert_eq!(message, None);
-        assert!(super::down_data_members(&members, &serving).is_empty());
+        assert!(super::down_data_members(&members, &serving, chrono::Utc::now()).is_empty());
 
         // Listed under its legacy `node-<ordinal>` name: the same.
         let legacy = [super::MonitorRow {
@@ -1022,7 +1118,7 @@ mod tests {
             health: 1,
             seconds_since_report: 2,
         }];
-        assert!(super::down_data_members(&members, &legacy).is_empty());
+        assert!(super::down_data_members(&members, &legacy, chrono::Utc::now()).is_empty());
 
         // The monitor's check fails, or its keeper went silent: lost.
         for (health, secs) in [(0, 2), (1, 45), (-1, 2)] {
@@ -1037,7 +1133,7 @@ mod tests {
                 matches!(status, HealthProbeStatus::Degraded),
                 "health {health}, {secs}s: {message:?}"
             );
-            let down = super::down_data_members(&members, &rows);
+            let down = super::down_data_members(&members, &rows, chrono::Utc::now());
             assert_eq!(down.len(), 1);
             assert!(down[0].lost);
         }
@@ -1049,6 +1145,74 @@ mod tests {
             None,
         );
         assert!(matches!(status, HealthProbeStatus::Degraded));
+    }
+
+    /// F-ha-18: the old primary was dropped from the monitor while lost,
+    /// then its node came back. The monitor lists only the promoted member.
+    #[test]
+    fn a_member_dropped_from_the_monitor_is_never_a_standby_being_set_up() {
+        let now = chrono::Utc::now();
+        let promoted = [super::MonitorRow {
+            name: "app-ha-2",
+            health: 1,
+            seconds_since_report: 1,
+        }];
+        let mut old_primary = service_member_info(2, "app-ha-1", "replica", "running");
+        old_primary.node_id = Some(11);
+        old_primary.created_at = now - chrono::Duration::days(3);
+        let mut survivor = service_member_info(3, "app-ha-2", "replica", "running");
+        survivor.created_at = now - chrono::Duration::days(3);
+        let down = |member: &crate::services::ServiceMemberInfo| {
+            super::down_data_members(&[member.clone(), survivor.clone()], &promoted, now)
+        };
+
+        // The drop is recorded: lost, whatever its row's status says.
+        let mut recorded = old_primary.clone();
+        recorded.monitor_dropped_at = Some(now - chrono::Duration::minutes(10));
+        let found = down(&recorded);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].lost && !found[0].unregistered, "{found:?}");
+
+        // Dropped by an earlier release, no record, put back to `running`:
+        // unregistered, not joining.
+        let found = down(&old_primary);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].unregistered && !found[0].lost, "{found:?}");
+        assert_eq!(found[0].container_name, "app-ha-1");
+
+        // A member created minutes ago that has not registered yet is
+        // joining: not down.
+        let mut joining = old_primary.clone();
+        joining.created_at = now - chrono::Duration::minutes(2);
+        assert!(down(&joining).is_empty());
+        // Nor is one listed under its legacy `node-N` name.
+        let legacy = [
+            promoted[0],
+            super::MonitorRow {
+                name: "node-2",
+                health: 1,
+                seconds_since_report: 1,
+            },
+        ];
+        assert!(
+            super::down_data_members(&[old_primary.clone(), survivor.clone()], &legacy, now)
+                .is_empty()
+        );
+
+        // The probe verdict degrades an otherwise healthy cluster, naming it.
+        let (status, message) = super::ExternalServiceManager::with_lost_members_verdict(
+            &[old_primary, survivor],
+            &promoted,
+            HealthProbeStatus::Operational,
+            None,
+        );
+        assert!(matches!(status, HealthProbeStatus::Degraded));
+        let message = message.unwrap_or_default();
+        assert!(
+            message.contains("app-ha-1 is running but not registered")
+                && message.contains("remove it and add a replica"),
+            "{message}"
+        );
     }
 
     /// F-ha-12: a cluster whose monitor reads healthy after the lost member
@@ -1102,10 +1266,11 @@ mod tests {
                 container_name: name.to_string(),
                 provisioning_failed,
                 lost: false,
+                unregistered: false,
                 ordinal,
             };
         assert_eq!(
-            super::down_data_members(&members, &[]),
+            super::down_data_members(&members, &[], chrono::Utc::now()),
             vec![
                 down("app-ha-2", 3, false),
                 down("app-ha-3", 4, false),

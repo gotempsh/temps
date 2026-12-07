@@ -22,7 +22,11 @@
 //! * [`ExternalServiceManager::drop_lost_cluster_members`], run by the health
 //!   monitor, drops a member marked `unreachable` whose node is still lost
 //!   from the monitor with `--force`, so the remaining members can elect a
-//!   primary. The node failover already raised the alarm naming it;
+//!   primary, but only while none is a writable primary (F-ha-18): a lost
+//!   member left registered rejoins by itself when its node returns, a
+//!   dropped one never does. The drop is recorded on the member's row, and
+//!   its node's recovery leaves a dropped member marked lost. The node
+//!   failover already raised the alarm naming it;
 //! * removing a lost member works while the monitor answers: it is never
 //!   taken for the live primary, it does not count towards the two-member
 //!   quorum it no longer provides, and its drop is forced.
@@ -84,6 +88,20 @@ fn marked_lost(member: &service_members::Model) -> bool {
     member.status == MEMBER_STATUS_UNREACHABLE
 }
 
+/// Whether the monitor hears a writable primary now: a fresh, healthy row
+/// (see [`monitor_row_is_fresh`]) in a primary state (`single`, `primary`,
+/// `wait_primary`, ...). Such a cluster has nothing left to elect.
+///
+/// [`monitor_row_is_fresh`]: crate::services::cluster_state::monitor_row_is_fresh
+pub(crate) fn monitor_has_live_writer(monitor: &[ClusterMemberHealth]) -> bool {
+    monitor.iter().any(|row| {
+        crate::services::cluster_state::monitor_row_is_fresh(row)
+            && crate::services::cluster_state::live_state_is_writable_primary(Some(
+                &row.reported_state,
+            ))
+    })
+}
+
 /// The data members of a cluster to drop from its monitor: marked lost with
 /// a node that still failed over (`lost_nodes`, read now, as the mark lags a
 /// returning node; see [`failed_over_node`]), so lost by the one rule
@@ -93,12 +111,23 @@ fn marked_lost(member: &service_members::Model) -> bool {
 /// (health 1, even with its keeper silent) is never force-dropped: a
 /// serving primary above all.
 ///
+/// None at all while the monitor hears a writable primary
+/// ([`monitor_has_live_writer`], F-ha-18): the drop exists so the remaining
+/// members can elect one, and with one serving there is nothing to elect.
+/// A lost member left registered rejoins by itself when its node returns:
+/// pg_auto_failover assigns it `demoted` and then `catchingup`, rewinding a
+/// former primary's diverged WAL, while a dropped one can never rejoin. If
+/// the writer is lost later, the next sweep finds none and drops then.
+///
 /// [`lost_with_its_node`]: crate::services::cluster_state::lost_with_its_node
 pub(crate) fn members_to_drop(
     members: &[service_members::Model],
     lost_nodes: &HashSet<i32>,
     monitor: &[ClusterMemberHealth],
 ) -> Vec<LostClusterMember> {
+    if monitor_has_live_writer(monitor) {
+        return Vec::new();
+    }
     members
         .iter()
         .filter(|member| !is_role_monitor(&member.role) && marked_lost(member))
@@ -255,7 +284,7 @@ pub(crate) async fn drop_each_rechecked<R, RF, D, DF>(
 ) where
     R: FnMut(LostClusterMember) -> RF,
     RF: std::future::Future<Output = Result<Option<LostClusterMember>, String>>,
-    D: FnMut(String) -> DF,
+    D: FnMut(LostClusterMember) -> DF,
     DF: std::future::Future<Output = Result<(), ExternalServiceError>>,
 {
     let out_of_time = || {
@@ -294,7 +323,7 @@ pub(crate) async fn drop_each_rechecked<R, RF, D, DF>(
             sweep.failed.push((lost, out_of_time()));
             continue;
         };
-        match bounded_drop(attempt, drop(lost.monitor_name.clone())).await {
+        match bounded_drop(attempt, drop(lost.clone())).await {
             Ok(()) => {
                 warn!(
                     service_id,
@@ -302,8 +331,10 @@ pub(crate) async fn drop_each_rechecked<R, RF, D, DF>(
                     node_id = lost.node_id,
                     member = %lost.container_name,
                     "Dropped a cluster member lost with its node from the pg_auto_failover \
-                     monitor, so the remaining members can elect a primary; remove it and \
-                     add a replica on another node to restore the cluster's redundancy"
+                     monitor: no member was a writable primary, and the monitor cannot elect \
+                     one while it waits on the lost member. It stays marked lost even if its \
+                     node returns; remove it and add a replica to restore the cluster's \
+                     redundancy"
                 );
                 sweep.dropped.push(lost);
             }
@@ -482,11 +513,45 @@ impl ExternalServiceManager {
         Ok(rechecked(lost, &current, &failed_over, &health.members))
     }
 
+    /// Record on member `member_id`'s row that it was force-dropped from
+    /// the monitor (`monitor_dropped_at`), so its node's recovery leaves it
+    /// marked lost rather than `running`. Logged, never failed: the drop
+    /// itself already happened, and without the mark the health verdict
+    /// still reports a member the monitor does not list as not registered
+    /// once it is past its setup window.
+    async fn record_monitor_drop(&self, service_id: i32, member_id: i32) {
+        let now = chrono::Utc::now();
+        let recorded = service_members::Entity::update_many()
+            .col_expr(
+                service_members::Column::MonitorDroppedAt,
+                sea_orm::sea_query::Expr::value(now),
+            )
+            .col_expr(
+                service_members::Column::UpdatedAt,
+                sea_orm::sea_query::Expr::value(now),
+            )
+            .filter(service_members::Column::Id.eq(member_id))
+            .exec(self.db.as_ref())
+            .await;
+        if let Err(error) = recorded {
+            tracing::error!(
+                service_id,
+                member_id,
+                error = %error,
+                "Dropped a lost cluster member from the monitor but could not record the \
+                 drop on its row; if its node returns it will be put back to running"
+            );
+        }
+    }
+
     /// Drop from the monitor, with `--force`, every data member of running
     /// cluster `service` marked lost with a node that is still lost and that
     /// the monitor still lists, so the remaining members can elect a
-    /// primary. The row stays, so the console shows the member as lost
-    /// until it is removed and replaced.
+    /// primary; nothing while the monitor hears a writable primary (see
+    /// [`members_to_drop`]). The drop is recorded on the row
+    /// (`monitor_dropped_at`), and the row stays, so the console shows the
+    /// member as lost until it is removed and replaced, even once its node
+    /// returns.
     ///
     /// Cost when nothing is lost: one members query. The nodes are read only
     /// for members marked lost, and the monitor only when one's node is still
@@ -539,9 +604,11 @@ impl ExternalServiceManager {
             deadline,
             budget,
             move |lost| async move { self.recheck_lost_member(service, lost).await },
-            move |name| async move {
-                self.drop_node_from_monitor(service_id, &name, MonitorDrop::Force)
-                    .await
+            move |lost| async move {
+                self.drop_node_from_monitor(service_id, &lost.monitor_name, MonitorDrop::Force)
+                    .await?;
+                self.record_monitor_drop(service_id, lost.member_id).await;
+                Ok(())
             },
         )
         .await;
@@ -779,12 +846,12 @@ mod tests {
                     Ok((!back).then_some(lost))
                 }
             },
-            |name| {
+            |lost: LostClusterMember| {
                 let (recovered, dropped_names) = (recovered.clone(), dropped_names.clone());
                 async move {
                     // The second member's node comes back while this runs.
                     recovered.lock().unwrap().insert(second_id);
-                    dropped_names.lock().unwrap().push(name);
+                    dropped_names.lock().unwrap().push(lost.monitor_name);
                     Ok(())
                 }
             },
@@ -975,10 +1042,14 @@ mod tests {
             marked_on_node(2, 12),
             on_node(3, 13),
         ];
+        // The survivor waits in `report_lsn` on the lost members: no writer.
+        let mut survivor = row("postgres-ha-3", 1, 0);
+        survivor.reported_state = "report_lsn".to_string();
+        survivor.goal_state = "report_lsn".to_string();
         let monitor = vec![
             row("postgres-ha-1", 0, 900),
             row("postgres-ha-2", 0, 120),
-            row("postgres-ha-3", 1, 0),
+            survivor,
         ];
         let lost = HashSet::from([11, 12]);
         let dropped = members_to_drop(&members, &lost, &monitor);
@@ -1000,13 +1071,102 @@ mod tests {
             marked_on_node(2, 11),
             marked_on_node(3, 11),
         ];
-        let monitor = vec![row("postgres-ha-2", 1, 0), row("node-3", 0, 300)];
+        let mut reached = row("postgres-ha-2", 1, 0);
+        reached.reported_state = "secondary".to_string();
+        let monitor = vec![reached, row("node-3", 0, 300)];
         let dropped = members_to_drop(&members, &HashSet::from([11]), &monitor);
         assert_eq!(dropped.len(), 1);
         assert_eq!(dropped[0].container_name, "postgres-ha-3");
         assert_eq!(dropped[0].monitor_name, "node-3");
 
         assert!(members_to_drop(&members, &HashSet::new(), &monitor).is_empty());
+    }
+
+    /// F-ha-18: the old primary's node failed over and the standby was
+    /// promoted. The monitor hears a writable primary, so there is nothing
+    /// to elect and the lost member stays registered: when its node returns
+    /// pg_auto_failover rejoins it as a standby, which a drop would prevent.
+    /// Once no member is a writable primary any more, it is dropped.
+    #[test]
+    fn a_lost_member_is_not_dropped_while_another_member_is_a_writable_primary() {
+        let members = vec![marked_on_node(1, 11), on_node(2, 12)];
+        let failed_over = HashSet::from([11]);
+        let old_primary = row("postgres-ha-1", 0, 420);
+        for writer_state in ["wait_primary", "primary", "single"] {
+            let mut promoted = row("postgres-ha-2", 1, 0);
+            promoted.reported_state = writer_state.to_string();
+            promoted.goal_state = writer_state.to_string();
+            let monitor = vec![old_primary.clone(), promoted];
+            assert!(monitor_has_live_writer(&monitor), "{writer_state}");
+            assert!(
+                members_to_drop(&members, &failed_over, &monitor).is_empty(),
+                "{writer_state}: a writer serves, nothing to elect"
+            );
+            // Checked again right before a drop: a writer that appeared
+            // meanwhile also calls it off.
+            assert_eq!(
+                rechecked(lost(1), &marked_on_node(1, 11), &failed_over, &monitor),
+                None,
+                "{writer_state}"
+            );
+        }
+
+        // The writer's keeper went silent too (stale row), or its check
+        // fails, or the survivor is a standby waiting in `report_lsn`: no
+        // writable primary, so the lost member is in the way of an election.
+        let mut stale = row("postgres-ha-2", 1, 45);
+        stale.reported_state = "wait_primary".to_string();
+        let mut failing = row("postgres-ha-2", 0, 0);
+        failing.reported_state = "primary".to_string();
+        let mut waiting = row("postgres-ha-2", 1, 0);
+        waiting.reported_state = "report_lsn".to_string();
+        for survivor in [stale, failing, waiting] {
+            let monitor = vec![old_primary.clone(), survivor.clone()];
+            assert!(!monitor_has_live_writer(&monitor), "{survivor:?}");
+            let dropped = members_to_drop(&members, &failed_over, &monitor);
+            assert_eq!(
+                dropped
+                    .iter()
+                    .map(|m| m.container_name.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["postgres-ha-1"],
+                "{survivor:?}"
+            );
+        }
+    }
+
+    /// The forced drop is recorded on the member's row, so its node's
+    /// recovery leaves it marked lost (F-ha-18); a failed write is logged,
+    /// never an error, as the drop already happened.
+    #[tokio::test]
+    async fn a_forced_drop_is_recorded_on_the_members_row() {
+        use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
+        let db = std::sync::Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_exec_results([MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 1,
+                }])
+                .append_exec_errors([sea_orm::DbErr::Custom("connection reset".to_string())])
+                .into_connection(),
+        );
+        let Some(manager) = crate::services::test_support::mock_manager(db.clone()) else {
+            println!("Docker client configuration unavailable, skipping");
+            return;
+        };
+        manager.record_monitor_drop(31, 7).await;
+        manager.record_monitor_drop(31, 8).await;
+        drop(manager);
+        let log = std::sync::Arc::try_unwrap(db)
+            .expect("manager released the database")
+            .into_transaction_log();
+        assert_eq!(log.len(), 2, "{log:?}");
+        let first = log[0].statements()[0].to_string();
+        assert!(
+            first.starts_with("UPDATE \"service_members\" SET \"monitor_dropped_at\"")
+                && first.contains("WHERE \"service_members\".\"id\" = 7"),
+            "{first}"
+        );
     }
 
     /// Only a member the node failover marked lost is dropped: an offline
