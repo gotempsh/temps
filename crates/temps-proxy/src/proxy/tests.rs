@@ -3791,18 +3791,22 @@ mod upstream_retry_tests {
     #[test]
     fn a_failed_direct_dial_retries_through_the_published_port() {
         use std::sync::Arc;
-        use temps_routes::direct_dial::{DirectDial, DirectDialUsed};
+        use temps_routes::direct_dial::{DirectBackend, DirectDial, DirectDialUsed};
 
         let slot = Arc::new(DirectDial::default());
         slot.set("172.17.0.2:3000".parse().unwrap());
-        let mut direct = DirectDialUsed::pick(&slot, &[]);
+        let backend = DirectBackend {
+            slot: slot.clone(),
+            published: "127.0.0.1:32768".parse().unwrap(),
+        };
+        let mut direct = DirectDialUsed::pick(&backend, &[]);
         let mut failed = Vec::new();
 
-        assert!(retry_after_direct_dial_failure(
-            &mut direct,
-            &mut failed,
-            &"172.17.0.2:3000"
-        ));
+        assert_eq!(
+            retry_after_direct_dial_failure(&mut direct, &mut failed, &"172.17.0.2:3000"),
+            Some(backend.published),
+            "the retry goes to the same replica's published port"
+        );
         assert!(direct.is_none());
         assert_eq!(slot.get(), None, "the address is forgotten");
         assert_eq!(failed, vec!["172.17.0.2:3000".to_string()]);
@@ -3815,11 +3819,10 @@ mod upstream_retry_tests {
         ));
 
         // A peer that was not a direct address takes the ordinary path.
-        assert!(!retry_after_direct_dial_failure(
-            &mut None,
-            &mut failed,
-            &"127.0.0.1:32768"
-        ));
+        assert_eq!(
+            retry_after_direct_dial_failure(&mut None, &mut failed, &"127.0.0.1:32768"),
+            None
+        );
     }
 
     /// A preview gateway or status page listener only has the one address, and

@@ -23,7 +23,9 @@
 //! unverified slot; nothing on the request path.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -44,6 +46,9 @@ const NEW_SLOT_WINDOW: Duration = Duration::from_secs(120);
 /// takes longer is not a route the proxy should take.
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const EVENTS_RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
+/// Probes in flight at once, however many slots a pass checks (after a
+/// restart, or once the events stream is back, that is every slot).
+const PROBE_CONCURRENCY: usize = 8;
 
 /// Container actions after which its address may no longer be its own.
 const STOP_ACTIONS: [&str; 6] = ["die", "kill", "stop", "pause", "oom", "destroy"];
@@ -138,47 +143,64 @@ where
     F: Fn(SocketAddrV4) -> Fut,
     Fut: std::future::Future<Output = bool>,
 {
+    // Each slot is judged against the version `wanted` captured before the
+    // containers were listed: a stop or disconnect Docker reports meanwhile
+    // clears the slot and moves it to a new version, so nothing found from
+    // the older listing is published over it.
     let mut pending = Vec::new();
-    for want in wanted {
+    for mut want in wanted {
         let Some(ips) = running.get(&want.container_id) else {
             want.slot.clear();
             continue;
         };
-        match want.slot.get() {
+        match want.version.address() {
             Some(current) if ips.contains(current.ip()) => {}
-            _ => {
-                want.slot.clear();
-                pending.push((want, ips.clone()));
+            Some(_) => {
+                // The container left the network that address is on.
+                if let Some(version) = want.slot.clear_if_unchanged(want.version) {
+                    want.version = version;
+                    pending.push((want, ips.clone()));
+                }
             }
+            None => pending.push((want, ips.clone())),
         }
     }
 
-    let results = futures::future::join_all(pending.iter().map(|(want, ips)| {
-        let probe = &probe;
-        async move {
-            for ip in ips {
-                let address = SocketAddrV4::new(*ip, want.container_port);
-                if probe(address).await {
-                    return Some(address);
+    let targets: Vec<(u16, Vec<Ipv4Addr>)> = pending
+        .iter_mut()
+        .map(|(want, ips)| (want.container_port, std::mem::take(ips)))
+        .collect();
+    let results: Vec<Option<SocketAddrV4>> = futures::stream::iter(targets)
+        .map(|(port, ips)| {
+            let probe = &probe;
+            async move {
+                for ip in ips {
+                    let address = SocketAddrV4::new(ip, port);
+                    if probe(address).await {
+                        return Some(address);
+                    }
                 }
+                None
             }
-            None
-        }
-    }))
-    .await;
+        })
+        .buffered(PROBE_CONCURRENCY)
+        .collect()
+        .await;
 
     let mut retry_soon = false;
     for ((want, _), found) in pending.iter().zip(results) {
         match found {
-            Some(address) => {
+            Some(address) if want.slot.set_if_unchanged(want.version, address) => {
                 debug!(
                     container_id = %want.container_id,
                     container_port = want.container_port,
                     %address,
                     "Dialing container directly on its Docker network"
                 );
-                want.slot.set(address);
             }
+            // Docker reported a change while it was probed; the event that
+            // cleared the slot asked for another pass.
+            Some(_) => {}
             None => retry_soon |= want.slot.age() < NEW_SLOT_WINDOW,
         }
     }
@@ -240,17 +262,21 @@ impl DirectDialWatcher {
             ..Default::default()
         }));
         // Subscribed before the first pass, so a container stopping during it
-        // is still seen.
+        // is still seen. Events keep being applied while a pass lists
+        // containers and probes: a stop clears its slots at once, and the
+        // slot's new version keeps the pass from publishing over it.
         let mut next_pass = tokio::time::Instant::now();
+        let mut pass: Option<Pin<Box<dyn Future<Output = Duration> + Send + '_>>> = None;
+        let mut pass_again = false;
         loop {
             tokio::select! {
                 event = events.next() => match event {
                     Some(Ok(event)) => match event_effect(&event) {
                         EventEffect::Clear(container_id) => {
                             self.registry.clear_container(&container_id);
-                            next_pass = tokio::time::Instant::now();
+                            pass_again = true;
                         }
-                        EventEffect::Resync => next_pass = tokio::time::Instant::now(),
+                        EventEffect::Resync => pass_again = true,
                         EventEffect::Ignore => {}
                     },
                     Some(Err(e)) => {
@@ -262,10 +288,23 @@ impl DirectDialWatcher {
                         return;
                     }
                 },
-                _ = self.registry.slot_added() => next_pass = tokio::time::Instant::now(),
-                _ = tokio::time::sleep_until(next_pass) => {
-                    next_pass = tokio::time::Instant::now() + self.pass().await;
+                _ = self.registry.slot_added() => pass_again = true,
+                _ = tokio::time::sleep_until(next_pass), if pass.is_none() => {
+                    pass = Some(Box::pin(self.pass()));
                 }
+                next = async {
+                    match pass.as_mut() {
+                        Some(running) => running.await,
+                        None => std::future::pending().await,
+                    }
+                }, if pass.is_some() => {
+                    pass = None;
+                    next_pass = tokio::time::Instant::now() + next;
+                }
+            }
+            if pass_again && pass.is_none() {
+                pass_again = false;
+                next_pass = tokio::time::Instant::now();
             }
         }
     }
@@ -452,6 +491,49 @@ mod tests {
             Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
         );
         assert_eq!(next, RESYNC_INTERVAL);
+    }
+
+    /// Docker reports the container stopped (or left the network) after the
+    /// pass listed it: what the pass found must not be published over that.
+    #[tokio::test]
+    async fn a_probe_result_is_dropped_when_the_container_stopped_meanwhile() {
+        let registry = DirectDialRegistry::new();
+        let slot = registry.slot("aaaaaaaaaaaa", 3000);
+        let wanted = registry.wanted();
+        registry.clear_container("aaaaaaaaaaaa");
+        let running = HashMap::from([(
+            "aaaaaaaaaaaa".to_string(),
+            vec![Ipv4Addr::new(172, 17, 0, 2)],
+        )]);
+        verify(wanted, &running, |_| async { true }).await;
+        assert_eq!(slot.get(), None);
+
+        // The next pass, started after the event, publishes.
+        verify(registry.wanted(), &running, |_| async { true }).await;
+        assert_eq!(slot.get(), Some("172.17.0.2:3000".parse().expect("addr")));
+    }
+
+    #[tokio::test]
+    async fn no_more_than_the_limit_of_probes_run_at_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let registry = DirectDialRegistry::new();
+        let mut running = HashMap::new();
+        for i in 0..40u8 {
+            let id = format!("{i:012}");
+            let _ = registry.slot(&id, 3000);
+            running.insert(id, vec![Ipv4Addr::new(172, 17, 0, i)]);
+        }
+        let in_flight = AtomicUsize::new(0);
+        let most = AtomicUsize::new(0);
+        verify(registry.wanted(), &running, |_| async {
+            let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            most.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            in_flight.fetch_sub(1, Ordering::SeqCst);
+            false
+        })
+        .await;
+        assert_eq!(most.load(Ordering::SeqCst), PROBE_CONCURRENCY);
     }
 
     #[tokio::test]

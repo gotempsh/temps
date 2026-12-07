@@ -175,21 +175,22 @@ fn connect_failure_retries(failed: &mut Vec<String>, tries: usize, address: Stri
 
 /// A connect to a container's Docker network address failed although the
 /// watcher verified it. That says nothing about the replica, which its
-/// published port may still reach: forget the address and retry there,
-/// without counting a failure against the replica. The address is skipped
-/// from then on, so this happens once per address until it is verified again.
-/// `false` when the peer was not a direct address.
+/// published port may still reach: forget the address and return that
+/// published port, which the retry dials directly instead of selecting again
+/// (selection could hand it another replica's direct address, and a request
+/// could then try several before reaching a published port). No failure is
+/// counted against the replica. The address is skipped from then on, so this
+/// happens once per address until it is verified again. `None` when the peer
+/// was not a direct address.
 fn retry_after_direct_dial_failure(
     direct: &mut Option<temps_routes::direct_dial::DirectDialUsed>,
     failed: &mut Vec<String>,
     address: &impl std::fmt::Display,
-) -> bool {
-    let Some(direct) = direct.take() else {
-        return false;
-    };
+) -> Option<std::net::SocketAddr> {
+    let direct = direct.take()?;
     direct.connect_failed();
     failed.push(address.to_string());
-    true
+    Some(direct.published())
 }
 
 /// Serve requests a client pipelines on one HTTP/1.1 connection in order (RFC 9112
@@ -498,6 +499,9 @@ pub struct ProxyContext {
     /// address: a failed connect to it falls back to the published port
     /// without counting against the replica.
     pub direct_dial: Option<temps_routes::direct_dial::DirectDialUsed>,
+    /// After a failed direct connect: the same replica's published port, which
+    /// the retry dials without selecting a backend again.
+    pub direct_fallback: Option<std::net::SocketAddr>,
     /// Time upstream took to accept the request body (upload diagnostics, Pingora 0.8.0)
     pub upstream_write_pending_time_ms: Option<i32>,
     /// When `upstream_peer` started resolving/connecting the upstream. Basis
@@ -3947,6 +3951,7 @@ impl ProxyHttp for LoadBalancer {
             failed_upstreams: Vec::new(),
             dead_peer_replayed: false,
             direct_dial: None,
+            direct_fallback: None,
             upstream_write_pending_time_ms: None,
             upstream_start_time: None,
             upstream_response_time_ms: None,
@@ -4684,7 +4689,17 @@ impl ProxyHttp for LoadBalancer {
                 .as_ref()
                 .and_then(|route| route.target.as_ref())
         };
-        let selection = if let Some(ingress_address) = public_surface_address {
+        let selection = if let Some(published) = ctx.direct_fallback.take() {
+            // The retry after a failed connect to a container's Docker network
+            // address: the same replica, through its published port.
+            PeerSelection {
+                in_flight: ctx.replica_in_flight.take(),
+                peer: Box::new(HttpPeer::new(published.to_string(), false, String::new())),
+                container_id: None,
+                container_name: None,
+                direct: None,
+            }
+        } else if let Some(ingress_address) = public_surface_address {
             PeerSelection {
                 in_flight: None,
                 peer: Box::new(HttpPeer::new(ingress_address, false, String::new())),
@@ -4905,12 +4920,13 @@ impl ProxyHttp for LoadBalancer {
         ctx: &mut Self::CTX,
         mut e: Box<Error>,
     ) -> Box<Error> {
-        if retry_after_direct_dial_failure(
+        if let Some(published) = retry_after_direct_dial_failure(
             &mut ctx.direct_dial,
             &mut ctx.failed_upstreams,
             peer.address(),
         ) {
-            ctx.replica_in_flight.take();
+            // The retry is the same replica: it keeps its in-flight slot.
+            ctx.direct_fallback = Some(published);
             debug!(
                 "Direct connect to container at {} failed, retrying through its published port: {:?}",
                 peer.address(),

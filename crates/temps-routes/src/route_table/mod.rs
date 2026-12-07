@@ -21,7 +21,7 @@
 //! - `*.example.com` does NOT match `sub.api.example.com` ✗
 //! - `*.example.com` does NOT match `example.com` ✗
 
-use crate::direct_dial::{DirectDial, DirectDialRegistry, DirectDialUsed};
+use crate::direct_dial::{DirectBackend, DirectDialRegistry, DirectDialUsed};
 use crate::wildcard_matcher::WildcardMatcher;
 use arc_swap::ArcSwap;
 use parking_lot::RwLock;
@@ -106,6 +106,7 @@ fn build_backend_entry(
             container,
             node_private_address,
             container_port,
+            &address,
             runtime_context,
             direct_dial,
         ),
@@ -126,14 +127,16 @@ fn build_backend_entry(
 /// port, which the proxy can also reach on the container's Docker network.
 /// `None` for a container on another node (reached over the node's private
 /// address) and in Docker mode, where `address` already names the container
-/// on a shared network.
+/// on a shared network. `published` is the backend's published-port address,
+/// which a request whose direct connect fails retries on.
 fn direct_dial_slot(
     container: &temps_entities::deployment_containers::Model,
     node_private_address: Option<&str>,
     container_port: i32,
+    published: &str,
     runtime_context: &RuntimeContext,
     direct_dial: Option<&DirectDialRegistry>,
-) -> Option<Arc<DirectDial>> {
+) -> Option<DirectBackend> {
     let registry = direct_dial?;
     if container.node_id.is_some()
         || node_private_address.is_some()
@@ -144,7 +147,11 @@ fn direct_dial_slot(
         return None;
     }
     let port = u16::try_from(container_port).ok().filter(|p| *p != 0)?;
-    Some(registry.slot(&container.container_id, port))
+    let published = published.parse().ok()?;
+    Some(DirectBackend {
+        slot: registry.slot(&container.container_id, port),
+        published,
+    })
 }
 
 /// Build the route backend for an explicitly published Compose mapping.
@@ -249,6 +256,7 @@ fn build_public_compose_backend_entry(
             container,
             node_private_address,
             recorded_container_port,
+            &address,
             runtime_context,
             direct_dial,
         ),
@@ -529,7 +537,7 @@ pub struct BackendEntry {
     /// For a container on this host reached through a published port: its
     /// address on its Docker network, once verified. Requests dial it instead
     /// of `address` while it holds one (see [`crate::direct_dial`]).
-    pub direct: Option<Arc<DirectDial>>,
+    pub direct: Option<DirectBackend>,
     /// Compose service and container port, independent of the published dial port.
     pub compose_service: Option<(String, i32)>,
     pub node_id: Option<i32>,
@@ -612,7 +620,7 @@ impl BackendType {
                 let direct = entry
                     .direct
                     .as_ref()
-                    .and_then(|slot| DirectDialUsed::pick(slot, avoid));
+                    .and_then(|backend| DirectDialUsed::pick(backend, avoid));
                 let (address, refused) = match (&entry.pinned, &direct) {
                     (_, Some(direct)) => (direct.address().to_string(), None),
                     (None, None) => (entry.address.clone(), None),
@@ -3239,7 +3247,7 @@ mod backend_avoiding_tests {
         assert_ne!(first, second);
     }
 
-    fn one_replica_with_direct_dial(slot: Arc<DirectDial>) -> BackendType {
+    fn one_replica_with_direct_dial(slot: Arc<crate::direct_dial::DirectDial>) -> BackendType {
         BackendType::Upstream {
             backends: vec![BackendEntry {
                 compose_service: None,
@@ -3248,7 +3256,10 @@ mod backend_avoiding_tests {
                 tier: 0,
                 capacity: None,
                 check_health: false,
-                direct: Some(slot),
+                direct: Some(DirectBackend {
+                    slot,
+                    published: "127.0.0.1:32768".parse().unwrap(),
+                }),
                 pinned: None,
                 address: "127.0.0.1:32768".to_string(),
                 container_id: Some("aaaaaaaaaaaa".to_string()),
@@ -3260,7 +3271,7 @@ mod backend_avoiding_tests {
 
     #[test]
     fn a_verified_direct_address_is_dialled_instead_of_the_published_port() {
-        let slot = Arc::new(DirectDial::default());
+        let slot = Arc::new(crate::direct_dial::DirectDial::default());
         let backend = one_replica_with_direct_dial(slot.clone());
 
         let selection = backend.get_backend().unwrap();
@@ -3277,7 +3288,7 @@ mod backend_avoiding_tests {
 
     #[test]
     fn a_failed_direct_address_falls_back_to_the_same_replicas_published_port() {
-        let slot = Arc::new(DirectDial::default());
+        let slot = Arc::new(crate::direct_dial::DirectDial::default());
         slot.set("172.17.0.2:3000".parse().unwrap());
         let backend = one_replica_with_direct_dial(slot.clone());
 
@@ -4986,8 +4997,12 @@ mod tests {
             entry.address, "127.0.0.1:10001",
             "the published port stays the fallback"
         );
-        let slot = entry.direct.expect("local container in host mode");
-        assert!(Arc::ptr_eq(&slot, &registry.slot("container-1", 3000)));
+        let direct = entry.direct.expect("local container in host mode");
+        assert!(Arc::ptr_eq(
+            &direct.slot,
+            &registry.slot("container-1", 3000)
+        ));
+        assert_eq!(direct.published.to_string(), "127.0.0.1:10001");
 
         // Without a registry (direct dialing not set up) nothing changes.
         assert!(build_backend_entry(&container, None, &host, None)
@@ -5019,8 +5034,11 @@ mod tests {
             Some(&registry),
         )
         .unwrap();
-        let slot = entry.direct.expect("public Compose service on this host");
-        assert!(Arc::ptr_eq(&slot, &registry.slot("container-2", 8080)));
+        let direct = entry.direct.expect("public Compose service on this host");
+        assert!(Arc::ptr_eq(
+            &direct.slot,
+            &registry.slot("container-2", 8080)
+        ));
     }
 
     #[test]

@@ -19,13 +19,19 @@
 //! (Docker Desktop, a firewalled bridge) keeps working exactly as before.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Bit marking a [`DirectDial`] slot as holding an address.
 const PRESENT: u64 = 1 << 48;
+/// The address part of a slot's value: `PRESENT | ipv4 << 16 | port`.
+const ADDRESS_MASK: u64 = (1 << 49) - 1;
+/// The generation, in the bits above the address, counts the times a slot
+/// was cleared, so a probe that started before a clear cannot publish its
+/// result after it.
+const GENERATION_SHIFT: u32 = 49;
 
 /// Docker accepts any unique prefix of a container ID; the route table and
 /// Docker's events may carry the full ID or its short form. Slots are keyed on
@@ -40,15 +46,16 @@ pub fn short_container_id(id: &str) -> &str {
 /// One container port's verified address on its Docker network.
 #[derive(Debug)]
 pub struct DirectDial {
-    /// `PRESENT | ipv4 << 16 | port`, or 0 when no address is verified.
-    address: AtomicU64,
+    /// The generation in the high bits; below them `PRESENT | ipv4 << 16 |
+    /// port`, or no address bits when nothing is verified.
+    value: AtomicU64,
     created: Instant,
 }
 
 impl Default for DirectDial {
     fn default() -> Self {
         Self {
-            address: AtomicU64::new(0),
+            value: AtomicU64::new(0),
             created: Instant::now(),
         }
     }
@@ -58,34 +65,92 @@ fn encode(address: SocketAddrV4) -> u64 {
     PRESENT | (u64::from(u32::from(*address.ip())) << 16) | u64::from(address.port())
 }
 
+/// `value` cleared, one generation later.
+fn cleared(value: u64) -> u64 {
+    ((value >> GENERATION_SHIFT).wrapping_add(1)) << GENERATION_SHIFT
+}
+
+/// A slot's state when a probe started: [`DirectDial::set_if_unchanged`]
+/// publishes the probe's result only if the slot was not cleared since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectDialVersion(u64);
+
+impl DirectDialVersion {
+    /// The address the slot held in this version.
+    pub fn address(self) -> Option<SocketAddrV4> {
+        decode(self.0)
+    }
+}
+
+fn decode(value: u64) -> Option<SocketAddrV4> {
+    let value = value & ADDRESS_MASK;
+    if value & PRESENT == 0 {
+        return None;
+    }
+    // Truncation is the decoding: bits 16..48 are the address, 0..16 the port.
+    let ip = Ipv4Addr::from((value >> 16) as u32);
+    Some(SocketAddrV4::new(ip, value as u16))
+}
+
 impl DirectDial {
     /// The verified address, if any. One atomic load.
     pub fn get(&self) -> Option<SocketAddrV4> {
-        let value = self.address.load(Ordering::Acquire);
-        if value & PRESENT == 0 {
-            return None;
-        }
-        // Truncation is the decoding: bits 16..48 are the address, 0..16 the port.
-        let ip = Ipv4Addr::from((value >> 16) as u32);
-        Some(SocketAddrV4::new(ip, value as u16))
+        decode(self.value.load(Ordering::Acquire))
     }
 
-    /// Record an address the caller has connected to.
+    /// The slot's state now, taken before looking an address up.
+    pub fn version(&self) -> DirectDialVersion {
+        DirectDialVersion(self.value.load(Ordering::Acquire))
+    }
+
+    /// Clear the slot unless it changed since `seen`, and return the version
+    /// to publish against afterwards; `None` when it changed (it was cleared,
+    /// or Docker reported something the caller has not seen).
+    pub fn clear_if_unchanged(&self, seen: DirectDialVersion) -> Option<DirectDialVersion> {
+        let next = cleared(seen.0);
+        self.value
+            .compare_exchange(seen.0, next, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| DirectDialVersion(next))
+    }
+
+    /// Record an address the caller connected to, unless the slot changed
+    /// since `seen` (Docker reported the container stopped or moved, or a
+    /// request failed on it). Returns whether it was recorded.
+    pub fn set_if_unchanged(&self, seen: DirectDialVersion, address: SocketAddrV4) -> bool {
+        let next = (seen.0 & !ADDRESS_MASK) | encode(address);
+        self.value
+            .compare_exchange(seen.0, next, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Record an address the caller connected to.
     pub fn set(&self, address: SocketAddrV4) {
-        self.address.store(encode(address), Ordering::Release);
+        let _ = self
+            .value
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                Some((value & !ADDRESS_MASK) | encode(address))
+            });
     }
 
-    /// Stop dialling directly until the address is verified again.
+    /// Stop dialling directly until the address is verified again. Also
+    /// invalidates every probe started before now.
     pub fn clear(&self) {
-        self.address.store(0, Ordering::Release);
+        let _ = self
+            .value
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                Some(cleared(value))
+            });
     }
 
     /// Clear the slot if it still holds `address`: a connect to it failed. An
     /// address the watcher verified since is kept.
     pub fn forget(&self, address: SocketAddrV4) {
-        let _ =
-            self.address
-                .compare_exchange(encode(address), 0, Ordering::AcqRel, Ordering::Relaxed);
+        let _ = self
+            .value
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                (value & ADDRESS_MASK == encode(address)).then(|| cleared(value))
+            });
     }
 
     /// How long ago the route table first asked for this slot.
@@ -94,28 +159,44 @@ impl DirectDial {
     }
 }
 
-/// The direct address a request was sent to, and the slot it came from.
+/// A backend's direct-dial slot, with the published port the backend is
+/// otherwise reached on: a request whose direct connect fails retries there.
+#[derive(Debug, Clone)]
+pub struct DirectBackend {
+    pub slot: Arc<DirectDial>,
+    pub published: SocketAddr,
+}
+
+/// The direct address a request was sent to, the slot it came from, and the
+/// same replica's published port to retry on.
 #[derive(Debug, Clone)]
 pub struct DirectDialUsed {
     slot: Arc<DirectDial>,
     address: SocketAddrV4,
+    published: SocketAddr,
 }
 
 impl DirectDialUsed {
     /// The slot's address, unless the request already failed to connect to it.
-    pub fn pick(slot: &Arc<DirectDial>, avoid: &[String]) -> Option<Self> {
-        let address = slot.get()?;
+    pub fn pick(backend: &DirectBackend, avoid: &[String]) -> Option<Self> {
+        let address = backend.slot.get()?;
         if !avoid.is_empty() && avoid.iter().any(|a| a.parse() == Ok(address)) {
             return None;
         }
         Some(Self {
-            slot: slot.clone(),
+            slot: backend.slot.clone(),
             address,
+            published: backend.published,
         })
     }
 
     pub fn address(&self) -> SocketAddrV4 {
         self.address
+    }
+
+    /// The same replica's published port.
+    pub fn published(&self) -> SocketAddr {
+        self.published
     }
 
     /// A connect to the address failed: stop using it until the watcher
@@ -132,6 +213,10 @@ pub struct WantedDirectDial {
     pub container_id: String,
     pub container_port: u16,
     pub slot: Arc<DirectDial>,
+    /// The slot's state when [`DirectDialRegistry::wanted`] listed it, before
+    /// the watcher looked the container up: what it verifies is published
+    /// only if nothing cleared the slot since.
+    pub version: DirectDialVersion,
 }
 
 /// Every [`DirectDial`] slot on this host, keyed by short container ID and
@@ -175,6 +260,7 @@ impl DirectDialRegistry {
             .map(|((container_id, container_port), slot)| WantedDirectDial {
                 container_id: container_id.clone(),
                 container_port: *container_port,
+                version: slot.version(),
                 slot: slot.clone(),
             })
             .collect()
@@ -308,15 +394,51 @@ mod tests {
     #[test]
     fn pick_skips_an_address_the_request_already_failed_on() {
         let slot = Arc::new(DirectDial::default());
-        assert!(DirectDialUsed::pick(&slot, &[]).is_none());
+        let backend = DirectBackend {
+            slot: slot.clone(),
+            published: "127.0.0.1:32768".parse().unwrap(),
+        };
+        assert!(DirectDialUsed::pick(&backend, &[]).is_none());
         slot.set(addr("172.17.0.2:3000"));
-        let used = DirectDialUsed::pick(&slot, &["127.0.0.1:32768".to_string()])
+        let used = DirectDialUsed::pick(&backend, &["127.0.0.1:32768".to_string()])
             .expect("an untried address is used");
         assert_eq!(used.address(), addr("172.17.0.2:3000"));
-        assert!(DirectDialUsed::pick(&slot, &["172.17.0.2:3000".to_string()]).is_none());
+        assert_eq!(used.published(), backend.published);
+        assert!(DirectDialUsed::pick(&backend, &["172.17.0.2:3000".to_string()]).is_none());
 
         used.connect_failed();
         assert_eq!(slot.get(), None);
+    }
+
+    #[test]
+    fn a_probe_started_before_a_clear_cannot_publish_its_result() {
+        let slot = DirectDial::default();
+        let seen = slot.version();
+        // Docker reports the container stopped while the probe runs.
+        slot.clear();
+        assert!(!slot.set_if_unchanged(seen, addr("172.17.0.2:3000")));
+        assert_eq!(slot.get(), None);
+
+        // A probe started after the clear publishes.
+        let seen = slot.version();
+        assert!(slot.set_if_unchanged(seen, addr("172.17.0.2:3000")));
+        assert_eq!(slot.get(), Some(addr("172.17.0.2:3000")));
+
+        // A failed request forgetting the address invalidates it too.
+        let seen = slot.version();
+        slot.forget(addr("172.17.0.2:3000"));
+        assert!(!slot.set_if_unchanged(seen, addr("172.17.0.2:3000")));
+    }
+
+    #[test]
+    fn the_generation_wraps_without_touching_the_address() {
+        let slot = DirectDial::default();
+        for _ in 0..(1u32 << 15) + 3 {
+            slot.clear();
+        }
+        let seen = slot.version();
+        assert!(slot.set_if_unchanged(seen, addr("255.255.255.255:65535")));
+        assert_eq!(slot.get(), Some(addr("255.255.255.255:65535")));
     }
 
     #[tokio::test]

@@ -3238,3 +3238,61 @@ async fn the_per_request_access_line_is_logged_at_debug_not_info() {
     );
     assert!(levels.contains(&tracing::Level::DEBUG), "got {levels:?}");
 }
+
+/// A connect to a container's verified Docker network address fails: the
+/// retry goes to the same replica's published port, keeping its in-flight
+/// slot, instead of selecting a backend again (which could hand it another
+/// replica's direct address).
+#[tokio::test]
+async fn a_failed_direct_connect_retries_the_same_replicas_published_port() {
+    use temps_routes::direct_dial::{DirectBackend, DirectDial, DirectDialUsed};
+
+    let fixture = fixture();
+    let (mut client, server) = tokio::io::duplex(4096);
+    client
+        .write_all(format!("GET / HTTP/1.1\r\nHost: {HOST}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut session = Session::new_h1(Box::new(server) as pingora_core::protocols::Stream);
+    assert!(session.read_request().await.unwrap());
+    let mut ctx = fixture.lb.new_ctx();
+
+    let slot = Arc::new(DirectDial::default());
+    slot.set("172.17.0.2:3000".parse().unwrap());
+    let backend = DirectBackend {
+        slot: slot.clone(),
+        published: "127.0.0.1:32768".parse().unwrap(),
+    };
+    ctx.direct_dial = DirectDialUsed::pick(&backend, &[]);
+    let state = Arc::new(temps_routes::replica_policy::ReplicaState::default());
+    ctx.replica_in_flight = Some(temps_routes::replica_policy::InFlightGuard::acquire(
+        state.clone(),
+    ));
+
+    let peer =
+        pingora_core::upstreams::peer::HttpPeer::new("172.17.0.2:3000", false, String::new());
+    let error = pingora_core::Error::new(pingora_core::ErrorType::ConnectRefused);
+    let error = fixture
+        .lb
+        .fail_to_connect(&mut session, &peer, &mut ctx, error);
+    assert!(error.retry(), "a failed direct connect is retried");
+    assert_eq!(slot.get(), None, "the direct address is forgotten");
+    assert_eq!(
+        state.in_flight.load(Ordering::Relaxed),
+        1,
+        "the retry keeps the replica's in-flight slot"
+    );
+
+    let retry = fixture
+        .lb
+        .upstream_peer(&mut session, &mut ctx)
+        .await
+        .unwrap();
+    assert_eq!(
+        pingora_core::upstreams::peer::Peer::address(retry.as_ref()).to_string(),
+        "127.0.0.1:32768"
+    );
+    assert!(ctx.direct_dial.is_none());
+    assert!(ctx.direct_fallback.is_none());
+    assert_eq!(state.in_flight.load(Ordering::Relaxed), 1);
+}
