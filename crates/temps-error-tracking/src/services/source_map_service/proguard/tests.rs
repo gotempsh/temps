@@ -152,6 +152,34 @@ fn a_missing_mapping_is_said_on_the_frames_it_would_have_mapped() {
 
 /// A note names every mapping it waits for; one of them arriving takes
 /// only that one out, and the frame keeps waiting for the other.
+/// The note names one missing mapping, or several, in plain English.
+#[test]
+fn the_missing_mapping_note_reads_right_for_one_mapping_or_several() {
+    let uuid = |text: &str| parse_uuid(text).expect("uuid");
+    let detail = |missing: &[uuid::Uuid]| {
+        missing_note(missing)["detail"]
+            .as_str()
+            .expect("detail")
+            .to_string()
+    };
+    assert!(detail(&[uuid(BUILD_UUID)]).starts_with(&format!(
+        "No ProGuard mapping with UUID {BUILD_UUID} was uploaded for this project."
+    )));
+    assert!(
+        detail(&[uuid(BUILD_UUID), uuid(FEATURE_UUID)]).starts_with(&format!(
+            "No ProGuard mappings with UUIDs {BUILD_UUID} and {FEATURE_UUID} were uploaded"
+        ))
+    );
+    assert!(
+        detail(&[uuid(BUILD_UUID), uuid(FEATURE_UUID), uuid(UNRELATED_UUID)]).starts_with(
+            &format!(
+                "No ProGuard mappings with UUIDs {BUILD_UUID}, {FEATURE_UUID} and \
+                 {UNRELATED_UUID} were uploaded"
+            )
+        )
+    );
+}
+
 #[test]
 fn a_note_waiting_for_two_mappings_keeps_the_one_still_missing() {
     let build = parse_uuid(BUILD_UUID).expect("uuid");
@@ -545,6 +573,120 @@ mod database {
             .await
             .expect("group");
         assert_eq!(again.title, "PaymentFailed: Card declined");
+    }
+
+    /// An obfuscated crash naming the mappings `uuids`, grouped under
+    /// `grouping_key`.
+    fn obfuscated_crash(
+        project_id: i32,
+        uuids: &[&str],
+        grouping_key: &str,
+    ) -> CreateErrorEventData {
+        let mut raw = obfuscated_event();
+        raw["debug_meta"]["images"] = Value::Array(
+            uuids
+                .iter()
+                .map(|uuid| json!({"type": "proguard", "uuid": uuid}))
+                .collect(),
+        );
+        let stack = raw["exception"]["values"][0]["stacktrace"].clone();
+        CreateErrorEventData {
+            project_id,
+            source: Some("sentry".into()),
+            raw_sentry_event: Some(raw),
+            exception_type: Some("c".into()),
+            exception_value: Some("Card declined".into()),
+            stack_trace: Some(stack.clone()),
+            exceptions: vec![ExceptionData {
+                exception_type: "c".into(),
+                exception_value: Some("Card declined".into()),
+                stack_trace: Some(stack),
+                mechanism: None,
+                module: Some("a".into()),
+                thread_id: None,
+            }],
+            grouping_key: Some(grouping_key.into()),
+            ..Default::default()
+        }
+    }
+
+    /// Uploading a mapping renames the stored groups waiting for it, so the
+    /// issue list shows the real type before anyone opens an issue. A group
+    /// renamed since, or one waiting for another build's mapping, keeps its
+    /// name.
+    #[tokio::test]
+    async fn uploading_a_mapping_renames_the_groups_waiting_for_it() {
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Skipping ProGuard upload rename test: {error}");
+                return;
+            }
+            Err(error) => panic!("ProGuard upload rename test setup failed: {error}"),
+        };
+        let db = test_db.connection_arc();
+        let project = project(db.as_ref()).await;
+        let maps = Arc::new(SourceMapService::new(db.clone()));
+        let tracking = ErrorTrackingService::new(db.clone());
+        tracking.set_source_map_service(maps.clone());
+
+        let waiting = tracking
+            .process_error_event(obfuscated_crash(project, &[BUILD_UUID], "waiting"))
+            .await
+            .expect("ingest");
+        let renamed_since = tracking
+            .process_error_event(obfuscated_crash(project, &[BUILD_UUID], "renamed-since"))
+            .await
+            .expect("ingest");
+        assert!(tracking
+            .crud
+            .adopt_deobfuscated_type(project, renamed_since, "c", "Other")
+            .await
+            .expect("rename"));
+        let other_build = tracking
+            .process_error_event(obfuscated_crash(project, &[UNRELATED_UUID], "other-build"))
+            .await
+            .expect("ingest");
+
+        maps.store_proguard_mapping(
+            project,
+            Some(parse_uuid(BUILD_UUID).expect("uuid")),
+            "mapping.txt",
+            MAPPING.as_bytes().to_vec(),
+        )
+        .await
+        .expect("store")
+        .expect("a mapping");
+
+        // The stored rows, as the list reads them: no group was opened.
+        async fn stored(
+            tracking: &ErrorTrackingService,
+            group: i32,
+            project: i32,
+        ) -> (String, String) {
+            let group = tracking
+                .crud
+                .get_error_group(group, project)
+                .await
+                .expect("group");
+            (group.error_type, group.title)
+        }
+        assert_eq!(
+            stored(&tracking, waiting, project).await,
+            (
+                "PaymentFailed".into(),
+                "PaymentFailed: Card declined".into()
+            )
+        );
+        assert_eq!(
+            stored(&tracking, renamed_since, project).await,
+            ("Other".into(), "Other: Card declined".into())
+        );
+        assert_eq!(
+            stored(&tracking, other_build, project).await,
+            ("c".into(), "c: Card declined".into())
+        );
     }
 
     /// The frames of an event naming two mappings, with only the app's

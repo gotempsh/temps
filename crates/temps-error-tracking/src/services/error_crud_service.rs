@@ -954,31 +954,7 @@ impl ErrorCRUDService {
         from: &str,
         to: &str,
     ) -> Result<bool, ErrorTrackingError> {
-        if from == to || to.trim().is_empty() {
-            return Ok(false);
-        }
-        let changed = self
-            .db
-            .execute(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                "UPDATE error_groups SET error_type = $4, updated_at = NOW(), \
-                   title = CASE WHEN left(title, char_length($3)) = $3 \
-                     THEN $4 || substr(title, char_length($3) + 1) ELSE title END \
-                 WHERE id = $1 AND project_id = $2 AND error_type = $3",
-                [group_id.into(), project_id.into(), from.into(), to.into()],
-            ))
-            .await?
-            .rows_affected();
-        if changed > 0 {
-            tracing::info!(
-                project_id,
-                group_id,
-                from,
-                to,
-                "Error group renamed after its ProGuard mapping was uploaded"
-            );
-        }
-        Ok(changed > 0)
+        Ok(rename_deobfuscated_group(self.db.as_ref(), project_id, group_id, from, to).await?)
     }
 
     /// The newest event of `project_id` stored in the last
@@ -1100,6 +1076,43 @@ pub(crate) fn canonical_group_status(status: &str) -> Result<&'static str, Error
                 ERROR_GROUP_STATUSES.join(", ")
             ))
         })
+}
+
+/// Give group `group_id` the exception type `to` that a ProGuard mapping
+/// revealed for `from`, and the title that goes with it (`Type: message`).
+/// Only a group still named `from` changes, so a group renamed since, or
+/// one that took another type, is left alone. True when the group changed.
+pub(crate) async fn rename_deobfuscated_group<C: ConnectionTrait>(
+    db: &C,
+    project_id: i32,
+    group_id: i32,
+    from: &str,
+    to: &str,
+) -> Result<bool, sea_orm::DbErr> {
+    if from == to || to.trim().is_empty() {
+        return Ok(false);
+    }
+    let changed = db
+        .execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE error_groups SET error_type = $4, updated_at = NOW(), \
+               title = CASE WHEN left(title, char_length($3)) = $3 \
+                 THEN $4 || substr(title, char_length($3) + 1) ELSE title END \
+             WHERE id = $1 AND project_id = $2 AND error_type = $3",
+            [group_id.into(), project_id.into(), from.into(), to.into()],
+        ))
+        .await?
+        .rows_affected();
+    if changed > 0 {
+        tracing::info!(
+            project_id,
+            group_id,
+            from,
+            to,
+            "Error group renamed after its ProGuard mapping was uploaded"
+        );
+    }
+    Ok(changed > 0)
 }
 
 #[cfg(test)]

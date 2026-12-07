@@ -16,6 +16,7 @@
 //! worker loads mappings at a time.
 
 pub mod mapping;
+mod rename;
 mod stored;
 
 pub use stored::{ProguardMappingError, StoredMapping, StoredMappingPage};
@@ -294,6 +295,9 @@ impl SourceMapService {
             .insert((project_id, uuid), Arc::new(parsed))
             .await;
         tracing::info!(project_id, %uuid, size, "Stored a ProGuard mapping");
+        // The issue list shows the deobfuscated titles without anyone
+        // opening each issue first.
+        self.rename_groups_waiting_for(project_id, uuid).await;
         Ok(Ok(DifInfo {
             id: id.to_string(),
             uuid: uuid.to_string(),
@@ -669,15 +673,22 @@ fn missing_note(missing: &[uuid::Uuid]) -> Value {
         .map(|uuid| format!("proguard:{uuid}"))
         .collect::<Vec<_>>()
         .join(", ");
+    let uuids: Vec<String> = missing.iter().map(uuid::Uuid::to_string).collect();
+    let (what, were) = match uuids.as_slice() {
+        [one] => (format!("No ProGuard mapping with UUID {one}"), "was"),
+        [rest @ .., last] => (
+            format!(
+                "No ProGuard mappings with UUIDs {} and {last}",
+                rest.join(", ")
+            ),
+            "were",
+        ),
+        [] => ("No ProGuard mapping".to_string(), "was"),
+    };
     let detail = format!(
-        "No ProGuard mapping with UUID {} was uploaded for this project. Upload the build's \
-         mapping.txt with `sentry-cli upload-proguard` or the Android Gradle plugin, using a \
-         project deployment token.",
-        missing
-            .iter()
-            .map(uuid::Uuid::to_string)
-            .collect::<Vec<_>>()
-            .join(", ")
+        "{what} {were} uploaded for this project. Upload the build's mapping.txt with \
+         `sentry-cli upload-proguard` or the Android Gradle plugin, using a project \
+         deployment token."
     );
     serde_json::json!({
         "reason": MISSING_MAPPING,
