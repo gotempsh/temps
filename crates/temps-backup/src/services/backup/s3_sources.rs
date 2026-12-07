@@ -1070,8 +1070,9 @@ fn service_reach_report(
     parts.push(format!("{}.", probe.summary));
     match reach {
         temps_providers::ContainerS3Endpoint::Overlay { .. } => parts.push(format!(
-            "The managed store runs on another host, so this service's backups use its \
-             internal name, {service_endpoint}."
+            "This service's backups reach the managed store by its internal name, \
+             {service_endpoint}: a container cannot connect to a worker's address at the \
+             store's published port."
         )),
         temps_providers::ContainerS3Endpoint::OverlayUnavailable { reason } => {
             parts.push(format!("The configured endpoint is used because {reason}"))
