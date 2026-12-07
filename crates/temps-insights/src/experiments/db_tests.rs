@@ -1155,6 +1155,12 @@ struct StopDuringRaise {
     service: std::sync::OnceLock<Arc<ExperimentService>>,
     experiment: std::sync::atomic::AtomicI32,
     stop_result: std::sync::Mutex<Option<Result<(), String>>>,
+    /// When set to an experiment id, the next update records that
+    /// experiment's committed status and rate to restore, read on another
+    /// connection: what a crash at that moment would leave.
+    observe: std::sync::atomic::AtomicI32,
+    db: Arc<DatabaseConnection>,
+    observed: std::sync::Mutex<Option<(String, Option<f64>)>>,
 }
 
 #[async_trait]
@@ -1174,6 +1180,16 @@ impl super::flags::ExperimentFlags for StopDuringRaise {
         key: &str,
         request: temps_flags::services::flag_service::UpdateFlag,
     ) -> Result<(), temps_flags::FlagError> {
+        let watched = self.observe.swap(0, std::sync::atomic::Ordering::SeqCst);
+        if watched != 0 {
+            let row =
+                <temps_entities::experiments::Entity as sea_orm::EntityTrait>::find_by_id(watched)
+                    .one(self.db.as_ref())
+                    .await
+                    .expect("read experiment")
+                    .expect("experiment");
+            *self.observed.lock().unwrap() = Some((row.status, row.previous_exposure_sample_rate));
+        }
         let id = self.experiment.swap(0, std::sync::atomic::Ordering::SeqCst);
         if id != 0 {
             if let Some(service) = self.service.get() {
@@ -1241,6 +1257,9 @@ async fn a_stop_during_a_start_never_leaves_a_stopped_experiment_with_a_raised_r
         service: std::sync::OnceLock::new(),
         experiment: std::sync::atomic::AtomicI32::new(0),
         stop_result: std::sync::Mutex::new(None),
+        observe: std::sync::atomic::AtomicI32::new(0),
+        db: db.clone(),
+        observed: std::sync::Mutex::new(None),
     });
     let (project_id, id, service, _) =
         running_experiment(&db, "stop-mid-start", flags.clone()).await;
@@ -1297,4 +1316,85 @@ async fn a_stop_during_a_start_never_leaves_a_stopped_experiment_with_a_raised_r
             "a {status:?} experiment left its flag at the raised rate (stop: {stop:?})"
         );
     }
+}
+
+#[tokio::test]
+async fn the_rate_to_restore_is_committed_before_the_flag_changes() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db: Arc<DatabaseConnection> = test_db.connection_arc();
+    let real = Arc::new(FlagService::new(db.clone()));
+    let flags = Arc::new(StopDuringRaise {
+        inner: real.clone(),
+        service: std::sync::OnceLock::new(),
+        experiment: std::sync::atomic::AtomicI32::new(0),
+        stop_result: std::sync::Mutex::new(None),
+        observe: std::sync::atomic::AtomicI32::new(0),
+        db: db.clone(),
+        observed: std::sync::Mutex::new(None),
+    });
+    let (project_id, id, service, _) =
+        running_experiment(&db, "start-crash-safe", flags.clone()).await;
+    db.execute(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "UPDATE experiments SET status = 'draft', started_at = NULL, ends_at = NULL, \
+         previous_exposure_sample_rate = NULL WHERE id = $1",
+        [id.into()],
+    ))
+    .await
+    .expect("draft");
+    super::flags::ExperimentFlags::update(
+        real.as_ref(),
+        project_id,
+        "checkout-button",
+        temps_flags::services::flag_service::UpdateFlag {
+            exposure_sample_rate: Some(0.1),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("rate back");
+    flags.observe.store(id, std::sync::atomic::Ordering::SeqCst);
+
+    service
+        .start(project_id, id, Utc::now())
+        .await
+        .expect("start");
+    // Had the process died as the rate was raised, a stop would still find
+    // the experiment running and know which rate to restore.
+    assert_eq!(
+        flags.observed.lock().unwrap().clone(),
+        Some(("running".to_string(), Some(0.1)))
+    );
+}
+
+#[tokio::test]
+async fn an_experiment_starts_on_a_one_connection_pool() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let options = sea_orm::ConnectOptions::new(test_db.database_url.clone())
+        .max_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .to_owned();
+    let pool: Arc<DatabaseConnection> =
+        Arc::new(sea_orm::Database::connect(options).await.expect("pool"));
+    let flags = Arc::new(FlagService::new(pool.clone()));
+    // Creates a draft and starts it, raising the flag's rate from 0.1 to 0.5.
+    let (project_id, id, service, _) =
+        running_experiment(&pool, "one-connection", flags.clone()).await;
+    assert_eq!(
+        service.get(project_id, id).await.unwrap().status,
+        ExperimentStatus::Running
+    );
+    assert_eq!(
+        flags
+            .get(project_id, "checkout-button")
+            .await
+            .unwrap()
+            .flag
+            .exposure_sample_rate,
+        0.5
+    );
 }

@@ -16,7 +16,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Duration, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
 };
 use temps_analytics_funnels::goals::{AnalyticsGoalError, AnalyticsGoalService};
 use temps_entities::{experiments, feature_flags, funnels};
@@ -578,14 +578,10 @@ impl ExperimentService {
         let previous = flag.exposure_sample_rate;
         let raised = previous.max(model.exposure_sample_rate);
         let ends_at = now + Duration::days(model.planned_days as i64);
-        // The draft becomes `running` in a transaction that holds its row
-        // until the flag's rate is raised: a concurrent stop sees a draft it
-        // cannot stop until then, so it never restores the rate before the
-        // raise lands, and a failed raise rolls the start back whole.
-        let txn = self.db.begin().await.map_err(InsightsError::db(
-            project_id,
-            format!("begin starting experiment {experiment_id}"),
-        ))?;
+        // `running` is committed first, with the rate a stop restores, and
+        // only then is the flag's rate raised: no connection is held while
+        // the flag service takes its own, and a crash after this commit
+        // leaves a running experiment whose stop restores the right rate.
         let mut b = Binds::default();
         let sql = format!(
             "UPDATE experiments SET status = 'running', started_at = {now}, ends_at = {ends}, \
@@ -598,7 +594,8 @@ impl ExperimentService {
             id = b.push(experiment_id),
             p = b.push(project_id),
         );
-        let result = txn
+        let result = self
+            .db
             .execute(statement(sql, b))
             .await
             .map_err(|e| match e.sql_err() {
@@ -617,8 +614,8 @@ impl ExperimentService {
             });
         }
         if raised != previous {
-            // A failure drops the transaction, which leaves the draft as it was.
-            self.flags
+            let raise = self
+                .flags
                 .update(
                     project_id,
                     &flag_key,
@@ -627,14 +624,37 @@ impl ExperimentService {
                         ..Default::default()
                     },
                 )
+                .await;
+            if let Err(e) = raise {
+                // Back to a draft, unless a stop has claimed it meanwhile:
+                // that stop finishes it, and the rate was never changed.
+                let mut b = Binds::default();
+                let sql = format!(
+                    "UPDATE experiments SET status = 'draft', started_at = NULL, ends_at = NULL, \
+                         previous_exposure_sample_rate = NULL \
+                     WHERE id = {} AND status = 'running'",
+                    b.push(experiment_id)
+                );
+                if let Err(revert) = self.db.execute(statement(sql, b)).await {
+                    warn!(project_id, experiment_id, error = %revert, "Failed to put a draft back after its flag update failed");
+                }
+                return Err(flag_error(project_id, e));
+            }
+            // A stop that claimed the experiment before the raise landed may
+            // already have restored the rate, which the raise then undid.
+            // A stop claims before it restores, so if the experiment is
+            // still running here, any stop restores after the raise; if it
+            // is not, put the rate back now (restoring twice is harmless).
+            let status = experiments::Entity::find_by_id(experiment_id)
+                .one(self.db.as_ref())
                 .await
-                .map_err(|e| flag_error(project_id, e))?;
-        }
-        if let Err(e) = txn.commit().await {
-            // Still a draft: put the rate back so the flag matches it.
-            if raised != previous {
-                if let Err(restore) = self
-                    .flags
+                .map_err(InsightsError::db(
+                    project_id,
+                    format!("check experiment {experiment_id} after raising its flag's rate"),
+                ))?
+                .map(|m| m.status);
+            if status.as_deref() != Some(ExperimentStatus::Running.as_str()) {
+                self.flags
                     .update(
                         project_id,
                         &flag_key,
@@ -644,14 +664,15 @@ impl ExperimentService {
                         },
                     )
                     .await
-                {
-                    warn!(project_id, experiment_id, flag_key = %flag_key, error = %restore, "Failed to restore a flag's exposure rate after starting its experiment failed");
-                }
+                    .map_err(|e| flag_error(project_id, e))?;
+                return Err(InsightsError::Conflict {
+                    project_id,
+                    message: format!(
+                        "experiment {experiment_id} was stopped while it was being started; \
+                         flag '{flag_key}' is back at exposure rate {previous}"
+                    ),
+                });
             }
-            return Err(InsightsError::db(
-                project_id,
-                format!("commit the start of experiment {experiment_id}"),
-            )(e));
         }
         self.refresh_running().await;
         info!(
