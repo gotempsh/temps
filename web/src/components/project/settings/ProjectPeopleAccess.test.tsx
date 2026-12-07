@@ -65,17 +65,26 @@ function me(
 }
 
 function render(
-  access: MyProjectAccessResponse,
+  access: MyProjectAccessResponse | undefined,
   list: ProjectPeopleResponse,
   { refreshFailed = false }: { refreshFailed?: boolean } = {}
 ) {
   const client = new QueryClient({
-    defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+    // retryOnMount off, so a seeded failure is rendered as a failure.
+    defaultOptions: {
+      queries: { retry: false, retryOnMount: false, staleTime: Infinity },
+    },
   })
-  client.setQueryData(
-    getMyProjectAccessOptions({ path: { project_id: 2 } }).queryKey,
-    access
-  )
+  const meKey = getMyProjectAccessOptions({ path: { project_id: 2 } }).queryKey
+  if (access) {
+    client.setQueryData(meKey, access)
+  } else {
+    // Failed to load: an errored query with no data.
+    client
+      .getQueryCache()
+      .build(client, { queryKey: meKey })
+      .setState({ status: 'error', error: new Error('access down') })
+  }
   const peopleKey = listProjectPeopleOptions({
     path: { project_id: 2 },
     query: { page: 1, page_size: 20 },
@@ -202,4 +211,13 @@ test('the last page that exists after a removal', () => {
   expect(lastPage(20, 20)).toBe(1)
   expect(lastPage(21, 20)).toBe(2)
   expect(lastPage(0, 20)).toBe(1)
+})
+
+test('when your own access fails to load, the card says so and offers Retry, keeping the people', () => {
+  const markup = render(undefined, people)
+  expect(markup).toContain('Could not load your access')
+  expect(markup).toContain('access down')
+  expect(markup).toContain('Your role on this service could not be loaded.')
+  expect(markup).not.toContain('Only owners and admins of this service')
+  expect(markup).toContain('Bo')
 })

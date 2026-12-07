@@ -166,7 +166,9 @@ export function ProjectPeopleAccess({ projectId }: { projectId: number }) {
             ? restricted
               ? 'Share with someone by their email, with a role up to your own.'
               : 'Sharing restricts this service to the people and teams with access. You stay its owner.'
-            : 'Only owners and admins of this service can share it.'}
+            : me.isError && me.data === undefined
+              ? 'Your role on this service could not be loaded.'
+              : 'Only owners and admins of this service can share it.'}
         </CardDescription>
       </CardHeader>
       <CardContent>
@@ -213,6 +215,19 @@ export function ProjectPeopleAccess({ projectId }: { projectId: number }) {
             </form>
           )}
 
+          {me.isError && me.data === undefined && (
+            <Callout tone="error" title="Could not load your access">
+              {getErrorMessage(me.error, 'The access API did not respond.')}{' '}
+              Sharing stays hidden until it loads.{' '}
+              <Button
+                variant="link"
+                className="h-auto p-0"
+                onClick={() => void me.refetch()}
+              >
+                Retry
+              </Button>
+            </Callout>
+          )}
           {people.isError && people.data !== undefined && (
             <Callout tone="error" title="Could not refresh people with access">
               Showing the last loaded list.{' '}
