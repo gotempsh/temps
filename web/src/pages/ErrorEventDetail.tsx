@@ -248,6 +248,7 @@ export function ErrorEventDetail({ project }: { project: ProjectResponse }) {
           showRawData={true}
           showHeader={false}
           projectSlug={project.slug}
+          groupId={Number(errorGroupId)}
         />
       ) : (
         <Card>

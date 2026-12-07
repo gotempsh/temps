@@ -40,7 +40,9 @@ test('frames left obfuscated say why once, with a link that fixes it', () => {
     'No mapping uploaded for proguard 3f1c.'
   )
   const link = view.getByRole('link', { name: 'How to upload it' })
-  expect(link.getAttribute('href')).toBe('/projects/shop/errors/setup')
+  expect(link.getAttribute('href')).toBe(
+    '/projects/shop/errors/source-maps#proguard-mappings'
+  )
   expect(
     view.getAllByLabelText('No ProGuard/R8 mapping for this build')
   ).toHaveLength(2)
@@ -53,4 +55,36 @@ test('a symbolicated stack shows no notice', () => {
     </MemoryRouter>
   )
   expect(view.queryAllByRole('note')).toHaveLength(0)
+})
+
+const UUID = '3f1c2e4d-0a1b-4c2d-8e3f-112233445566'
+
+test('a missing mapping names its UUID, copyable, and links to the upload', () => {
+  const note = {
+    reason: 'missing_proguard_mapping',
+    source_map: `proguard:${UUID}`,
+    detail: `No ProGuard mapping with UUID ${UUID} was uploaded.`,
+    setup_path: 'errors/setup',
+  }
+  const view = render(
+    <MemoryRouter>
+      <StackTrace
+        projectSlug="shop"
+        groupId={7}
+        frames={[
+          { function: 'a', in_app: true, symbolication_error: note },
+          { function: 'Main.run', in_app: true },
+        ]}
+      />
+    </MemoryRouter>
+  )
+  const [note0] = view.getAllByRole('note')
+  expect(note0.textContent).toContain('Some frames still need a mapping')
+  expect(note0.textContent).toContain(UUID)
+  expect(view.getByRole('button', { name: 'Copy mapping UUID' })).toBeTruthy()
+  expect(
+    view.getByRole('link', { name: 'Upload mapping' }).getAttribute('href')
+  ).toBe(
+    `/projects/shop/errors/source-maps?mapping=${UUID}&from=7#proguard-mappings`
+  )
 })

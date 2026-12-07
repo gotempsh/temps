@@ -242,7 +242,7 @@ export const PROJECT_NAV_SECTIONS: ProjectNavSection[] = [
         'Settings',
         [
           {
-            title: 'Source maps',
+            title: 'Source maps and mappings',
             icon: FileCode,
             url: 'errors/source-maps',
           },

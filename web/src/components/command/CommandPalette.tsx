@@ -74,6 +74,7 @@ import {
   BadgeCheck,
   BarChart3,
   Bell,
+  FileCode,
   BellPlus,
   Bot,
   Box,
@@ -1247,6 +1248,20 @@ export const projectNavItems: NavigationItem[] = [
       'repair',
       'incident',
       'confidence',
+    ],
+  },
+  {
+    title: 'Source maps and mappings',
+    url: 'errors/source-maps',
+    icon: FileCode,
+    keywords: [
+      'source maps',
+      'proguard',
+      'r8',
+      'android',
+      'mapping.txt',
+      'deobfuscate',
+      'symbolicate',
     ],
   },
   {

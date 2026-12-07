@@ -575,6 +575,7 @@ export function ErrorGroupDetail({ project }: { project: ProjectResponse }) {
               showRawData={false}
               showHeader={false}
               projectSlug={project.slug}
+              groupId={Number(errorGroupId)}
             />
           ) : latestEvent ? (
             <Card>

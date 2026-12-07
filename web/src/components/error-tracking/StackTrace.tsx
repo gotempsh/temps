@@ -27,8 +27,9 @@ import { useState } from 'react'
 import { Link } from 'react-router'
 import { cn } from '@/lib/utils'
 import type { FrameSymbolicationError } from '@/types/sentry'
+import { CopyButton } from '@/components/ui/copy-button'
 import {
-  setupHref,
+  problemHref,
   symbolicationProblems,
   symbolicationTitle,
   type SymbolicationProblem,
@@ -56,24 +57,29 @@ interface StackTraceProps {
   className?: string
   /** Links a symbolication problem to the page that fixes it. */
   projectSlug?: string
+  /** The group a fix link brings the user back to. */
+  groupId?: number
 }
 
 /** Why frames of this stack are still minified or obfuscated. */
 export function SymbolicationNotices({
   problems,
   projectSlug,
+  groupId,
 }: {
   problems: SymbolicationProblem[]
   projectSlug?: string
+  /** The group a fix link brings the user back to. */
+  groupId?: number
 }) {
   if (problems.length === 0) return null
   return (
     <div className="space-y-2 font-sans">
       {problems.map((problem) => {
-        const href =
-          projectSlug && problem.setupPath
-            ? setupHref(projectSlug, problem.setupPath)
-            : null
+        const href = projectSlug
+          ? problemHref(projectSlug, problem, groupId)
+          : null
+        const mapping = problem.missingMappings.length > 0
         return (
           <div
             key={problem.reason}
@@ -94,9 +100,22 @@ export function SymbolicationNotices({
                   {problem.detail}
                 </p>
               )}
+              {problem.missingMappings.map((uuid) => (
+                <div key={uuid} className="flex items-center gap-1">
+                  <span className="font-mono text-xs [overflow-wrap:anywhere]">
+                    {uuid}
+                  </span>
+                  <CopyButton
+                    value={uuid}
+                    minimal
+                    label="Copy mapping UUID"
+                    className="h-6 w-6 p-0"
+                  />
+                </div>
+              ))}
               {href && (
                 <Link className="text-xs font-medium underline" to={href}>
-                  How to upload it
+                  {mapping ? 'Upload mapping' : 'How to upload it'}
                 </Link>
               )}
             </div>
@@ -228,6 +247,7 @@ export function StackTrace({
   detailed = false,
   className = '',
   projectSlug,
+  groupId,
 }: StackTraceProps) {
   // Show frames in reverse order (most recent first)
   const reversedFrames =
@@ -264,7 +284,11 @@ export function StackTrace({
 
   return (
     <div className={cn('space-y-3', className)}>
-      <SymbolicationNotices problems={problems} projectSlug={projectSlug} />
+      <SymbolicationNotices
+        problems={problems}
+        projectSlug={projectSlug}
+        groupId={groupId}
+      />
       <div className="font-mono text-sm space-y-0 rounded-lg overflow-hidden border border-border/50">
         {reversedFrames.map((frame, index) => {
           const functionName = frame.function || '<anonymous>'

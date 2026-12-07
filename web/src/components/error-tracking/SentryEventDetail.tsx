@@ -32,6 +32,8 @@ interface SentryEventDetailProps {
   showHeader?: boolean
   /** Links symbolication problems to the page that fixes them. */
   projectSlug?: string
+  /** The group a fix link brings the user back to. */
+  groupId?: number
 }
 
 export function SentryEventDetail({
@@ -40,6 +42,7 @@ export function SentryEventDetail({
   defaultDetailedStackTrace = false,
   showHeader = true,
   projectSlug,
+  groupId,
 }: SentryEventDetailProps) {
   const [showDetailedStackTrace, setShowDetailedStackTrace] = useState(
     defaultDetailedStackTrace
@@ -472,6 +475,7 @@ export function SentryEventDetail({
                           frames={stackFrames}
                           detailed={showDetailedStackTrace}
                           projectSlug={projectSlug}
+                          groupId={groupId}
                         />
                       </ScrollArea>
                     </CardContent>
