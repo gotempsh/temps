@@ -496,7 +496,9 @@ pub fn promotion_progress(
     target: &str,
 ) -> PromotionProgress {
     let find = |name: &str| nodes.iter().find(|n| n.nodename == name);
-    if find(target).is_some_and(|n| settled_writable(n) && n.health == 1) {
+    if find(target).is_some_and(|n| {
+        settled_writable(n) && n.health == 1 && keeper_reported_recently(n.seconds_since_report)
+    }) {
         return PromotionProgress::Promoted;
     }
     if primary_may_resume_writes(nodes, old_primary) {
@@ -953,6 +955,13 @@ mod tests {
             PromotionProgress::InProgress
         );
         nodes[1].health = 1;
+        // A keeper that stopped reporting: its row no longer describes it.
+        nodes[1].seconds_since_report = crate::services::cluster_state::STALE_MONITOR_REPORT_SECS;
+        assert_eq!(
+            promotion_progress(&nodes, "old", "new"),
+            PromotionProgress::InProgress
+        );
+        nodes[1].seconds_since_report = 0;
         assert_eq!(
             promotion_progress(&nodes, "old", "new"),
             PromotionProgress::Promoted
