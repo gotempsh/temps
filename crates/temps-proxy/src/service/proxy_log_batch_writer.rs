@@ -370,7 +370,6 @@ impl ProxyLogBatchWriter {
         let mut tick = tokio::time::interval(DRAIN_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_flush = tokio::time::Instant::now();
-        let mut tracking_open = true;
 
         loop {
             tokio::select! {
@@ -378,37 +377,26 @@ impl ProxyLogBatchWriter {
                 _ = self.backlog.notify.notified() => {}
             }
 
-            // Tracking first, so the visitor and session rows a log entry
-            // refers to are written no later than the entry itself.
-            while tracking_open {
-                match drain(
-                    &mut self.tracking_receiver,
-                    &mut tracking_batch,
-                    MAX_TRACKING_BUFFERED,
-                ) {
-                    Drained::Empty => break,
-                    Drained::Full => {
-                        self.flush_all(&mut tracking_batch, &mut proxy_log_batch, &mut writes)
-                            .await;
-                        last_flush = tokio::time::Instant::now();
-                    }
-                    Drained::Closed => {
-                        // Unusual: keep running for proxy logs.
-                        debug!("Tracking channel closed");
-                        tracking_open = false;
-                    }
-                }
-            }
-
+            // Bounded rounds, so a busy channel never keeps the writer from
+            // reading the other one: each round takes at most one log batch,
+            // then the tracking events queued so far.
             let logs_closed = loop {
-                match drain(&mut self.receiver, &mut proxy_log_batch, MAX_BATCH_SIZE) {
+                let logs = drain(&mut self.receiver, &mut proxy_log_batch, MAX_BATCH_SIZE);
+                // A request sends its tracking event before its log entry,
+                // and the channel is FIFO, so every event those entries
+                // refer to is among the next `CHANNEL_CAPACITY` queued.
+                // Reading them now, after the logs, is what lets
+                // `flush_all` resolve visitor and session ids.
+                self.drain_tracking(&mut tracking_batch, CHANNEL_CAPACITY)
+                    .await;
+                match logs {
                     Drained::Empty => break false,
+                    Drained::Closed => break true,
                     Drained::Full => {
                         self.flush_all(&mut tracking_batch, &mut proxy_log_batch, &mut writes)
                             .await;
                         last_flush = tokio::time::Instant::now();
                     }
-                    Drained::Closed => break true,
                 }
             };
 
@@ -426,6 +414,26 @@ impl ProxyLogBatchWriter {
                         .await;
                 }
                 last_flush = tokio::time::Instant::now();
+            }
+        }
+    }
+
+    /// Read up to `limit` queued tracking events, writing them in batches of
+    /// [`MAX_TRACKING_BUFFERED`]. Only tracking rows are written here: log
+    /// entries already read may refer to events still in the channel, so
+    /// they wait for `flush_all`. A closed channel reads as empty.
+    async fn drain_tracking(&mut self, batch: &mut Vec<TrackingEvent>, limit: usize) {
+        let mut read = 0;
+        while read < limit {
+            if batch.len() >= MAX_TRACKING_BUFFERED {
+                self.flush_tracking_batch(batch).await;
+            }
+            let before = batch.len();
+            let room = (MAX_TRACKING_BUFFERED - before).min(limit - read);
+            let state = drain(&mut self.tracking_receiver, batch, before + room);
+            read += batch.len() - before;
+            if state != Drained::Full {
+                return;
             }
         }
     }
@@ -1252,6 +1260,53 @@ mod tests {
         drop(sender);
         assert_eq!(drain(&mut receiver, &mut batch, 10), Drained::Closed);
         assert_eq!(batch, vec![0, 1, 2, 3, 4, 5]);
+    }
+
+    /// A round reads at most its bound of tracking events, writing them in
+    /// batches as it goes, so a tracking channel that keeps refilling cannot
+    /// keep the writer from the log channel; log entries already read stay
+    /// in their batch for `flush_all`.
+    #[tokio::test]
+    async fn a_tracking_round_reads_at_most_its_bound() {
+        let (_handle, tracking, mut writer) = test_writer();
+        for i in 0..CHANNEL_CAPACITY {
+            tracking.send(make_tracking_event(&format!("v-{i}"), &format!("s-{i}")));
+        }
+        assert_eq!(tracking.dropped_total(), 0);
+
+        let mut batch = Vec::new();
+        let bound = MAX_TRACKING_BUFFERED + 100;
+        writer.drain_tracking(&mut batch, bound).await;
+        // One full batch was written; the next 100 are waiting in `batch`.
+        assert_eq!(batch.len(), 100);
+        assert_eq!(writer.tracking_receiver.len(), CHANNEL_CAPACITY - bound);
+
+        writer.drain_tracking(&mut batch, CHANNEL_CAPACITY).await;
+        assert!(writer.tracking_receiver.is_empty());
+    }
+
+    /// Log entries and the tracking events queued before them are read in
+    /// the same round, so the visitor and session rows are written before
+    /// the entries that refer to them.
+    #[tokio::test(start_paused = true)]
+    async fn one_tick_reads_logs_and_the_tracking_queued_before_them() {
+        let (handle, tracking, writer) = test_writer();
+        let task = tokio::spawn(writer.run());
+        tokio::time::sleep(Duration::from_millis(1)).await;
+
+        for i in 0..MAX_BATCH_SIZE + 10 {
+            tracking.send(make_tracking_event(&format!("v-{i}"), &format!("s-{i}")));
+            handle.send_or_drop(make_test_log_request("/"));
+        }
+        tokio::time::sleep(DRAIN_INTERVAL).await;
+        assert_eq!(handle.sender.capacity(), CHANNEL_CAPACITY);
+        assert_eq!(tracking.sender.capacity(), CHANNEL_CAPACITY);
+
+        drop(handle);
+        tokio::time::timeout(DRAIN_INTERVAL * 2, task)
+            .await
+            .expect("the writer exits once the log channel closes")
+            .expect("the writer does not panic");
     }
 
     /// The writer picks entries up on its tick, without a send waking it,
