@@ -418,31 +418,35 @@ async fn a_release_named_before_it_shipped_is_ordered_by_its_deployment() {
 }
 
 #[tokio::test]
-async fn registering_a_release_again_after_its_deployment_takes_the_deployment_time() {
-    let test_db = test_db!("register after deployment");
+async fn registering_a_known_release_takes_no_lock_on_its_row() {
+    let test_db = test_db!("release registration lock");
     let db = test_db.connection_arc();
     let project = create_project(db.as_ref()).await;
-    super::next_release::register_release(db.as_ref(), project, "ccc333", None)
+    create_deployment(db.as_ref(), project, "ddd444", 300).await;
+    super::next_release::register_release(db.as_ref(), project, "ddd444", None)
         .await
-        .expect("register before deployment");
-    create_deployment(db.as_ref(), project, "ccc333", -300).await;
-    super::next_release::register_release(db.as_ref(), project, "ccc333", None)
+        .expect("register");
+
+    // A push resolving groups registers its releases after locking them, and a
+    // console resolve syncs deployments before locking groups: neither may
+    // hold a known release's row, or the two can deadlock.
+    let tx = db.begin().await.expect("begin");
+    super::next_release::register_releases(&tx, project, &["ddd444".to_string()])
         .await
         .expect("register again");
-    let row = db
-        .query_one(Statement::from_sql_and_values(
+    super::next_release::current_release(&tx, project)
+        .await
+        .expect("current release");
+    let other = db.begin().await.expect("begin other");
+    other
+        .execute(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "SELECT r.ordered_by_deployment, r.released_at = d.created_at AS deployment_time \
-             FROM error_releases r JOIN deployments d \
-               ON d.project_id = r.project_id AND d.commit_sha = r.version \
-             WHERE r.project_id = $1 AND r.version = 'ccc333'",
+            "SELECT id FROM error_releases WHERE project_id = $1 AND version = 'ddd444' \
+             FOR UPDATE NOWAIT",
             [project.into()],
         ))
         .await
-        .expect("read release")
-        .expect("release exists");
-    assert!(row
-        .try_get::<bool>("", "ordered_by_deployment")
-        .expect("column"));
-    assert!(row.try_get::<bool>("", "deployment_time").expect("column"));
+        .expect("the release row is not locked by the registration");
+    other.rollback().await.expect("rollback other");
+    tx.rollback().await.expect("rollback");
 }
