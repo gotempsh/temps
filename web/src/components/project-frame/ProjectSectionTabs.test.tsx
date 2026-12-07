@@ -158,7 +158,7 @@ test('a page that holds several is a tab that opens a menu, not a second row', a
   const view = renderTabs('errors/inbound-filters')
   expect(view.getAllByRole('navigation')).toHaveLength(1)
   const pages = view.getByRole('navigation', { name: 'Errors pages' })
-  expect(titles(pages)).toEqual(['Issues', 'Feedback', 'Releases'])
+  expect(titles(pages)).toEqual(['Issues', 'Impact', 'Feedback', 'Releases'])
   // The tab is marked on any of its pages, and says which one is shown.
   const settings = view.getByRole('button', { name: /^Settings/ })
   expect(settings.getAttribute('aria-current')).toBe('true')
