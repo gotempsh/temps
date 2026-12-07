@@ -7,6 +7,7 @@ import {
   parseMinEventCount,
   ruleActionsFromRule,
   ruleActionsSchema,
+  ruleFilterBadges,
 } from './alert-rule-actions'
 
 describe('ruleActionsSchema', () => {
@@ -54,4 +55,13 @@ describe('ruleActionsFromRule', () => {
 test('an empty count means any count', () => {
   expect(parseMinEventCount('  ')).toBeNull()
   expect(parseMinEventCount('25')).toBe(25)
+})
+
+test('a card names the minimum count and level a rule sets, and nothing else', () => {
+  expect(
+    ruleFilterBadges({ min_event_count: 1200, min_level: 'warning' })
+  ).toEqual(['≥ 1,200 events', 'warning or worse'])
+  expect(ruleFilterBadges({ min_event_count: null, min_level: null })).toEqual(
+    []
+  )
 })

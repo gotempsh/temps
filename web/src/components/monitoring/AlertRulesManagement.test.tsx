@@ -111,3 +111,33 @@ test('a failed delete does not raise an unhandled promise rejection', async () =
   view.unmount()
   api.restore()
 })
+
+test('a card names its filters and flags a rule that cannot open issues', async () => {
+  const api = mockApi({
+    'GET /projects/7/error-alert-rules': () =>
+      jsonResponse([
+        {
+          ...RULE,
+          open_issue: true,
+          min_event_count: 25,
+          min_level: 'error',
+        },
+      ]),
+    'GET /projects/7/error-tracking/source-control': () =>
+      jsonResponse({
+        configured: false,
+        reason: 'This project has no repository connected.',
+      }),
+  })
+  const view = renderRules()
+  await view.findByText('≥ 25 events')
+  expect(view.getByText('error or worse')).toBeTruthy()
+  const badge = view.getByText('Opens issue')
+  await waitFor(() =>
+    expect(badge.getAttribute('title')).toBe(
+      'Cannot open issues: This project has no repository connected.'
+    )
+  )
+  view.unmount()
+  api.restore()
+})

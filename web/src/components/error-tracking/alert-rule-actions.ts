@@ -60,3 +60,16 @@ export function parseMinEventCount(text: string): number | null {
   const trimmed = text.trim()
   return trimmed === '' ? null : Number(trimmed)
 }
+
+/** The filters a rule card names beside its trigger, in reading order. */
+export function ruleFilterBadges(rule: {
+  min_event_count?: number | null
+  min_level?: string | null
+}): string[] {
+  const badges: string[] = []
+  if (rule.min_event_count != null) {
+    badges.push(`≥ ${rule.min_event_count.toLocaleString('en-US')} events`)
+  }
+  if (rule.min_level) badges.push(`${rule.min_level} or worse`)
+  return badges
+}

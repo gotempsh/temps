@@ -54,9 +54,12 @@ import {
 export function RepositoryMissing({
   status,
   example,
+  onLeave,
 }: {
   status: SourceControlStatusView
   example: string
+  /** Called before following the link, to keep unsaved input. */
+  onLeave?: () => void
 }) {
   return (
     <Alert>
@@ -66,6 +69,7 @@ export function RepositoryMissing({
         <Link
           className="font-medium underline"
           to={status.setup_path ?? GIT_PROVIDERS_PATH}
+          onClick={onLeave}
         >
           Connect a repository
         </Link>

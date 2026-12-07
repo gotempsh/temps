@@ -4,6 +4,7 @@
 import { PageHeader } from '@/components/layout/PageContainer'
 import {
   deleteAlertRuleMutation,
+  getErrorSourceControlOptions,
   listAlertRulesOptions,
   updateAlertRuleMutation,
   getProjectsOptions,
@@ -41,6 +42,7 @@ import {
 import { useMemo, useState } from 'react'
 import { Link, useNavigate } from 'react-router'
 import { toast } from 'sonner'
+import { ruleFilterBadges } from '@/components/error-tracking/alert-rule-actions'
 
 const TRIGGER_TYPES = [
   { value: 'new_issue', label: 'New issue' },
@@ -131,6 +133,18 @@ export function AlertRulesManagement({
     }),
     enabled: !!projectId,
   })
+
+  // Only read when a rule opens issues, to flag the ones that cannot.
+  const opensIssues = rules?.some((rule) => rule.open_issue) ?? false
+  const sourceControl = useQuery({
+    ...getErrorSourceControlOptions({ path: { project_id: projectId! } }),
+    enabled: !!projectId && opensIssues,
+    staleTime: 60_000,
+  })
+  const repositoryMissing =
+    sourceControl.data !== undefined && !sourceControl.data.configured
+      ? (sourceControl.data.reason ?? 'No repository is connected')
+      : null
 
   const updateMutation = useMutation({
     ...updateAlertRuleMutation(),
@@ -343,6 +357,30 @@ export function AlertRulesManagement({
                   </Badge>
                   {rule.error_level_filter && (
                     <Badge variant="secondary">{rule.error_level_filter}</Badge>
+                  )}
+                  {ruleFilterBadges(rule).map((label) => (
+                    <Badge key={label} variant="secondary">
+                      {label}
+                    </Badge>
+                  ))}
+                  {rule.open_issue && (
+                    <Badge
+                      variant="outline"
+                      className="gap-1"
+                      title={
+                        repositoryMissing
+                          ? `Cannot open issues: ${repositoryMissing}`
+                          : undefined
+                      }
+                    >
+                      {repositoryMissing && (
+                        <AlertTriangle
+                          className="h-3 w-3 text-amber-600"
+                          aria-label="Cannot open issues"
+                        />
+                      )}
+                      Opens issue
+                    </Badge>
                   )}
                 </div>
                 <div className="space-y-1 text-xs text-muted-foreground">

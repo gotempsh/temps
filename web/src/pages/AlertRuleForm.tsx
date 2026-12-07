@@ -40,7 +40,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowLeft } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { useForm, useWatch } from 'react-hook-form'
-import { Link, useLocation, useNavigate, useParams } from 'react-router'
+import { useLocation, useNavigate, useParams } from 'react-router'
 import {
   ANY_LEVEL,
   EVENT_LEVELS,
@@ -50,6 +50,7 @@ import {
   ruleActionsFromRule,
   ruleActionsSchema,
 } from '@/components/error-tracking/alert-rule-actions'
+import { OpenIssueField } from '@/components/error-tracking/OpenIssueField'
 import { useGoBack } from '@/hooks/useGoBack'
 import { toast } from 'sonner'
 import { z } from 'zod'
@@ -652,27 +653,14 @@ export function AlertRuleForm({ projectId, projectName }: AlertRuleFormProps) {
                 control={form.control}
                 name="open_issue"
                 render={({ field }) => (
-                  <FormItem className="flex items-center justify-between gap-4 rounded-lg border p-3">
-                    <div>
-                      <FormLabel>Open an issue</FormLabel>
-                      <FormDescription>
-                        Once per group, in the repository connected to this
-                        project, using the{' '}
-                        <Link
-                          className="underline"
-                          to={`/projects/${slug}/errors/automation`}
-                        >
-                          issue template
-                        </Link>
-                      </FormDescription>
-                    </div>
-                    <FormControl>
-                      <Switch
-                        checked={field.value}
-                        onCheckedChange={field.onChange}
-                        aria-label="Open an issue when the rule fires"
-                      />
-                    </FormControl>
+                  <FormItem>
+                    <OpenIssueField
+                      projectId={projectId}
+                      projectSlug={slug}
+                      checked={field.value}
+                      onCheckedChange={field.onChange}
+                      onLeave={() => saveFormDraft(draftKey, form.getValues())}
+                    />
                   </FormItem>
                 )}
               />
