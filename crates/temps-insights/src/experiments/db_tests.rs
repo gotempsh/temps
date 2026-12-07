@@ -1903,7 +1903,11 @@ async fn serving_the_control_covers_environments_that_serve_the_default() {
     let real = Arc::new(FlagService::new(db.clone()));
     let (project_id, experiment_id, service, split) =
         running_experiment(&db, "stop-defaults", real.clone()).await;
-    let ruled = real.get(project_id, "checkout-button").await.unwrap().environments[0]
+    let ruled = real
+        .get(project_id, "checkout-button")
+        .await
+        .unwrap()
+        .environments[0]
         .environment_id;
     // The default is the test variant, so an environment without an
     // override, or with its override switched off, serves the test.

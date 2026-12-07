@@ -71,7 +71,8 @@ impl StopClaim {
 
     /// The value a renewal writes: later than the current one.
     fn next(&self) -> DateTime<Utc> {
-        let elapsed = Duration::from_std(self.started.elapsed()).unwrap_or_else(|_| Duration::zero());
+        let elapsed =
+            Duration::from_std(self.started.elapsed()).unwrap_or_else(|_| Duration::zero());
         let next = (self.claimed + elapsed).trunc_subsecs(6);
         if next > self.at {
             next
@@ -895,7 +896,10 @@ impl ExperimentService {
             .into_tuple::<i32>()
             .all(self.db.as_ref())
             .await
-            .map_err(InsightsError::db(project_id, "list the project's environments"))
+            .map_err(InsightsError::db(
+                project_id,
+                "list the project's environments",
+            ))
     }
 
     /// Move the claim forward, or fail when another stop has taken it over.
@@ -1060,7 +1064,8 @@ impl ExperimentService {
         // A stop that already began serving the control finishes doing so,
         // so no environment is left half switched.
         if serve_control || !replaced(model).is_empty() {
-            self.serve_control(project_id, model, flag_key, claim).await?;
+            self.serve_control(project_id, model, flag_key, claim)
+                .await?;
         }
         // A failed restore keeps the experiment `stopping`, so the stop is
         // retried instead of leaving the raised rate on for good. A stop

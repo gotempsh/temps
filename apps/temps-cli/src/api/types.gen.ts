@@ -34020,6 +34020,11 @@ export type ReplaceOwnershipRulesRequest = {
  * What an automatic or requested stop replaced in one environment.
  */
 export type ReplacedEnvironment = {
+    /**
+     * Whether the environment's override was switched on; `None` when the
+     * environment had no override row and served the flag's default.
+     */
+    enabled?: boolean | null;
     environment_id: number;
     /**
      * The rules the environment had.

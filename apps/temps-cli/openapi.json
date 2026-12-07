@@ -72082,6 +72082,13 @@
       "ReplacedEnvironment": {
         "description": "What an automatic or requested stop replaced in one environment.",
         "properties": {
+          "enabled": {
+            "description": "Whether the environment's override was switched on; `None` when the\nenvironment had no override row and served the flag's default.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "environment_id": {
             "format": "int32",
             "type": "integer"
