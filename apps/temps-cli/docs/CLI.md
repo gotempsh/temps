@@ -2,7 +2,7 @@
 
 > Auto-generated documentation for the Temps CLI.
 >
-> Generated on: 2026-12-06
+> Generated on: 2026-12-07
 
 ## Installation
 
