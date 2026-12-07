@@ -578,3 +578,72 @@ fn failover_requests_are_bounded_across_clusters() {
     );
     assert_eq!(MAX_CONCURRENT_FAILOVER_REQUESTS, 2);
 }
+
+/// Greptile on #2323: a request queued for a slot is made only in the
+/// episode it was asked in. If the cluster wrote again and failed anew
+/// while it waited, the new episode has not had its 60s: it is dropped.
+#[tokio::test(start_paused = true)]
+async fn a_queued_request_is_dropped_when_its_episode_ended_while_it_waited() {
+    let episodes = std::sync::Arc::new(UnwritablePrimaryEpisodes::default());
+    let long_ago = Instant::now()
+        .checked_sub(Duration::from_secs(120))
+        .expect("a monotonic clock running for two minutes");
+    let generation = {
+        assert!(!episodes.should_ask(7, &fail_over(), &formation(), long_ago));
+        episodes
+            .ask_in_episode(
+                7,
+                &fail_over(),
+                &formation(),
+                long_ago + Duration::from_secs(60),
+            )
+            .expect("asked once due")
+    };
+
+    // Both slots are busy: the request queues.
+    let busy = episodes
+        .requests
+        .acquire_many(MAX_CONCURRENT_FAILOVER_REQUESTS as u32)
+        .await
+        .expect("open semaphore");
+    let queued = tokio::spawn({
+        let episodes = episodes.clone();
+        async move {
+            episodes
+                .request_slot(7, generation, Instant::now)
+                .await
+                .is_some()
+        }
+    });
+    tokio::task::yield_now().await;
+
+    // The cluster writes again, then fails anew.
+    episodes.should_ask(
+        7,
+        &UnwritablePrimaryVerdict::Writable,
+        &formation(),
+        Instant::now(),
+    );
+    episodes.should_ask(7, &fail_over(), &formation(), Instant::now());
+
+    drop(busy);
+    assert!(
+        !queued.await.expect("join"),
+        "the queued request must be dropped"
+    );
+
+    // A request whose episode is still current and due gets its slot.
+    assert!(!episodes.should_ask(8, &fail_over(), &formation(), long_ago));
+    let generation = episodes
+        .ask_in_episode(
+            8,
+            &fail_over(),
+            &formation(),
+            long_ago + Duration::from_secs(60),
+        )
+        .expect("asked once due");
+    assert!(episodes
+        .request_slot(8, generation, Instant::now)
+        .await
+        .is_some());
+}

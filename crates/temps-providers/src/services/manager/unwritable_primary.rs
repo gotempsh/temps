@@ -295,6 +295,9 @@ pub fn decision_still_holds(
 /// One stretch of a cluster's primary taking no writes.
 #[derive(Debug, Clone)]
 struct Episode {
+    /// Tells this episode from a later one of the same cluster, so a
+    /// request queued in one is not made in the next.
+    generation: u64,
     primary: String,
     formation: FormationState,
     since: Instant,
@@ -312,6 +315,8 @@ pub struct UnwritablePrimaryEpisodes {
     /// Bounds the failover requests in flight to
     /// [`MAX_CONCURRENT_FAILOVER_REQUESTS`].
     requests: tokio::sync::Semaphore,
+    /// The generation the next episode gets.
+    next_generation: std::sync::atomic::AtomicU64,
 }
 
 impl Default for UnwritablePrimaryEpisodes {
@@ -319,6 +324,7 @@ impl Default for UnwritablePrimaryEpisodes {
         Self {
             episodes: Mutex::default(),
             requests: tokio::sync::Semaphore::new(MAX_CONCURRENT_FAILOVER_REQUESTS),
+            next_generation: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }
@@ -343,12 +349,28 @@ impl UnwritablePrimaryEpisodes {
         formation: &FormationState,
         now: Instant,
     ) -> bool {
+        self.ask_in_episode(service_id, verdict, formation, now)
+            .is_some()
+    }
+
+    /// [`Self::should_ask`], returning the generation of the episode asked
+    /// in, for [`Self::request_slot`].
+    pub fn ask_in_episode(
+        &self,
+        service_id: i32,
+        verdict: &UnwritablePrimaryVerdict,
+        formation: &FormationState,
+        now: Instant,
+    ) -> Option<u64> {
         let mut episodes = self.lock();
         let Some(primary) = verdict.primary() else {
             episodes.remove(&service_id);
-            return false;
+            return None;
         };
         let fresh = || Episode {
+            generation: self
+                .next_generation
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             primary: primary.to_string(),
             formation: formation.clone(),
             since: now,
@@ -366,10 +388,32 @@ impl UnwritablePrimaryEpisodes {
                 now.saturating_duration_since(at) < UNWRITABLE_PRIMARY_RETRY_AFTER
             })
         {
-            return false;
+            return None;
         }
         episode.asked_at = Some(now);
-        true
+        Some(episode.generation)
+    }
+
+    /// Wait for one of the [`MAX_CONCURRENT_FAILOVER_REQUESTS`] request
+    /// slots, then return it only if the request asked in episode
+    /// `generation` of `service_id` may still be made: that episode is
+    /// still the current one (the cluster did not write again, nor change
+    /// primary or formation, while the request waited) and, at `now()`
+    /// read once the slot is free, still past
+    /// [`UNWRITABLE_PRIMARY_FAILOVER_AFTER`]. `None` drops the request.
+    pub async fn request_slot(
+        &self,
+        service_id: i32,
+        generation: u64,
+        now: impl FnOnce() -> Instant,
+    ) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        let permit = self.requests.acquire().await.ok()?;
+        let now = now();
+        let due = self.lock().get(&service_id).is_some_and(|episode| {
+            episode.generation == generation
+                && now.saturating_duration_since(episode.since) >= UNWRITABLE_PRIMARY_FAILOVER_AFTER
+        });
+        due.then_some(permit)
     }
 
     /// How long `service_id`'s primary has taken no writes, as of `now`.
@@ -638,7 +682,8 @@ impl ExternalServiceManager {
         let verdict = unwritable_primary_verdict(&report);
         let formation = FormationState::of(&report);
         let now = Instant::now();
-        if !episodes.should_ask(service.id, &verdict, &formation, now) {
+        let Some(generation) = episodes.ask_in_episode(service.id, &verdict, &formation, now)
+        else {
             if let UnwritablePrimaryVerdict::Hold { primary, reason } = &verdict {
                 warn!(
                     service_id = service.id,
@@ -648,7 +693,7 @@ impl ExternalServiceManager {
                 );
             }
             return None;
-        }
+        };
         let decided = verdict.clone();
         let UnwritablePrimaryVerdict::FailOver { primary, standby } = verdict else {
             return None;
@@ -691,8 +736,21 @@ impl ExternalServiceManager {
              monitor to fail over to the in-sync standby"
         );
         // At most MAX_CONCURRENT_FAILOVER_REQUESTS at once; the others wait
-        // here, holding no connection. A closed semaphore never happens.
-        let _permit = episodes.requests.acquire().await.ok();
+        // here, holding no connection, and are dropped if their episode
+        // ended while they waited.
+        let Some(_permit) = episodes
+            .request_slot(service.id, generation, Instant::now)
+            .await
+        else {
+            info!(
+                service_id = service.id,
+                primary = %primary,
+                standby = %standby,
+                "Dropping the queued failover request: the cluster wrote again or changed \
+                 while it waited"
+            );
+            return None;
+        };
         let outcome = match tokio::time::timeout(
             UNWRITABLE_PRIMARY_FAILOVER_TIMEOUT,
             self.request_promotion_from_monitor(service.id, &members, &decided, &formation),
