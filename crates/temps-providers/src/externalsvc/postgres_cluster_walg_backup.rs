@@ -38,8 +38,8 @@ use tracing::{info, warn};
 
 use super::postgres_walg_backup::{
     backup_push_env_on_port, current_wal_lsn, node_s3, refuse_overlapping_backup_push,
-    run_walg_exec, walg_prefix, PostgresLogin, WalgBaseBackupError, WalgBaseBackupOutcome,
-    WalgExecOutput,
+    repair_pgdata_ownership, run_walg_exec, run_walg_exec_as, walg_prefix, PostgresLogin,
+    WalgBaseBackupError, WalgBaseBackupOutcome, WalgExecOutput, POSTGRES_OS_USER,
 };
 use super::tcp_probe::{
     connect_probe_script, endpoint_host_port, probe_env, ConnectProbe, CONNECT_PROBE_TIMEOUT_SECS,
@@ -390,7 +390,30 @@ pub async fn cluster_walg_base_backup(
             backup_uuid.clone(),
         )),
     };
-    let ran = run_walg_exec(docker, &container_name, CLUSTER_BACKUP_SCRIPT, &env, cancel).await;
+    // WAL-G (its `wal-push` above all) writes into the data directory, so it
+    // runs as the server's user; what an earlier run as root left there is
+    // given back first, or `wal-push` could not write and pg_auto_failover
+    // could not replace the directory on a rejoin (F-ha-21).
+    let repaired =
+        repair_pgdata_ownership(docker, &container_name, Some(CLUSTER_PGDATA), cancel).await?;
+    if repaired > 0 {
+        warn!(
+            service_id,
+            container = %container_name,
+            repaired,
+            "Gave back to the postgres user data-directory entries an earlier WAL-G run left \
+             owned by root"
+        );
+    }
+    let ran = run_walg_exec_as(
+        docker,
+        &container_name,
+        Some(POSTGRES_OS_USER),
+        CLUSTER_BACKUP_SCRIPT,
+        &env,
+        cancel,
+    )
+    .await;
     if exec_ended(&ran) {
         stop_on_drop.disarm();
     } else {
@@ -1186,6 +1209,100 @@ mod docker_tests {
                 )
                 .await?,
                 "3000"
+            );
+            Ok::<(), String>(())
+        };
+        fixture.finish(body).await;
+    }
+
+    /// Every entry of the member's data directory the postgres user does
+    /// not own, listed as root.
+    async fn foreign_entries(docker: &Docker, member: &str) -> Result<String, String> {
+        let output = run_walg_exec_as(
+            docker,
+            member,
+            Some("root"),
+            &format!("find {CLUSTER_PGDATA} -xdev ! -user postgres"),
+            &[],
+            &CancellationToken::new(),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        if output.exit_code != 0 {
+            return Err(format!("listing failed: {}", output.stderr));
+        }
+        Ok(output.stdout.trim().to_string())
+    }
+
+    /// F-ha-21: WAL-G run as root left `pg_wal/walg_data/walg_archive_status`
+    /// owned by root in a member's data directory, which pg_auto_failover
+    /// could then not remove when it rejoined the member as a standby: the
+    /// member lost its data directory and never came back. A cluster backup
+    /// now leaves nothing there the postgres user does not own, and gives
+    /// back what an earlier run as root left, so its own `wal-push` (as
+    /// postgres) can still write there.
+    #[tokio::test]
+    async fn a_cluster_backup_leaves_the_data_directory_to_the_postgres_user() {
+        let Some(fixture) = fixture().await else {
+            return;
+        };
+        let body = async {
+            let store = start_store(&fixture).await?;
+            let member = start_member(&fixture, None).await?;
+            let docker = fixture.docker.clone();
+            sql(
+                &docker,
+                &member,
+                "CREATE TABLE t (i int); INSERT INTO t SELECT generate_series(1, 100)",
+                Duration::from_secs(10),
+            )
+            .await?;
+
+            let first = uuid::Uuid::new_v4().to_string();
+            cluster_walg_base_backup(
+                &docker,
+                backup(&member, &store, &first),
+                &CancellationToken::new(),
+            )
+            .await
+            .map_err(|error| format!("the first backup failed: {error}"))?;
+            let status_dir = format!("{CLUSTER_PGDATA}/pg_wal/walg_data/walg_archive_status");
+            let (code, _) = shell(&docker, &member, &format!("test -d {status_dir}")).await?;
+            assert_eq!(
+                code, 0,
+                "the backup's wal-push kept no status in the data directory"
+            );
+            assert_eq!(foreign_entries(&docker, &member).await?, "");
+
+            // What a backup run by an earlier release, as root, left.
+            let left = run_walg_exec_as(
+                &docker,
+                &member,
+                Some("root"),
+                &format!(
+                    "rm -rf {CLUSTER_PGDATA}/pg_wal/walg_data && mkdir -p {status_dir} && \
+                     touch {status_dir}/000000010000000000000001.done"
+                ),
+                &[],
+                &CancellationToken::new(),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            assert_eq!(left.exit_code, 0, "{}", left.stderr);
+            assert_ne!(foreign_entries(&docker, &member).await?, "");
+
+            let second = uuid::Uuid::new_v4().to_string();
+            cluster_walg_base_backup(
+                &docker,
+                backup(&member, &store, &second),
+                &CancellationToken::new(),
+            )
+            .await
+            .map_err(|error| format!("the second backup failed: {error}"))?;
+            assert_eq!(
+                foreign_entries(&docker, &member).await?,
+                "",
+                "the backup left root-owned entries in the data directory"
             );
             Ok::<(), String>(())
         };

@@ -22,6 +22,20 @@ import { problemDetail } from '@/lib/api-problem'
 
 export type HealthStatus = 'operational' | 'degraded' | 'down'
 
+/**
+ * The status to show for a service in a list: its lifecycle `status`,
+ * except that a `running` service whose latest health check found it down
+ * shows `down`. A cluster whose primary takes no writes keeps `running`
+ * (Temps keeps it running) but answers nothing, so `running` alone would
+ * read as healthy for the whole outage.
+ */
+export function displayedServiceStatus(
+  status: string,
+  health: HealthStatus | null | undefined
+): string {
+  return status === 'running' && health === 'down' ? 'down' : status
+}
+
 export type HealthCheckEntry = Omit<HealthCheckEntryResponse, 'status'> & {
   status: HealthStatus
 }

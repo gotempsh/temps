@@ -6894,6 +6894,12 @@ export type ClusterHealthReportResponse = {
      * ISO-8601 wall-clock when the report was generated.
      */
     checked_at: string;
+    /**
+     * Members Temps made read-only because the failover monitor is demoting
+     * them while they still reported a writable state, so they could take
+     * no write the new primary would lose.
+     */
+    fenced_members?: Array<FencedMemberStatus>;
     members: Array<ClusterMemberHealthResponse>;
     /**
      * Set when the monitor itself was unreachable. UI shows a banner.
@@ -6909,6 +6915,7 @@ export type ClusterHealthReportResponse = {
      * then this is `not_protected`.
      */
     protection: ClusterProtectionResponse;
+    switchover?: SwitchoverStatus | null;
 };
 
 /**
@@ -17939,6 +17946,16 @@ export type FeedbackView = {
     status: string;
     timestamp: string;
     url?: string | null;
+};
+
+/**
+ * A member Temps made read-only because the monitor is demoting it while
+ * it still reports a writable state.
+ */
+export type FencedMemberStatus = {
+    member: string;
+    reason: string;
+    since: string;
 };
 
 /**
@@ -41271,6 +41288,37 @@ export type SuspectCommitsView = {
      * Why there are no commits, when there are none.
      */
     reason?: string | null;
+};
+
+/**
+ * Where a switchover stands, as the console and the API show it.
+ */
+export type SwitchoverPhase = 'preflight' | 'fence' | 'catch_up' | 'promote' | 'waiting_for_promotion' | 'completed' | 'refused' | 'failed' | 'abandoned' | 'abandoned_read_only' | 'stalled';
+
+/**
+ * The last switchover of a cluster.
+ */
+export type SwitchoverStatus = {
+    /**
+     * What happened, in a sentence the operator can act on.
+     */
+    detail: string;
+    /**
+     * The WAL position (`pg_lsn`) every write the old primary acknowledged
+     * ends at or below; the target had flushed it before the promotion.
+     */
+    fence_lsn?: string | null;
+    phase: SwitchoverPhase;
+    /**
+     * The primary it replaces, once the preflight found it.
+     */
+    previous_primary?: string | null;
+    started_at: string;
+    /**
+     * The member being promoted.
+     */
+    target: string;
+    updated_at: string;
 };
 
 export type SyncedRepositoryListQuery = {
@@ -65640,21 +65688,23 @@ export type PromoteClusterMemberErrors = {
      */
     404: unknown;
     /**
-     * This process has no local Docker daemon to run the promotion on, or the member's node stayed busy (another operation owned its container) and ran nothing: retry
+     * Switchover refused because the cluster is not in a state that keeps every acknowledged write (nothing changed), or it stopped part way (`detail` says whether the primary is writable), or the member's node stayed busy and ran nothing: retry
      */
     409: unknown;
     /**
-     * pg_autoctl perform promotion failed
+     * Internal error
      */
     500: unknown;
 };
 
 export type PromoteClusterMemberResponses = {
     /**
-     * Promotion initiated
+     * The promotion was requested, not yet confirmed: the old primary is read-only, and `detail` says whether the monitor's answer was lost. Follow the outcome in the cluster health report's `switchover`
      */
-    202: unknown;
+    202: SwitchoverStatus;
 };
+
+export type PromoteClusterMemberResponse = PromoteClusterMemberResponses[keyof PromoteClusterMemberResponses];
 
 export type ExternalServiceMetricsGetRangeData = {
     body?: never;
