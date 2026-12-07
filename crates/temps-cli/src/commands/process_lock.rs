@@ -60,12 +60,13 @@ pub fn hold(path: &Path) -> std::io::Result<Option<File>> {
     Ok(Some(file))
 }
 
-/// Refuse to follow a link at the lock's path.
+/// Refuse to follow a link at the lock's path, and never wait on what is
+/// there: a FIFO planted at it would block `open` until a writer came.
 fn no_follow(options: &mut OpenOptions) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     #[cfg(not(unix))]
     let _ = options;
@@ -122,6 +123,14 @@ pub fn probe(path: &Path) -> LockState {
             return LockState::Unknown(format!("could not open {}: {error}", path.display()))
         }
     };
+    // Only a regular file is a lock: never lock or read anything else.
+    match file.metadata() {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return LockState::Unknown(format!("{} is not a regular file", path.display())),
+        Err(error) => {
+            return LockState::Unknown(format!("could not check {}: {error}", path.display()))
+        }
+    }
     match file.try_lock() {
         Ok(()) => {
             let _ = file.unlock();
@@ -161,6 +170,12 @@ mod tests {
         assert!(hold(&path).expect("hold").is_none());
 
         drop(held);
+        // A process another test spawns meanwhile shares the lock's open
+        // file until it execs: wait for that brief hold to end.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while probe(&path) != LockState::Free && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert_eq!(probe(&path), LockState::Free);
         assert!(hold(&path).expect("hold").is_some());
     }
@@ -180,9 +195,38 @@ mod tests {
         assert!(matches!(probe(&path), LockState::Unknown(_)));
         assert_eq!(std::fs::read_to_string(&victim).expect("read"), "keep me");
 
-        // Not a regular file: refused too.
+        // Not a regular file: refused too, and never waited on.
         let fifo_dir = dir.path().join(JOIN_LOCK_FILE);
         std::fs::create_dir(&fifo_dir).expect("dir");
         assert!(hold(&fifo_dir).is_err());
+        assert!(matches!(probe(&fifo_dir), LockState::Unknown(_)));
+    }
+
+    /// A FIFO at the lock's path is reported, never opened and waited on
+    /// until a writer comes.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_at_the_lock_path_does_not_block() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(AGENT_LOCK_FILE);
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("mkfifo");
+        assert!(made.success());
+
+        let (sent, received) = std::sync::mpsc::channel();
+        let probed = path.clone();
+        std::thread::spawn(move || {
+            let _ = sent.send((probe(&probed), hold(&probed).is_err()));
+        });
+        let (state, refused) = received
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("probe and hold returned instead of waiting on the FIFO");
+        assert!(
+            matches!(state, LockState::Unknown(ref reason) if reason.contains("not a regular file")),
+            "{state:?}"
+        );
+        assert!(refused);
     }
 }

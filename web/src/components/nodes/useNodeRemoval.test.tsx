@@ -4,7 +4,11 @@
 import { expect, test } from 'bun:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import type { RemoveNodeResponse } from '@/api/client/types.gen'
-import { removedNodeNotice, removeNodeConsequences } from './useNodeRemoval'
+import {
+  removedNodeNotice,
+  removeNodeConsequences,
+  retiredMembersNote,
+} from './useNodeRemoval'
 
 const replica = {
   service_id: 4,
@@ -123,4 +127,23 @@ test('retired members are named alongside lost environments', () => {
 test('a plain removal is a plain success', () => {
   expect(removedNodeNotice({} as RemoveNodeResponse)).toEqual({})
   expect(removedNodeNotice(undefined)).toEqual({})
+})
+
+test('a failed removal names the members it had already retired', () => {
+  const note = retiredMembersNote({
+    status: 409,
+    title: 'Cluster Member Kept',
+    retired_members: [
+      "postgres 'orders' (id 4) member 'orders-node-2' (replica)",
+    ],
+  })
+  expect(note).toContain(
+    "Cluster members already retired before it stopped: postgres 'orders' (id 4) member 'orders-node-2' (replica)."
+  )
+  expect(note).toContain('Add a member on another node')
+  expect(retiredMembersNote({ status: 409, retired_members: [] })).toBe(
+    undefined
+  )
+  expect(retiredMembersNote({ status: 500 })).toBe(undefined)
+  expect(retiredMembersNote(null)).toBe(undefined)
 })

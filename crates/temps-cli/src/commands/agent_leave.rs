@@ -96,13 +96,18 @@ pub struct LeaveArgs {
 /// One thing `leave` removes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LeaveStep {
-    /// The agent's systemd service (agent, network policy boot guard,
-    /// standby resolver): stopped and disabled, its unit files kept until
+    /// The agent's systemd service: stopped and disabled, its unit files
+    /// kept until
     /// [`LeaveStep::AgentUnit`].
     AgentService,
     /// The agent's unit files, removed last: the unit records the data
     /// directory a retry needs.
     AgentUnit,
+    /// The worker's standby DNS resolver (`temps-dns-standby`), stopped
+    /// once no agent runs: a root agent started by hand starts it without
+    /// the agent's unit, and it would keep answering from the state this
+    /// removes.
+    StandbyResolver,
     /// A Docker network, removed only when Temps labelled it as its own.
     DockerNetwork(String),
     /// A network interface (`ip link delete`).
@@ -131,6 +136,9 @@ impl std::fmt::Display for LeaveStep {
         match self {
             Self::AgentService => write!(f, "the temps-agent systemd service"),
             Self::AgentUnit => write!(f, "the temps-agent systemd unit files"),
+            Self::StandbyResolver => {
+                write!(f, "the standby DNS resolver (temps-dns-standby)")
+            }
             Self::DockerNetwork(name) => write!(f, "Docker network '{name}'"),
             Self::Interface(name) | Self::OverlayInterface { name, .. } => {
                 write!(f, "network interface '{name}'")
@@ -175,26 +183,59 @@ pub trait LeaveHost {
     /// The agent still running on this machine, described, if one is:
     /// checked after its service is removed, whatever that step reported.
     fn running_agent(&mut self) -> Option<String>;
+    /// Hold the agent's lock until `leave` ends, once no agent runs, so
+    /// none starts from the config it is removing. Why it could not, if
+    /// it could not.
+    fn claim_agent(&mut self) -> Result<(), String>;
     /// `nft list tables` output, `Ok(None)` without nftables, or why the
     /// listing failed.
     fn nft_tables(&mut self) -> Result<Option<String>, String>;
     fn remove(&mut self, step: &LeaveStep) -> StepOutcome;
 }
 
+/// The overlay network `agent.json` in `data_dir` records: `Ok(None)` when
+/// there is no `agent.json`, or it names none (a worker from before the
+/// name could be chosen, on the default). A config that cannot be read,
+/// is not JSON, or names an invalid overlay is an error: the default would
+/// be a guess, and `leave` could then clean the wrong overlay up and
+/// remove the only record of the right one.
+fn recorded_overlay(
+    data_dir: &Path,
+) -> Result<Option<temps_network::overlay_name::OverlayNames>, String> {
+    let path = data_dir.join(AGENT_CONFIG);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("could not read {}: {error}", path.display())),
+    };
+    let config: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("{} is not valid JSON: {error}", path.display()))?;
+    match config.get("overlay_network_name") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(name)) => {
+            temps_network::overlay_name::OverlayNames::new(name)
+                .map(Some)
+                .map_err(|error| {
+                    format!(
+                        "{} names overlay network '{name}', which is not valid: {error}",
+                        path.display()
+                    )
+                })
+        }
+        Some(other) => Err(format!(
+            "overlay_network_name in {} is not a name: {other}",
+            path.display()
+        )),
+    }
+}
+
 /// The overlay name the worker used: what `agent.json` recorded, or the
-/// default.
+/// default. `execute` refuses first when the record cannot be read
+/// ([`recorded_overlay`]).
 fn overlay_names(data_dir: &Path) -> temps_network::overlay_name::OverlayNames {
-    let recorded = std::fs::read(data_dir.join("agent.json"))
+    recorded_overlay(data_dir)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .and_then(|config| {
-            config
-                .get("overlay_network_name")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string)
-        });
-    recorded
-        .and_then(|name| temps_network::overlay_name::OverlayNames::new(&name).ok())
+        .flatten()
         .unwrap_or_default()
 }
 
@@ -276,6 +317,7 @@ pub fn leave_plan(
         shared(LeaveStep::Interface(
             temps_wireguard::mesh::MESH_INTERFACE.to_string(),
         )),
+        LeaveStep::StandbyResolver,
     ];
     if let Some(reason) = unlisted {
         steps.push(LeaveStep::UnlistedNftTables(reason.to_string()));
@@ -333,7 +375,10 @@ pub fn run_plan(
             LeaveStep::AgentService => {
                 let outcome = host.stop_service();
                 let stopped = matches!(outcome, StepOutcome::Removed | StepOutcome::Absent);
-                match stopped.then(|| host.running_agent()).flatten() {
+                let running = stopped
+                    .then(|| host.running_agent().or_else(|| host.claim_agent().err()))
+                    .flatten();
+                match running {
                     Some(running) => StepOutcome::Failed(format!(
                         "the agent may still be running ({running}); stop it (`sudo systemctl \
                          stop temps-agent`, or end that process) and run `{retry}` again"
@@ -344,6 +389,17 @@ pub fn run_plan(
             LeaveStep::Shared(_) => StepOutcome::Kept(USED_BY_CONTROL_PLANE.to_string()),
             LeaveStep::UnlistedNftTables(reason) => {
                 StepOutcome::Failed(format!("`nft list tables` failed: {reason}"))
+            }
+            // The overlay's VXLAN device runs over the mesh: a network that
+            // stays keeps it.
+            LeaveStep::Interface(name)
+                if name == temps_wireguard::mesh::MESH_INTERFACE && !networks_left.is_empty() =>
+            {
+                StepOutcome::Kept(format!(
+                    "Docker network '{}' is still there and its VXLAN device runs over it; \
+                     once that network is gone, remove it with `sudo ip link delete {name}`",
+                    networks_left.join("', '")
+                ))
             }
             LeaveStep::OverlayInterface { network, .. }
                 if networks_left.contains(&network.as_str()) =>
@@ -410,15 +466,31 @@ impl LeaveArgs {
                  `temps agent service uninstall --remove-mesh`."
             );
         }
-        let unit_dir = std::fs::read_to_string(super::agent_service::UNIT_PATH)
-            .ok()
-            .and_then(|unit| super::agent_service::unit_data_dir(&unit));
         let data_dir = leave_data_dir(
             self.data_dir.as_deref(),
-            unit_dir,
+            super::agent_service::installed_unit_data_dir(),
             super::agent::agent_data_dir,
         )
         .map_err(anyhow::Error::msg)?;
+        let retry = retry_command(&data_dir, &super::agent::agent_data_dir());
+        // A run that changes the machine takes the join lock before it
+        // reads `agent.json`: no join for this data directory runs
+        // meanwhile, so none saves another overlay name after the plan is
+        // made or waits on a registration whose staged token this removes.
+        // Held until `leave` ends. A dry run changes nothing and takes none.
+        let _join_lock = if self.dry_run {
+            None
+        } else {
+            super::agent_service::require_root()?;
+            Some(hold_join_lock(&data_dir, &retry)?)
+        };
+        if let Err(reason) = recorded_overlay(&data_dir) {
+            anyhow::bail!(
+                "{reason}. It records this worker's overlay network, so nothing was changed: \
+                 fix or restore it (or remove it if this worker used the default overlay \
+                 network, temps0) and run `{retry}` again"
+            );
+        }
         let mut host = SystemHost::new(data_dir.clone());
         let listing = host.nft_tables();
         let control_plane = control_plane_on_this_machine();
@@ -446,27 +518,6 @@ impl LeaveArgs {
             }
             return Ok(());
         }
-        super::agent_service::require_root()?;
-        let retry = retry_command(&data_dir, &super::agent::agent_data_dir());
-        // No join for this data directory runs meanwhile: it could be
-        // waiting for the answer to a registration whose staged token this
-        // removes. Held until `leave` ends.
-        let join_lock = data_dir.join(super::process_lock::JOIN_LOCK_FILE);
-        let _join_lock = super::process_lock::hold(&join_lock)
-            .map_err(|error| {
-                anyhow::anyhow!(
-                    "could not take {} ({error}); nothing was changed",
-                    join_lock.display()
-                )
-            })?
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "a `temps join` for {} is running (it holds {}); nothing was changed. Let it \
-                     finish, then run `{retry}` again",
-                    data_dir.display(),
-                    join_lock.display()
-                )
-            })?;
         let report = run_plan(&mut host, &steps, &retry, &mut std::io::stdout());
         if report.not_attempted > 0 {
             anyhow::bail!(
@@ -487,6 +538,26 @@ impl LeaveArgs {
         );
         Ok(())
     }
+}
+
+/// Take `temps join`'s lock for `data_dir`, refusing while a join holds it.
+fn hold_join_lock(data_dir: &Path, retry: &str) -> anyhow::Result<std::fs::File> {
+    let join_lock = data_dir.join(super::process_lock::JOIN_LOCK_FILE);
+    super::process_lock::hold(&join_lock)
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "could not take {} ({error}); nothing was changed",
+                join_lock.display()
+            )
+        })?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "a `temps join` for {} is running (it holds {}); nothing was changed. Let it \
+                 finish, then run `{retry}` again",
+                data_dir.display(),
+                join_lock.display()
+            )
+        })
 }
 
 /// The data directory `leave` cleans: the one the installed agent unit
@@ -605,11 +676,17 @@ fn temps_processes() -> Result<Vec<HostProcess>, String> {
 struct SystemHost {
     /// The agent data directory, holding the running agent's lock.
     data_dir: PathBuf,
+    /// The agent's lock, held from the moment no agent runs until `leave`
+    /// ends ([`LeaveHost::claim_agent`]).
+    agent_lock: Option<std::fs::File>,
 }
 
 impl SystemHost {
     fn new(data_dir: PathBuf) -> Self {
-        Self { data_dir }
+        Self {
+            data_dir,
+            agent_lock: None,
+        }
     }
 }
 
@@ -653,9 +730,61 @@ fn control_plane_unit_installed() -> bool {
     run("systemctl", &["cat", "temps.service"], QUICK_TIMEOUT).is_ok()
 }
 
-/// Whether `program` can be run at all.
-fn available(program: &str) -> bool {
-    run(program, &["--version"], PROBE_TIMEOUT).is_ok()
+/// Whether `program` is installed: `Ok(false)` only when there is no such
+/// executable. A probe that timed out or failed is an error, never "not
+/// installed": `leave` would otherwise report success with that tool's
+/// state still on the machine.
+fn installed(program: &str) -> Result<bool, String> {
+    let mut command = Command::new(program);
+    command.arg("--version");
+    probe_outcome(
+        program,
+        temps_wireguard::vm::output_within(command, None, PROBE_TIMEOUT),
+    )
+}
+
+/// [`installed`] from what running `program --version` returned.
+fn probe_outcome(
+    program: &str,
+    probed: std::io::Result<Option<std::process::Output>>,
+) -> Result<bool, String> {
+    match probed {
+        Ok(Some(output)) if output.status.success() => Ok(true),
+        Ok(Some(output)) => Err(format!(
+            "`{program} --version` failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+        Ok(None) => Err(format!(
+            "`{program} --version` did not finish within {}s and was stopped",
+            PROBE_TIMEOUT.as_secs()
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("could not run `{program} --version`: {error}")),
+    }
+}
+
+/// Where the Docker engine on this machine listens. `leave` asks it, not
+/// whatever `DOCKER_HOST` or a Docker context points at: only the local
+/// engine's "no such network" means the local interfaces carry nothing.
+const LOCAL_DOCKER_HOST: &str = "unix:///var/run/docker.sock";
+
+/// `docker args`, addressed to the local engine ([`LOCAL_DOCKER_HOST`]).
+fn local_docker(args: &[&str]) -> Command {
+    let mut command = Command::new("docker");
+    command
+        .args(args)
+        .env("DOCKER_HOST", LOCAL_DOCKER_HOST)
+        .env_remove("DOCKER_CONTEXT");
+    command
+}
+
+/// [`run`] for `docker args` on the local engine.
+fn run_docker(args: &[&str], timeout: Duration) -> Result<String, String> {
+    bounded_output(
+        local_docker(args),
+        &format!("docker {}", args.join(" ")),
+        timeout,
+    )
 }
 
 /// What `docker network inspect` said about the overlay network.
@@ -711,6 +840,18 @@ fn network_lookup(inspected: Result<String, String>) -> NetworkLookup {
     }
 }
 
+/// What `nft delete table` did. A table already gone is absent, not a
+/// failure: the plan lists tables before the agent is stopped, and stopping
+/// it removes its redirect table. Only nft's own "No such file or
+/// directory" (ENOENT) counts; every other error stays a failure.
+fn nft_delete_outcome(deleted: Result<String, String>) -> StepOutcome {
+    match deleted {
+        Ok(_) => StepOutcome::Removed,
+        Err(reason) if reason.contains("No such file or directory") => StepOutcome::Absent,
+        Err(reason) => StepOutcome::Failed(reason),
+    }
+}
+
 /// Whether `ip link show` failed because the interface does not exist.
 fn interface_missing(reason: &str) -> bool {
     reason.contains("does not exist") || reason.contains("Cannot find device")
@@ -762,8 +903,27 @@ impl LeaveHost for SystemHost {
         }
     }
 
+    fn claim_agent(&mut self) -> Result<(), String> {
+        // Nothing to start an agent from, and no directory to create.
+        if !self.data_dir.is_dir() {
+            return Ok(());
+        }
+        let lock = self.data_dir.join(super::process_lock::AGENT_LOCK_FILE);
+        match super::process_lock::hold(&lock) {
+            Ok(Some(held)) => {
+                self.agent_lock = Some(held);
+                Ok(())
+            }
+            Ok(None) => Err(format!("a process took {} meanwhile", lock.display())),
+            Err(error) => Err(format!(
+                "could not take {} to keep an agent from starting: {error}",
+                lock.display()
+            )),
+        }
+    }
+
     fn nft_tables(&mut self) -> Result<Option<String>, String> {
-        if !available("nft") {
+        if !installed("nft")? {
             return Ok(None);
         }
         run("nft", &["list", "tables"], QUICK_TIMEOUT).map(Some)
@@ -777,12 +937,22 @@ impl LeaveHost for SystemHost {
                 Ok(false) => StepOutcome::Absent,
                 Err(error) => StepOutcome::Failed(error.to_string()),
             },
+            LeaveStep::StandbyResolver => match super::agent_service::stop_standby_for_leave() {
+                Ok(true) => StepOutcome::Removed,
+                Ok(false) => StepOutcome::Absent,
+                Err(error) => StepOutcome::Failed(error.to_string()),
+            },
             LeaveStep::DockerNetwork(name) => {
-                if !available("docker") {
-                    return StepOutcome::Absent;
+                match installed("docker") {
+                    Ok(true) => {}
+                    Ok(false) => return StepOutcome::Absent,
+                    Err(reason) => {
+                        return StepOutcome::Failed(format!(
+                            "could not tell whether Docker is installed: {reason}"
+                        ))
+                    }
                 }
-                let inspected = run(
-                    "docker",
+                let inspected = run_docker(
                     &["network", "inspect", "-f", "{{json .Labels}}", name],
                     QUICK_TIMEOUT,
                 );
@@ -794,7 +964,7 @@ impl LeaveHost for SystemHost {
                          check that it answers)"
                     )),
                     NetworkLookup::Ours => {
-                        match run("docker", &["network", "rm", name], SLOW_TIMEOUT) {
+                        match run_docker(&["network", "rm", name], SLOW_TIMEOUT) {
                             Ok(_) => StepOutcome::Removed,
                             Err(reason) => StepOutcome::Failed(format!(
                                 "{reason} (stop the containers still attached to it first)"
@@ -818,15 +988,20 @@ impl LeaveHost for SystemHost {
                     Err(reason) => StepOutcome::Failed(reason),
                 }
             }
-            LeaveStep::NftTable { family, name } => {
-                match run("nft", &["delete", "table", family, name], QUICK_TIMEOUT) {
-                    Ok(_) => StepOutcome::Removed,
-                    Err(reason) => StepOutcome::Failed(reason),
-                }
-            }
+            LeaveStep::NftTable { family, name } => nft_delete_outcome(run(
+                "nft",
+                &["delete", "table", family, name],
+                QUICK_TIMEOUT,
+            )),
             LeaveStep::FirewalldZone(zone) => {
-                if !available("firewall-cmd") {
-                    return StepOutcome::Absent;
+                match installed("firewall-cmd") {
+                    Ok(true) => {}
+                    Ok(false) => return StepOutcome::Absent,
+                    Err(reason) => {
+                        return StepOutcome::Failed(format!(
+                            "could not tell whether firewalld is installed: {reason}"
+                        ))
+                    }
                 }
                 let zones = match run(
                     "firewall-cmd",
@@ -1095,6 +1270,8 @@ mod tests {
         fail_service: bool,
         service_absent: bool,
         running: Option<String>,
+        /// Why the agent's lock could not be taken, if it could not.
+        claim_refused: Option<String>,
     }
 
     impl LeaveHost for FakeHost {
@@ -1110,6 +1287,10 @@ mod tests {
         }
         fn running_agent(&mut self) -> Option<String> {
             self.running.clone()
+        }
+        fn claim_agent(&mut self) -> Result<(), String> {
+            self.done.push("claim".to_string());
+            self.claim_refused.clone().map_or(Ok(()), Err)
         }
         fn nft_tables(&mut self) -> Result<Option<String>, String> {
             Ok(None)
@@ -1222,9 +1403,143 @@ mod tests {
         }
     }
 
+    /// No agent may start from the config `leave` is removing: one that
+    /// takes the agent's lock first stops the plan, like a running one.
+    #[test]
+    fn an_agent_lock_taken_meanwhile_stops_the_plan() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("node.key.pem"), "key").expect("key");
+        let steps = leave_plan(dir.path(), Ok(None), false);
+        let mut host = FakeHost {
+            claim_refused: Some("a process took agent.lock meanwhile".to_string()),
+            ..FakeHost::default()
+        };
+        let mut out = Vec::new();
+
+        let report = run_plan(&mut host, &steps, BARE_RETRY, &mut out);
+
+        assert_eq!(report.not_attempted, steps.len() - 1);
+        assert_eq!(host.done, vec!["service", "claim"]);
+        assert!(dir.path().join("node.key.pem").exists());
+        let printed = String::from_utf8(out).expect("utf-8");
+        assert!(
+            printed.contains("a process took agent.lock meanwhile"),
+            "{printed}"
+        );
+    }
+
+    /// The standby resolver is stopped only once no agent runs, after the
+    /// agent's service, and before the state it answers from goes.
+    #[test]
+    fn the_standby_resolver_stops_after_the_agent_and_before_its_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let steps = leave_plan(dir.path(), Ok(None), false);
+        let standby = steps
+            .iter()
+            .position(|step| *step == LeaveStep::StandbyResolver)
+            .expect("a standby step");
+        let dns = steps
+            .iter()
+            .position(|step| matches!(step, LeaveStep::Path(path) if path.ends_with("dns")))
+            .expect("a dns step");
+        assert!(standby > 0 && standby < dns);
+
+        // An agent still running: the standby is never touched.
+        let mut host = FakeHost {
+            running: Some("process 42 (temps)".to_string()),
+            ..FakeHost::default()
+        };
+        run_plan(&mut host, &steps, BARE_RETRY, &mut Vec::new());
+        assert!(!host.done.iter().any(|d| d.contains("temps-dns-standby")));
+    }
+
+    /// Only a missing `agent.json`, or one naming no overlay, means the
+    /// default overlay. One that cannot be read or parsed, or names an
+    /// invalid overlay, stops `leave` before it changes anything.
+    #[test]
+    fn an_unreadable_config_is_never_taken_for_the_default_overlay() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = dir.path().join("agent.json");
+        assert_eq!(recorded_overlay(dir.path()), Ok(None));
+
+        std::fs::write(&config, r#"{"node_name":"w1"}"#).expect("write");
+        assert_eq!(recorded_overlay(dir.path()), Ok(None));
+
+        std::fs::write(&config, r#"{"overlay_network_name":"tnet1"}"#).expect("write");
+        assert_eq!(
+            recorded_overlay(dir.path())
+                .expect("valid")
+                .map(|o| o.docker_network),
+            Some("tnet1".to_string())
+        );
+
+        for broken in [
+            "{not json",
+            r#"{"overlay_network_name":"bad name!"}"#,
+            r#"{"overlay_network_name":7}"#,
+        ] {
+            std::fs::write(&config, broken).expect("write");
+            let refused = recorded_overlay(dir.path()).expect_err(broken);
+            assert!(refused.contains("agent.json"), "{refused}");
+        }
+
+        // Not readable as a file at all.
+        std::fs::remove_file(&config).expect("remove");
+        std::fs::create_dir(&config).expect("dir");
+        assert!(recorded_overlay(dir.path()).is_err());
+    }
+
+    /// Only a missing executable is "not installed": a probe that timed
+    /// out or failed is an error the step reports.
+    #[cfg(unix)]
+    #[test]
+    fn a_probe_that_did_not_answer_is_not_a_missing_tool() {
+        use std::os::unix::process::ExitStatusExt;
+        let output = |code: i32| std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: Vec::new(),
+            stderr: b"broken".to_vec(),
+        };
+        assert_eq!(probe_outcome("nft", Ok(Some(output(0)))), Ok(true));
+        assert!(probe_outcome("nft", Ok(Some(output(1))))
+            .expect_err("failed")
+            .contains("broken"));
+        assert!(probe_outcome("nft", Ok(None))
+            .expect_err("timed out")
+            .contains("did not finish"));
+        assert_eq!(
+            probe_outcome(
+                "nft",
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            ),
+            Ok(false)
+        );
+        assert!(probe_outcome(
+            "nft",
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        )
+        .is_err());
+        assert_eq!(installed("temps-no-such-tool-for-leave-tests"), Ok(false));
+    }
+
+    /// Docker is asked on the local engine whatever the operator's
+    /// environment points at: another daemon's "no such network" must not
+    /// make the local overlay's interfaces look free.
+    #[test]
+    fn docker_is_asked_on_the_local_engine() {
+        let command = local_docker(&["network", "inspect", "temps0"]);
+        let envs: Vec<_> = command.get_envs().collect();
+        assert!(envs.contains(&(
+            std::ffi::OsStr::new("DOCKER_HOST"),
+            Some(std::ffi::OsStr::new(LOCAL_DOCKER_HOST))
+        )));
+        assert!(envs.contains(&(std::ffi::OsStr::new("DOCKER_CONTEXT"), None)));
+    }
+
     /// The overlay's VXLAN device and bridge stay while its Docker network
     /// could not be removed: containers still attached to it keep their
-    /// network. The mesh interface and the rest are still removed.
+    /// network, and so does the mesh interface its VXLAN device runs over.
+    /// The rest is still removed.
     #[test]
     fn an_overlay_network_that_stays_keeps_its_interfaces() {
         // It could not be removed (containers attached), or it is not
@@ -1245,8 +1560,16 @@ mod tests {
             assert_eq!(report.failed, usize::from(failing));
             assert!(!host.done.iter().any(|d| d.contains("vxlan-temps0")));
             assert!(!host.done.iter().any(|d| d.contains("br-temps0")));
-            assert!(host.done.iter().any(|d| d.contains("temps-wg0")));
+            assert!(!host.done.iter().any(|d| d.contains("temps-wg0")));
+            assert!(host.done.iter().any(|d| d.contains("temps-dns-standby")));
             let printed = String::from_utf8(out).expect("utf-8");
+            assert!(
+                printed.contains(
+                    "Left network interface 'temps-wg0': Docker network 'temps0' is still there \
+                     and its VXLAN device runs over it"
+                ),
+                "{printed}"
+            );
             assert!(
                 printed.contains(
                     "Left network interface 'br-temps0': Docker network 'temps0' is still there"
@@ -1491,6 +1814,35 @@ mod tests {
             host.done.last().map(String::as_str),
             Some("the temps-agent systemd unit files")
         );
+    }
+
+    /// A table listed in the plan but gone by its step (stopping the agent
+    /// removes its redirect table) is reported absent, so a clean leave
+    /// does not fail on it; any other nft error is still a failure.
+    #[test]
+    fn a_table_gone_before_its_step_does_not_fail_the_leave() {
+        assert_eq!(
+            nft_delete_outcome(Err(
+                "Error: Could not process rule: No such file or directory\n\
+                                    delete table ip temps_internal_proxy"
+                    .to_string()
+            )),
+            StepOutcome::Absent
+        );
+        assert_eq!(nft_delete_outcome(Ok(String::new())), StepOutcome::Removed);
+        assert!(matches!(
+            nft_delete_outcome(Err(
+                "Error: Could not process rule: Operation not permitted".to_string()
+            )),
+            StepOutcome::Failed(_)
+        ));
+        assert!(matches!(
+            nft_delete_outcome(Err(
+                "`nft delete table ip temps_mesh` did not finish within 30s and was stopped"
+                    .to_string()
+            )),
+            StepOutcome::Failed(_)
+        ));
     }
 
     /// `nft list tables` failing on a host with nftables is not "no tables":

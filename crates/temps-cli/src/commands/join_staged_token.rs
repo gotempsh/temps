@@ -100,6 +100,23 @@ pub fn staged_token(
         .map(|entry| entry.token)
 }
 
+/// [`staged_token`] when the control plane has not refused that attempt:
+/// the token it may hold now, so an outbound join proves it is that node
+/// with it (ADR 060's rejoin proof).
+pub fn resumable_staged_token(
+    dir: &Path,
+    node_name: &str,
+    control_plane_url: &str,
+    plane: Option<&str>,
+) -> Option<String> {
+    staged_entries(dir)
+        .into_iter()
+        .find(|entry| {
+            !entry.refused && entry.node_name == node_name && entry.is_for(control_plane_url, plane)
+        })
+        .map(|entry| entry.token)
+}
+
 /// The name most recently staged for `control_plane_url` with identity
 /// `plane`: what the last join asked that control plane for, whose answer
 /// may have been lost. Never a refused attempt, nor a name no node may have.
@@ -122,7 +139,7 @@ pub fn latest_staged_name(
 /// Stage `token` as the one `node_name` registers with at
 /// `control_plane_url`, as the most recent entry, owner-only, replacing the
 /// file atomically. Only that name's entry for that control plane is
-/// replaced; the others stay.
+/// (and plane) is replaced; the others stay, another plane's included.
 pub fn stage_token(
     dir: &Path,
     node_name: &str,
@@ -132,9 +149,7 @@ pub fn stage_token(
 ) -> std::io::Result<()> {
     let mut entries: Vec<StagedToken> = staged_entries(dir)
         .into_iter()
-        .filter(|entry| {
-            !(entry.node_name == node_name && same_url(&entry.control_plane_url, control_plane_url))
-        })
+        .filter(|entry| !(entry.node_name == node_name && entry.is_for(control_plane_url, plane)))
         .collect();
     entries.push(StagedToken {
         node_name: node_name.to_string(),
@@ -146,14 +161,19 @@ pub fn stage_token(
     write_entries(dir, &entries)
 }
 
-/// Mark the attempt staged for `node_name` at `control_plane_url` as refused
-/// by the control plane: its token stays, but it is no longer the default
-/// name of the next join ([`latest_staged_name`]).
-pub fn mark_refused(dir: &Path, node_name: &str, control_plane_url: &str) -> std::io::Result<()> {
+/// Mark the attempt staged for `node_name` at `control_plane_url` and
+/// `plane` as refused by the control plane: its token stays, but it is no
+/// longer the default name of the next join ([`latest_staged_name`]).
+pub fn mark_refused(
+    dir: &Path,
+    node_name: &str,
+    control_plane_url: &str,
+    plane: Option<&str>,
+) -> std::io::Result<()> {
     let mut entries = staged_entries(dir);
     let mut changed = false;
     for entry in &mut entries {
-        if entry.node_name == node_name && same_url(&entry.control_plane_url, control_plane_url) {
+        if entry.node_name == node_name && entry.is_for(control_plane_url, plane) {
             changed |= !entry.refused;
             entry.refused = true;
         }
@@ -195,17 +215,18 @@ fn write_entries(dir: &Path, entries: &[StagedToken]) -> std::io::Result<()> {
     written
 }
 
-/// Remove the entry staged for `node_name` at `control_plane_url` once
-/// `agent.json` holds that registration; another name's unresolved attempt
-/// stays. The file goes when nothing is left. `Ok(false)` when there was
-/// none.
+/// Remove the entry staged for `node_name` at `control_plane_url` and
+/// `plane` once `agent.json` holds that registration; another name's or
+/// another plane's unresolved attempt stays. The file goes when nothing is
+/// left. `Ok(false)` when there was none.
 pub fn clear_staged_token(
     dir: &Path,
     node_name: &str,
     control_plane_url: &str,
+    plane: Option<&str>,
 ) -> std::io::Result<bool> {
     let saved = |entry: &StagedToken| {
-        entry.node_name == node_name && same_url(&entry.control_plane_url, control_plane_url)
+        entry.node_name == node_name && entry.is_for(control_plane_url, plane)
     };
     let entries = staged_entries(dir);
     let had = entries.iter().any(saved);
@@ -281,10 +302,11 @@ mod tests {
         }
 
         assert!(
-            clear_staged_token(dir.path(), "worker-1", "https://cp.example/").expect("cleared")
+            clear_staged_token(dir.path(), "worker-1", "https://cp.example/", None)
+                .expect("cleared")
         );
         assert!(
-            !clear_staged_token(dir.path(), "worker-1", "https://cp.example")
+            !clear_staged_token(dir.path(), "worker-1", "https://cp.example", None)
                 .expect("nothing left")
         );
         assert!(!dir.path().join(STAGED_TOKEN_FILE).exists());
@@ -339,7 +361,9 @@ mod tests {
         )
         .expect("staged");
 
-        assert!(clear_staged_token(dir.path(), "web-1", "https://cp.example").expect("cleared"));
+        assert!(
+            clear_staged_token(dir.path(), "web-1", "https://cp.example", None).expect("cleared")
+        );
 
         assert_eq!(
             staged_token(dir.path(), "web-1", "https://cp.example", None),
@@ -371,7 +395,8 @@ mod tests {
             None
         );
         assert!(
-            clear_staged_token(dir.path(), "web-1", "https://cp.example/api").expect("cleared")
+            clear_staged_token(dir.path(), "web-1", "https://cp.example/api", None)
+                .expect("cleared")
         );
         assert!(!dir.path().join(STAGED_TOKEN_FILE).exists());
     }
@@ -414,6 +439,34 @@ mod tests {
         );
     }
 
+    /// One name at one URL staged for two planes keeps both: staging,
+    /// refusing or saving it for one plane never replaces, marks or clears
+    /// the other plane's unresolved attempt.
+    #[test]
+    fn another_planes_attempt_under_the_same_name_survives() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cp = "https://cp.example";
+        stage_token(dir.path(), "web-1", cp, Some("ca:aaaa"), "token-a").expect("staged");
+        stage_token(dir.path(), "web-1", cp, Some("ca:bbbb"), "token-b").expect("staged");
+        assert_eq!(
+            staged_token(dir.path(), "web-1", cp, Some("ca:aaaa")).as_deref(),
+            Some("token-a")
+        );
+
+        mark_refused(dir.path(), "web-1", cp, Some("ca:bbbb")).expect("marked");
+        assert_eq!(
+            resumable_staged_token(dir.path(), "web-1", cp, Some("ca:aaaa")).as_deref(),
+            Some("token-a")
+        );
+
+        assert!(clear_staged_token(dir.path(), "web-1", cp, Some("ca:bbbb")).expect("cleared"));
+        assert_eq!(
+            staged_token(dir.path(), "web-1", cp, Some("ca:aaaa")).as_deref(),
+            Some("token-a")
+        );
+        assert_eq!(staged_token(dir.path(), "web-1", cp, Some("ca:bbbb")), None);
+    }
+
     /// Saving one name's registration clears that entry only: another
     /// name's attempt, whose answer may have been lost, keeps its token.
     #[test]
@@ -423,7 +476,7 @@ mod tests {
         stage_token(dir.path(), "worker-1", cp, None, "token-1").expect("staged");
         stage_token(dir.path(), "worker-2", cp, None, "token-2").expect("staged");
 
-        assert!(clear_staged_token(dir.path(), "worker-2", cp).expect("cleared"));
+        assert!(clear_staged_token(dir.path(), "worker-2", cp, None).expect("cleared"));
 
         assert_eq!(
             staged_token(dir.path(), "worker-1", cp, None).as_deref(),
@@ -447,7 +500,7 @@ mod tests {
         );
 
         stage_token(dir.path(), "worker-2", cp, None, "token-2").expect("staged");
-        mark_refused(dir.path(), "worker-2", cp).expect("marked");
+        mark_refused(dir.path(), "worker-2", cp, None).expect("marked");
         assert_eq!(
             latest_staged_name(dir.path(), cp, None).as_deref(),
             Some("worker-1")

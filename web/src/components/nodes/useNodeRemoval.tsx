@@ -155,6 +155,23 @@ export function removedNodeNotice(removal: RemoveNodeResponse | undefined): {
   return description ? { description } : {}
 }
 
+/**
+ * The cluster members a refused or failed removal had already retired
+ * (`retired_members` on its problem): they are gone from their clusters even
+ * though the node was not removed, so the operator must hear about them. A
+ * sentence to add to what the failure says, or undefined when there are none.
+ */
+export function retiredMembersNote(error: unknown): string | undefined {
+  const retired = (error as { retired_members?: unknown } | null)
+    ?.retired_members
+  if (!Array.isArray(retired)) return undefined
+  const members = retired.filter(
+    (member): member is string => typeof member === 'string' && member !== ''
+  )
+  if (members.length === 0) return undefined
+  return `Cluster members already retired before it stopped: ${members.join('; ')}. Add a member on another node to each of these services to restore its redundancy.`
+}
+
 export interface UseNodeRemovalOptions {
   nodeId: number
   nodeName: string
@@ -241,6 +258,14 @@ export function useNodeRemoval({
       if (resp.error) {
         if (handleSensitiveActionError(resp.error, () => handleRemove(force))) {
           return
+        }
+        // Members retired before the removal stopped stay retired: say so
+        // whichever way the refusal is shown.
+        const retiredNote = retiredMembersNote(resp.error)
+        if (retiredNote) {
+          toast.warning('Cluster members were retired', {
+            description: retiredNote,
+          })
         }
         // Containers Temps placed on the node may still exist: keep the
         // dialog open with the list so the operator decides whether the
