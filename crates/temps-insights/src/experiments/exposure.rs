@@ -203,15 +203,16 @@ impl FlagExposureSink for ExposureRecorder {
     }
 }
 
-/// Insert a batch, keeping each visitor's earliest exposure. Rows for an
-/// experiment no longer running, a visitor since deleted, or a time at or
-/// after the experiment's planned end (which the safety checker may reach a
-/// few minutes late) are skipped.
-/// Exposures land only for experiments that are running, and each locks
-/// its experiment row (`FOR SHARE`) while it inserts: a start that fails and
-/// returns its experiment to a draft either waits for this insert and then
-/// deletes what it wrote, or runs first, so this insert finds a draft and
-/// writes nothing.
+/// Insert a batch, keeping each visitor's earliest exposure. A row lands
+/// when its time is before the experiment's end (the earlier of its planned
+/// end and its stop), so the last batch queued before a stop still lands
+/// after it. Rows for a draft, a visitor since deleted, or a time at or
+/// after the end (which the safety checker may reach a few minutes late)
+/// are skipped.
+/// Each row locks its experiment row (`FOR SHARE`) while it inserts: a
+/// start that fails and returns its experiment to a draft either waits for
+/// this insert and then deletes what it wrote, or runs first, so this
+/// insert finds a draft and writes nothing.
 pub async fn write_batch(db: &DatabaseConnection, batch: &[ExposureRow]) -> Result<u64, DbErr> {
     if batch.is_empty() {
         return Ok(0);
@@ -228,8 +229,10 @@ pub async fn write_batch(db: &DatabaseConnection, batch: &[ExposureRow]) -> Resu
                  SELECT u.experiment_id, u.visitor_id, u.variant, u.exposed_at \
                  FROM unnest({ids}::int[], {visitors}::int[], {variants}::text[], {at}::timestamptz[]) \
                       AS u(experiment_id, visitor_id, variant, exposed_at) \
-                 JOIN experiments x ON x.id = u.experiment_id AND x.status = 'running' \
-                      AND (x.ends_at IS NULL OR u.exposed_at < x.ends_at) \
+                 JOIN experiments x ON x.id = u.experiment_id \
+                      AND x.status IN ('running', 'stopping', 'stopped', 'completed') \
+                      AND (LEAST(x.ends_at, x.stopped_at) IS NULL \
+                           OR u.exposed_at < LEAST(x.ends_at, x.stopped_at)) \
                  JOIN visitor v ON v.id = u.visitor_id AND v.project_id = x.project_id \
                  ORDER BY u.exposed_at \
                  FOR SHARE OF x \

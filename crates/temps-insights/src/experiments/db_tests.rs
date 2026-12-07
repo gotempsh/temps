@@ -1775,6 +1775,93 @@ async fn exposures_after_the_planned_end_are_neither_written_nor_counted() {
     assert_eq!(exposed.get("control"), Some(&1));
 }
 
+/// The last batch queued before a stop is written after it, and a
+/// completion recorded minutes after the planned end does not widen what
+/// results count.
+#[tokio::test]
+async fn exposures_queued_before_a_stop_land_and_a_late_completion_keeps_the_window() {
+    use sea_orm::EntityTrait;
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let real: Arc<dyn super::flags::ExperimentFlags> = Arc::new(FlagService::new(db.clone()));
+    let (project_id, id, service, _) = running_experiment(&db, "queued-at-stop", real).await;
+    let environment = scalar_i32(
+        &db,
+        "SELECT id AS n FROM environments WHERE project_id = $1 ORDER BY id LIMIT 1",
+        project_id,
+    )
+    .await;
+    let before = create_visitor(&db, project_id, environment, "before", None, None, 1).await;
+    let after = create_visitor(&db, project_id, environment, "after", None, None, 1).await;
+    let row = |visitor_id, at| ExposureRow {
+        experiment_id: id,
+        visitor_id,
+        variant: "control".into(),
+        at,
+    };
+    let stop_at = Utc::now();
+    service
+        .end(
+            project_id,
+            id,
+            StopIntent {
+                outcome: ExperimentStatus::Stopped,
+                reason: Some("Enough".into()),
+                serve_control: false,
+                by: None,
+            },
+            stop_at,
+        )
+        .await
+        .expect("stop");
+    // The writer flushes after the stop.
+    assert_eq!(
+        write_batch(db.as_ref(), &[row(before, stop_at - Duration::seconds(1))])
+            .await
+            .expect("queued before the stop"),
+        1
+    );
+    assert_eq!(
+        write_batch(db.as_ref(), &[row(after, stop_at + Duration::seconds(1))])
+            .await
+            .expect("after the stop"),
+        0
+    );
+
+    // A completion the checker recorded 10 minutes after the planned end
+    // counts up to the planned end only.
+    let model = temps_entities::experiments::Entity::find_by_id(id)
+        .one(db.as_ref())
+        .await
+        .expect("load")
+        .expect("experiment");
+    let ends_at = model.ends_at.expect("a planned end");
+    let completed = temps_entities::experiments::Model {
+        status: "completed".into(),
+        stopped_at: Some(ends_at + Duration::minutes(10)),
+        ..model
+    };
+    db.execute(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "INSERT INTO experiment_exposures (experiment_id, visitor_id, variant, exposed_at) \
+         VALUES ($1, $2, 'control', $3)",
+        [
+            id.into(),
+            after.into(),
+            (ends_at + Duration::minutes(5)).into(),
+        ],
+    ))
+    .await
+    .expect("exposure between the planned end and the completion");
+    let exposed = service
+        .exposed_by_variant(project_id, &completed, ends_at + Duration::minutes(20))
+        .await
+        .expect("count");
+    assert_eq!(exposed.get("control"), Some(&1));
+}
+
 async fn scalar_i32(db: &DatabaseConnection, sql: &str, value: i32) -> i32 {
     db.query_one(sea_orm::Statement::from_sql_and_values(
         sea_orm::DatabaseBackend::Postgres,

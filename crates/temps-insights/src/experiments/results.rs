@@ -364,16 +364,18 @@ impl ExperimentService {
         Ok(counts)
     }
 
-    /// The window results read: from the start to the end, the stop or now.
+    /// The window results read: from the start to the earliest of the
+    /// planned end, the stop and now. A completion the safety checker
+    /// records minutes after the planned end does not extend it, so
+    /// conversions and errors stop counting where exposures did.
     fn window(
         model: &experiments::Model,
         now: DateTime<Utc>,
     ) -> (Option<DateTime<Utc>>, DateTime<Utc>) {
-        let end = model
-            .stopped_at
-            .or(model.ends_at)
-            .map(|t| t.min(now))
-            .unwrap_or(now);
+        let end = [model.ends_at, model.stopped_at]
+            .into_iter()
+            .flatten()
+            .fold(now, DateTime::min);
         (model.started_at, end)
     }
 
