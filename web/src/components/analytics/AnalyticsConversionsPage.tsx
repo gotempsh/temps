@@ -1,13 +1,14 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { useState } from 'react'
-import { Route, Routes } from 'react-router'
+import { useMemo } from 'react'
+import { Route, Routes, useSearchParams } from 'react-router'
 import type { ProjectResponse } from '@/api/client/types.gen'
 import { ConversionsCard } from '@/components/analytics/overview/ConversionsCard'
+import { useEnvironmentFilter } from '@/components/project-frame/use-environment-filter'
+import { useAdvancingDateRange } from '@/hooks/useAdvancingDateRange'
+import { dateFilterFromParams } from '@/hooks/useAnalyticsDateRange'
 import { GoalFormPage } from './GoalFormPage'
-
-const DAY_MS = 24 * 60 * 60 * 1000
 
 /**
  * `analytics/conversions/*`: the goals, and the page that adds or edits
@@ -28,22 +29,29 @@ export function AnalyticsConversionsPage({
 }
 
 /**
- * `analytics/conversions`: the project's goals over the last 30 days, where
- * one is added. Unlike the overview it is reachable before any event has
- * arrived, so a link that says "Add a goal" lands where that is done.
+ * `analytics/conversions`: the project's goals over the range in the URL
+ * (the overview's "View all" carries its own), the last 30 days without
+ * one, where a goal is added. Unlike the overview it is reachable before any
+ * event has arrived, so a link that says "Add a goal" lands where that is
+ * done.
  */
 function ConversionsOverview({ project }: { project: ProjectResponse }) {
-  // Fixed for the visit, so the stats query key does not change each render.
-  const [range] = useState(() => {
-    const end = new Date()
-    return { start: new Date(end.getTime() - 30 * DAY_MS), end }
-  })
+  const [searchParams] = useSearchParams()
+  const filter = searchParams.get('filter') ?? '30days'
+  const from = searchParams.get('from')
+  const to = searchParams.get('to')
+  const dateFilter = useMemo(
+    () => dateFilterFromParams(filter, from, to),
+    [filter, from, to]
+  )
+  const { startDate, endDate } = useAdvancingDateRange(dateFilter)
+  const [environment] = useEnvironmentFilter()
   return (
     <ConversionsCard
       project={project}
-      startDate={range.start}
-      endDate={range.end}
-      environment={undefined}
+      startDate={startDate}
+      endDate={endDate}
+      environment={environment}
     />
   )
 }

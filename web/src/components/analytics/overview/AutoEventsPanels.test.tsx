@@ -9,7 +9,7 @@ import { MemoryRouter } from 'react-router'
 import type { ProjectResponse } from '@/api/client/types.gen'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
-import { NotFoundCard, OutboundLinksCard } from './AutoEventsCards'
+import { NotFoundPanel, OutboundLinksPanel } from './AutoEventsPanels'
 
 installBrowserWindow()
 afterEach(cleanup)
@@ -54,7 +54,7 @@ test('ranks outbound link destinations by clicks', async () => {
       })
     },
   })
-  const view = renderWithClient(<OutboundLinksCard {...range} />)
+  const view = renderWithClient(<OutboundLinksPanel {...range} />)
 
   const list = await view.findByRole('list', { name: 'Outbound links' })
   expect(list.textContent).toContain('partner.example.org/pricing')
@@ -76,7 +76,7 @@ test('an empty outbound card explains itself and links to the setup', async () =
         items: [],
       }),
   })
-  const view = renderWithClient(<OutboundLinksCard {...range} />)
+  const view = renderWithClient(<OutboundLinksPanel {...range} />)
 
   expect(await view.findByText(/No outbound link clicks/)).toBeTruthy()
   const setup = view.getByRole('link', { name: 'Tracker setup' })
@@ -126,7 +126,7 @@ test('lists 404 paths with the page that linked to them', async () => {
       })
     },
   })
-  const view = renderWithClient(<NotFoundCard {...range} />)
+  const view = renderWithClient(<NotFoundPanel {...range} />)
 
   const list = await view.findByRole('list', {
     name: 'Paths answered with 404',
@@ -152,7 +152,7 @@ test('still lists 404 paths when the server rejects the referrer dimension', asy
         : jsonResponse(pathsResponse())
     },
   })
-  const view = renderWithClient(<NotFoundCard {...range} />)
+  const view = renderWithClient(<NotFoundPanel {...range} />)
 
   const list = await view.findByRole('list', {
     name: 'Paths answered with 404',

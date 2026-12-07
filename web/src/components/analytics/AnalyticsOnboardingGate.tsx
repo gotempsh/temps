@@ -58,9 +58,11 @@ export function AnalyticsOnboardingGate({
 export function AnalyticsNotInstalledState({
   project,
   feature,
+  size = 'default',
 }: {
   project: ProjectResponse
   feature: AnalyticsOnboardingFeature
+  size?: 'default' | 'compact'
 }) {
   const copy = ANALYTICS_ONBOARDING_COPY[feature]
   return (
@@ -68,7 +70,8 @@ export function AnalyticsNotInstalledState({
       <CardContent>
         <EmptyState
           icon={Activity}
-          title={`${copy.title} needs web analytics`}
+          size={size}
+          title={copy.heading ?? `${copy.title} needs web analytics`}
           description={
             <div className="space-y-2 text-sm text-muted-foreground">
               <p>{copy.example}</p>
