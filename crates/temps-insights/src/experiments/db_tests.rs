@@ -24,7 +24,7 @@ use tokio::sync::mpsc;
 
 use super::exposure::{write_batch, ExposureRecorder, ExposureRow, RunningIndex};
 use super::safety::SafetyChecker;
-use super::service::ExperimentService;
+use super::service::{EndedBy, ExperimentService, StopIntent};
 use super::types::*;
 use crate::common::StorageProfile;
 use crate::persons::db_tests::{create_project, create_visitor, test_db};
@@ -379,9 +379,12 @@ async fn an_experiment_runs_reports_and_stops_itself_on_a_breach() {
         .end(
             project_id,
             second.id,
-            ExperimentStatus::Stopped,
-            Some("x".into()),
-            false,
+            StopIntent {
+                outcome: ExperimentStatus::Stopped,
+                reason: Some("x".into()),
+                serve_control: false,
+                by: None,
+            },
             now,
         )
         .await
@@ -691,9 +694,12 @@ async fn a_stop_that_fails_part_way_keeps_the_true_original_rules_on_retry() {
         service.end(
             project_id,
             experiment_id,
-            ExperimentStatus::Stopped,
-            Some("Error rate up".into()),
-            true,
+            StopIntent {
+                outcome: ExperimentStatus::Stopped,
+                reason: Some("Error rate up".into()),
+                serve_control: true,
+                by: None,
+            },
             now,
         )
     };
@@ -750,9 +756,12 @@ async fn two_concurrent_stops_leave_one_winner_and_the_originals_intact() {
         service.end(
             project_id,
             experiment_id,
-            ExperimentStatus::Stopped,
-            Some("Stop".into()),
-            control,
+            StopIntent {
+                outcome: ExperimentStatus::Stopped,
+                reason: Some("Stop".into()),
+                serve_control: control,
+                by: None,
+            },
             now,
         )
     };
@@ -1063,9 +1072,12 @@ async fn the_safety_checker_finishes_an_automatic_stop_that_failed_part_way() {
         .end(
             project_id,
             experiment_id,
-            ExperimentStatus::Stopped,
-            Some("Automatic stop: error rate up".into()),
-            true,
+            StopIntent {
+                outcome: ExperimentStatus::Stopped,
+                reason: Some("Automatic stop: error rate up".into()),
+                serve_control: true,
+                by: Some(EndedBy::SafetyCheck),
+            },
             now,
         )
         .await
@@ -1095,6 +1107,11 @@ async fn the_safety_checker_finishes_an_automatic_stop_that_failed_part_way() {
         stopped.stop_reason.as_deref(),
         Some("Automatic stop: error rate up")
     );
+    assert_eq!(
+        (stopped.stop_source, stopped.stopped_by),
+        (Some(ExperimentStopSource::SafetyCheck), None),
+        "the resumed stop keeps what the first attempt recorded"
+    );
     assert_eq!(stopped.replaced_rules.unwrap_or_default().len(), 1);
     let flag = real.get(project_id, "checkout-button").await.unwrap();
     assert_eq!(
@@ -1102,6 +1119,56 @@ async fn the_safety_checker_finishes_an_automatic_stop_that_failed_part_way() {
         Some(serde_json::json!("control"))
     );
     assert_eq!(parse_rules(&flag.environments[0]), Some(vec![]));
+}
+
+/// A stop by hand records who stopped it, so the console can tell it from
+/// an automatic stop or a planned end.
+#[tokio::test]
+async fn a_stop_by_hand_records_the_user() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db: Arc<DatabaseConnection> = test_db.connection_arc();
+    let flags = Arc::new(FlagService::new(db.clone()));
+    let (project_id, experiment_id, service, _) =
+        running_experiment(&db, "stop-by-hand", flags).await;
+    db.execute_unprepared(
+        "INSERT INTO users (id, name, email) VALUES (9921, 'Owner', 'owner@example.test')",
+    )
+    .await
+    .expect("user");
+    assert_eq!(
+        service
+            .get(project_id, experiment_id)
+            .await
+            .unwrap()
+            .stop_source,
+        None,
+        "a running experiment has not been ended"
+    );
+
+    let stopped = service
+        .end(
+            project_id,
+            experiment_id,
+            StopIntent {
+                outcome: ExperimentStatus::Stopped,
+                reason: Some("Wrong audience".into()),
+                serve_control: false,
+                by: Some(EndedBy::User(9921)),
+            },
+            Utc::now(),
+        )
+        .await
+        .expect("stop");
+    assert_eq!(
+        (stopped.status, stopped.stop_source, stopped.stopped_by),
+        (
+            ExperimentStatus::Stopped,
+            Some(ExperimentStopSource::User),
+            Some(9921)
+        )
+    );
 }
 
 #[tokio::test]
@@ -1129,9 +1196,12 @@ async fn a_stop_whose_rate_restore_fails_stays_pending_and_is_retried() {
         service.end(
             project_id,
             experiment_id,
-            ExperimentStatus::Stopped,
-            Some("Stop".into()),
-            false,
+            StopIntent {
+                outcome: ExperimentStatus::Stopped,
+                reason: Some("Stop".into()),
+                serve_control: false,
+                by: None,
+            },
             Utc::now(),
         )
     };
@@ -1211,9 +1281,12 @@ impl super::flags::ExperimentFlags for StopDuringRaise {
                     .end(
                         project_id,
                         id,
-                        ExperimentStatus::Stopped,
-                        Some("Stopped mid-start".into()),
-                        false,
+                        StopIntent {
+                            outcome: ExperimentStatus::Stopped,
+                            reason: Some("Stopped mid-start".into()),
+                            serve_control: false,
+                            by: None,
+                        },
                         Utc::now(),
                     )
                     .await;

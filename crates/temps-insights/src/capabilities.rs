@@ -115,6 +115,8 @@ struct Facts {
     slug: String,
     identity_mode: String,
     has_goals: bool,
+    /// An experiment can measure a funnel instead of a goal.
+    has_funnels: bool,
     has_revenue_integration: bool,
     has_ai_usage: bool,
 }
@@ -150,6 +152,7 @@ impl CapabilityService {
         let sql = format!(
             "SELECT p.slug, p.analytics_identity_mode::text AS identity_mode, \
                  EXISTS (SELECT 1 FROM analytics_goals g WHERE g.project_id = p.id) AS has_goals, \
+                 EXISTS (SELECT 1 FROM funnels f WHERE f.project_id = p.id) AS has_funnels, \
                  EXISTS (SELECT 1 FROM revenue_integrations r WHERE r.project_id = p.id) AS has_revenue_integration, \
                  EXISTS (SELECT 1 FROM ai_usage_logs u WHERE u.project_id = p.id \
                          AND u.timestamp > NOW() - INTERVAL '30 days') AS has_ai_usage \
@@ -314,13 +317,12 @@ impl CapabilityService {
                 cookieless_reason("a returning visitor cannot be kept on the variant they saw"),
                 console::identity(&facts.slug),
             )
-        } else if facts.has_goals {
+        } else if facts.has_goals || facts.has_funnels {
             ready(InsightsFeature::Experiments)
         } else {
             missing(
                 InsightsFeature::Experiments,
-                "The project defines no conversion goals for an experiment to measure (a funnel \
-                 also works)"
+                "The project defines no conversion goal or funnel for an experiment to measure"
                     .into(),
                 console::goals(&facts.slug),
             )
@@ -409,6 +411,7 @@ mod tests {
             ("slug".to_string(), "shop".into()),
             ("identity_mode".to_string(), "persistent".into()),
             ("has_goals".to_string(), goals.into()),
+            ("has_funnels".to_string(), false.into()),
             ("has_revenue_integration".to_string(), revenue.into()),
             ("has_ai_usage".to_string(), (goals && revenue).into()),
         ])
@@ -528,6 +531,25 @@ mod tests {
             }
         }
         assert_eq!(caps.request_logs_backend, "clickhouse");
+    }
+
+    /// An experiment can measure a funnel, so a project with funnels and
+    /// no goals can run one.
+    #[tokio::test]
+    async fn a_funnel_is_enough_for_an_experiment() {
+        let mut row = facts_row(false, false);
+        row.insert("has_funnels".to_string(), true.into());
+        let db = MockDatabase::new(DatabaseBackend::Postgres).append_query_results([vec![row]]);
+        let caps = service(db, StorageProfile::postgres_only())
+            .for_project(7)
+            .await
+            .unwrap();
+        let feature = |f: InsightsFeature| caps.features.iter().find(|c| c.feature == f).unwrap();
+        assert!(feature(InsightsFeature::Experiments).configured);
+        assert!(
+            !feature(InsightsFeature::PersonConversions).configured,
+            "goals are still missing elsewhere"
+        );
     }
 
     #[tokio::test]

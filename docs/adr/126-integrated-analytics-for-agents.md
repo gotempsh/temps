@@ -379,7 +379,9 @@ bounded query per rule per tick, never on ingest.
   running experiments per tick, least recently checked first
   (`safety_checked_at`), so every one is reached however many run. A stop
   claims the experiment (`stopping`) and records what it set out to do
-  (`stop_outcome`, `stop_reason`, `stop_serve_control`); one that fails
+  (`stop_outcome`, `stop_reason`, `stop_serve_control`) and what ended
+  it (`stop_source`: `user` with `stopped_by`, `safety_check` or
+  `planned_end`, which the experiment response shows); one that fails
   part way releases its claim, and each tick first finishes such stops
   (released, or claimed more than five minutes ago) as recorded, with an
   `EXPERIMENT_STOP_RESUMED` audit entry and a notification. Update and

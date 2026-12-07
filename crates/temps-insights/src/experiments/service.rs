@@ -43,10 +43,45 @@ const MAX_TEXT_LEN: usize = 2_000;
 pub(super) const STOP_CLAIM_SECS: i64 = 300;
 
 /// What a stop sets out to do, recorded when it claims the experiment.
-struct StopIntent {
-    outcome: ExperimentStatus,
-    reason: Option<String>,
-    serve_control: bool,
+/// How a stop ends an experiment.
+#[derive(Debug, Clone)]
+pub struct StopIntent {
+    /// `stopped` (early) or `completed`.
+    pub outcome: ExperimentStatus,
+    pub reason: Option<String>,
+    /// Serve the control in every environment.
+    pub serve_control: bool,
+    /// What ends it; `None` (a resumed stop) keeps what the first attempt
+    /// recorded.
+    pub by: Option<EndedBy>,
+}
+
+/// What ends an experiment, recorded on it when the stop claims it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndedBy {
+    /// A user, by hand.
+    User(i32),
+    /// The safety check's automatic stop.
+    SafetyCheck,
+    /// Its planned end.
+    PlannedEnd,
+}
+
+impl EndedBy {
+    fn source(self) -> ExperimentStopSource {
+        match self {
+            Self::User(_) => ExperimentStopSource::User,
+            Self::SafetyCheck => ExperimentStopSource::SafetyCheck,
+            Self::PlannedEnd => ExperimentStopSource::PlannedEnd,
+        }
+    }
+
+    fn user(self) -> Option<i32> {
+        match self {
+            Self::User(id) => Some(id),
+            Self::SafetyCheck | Self::PlannedEnd => None,
+        }
+    }
 }
 
 pub struct ExperimentService {
@@ -220,6 +255,13 @@ pub fn to_response(model: experiments::Model, flag_key: String) -> ExperimentRes
         ends_at: model.ends_at,
         stopped_at: model.stopped_at,
         stop_reason: model.stop_reason,
+        stop_source: model
+            .stop_source
+            .as_deref()
+            .and_then(ExperimentStopSource::parse),
+        stopped_by: model.stopped_by,
+        breach_notified_at: model.breach_notified_at,
+        safety_checked_at: model.safety_checked_at,
         replaced_rules: Some(replaced_rules),
         created_at: model.created_at,
         updated_at: model.updated_at,
@@ -823,13 +865,18 @@ impl ExperimentService {
         let sql = format!(
             "UPDATE experiments SET status = 'stopping', stop_claimed_at = {now}, \
                  stop_outcome = {outcome}, stop_reason = {reason}, \
-                 stop_serve_control = stop_serve_control OR {serve}, updated_at = {now} \
+                 stop_serve_control = stop_serve_control OR {serve}, \
+                 stop_source = COALESCE({source}::text, stop_source), \
+                 stopped_by = CASE WHEN {source}::text IS NULL THEN stopped_by ELSE {by}::int4 END, \
+                 updated_at = {now} \
              WHERE id = {id} AND project_id = {p} AND (status = 'running' OR ( \
                  status = 'stopping' AND (stop_claimed_at IS NULL OR stop_claimed_at < {stale})))",
             now = b.push(now),
             outcome = b.push(intent.outcome.as_str()),
             reason = b.push(intent.reason.clone()),
             serve = b.push(intent.serve_control),
+            source = b.push(intent.by.map(|by| by.source().as_str().to_string())),
+            by = b.push(intent.by.and_then(EndedBy::user)),
             id = b.push(experiment_id),
             p = b.push(project_id),
             stale = b.push(now - Duration::seconds(STOP_CLAIM_SECS)),
@@ -962,15 +1009,22 @@ impl ExperimentService {
     /// is switched to the control after its originals are recorded. If
     /// anything fails, the experiment stays `stopping` with its claim
     /// released, and stopping it again resumes.
+    ///
+    /// `intent.by` is recorded as what ended it; `None` (a resumed stop)
+    /// keeps what the first attempt recorded.
     pub async fn end(
         &self,
         project_id: i32,
         experiment_id: i32,
-        outcome: ExperimentStatus,
-        reason: Option<String>,
-        serve_control: bool,
+        intent: StopIntent,
         now: DateTime<Utc>,
     ) -> Result<ExperimentResponse, InsightsError> {
+        let StopIntent {
+            outcome,
+            reason,
+            serve_control,
+            by,
+        } = intent;
         let (model, flag_key) = self.load(project_id, experiment_id).await?;
         if model.status != ExperimentStatus::Running.as_str()
             && model.status != ExperimentStatus::Stopping.as_str()
@@ -998,6 +1052,7 @@ impl ExperimentService {
             outcome,
             reason: reason.clone(),
             serve_control,
+            by,
         };
         self.claim_stop(project_id, experiment_id, &intent, now)
             .await?;
@@ -1201,6 +1256,8 @@ mod tests {
             stop_serve_control: false,
             breach_notified_at: None,
             safety_checked_at: None,
+            stop_source: None,
+            stopped_by: None,
             created_by: None,
             created_at: now,
             updated_at: now,

@@ -489,9 +489,12 @@ pub async fn stop_experiment(
         .end(
             project_id,
             experiment_id,
-            ExperimentStatus::Stopped,
-            Some(request.reason.clone()),
-            request.serve_control,
+            StopIntent {
+                outcome: ExperimentStatus::Stopped,
+                reason: Some(request.reason.clone()),
+                serve_control: request.serve_control,
+                by: Some(EndedBy::User(auth.user_id())),
+            },
             Utc::now(),
         )
         .await?;
@@ -708,6 +711,8 @@ mod tests {
             stop_serve_control: false,
             breach_notified_at: None,
             safety_checked_at: None,
+            stop_source: None,
+            stopped_by: None,
             created_by: None,
             created_at: now,
             updated_at: now,

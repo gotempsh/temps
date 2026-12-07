@@ -34,7 +34,7 @@ use temps_entities::{experiment_safety_settings, experiments, projects};
 use tracing::{debug, error, info, warn};
 
 use super::results::Thresholds;
-use super::service::ExperimentService;
+use super::service::{EndedBy, ExperimentService, StopIntent};
 use super::types::*;
 use crate::common::{statement, Binds};
 use crate::error::InsightsError;
@@ -388,9 +388,12 @@ impl SafetyChecker {
                     .end(
                         project_id,
                         experiment_id,
-                        ExperimentStatus::Completed,
-                        None,
-                        false,
+                        StopIntent {
+                            outcome: ExperimentStatus::Completed,
+                            reason: None,
+                            serve_control: false,
+                            by: Some(EndedBy::PlannedEnd),
+                        },
                         now,
                     )
                     .await
@@ -430,9 +433,12 @@ impl SafetyChecker {
                 .end(
                     project_id,
                     experiment_id,
-                    ended_as,
-                    model.stop_reason.clone(),
-                    model.stop_serve_control,
+                    StopIntent {
+                        outcome: ended_as,
+                        reason: model.stop_reason.clone(),
+                        serve_control: model.stop_serve_control,
+                        by: None,
+                    },
                     now,
                 )
                 .await
@@ -528,9 +534,12 @@ impl SafetyChecker {
                 .end(
                     project_id,
                     experiment_id,
-                    ExperimentStatus::Stopped,
-                    Some(reason.clone()),
-                    true,
+                    StopIntent {
+                        outcome: ExperimentStatus::Stopped,
+                        reason: Some(reason.clone()),
+                        serve_control: true,
+                        by: Some(EndedBy::SafetyCheck),
+                    },
                     now,
                 )
                 .await?;
@@ -635,6 +644,20 @@ mod tests {
             ..Default::default()
         })
         .contains("min_exposed_per_variant"));
+        // The documented lowest is the enforced one.
+        assert!(refused(UpdateExperimentSafetySettingsRequest {
+            min_exposed_per_variant: Some(99),
+            ..Default::default()
+        })
+        .contains("at least 100"));
+        validate_settings(
+            4,
+            &UpdateExperimentSafetySettingsRequest {
+                min_exposed_per_variant: Some(100),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         validate_settings(4, &UpdateExperimentSafetySettingsRequest::default()).unwrap();
     }
 

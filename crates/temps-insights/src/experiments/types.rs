@@ -51,6 +51,37 @@ impl ExperimentStatus {
     }
 }
 
+/// What ended an experiment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ExperimentStopSource {
+    /// A user stopped it (`stopped_by`).
+    User,
+    /// The safety check stopped it automatically on a breach.
+    SafetyCheck,
+    /// It ran for its planned days.
+    PlannedEnd,
+}
+
+impl ExperimentStopSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::SafetyCheck => "safety_check",
+            Self::PlannedEnd => "planned_end",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "user" => Some(Self::User),
+            "safety_check" => Some(Self::SafetyCheck),
+            "planned_end" => Some(Self::PlannedEnd),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct CreateExperimentRequest {
     #[schema(example = "New checkout button")]
@@ -149,6 +180,15 @@ pub struct ExperimentResponse {
     pub ends_at: Option<DateTime<Utc>>,
     pub stopped_at: Option<DateTime<Utc>>,
     pub stop_reason: Option<String>,
+    /// What ended it, once it is stopping, stopped or completed.
+    pub stop_source: Option<ExperimentStopSource>,
+    /// The user who stopped it, when `stop_source` is `user`.
+    pub stopped_by: Option<i32>,
+    /// When a safety breach was notified while automatic stop was off.
+    pub breach_notified_at: Option<DateTime<Utc>>,
+    /// When the safety check last looked at it (every five minutes while
+    /// it runs).
+    pub safety_checked_at: Option<DateTime<Utc>>,
     /// Rules a stop replaced to serve the control, per environment. They
     /// are the flag's targeting rules, so a read without `flags:read` gets
     /// `null` here (an empty list means nothing was replaced).
@@ -277,6 +317,7 @@ pub struct UpdateExperimentSafetySettingsRequest {
     pub max_error_rate_increase: Option<f64>,
     /// 0 or more.
     pub max_p95_latency_increase: Option<f64>,
-    /// 10 or more.
+    /// 100 or more.
+    #[schema(minimum = 100)]
     pub min_exposed_per_variant: Option<i32>,
 }

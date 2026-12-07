@@ -51,6 +51,10 @@ pub struct Model {
     /// When the safety checker last looked at it; each tick takes the
     /// least recently checked first.
     pub safety_checked_at: Option<DBDateTime>,
+    /// Who ended it: `user`, `safety_check` or `planned_end`.
+    pub stop_source: Option<String>,
+    /// The user who stopped it by hand.
+    pub stopped_by: Option<i32>,
     pub created_by: Option<i32>,
     pub created_at: DBDateTime,
     pub updated_at: DBDateTime,

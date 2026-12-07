@@ -17,5 +17,5 @@ mod db_tests;
 pub use exposure::ExposureRecorder;
 pub use flags::ExperimentFlags;
 pub use safety::{spawn_safety_checker, SafetyChecker};
-pub use service::ExperimentService;
+pub use service::{EndedBy, ExperimentService, StopIntent};
 pub use types::*;
