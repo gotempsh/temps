@@ -626,6 +626,16 @@ impl ProjectService {
             }
             Err(error) => Err(error),
         };
+        // Who created the project, so they may later share it while it is
+        // still open to everyone (temps-teams direct access). Known only for
+        // a signed-in caller; importers and internal callers record nobody.
+        let finalized = match finalized {
+            Ok(env) => self
+                .record_project_creator(project_id, caller.creator_user_id)
+                .await
+                .map(|()| env),
+            Err(err) => Err(err),
+        };
         let initialized = match finalized {
             Ok(env) => match (
                 pending_instantiation_token.as_deref(),
@@ -1268,6 +1278,31 @@ impl ProjectService {
                 ),
             })?;
         Ok(result.rows_affected > 0)
+    }
+
+    /// Records `creator_user_id` as the creator of `project_id`; nothing when
+    /// the creator is unknown.
+    async fn record_project_creator(
+        &self,
+        project_id: i32,
+        creator_user_id: Option<i32>,
+    ) -> Result<(), ProjectError> {
+        let Some(user_id) = creator_user_id else {
+            return Ok(());
+        };
+        temps_entities::project_creators::ActiveModel {
+            project_id: Set(project_id),
+            user_id: Set(user_id),
+            created_at: Set(chrono::Utc::now()),
+        }
+        .insert(self.db.as_ref())
+        .await
+        .map_err(|error| ProjectError::DatabaseError {
+            reason: format!(
+                "Failed to record user {user_id} as the creator of project {project_id}: {error}"
+            ),
+        })?;
+        Ok(())
     }
 
     /// Post-insert steps for `create_project`. Returns the default environment

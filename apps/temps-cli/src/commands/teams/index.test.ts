@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { test, expect, describe } from 'bun:test'
-import { buildTeamUpdateBody, parseRole, resolveProjectId, resolveTeamId, resolveUserId, slugify } from './index.js'
+import { buildTeamUpdateBody, parseRole, personQuery, resolveProjectId, resolveTeamId, resolveUserId, slugify } from './index.js'
 
 describe('slugify', () => {
   test('lowercases and replaces non-alphanumeric runs with a single dash', () => {
@@ -61,5 +61,16 @@ describe('resolveTeamId / resolveUserId / resolveProjectId numeric fast path', (
 
   test('a numeric --project flag resolves without hitting the API', async () => {
     expect(await resolveProjectId('123')).toBe(123)
+  })
+})
+
+describe('personQuery', () => {
+  test('a numeric person is a user id, used without a lookup', () => {
+    expect(personQuery(' 42 ')).toEqual({ user_id: 42 })
+  })
+
+  test('an email is looked up by email, anything else by exact name', () => {
+    expect(personQuery('ana@example.com')).toEqual({ email: 'ana@example.com' })
+    expect(personQuery('Ana Ruiz')).toEqual({ name: 'Ana Ruiz' })
   })
 })
