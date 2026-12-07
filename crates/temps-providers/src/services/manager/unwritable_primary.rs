@@ -239,13 +239,30 @@ pub(crate) fn unwritable_primary_verdict_among(
                 .to_string(),
         );
     }
-    // The most advanced position any standby that can acknowledge a
-    // commit (one in the replication quorum, whatever its health) reported,
-    // and at least the primary's own.
-    let most_advanced = report
-        .members
-        .iter()
-        .filter(|m| m.nodename != primary.nodename && m.replication_quorum)
+    // Every standby that can acknowledge a commit (one in the replication
+    // quorum, whatever its health) must have reported a position: one
+    // without could hold a commit no other standby has, so no standby can
+    // be shown to be the most advanced.
+    let quorum_standbys = || {
+        report
+            .members
+            .iter()
+            .filter(|m| m.nodename != primary.nodename && m.replication_quorum)
+    };
+    let unknown: Vec<&str> = quorum_standbys()
+        .filter(|m| m.reported_lsn.is_none())
+        .map(|m| m.nodename.as_str())
+        .collect();
+    if !unknown.is_empty() {
+        return hold(format!(
+            "the monitor gives no WAL position for quorum standby {}, which may hold a commit \
+             no other standby has, so the most advanced standby cannot be shown",
+            unknown.join(", ")
+        ));
+    }
+    // The most advanced position any quorum standby reported, and at
+    // least the primary's own.
+    let most_advanced = quorum_standbys()
         .filter_map(|m| m.reported_lsn)
         .fold(primary_lsn, i64::max);
     let caught_up: Vec<&&ClusterMemberHealth> = candidates
@@ -393,14 +410,46 @@ struct Episode {
     asked_at: Option<Instant>,
 }
 
+/// What [`UnwritablePrimaryEpisodes`] keeps under its lock.
+#[derive(Debug, Default)]
+struct Tracked {
+    episodes: HashMap<i32, Episode>,
+    /// When a check last found each cluster's primary writing, or the
+    /// cluster not running: an outage a check saw before then is over, and
+    /// never starts an episode.
+    ended_at: HashMap<i32, Instant>,
+}
+
+impl Tracked {
+    /// Whether a check that read `service_id`'s cluster at `now` is older
+    /// news than what is already recorded: a recovery seen since, or the
+    /// start of the current episode. It then neither starts nor decides
+    /// anything (a check that stalled while a later one went on).
+    fn is_stale(&self, service_id: i32, now: Instant) -> bool {
+        self.ended_at.get(&service_id).is_some_and(|at| now < *at)
+            || self
+                .episodes
+                .get(&service_id)
+                .is_some_and(|episode| now < episode.since)
+    }
+
+    /// End `service_id`'s episode, if any, as of a check at `now`.
+    fn end_at(&mut self, service_id: i32, now: Instant) {
+        self.episodes.remove(&service_id);
+        let at = self.ended_at.entry(service_id).or_insert(now);
+        *at = (*at).max(now);
+    }
+}
+
 /// The clusters whose primary takes no writes, since when, and when Temps
-/// last asked the monitor to fail over, keyed by service id. Shared by the
-/// services checked concurrently in a health cycle. Bounded by the number
-/// of clusters: entries of clusters that write again or are no longer
-/// checked are dropped. The lock is never held across an `await`.
+/// last asked the monitor to fail over, keyed by service id, with when each
+/// was last found writing. Shared by the services checked concurrently in
+/// a health cycle. Bounded by the number of clusters: entries of clusters
+/// no longer checked are dropped. The lock is never held across an
+/// `await`.
 #[derive(Debug)]
 pub struct UnwritablePrimaryEpisodes {
-    episodes: Mutex<HashMap<i32, Episode>>,
+    tracked: Mutex<Tracked>,
     /// Bounds the failover requests in flight to
     /// [`MAX_CONCURRENT_FAILOVER_REQUESTS`].
     requests: tokio::sync::Semaphore,
@@ -411,7 +460,7 @@ pub struct UnwritablePrimaryEpisodes {
 impl Default for UnwritablePrimaryEpisodes {
     fn default() -> Self {
         Self {
-            episodes: Mutex::default(),
+            tracked: Mutex::default(),
             requests: tokio::sync::Semaphore::new(MAX_CONCURRENT_FAILOVER_REQUESTS),
             next_generation: std::sync::atomic::AtomicU64::new(0),
         }
@@ -419,8 +468,8 @@ impl Default for UnwritablePrimaryEpisodes {
 }
 
 impl UnwritablePrimaryEpisodes {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<i32, Episode>> {
-        self.episodes
+    fn lock(&self) -> std::sync::MutexGuard<'_, Tracked> {
+        self.tracked
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -450,7 +499,8 @@ impl UnwritablePrimaryEpisodes {
     /// Record that `service_id`'s cluster was seen at `now` with `primary`
     /// taking no writes and its members in `formation`, without deciding
     /// anything: another primary or any member changing state starts a
-    /// new episode, whose bound runs from `now`.
+    /// new episode, whose bound runs from `now`. A check older than the
+    /// last recovery or the current episode changes nothing.
     pub fn observe(
         &self,
         service_id: i32,
@@ -458,7 +508,10 @@ impl UnwritablePrimaryEpisodes {
         formation: &FormationState,
         now: Instant,
     ) {
-        let mut episodes = self.lock();
+        let mut tracked = self.lock();
+        if tracked.is_stale(service_id, now) {
+            return;
+        }
         let fresh = || Episode {
             generation: self
                 .next_generation
@@ -469,7 +522,7 @@ impl UnwritablePrimaryEpisodes {
             reserved: false,
             asked_at: None,
         };
-        let episode = episodes.entry(service_id).or_insert_with(fresh);
+        let episode = tracked.episodes.entry(service_id).or_insert_with(fresh);
         if episode.primary != primary || &episode.formation != formation {
             *episode = fresh();
         }
@@ -486,9 +539,12 @@ impl UnwritablePrimaryEpisodes {
         formation: &FormationState,
         now: Instant,
     ) -> Option<u64> {
-        let mut episodes = self.lock();
+        let mut tracked = self.lock();
+        if tracked.is_stale(service_id, now) {
+            return None;
+        }
         let Some(primary) = verdict.primary() else {
-            episodes.remove(&service_id);
+            tracked.end_at(service_id, now);
             return None;
         };
         let fresh = || Episode {
@@ -501,7 +557,7 @@ impl UnwritablePrimaryEpisodes {
             reserved: false,
             asked_at: None,
         };
-        let episode = episodes.entry(service_id).or_insert_with(fresh);
+        let episode = tracked.episodes.entry(service_id).or_insert_with(fresh);
         // Another primary, or any member changing state, starts over: the
         // bound is of one unchanged formation.
         if episode.primary != primary || &episode.formation != formation {
@@ -525,8 +581,8 @@ impl UnwritablePrimaryEpisodes {
     /// current one and past [`UNWRITABLE_PRIMARY_FAILOVER_AFTER`]: the
     /// retry cooldown starts here. `false` means it must not be sent.
     pub fn dispatch(&self, service_id: i32, generation: u64, now: Instant) -> bool {
-        let mut episodes = self.lock();
-        let Some(episode) = episodes.get_mut(&service_id) else {
+        let mut tracked = self.lock();
+        let Some(episode) = tracked.episodes.get_mut(&service_id) else {
             return false;
         };
         if episode.generation != generation
@@ -540,15 +596,16 @@ impl UnwritablePrimaryEpisodes {
 
     /// End episode `generation` of `service_id`: the primary was found
     /// taking writes again, so a later failure waits the full
-    /// [`UNWRITABLE_PRIMARY_FAILOVER_AFTER`] anew. A later episode is left
-    /// alone.
+    /// [`UNWRITABLE_PRIMARY_FAILOVER_AFTER`] anew, and a check that saw it
+    /// unwritable before now starts nothing. A later episode is left alone.
     pub fn end(&self, service_id: i32, generation: u64) {
-        let mut episodes = self.lock();
-        if episodes
+        let mut tracked = self.lock();
+        if tracked
+            .episodes
             .get(&service_id)
             .is_some_and(|episode| episode.generation == generation)
         {
-            episodes.remove(&service_id);
+            tracked.end_at(service_id, Instant::now());
         }
     }
 
@@ -567,10 +624,15 @@ impl UnwritablePrimaryEpisodes {
     ) -> Option<tokio::sync::SemaphorePermit<'_>> {
         let permit = self.requests.acquire().await.ok()?;
         let now = now();
-        let due = self.lock().get(&service_id).is_some_and(|episode| {
-            episode.generation == generation
-                && now.saturating_duration_since(episode.since) >= UNWRITABLE_PRIMARY_FAILOVER_AFTER
-        });
+        let due = self
+            .lock()
+            .episodes
+            .get(&service_id)
+            .is_some_and(|episode| {
+                episode.generation == generation
+                    && now.saturating_duration_since(episode.since)
+                        >= UNWRITABLE_PRIMARY_FAILOVER_AFTER
+            });
         due.then_some(permit)
     }
 
@@ -580,7 +642,7 @@ impl UnwritablePrimaryEpisodes {
     /// once the cooldown from that dispatch has passed. A later episode is
     /// left alone.
     pub fn release(&self, service_id: i32, generation: u64) {
-        if let Some(episode) = self.lock().get_mut(&service_id) {
+        if let Some(episode) = self.lock().episodes.get_mut(&service_id) {
             if episode.generation == generation {
                 episode.reserved = false;
             }
@@ -590,27 +652,32 @@ impl UnwritablePrimaryEpisodes {
     /// How long `service_id`'s primary has taken no writes, as of `now`.
     pub fn unwritable_for(&self, service_id: i32, now: Instant) -> Option<Duration> {
         self.lock()
+            .episodes
             .get(&service_id)
             .map(|episode| now.saturating_duration_since(episode.since))
     }
 
-    /// Forget `service_id`: its check found it writing, or not a running
-    /// cluster.
+    /// End `service_id`'s episode: its check found it writing, or not a
+    /// running cluster. A check that saw it unwritable before now, and
+    /// finishes later, starts nothing.
     pub fn clear(&self, service_id: i32) {
-        self.lock().remove(&service_id);
+        self.lock().end_at(service_id, Instant::now());
     }
 
     /// Keep only the clusters in `checked`.
     pub fn retain(&self, checked: &HashSet<i32>) {
-        self.lock().retain(|id, _| checked.contains(id));
+        let mut tracked = self.lock();
+        tracked.episodes.retain(|id, _| checked.contains(id));
+        tracked.ended_at.retain(|id, _| checked.contains(id));
     }
 
+    /// The clusters in an episode.
     pub fn len(&self) -> usize {
-        self.lock().len()
+        self.lock().episodes.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.lock().is_empty()
+        self.lock().episodes.is_empty()
     }
 }
 
@@ -856,8 +923,10 @@ impl ExternalServiceManager {
     /// while it is still a running Postgres cluster
     /// ([`lifecycle_allows_failover`], else [`UnwritablePrimaryFailoverError::NotEligible`]
     /// via `not_eligible`) and, with a `standby_member_id`, that member is
-    /// still one Temps may promote ([`standby_member_allows_promotion`]). A
-    /// Stop or a removal that begins meanwhile waits for the lock.
+    /// still one Temps may promote ([`standby_member_allows_promotion`]).
+    /// `step` is then given the cluster's member rows read under the lock
+    /// (none without a `standby_member_id`). A Stop or a removal that
+    /// begins meanwhile waits for the lock.
     ///
     /// Every read here goes through the lock's own transaction, and `step`
     /// must not use the pool either: on a pool of one connection
@@ -873,7 +942,7 @@ impl ExternalServiceManager {
         service_id: i32,
         standby_member_id: Option<i32>,
         not_eligible: impl Fn(String) -> UnwritablePrimaryFailoverError,
-        step: impl FnOnce() -> Fut,
+        step: impl FnOnce(Vec<service_members::Model>) -> Fut,
     ) -> Result<T, UnwritablePrimaryFailoverError>
     where
         Fut: std::future::Future<Output = Result<T, UnwritablePrimaryFailoverError>>,
@@ -903,18 +972,21 @@ impl ExternalServiceManager {
             };
             lifecycle_allows_failover(&service).map_err(&not_eligible)?;
             // A removal marks its member under this same lock and commits
-            // before tearing it down, so what is read here is final.
+            // before tearing it down, so what is read here is final: the
+            // standby, and every other member `step` ranks it against.
+            let mut members = Vec::new();
             if let Some(member_id) = standby_member_id {
-                let member = service_members::Entity::find_by_id(member_id)
-                    .one(&lock)
+                members = service_members::Entity::find()
+                    .filter(service_members::Column::ServiceId.eq(service_id))
+                    .all(&lock)
                     .await
-                    .map_err(database)?
-                    .ok_or_else(|| {
-                        not_eligible(format!("standby member {member_id} was removed"))
-                    })?;
-                standby_member_allows_promotion(&member).map_err(&not_eligible)?;
+                    .map_err(database)?;
+                let member = members.iter().find(|m| m.id == member_id).ok_or_else(|| {
+                    not_eligible(format!("standby member {member_id} was removed"))
+                })?;
+                standby_member_allows_promotion(member).map_err(&not_eligible)?;
             }
-            tokio::time::timeout(FAILOVER_LOCK_HELD_AT_MOST, step())
+            tokio::time::timeout(FAILOVER_LOCK_HELD_AT_MOST, step(members))
                 .await
                 .map_err(|_| UnwritablePrimaryFailoverError::LockHeldTooLong {
                     service_id,
@@ -1197,7 +1269,7 @@ impl ExternalServiceManager {
             service_id,
             Some(standby_member_id),
             &not_eligible,
-            || async {
+            |locked_members| async move {
                 let rows = client
                     .query(super::health::MONITOR_NODES_QUERY, &[])
                     .await
@@ -1215,7 +1287,9 @@ impl ExternalServiceManager {
                     decided,
                     formation,
                     &now,
-                    &temps_allows_promoting(members),
+                    // The standbys are ranked on their rows as they are
+                    // now, not as they were when the failover was decided.
+                    &temps_allows_promoting(&locked_members),
                 )
                 .map_err(not_eligible)?;
                 match request_promotion(&client, standby).await {
