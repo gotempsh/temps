@@ -171,10 +171,46 @@ impl ErrorIngestionService {
             }
         }
 
+        // The first event with an SDK id is the one stored; a later one with
+        // the same id is its duplicate, settled from it at the end. Chosen
+        // before new groups are seeded, so a later duplicate with a new
+        // fingerprint is never stored ahead of the first.
+        let mut first_with_id: HashMap<(i32, String), usize> = HashMap::new();
+        let mut early_repeats = Vec::new();
+        for (index, event) in events.iter().enumerate() {
+            if let Some(id) = sdk_event_id(&event.data) {
+                match first_with_id.entry((event.data.project_id, id)) {
+                    std::collections::hash_map::Entry::Occupied(first) => {
+                        let first_data = &events[*first.get()].data;
+                        if first_data.environment_id != event.data.environment_id
+                            || first_data.deployment_id != event.data.deployment_id
+                        {
+                            // The id is the first event's: another scope may
+                            // not reuse it.
+                            results[index] = Some(Err(scope_conflict()));
+                        } else {
+                            early_repeats.push((index, *first.get()));
+                        }
+                    }
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(index);
+                    }
+                }
+            }
+        }
+        let is_repeat: HashSet<usize> = early_repeats
+            .iter()
+            .map(|(index, _)| *index)
+            .chain((0..events.len()).filter(|index| results[*index].is_some()))
+            .collect();
+
         // An event whose fingerprint has no group yet creates it alone.
         let known = self.known_fingerprints(events).await?;
         let mut seeded = HashSet::new();
         for (index, event) in events.iter().enumerate() {
+            if is_repeat.contains(&index) {
+                continue;
+            }
             let project_id = event.data.project_id;
             let has_group = known.contains(&(project_id, event.fingerprint.clone()))
                 || event
@@ -188,9 +224,10 @@ impl ErrorIngestionService {
         }
 
         let pending: Vec<usize> = (0..events.len())
-            .filter(|index| results[*index].is_none())
+            .filter(|index| results[*index].is_none() && !is_repeat.contains(index))
             .collect();
         let mut alone = Vec::new();
+        let mut repeats = early_repeats;
         if !pending.is_empty() {
             let mut attempt = 0_u32;
             let outcome = loop {
@@ -204,7 +241,6 @@ impl ErrorIngestionService {
                     other => break other?,
                 }
             };
-            let mut repeats = Vec::new();
             for (index, placed) in outcome.placed {
                 match placed {
                     Placed::Done(result) => results[index] = Some(result),
@@ -220,21 +256,22 @@ impl ErrorIngestionService {
             for index in alone {
                 results[index] = Some(self.store_alone(&events[index]).await?);
             }
-            for (index, first) in repeats {
-                results[index] = Some(match &results[first] {
-                    Some(Ok(stored)) => Ok(IngestedError {
-                        group_id: stored.group_id,
-                        created: false,
-                        previous_status: String::new(),
-                        current_status: String::new(),
-                        inserted: false,
-                        event_id: None,
-                        owner: None,
-                    }),
-                    // The first occurrence failed: this one is tried alone.
-                    _ => self.store_alone(&events[index]).await?,
-                });
-            }
+        }
+        // Duplicates last, once the event each repeats is settled.
+        for (index, first) in repeats {
+            results[index] = Some(match &results[first] {
+                Some(Ok(stored)) => Ok(IngestedError {
+                    group_id: stored.group_id,
+                    created: false,
+                    previous_status: String::new(),
+                    current_status: String::new(),
+                    inserted: false,
+                    event_id: None,
+                    owner: None,
+                }),
+                // The first occurrence failed: this one is tried alone.
+                _ => self.store_alone(&events[index]).await?,
+            });
         }
         Ok(())
     }

@@ -480,3 +480,44 @@ async fn a_new_fingerprint_shared_by_two_groups_goes_to_the_first_events_group()
     assert_eq!(stored(&results, 0).group_id, first);
     assert_eq!(stored(&results, 1).group_id, first);
 }
+
+/// Two events with one SDK id: the first is stored, even when it joins an
+/// existing group and the later one would create a new group.
+#[tokio::test]
+async fn the_first_event_with_an_sdk_id_wins_over_a_later_one_with_a_new_group() {
+    let Some(test_db) = database("first sdk id wins test").await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let project_id = create_project(db.as_ref()).await;
+    let service = ErrorIngestionService::new(db.clone());
+    let existing = service
+        .process_with_outcome(event(project_id, "TypeError", 1))
+        .await
+        .expect("store an event alone");
+
+    let results = service
+        .process_batch(batch(
+            &service,
+            vec![
+                event(project_id, "TypeError", 7),  // joins the existing group
+                event(project_id, "RangeError", 7), // same id, a new fingerprint
+            ],
+        ))
+        .await
+        .expect("store the batch");
+
+    let first = stored(&results, 0);
+    assert!(first.inserted, "the first event is the one stored");
+    assert_eq!(first.group_id, existing.group_id);
+    let later = stored(&results, 1);
+    assert!(!later.inserted, "the later event is its duplicate");
+    assert_eq!(later.group_id, existing.group_id);
+    assert_eq!(total_count(db.as_ref(), existing.group_id).await, 2);
+    let groups = scalar(
+        db.as_ref(),
+        &format!("SELECT count(*) FROM error_groups WHERE project_id = {project_id}"),
+    )
+    .await;
+    assert_eq!(groups, 1, "the later event's fingerprint created no group");
+}
