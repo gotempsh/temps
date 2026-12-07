@@ -173,6 +173,12 @@ impl ExternalServiceManager {
     /// Wait until the running `container` routes to `store_host` (the
     /// store's overlay name, or its address) over the overlay. The name is
     /// resolved inside the container, by the resolver the restore uses.
+    ///
+    /// Every probe runs in the container, so a container that stops
+    /// serving (its server exits on start, and Docker restarts it) fails
+    /// them all: that is reported as the container's failure, with its last
+    /// log lines ([`RestoreNetworkError::ContainerNotRunning`]), never as a
+    /// store it could not resolve or reach.
     pub async fn await_restore_container_routes(
         &self,
         container: &str,
@@ -199,6 +205,15 @@ impl ExternalServiceManager {
                 Duration::from_secs(10),
             )
         };
+        let restarts_before =
+            crate::externalsvc::restore_container_state::restart_count(docker, container).await;
+        let stopped = || {
+            crate::externalsvc::restore_container_state::stopped_container_error(
+                docker,
+                container,
+                restarts_before,
+            )
+        };
         let deadline = tokio::time::Instant::now() + ROUTE_WAIT;
         let mut store_address = store_host.parse::<Ipv4Addr>().ok();
         let marker = crate::externalsvc::RESTORE_STORE_ROUTED_MARKER;
@@ -214,6 +229,9 @@ impl ExternalServiceManager {
                 {
                     Ok(result) => store_address = first_ipv4(&result.output),
                     Err(error) => {
+                        if let Some(stopped) = stopped().await {
+                            return Err(stopped);
+                        }
                         debug!(container, store_host, %error, "Could not resolve the store yet")
                     }
                 }
@@ -240,11 +258,17 @@ impl ExternalServiceManager {
                         _ => {}
                     },
                     Err(error) => {
+                        if let Some(stopped) = stopped().await {
+                            return Err(stopped);
+                        }
                         debug!(container, %error, "Could not read the container's routes yet")
                     }
                 }
             }
             if tokio::time::Instant::now() >= deadline {
+                if let Some(stopped) = stopped().await {
+                    return Err(stopped);
+                }
                 if let Some(error) = marker_error {
                     return Err(RestoreNetworkError::RoutedMarkerUnwritten {
                         container: container.to_string(),

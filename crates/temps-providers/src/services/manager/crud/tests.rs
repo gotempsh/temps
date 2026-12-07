@@ -2652,6 +2652,41 @@ fn unchanged_read_only_parameters_are_dropped_before_validation() {
     assert!(strategy.validate_for_update(&changed_password).is_err());
 }
 
+/// The address's observation order is never part of a service's settings:
+/// a detail read does not show it, and a client sending back a stale copy
+/// (read before a heartbeat advanced it) with one real change still has
+/// that change validated, without the order.
+#[test]
+fn a_settings_round_trip_never_carries_the_address_observation() {
+    use super::super::service_addresses::hide_observation;
+    let strategy = parameter_strategies::get_strategy("postgres").expect("postgres strategy");
+    let stored: HashMap<String, JsonValue> = HashMap::from([
+        ("database".to_string(), JsonValue::from("app")),
+        ("compute_ip".to_string(), JsonValue::from("10.0.4.254")),
+        (
+            "compute_ip_observed".to_string(),
+            JsonValue::from("test-agent-boot/4"),
+        ),
+    ]);
+
+    let mut shown = stored.clone();
+    hide_observation(&mut shown);
+    assert!(!shown.contains_key("compute_ip_observed"), "{shown:?}");
+    assert!(!shown.contains_key("compute_ip_received_at"), "{shown:?}");
+
+    // A client that read before the heartbeat advanced the order to 4.
+    let mut sent = shown.clone();
+    sent.insert(
+        "compute_ip_observed".to_string(),
+        JsonValue::from("test-agent-boot/3"),
+    );
+    sent.insert("max_connections".to_string(), JsonValue::from("200"));
+    hide_observation(&mut sent);
+    drop_unchanged_fixed_parameters(&mut sent, &stored, &strategy.updateable_keys());
+    assert!(!sent.contains_key("compute_ip_observed"), "{sent:?}");
+    assert!(strategy.validate_for_update(&sent).is_ok(), "{sent:?}");
+}
+
 /// A port sent as a number used to be merged as a number, while every
 /// engine's configuration reads the stored port as a string, so the next read
 /// of the service failed to parse it.

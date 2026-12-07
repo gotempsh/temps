@@ -684,6 +684,7 @@ pub fn enable_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
         | ExternalServiceError::ProjectNotFound { .. }
         | ExternalServiceError::EnvironmentNotFound { .. }
         | ExternalServiceError::DatabaseError { .. }
+        | ExternalServiceError::MonitorDropNotRecorded { .. }
         | ExternalServiceError::ArchiveSourceDesynced { .. }
         | ExternalServiceError::ParameterValidationFailed { .. }
         | ExternalServiceError::DataSafetyRefusal { .. }
@@ -694,6 +695,8 @@ pub fn enable_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
         | ExternalServiceError::ClusterMemberProvisioning { .. }
         | ExternalServiceError::ClusterNotSettled { .. }
         | ExternalServiceError::ClusterBusy { .. }
+        | ExternalServiceError::SwitchoverRefused { .. }
+        | ExternalServiceError::SwitchoverFailed { .. }
         | ExternalServiceError::ClusterMemberRemovalIncomplete { .. }
         | ExternalServiceError::ClusterMemberRemovalUnconfirmed { .. }
         | ExternalServiceError::ClusterClaimTakenOver { .. }

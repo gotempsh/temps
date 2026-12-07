@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, it } from 'bun:test'
-import { serviceFailureSummary, type ServiceDownAlert } from './service-health'
+import {
+  displayedServiceStatus,
+  serviceFailureSummary,
+  type ServiceDownAlert,
+} from './service-health'
 
 const alarm = (
   overrides: Partial<ServiceDownAlert> = {}
@@ -92,5 +96,18 @@ describe('service failure summary', () => {
     expect(summarize(3, alarm({ alarm_id: null })).alertNote).toBe(
       'No open down alarm is recorded for this service.'
     )
+  })
+})
+
+describe('displayedServiceStatus', () => {
+  it('shows a running service found down as down', () => {
+    expect(displayedServiceStatus('running', 'down')).toBe('down')
+  })
+
+  it('keeps the lifecycle status otherwise', () => {
+    expect(displayedServiceStatus('running', 'operational')).toBe('running')
+    expect(displayedServiceStatus('running', 'degraded')).toBe('running')
+    expect(displayedServiceStatus('running', null)).toBe('running')
+    expect(displayedServiceStatus('stopped', 'down')).toBe('stopped')
   })
 })

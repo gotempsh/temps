@@ -51,6 +51,8 @@ pub(super) fn service_member_info(
         compute_ip: Some(format!("172.20.0.{id}")),
         provisioning_step: None,
         provisioning_error: None,
+        monitor_dropped_at: None,
+        created_at: chrono::Utc::now(),
         live_state: None,
     }
 }
@@ -68,6 +70,7 @@ pub(super) fn cluster_member_health(nodename: &str, reported_state: &str) -> Clu
         replication_quorum: true,
         sync_state: None,
         replay_lag_ms: None,
+        reported_lsn: Some(0x0300_0000),
     }
 }
 
@@ -75,6 +78,7 @@ pub(super) fn health_report(members: Vec<ClusterMemberHealth>) -> ClusterHealthR
     ClusterHealthReport {
         configured_standbys: 0,
         down_members: Vec::new(),
+        data_members: Vec::new(),
         checked_at: chrono::Utc::now(),
         monitor_response_ms: 5,
         monitor_error: None,
@@ -170,6 +174,7 @@ pub(super) fn service_member_model(id: i32, ordinal: i32, role: &str) -> service
         config: None,
         provisioning_step: None,
         provisioning_error: None,
+        monitor_dropped_at: None,
         created_at: Utc::now(),
         updated_at: Utc::now(),
     }
@@ -277,6 +282,7 @@ pub(super) fn cluster_member(ordinal: i32, role: &str, status: &str) -> service_
         config: None,
         provisioning_step: None,
         provisioning_error: None,
+        monitor_dropped_at: None,
         created_at: Utc::now(),
         updated_at: Utc::now(),
     }

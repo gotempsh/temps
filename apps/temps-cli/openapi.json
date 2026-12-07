@@ -13824,6 +13824,13 @@
             "example": "2025-10-12T12:15:47.609192Z",
             "type": "string"
           },
+          "fenced_members": {
+            "description": "Members Temps made read-only because the failover monitor is demoting\nthem while they still reported a writable state, so they could take\nno write the new primary would lose.",
+            "items": {
+              "$ref": "#/components/schemas/FencedMemberStatus"
+            },
+            "type": "array"
+          },
           "members": {
             "items": {
               "$ref": "#/components/schemas/ClusterMemberHealthResponse"
@@ -13845,6 +13852,17 @@
           "protection": {
             "$ref": "#/components/schemas/ClusterProtectionResponse",
             "description": "Whether a standby could take over if the primary failed now. A new\ncluster accepts SQL before its first standby is `secondary`; until\nthen this is `not_protected`."
+          },
+          "switchover": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SwitchoverStatus",
+                "description": "The cluster's last planned switchover (Promote), while this process\nremembers it: its phase and what it left the old primary as."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -21473,7 +21491,7 @@
             "type": "string"
           },
           "endpoint": {
-            "description": "Optional endpoint for S3-compatible services like MinIO or RustFS,\nwith or without a scheme. Stored with an explicit scheme: without\none, `use_tls` decides it (plain `http://` when that is unset too).\nWith `backing_service_id` and no endpoint, the address the control\nplane reaches the managed service at is used; backups that run in a\ncontainer on another host reach it by its internal name instead.",
+            "description": "Optional endpoint for S3-compatible services like MinIO or RustFS,\nwith or without a scheme. Stored with an explicit scheme: without\none, `use_tls` decides it (plain `http://` when that is unset too).\nWith `backing_service_id` and no endpoint, the address the control\nplane reaches the managed service at is used; backups that run in a\ncontainer reach it by its internal name instead, unless both run on the control plane.",
             "example": "http://minio.example.com:9000",
             "type": [
               "string",
@@ -29753,12 +29771,19 @@
         "description": "Progress of a node drain operation.",
         "properties": {
           "can_remove": {
-            "description": "Can the node be safely removed?",
+            "description": "Can the node be safely removed? Never while it hosts sandboxes or\nmanaged services (`hosted_services`).",
             "type": "boolean"
           },
           "drain_complete": {
             "description": "Whether the source node is empty and safe to remove. Replacement\ndeployments may still be converging asynchronously on other nodes.",
             "type": "boolean"
+          },
+          "hosted_services": {
+            "description": "Managed services and cluster members still on the node. Draining does\nnot move them; each has to be moved or deleted before the node can be\nremoved.",
+            "items": {
+              "$ref": "#/components/schemas/HostedServiceResponse"
+            },
+            "type": "array"
           },
           "message": {
             "type": "string"
@@ -36726,6 +36751,27 @@
         ],
         "type": "object"
       },
+      "FencedMemberStatus": {
+        "description": "A member Temps made read-only because the monitor is demoting it while\nit still reports a writable state.",
+        "properties": {
+          "member": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "since": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "member",
+          "reason",
+          "since"
+        ],
+        "type": "object"
+      },
       "FieldChoice": {
         "description": "One answer a [`FieldKind::Choice`] field offers.",
         "properties": {
@@ -42493,6 +42539,17 @@
               "null"
             ]
           },
+          "overlay_addresses_observed": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ObservationStamp",
+                "description": "When the agent listed `overlay_addresses`, in its own order of\nobservations. A retry of a heartbeat carries the stamp it was first\nsent with. Absent from older agents, whose reports are followed in\narrival order."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "overlay_vxlan_vni": {
             "description": "The VXLAN network ID this node's overlay follows (ADR 062): that of\nthe last peer list it acted on. Absent from older agents, which run\nevery overlay on 42.",
             "format": "int32",
@@ -42836,6 +42893,47 @@
           "eligible",
           "keep_prepared",
           "stale_images"
+        ],
+        "type": "object"
+      },
+      "HostedServiceResponse": {
+        "description": "A managed service on a node, or a member of one, that draining does not\nmove: the node cannot be removed while any remain (F-node-2).",
+        "properties": {
+          "description": {
+            "description": "One line naming it, e.g. `postgres 'orders' (id 4) member\n'orders-node-2' (replica)`.",
+            "type": "string"
+          },
+          "member": {
+            "description": "The cluster member's container on the node; absent for a service that\nruns on the node as a whole.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "member_role": {
+            "description": "The member's role in its cluster (`primary`, `replica`, `monitor`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "service_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "service_name": {
+            "type": "string"
+          },
+          "service_type": {
+            "description": "`postgres`, `redis`, ...",
+            "type": "string"
+          }
+        },
+        "required": [
+          "service_id",
+          "service_name",
+          "service_type",
+          "description"
         ],
         "type": "object"
       },
@@ -54339,6 +54437,16 @@
           "created_at": {
             "type": "string"
           },
+          "hosted_services": {
+            "description": "Managed services and cluster members on this node (F-node-2).\nDraining does not move them: a node with any cannot be removed. `None`\nfor the control plane, or when they could not be read.",
+            "items": {
+              "$ref": "#/components/schemas/HostedServiceResponse"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "id": {
             "format": "int32",
             "type": "integer"
@@ -55823,6 +55931,26 @@
             "type": "integer"
           }
         },
+        "type": "object"
+      },
+      "ObservationStamp": {
+        "description": "When, in the reporting agent process's own order, an overlay address\nwas observed: two stamps of one agent process (`boot`) are ordered by\n`seq`, and a stamp from another process counts as the newer one.",
+        "properties": {
+          "boot": {
+            "description": "The agent process that observed it, chosen at random when it starts.",
+            "type": "string"
+          },
+          "seq": {
+            "description": "The observation's place among that process's observations.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "boot",
+          "seq"
+        ],
         "type": "object"
       },
       "OccupiedRangeReport": {
@@ -69150,6 +69278,13 @@
               "$ref": "#/components/schemas/NodePlacementReference"
             },
             "type": "array"
+          },
+          "retired_members": {
+            "description": "Cluster members of managed services that ran on the node, retired with\nit when it was removed as gone (`force=true` on an unreachable node,\nF-node-8): dropped from their cluster's monitor and deleted. Add a\nmember on another node to restore each cluster's redundancy.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -72847,7 +72982,7 @@
             "type": "boolean"
           },
           "service_endpoint": {
-            "description": "With `service_id`: the endpoint that service's backups use, which is\nthe managed store's internal name when it runs on another host.",
+            "description": "With `service_id`: the endpoint that service's backups use, which is\nthe managed store's internal name unless both run on the control plane.",
             "type": [
               "string",
               "null"
@@ -84592,6 +84727,69 @@
         },
         "required": [
           "commits"
+        ],
+        "type": "object"
+      },
+      "SwitchoverPhase": {
+        "description": "Where a switchover stands, as the console and the API show it.",
+        "enum": [
+          "preflight",
+          "fence",
+          "catch_up",
+          "promote",
+          "waiting_for_promotion",
+          "completed",
+          "refused",
+          "failed",
+          "abandoned",
+          "abandoned_read_only",
+          "stalled"
+        ],
+        "type": "string"
+      },
+      "SwitchoverStatus": {
+        "description": "The last switchover of a cluster.",
+        "properties": {
+          "detail": {
+            "description": "What happened, in a sentence the operator can act on.",
+            "type": "string"
+          },
+          "fence_lsn": {
+            "description": "The WAL position (`pg_lsn`) every write the old primary acknowledged\nends at or below; the target had flushed it before the promotion.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "phase": {
+            "$ref": "#/components/schemas/SwitchoverPhase"
+          },
+          "previous_primary": {
+            "description": "The primary it replaces, once the preflight found it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "target": {
+            "description": "The member being promoted.",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "phase",
+          "detail",
+          "started_at",
+          "updated_at"
         ],
         "type": "object"
       },
@@ -128396,7 +128594,14 @@
         ],
         "responses": {
           "202": {
-            "description": "Promotion initiated"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SwitchoverStatus"
+                }
+              }
+            },
+            "description": "The promotion was requested, not yet confirmed: the old primary is read-only, and `detail` says whether the monitor's answer was lost. Follow the outcome in the cluster health report's `switchover`"
           },
           "400": {
             "description": "Validation failed (monitor, already primary, not running, etc.)"
@@ -128408,10 +128613,10 @@
             "description": "Service or member not found"
           },
           "409": {
-            "description": "This process has no local Docker daemon to run the promotion on, or the member's node stayed busy (another operation owned its container) and ran nothing: retry"
+            "description": "Switchover refused because the cluster is not in a state that keeps every acknowledged write (nothing changed), or it stopped part way (`detail` says whether the primary is writable), or the member's node stayed busy and ran nothing: retry"
           },
           "500": {
-            "description": "pg_autoctl perform promotion failed"
+            "description": "Internal error"
           }
         },
         "security": [
@@ -128419,7 +128624,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Promote a replica to primary by triggering a pg_auto_failover\nfailover. The monitor demotes the current primary and the chosen\nreplica transitions to primary; the role reconciler then refreshes\nthe role-aliased VIPs (≤30s).",
+        "summary": "Promote a replica to primary: a planned switchover that keeps every\nacknowledged write. Refused unless the failover monitor shows the primary\nreplicating synchronously and the member a healthy, caught-up standby.\nThe primary is then made read-only, the member waits until it has flushed\nthe primary's last write, and the monitor is asked to promote it. Answers\nonce the promotion was requested (within seconds, never a minute): if the\nmonitor's answer was lost, `detail` says so. The switchover runs on if\nthe client disconnects; its outcome shows in the cluster health report's\n`switchover`.",
         "tags": [
           "External Services"
         ]

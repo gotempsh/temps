@@ -133,6 +133,10 @@ pub struct ClusterMemberRemoval {
     /// The member's container, when its node was offline and it could not
     /// be removed.
     pub orphaned_container: Option<OrphanedServiceContainer>,
+    /// Why the cluster's monitor did not confirm it dropped the member, if
+    /// it did not: the monitor may still list it, and needs
+    /// `pg_autoctl drop node` by hand.
+    pub monitor_drop_error: Option<String>,
 }
 
 /// `nodes.status` values an operator sets on a node to move work off it.
@@ -394,7 +398,9 @@ impl ExternalServiceManager {
     }
 
     /// Put services and members marked lost back to `running` once their
-    /// node sends heartbeats again, in one transaction.
+    /// node sends heartbeats again, in one transaction. A cluster member
+    /// that was force-dropped from its monitor meanwhile
+    /// (`monitor_dropped_at`) is not: it cannot rejoin, so it stays lost.
     ///
     /// Alarms are not touched here. A service with an open down alarm (the
     /// lost-node one, or an earlier one) has its failure counter raised to
@@ -488,6 +494,11 @@ impl ExternalServiceManager {
             .col_expr(service_members::Column::UpdatedAt, Expr::value(now))
             .filter(service_members::Column::Status.eq(MEMBER_STATUS_UNREACHABLE))
             .filter(service_members::Column::NodeId.is_in(online_nodes))
+            // F-ha-18: a member force-dropped from its monitor while lost
+            // cannot rejoin as it is (its keeper asks for a node id the
+            // monitor no longer knows, over a diverged data directory), so
+            // it stays marked lost until it is removed and replaced.
+            .filter(service_members::Column::MonitorDroppedAt.is_null())
             .exec(&txn)
             .await?
             .rows_affected;
@@ -1032,8 +1043,9 @@ mod tests {
         );
         assert!(
             updates[1].contains("UPDATE \"service_members\"")
-                && updates[1].contains("\"node_id\" IN ($"),
-            "{}",
+                && updates[1].contains("\"node_id\" IN ($")
+                && updates[1].contains("\"monitor_dropped_at\" IS NULL"),
+            "a member dropped from its monitor stays lost (F-ha-18): {}",
             updates[1]
         );
         assert!(
@@ -1374,6 +1386,214 @@ mod tests {
         assert_eq!(failures(alarmed[1].id).await, 0, "counts afresh");
     }
 
+    /// Greptile on #2322: a member force-dropped while its node comes back
+    /// ends lost whichever runs first, the node's recovery or the drop's
+    /// record, and a member being removed keeps that status.
+    #[cfg(feature = "docker-tests")]
+    #[tokio::test]
+    async fn a_member_dropped_as_its_node_returns_ends_lost_whichever_runs_first() {
+        use sea_orm::{ActiveModelTrait, Set};
+        let (manager, test_db) = setup_test_manager_or_skip!();
+        let db = test_db.db.clone();
+        let node = insert_node(db.as_ref(), "returning-worker", "offline").await;
+        let cluster =
+            insert_worker_service(&manager, db.as_ref(), "orders-ha", node.id, "cluster").await;
+        let insert = |ordinal: i32, status: &str| service_members::ActiveModel {
+            service_id: Set(cluster.id),
+            node_id: Set(Some(node.id)),
+            role: Set("replica".to_string()),
+            container_name: Set(format!("orders-ha-{ordinal}")),
+            status: Set(status.to_string()),
+            ordinal: Set(ordinal),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        };
+        let restored_first = insert(1, MEMBER_STATUS_UNREACHABLE)
+            .insert(db.as_ref())
+            .await
+            .expect("insert member");
+        let removing = insert(2, crate::services::MEMBER_REMOVING_STATUS)
+            .insert(db.as_ref())
+            .await
+            .expect("insert member being removed");
+        let node_id = node.id;
+        let mut back: nodes::ActiveModel = node.into();
+        back.status = Set("active".to_string());
+        back.failover_at = Set(None);
+        back.last_heartbeat = Set(Some(Utc::now()));
+        back.update(db.as_ref()).await.expect("node back");
+
+        // The node's recovery runs first, then the drop is recorded.
+        manager
+            .restore_services_on_recovered_nodes()
+            .await
+            .expect("restore");
+        let read = |id: i32| {
+            let db = db.clone();
+            async move {
+                service_members::Entity::find_by_id(id)
+                    .one(db.as_ref())
+                    .await
+                    .expect("query")
+                    .expect("member")
+            }
+        };
+        assert_eq!(read(restored_first.id).await.status, "running");
+        manager
+            .record_monitor_drop(
+                cluster.id,
+                restored_first.id,
+                &restored_first.container_name,
+                node_id,
+            )
+            .await
+            .expect("record the drop");
+        manager
+            .record_monitor_drop(cluster.id, removing.id, &removing.container_name, node_id)
+            .await
+            .expect("record the drop");
+        let dropped = read(restored_first.id).await;
+        assert_eq!(dropped.status, MEMBER_STATUS_UNREACHABLE);
+        assert!(dropped.monitor_dropped_at.is_some());
+        // CodeRabbit on #2322: the record names the registration the sweep
+        // selected; on another node (a replacement under the same name), or
+        // for a row that is gone, it is refused and the drop called off.
+        assert!(matches!(
+            manager
+                .record_monitor_drop(
+                    cluster.id,
+                    restored_first.id,
+                    &restored_first.container_name,
+                    node_id + 1000,
+                )
+                .await,
+            Err(crate::services::ExternalServiceError::ClusterMemberNotFound { .. })
+        ));
+        assert!(matches!(
+            manager
+                .record_monitor_drop(cluster.id, restored_first.id + 1000, "orders-ha-9", node_id)
+                .await,
+            Err(crate::services::ExternalServiceError::ClusterMemberNotFound { .. })
+        ));
+        let still_removing = read(removing.id).await;
+        assert_eq!(
+            still_removing.status,
+            crate::services::MEMBER_REMOVING_STATUS
+        );
+        // Later recovery passes leave it lost.
+        manager
+            .restore_services_on_recovered_nodes()
+            .await
+            .expect("restore again");
+        assert_eq!(
+            read(restored_first.id).await.status,
+            MEMBER_STATUS_UNREACHABLE
+        );
+    }
+
+    /// Greptile on #2322: a drop called off takes back only its own record.
+    /// Attempt A's drop timed out here and may still run on the monitor;
+    /// attempt B, on the next sweep, records and is called off. A's record
+    /// survives B's take-back, so the member's recovery still leaves it
+    /// lost; with no earlier record, the take-back clears it.
+    #[cfg(feature = "docker-tests")]
+    #[tokio::test]
+    async fn a_drop_called_off_never_erases_an_earlier_attempts_record() {
+        use sea_orm::{ActiveModelTrait, Set};
+        let (manager, test_db) = setup_test_manager_or_skip!();
+        let db = test_db.db.clone();
+        let node = insert_node(db.as_ref(), "partitioned-worker", "offline").await;
+        let cluster =
+            insert_worker_service(&manager, db.as_ref(), "ledger-ha", node.id, "cluster").await;
+        let insert = |ordinal: i32| service_members::ActiveModel {
+            service_id: Set(cluster.id),
+            node_id: Set(Some(node.id)),
+            role: Set("replica".to_string()),
+            container_name: Set(format!("ledger-ha-{ordinal}")),
+            status: Set(MEMBER_STATUS_UNREACHABLE.to_string()),
+            ordinal: Set(ordinal),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        };
+        let member = insert(1).insert(db.as_ref()).await.expect("insert member");
+        let fresh = insert(2).insert(db.as_ref()).await.expect("insert member");
+        let dropped_at = |id: i32| {
+            let db = db.clone();
+            async move {
+                service_members::Entity::find_by_id(id)
+                    .one(db.as_ref())
+                    .await
+                    .expect("query")
+                    .expect("member")
+                    .monitor_dropped_at
+            }
+        };
+
+        // Attempt A records its drop; the drop then times out here.
+        let a = manager
+            .record_monitor_drop(cluster.id, member.id, &member.container_name, node.id)
+            .await
+            .expect("record attempt A");
+        assert_eq!(a.previous, None);
+        assert_eq!(dropped_at(member.id).await, Some(a.written_at));
+        // Attempt B records, then a writer appears and B is called off.
+        let b = manager
+            .record_monitor_drop(cluster.id, member.id, &member.container_name, node.id)
+            .await
+            .expect("record attempt B");
+        assert_eq!(b.previous, Some(a.written_at), "B sees A's record");
+        assert_eq!(dropped_at(member.id).await, Some(b.written_at));
+        manager
+            .take_back_monitor_drop(cluster.id, member.id, b)
+            .await
+            .expect("take back attempt B");
+        assert_eq!(
+            dropped_at(member.id).await,
+            Some(a.written_at),
+            "A's record, covering a drop that may still run, survives B's take-back"
+        );
+        // A take-back whose record was since replaced changes nothing.
+        manager
+            .take_back_monitor_drop(cluster.id, member.id, b)
+            .await
+            .expect("take back B again");
+        assert_eq!(dropped_at(member.id).await, Some(a.written_at));
+        // The node returns: the member stays lost, as A's drop may have run.
+        let mut back: nodes::ActiveModel = node.into();
+        back.status = Set("active".to_string());
+        back.failover_at = Set(None);
+        back.last_heartbeat = Set(Some(Utc::now()));
+        back.update(db.as_ref()).await.expect("node back");
+        manager
+            .restore_services_on_recovered_nodes()
+            .await
+            .expect("restore");
+        let after = service_members::Entity::find_by_id(member.id)
+            .one(db.as_ref())
+            .await
+            .expect("query")
+            .expect("member");
+        assert_eq!(after.status, MEMBER_STATUS_UNREACHABLE);
+
+        // With no earlier record, a take-back clears its own.
+        let only = manager
+            .record_monitor_drop(
+                cluster.id,
+                fresh.id,
+                &fresh.container_name,
+                fresh.node_id.unwrap_or_default(),
+            )
+            .await
+            .expect("record");
+        manager
+            .take_back_monitor_drop(cluster.id, fresh.id, only)
+            .await
+            .expect("take back");
+        assert_eq!(dropped_at(fresh.id).await, None);
+    }
+
     /// The marking and restoring SQL against a real database, end to end:
     /// failover marks, a deploy is refused naming the node, the node's
     /// heartbeat restores.
@@ -1402,6 +1622,22 @@ mod tests {
         .insert(db.as_ref())
         .await
         .expect("insert member");
+        // F-ha-18: a member the sweep force-dropped from the monitor while
+        // its node was lost.
+        let dropped = service_members::ActiveModel {
+            service_id: Set(cluster.id),
+            node_id: Set(Some(node.id)),
+            role: Set("replica".to_string()),
+            container_name: Set("orders-ha-1".to_string()),
+            status: Set("running".to_string()),
+            ordinal: Set(1),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("insert dropped member");
         // A service an operator stopped is neither marked nor reported.
         let stopped =
             insert_worker_service(&manager, db.as_ref(), "reports-db", node.id, "standalone").await;
@@ -1413,8 +1649,14 @@ mod tests {
             .mark_services_on_lost_node(node.id, &node.name, node.last_heartbeat)
             .await
             .expect("mark");
-        assert_eq!(affected.len(), 2, "{affected:?}");
+        assert_eq!(affected.len(), 3, "{affected:?}");
         assert!(affected.iter().all(|s| s.service_id != stopped.id));
+        let mut drop_recorded: service_members::ActiveModel = dropped.clone().into();
+        drop_recorded.monitor_dropped_at = Set(Some(Utc::now()));
+        drop_recorded
+            .update(db.as_ref())
+            .await
+            .expect("record the drop");
         let stopped_row = external_services::Entity::find_by_id(stopped.id)
             .one(db.as_ref())
             .await
@@ -1521,5 +1763,23 @@ mod tests {
             .expect("query")
             .expect("member");
         assert_eq!(member_row.status, "running");
+        let dropped_row = service_members::Entity::find_by_id(dropped.id)
+            .one(db.as_ref())
+            .await
+            .expect("query")
+            .expect("dropped member");
+        assert_eq!(
+            dropped_row.status, MEMBER_STATUS_UNREACHABLE,
+            "a member dropped from its monitor is not put back to running"
+        );
+        assert_eq!(
+            manager
+                .restore_services_on_recovered_nodes()
+                .await
+                .expect("restore again")
+                .total(),
+            0,
+            "and later passes leave it lost"
+        );
     }
 }

@@ -19,8 +19,8 @@ use crate::externalsvc::postgres_wal_health::{self, PostgresWalHealth};
 use crate::externalsvc::{HealthProbeStatus, S3Credentials};
 use crate::services::{
     abandoned_cluster_claim, record_wal_outcome, ClusterMemberWatchReport, ContainerStatsBaseline,
-    ExternalServiceManager, MemberRestartBackoff, PolledContainerStats, WalProbeOutcome,
-    MEMBER_RESTART_CLAIM_STATUS,
+    ExternalServiceManager, MemberRestartBackoff, PolledContainerStats, UnwritablePrimaryEpisodes,
+    UnwritablePrimaryFailoverAudit, WalProbeOutcome, MEMBER_RESTART_CLAIM_STATUS,
 };
 use chrono::Utc;
 use futures::{stream, StreamExt};
@@ -212,6 +212,12 @@ pub struct ExternalServiceHealthMonitor {
     /// One lock per service, held for a whole check (see
     /// [`ServiceCheckLocks`]).
     check_locks: Arc<ServiceCheckLocks>,
+    /// Clusters whose primary takes no writes, and when Temps last asked
+    /// the monitor to fail over (F-ha-20, see
+    /// `ExternalServiceManager::fail_over_unwritable_primary`).
+    unwritable_primaries: Arc<UnwritablePrimaryEpisodes>,
+    /// Records the failovers Temps asks for on its own.
+    audit: Arc<dyn temps_core::AuditLogger>,
 }
 
 /// The clusters' member watches, which run on their own tasks: reading
@@ -346,6 +352,7 @@ impl ExternalServiceHealthMonitor {
         config: ExternalServiceHealthConfig,
         docker: Arc<DockerHandle>,
         encryption_service: Arc<EncryptionService>,
+        audit: Arc<dyn temps_core::AuditLogger>,
     ) -> Self {
         Self {
             telemetry: Arc::new(temps_core::telemetry::NoopTelemetryReporter),
@@ -362,6 +369,8 @@ impl ExternalServiceHealthMonitor {
             member_restarts: Arc::new(MemberRestartBackoff::default()),
             member_watches: Arc::new(MemberWatches::default()),
             check_locks: Arc::new(ServiceCheckLocks::default()),
+            unwritable_primaries: Arc::new(UnwritablePrimaryEpisodes::default()),
+            audit,
         }
     }
 
@@ -447,6 +456,7 @@ impl ExternalServiceHealthMonitor {
         self.check_locks.retain(&checked_ids).await;
         self.member_restarts.prune(Instant::now());
         self.member_watches.retain(&watched_clusters);
+        self.unwritable_primaries.retain(&watched_clusters);
 
         Ok(())
     }
@@ -478,6 +488,42 @@ impl ExternalServiceHealthMonitor {
             let report = manager.watch_cluster_members(&service, &backoff).await;
             run.finish(report);
         }))
+    }
+
+    /// Check Postgres cluster `service`, found without a writer, for a
+    /// primary that takes no writes while its keeper keeps reporting, and
+    /// ask the monitor to fail over once that has lasted long enough
+    /// (F-ha-20). Runs on its own task: a failover request waits for the
+    /// standby to take over, which must not hold up the health cycle.
+    /// At most one request per cluster per
+    /// [`crate::services::UNWRITABLE_PRIMARY_RETRY_AFTER`]; the others
+    /// only read the monitor.
+    fn spawn_unwritable_primary_check(
+        &self,
+        service: &external_services::Model,
+    ) -> tokio::task::JoinHandle<()> {
+        let manager = self.manager.clone();
+        let episodes = self.unwritable_primaries.clone();
+        let audit = self.audit.clone();
+        let service = service.clone();
+        tokio::spawn(async move {
+            let Some(failover) = manager
+                .fail_over_unwritable_primary(&service, &episodes)
+                .await
+            else {
+                return;
+            };
+            let record = UnwritablePrimaryFailoverAudit::new(&service, &failover);
+            if let Err(e) = audit.create_audit_log(&record).await {
+                error!(
+                    service_id = service.id,
+                    primary = %failover.primary,
+                    standby = %failover.standby,
+                    error = %e,
+                    "Could not audit-log the failover Temps asked for"
+                );
+            }
+        })
     }
 
     /// Check one service and record the result, holding the service's
@@ -531,6 +577,10 @@ impl ExternalServiceHealthMonitor {
             match lifecycle_probe(&service.status) {
                 LifecycleProbe::Probe => self.probe_service(service).await,
                 LifecycleProbe::NotApplicable => {
+                    // F-ha-20: a cluster not running (a member restart, a
+                    // Stop) ends any unwritable-primary episode, so time
+                    // from before it never counts towards a failover.
+                    self.unwritable_primaries.clear(service.id);
                     // Still being provisioned, or deliberately stopped: there
                     // is nothing that should be answering yet, so this is
                     // neither a failed check nor downtime. Write no history
@@ -585,6 +635,15 @@ impl ExternalServiceHealthMonitor {
 
         (status, error_message) = with_member_watch(status, error_message, &member_watch);
         (status, error_message) = with_failed_drops(status, error_message, &failed_drops);
+
+        // F-ha-20: a cluster without a writer may have a primary that takes
+        // no writes while its keeper keeps reporting, which pg_auto_failover
+        // does not fail over from. Any other verdict ends such an episode.
+        if checks_for_unwritable_primary(service, status) {
+            self.spawn_unwritable_primary_check(service);
+        } else {
+            self.unwritable_primaries.clear(service.id);
+        }
 
         // Postgres standalone services get an additional WAL/archive probe.
         // The result is persisted under `health_metadata.postgres_wal` so the
@@ -1486,7 +1545,9 @@ impl ExternalServiceHealthMonitor {
     }
 
     /// Drop the members of cluster `service` lost with their node from its
-    /// monitor, so the remaining members can elect a primary (F-ha-11). The
+    /// monitor, so the remaining members can elect a primary (F-ha-11); not
+    /// while a member is a writable primary, as a lost member left
+    /// registered rejoins when its node returns (F-ha-18). The
     /// node failover already raised the alarm naming them (F-ha-12). Returns
     /// the drops that failed, for the check's verdict. Bounded by
     /// [`LOST_MEMBER_SWEEP_TIMEOUT`]: a stuck sweep never holds up the
@@ -2127,6 +2188,20 @@ pub(crate) async fn write_cleared_health_verdict(
 /// The clusters whose member-watch reports are kept this cycle: running
 /// ones, and ones a member restart holds (`restarting`), whose watch
 /// publishes its report during the cycle for the next one.
+/// Whether a check of `service` that found it `status` looks for a
+/// primary that takes no writes (F-ha-20): only a running Postgres cluster
+/// found down, the verdict a primary failing the monitor's health check
+/// gives. Any other verdict ends an episode.
+fn checks_for_unwritable_primary(
+    service: &external_services::Model,
+    status: HealthProbeStatus,
+) -> bool {
+    service.topology == "cluster"
+        && service.service_type == "postgres"
+        && lifecycle_probe(&service.status) == LifecycleProbe::Probe
+        && matches!(status, HealthProbeStatus::Down)
+}
+
 fn member_watched_clusters(
     services: &[external_services::Model],
 ) -> std::collections::HashSet<i32> {

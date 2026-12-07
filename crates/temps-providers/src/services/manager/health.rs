@@ -20,14 +20,43 @@ use tracing::{info, warn};
 /// member watch), or failed to provision.
 const DOWN_MEMBER_STATUSES: [&str; 3] = ["stopped", "exited", "failed"];
 
+/// How long after its row was created a running data member may go
+/// unlisted by the monitor and still count as joining. `pg_autoctl create`
+/// registers within the first minute of its container starting, before it
+/// copies any data, so a member unlisted past this was dropped from the
+/// monitor or never joined: it is not being set up.
+pub(crate) const MEMBER_JOIN_WINDOW_SECS: i64 = 30 * 60;
+
+/// Whether running data member `member` is missing from the monitor's
+/// `rows` (read successfully) past [`MEMBER_JOIN_WINDOW_SECS`] (F-ha-18).
+/// Its row says `running`, yet no monitor row carries its name: a member
+/// dropped from the monitor whose node came back (its keeper cannot find
+/// its node id), or one that never registered. Either way it cannot take
+/// over, and waiting does not fix it.
+fn unregistered_past_join_window(
+    member: &ServiceMemberInfo,
+    rows: &[MonitorRow<'_>],
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    let legacy = format!("node-{}", member.ordinal);
+    member.status == "running"
+        && (now - member.created_at).num_seconds() >= MEMBER_JOIN_WINDOW_SECS
+        && !rows
+            .iter()
+            .any(|row| row.name == member.container_name || row.name == legacy)
+}
+
 /// The data members of a cluster that are down, for the protection
 /// verdict: a standby that is down is not "being set up".
 /// A member the node failover marked lost (`unreachable`, see
 /// `mark_services_on_lost_node`) is down and lost, unless the monitor
-/// `rows` vouch for it (see [`member_lost_with_its_node`]).
+/// `rows` vouch for it (see [`member_lost_with_its_node`]). A running
+/// member the monitor does not list past its join window is down too
+/// ([`unregistered_past_join_window`]).
 fn down_data_members(
     members: &[ServiceMemberInfo],
     rows: &[MonitorRow<'_>],
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Vec<DownDataMember> {
     members
         .iter()
@@ -39,11 +68,19 @@ fn down_data_members(
                 // hears its PostgreSQL serving: not down.
                 return None;
             }
-            (lost || DOWN_MEMBER_STATUSES.contains(&m.status.as_str())).then(|| DownDataMember {
-                container_name: m.container_name.clone(),
-                provisioning_failed: !lost && m.status == "failed",
-                lost,
-                ordinal: m.ordinal,
+            // A member the monitor lists but has not heard from in a minute
+            // while failing its checks is lost too, so it counts once among
+            // the roster's members (not as one still joining).
+            let lost = lost || monitor_silent(m, rows);
+            let unregistered = !lost && unregistered_past_join_window(m, rows, now);
+            (lost || unregistered || DOWN_MEMBER_STATUSES.contains(&m.status.as_str())).then(|| {
+                DownDataMember {
+                    container_name: m.container_name.clone(),
+                    provisioning_failed: !lost && m.status == "failed",
+                    lost,
+                    unregistered,
+                    ordinal: m.ordinal,
+                }
             })
         })
         .collect()
@@ -61,10 +98,12 @@ pub(crate) struct MonitorRow<'a> {
 
 /// Whether data member `member` is lost with its node, by the one rule
 /// shared with the sweep, removal admission and the member list
-/// ([`lost_with_its_node`]): the node failover marked it `unreachable` and
-/// no fresh, healthy monitor row among `rows` vouches for it. A worker
-/// whose agent stopped reporting while its PostgreSQL keeps serving does
-/// not make its member lost.
+/// ([`lost_with_its_node`]): the node failover marked it `unreachable`, or
+/// the sweep force-dropped it from the monitor (`monitor_dropped_at`,
+/// F-ha-18: whatever its row's status says since), and no fresh, healthy
+/// monitor row among `rows` vouches for it. A worker whose agent stopped
+/// reporting while its PostgreSQL keeps serving does not make its member
+/// lost.
 ///
 /// [`lost_with_its_node`]: crate::services::cluster_state::lost_with_its_node
 fn member_lost_with_its_node(member: &ServiceMemberInfo, rows: &[MonitorRow<'_>]) -> bool {
@@ -74,9 +113,75 @@ fn member_lost_with_its_node(member: &ServiceMemberInfo, rows: &[MonitorRow<'_>]
             && crate::services::cluster_state::monitor_vouches(row.health, row.seconds_since_report)
     });
     crate::services::cluster_state::lost_with_its_node(
-        member.status == MEMBER_STATUS_UNREACHABLE,
+        member.status == MEMBER_STATUS_UNREACHABLE || member.monitor_dropped_at.is_some(),
         vouched,
     )
+}
+
+/// Whether the monitor lists `member` (under its container name or legacy
+/// `node-N` name) and has not heard from it for
+/// [`MEMBER_SILENT_AFTER_SECS`](super::lost_members::MEMBER_SILENT_AFTER_SECS)
+/// while its checks fail: the rule `monitor_lost_member` applies to rows.
+fn monitor_silent(member: &ServiceMemberInfo, rows: &[MonitorRow<'_>]) -> bool {
+    let legacy = format!("node-{}", member.ordinal);
+    rows.iter().any(|row| {
+        (row.name == member.container_name || row.name == legacy)
+            && row.health == 0
+            && row.seconds_since_report >= super::lost_members::MEMBER_SILENT_AFTER_SECS
+    })
+}
+
+/// How long after a member's drop was recorded the monitor's word that it
+/// serves overrides the record: past any drop still running, so the member
+/// it vouches for was never dropped. The sweep stops waiting for a drop
+/// after [`MONITOR_DROP_TIMEOUT`](super::lost_members::MONITOR_DROP_TIMEOUT),
+/// but the command itself may still run: on a remote monitor the agent can
+/// start it as late as its 300s request timeout, and inside the container
+/// it is killed [`FORCED_DROP_RUN_SECS`] + [`FORCED_DROP_KILL_AFTER_SECS`]
+/// after it starts. Ten minutes is well past both (CodeRabbit on #2322).
+///
+/// [`FORCED_DROP_RUN_SECS`]: temps_providers_postgres::cluster_membership::FORCED_DROP_RUN_SECS
+/// [`FORCED_DROP_KILL_AFTER_SECS`]: temps_providers_postgres::cluster_membership::FORCED_DROP_KILL_AFTER_SECS
+pub(crate) const DROP_MARK_SETTLED_SECS: i64 = 10 * 60;
+
+/// The longest a forced drop can still change the monitor after the sweep
+/// sent it: the remote agent's request timeout plus the drop's run and kill
+/// bounds inside the monitor's container.
+const LONGEST_DROP_SECS: u64 = 300
+    + temps_providers_postgres::cluster_membership::FORCED_DROP_RUN_SECS
+    + temps_providers_postgres::cluster_membership::FORCED_DROP_KILL_AFTER_SECS;
+const _: () = assert!(LONGEST_DROP_SECS < DROP_MARK_SETTLED_SECS as u64);
+
+/// Data members whose drop record the monitor contradicts: recorded more
+/// than [`DROP_MARK_SETTLED_SECS`] before `now`, yet the monitor `rows`
+/// vouch for them (fresh and healthy). The drop was recorded before it ran
+/// and then failed (see `drop_each_rechecked`), so they are still
+/// registered and serving; their record is cleared so their node's
+/// recovery puts them back to `running`.
+pub(crate) fn drop_marks_the_monitor_contradicts(
+    members: &[ServiceMemberInfo],
+    rows: &[MonitorRow<'_>],
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<i32> {
+    members
+        .iter()
+        .filter(|m| is_role_data_member(&m.role))
+        .filter(|m| {
+            m.monitor_dropped_at
+                .is_some_and(|at| (now - at).num_seconds() >= DROP_MARK_SETTLED_SECS)
+        })
+        .filter(|m| {
+            let legacy = format!("node-{}", m.ordinal);
+            rows.iter().any(|row| {
+                (row.name == m.container_name || row.name == legacy)
+                    && crate::services::cluster_state::monitor_vouches(
+                        row.health,
+                        row.seconds_since_report,
+                    )
+            })
+        })
+        .map(|m| m.id)
+        .collect()
 }
 
 /// [`down_data_members`] judged against the monitor `rows` just read: a
@@ -93,7 +198,7 @@ fn down_members_in(
             seconds_since_report: row.seconds_since_report,
         })
         .collect();
-    down_data_members(members, &rows)
+    down_data_members(members, &rows, chrono::Utc::now())
 }
 
 /// A cluster whose members include one lost with its node is at best
@@ -128,7 +233,58 @@ fn with_lost_members(
     }
 }
 
-fn format_pg_error<E: std::error::Error>(err: &E) -> String {
+/// A cluster with a running data member the monitor does not list past its
+/// join window is at best degraded (F-ha-18): the monitor's states may all
+/// read healthy, yet that member cannot take over.
+fn with_unregistered_members(
+    status: HealthProbeStatus,
+    error_message: Option<String>,
+    unregistered: &[String],
+) -> (HealthProbeStatus, Option<String>) {
+    if unregistered.is_empty() {
+        return (status, error_message);
+    }
+    let note = unregistered_members_note(unregistered);
+    match status {
+        HealthProbeStatus::Operational => (HealthProbeStatus::Degraded, Some(note)),
+        other => (
+            other,
+            Some(match error_message {
+                Some(message) => format!("{note}. {message}"),
+                None => note,
+            }),
+        ),
+    }
+}
+
+/// The sentence naming the running data members the monitor does not list,
+/// and what to do: shared by the probe verdict and the protection detail.
+pub(crate) fn unregistered_members_note(unregistered: &[String]) -> String {
+    let (they, are) = if unregistered.len() == 1 {
+        ("it", "is")
+    } else {
+        ("them", "are")
+    };
+    format!(
+        "Degraded: data member(s) {} {are} running but not registered with the \
+         pg_auto_failover monitor (dropped from it while lost with their node, or never \
+         joined), so {} cannot take over and will not rejoin on {} own; remove {they} and \
+         add a replica",
+        unregistered.join(", "),
+        if unregistered.len() == 1 {
+            "it"
+        } else {
+            "they"
+        },
+        if unregistered.len() == 1 {
+            "its"
+        } else {
+            "their"
+        },
+    )
+}
+
+pub(super) fn format_pg_error<E: std::error::Error>(err: &E) -> String {
     let mut out = err.to_string();
     let mut cause: Option<&dyn std::error::Error> = err.source();
     while let Some(c) = cause {
@@ -190,6 +346,51 @@ fn compute_uptime_percent(entries: &[HealthCheckEntry], window_hours: i64) -> Op
     } else {
         Some((operational as f64 / total as f64) * 100.0)
     }
+}
+
+/// The monitor's row for each registered data node, read by
+/// [`ExternalServiceManager::cluster_health`]; parse a row with
+/// [`monitor_node_row`].
+pub(crate) const MONITOR_NODES_QUERY: &str =
+    "SELECT nodename::text, nodehost::text, nodeport::int4, \
+            reportedstate::text, goalstate::text, \
+            health::int4, \
+            EXTRACT(EPOCH FROM (now() - reporttime))::int8 AS sec_since_report, \
+            candidatepriority::int4, \
+            replicationquorum::bool, \
+            nodeid::int8, \
+            (reportedlsn - '0/0'::pg_lsn)::int8 AS reported_lsn \
+     FROM pgautofailover.node";
+
+/// A [`MONITOR_NODES_QUERY`] row: the node's monitor `nodeid` and its
+/// member health, before replication state is joined in.
+pub(crate) fn monitor_node_row(row: &tokio_postgres::Row) -> (i64, ClusterMemberHealth) {
+    (
+        row.get(9),
+        ClusterMemberHealth {
+            nodename: row.get(0),
+            nodehost: row.get(1),
+            nodeport: row.get(2),
+            reported_state: row.get(3),
+            goal_state: row.get(4),
+            health: row.get(5),
+            seconds_since_report: row.get(6),
+            candidate_priority: row.get(7),
+            replication_quorum: row.get(8),
+            sync_state: None,
+            replay_lag_ms: None,
+            reported_lsn: row.try_get(10).ok().flatten(),
+        },
+    )
+}
+
+/// A report of the monitor's nodes from the [`MONITOR_NODES_QUERY`] rows
+/// `rows`, without replication state or Temps' own member records.
+pub(crate) fn monitor_report_from_rows(rows: &[tokio_postgres::Row]) -> ClusterHealthReport {
+    let mut report = ClusterHealthReport::unreadable(0, String::new());
+    report.monitor_error = None;
+    report.members = rows.iter().map(|row| monitor_node_row(row).1).collect();
+    report
 }
 
 impl ExternalServiceManager {
@@ -340,7 +541,63 @@ impl ExternalServiceManager {
             .filter(|m| member_lost_with_its_node(m, rows))
             .map(|m| m.container_name.clone())
             .collect();
-        with_lost_members(status, error_message, &lost, data.len())
+        let now = chrono::Utc::now();
+        let unregistered: Vec<String> = data
+            .iter()
+            .filter(|m| {
+                !member_lost_with_its_node(m, rows) && unregistered_past_join_window(m, rows, now)
+            })
+            .map(|m| m.container_name.clone())
+            .collect();
+        let (status, error_message) = with_lost_members(status, error_message, &lost, data.len());
+        with_unregistered_members(status, error_message, &unregistered)
+    }
+
+    /// Clear the drop record of every member of cluster `service_id` the
+    /// monitor `rows` just read vouch for (see
+    /// [`drop_marks_the_monitor_contradicts`]). No query unless one has
+    /// such a record; logged, never failed.
+    async fn clear_contradicted_drop_marks(
+        &self,
+        service_id: i32,
+        members: &[ServiceMemberInfo],
+        rows: &[MonitorRow<'_>],
+    ) {
+        let now = chrono::Utc::now();
+        let ids = drop_marks_the_monitor_contradicts(members, rows, now);
+        if ids.is_empty() {
+            return;
+        }
+        let settled = now - chrono::Duration::seconds(DROP_MARK_SETTLED_SECS);
+        let cleared = temps_entities::service_members::Entity::update_many()
+            .col_expr(
+                temps_entities::service_members::Column::MonitorDroppedAt,
+                sea_orm::sea_query::Expr::value(Option::<chrono::DateTime<chrono::Utc>>::None),
+            )
+            .col_expr(
+                temps_entities::service_members::Column::UpdatedAt,
+                sea_orm::sea_query::Expr::value(now),
+            )
+            .filter(temps_entities::service_members::Column::Id.is_in(ids.clone()))
+            .filter(temps_entities::service_members::Column::MonitorDroppedAt.lte(settled))
+            .exec(self.db.as_ref())
+            .await;
+        match cleared {
+            Ok(result) if result.rows_affected > 0 => info!(
+                service_id,
+                member_ids = ?ids,
+                "The monitor vouches for cluster members whose drop was recorded but did not \
+                 go through; cleared the record"
+            ),
+            Ok(_) => {}
+            Err(error) => warn!(
+                service_id,
+                member_ids = ?ids,
+                error = %error,
+                "Could not clear the drop record of cluster members the monitor vouches for; \
+                 retrying on the next health check"
+            ),
+        }
     }
 
     /// Health-probe a cluster service by fanning out to:
@@ -530,6 +787,8 @@ impl ExternalServiceManager {
             .collect();
         let (status, error_message) =
             Self::with_lost_members_verdict(&members, &rows, status, error_message);
+        self.clear_contradicted_drop_marks(service.id, &members, &rows)
+            .await;
 
         // The monitor only proves the cluster's members are alive. Linked
         // apps also need the managed superuser to log in on the primary;
@@ -577,7 +836,12 @@ impl ExternalServiceManager {
     /// SECURITY: keeps `sslmode=require`: the self-signed connector may skip
     /// certificate authentication, but it must never downgrade this socket
     /// to cleartext. `autoctl_node` authenticates with SCRAM.
-    async fn monitor_conn_string(&self, service_id: i32, host: &str, port: i32) -> String {
+    pub(super) async fn monitor_conn_string(
+        &self,
+        service_id: i32,
+        host: &str,
+        port: i32,
+    ) -> String {
         let monitor_auth = match crate::externalsvc::postgres_cluster::load_cluster_auth_secrets(
             self.db.as_ref(),
             self.encryption_service.as_ref(),
@@ -689,17 +953,7 @@ impl ExternalServiceManager {
 
         let nodes_rows = match tokio::time::timeout(
             PROBE_TIMEOUT,
-            monitor_client.query(
-                "SELECT nodename::text, nodehost::text, nodeport::int4, \
-                        reportedstate::text, goalstate::text, \
-                        health::int4, \
-                        EXTRACT(EPOCH FROM (now() - reporttime))::int8 AS sec_since_report, \
-                        candidatepriority::int4, \
-                        replicationquorum::bool, \
-                        nodeid::int8 \
-                 FROM pgautofailover.node",
-                &[],
-            ),
+            monitor_client.query(MONITOR_NODES_QUERY, &[]),
         )
         .await
         {
@@ -732,46 +986,22 @@ impl ExternalServiceManager {
         // (nodeid, nodename, nodehost) — keys for the pg_stat_replication join.
         let mut replication_keys: Vec<(i64, String, String)> = Vec::new();
         for row in &nodes_rows {
-            let nodename: String = row.get(0);
-            let nodehost: String = row.get(1);
-            let nodeport: i32 = row.get(2);
-            let reported_state: String = row.get(3);
-            let goal_state: String = row.get(4);
-            let health: i32 = row.get(5);
-            let seconds_since_report: i64 = row.get(6);
-            let candidate_priority: i32 = row.get(7);
-            let replication_quorum: bool = row.get(8);
-            let node_id: i64 = row.get(9);
-            replication_keys.push((node_id, nodename.clone(), nodehost.clone()));
+            let (node_id, member) = monitor_node_row(row);
+            replication_keys.push((node_id, member.nodename.clone(), member.nodehost.clone()));
 
             // Only treat a node as primary for the pg_stat_replication
             // join if pg_auto_failover *currently* believes it's primary
             // AND the node is healthy. A stale ghost-primary
             // (`reportedstate='primary'` but `health<=0`) would otherwise
             // route us to a dead host and the panel would lose sync data.
-            if live_state_is_writable_primary(Some(&reported_state))
-                && health == 1
-                && seconds_since_report < 30
+            if live_state_is_writable_primary(Some(&member.reported_state))
+                && member.health == 1
+                && member.seconds_since_report < 30
             {
-                primary_member_name = Some(nodename.clone());
+                primary_member_name = Some(member.nodename.clone());
             }
 
-            by_name.insert(
-                nodename.clone(),
-                ClusterMemberHealth {
-                    nodename,
-                    nodehost,
-                    nodeport,
-                    reported_state,
-                    goal_state,
-                    health,
-                    seconds_since_report,
-                    candidate_priority,
-                    replication_quorum,
-                    sync_state: None,
-                    replay_lag_ms: None,
-                },
-            );
+            by_name.insert(member.nodename.clone(), member);
         }
 
         // ---- replication state from the primary, best-effort ----
@@ -880,11 +1110,21 @@ impl ExternalServiceManager {
                 .then(a.nodename.cmp(&b.nodename))
         });
         let down_members = down_members_in(&members, &rows);
+        let data_members = members
+            .iter()
+            .filter(|m| is_role_data_member(&m.role))
+            .map(|m| crate::services::RecordedDataMember {
+                container_name: m.container_name.clone(),
+                ordinal: m.ordinal,
+                status: m.status.clone(),
+            })
+            .collect();
         let members = rows;
 
         ClusterHealthReport {
             configured_standbys,
             down_members,
+            data_members,
             checked_at: chrono::Utc::now(),
             monitor_response_ms,
             members,
@@ -960,13 +1200,14 @@ mod tests {
         on_lost.status = crate::services::MEMBER_STATUS_UNREACHABLE.to_string();
         let mut elsewhere = service_member_info(3, "app-ha-2", "replica", "running");
         elsewhere.node_id = Some(12);
-        let down = super::down_data_members(&[on_lost, elsewhere], &[]);
+        let down = super::down_data_members(&[on_lost, elsewhere], &[], chrono::Utc::now());
         assert_eq!(
             down,
             vec![crate::services::types::DownDataMember {
                 container_name: "app-ha-1".to_string(),
                 provisioning_failed: false,
                 lost: true,
+                unregistered: false,
                 ordinal: 2,
             }]
         );
@@ -1014,7 +1255,7 @@ mod tests {
             "{message:?}"
         );
         assert_eq!(message, None);
-        assert!(super::down_data_members(&members, &serving).is_empty());
+        assert!(super::down_data_members(&members, &serving, chrono::Utc::now()).is_empty());
 
         // Listed under its legacy `node-<ordinal>` name: the same.
         let legacy = [super::MonitorRow {
@@ -1022,7 +1263,7 @@ mod tests {
             health: 1,
             seconds_since_report: 2,
         }];
-        assert!(super::down_data_members(&members, &legacy).is_empty());
+        assert!(super::down_data_members(&members, &legacy, chrono::Utc::now()).is_empty());
 
         // The monitor's check fails, or its keeper went silent: lost.
         for (health, secs) in [(0, 2), (1, 45), (-1, 2)] {
@@ -1037,7 +1278,7 @@ mod tests {
                 matches!(status, HealthProbeStatus::Degraded),
                 "health {health}, {secs}s: {message:?}"
             );
-            let down = super::down_data_members(&members, &rows);
+            let down = super::down_data_members(&members, &rows, chrono::Utc::now());
             assert_eq!(down.len(), 1);
             assert!(down[0].lost);
         }
@@ -1049,6 +1290,131 @@ mod tests {
             None,
         );
         assert!(matches!(status, HealthProbeStatus::Degraded));
+    }
+
+    /// F-ha-18: the old primary was dropped from the monitor while lost,
+    /// then its node came back. The monitor lists only the promoted member.
+    #[test]
+    fn a_member_dropped_from_the_monitor_is_never_a_standby_being_set_up() {
+        let now = chrono::Utc::now();
+        let promoted = [super::MonitorRow {
+            name: "app-ha-2",
+            health: 1,
+            seconds_since_report: 1,
+        }];
+        let mut old_primary = service_member_info(2, "app-ha-1", "replica", "running");
+        old_primary.node_id = Some(11);
+        old_primary.created_at = now - chrono::Duration::days(3);
+        let mut survivor = service_member_info(3, "app-ha-2", "replica", "running");
+        survivor.created_at = now - chrono::Duration::days(3);
+        let down = |member: &crate::services::ServiceMemberInfo| {
+            super::down_data_members(&[member.clone(), survivor.clone()], &promoted, now)
+        };
+
+        // The drop is recorded: lost, whatever its row's status says.
+        let mut recorded = old_primary.clone();
+        recorded.monitor_dropped_at = Some(now - chrono::Duration::minutes(10));
+        let found = down(&recorded);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].lost && !found[0].unregistered, "{found:?}");
+
+        // Dropped by an earlier release, no record, put back to `running`:
+        // unregistered, not joining.
+        let found = down(&old_primary);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].unregistered && !found[0].lost, "{found:?}");
+        assert_eq!(found[0].container_name, "app-ha-1");
+
+        // A member created minutes ago that has not registered yet is
+        // joining: not down.
+        let mut joining = old_primary.clone();
+        joining.created_at = now - chrono::Duration::minutes(2);
+        assert!(down(&joining).is_empty());
+        // Nor is one listed under its legacy `node-N` name.
+        let legacy = [
+            promoted[0],
+            super::MonitorRow {
+                name: "node-2",
+                health: 1,
+                seconds_since_report: 1,
+            },
+        ];
+        assert!(
+            super::down_data_members(&[old_primary.clone(), survivor.clone()], &legacy, now)
+                .is_empty()
+        );
+
+        // The probe verdict degrades an otherwise healthy cluster, naming it.
+        let (status, message) = super::ExternalServiceManager::with_lost_members_verdict(
+            &[old_primary, survivor],
+            &promoted,
+            HealthProbeStatus::Operational,
+            None,
+        );
+        assert!(matches!(status, HealthProbeStatus::Degraded));
+        let message = message.unwrap_or_default();
+        assert!(
+            message.contains("app-ha-1 is running but not registered")
+                && message.contains("remove it and add a replica"),
+            "{message}"
+        );
+    }
+
+    /// CodeRabbit on #2322: a member whose drop was recorded but did not go
+    /// through, which the monitor vouches for again once any drop would be
+    /// over, has its record cleared; one recorded moments ago, or the
+    /// monitor does not vouch for, keeps it.
+    #[test]
+    fn a_drop_record_the_monitor_contradicts_is_cleared_once_settled() {
+        let now = chrono::Utc::now();
+        let serving = [super::MonitorRow {
+            name: "app-ha-1",
+            health: 1,
+            seconds_since_report: 2,
+        }];
+        let mut member = service_member_info(2, "app-ha-1", "replica", "unreachable");
+        member.monitor_dropped_at = Some(now - chrono::Duration::minutes(11));
+        assert_eq!(
+            super::drop_marks_the_monitor_contradicts(std::slice::from_ref(&member), &serving, now),
+            vec![2]
+        );
+        let mut recent = member.clone();
+        recent.monitor_dropped_at = Some(now - chrono::Duration::minutes(6));
+        assert!(super::drop_marks_the_monitor_contradicts(&[recent], &serving, now).is_empty());
+        let silent = [super::MonitorRow {
+            name: "app-ha-1",
+            health: 0,
+            seconds_since_report: 400,
+        }];
+        assert!(super::drop_marks_the_monitor_contradicts(
+            std::slice::from_ref(&member),
+            &silent,
+            now
+        )
+        .is_empty());
+        assert!(super::drop_marks_the_monitor_contradicts(&[member], &[], now).is_empty());
+    }
+
+    /// CodeRabbit on #2322: a running member the monitor lists but has not
+    /// heard from in a minute is lost in the roster, so the protection
+    /// verdict can tell it from a monitor registration with no member.
+    #[test]
+    fn a_member_the_monitor_no_longer_hears_is_lost_in_the_roster() {
+        let members = [service_member_info(2, "app-ha-1", "replica", "running")];
+        let silent = [super::MonitorRow {
+            name: "app-ha-1",
+            health: 0,
+            seconds_since_report: 300,
+        }];
+        let down = super::down_data_members(&members, &silent, chrono::Utc::now());
+        assert_eq!(down.len(), 1, "{down:?}");
+        assert!(down[0].lost && !down[0].unregistered);
+        let restarting = [super::MonitorRow {
+            name: "app-ha-1",
+            health: 0,
+            seconds_since_report: 20,
+        }];
+        assert!(super::down_data_members(&members, &restarting, chrono::Utc::now()).is_empty());
     }
 
     /// F-ha-12: a cluster whose monitor reads healthy after the lost member
@@ -1102,10 +1468,11 @@ mod tests {
                 container_name: name.to_string(),
                 provisioning_failed,
                 lost: false,
+                unregistered: false,
                 ordinal,
             };
         assert_eq!(
-            super::down_data_members(&members, &[]),
+            super::down_data_members(&members, &[], chrono::Utc::now()),
             vec![
                 down("app-ha-2", 3, false),
                 down("app-ha-3", 4, false),

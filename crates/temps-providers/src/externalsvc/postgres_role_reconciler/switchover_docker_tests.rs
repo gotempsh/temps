@@ -249,6 +249,7 @@ fn member_row(ordinal: i32, role: &str, container: &str, port: u16) -> service_m
         config: None,
         provisioning_step: None,
         provisioning_error: None,
+        monitor_dropped_at: None,
         created_at: now,
         updated_at: now,
     }
@@ -945,3 +946,444 @@ async fn the_last_member_is_promoted_once_lost_members_are_force_dropped() {
         std::panic::resume_unwind(panic);
     }
 }
+
+/// The monitor's view of `cluster`, read with the query and parsing
+/// `ExternalServiceManager::cluster_health` uses, within 30s.
+async fn monitor_report(cluster: &TestCluster) -> crate::services::ClusterHealthReport {
+    tokio::time::timeout(Duration::from_secs(30), read_monitor_report(cluster))
+        .await
+        .expect("the monitor answers within 30s")
+}
+
+async fn read_monitor_report(cluster: &TestCluster) -> crate::services::ClusterHealthReport {
+    let conn_str = crate::externalsvc::postgres_cluster::monitor_connection_string(
+        "127.0.0.1",
+        i32::from(cluster.monitor_port),
+        Some(&cluster.auth),
+    );
+    let client = temps_providers_postgres::query::connect_with_self_signed_tls(&conn_str)
+        .await
+        .expect("connect to the monitor");
+    let rows = client
+        .query(crate::services::MONITOR_NODES_QUERY, &[])
+        .await
+        .expect("read the monitor's nodes");
+    let mut report = crate::services::monitor_report_from_rows(&rows);
+    report.configured_standbys = rows.len().saturating_sub(1);
+    report
+}
+
+/// The app's connection to the member listening on `port`, every
+/// statement bounded server-side so a stalled member fails the test
+/// instead of hanging it.
+fn app_conn_string(port: u16) -> String {
+    format!(
+        "host=127.0.0.1 port={port} user=appuser password={APP_PASSWORD} dbname=appdb \
+         connect_timeout=3 options='-c statement_timeout=10000'"
+    )
+}
+
+/// Write a row on the member listening on `port`, as the app's user.
+async fn write_on(port: u16, label: &str) -> Result<(), tokio_postgres::Error> {
+    let (client, connection) =
+        tokio_postgres::connect(&app_conn_string(port), tokio_postgres::NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let written = client
+        .batch_execute(&format!(
+            "CREATE TABLE IF NOT EXISTS writes \
+             (id serial PRIMARY KEY, label text NOT NULL, member_port text NOT NULL); \
+             INSERT INTO writes (label, member_port) VALUES ('{label}', current_setting('port'))"
+        ))
+        .await;
+    drop(client);
+    let _ = driver.await;
+    written
+}
+
+/// F-ha-20 end to end. The primary's PostgreSQL stops answering while its
+/// postmaster stays up and its keeper keeps reporting, as a full disk left
+/// it: the monitor's health check of it fails, but pg_auto_failover does
+/// not fail over. Temps' verdict on the monitor's rows is to fail over to
+/// the in-sync standby, and the request it makes to the monitor returns at
+/// once and moves writes there, with the monitor standing the old primary
+/// down: it never takes writes again.
+#[tokio::test]
+async fn a_primary_that_takes_no_writes_while_its_keeper_reports_is_failed_over_on_request() {
+    use crate::services::{unwritable_primary_verdict, UnwritablePrimaryVerdict};
+
+    let Some(mut fx) = Fixture::new().await else {
+        return;
+    };
+    let ports = free_ports(3);
+    let cluster = TestCluster::new(&fx, ports[0]);
+    let monitor = cluster.monitor.clone();
+
+    let result = std::panic::AssertUnwindSafe(async {
+        cluster.start_member(&mut fx, 0, ports[0]).await;
+        let n1 = cluster.start_member(&mut fx, 1, ports[1]).await;
+        fx.wait_for(&monitor, &n1, "single", Duration::from_secs(240))
+            .await;
+        let n2 = cluster.start_member(&mut fx, 2, ports[2]).await;
+        fx.wait_for(&monitor, &n1, "primary", Duration::from_secs(240))
+            .await;
+        fx.wait_for(&monitor, &n2, "secondary", Duration::from_secs(240))
+            .await;
+        // The app's user and database are created once the primary is up,
+        // after the monitor already reports it `primary`: wait for them.
+        let started = Instant::now();
+        while let Err(error) = write_on(ports[1], "before").await {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "n1 did not take the app's writes within 60s: {error}"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert_eq!(
+            unwritable_primary_verdict(&monitor_report(&cluster).await),
+            UnwritablePrimaryVerdict::Writable
+        );
+
+        // ---- n1's PostgreSQL stops answering; its postmaster stays up ----
+        let (code, out) = fx
+            .exec(
+                &n1,
+                vec![
+                    "bash".into(),
+                    "-c".into(),
+                    "kill -STOP \"$(head -1 /var/lib/postgresql/pgdata/postmaster.pid)\"".into(),
+                ],
+                None,
+            )
+            .await;
+        assert_eq!(code, 0, "freeze n1's postmaster: {out}");
+
+        let fail_over = UnwritablePrimaryVerdict::FailOver {
+            primary: n1.clone(),
+            standby: n2.clone(),
+        };
+        let started = Instant::now();
+        loop {
+            let report = monitor_report(&cluster).await;
+            if unwritable_primary_verdict(&report) == fail_over {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(120),
+                "the monitor never failed n1's check while its keeper reported: {:?}\n{}",
+                report.members,
+                fx.state(&monitor).await
+            );
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        let protection = monitor_report(&cluster).await.protection();
+        assert!(
+            protection.detail.starts_with("Not accepting writes"),
+            "{}",
+            protection.detail
+        );
+
+        // ---- pg_auto_failover does not fail over on its own ----
+        tokio::time::sleep(Duration::from_secs(45)).await;
+        let report = monitor_report(&cluster).await;
+        assert_eq!(
+            unwritable_primary_verdict(&report),
+            fail_over,
+            "the monitor was expected to keep the unwritable primary: {:?}\n{}",
+            report.members,
+            fx.state(&monitor).await
+        );
+
+        // ---- Right before asking, the decision still holds ----
+        crate::services::decision_still_holds(
+            &fail_over,
+            &crate::services::FormationState::of(&report),
+            &monitor_report(&cluster).await,
+            &|_: &str| Ok(()),
+        )
+        .expect("nothing changed since the decision");
+
+        // ---- Temps' request, to the monitor; it returns at once ----
+        let client = temps_providers_postgres::query::connect_with_self_signed_tls(
+            &crate::externalsvc::postgres_cluster::monitor_connection_string(
+                "127.0.0.1",
+                i32::from(cluster.monitor_port),
+                Some(&cluster.auth),
+            ),
+        )
+        .await
+        .expect("connect to the monitor");
+        let accepted = tokio::time::timeout(
+            Duration::from_secs(30),
+            crate::externalsvc::postgres_switchover::request_promotion(&client, "default", &n2),
+        )
+        .await
+        .expect("the monitor answers the request without waiting for the failover")
+        .unwrap_or_else(|e| panic!("the monitor refused to promote {n2}: {e:?}"));
+        assert!(accepted, "the monitor had nothing to do");
+        drop(client);
+        let started = Instant::now();
+        loop {
+            let state = fx.state(&monitor).await;
+            if writable_member(&state, &[n2.as_str()]).is_some() {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(180),
+                "{n2} did not take over within 180s:\n{state}"
+            );
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        write_on(ports[2], "after").await.expect("n2 takes writes");
+
+        // ---- The old primary answers again, and is not a writer ----
+        fx.exec(
+            &n1,
+            vec![
+                "bash".into(),
+                "-c".into(),
+                "kill -CONT \"$(head -1 /var/lib/postgresql/pgdata/postmaster.pid)\"".into(),
+            ],
+            None,
+        )
+        .await;
+        fx.wait_for(&monitor, &n1, "secondary", Duration::from_secs(240))
+            .await;
+        let report = monitor_report(&cluster).await;
+        assert_eq!(
+            unwritable_primary_verdict(&report),
+            UnwritablePrimaryVerdict::Writable
+        );
+        assert_eq!(
+            report
+                .members
+                .iter()
+                .filter(|m| matches!(
+                    m.reported_state.as_str(),
+                    "primary" | "wait_primary" | "single"
+                ))
+                .map(|m| m.nodename.as_str())
+                .collect::<Vec<_>>(),
+            vec![n2.as_str()],
+            "exactly one writer"
+        );
+        let refused = write_on(ports[1], "old primary")
+            .await
+            .expect_err("the demoted primary must not take writes");
+        assert_eq!(
+            refused.code(),
+            Some(&SqlState::READ_ONLY_SQL_TRANSACTION),
+            "the demoted primary answers as a read-only standby: {refused}"
+        );
+        let (old, connection) =
+            tokio_postgres::connect(&app_conn_string(ports[1]), tokio_postgres::NoTls)
+                .await
+                .expect("the demoted primary accepts connections");
+        let driver = tokio::spawn(connection);
+        let before: i64 = old
+            .query_one("SELECT count(*) FROM writes WHERE label = 'before'", &[])
+            .await
+            .expect("the demoted primary answers reads")
+            .get(0);
+        // At least once: a retried first write may have landed twice.
+        assert!(
+            before >= 1,
+            "the row written before the failover survived it"
+        );
+        drop(old);
+        let _ = driver.await;
+    })
+    .catch_unwind()
+    .await;
+
+    fx.cleanup().await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// The data members' rows as the monitor holds them, read with SQL in the
+/// monitor's container: what the lost-member sweep decides on.
+async fn monitor_rows(
+    fx: &Fixture,
+    cluster: &TestCluster,
+) -> Vec<crate::services::ClusterMemberHealth> {
+    let query = "SELECT nodename, nodehost, nodeport, reportedstate, goalstate, health, \
+                 COALESCE(EXTRACT(EPOCH FROM now() - reporttime)::bigint, 0), \
+                 candidatepriority, replicationquorum FROM pgautofailover.node";
+    let (code, out) = fx
+        .exec(
+            &cluster.monitor,
+            vec![
+                "bash".into(),
+                "-c".into(),
+                format!(
+                    "psql -h /tmp -p {port} -d pg_auto_failover -AtF'|' -c \"{query}\" \
+                     2>/dev/null || psql -p {port} -d pg_auto_failover -AtF'|' -c \"{query}\"",
+                    port = cluster.monitor_port
+                ),
+            ],
+            Some("postgres"),
+        )
+        .await;
+    assert_eq!(code, 0, "read the monitor's rows: {out}");
+    out.lines()
+        .filter_map(|line| {
+            let cols: Vec<&str> = line.trim().split('|').collect();
+            (cols.len() == 9).then(|| crate::services::ClusterMemberHealth {
+                nodename: cols[0].to_string(),
+                nodehost: cols[1].to_string(),
+                nodeport: cols[2].parse().unwrap_or(0),
+                reported_state: cols[3].to_string(),
+                goal_state: cols[4].to_string(),
+                health: cols[5].parse().unwrap_or(-1),
+                seconds_since_report: cols[6].parse().unwrap_or(0),
+                candidate_priority: cols[7].parse().unwrap_or(0),
+                replication_quorum: cols[8] == "t",
+                sync_state: None,
+                replay_lag_ms: None,
+                reported_lsn: None,
+            })
+        })
+        .collect()
+}
+
+/// Run `sql` with psql as `postgres` on data member `member` listening on
+/// `port`: its exit code and output.
+async fn member_psql(fx: &Fixture, member: &str, port: u16, sql: &str) -> (i64, String) {
+    fx.exec(
+        member,
+        vec![
+            "bash".into(),
+            "-c".into(),
+            format!(
+                "psql -h /tmp -p {port} -U postgres -d postgres -Atc \"{sql}\" 2>/dev/null \
+                 || psql -p {port} -U postgres -d postgres -Atc \"{sql}\""
+            ),
+        ],
+        Some("postgres"),
+    )
+    .await
+}
+
+/// F-ha-18: the primary's host is cut off long enough for the standby to be
+/// promoted, while the old primary wrote WAL the new one never received.
+/// The monitor then hears a writable primary, so the lost-member sweep's
+/// decision, fed the monitor's real rows, drops nothing; left registered,
+/// the old primary is rejoined by pg_auto_failover as a standby of the new
+/// one when its host returns, its diverged change gone. A forced drop here
+/// left it unable to rejoin at all.
+#[tokio::test]
+async fn a_partitioned_primary_left_registered_rejoins_as_a_standby_when_its_host_returns() {
+    let Some(mut fx) = Fixture::new().await else {
+        return;
+    };
+    let ports = free_ports(3);
+    let cluster = TestCluster::new(&fx, ports[0]);
+    let monitor = cluster.monitor.clone();
+
+    let result = std::panic::AssertUnwindSafe(async {
+        cluster.start_member(&mut fx, 0, ports[0]).await;
+        let n1 = cluster.start_member(&mut fx, 1, ports[1]).await;
+        fx.wait_for(&monitor, &n1, "single", Duration::from_secs(240))
+            .await;
+        let n2 = cluster.start_member(&mut fx, 2, ports[2]).await;
+        fx.wait_for(&monitor, &n1, "primary", Duration::from_secs(240))
+            .await;
+        fx.wait_for(&monitor, &n2, "secondary", Duration::from_secs(240))
+            .await;
+
+        // ---- n1's host is cut off; it writes WAL n2 never receives ----
+        lose_host(&fx, &n1).await;
+        // The commit waits for the synchronous standby it can no longer
+        // reach; the timeout cancels the wait, leaving the change committed
+        // on n1 alone.
+        let (_, diverged) = member_psql(
+            &fx,
+            &n1,
+            ports[1],
+            "SET statement_timeout = '5s'; CREATE TABLE diverged_after_cut (id int)",
+        )
+        .await;
+        eprintln!("write on the cut-off primary: {diverged}");
+        let cut = Instant::now();
+        let promoted = loop {
+            let state = fx.state(&monitor).await;
+            if writable_member(&state, &[&n2]).is_some() {
+                break state;
+            }
+            assert!(
+                cut.elapsed() < Duration::from_secs(180),
+                "{n2} was not promoted after {n1} was cut off:\n{state}"
+            );
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        };
+        eprintln!("{n2} promoted after {:?}:\n{promoted}", cut.elapsed());
+
+        // ---- n1's node has failed over: what the sweep decides ----
+        // Past the monitor's staleness for n1's row, as a node failover is.
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        let rows = monitor_rows(&fx, &cluster).await;
+        let mut lost_old_primary = member_row(1, "replica", &n1, ports[1]);
+        lost_old_primary.node_id = Some(11);
+        lost_old_primary.status = crate::services::MEMBER_STATUS_UNREACHABLE.to_string();
+        let mut new_primary = member_row(2, "replica", &n2, ports[2]);
+        new_primary.node_id = Some(12);
+        assert!(
+            rows.iter().any(|row| row.nodename == n1 && row.health != 1),
+            "the monitor still lists {n1}, failing its checks: {rows:?}"
+        );
+        assert!(
+            crate::services::monitor_has_live_writer(&rows),
+            "the monitor hears {n2} as a writable primary: {rows:?}"
+        );
+        assert!(
+            crate::services::members_to_drop(
+                &[lost_old_primary, new_primary],
+                &std::collections::HashSet::from([11]),
+                &rows,
+            )
+            .is_empty(),
+            "with a writable primary the lost old primary is left registered: {rows:?}"
+        );
+
+        // ---- n1's host comes back: pg_auto_failover rejoins it ----
+        fx.docker
+            .connect_network(
+                &fx.network,
+                bollard::models::NetworkConnectRequest {
+                    container: n1.clone(),
+                    endpoint_config: None,
+                },
+            )
+            .await
+            .expect("reconnect n1");
+        fx.wait_for(&monitor, &n1, "secondary", Duration::from_secs(300))
+            .await;
+        let after = fx.state(&monitor).await;
+        assert_eq!(
+            writable_member(&after, &[&n1, &n2]),
+            Some(n2.clone()),
+            "the promoted member stays the primary:\n{after}"
+        );
+        let (code, out) = member_psql(
+            &fx,
+            &n1,
+            ports[1],
+            "SELECT pg_is_in_recovery(), to_regclass('diverged_after_cut') IS NULL",
+        )
+        .await;
+        assert_eq!(
+            (code, out.trim()),
+            (0, "t|t"),
+            "{n1} is a standby again, without the change only it had"
+        );
+    })
+    .catch_unwind()
+    .await;
+    fx.cleanup().await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+mod lost_writes;
+mod rejoin;

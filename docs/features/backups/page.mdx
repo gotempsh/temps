@@ -258,6 +258,8 @@ temps services restore-cancel --id <run-id>
 
 `services restore` waits and prints each phase until the run finishes; pass `--no-wait` to return immediately. Restoring a backup that came from a *different* service in place also needs `--confirm-cross-service`.
 
+An HA PostgreSQL cluster's backup restored into a new service becomes a standalone PostgreSQL. Before its first start, the restore turns off what only a cluster member had: pg_auto_failover's configuration includes (the member's TLS certificate, port, synchronous standbys and upstream), a standby's `standby.signal`, the members' replication slots and their `pg_hba.conf` rules. The new service serves TLS only if you turn TLS on for it. If the restored database still cannot start, the restore fails with the container's state and its last log lines, rather than a network error.
+
 To restore a whole Temps instance (its own database) onto a new host, use the server binary instead; see [Restore a Temps instance from S3](/docs/restore-instance-from-s3).
 
 ### What Gets Restored

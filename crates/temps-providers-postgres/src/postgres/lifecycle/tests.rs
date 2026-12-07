@@ -2334,3 +2334,174 @@ async fn a_container_that_never_started_is_removed_with_its_volume() {
     assert!(!container_left, "the container {container} was left behind");
     assert!(!volume_left, "the volume {volume} was left behind");
 }
+
+#[test]
+fn a_failed_health_wait_carries_the_containers_state_and_last_log_lines() {
+    let stopped = crate::externalsvc::restore_container_state::StoppedContainer {
+        status: "restarting".to_string(),
+        exit_code: Some(1),
+        restarts: 3,
+    };
+    let message = container_health_message(
+        "PostgreSQL container 'orders' health check timed out after 90s".to_string(),
+        Some((
+            stopped,
+            "FATAL:  could not load server certificate file \"/missing/server.crt\"".to_string(),
+        )),
+    );
+    assert_eq!(
+        message,
+        "PostgreSQL container 'orders' health check timed out after 90s: the container is \
+         restarting, last exit code 1, restarted 3 times while Temps waited for it; its last \
+         log lines:\nFATAL:  could not load server certificate file \"/missing/server.crt\""
+    );
+    // A container that is serving but not healthy yet adds nothing.
+    assert_eq!(
+        container_health_message("timed out".to_string(), None),
+        "timed out"
+    );
+}
+
+/// A PostgreSQL container that refuses to start (here: TLS on, naming a
+/// certificate that is not there) under a restart policy never exits: the
+/// health wait used to end with a bare timeout. It now reports the
+/// server's own error.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn a_crash_looping_container_fails_the_health_wait_with_its_startup_error() {
+    use bollard::models::{
+        ContainerCreateBody, HealthConfig, HostConfig, RestartPolicy, RestartPolicyNameEnum,
+    };
+    use bollard::query_parameters::{
+        CreateContainerOptionsBuilder, CreateImageOptionsBuilder, RemoveContainerOptions,
+        StartContainerOptions,
+    };
+    use futures::StreamExt;
+
+    let docker = match Docker::connect_with_local_defaults() {
+        Ok(d) => d,
+        Err(_) => {
+            println!("Docker not available, skipping");
+            return;
+        }
+    };
+    if docker.ping().await.is_err() {
+        println!("Docker not available, skipping");
+        return;
+    }
+    let Some(image) = super::super::config::default_docker_image() else {
+        panic!("no default image");
+    };
+    if docker.inspect_image(&image).await.is_err() {
+        let (repo, tag) = image.rsplit_once(':').unwrap_or((&image, "latest"));
+        let mut pull = docker.create_image(
+            Some(
+                CreateImageOptionsBuilder::new()
+                    .from_image(repo)
+                    .tag(tag)
+                    .build(),
+            ),
+            None,
+            None,
+        );
+        while let Some(step) = pull.next().await {
+            if let Err(e) = step {
+                println!("Cannot pull {image}, skipping: {e}");
+                return;
+            }
+        }
+    }
+
+    let name = format!(
+        "health-crash-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    );
+    let docker = Arc::new(docker);
+    struct Remove(Arc<Docker>, String);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            let docker = self.0.clone();
+            let name = self.1.clone();
+            let _ = std::thread::spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                runtime.block_on(async move {
+                    let _ = docker
+                        .remove_container(
+                            &name,
+                            Some(RemoveContainerOptions {
+                                force: true,
+                                v: true,
+                                ..Default::default()
+                            }),
+                        )
+                        .await;
+                });
+            })
+            .join();
+        }
+    }
+    let _remove = Remove(docker.clone(), name.clone());
+    docker
+        .create_container(
+            Some(CreateContainerOptionsBuilder::new().name(&name).build()),
+            ContainerCreateBody {
+                image: Some(image.clone()),
+                cmd: Some(
+                    [
+                        "postgres",
+                        "-c",
+                        "ssl=on",
+                        "-c",
+                        "ssl_cert_file=/var/lib/postgresql/missing/server.crt",
+                        "-c",
+                        "ssl_key_file=/var/lib/postgresql/missing/server.key",
+                    ]
+                    .map(String::from)
+                    .to_vec(),
+                ),
+                env: Some(vec!["POSTGRES_PASSWORD=health-crash-test".to_string()]),
+                healthcheck: Some(HealthConfig {
+                    test: Some(
+                        ["CMD-SHELL", "pg_isready -U postgres"]
+                            .map(String::from)
+                            .to_vec(),
+                    ),
+                    interval: Some(1_000_000_000),
+                    timeout: Some(1_000_000_000),
+                    retries: Some(3),
+                    ..Default::default()
+                }),
+                host_config: Some(HostConfig {
+                    restart_policy: Some(RestartPolicy {
+                        name: Some(RestartPolicyNameEnum::ALWAYS),
+                        maximum_retry_count: None,
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    docker
+        .start_container(&name, None::<StartContainerOptions>)
+        .await
+        .unwrap();
+
+    let service = PostgresService::new("health-crash-test".to_string(), docker.clone());
+    let error = service
+        .wait_for_container_health_within(&docker, &name, Duration::from_secs(30))
+        .await
+        .expect_err("a server that cannot start is never healthy")
+        .to_string();
+    assert!(error.contains("its last log lines"), "{error}");
+    assert!(
+        error.contains("could not load server certificate file"),
+        "{error}"
+    );
+}

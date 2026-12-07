@@ -5,6 +5,7 @@ pub mod cluster_dns;
 pub mod cluster_network;
 pub mod compose_placement;
 pub mod edge_routes;
+pub mod hosted_services;
 pub mod internal_access_check;
 pub mod node_health;
 pub mod node_label_changes;
@@ -19,6 +20,7 @@ pub mod node_ssh_enrollment;
 pub mod node_state;
 pub mod remote_log_source;
 pub mod resolver_coverage;
+pub mod standalone_address_queue;
 pub mod wireguard_mesh;
 pub mod worker_metrics_collector;
 
