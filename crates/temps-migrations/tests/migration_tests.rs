@@ -12725,7 +12725,8 @@ async fn test_project_direct_access_migration_up_down_up() -> anyhow::Result<()>
            (9701, 'test', 'PROJECT_CREATED', now(), now(), '{\"project_id\":999999}'), \
            (9701, 'test', 'PROJECT_UPDATED', now(), now(), '{\"project_id\":9713}'); \
          INSERT INTO teams (id, name, slug, created_by, created_at, updated_at) VALUES \
-           (9721, 'Ops', 'ops-direct-access-test', 9701, now(), now());",
+           (9721, 'Ops', 'ops-direct-access-test', 9701, now(), now()), \
+           (9722, 'Lookalike', 'project-9712-direct-access', 9701, now(), now());",
     )
     .await?;
 
@@ -12761,8 +12762,13 @@ async fn test_project_direct_access_migration_up_down_up() -> anyhow::Result<()>
 
     // One direct-access team per project.
     db.execute_unprepared(
-        "INSERT INTO teams (name, slug, created_by, project_id, created_at, updated_at) \
-         VALUES ('One (direct access)', 'project-9711-direct-access', 9701, 9711, now(), now())",
+        "INSERT INTO teams (id, name, slug, description, created_by, project_id, created_at, \
+           updated_at) \
+         VALUES (9723, 'One (direct access)', 'project-9711-direct-access', \
+           'People given access to project ''one'' directly by its owners. Managed from the \
+            project''s access settings.', 9701, 9711, now(), now()); \
+         INSERT INTO project_team_access (project_id, team_id, role, granted_by, created_at, \
+           updated_at) VALUES (9711, 9723, 'owner', 9701, now(), now());",
     )
     .await?;
     assert!(db
@@ -12799,5 +12805,23 @@ async fn test_project_direct_access_migration_up_down_up() -> anyhow::Result<()>
 
     Migrator::up(&db, Some(1)).await?;
     assert!(column_exists(&db, "teams", "project_id").await?);
+    // The direct-access team is bound to its project again, so its members
+    // stay manageable; ordinary teams, even one with a lookalike slug, are not.
+    let bound: Vec<(i32, Option<i32>)> = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT id, project_id FROM teams WHERE id IN (9721, 9722, 9723) ORDER BY id"
+                .to_string(),
+        ))
+        .await?
+        .iter()
+        .map(|row| {
+            Ok((
+                row.try_get::<i32>("", "id")?,
+                row.try_get::<Option<i32>>("", "project_id")?,
+            ))
+        })
+        .collect::<Result<_, sea_orm::DbErr>>()?;
+    assert_eq!(bound, vec![(9721, None), (9722, None), (9723, Some(9711))]);
     Ok(())
 }

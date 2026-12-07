@@ -24,7 +24,9 @@
 //! instance administrator can give them their first grant, as before.
 //!
 //! `down` drops both. Teams that held direct access stay as ordinary teams
-//! with their members and grant, so nobody loses access by a rollback.
+//! with their members and grant, so nobody loses access by a rollback; the
+//! next `up` binds them to their projects again (`REBIND_DIRECT_ACCESS_TEAMS_SQL`),
+//! so their members stay manageable.
 
 use sea_orm_migration::prelude::*;
 
@@ -40,6 +42,7 @@ impl MigrationTrait for Migration {
              REFERENCES projects(id) ON DELETE CASCADE",
         )
         .await?;
+        db.execute_unprepared(REBIND_DIRECT_ACCESS_TEAMS_SQL).await?;
         db.execute_unprepared(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_teams_project_id \
              ON teams (project_id) WHERE project_id IS NOT NULL",
@@ -73,6 +76,38 @@ impl MigrationTrait for Migration {
         Ok(())
     }
 }
+
+/// After a rollback and a new upgrade: binds each team this feature created
+/// back to its project. Only a team with the slug and description the
+/// direct-access service gives it, whose grants are all `owner` on that one
+/// project, and only where the project exists and has no bound team yet; one
+/// per project. An ordinary team that merely shares the slug keeps
+/// `project_id` NULL. On a first upgrade no team matches.
+const REBIND_DIRECT_ACCESS_TEAMS_SQL: &str = r#"
+UPDATE teams t
+SET project_id = m.project_id
+FROM (
+    SELECT DISTINCT ON (c.project_id) c.id, c.project_id
+    FROM (
+        SELECT
+            id,
+            substring(slug FROM '^project-([0-9]{1,9})-direct-access(?:-[0-9]+)?$')::integer
+                AS project_id
+        FROM teams
+        WHERE project_id IS NULL
+          AND slug ~ '^project-[0-9]{1,9}-direct-access(-[0-9]+)?$'
+          AND description LIKE 'People given access to project % directly by its owners.%'
+    ) c
+    JOIN projects p ON p.id = c.project_id
+    WHERE NOT EXISTS (
+        SELECT 1 FROM project_team_access a
+        WHERE a.team_id = c.id AND (a.project_id <> c.project_id OR a.role <> 'owner')
+    )
+      AND NOT EXISTS (SELECT 1 FROM teams o WHERE o.project_id = c.project_id)
+    ORDER BY c.project_id, c.id
+) m
+WHERE t.id = m.id
+"#;
 
 /// The earliest `PROJECT_CREATED` audit row per live project and user.
 ///
