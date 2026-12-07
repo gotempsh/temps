@@ -4,6 +4,7 @@
 import { Navigate, Route, Routes } from 'react-router'
 import type { ProjectResponse } from '@/api/client/types.gen'
 import { IncidentImpact } from './IncidentImpact'
+import { Retention } from './Retention'
 import { WhatChanged } from './WhatChanged'
 
 /** `analytics/insights/*`: the reports that answer one question each. */
@@ -20,6 +21,7 @@ export default function InsightsAnalytics({
         path="incident-impact"
         element={<IncidentImpact project={project} />}
       />
+      <Route path="retention" element={<Retention project={project} />} />
     </Routes>
   )
 }
