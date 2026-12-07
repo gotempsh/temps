@@ -241,6 +241,9 @@ const _: () = assert!(
 /// Pingora hot path.
 const JOB_CHANNEL_CAPACITY: usize = 256;
 
+/// How long a timed-out issuance task, once aborted, may take to stop.
+const ABORTED_TASK_DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// How soon a host refused while some of the window's slots were only
 /// reserved is tried again. A reservation ends within one attempt (at most
 /// [`ISSUANCE_TIMEOUT_SECS`]): spent on an order or given back, and a slot
@@ -847,19 +850,25 @@ impl OnDemandCertManager {
         let host_for_task = hostname.clone();
         let budget = Arc::new(JobBudget::new(Arc::clone(&self.order_cap)));
         let job_budget = Arc::clone(&budget);
-        let handle = tokio::spawn(async move {
+        let mut handle = tokio::spawn(async move {
             provisioner
                 .provision(&host_for_task, &email, job_budget.as_ref())
                 .await
         });
 
         // Bound the whole attempt: a stuck LE/network call must not hold its
-        // concurrency permit forever. On Elapsed we abort the task and fall
-        // through to a recorded `timeout` failure.
+        // concurrency permit forever. On Elapsed we abort the task, so its
+        // budget drops and gives back a slot it still reserves (reservations
+        // carry over a window rollover, so a detached task would keep one),
+        // and record a failure.
         let timeout = std::time::Duration::from_secs(ISSUANCE_TIMEOUT_SECS);
-        let outcome = match tokio::time::timeout(timeout, handle).await {
+        let outcome = match tokio::time::timeout(timeout, &mut handle).await {
             Ok(joined) => joined,
             Err(_elapsed) => {
+                handle.abort();
+                // An aborted task stops at its next await; bounded in case it
+                // is stuck in a call that never yields.
+                let _ = tokio::time::timeout(ABORTED_TASK_DRAIN, handle).await;
                 let backoff = self.next_backoff_epoch(&hostname);
                 self.state.insert(
                     hostname.clone(),
@@ -1067,6 +1076,55 @@ mod tests {
                 .cloned()
                 .collect()
         }
+    }
+
+    /// A provisioner that reserves a slot and then never finishes, as an
+    /// attempt whose account setup stalls before its order does.
+    struct StalledProvisioner;
+
+    #[async_trait]
+    impl OnDemandCertProvisioner for StalledProvisioner {
+        async fn provision(
+            &self,
+            _hostname: &str,
+            _email: &str,
+            budget: &dyn AcmeOrderBudget,
+        ) -> Result<(), CertProvisionFailure> {
+            assert!(budget.try_take(), "a slot");
+            std::future::pending().await
+        }
+
+        async fn covered_hostnames(&self, _hostnames: &[String]) -> HashSet<String> {
+            HashSet::new()
+        }
+    }
+
+    /// An attempt cut off by the issuance timeout is cancelled, and its
+    /// reserved slot comes back: reservations carry over a rollover, so one
+    /// a stalled attempt kept would block every order after it.
+    #[tokio::test(start_paused = true)]
+    async fn an_attempt_cut_off_by_the_timeout_gives_its_slot_back() {
+        let p: Arc<dyn OnDemandCertProvisioner> = Arc::new(StalledProvisioner);
+        let mgr = manager_with_cap(
+            "1.2.3.4.sslip.io",
+            None,
+            1,
+            empty_route_table(),
+            Arc::clone(&p),
+        );
+        let host = "stalled.1.2.3.4.sslip.io";
+        mgr.run_issuance(host.to_string(), p).await;
+        assert!(
+            matches!(mgr.state_of(host), Some(OnDemandCertState::Failed { .. })),
+            "{:?}",
+            mgr.state_of(host)
+        );
+        assert_eq!(
+            mgr.order_cap.window_at(now_epoch_secs()).reserved,
+            0,
+            "the timed-out attempt still holds its slot"
+        );
+        assert!(mgr.order_cap.try_take(now_epoch_secs()).is_ok());
     }
 
     fn empty_route_table() -> Arc<CachedPeerTable> {
