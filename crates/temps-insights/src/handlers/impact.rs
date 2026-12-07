@@ -86,7 +86,7 @@ pub fn routes() -> Router<Arc<InsightsAppState>> {
         (status = 400, description = "Invalid change, metric or window"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions (requires analytics:read)"),
-        (status = 404, description = "Deployment, flag change or alarm not found in the project"),
+        (status = 404, description = "Project not found, or the deployment, flag change or alarm is not in it"),
         (status = 500, description = "Every metric failed to load")
     ),
     security(("bearer_auth" = []))
@@ -322,13 +322,20 @@ mod tests {
         assert!(body["detail"].as_str().unwrap().contains("77"), "{body}");
     }
 
+    /// The project lookup an instant comparison starts with.
+    fn project_exists() -> MockDatabase {
+        MockDatabase::new(DatabaseBackend::Postgres).append_query_results([vec![BTreeMap::from([
+            ("found".to_string(), sea_orm::Value::Bool(Some(true))),
+        ])]])
+    }
+
     #[tokio::test]
     async fn a_doubled_error_rate_after_an_instant_is_a_regression() {
         // The stub serves 10,000 requests per window: 1% errors before the
         // instant, 2% after.
         let at = (Utc::now() - Duration::hours(48)).format("%Y-%m-%dT%H:%M:%SZ");
         let (status, body) = send(
-            state(empty_db()),
+            state(project_exists()),
             "GET",
             &format!("/projects/1/insights/impact?change_kind=instant&at={at}&metrics=error_rate"),
             Some(reader()),

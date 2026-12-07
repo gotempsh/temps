@@ -18,6 +18,8 @@ pub mod impact;
 pub mod incidents;
 pub mod persons;
 pub mod retention;
+#[cfg(test)]
+mod route_coverage;
 pub mod saved_insights;
 pub mod what_changed;
 

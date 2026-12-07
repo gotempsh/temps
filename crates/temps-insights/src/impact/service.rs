@@ -357,6 +357,9 @@ impl ImpactService {
                 let at = at.ok_or_else(|| {
                     InsightsError::validation(project_id, "`at` is required for an instant")
                 })?;
+                // The other kinds look the change up in the project; an
+                // instant names none, so the project is checked on its own.
+                crate::common::ensure_project(self.db.as_ref(), project_id).await?;
                 Ok(ChangeEvent {
                     kind,
                     id: None,
