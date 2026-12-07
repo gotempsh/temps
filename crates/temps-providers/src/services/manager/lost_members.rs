@@ -285,9 +285,11 @@ pub(crate) fn rechecked(
 /// record that fails or times out calls the drop off (retried on the next
 /// health check). The member is checked again only after its record, so a
 /// writer appearing meanwhile still calls the drop off; the record is then
-/// taken back with `unmark`. The drop keeps its own deadline, worked out
-/// before the record, so a slow record never cancels a drop that went
-/// through. A record left behind (a drop that failed, a take-back that did
+/// taken back with `unmark`. The record has its own bound, never shared
+/// with the drop's, so a slow record never cancels a drop that went
+/// through. The re-check stops [`MARK_TIMEOUT`] before `deadline`, so a
+/// take-back after it still fits, and the drop gets what is left of the
+/// budget, up to [`MONITOR_DROP_TIMEOUT`]. A record left behind (a drop that failed, a take-back that did
 /// not finish) is on a member the monitor still lists; the health probe
 /// clears it once the monitor vouches for that member again (see
 /// `drop_marks_the_monitor_contradicts`).
@@ -321,13 +323,16 @@ pub(crate) async fn drop_each_rechecked<R, RF, K, M, MF, U, UF, D, DF>(
             budget.as_secs()
         )
     };
+    // The re-check ends early enough that taking the record back after it
+    // still fits in the sweep's budget.
+    let recheck_by = deadline.checked_sub(MARK_TIMEOUT).unwrap_or(deadline);
     for lost in selected {
-        // The drop's own time, set before anything else runs for it, so
-        // neither the record nor the re-check can eat into it.
-        let Some(attempt) = drop_attempt_within(deadline, tokio::time::Instant::now()) else {
+        // Nothing is recorded for a member the sweep has no time left to
+        // drop.
+        if drop_attempt_within(deadline, tokio::time::Instant::now()).is_none() {
             sweep.failed.push((lost, out_of_time()));
             continue;
-        };
+        }
         // 1. Record the drop first: a drop never runs unrecorded.
         let marked = match tokio::time::timeout(MARK_TIMEOUT, mark(lost.clone())).await {
             Ok(marked) => marked.map_err(|error| error.to_string()),
@@ -357,9 +362,12 @@ pub(crate) async fn drop_each_rechecked<R, RF, K, M, MF, U, UF, D, DF>(
         // 2. Check it again after the record, right before the drop: a
         // writer that appeared, or the member's recovery, while the record
         // was written calls the drop off, and the record is taken back.
-        let checked = match tokio::time::timeout(attempt, recheck(lost.clone())).await {
-            Ok(checked) => checked,
-            Err(_) => Err(out_of_time()),
+        let checked = match drop_attempt_within(recheck_by, tokio::time::Instant::now()) {
+            Some(within) => match tokio::time::timeout(within, recheck(lost.clone())).await {
+                Ok(checked) => checked,
+                Err(_) => Err(out_of_time()),
+            },
+            None => Err(out_of_time()),
         };
         let lost = match checked {
             Ok(Some(fresh)) => fresh,
@@ -380,7 +388,15 @@ pub(crate) async fn drop_each_rechecked<R, RF, K, M, MF, U, UF, D, DF>(
                 continue;
             }
         };
-        // 3. The drop, on its own deadline.
+        // 3. The drop, on what the record and the re-check left of the
+        // sweep's budget (CodeRabbit on #2322), so it never outruns the
+        // sweep and loses the results of the drops before it. With no time
+        // left it is not started and its record is taken back.
+        let Some(attempt) = drop_attempt_within(deadline, tokio::time::Instant::now()) else {
+            take_back(service_id, &lost, token, &mut unmark).await;
+            sweep.failed.push((lost, out_of_time()));
+            continue;
+        };
         match bounded_drop(attempt, drop(lost.clone())).await {
             Ok(()) => {
                 warn!(
@@ -1087,8 +1103,8 @@ mod tests {
                     &mut sweep,
                     31,
                     vec![lost(1)],
-                    tokio::time::Instant::now() + Duration::from_secs(30),
-                    Duration::from_secs(30),
+                    tokio::time::Instant::now() + Duration::from_secs(90),
+                    Duration::from_secs(90),
                     |lost| async move { Ok(Some(lost)) },
                     move |_| {
                         let steps = mark_steps.clone();
@@ -1113,8 +1129,8 @@ mod tests {
             }
         };
 
-        // The record and the drop together outlast the drop's 30s deadline,
-        // each within its own bound: dropped, recorded first.
+        // The record and the drop together outlast the drop's 30s bound,
+        // each within its own: dropped, recorded first.
         let sweep = run(Duration::from_secs(4), Duration::from_secs(28)).await;
         assert_eq!(sweep.dropped, vec![lost(1)], "{:?}", sweep.failed);
         assert!(sweep.failed.is_empty(), "{:?}", sweep.failed);
@@ -1166,6 +1182,70 @@ mod tests {
         .await;
         assert!(sweep.dropped.is_empty() && sweep.failed.len() == 1);
         assert!(!*dropped.lock().unwrap(), "no drop without its record");
+    }
+
+    /// CodeRabbit on #2322: the drop gets what the record and the re-check
+    /// left of the sweep's budget, never an allowance worked out before
+    /// them, so the sweep ends by its deadline; a re-check that uses up the
+    /// budget calls the drop off and takes back that attempt's own record.
+    #[tokio::test(start_paused = true)]
+    async fn a_recheck_that_uses_up_the_budget_leaves_the_drop_unrun_and_its_record_taken_back() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        let run = |budget: Duration, recheck_takes: Duration| async move {
+            let steps: Arc<Mutex<Vec<String>>> = Arc::default();
+            let (unmark_steps, drop_steps) = (steps.clone(), steps.clone());
+            let mut sweep = LostMemberSweep::default();
+            let started = tokio::time::Instant::now();
+            drop_each_rechecked(
+                &mut sweep,
+                31,
+                vec![lost(1)],
+                started + budget,
+                budget,
+                move |lost| async move {
+                    tokio::time::sleep(recheck_takes).await;
+                    Ok(Some(lost))
+                },
+                |_| async { Ok(7_u32) },
+                move |_, token: u32| {
+                    let steps = unmark_steps.clone();
+                    async move {
+                        steps.lock().unwrap().push(format!("taken back {token}"));
+                        Ok(())
+                    }
+                },
+                move |_| {
+                    let steps = drop_steps.clone();
+                    async move {
+                        tokio::time::sleep(Duration::from_secs(28)).await;
+                        steps.lock().unwrap().push("dropped".to_string());
+                        Ok(())
+                    }
+                },
+            )
+            .await;
+            let elapsed = started.elapsed();
+            let steps = steps.lock().unwrap().clone();
+            assert!(elapsed <= budget, "{elapsed:?}");
+            (sweep, steps)
+        };
+
+        // The re-check takes the rest of the budget: no drop, and the
+        // attempt's own record is taken back within the sweep's grace.
+        let (sweep, steps) = run(Duration::from_secs(20), Duration::from_secs(60)).await;
+        assert!(sweep.dropped.is_empty(), "{sweep:?}");
+        assert_eq!(sweep.failed.len(), 1, "{sweep:?}");
+        assert!(sweep.failed[0].1.contains("budget ran out"), "{sweep:?}");
+        assert_eq!(steps, vec!["taken back 7"]);
+
+        // The re-check leaves 15s: the drop is bounded by those 15s, not the
+        // 30s worked out before the record, and the sweep ends on time.
+        let (sweep, steps) = run(Duration::from_secs(40), Duration::from_secs(25)).await;
+        assert!(sweep.dropped.is_empty(), "{sweep:?}");
+        assert_eq!(sweep.failed.len(), 1, "{sweep:?}");
+        assert!(sweep.failed[0].1.contains("within 15s"), "{sweep:?}");
+        assert!(steps.is_empty(), "{steps:?}");
     }
 
     /// CodeRabbit on #2322: the member is checked again only after its drop
