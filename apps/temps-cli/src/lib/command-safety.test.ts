@@ -32,6 +32,8 @@ describe('command safety notes', () => {
 
   test('commands that destroy are run by the person', () => {
     for (const name of [
+      'access revoke',
+      'access unshare',
       'backups delete',
       'cluster rotate-ca',
       'deployments rollback',
@@ -51,6 +53,8 @@ describe('command safety notes', () => {
 
   test('reads, recoveries and ordinary writes are not', () => {
     for (const name of [
+      'access me',
+      'access share',
       'deploy',
       'drop',
       'projects create',

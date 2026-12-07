@@ -801,7 +801,7 @@ fn permissions_from_resolved_memberships(
 /// Asks a registered [`MembershipPermissionResolver`], if any, what this
 /// membership's own role should resolve to. `Ok(None)` means "use the
 /// fixed role" — also the answer on a binary with no resolver registered.
-async fn resolve_member_side(
+pub(crate) async fn resolve_member_side(
     resolver: Option<&Arc<dyn MembershipPermissionResolver>>,
     membership: &team_members::Model,
 ) -> Result<Option<Vec<Permission>>, Box<dyn std::error::Error + Send + Sync>> {

@@ -17,6 +17,12 @@ pub struct Model {
     pub slug: String,
     pub description: Option<String>,
     pub created_by: i32,
+    /// Set on the one team that holds this project's *direct* access: the
+    /// people given access to the project one by one, managed through
+    /// `/projects/{id}/access/users` by the project's owners. Such a team
+    /// holds a single `owner` grant, on this project; each member's own role
+    /// decides what they may do. `None` for every ordinary team.
+    pub project_id: Option<i32>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
