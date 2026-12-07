@@ -126,6 +126,17 @@ impl StandaloneAddressQueue {
             return;
         }
         if observed.is_empty() {
+            // Nothing to follow, but it is the newest observation: an older
+            // report arriving after it must not be followed.
+            if let Some(stamp) = order.stamp() {
+                if state
+                    .done
+                    .get(&node_id)
+                    .is_none_or(|done| stamp.is_newer_than(done))
+                {
+                    state.done.insert(node_id, stamp.clone());
+                }
+            }
             return;
         }
         state.running.insert(
@@ -437,6 +448,25 @@ mod tests {
         settle().await;
         assert_eq!(follower.calls().len(), 2, "nothing started for node 5");
         assert!(lock(&queue.state).running.is_empty());
+    }
+
+    /// An empty report on an idle node starts nothing, but it is the newest
+    /// observation: a delayed older report (naming a container stopped
+    /// since) is not followed after it.
+    #[tokio::test(start_paused = true)]
+    async fn a_delayed_report_older_than_an_idle_empty_one_is_not_followed() {
+        let follower = Recording::new(Duration::ZERO);
+        let queue = StandaloneAddressQueue::new(follower.clone());
+        queue.submit(4, report("10.0.4.1"), seq(1));
+        settle().await;
+        follower.release.notify_one();
+        settle().await;
+        assert!(lock(&queue.state).running.is_empty(), "seq 1 followed");
+
+        queue.submit(4, Vec::new(), seq(3));
+        queue.submit(4, report("10.0.4.2"), seq(2));
+        settle().await;
+        assert_eq!(follower.calls(), vec![report("10.0.4.1")]);
     }
 
     /// An agent that does not stamp its reports is followed in arrival
