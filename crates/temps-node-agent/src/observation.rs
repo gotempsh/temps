@@ -111,16 +111,37 @@ pub async fn observe_container<T>(
     Ok((value, next()))
 }
 
+/// Why a read of one container through [`observe_fallible`] gave nothing:
+/// it timed out under its lock, or Docker answered with an error.
+#[derive(Debug, thiserror::Error)]
+pub enum ObservedError<E: std::error::Error + 'static> {
+    #[error(transparent)]
+    Observe(#[from] ObserveError),
+    #[error("reading container {container} from Docker failed: {source}")]
+    Read {
+        container: String,
+        #[source]
+        source: E,
+    },
+}
+
 /// [`observe_container`] for a read that can fail (a Docker inspect): its
-/// result with the error as text, a read that timed out as an error too,
-/// and the stamp of a read that was made (`None` for a timed-out one).
-pub async fn observe_fallible<T, E: std::fmt::Display>(
+/// value, or why there is none ([`ObservedError`], keeping the read's own
+/// error), and the stamp of a read that was made (`None` for one that
+/// timed out).
+pub async fn observe_fallible<T, E: std::error::Error + 'static>(
     name: &str,
     read: impl std::future::Future<Output = Result<T, E>>,
-) -> (Result<T, String>, Option<ObservationStamp>) {
+) -> (Result<T, ObservedError<E>>, Option<ObservationStamp>) {
     match observe_container(name, read).await {
-        Ok((read, stamp)) => (read.map_err(|e| e.to_string()), Some(stamp)),
-        Err(timed_out) => (Err(timed_out.to_string()), None),
+        Ok((read, stamp)) => (
+            read.map_err(|source| ObservedError::Read {
+                container: name.to_string(),
+                source,
+            }),
+            Some(stamp),
+        ),
+        Err(timed_out) => (Err(ObservedError::Observe(timed_out)), None),
     }
 }
 
@@ -191,21 +212,35 @@ mod tests {
         assert_eq!(listed, "listing");
     }
 
-    /// A fallible read that timed out is an error without a stamp; one that
-    /// was made keeps its error as text, stamped.
+    /// A fallible read that timed out is a timeout error without a stamp;
+    /// one Docker answered with an error keeps that error (its kind, not
+    /// only its text), stamped.
     #[tokio::test(start_paused = true)]
-    async fn a_fallible_read_reports_a_timeout_as_its_error() {
+    async fn a_fallible_read_keeps_the_kind_of_its_error() {
         let _serial = SERIAL.lock().await;
         let (read, stamp) = observe_fallible(
             "postgres-slow",
-            std::future::pending::<Result<(), String>>(),
+            std::future::pending::<Result<(), std::io::Error>>(),
         )
         .await;
-        assert!(read.unwrap_err().contains("postgres-slow"));
+        assert!(matches!(
+            read,
+            Err(ObservedError::Observe(ObserveError::ReadTimedOut { ref container, .. }))
+                if container == "postgres-slow"
+        ));
         assert!(stamp.is_none());
-        let (read, stamp) =
-            observe_fallible("postgres-gone", async { Err::<(), _>("no such container") }).await;
-        assert_eq!(read.unwrap_err(), "no such container");
+
+        let (read, stamp) = observe_fallible("postgres-gone", async {
+            Err::<(), _>(std::io::Error::from(std::io::ErrorKind::NotFound))
+        })
+        .await;
+        match read {
+            Err(ObservedError::Read { container, source }) => {
+                assert_eq!(container, "postgres-gone");
+                assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
+            }
+            other => panic!("expected the read's own error, got {other:?}"),
+        }
         assert!(stamp.is_some());
     }
 
