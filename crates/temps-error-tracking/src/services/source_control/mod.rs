@@ -147,6 +147,15 @@ pub fn body_with_marker(body: &str, marker: &str) -> String {
     format!("{}\n\n{marker}\n", body.trim_end())
 }
 
+/// A claim on opening a group's issue that has gone stale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StaleClaim {
+    pub project_id: i32,
+    pub group_id: i32,
+    /// The group has an issue linked already.
+    pub linked: bool,
+}
+
 /// What claiming a group's issue found.
 enum IssueClaim {
     /// This attempt holds the claim now.
@@ -914,45 +923,120 @@ impl SourceControlService {
         }
     }
 
-    /// Stale claims on groups with no issue linked, oldest first and at most
-    /// `limit`: an attempt that lost the provider's answer, or stopped
-    /// before linking, left them. A stale claim whose group has an issue
-    /// linked has nothing left to finish and is dropped here.
+    /// Stale claims, oldest first and at most `limit`: an attempt that lost
+    /// the provider's answer, or stopped before linking, left them. Each
+    /// says whether its group has any issue linked already; such a claim
+    /// may still stand for a second issue a person asked for, so it is
+    /// finished by [`Self::recover_claim_on_linked_group`], never dropped
+    /// unseen.
     pub(crate) async fn claims_to_recover(
         &self,
         limit: u64,
-    ) -> Result<Vec<(i32, i32)>, ErrorTrackingError> {
-        let stale = ISSUE_CLAIM_STALE_AFTER_SECS as f64;
-        self.db
-            .execute(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                "DELETE FROM error_group_issue_claims c \
-                 WHERE c.claimed_at < now() - make_interval(secs => $1) \
-                   AND EXISTS (SELECT 1 FROM error_group_issue_links l \
-                               WHERE l.error_group_id = c.error_group_id)",
-                [stale.into()],
-            ))
-            .await?;
+    ) -> Result<Vec<StaleClaim>, ErrorTrackingError> {
         let rows = self
             .db
             .query_all(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
-                "SELECT c.project_id, c.error_group_id FROM error_group_issue_claims c \
+                "SELECT c.project_id, c.error_group_id, \
+                        EXISTS (SELECT 1 FROM error_group_issue_links l \
+                                WHERE l.error_group_id = c.error_group_id) AS linked \
+                 FROM error_group_issue_claims c \
                  WHERE c.claimed_at < now() - make_interval(secs => $1) \
-                   AND NOT EXISTS (SELECT 1 FROM error_group_issue_links l \
-                                   WHERE l.error_group_id = c.error_group_id) \
                  ORDER BY c.claimed_at, c.error_group_id LIMIT $2",
-                [stale.into(), (limit as i64).into()],
+                [
+                    (ISSUE_CLAIM_STALE_AFTER_SECS as f64).into(),
+                    (limit as i64).into(),
+                ],
             ))
             .await?;
         rows.iter()
             .map(|row| {
-                Ok((
-                    row.try_get("", "project_id")?,
-                    row.try_get("", "error_group_id")?,
-                ))
+                Ok(StaleClaim {
+                    project_id: row.try_get("", "project_id")?,
+                    group_id: row.try_get("", "error_group_id")?,
+                    linked: row.try_get("", "linked")?,
+                })
             })
             .collect()
+    }
+
+    /// Finish a stale claim on a group that already has an issue linked,
+    /// without opening one. The claim is taken over first, so no other
+    /// attempt acts on it meanwhile; then the issue the claiming attempt
+    /// may have opened is looked for by its marker and linked if it is not
+    /// yet. The claim is released only when that issue is linked or the
+    /// search, run after the claim went stale, finds none. When the search
+    /// fails the claim stays, fresh, so nothing is opened before the next
+    /// search. True when an issue was linked now.
+    pub(crate) async fn recover_claim_on_linked_group(
+        &self,
+        project_id: i32,
+        group_id: i32,
+    ) -> Result<bool, ErrorTrackingError> {
+        let source_control = self
+            .source_control()
+            .ok_or_else(|| ErrorTrackingError::SourceControlUnavailable {
+                project_id,
+                reason: "this server has no git provider integration".into(),
+            })?
+            .clone();
+        let Some(_in_flight) = IssueInFlight::claim(&self.issues_in_flight, group_id) else {
+            return Ok(false);
+        };
+        if !self.take_over_claim(project_id, group_id).await? {
+            return Ok(false);
+        }
+        let marker = issue_marker(project_id, group_id);
+        let found = source_control
+            .find_issue_with_marker(project_id, &marker)
+            .await
+            .map_err(|error| ErrorTrackingError::SourceControl {
+                project_id,
+                source: error,
+            })?;
+        let Some(issue) = found else {
+            tracing::info!(
+                project_id,
+                group_id,
+                "No issue carries the marker of error group {group_id} after its claim went stale; releasing the claim"
+            );
+            self.release_claim(project_id, group_id).await;
+            return Ok(false);
+        };
+        let already_linked = self
+            .db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT 1 AS linked FROM error_group_issue_links \
+                 WHERE error_group_id = $1 AND url = $2 LIMIT 1",
+                [group_id.into(), issue.url.clone().into()],
+            ))
+            .await?
+            .is_some();
+        if already_linked {
+            self.release_claim(project_id, group_id).await;
+            return Ok(false);
+        }
+        let repository = source_control
+            .repository(project_id)
+            .await
+            .map_err(|error| ErrorTrackingError::SourceControl {
+                project_id,
+                source: error,
+            })?
+            .ok_or(ErrorTrackingError::SourceControl {
+                project_id,
+                source: SourceControlError::NotConnected { project_id },
+            })?;
+        tracing::info!(
+            project_id,
+            group_id,
+            number = issue.number,
+            "Linking the issue a stale claim's attempt opened for error group {group_id}"
+        );
+        self.store_opened_issue(project_id, group_id, &repository, issue, None)
+            .await?;
+        Ok(true)
     }
 
     /// Put a stale claim whose recovery failed at the back of the queue: it

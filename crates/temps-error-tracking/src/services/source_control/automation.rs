@@ -15,10 +15,12 @@
 //! issue but its answer was lost) keeps its durable claim and is not
 //! retried. The same worker revisits such claims once they are stale:
 //! every [`CLAIM_RECOVERY_INTERVAL`] it takes at most
-//! [`CLAIM_RECOVERY_BATCH`] stale claims on groups with no issue linked and
-//! opens their issue again, which links the issue the lost attempt opened
-//! when the provider lists it and opens one otherwise. A claim made by an
-//! issue opened from the console is finished the same way.
+//! [`CLAIM_RECOVERY_BATCH`] stale claims. On a group with no issue linked
+//! it opens the issue again, which links the issue the lost attempt opened
+//! when the provider lists it and opens one otherwise. On a group that has
+//! an issue linked already (a person can open another), it only looks for
+//! the issue the attempt opened and links it; it never opens one. A claim
+//! made by an issue opened from the console is finished the same way.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -211,7 +213,12 @@ impl IssueAutomationWorker {
             return;
         }
         let base_url = console_base_url(&self.db).await;
-        for (project_id, group_id) in claims {
+        for claim in claims {
+            let (project_id, group_id) = (claim.project_id, claim.group_id);
+            if claim.linked {
+                self.recover_on_linked_group(project_id, group_id).await;
+                continue;
+            }
             match self
                 .service
                 .auto_open_issue(project_id, group_id, base_url.as_deref())
@@ -243,6 +250,31 @@ impl IssueAutomationWorker {
                         "Could not finish opening the issue for error group {group_id} of project {project_id}; retrying once its claim is stale again"
                     );
                 }
+            }
+        }
+    }
+
+    /// A stale claim on a group that has an issue linked: link the issue
+    /// its attempt opened, if any, and never open another.
+    async fn recover_on_linked_group(&self, project_id: i32, group_id: i32) {
+        match self
+            .service
+            .recover_claim_on_linked_group(project_id, group_id)
+            .await
+        {
+            Ok(true) => {
+                self.stats.opened.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(false) => {}
+            Err(error) => {
+                self.stats.failed.fetch_add(1, Ordering::Relaxed);
+                self.service.defer_claim(project_id, group_id).await;
+                tracing::warn!(
+                    project_id,
+                    group_id,
+                    %error,
+                    "Could not check whether a stale claim's attempt opened an issue for error group {group_id} of project {project_id}; keeping the claim"
+                );
             }
         }
     }

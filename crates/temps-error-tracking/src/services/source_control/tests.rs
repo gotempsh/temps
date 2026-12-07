@@ -169,6 +169,8 @@ pub(crate) struct FakeRepository {
     /// `create_issue` answers as if the answer was lost but opens nothing
     /// (a timeout on a request the provider never applied).
     pub fail_create_ambiguously: AtomicBool,
+    /// `find_issue_with_marker` fails, as when the provider is down.
+    pub fail_search: AtomicBool,
     /// Calls to `create_issue` that reached the provider.
     pub create_calls: std::sync::atomic::AtomicUsize,
     pub entered: tokio::sync::Notify,
@@ -263,6 +265,15 @@ impl ProjectSourceControl for FakeRepository {
         _project_id: i32,
         marker: &str,
     ) -> Result<Option<RepositoryIssue>, SourceControlError> {
+        if self.fail_search.load(Ordering::SeqCst) {
+            return Err(SourceControlError::Provider {
+                project_id: _project_id,
+                provider: "github".into(),
+                repository: "acme/shop".into(),
+                operation: "search issues",
+                reason: "503 Service Unavailable".into(),
+            });
+        }
         if self.hide_from_search.load(Ordering::SeqCst) {
             return Ok(None);
         }
@@ -1071,6 +1082,124 @@ mod database {
         let links = service.list_links(project, group).await.expect("links");
         assert_eq!(links.len(), 1);
         assert!(issue_claims(db.as_ref()).await.is_empty());
+    }
+
+    /// A group already linked to a closed issue, and a person opens another
+    /// whose answer is lost before the provider lists it. The recovery pass
+    /// must not drop that claim because some link exists: it looks for the
+    /// issue the attempt opened and links it, so the person's retry finds
+    /// it instead of opening a second one.
+    #[tokio::test]
+    async fn the_recovery_pass_links_a_second_issue_opened_on_a_linked_group() {
+        let test_db = test_db!("recover a claim on a linked group");
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let group = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        db.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO error_group_issue_links \
+               (project_id, error_group_id, provider, repository, number, url, title, state) \
+             VALUES ($1, $2, 'github', 'acme/shop', 7, \
+                     'https://github.com/acme/shop/issues/7', 'TypeError', 'closed')",
+            [project.into(), group.into()],
+        ))
+        .await
+        .expect("closed link");
+        let service = Arc::new(service(&db));
+        let fake = FakeRepository::on(github());
+        fake.lose_create_answer.store(true, Ordering::SeqCst);
+        fake.hide_from_search.store(true, Ordering::SeqCst);
+        service.set_source_control(fake.clone());
+        let (_automation, worker) = automation_worker(&service, &db);
+
+        let first = service
+            .create_issue(project, group, None, Some(1), None)
+            .await;
+        assert!(
+            matches!(
+                first,
+                Err(ErrorTrackingError::SourceControl {
+                    source: SourceControlError::Ambiguous { .. },
+                    ..
+                })
+            ),
+            "{first:?}"
+        );
+        assert_eq!(issue_claims(db.as_ref()).await, vec![(project, group)]);
+
+        // The provider lists the issue by the time the claim is stale.
+        fake.lose_create_answer.store(false, Ordering::SeqCst);
+        fake.hide_from_search.store(false, Ordering::SeqCst);
+        age_claims(db.as_ref()).await;
+        worker.recover_claims().await;
+        let urls: Vec<String> = service
+            .list_links(project, group)
+            .await
+            .expect("links")
+            .into_iter()
+            .map(|link| link.url)
+            .collect();
+        assert!(
+            urls.contains(&"https://github.com/acme/shop/issues/1".to_string()),
+            "the issue the lost attempt opened is linked: {urls:?}"
+        );
+        assert!(issue_claims(db.as_ref()).await.is_empty());
+
+        // The person asks again: the issue is there, nothing is posted.
+        let retry = service
+            .create_issue(project, group, None, Some(1), None)
+            .await;
+        assert!(
+            matches!(retry, Err(ErrorTrackingError::IssueAlreadyLinked { .. })),
+            "{retry:?}"
+        );
+        assert_eq!(fake.create_calls.load(Ordering::SeqCst), 1, "one create");
+        assert_eq!(fake.opened.lock().expect("lock").len(), 1, "no duplicate");
+    }
+
+    /// A stale claim on a linked group whose marker search fails stays,
+    /// fresh, so nothing is opened before the issue is looked for again.
+    #[tokio::test]
+    async fn a_failed_search_keeps_a_stale_claim_on_a_linked_group() {
+        let test_db = test_db!("keep a claim when the search fails");
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let group = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        db.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO error_group_issue_links \
+               (project_id, error_group_id, provider, repository, number, url, title, state) \
+             VALUES ($1, $2, 'github', 'acme/shop', 7, \
+                     'https://github.com/acme/shop/issues/7', 'TypeError', 'closed')",
+            [project.into(), group.into()],
+        ))
+        .await
+        .expect("closed link");
+        db.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO error_group_issue_claims (project_id, error_group_id, claimed_at) \
+             VALUES ($1, $2, now() - interval '1 hour')",
+            [project.into(), group.into()],
+        ))
+        .await
+        .expect("claim");
+        let service = Arc::new(service(&db));
+        let fake = FakeRepository::on(github());
+        fake.fail_search.store(true, Ordering::SeqCst);
+        service.set_source_control(fake.clone());
+        let (_automation, worker) = automation_worker(&service, &db);
+
+        worker.recover_claims().await;
+        assert_eq!(issue_claims(db.as_ref()).await, vec![(project, group)]);
+        assert!(
+            service
+                .claims_to_recover(automation::CLAIM_RECOVERY_BATCH)
+                .await
+                .expect("claims")
+                .is_empty(),
+            "the kept claim is fresh"
+        );
+        assert_eq!(fake.create_calls.load(Ordering::SeqCst), 0);
     }
 
     /// A stale claim on a group that has an issue linked is dropped, and one
