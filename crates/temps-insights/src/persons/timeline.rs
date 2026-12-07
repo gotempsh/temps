@@ -433,6 +433,7 @@ async fn read_replays(
                 at: row.created_at,
                 device: Some(unlabeled(row.visitor_id)),
                 detail: TimelineDetail::Replay {
+                    id: row.id,
                     replay_id: row.session_replay_id,
                     duration_ms: row.duration,
                     url: row.url,

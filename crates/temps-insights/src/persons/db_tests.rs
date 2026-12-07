@@ -7,7 +7,9 @@
 use std::sync::Arc;
 
 use chrono::{Duration, Utc};
-use sea_orm::{ActiveModelTrait, ConnectionTrait, DatabaseConnection, Set};
+use sea_orm::{
+    ActiveModelTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, Set, Statement,
+};
 use temps_analytics_funnels::goals::{AnalyticsGoalInput, AnalyticsGoalKind, AnalyticsGoalService};
 use temps_entities::{environments, events, projects, upstream_config::UpstreamList, visitor};
 use temps_test_utils::TestDatabase;
@@ -552,6 +554,47 @@ async fn deleting_a_person_removes_every_visitor_and_event_and_nothing_else() {
         .await
         .expect("list");
     assert_eq!(listed.total, 1);
+}
+
+/// A replay entry names the replay's record id, which the console's replay
+/// page takes, as well as the recorder's session id.
+#[tokio::test]
+async fn a_replay_entry_carries_the_record_id_of_its_replay() {
+    let Some(s) = scenario("persons-timeline-replay").await else {
+        return;
+    };
+    let row = s
+        .db
+        .query_one(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO session_replay_sessions (session_replay_id, visitor_id, project_id, created_at, \
+                                                  url, duration, is_active) \
+             VALUES ('rec-7f3a', $1, $2, now() - interval '1 hour', '/checkout', 42000, false) \
+             RETURNING id",
+            vec![s.phone.into(), s.project_id.into()],
+        ))
+        .await
+        .expect("insert replay")
+        .expect("row");
+    let record: i32 = row.try_get("", "id").expect("id");
+    let page = s
+        .persons
+        .timeline(
+            s.project_id,
+            &timeline("u-1", None, 100),
+            TimelineReader::Api,
+        )
+        .await
+        .expect("timeline");
+    let replay = page
+        .items
+        .iter()
+        .find_map(|item| match &item.detail {
+            TimelineDetail::Replay { id, replay_id, .. } => Some((*id, replay_id.clone())),
+            _ => None,
+        })
+        .expect("a replay entry");
+    assert_eq!(replay, (record, "rec-7f3a".to_string()));
 }
 
 #[tokio::test]

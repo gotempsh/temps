@@ -242,6 +242,9 @@ pub enum TimelineDetail {
         message: Option<String>,
     },
     Replay {
+        /// The replay's record id, which the console's replay page and
+        /// `/visitors/{visitor_id}/session-replays/{id}` take.
+        id: i32,
         replay_id: String,
         duration_ms: Option<i32>,
         url: Option<String>,
