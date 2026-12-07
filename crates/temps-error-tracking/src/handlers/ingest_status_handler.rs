@@ -202,7 +202,7 @@ pub async fn get_project_ingest_status(
     project_access_guard!(auth, project_id, state.project_access_checker);
     Ok(Json(ProjectIngestStatus::new(
         &state.error_spool.status(),
-        state.rate_limiter.project_refusals(project_id),
+        state.rate_limiter.project_refusals(project_id).await,
         state.started_at,
     )))
 }

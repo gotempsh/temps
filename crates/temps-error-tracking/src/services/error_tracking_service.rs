@@ -690,25 +690,8 @@ impl ErrorTrackingService {
         project_id: i32,
     ) -> Result<ErrorGroupDomain, ErrorTrackingError> {
         let group = self.crud.get_error_group(group_id, project_id).await?;
-        let Some(sm_service) = self.source_map_service.get() else {
-            return Ok(group);
-        };
-        let Some((stored_type, data)) = self
-            .crud
-            .latest_event_type_and_data(group_id, project_id)
-            .await?
-        else {
-            return Ok(group);
-        };
-        if stored_type != group.error_type {
-            return Ok(group);
-        }
-        let Some(revealed) = sm_service.proguard_exception_type(project_id, &data).await else {
-            return Ok(group);
-        };
         if self
-            .crud
-            .adopt_deobfuscated_type(project_id, group_id, &stored_type, &revealed)
+            .adopt_newest_event_type(project_id, group_id, Some(&group.error_type))
             .await?
         {
             return self.crud.get_error_group(group_id, project_id).await;
@@ -716,16 +699,47 @@ impl ErrorTrackingService {
         Ok(group)
     }
 
-    /// After a read deobfuscated an event's exception type, rename its group
-    /// the same way (see [`ErrorCRUDService::adopt_deobfuscated_type`]). A
-    /// failure is logged: the event is still returned.
-    async fn adopt_event_type(&self, project_id: i32, group_id: i32, from: &str, to: &str) {
-        if from == to {
-            return;
-        }
-        if let Err(error) = self
+    /// Rename a group whose type is still obfuscated to what its newest
+    /// event's mapping reveals (see
+    /// [`ErrorCRUDService::adopt_deobfuscated_type`]). Always the newest
+    /// event, whichever was read: two builds can give one obfuscated type
+    /// different original classes, and a group named from an older crash
+    /// could not be corrected by the newest, since the rename only applies
+    /// to a group still carrying the obfuscated type. `current_type`, when
+    /// known, skips the work for a group already renamed. True when renamed.
+    async fn adopt_newest_event_type(
+        &self,
+        project_id: i32,
+        group_id: i32,
+        current_type: Option<&str>,
+    ) -> Result<bool, ErrorTrackingError> {
+        let Some(sm_service) = self.source_map_service.get() else {
+            return Ok(false);
+        };
+        let Some((stored_type, data)) = self
             .crud
-            .adopt_deobfuscated_type(project_id, group_id, from, to)
+            .latest_event_type_and_data(group_id, project_id)
+            .await?
+        else {
+            return Ok(false);
+        };
+        if current_type.is_some_and(|current| current != stored_type) {
+            return Ok(false);
+        }
+        let Some(revealed) = sm_service.proguard_exception_type(project_id, &data).await else {
+            return Ok(false);
+        };
+        self.crud
+            .adopt_deobfuscated_type(project_id, group_id, &stored_type, &revealed)
+            .await
+    }
+
+    /// After a read deobfuscated one of a group's events, rename the group
+    /// from its newest event. A failure is logged: the event is still
+    /// returned.
+    async fn adopt_event_type(&self, project_id: i32, group_id: i32) {
+        if let Err(error) = self
+            .adopt_newest_event_type(project_id, group_id, None)
             .await
         {
             tracing::warn!(
@@ -849,12 +863,12 @@ impl ErrorTrackingService {
                         .get("exception_type")
                         .and_then(serde_json::Value::as_str)
                     {
-                        // Every event of the page is the group's: rename it
-                        // once, from the first that reveals a new type.
+                        // Every event of the page is the group's: once one
+                        // reveals a new type, rename the group from its
+                        // newest event, at most once per page.
                         if deobfuscated && !renamed && ty != event.exception_type {
                             renamed = true;
-                            self.adopt_event_type(project_id, group_id, &event.exception_type, ty)
-                                .await;
+                            self.adopt_event_type(project_id, group_id).await;
                         }
                         event.exception_type = ty.to_string();
                     }
@@ -947,9 +961,8 @@ impl ErrorTrackingService {
                     .get("exception_type")
                     .and_then(serde_json::Value::as_str)
                 {
-                    if deobfuscated {
-                        self.adopt_event_type(project_id, group_id, &event.exception_type, ty)
-                            .await;
+                    if deobfuscated && ty != event.exception_type {
+                        self.adopt_event_type(project_id, group_id).await;
                     }
                     event.exception_type = ty.to_string();
                 }

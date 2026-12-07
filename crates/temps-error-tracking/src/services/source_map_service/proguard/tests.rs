@@ -735,4 +735,129 @@ mod database {
             .expect("n");
         assert_eq!(count, MAX_MAPPINGS_PER_PROJECT);
     }
+
+    /// Two builds of one app can give the same obfuscated type different
+    /// original classes. Reading the older crash must not name the group
+    /// after its class: the group takes the newest crash's.
+    #[tokio::test]
+    async fn a_group_is_named_from_its_newest_crash_whichever_is_read() {
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Skipping ProGuard newest-crash title test: {error}");
+                return;
+            }
+            Err(error) => panic!("ProGuard newest-crash title test setup failed: {error}"),
+        };
+        let db = test_db.connection_arc();
+        let project = project(db.as_ref()).await;
+        let maps = Arc::new(SourceMapService::new(db.clone()));
+        let tracking = ErrorTrackingService::new(db.clone());
+        tracking.set_source_map_service(maps.clone());
+
+        const OLD_UUID: &str = "1d2e3f40-5a6b-4c7d-8e9f-0a1b2c3d4e5f";
+        let old_mapping = MAPPING.replace(
+            "com.example.shop.PaymentFailed -> a.c:",
+            "com.example.shop.CardRejected -> a.c:",
+        );
+        let crash = |build: &str| {
+            let mut raw = obfuscated_event();
+            raw["debug_meta"]["images"][1]["uuid"] = json!(build);
+            let stack = raw["exception"]["values"][0]["stacktrace"].clone();
+            CreateErrorEventData {
+                project_id: project,
+                source: Some("sentry".into()),
+                raw_sentry_event: Some(raw),
+                exception_type: Some("c".into()),
+                exception_value: Some("Card declined".into()),
+                stack_trace: Some(stack.clone()),
+                exceptions: vec![ExceptionData {
+                    exception_type: "c".into(),
+                    exception_value: Some("Card declined".into()),
+                    stack_trace: Some(stack),
+                    mechanism: None,
+                    module: Some("a".into()),
+                    thread_id: None,
+                }],
+                ..Default::default()
+            }
+        };
+        let group = tracking
+            .process_error_event(crash(OLD_UUID))
+            .await
+            .expect("older crash");
+        let same = tracking
+            .process_error_event(crash(BUILD_UUID))
+            .await
+            .expect("newer crash");
+        assert_eq!(group, same, "both crashes are one issue");
+        for (uuid, text) in [(OLD_UUID, old_mapping.as_str()), (BUILD_UUID, MAPPING)] {
+            maps.store_proguard_mapping(
+                project,
+                Some(parse_uuid(uuid).expect("uuid")),
+                "mapping.txt",
+                text.as_bytes().to_vec(),
+            )
+            .await
+            .expect("store")
+            .expect("a mapping");
+        }
+
+        let (events, _) = tracking
+            .crud
+            .list_error_events(group, project, Some(1), Some(10))
+            .await
+            .expect("events");
+        let oldest = events.iter().map(|event| event.id).min().expect("events");
+        let read = tracking
+            .get_error_event(oldest, group, project)
+            .await
+            .expect("older crash");
+        assert_eq!(
+            read.exception_type, "CardRejected",
+            "the event keeps its own"
+        );
+        let named = tracking
+            .crud
+            .get_error_group(group, project)
+            .await
+            .expect("group");
+        assert_eq!(named.error_type, "PaymentFailed");
+        assert_eq!(named.title, "PaymentFailed: Card declined");
+    }
+}
+
+#[tokio::test]
+async fn a_load_that_read_before_a_delete_does_not_bring_the_mapping_back() {
+    let cache = ProguardCache::default();
+    let key = (7, uuid::Uuid::new_v4());
+
+    // A loader reads the row, then the mapping is deleted before it caches.
+    let read_at = cache.generation();
+    cache.forget(key.0, key.1).await;
+    cache.cache_loaded(key, read_at, mapping()).await;
+    assert!(
+        cache.mappings.get(&key).await.is_none(),
+        "the deleted mapping must not return to the cache"
+    );
+
+    // A load with nothing changed since its read is kept.
+    let read_at = cache.generation();
+    cache.cache_loaded(key, read_at, mapping()).await;
+    assert!(cache.mappings.get(&key).await.is_some());
+}
+
+#[tokio::test]
+async fn a_missing_mark_from_before_an_upload_is_dropped() {
+    let cache = ProguardCache::default();
+    let key = (7, uuid::Uuid::new_v4());
+    let read_at = cache.generation();
+    cache.changed();
+    cache.cache_missing(key, read_at).await;
+    assert!(!cache.missing.contains_key(&key));
+
+    let read_at = cache.generation();
+    cache.cache_missing(key, read_at).await;
+    assert!(cache.missing.contains_key(&key));
 }

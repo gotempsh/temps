@@ -20,6 +20,7 @@ mod stored;
 
 pub use stored::{ProguardMappingError, StoredMapping, StoredMappingPage};
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -69,6 +70,54 @@ const PLATFORM_PACKAGES: [&str; 10] = [
 pub struct ProguardCache {
     mappings: Cache<(i32, uuid::Uuid), Arc<ProguardMapping>>,
     missing: Cache<(i32, uuid::Uuid), ()>,
+    /// Bumped by every upload and delete before it touches the caches. A
+    /// loader reads the database before it caches what it found; one that
+    /// read before a change and caches after it would bring back a deleted
+    /// mapping (or a replaced one, or a stale "missing"), so it checks this
+    /// after caching and drops its entry if it moved.
+    generation: AtomicU64,
+}
+
+impl ProguardCache {
+    /// The generation a loader reads the database under.
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    /// Mark the caches as changed by an upload or a delete; call before
+    /// invalidating, so a loader in flight sees it.
+    fn changed(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Cache a mapping a loader read under `generation`, unless a change
+    /// happened since: then the read may predate a delete, and the entry is
+    /// dropped again.
+    async fn cache_loaded(
+        &self,
+        key: (i32, uuid::Uuid),
+        generation: u64,
+        mapping: Arc<ProguardMapping>,
+    ) {
+        self.mappings.insert(key, mapping).await;
+        if self.generation() != generation {
+            self.mappings.invalidate(&key).await;
+        }
+    }
+
+    /// Drop a deleted mapping, so no loader in flight brings it back.
+    pub(super) async fn forget(&self, project_id: i32, uuid: uuid::Uuid) {
+        self.changed();
+        self.mappings.invalidate(&(project_id, uuid)).await;
+    }
+
+    /// Remember that `key` has no usable mapping, under the same rule.
+    async fn cache_missing(&self, key: (i32, uuid::Uuid), generation: u64) {
+        self.missing.insert(key, ()).await;
+        if self.generation() != generation {
+            self.missing.invalidate(&key).await;
+        }
+    }
 }
 
 impl Default for ProguardCache {
@@ -85,6 +134,7 @@ impl Default for ProguardCache {
                 .max_capacity(10_000)
                 .time_to_live(Duration::from_secs(60))
                 .build(),
+            generation: AtomicU64::new(0),
         }
     }
 }
@@ -227,6 +277,7 @@ impl SourceMapService {
         ))
         .await?;
         tx.commit().await?;
+        self.proguard.changed();
         self.proguard.missing.invalidate(&(project_id, uuid)).await;
         self.proguard
             .mappings
@@ -329,6 +380,7 @@ impl SourceMapService {
         if let Some(mapping) = self.proguard.mappings.get(&key).await {
             return Some(mapping);
         }
+        let generation = self.proguard.generation();
         let row = match self
             .db
             .query_one(Statement::from_sql_and_values(
@@ -345,18 +397,20 @@ impl SourceMapService {
             }
         };
         let Some(data) = row.and_then(|row| row.try_get::<Vec<u8>>("", "data").ok()) else {
-            self.proguard.missing.insert(key, ()).await;
+            self.proguard.cache_missing(key, generation).await;
             return None;
         };
         match parse_mapping(project_id, data).await {
             Ok(Ok(parsed)) => {
                 let parsed = Arc::new(parsed);
-                self.proguard.mappings.insert(key, parsed.clone()).await;
+                self.proguard
+                    .cache_loaded(key, generation, parsed.clone())
+                    .await;
                 Some(parsed)
             }
             Ok(Err(error)) => {
                 tracing::warn!(project_id, %uuid, %error, "Stored ProGuard mapping is unusable");
-                self.proguard.missing.insert(key, ()).await;
+                self.proguard.cache_missing(key, generation).await;
                 None
             }
             Err(error) => {

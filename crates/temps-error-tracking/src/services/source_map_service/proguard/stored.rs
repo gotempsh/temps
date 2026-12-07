@@ -142,10 +142,7 @@ impl SourceMapService {
                 mapping_id,
             })?;
         let deleted = stored(&row).map_err(database)?;
-        self.proguard
-            .mappings
-            .invalidate(&(project_id, deleted.uuid))
-            .await;
+        self.proguard.forget(project_id, deleted.uuid).await;
         tracing::info!(
             project_id,
             mapping_id,
