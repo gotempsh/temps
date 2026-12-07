@@ -55,6 +55,7 @@ pub fn routes() -> Router<Arc<InsightsAppState>> {
         (status = 400, description = "Invalid window"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions (requires analytics:read; deployment tokens are refused)"),
+        (status = 404, description = "Project not found"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))

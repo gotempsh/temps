@@ -350,3 +350,35 @@ async fn slow_loads_are_compared_with_fast_ones_on_the_goal() {
         .expect_err("foreign goal");
     assert!(error.to_string().contains("Goal"), "{error}");
 }
+
+#[tokio::test]
+async fn an_unknown_project_is_not_found_while_a_quiet_one_is_empty() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db: Arc<DatabaseConnection> = test_db.connection_arc();
+    let (project_id, _environment) = create_project(db.as_ref(), "errors-quiet").await;
+    let goals = Arc::new(AnalyticsGoalService::new(db.clone()));
+    let service = ErrorImpactService::new(db.clone(), goals);
+    let query = ErrorImpactQuery {
+        start: None,
+        end: None,
+        environment_id: None,
+        page: None,
+        page_size: None,
+    };
+    let quiet = service
+        .rank_errors(project_id, &query, Utc::now())
+        .await
+        .expect("a project with no errors");
+    assert!(quiet.error_groups.is_empty());
+    let unknown = project_id + 10_000;
+    let error = service
+        .rank_errors(unknown, &query, Utc::now())
+        .await
+        .expect_err("an unknown project");
+    assert!(
+        matches!(error, crate::error::InsightsError::ProjectNotFound { project_id } if project_id == unknown),
+        "{error}"
+    );
+}

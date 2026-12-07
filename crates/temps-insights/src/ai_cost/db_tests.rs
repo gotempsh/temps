@@ -268,3 +268,27 @@ async fn people_sharing_a_billing_customer_each_see_its_revenue() {
         assert!(customer.cost_share_of_mrr.is_some(), "{}", customer.user_id);
     }
 }
+
+#[tokio::test]
+async fn an_unknown_project_has_no_ai_cost_to_report() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db: Arc<DatabaseConnection> = test_db.connection_arc();
+    let (project_id, _environment) = create_project(db.as_ref(), "ai-cost-quiet").await;
+    let service = AiCostService::new(db.clone());
+    let quiet = service
+        .by_customer(project_id, &query(), Utc::now())
+        .await
+        .expect("a project with no AI usage");
+    assert_eq!(quiet.total, 0);
+    let unknown = project_id + 10_000;
+    let error = service
+        .by_customer(unknown, &query(), Utc::now())
+        .await
+        .expect_err("an unknown project");
+    assert!(
+        matches!(error, crate::error::InsightsError::ProjectNotFound { project_id } if project_id == unknown),
+        "{error}"
+    );
+}

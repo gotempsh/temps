@@ -257,6 +257,10 @@ impl AiCostService {
             project_requests: 0,
         });
 
+        if people.is_empty() && totals.project_requests == 0 {
+            // Nothing in the window: tell an unknown project from a quiet one.
+            crate::common::ensure_project(self.db.as_ref(), project_id).await?;
+        }
         let refs: Vec<String> = people
             .iter()
             .filter_map(|p| p.customer_ref.clone())

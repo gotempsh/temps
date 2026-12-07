@@ -266,6 +266,10 @@ impl ErrorImpactService {
         .await
         .map_err(InsightsError::db(project_id, "rank error groups by impact"))?;
 
+        if groups.is_empty() && summary.total == 0 && summary.without_visitor == 0 {
+            // Nothing in the window: tell an unknown project from a quiet one.
+            crate::common::ensure_project(self.db.as_ref(), project_id).await?;
+        }
         let ids: Vec<i32> = groups.iter().map(|g| g.error_group_id).collect();
         let mut mrr = if ids.is_empty() {
             HashMap::new()
