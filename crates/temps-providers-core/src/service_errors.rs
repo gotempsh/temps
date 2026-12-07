@@ -163,6 +163,22 @@ pub enum ExternalServiceError {
     #[error("Database error: {reason}")]
     DatabaseError { reason: String },
 
+    /// The lost-member sweep could not record on a member's row that it is
+    /// about to force-drop that member from the cluster's pg_auto_failover
+    /// monitor (`service_members.monitor_dropped_at`), so the drop is called
+    /// off and retried on the next health check (F-ha-18).
+    #[error(
+        "Could not record that member {member_id} ('{member}') of cluster service {service_id} \
+         is being dropped from its pg_auto_failover monitor, so the drop was not run: {source}"
+    )]
+    MonitorDropNotRecorded {
+        service_id: i32,
+        member_id: i32,
+        member: String,
+        #[source]
+        source: sea_orm::DbErr,
+    },
+
     /// `repoint_continuous_archive_source` physically repoints the
     /// container's `archive_command` before persisting the new pin -- if the
     /// persist step then fails (after retrying), the live WAL destination
@@ -262,6 +278,35 @@ pub enum ExternalServiceError {
         action: &'static str,
         status: String,
         remedy: &'static str,
+    },
+
+    /// A switchover Temps refused before changing anything: the monitor
+    /// does not show a state in which promoting `member` keeps every
+    /// acknowledged write (F-ha-21). The cluster is untouched.
+    #[error(
+        "Cannot switch cluster service {service_id} over to member '{member}': {reason}. \
+         Nothing was changed; wait for the cluster to report it is protected and retry"
+    )]
+    SwitchoverRefused {
+        service_id: i32,
+        member: String,
+        reason: String,
+    },
+
+    /// A switchover that stopped part way. `primary_read_only` says whether
+    /// the primary Temps fenced is still read-only: writes are refused
+    /// until the switchover completes or an operator turns it back on.
+    #[error(
+        "Switchover of cluster service {service_id} to member '{member}' stopped at \
+         '{stage}': {reason}. {outcome}"
+    )]
+    SwitchoverFailed {
+        service_id: i32,
+        member: String,
+        stage: &'static str,
+        reason: String,
+        /// What state the cluster was left in, written for the operator.
+        outcome: String,
     },
 
     #[error(
@@ -681,6 +726,7 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
         | E::ProjectNotFound { .. }
         | E::EnvironmentNotFound { .. }
         | E::DatabaseError { .. }
+        | E::MonitorDropNotRecorded { .. }
         | E::ArchiveSourceDesynced { .. }
         | E::ParameterValidationFailed { .. }
         | E::DataSafetyRefusal { .. }
@@ -711,6 +757,8 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
         | E::ClusterMemberProvisioning { .. }
         | E::ClusterNotSettled { .. }
         | E::ClusterBusy { .. }
+        | E::SwitchoverRefused { .. }
+        | E::SwitchoverFailed { .. }
         | E::ClusterMemberRemovalIncomplete { .. }
         | E::ClusterMemberRemovalUnconfirmed { .. }
         | E::ClusterClaimTakenOver { .. }

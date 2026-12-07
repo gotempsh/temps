@@ -270,6 +270,13 @@ impl PostgresService {
     ) -> std::result::Result<(), PostgresArchiveVerificationError> {
         use sqlx::Connection;
 
+        // A server that exits on start (a restored setting naming a file the
+        // service does not have) never answers: when the wait ends, the
+        // container's own state and logs say why, not a bare timeout.
+        let container = self.get_live_container_name(config);
+        let restarts_before =
+            crate::externalsvc::restore_container_state::restart_count(&self.docker, &container)
+                .await;
         let connection = format!(
             "postgres://{}:{}@{}:{}/{}?sslmode={}",
             urlencoding::encode(&config.username),
@@ -303,26 +310,43 @@ impl PostgresService {
             ),
         )
         .await;
-        result
-            .map_err(|_| PostgresArchiveVerificationError {
-                service_name: self.name.clone(),
-                reason:
-                    "the restored database did not finish starting and recovering within 90 seconds"
-                        .to_string(),
-            })?
-            .map_err(|error| PostgresArchiveVerificationError {
-                service_name: self.name.clone(),
-                reason: restore_login_guidance(
-                    error
-                        .as_database_error()
-                        .and_then(|db| db.code())
-                        .as_deref(),
-                )
-                .map(str::to_owned)
-                .unwrap_or_else(|| {
-                    format!("could not verify the restored database's readiness: {error}")
-                }),
-            })
+        let result = match result {
+            Ok(result) => result,
+            Err(_) => {
+                let reason =
+                    match crate::externalsvc::restore_container_state::stopped_container_error(
+                        &self.docker,
+                        &container,
+                        restarts_before,
+                    )
+                    .await
+                    {
+                        Some(stopped) => format!(
+                            "the restored database did not start within 90 seconds: {stopped}"
+                        ),
+                        None => "the restored database did not finish starting and recovering \
+                             within 90 seconds"
+                            .to_string(),
+                    };
+                return Err(PostgresArchiveVerificationError {
+                    service_name: self.name.clone(),
+                    reason,
+                });
+            }
+        };
+        result.map_err(|error| PostgresArchiveVerificationError {
+            service_name: self.name.clone(),
+            reason: restore_login_guidance(
+                error
+                    .as_database_error()
+                    .and_then(|db| db.code())
+                    .as_deref(),
+            )
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                format!("could not verify the restored database's readiness: {error}")
+            }),
+        })
     }
 
     async fn restore_backup_file(
@@ -945,62 +969,50 @@ impl PostgresService {
         // `restore_command` sources the read-only credential file. `archive_command`
         // and `archive_mode` are explicitly disabled so the restored cluster does
         // not push anything back into S3 during recovery — see the walg-restore.env
-        // comment block above for why.
-        let prepare_cmd_str = format!(
-            concat!(
-                "touch {restore_temp}/recovery.signal && ",
-                // Overwrite (not append) so whatever archive_command /
-                // primary_conninfo / recovery_target settings the source baked
-                // into its postgresql.auto.conf are wiped. Our restore is the
-                // sole author of this file going forward.
-                "cat > {restore_temp}/postgresql.auto.conf <<'EOF_TEMPS_RESTORE'\n",
-                "# Written by Temps restore. Overwrites any source-side settings.\n",
-                "restore_command = '{restore_command}'\n",
-                "{recovery_target_line}\n",
-                "recovery_target_action = 'promote'\n",
-                "archive_mode = 'off'\n",
-                "archive_command = '/bin/true'\n",
-                "EOF_TEMPS_RESTORE\n",
-                // pg_wal may exist in the fetched base backup (WAL-G sometimes
-                // includes the start-of-backup segment). Ensure it exists as
-                // an empty dir at minimum so PG can start; wal-fetch will
-                // populate segments as recovery requests them.
-                "mkdir -p {restore_temp}/pg_wal"
-            ),
-            restore_temp = restore_temp,
-            restore_command = restore_command,
-            recovery_target_line = recovery_target_line,
+        // comment block above for why. A cluster member's backup also loses the
+        // member's own settings, which would stop it starting as this service
+        // (see `standalone_restore`).
+        let prepare_script = super::standalone_restore::restore_preparation_script(
+            restore_temp,
+            &restore_command,
+            &recovery_target_line,
         );
-        let prepare_cmd = vec!["sh", "-c", &prepare_cmd_str];
-
-        let exec = self
-            .docker
-            .create_exec(
-                &container_name,
-                CreateExecOptions {
-                    cmd: Some(prepare_cmd),
-                    attach_stdout: Some(false),
-                    attach_stderr: Some(false),
-                    user: Some("postgres"),
-                    ..Default::default()
-                },
+        let prepared = crate::externalsvc::exec_util::run_exec_as(
+            &self.docker,
+            &container_name,
+            vec!["sh".to_string(), "-c".to_string(), prepare_script],
+            None,
+            std::time::Duration::from_secs(120),
+            Some("postgres"),
+        )
+        .await
+        .map_err(|error| {
+            EngineError::failed(
+                &self.name,
+                format!(
+                    "could not prepare the backup fetched into {restore_temp} in container \
+                     '{container_name}' to start as this service: {error}"
+                ),
             )
-            .await?;
-        self.docker
-            .start_exec(
-                &exec.id,
-                Some(StartExecOptions {
-                    detach: true,
-                    ..Default::default()
-                }),
-            )
-            .await?;
-        loop {
-            let inspect = self.docker.inspect_exec(&exec.id).await?;
-            if inspect.running == Some(false) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        })?;
+        // Recovery refuses a server with fewer connections than the source
+        // primary had, and the container's command line sets the value: the
+        // restored server starts with at least the source's.
+        let source_max_connections =
+            super::standalone_restore::source_max_connections(&prepared.output);
+        let mut start_config = postgres_config.clone();
+        start_config.max_connections = super::standalone_restore::max_connections_for_recovery(
+            postgres_config.max_connections,
+            source_max_connections,
+        );
+        if start_config.max_connections != postgres_config.max_connections {
+            info!(
+                container = %container_name,
+                configured = postgres_config.max_connections,
+                source = start_config.max_connections,
+                "Starting the restored server with the source's max_connections, which is higher \
+                 than the service's"
+            );
         }
 
         // Last safe point. Everything so far lives in `restore_temp`; the
@@ -1081,7 +1093,7 @@ impl PostgresService {
                 .start_restored(
                     &container_name,
                     &swap_recreate,
-                    &postgres_config,
+                    &start_config,
                     restored_login,
                 )
                 .await

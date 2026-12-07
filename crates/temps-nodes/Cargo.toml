@@ -26,6 +26,7 @@ temps-node-dns = { path = "../temps-node-dns" }
 hickory-proto = { workspace = true }
 temps-monitoring = { path = "../temps-monitoring" }
 temps-entities = { path = "../temps-entities" }
+temps-service-protocol = { path = "../temps-service-protocol" }
 temps-log-aggregator = { path = "../temps-log-aggregator" }
 temps-metrics = { path = "../temps-metrics" }
 temps-network = { path = "../temps-network", features = ["control_plane"] }
@@ -68,6 +69,9 @@ temps-migrations = { path = "../temps-migrations" }
 mockall = { workspace = true }
 tower = { workspace = true }
 tracing-subscriber = { workspace = true }
+# `test-util` gives the paused clock that checks the standalone address
+# follow queue's timing without waiting it out. Dev-only, not in the binary.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

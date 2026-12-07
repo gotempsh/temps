@@ -312,16 +312,182 @@ fn warn_about_host(config: &Path) {
 fn uninstall() -> anyhow::Result<()> {
     require_root()?;
     require_systemd()?;
-    let unit = Path::new(UNIT_PATH);
-    if !unit.exists() {
+    // Read before the unit goes: `leave` finds the worker's data directory
+    // in the unit, which will no longer be there.
+    let data_dir = installed_unit_data_dir();
+    if !uninstall_units()? {
         println!("{SERVICE_NAME} is not installed.");
         return Ok(());
     }
+    println!("Removed {SERVICE_NAME}.");
+    // F-node-7: the units are only part of what joining set up.
+    println!("{}", leave_handoff(data_dir.as_deref()));
+    Ok(())
+}
+
+/// The data directory the installed agent unit runs with, as systemd runs
+/// it: `TEMPS_DATA_DIR` in its effective environment, a drop-in's override
+/// included (`systemctl show -p Environment`), else the unit file's.
+pub(super) fn installed_unit_data_dir() -> Option<PathBuf> {
+    systemctl_query(&["show", "-p", "Environment", "--value", SERVICE_NAME])
+        .ok()
+        .and_then(|environment| environment_data_dir(&environment))
+        .or_else(|| {
+            std::fs::read_to_string(UNIT_PATH)
+                .ok()
+                .and_then(|unit| unit_data_dir(&unit))
+        })
+}
+
+/// `TEMPS_DATA_DIR` in `systemctl show -p Environment --value` output:
+/// assignments separated by spaces, one with a space in it double-quoted,
+/// with backslash escapes.
+fn environment_data_dir(environment: &str) -> Option<PathBuf> {
+    let mut assignments = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    let mut chars = environment.trim().chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => current.extend(chars.next()),
+            '"' => quoted = !quoted,
+            c if c.is_whitespace() && !quoted => {
+                if !current.is_empty() {
+                    assignments.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        assignments.push(current);
+    }
+    assignments
+        .iter()
+        .rev()
+        .find_map(|assignment| assignment.strip_prefix("TEMPS_DATA_DIR="))
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+}
+
+/// What to run after `agent service uninstall` to remove the rest, naming
+/// the data directory the removed unit used, which `leave` can no longer
+/// read from it.
+fn leave_handoff(data_dir: Option<&Path>) -> String {
+    let command = match data_dir {
+        Some(dir) => format!("sudo temps agent leave --data-dir {}", shell_quoted(dir)),
+        None => "sudo temps agent leave".to_string(),
+    };
+    format!(
+        "The mesh interface, overlay bridge, nftables tables, Docker network and keys that \
+         joining set up are still here; run `{command}` to remove them too."
+    )
+}
+
+/// The agent unit on this machine, checked as Temps' own; `None` when there
+/// is none (not installed, or no systemd).
+fn installed_unit() -> anyhow::Result<Option<&'static Path>> {
+    if !cfg!(target_os = "linux") || !Path::new("/run/systemd/system").is_dir() {
+        return Ok(None);
+    }
+    let unit = Path::new(UNIT_PATH);
+    if !unit.exists() {
+        return Ok(None);
+    }
     refuse_foreign_unit(unit)?;
-    // Stopping a unit that is not running is not an error worth failing on.
-    let _ = Command::new("systemctl")
-        .args(["disable", "--now", SERVICE_NAME])
-        .status();
+    Ok(Some(unit))
+}
+
+/// Stop and disable the agent for `temps agent leave`, keeping its unit
+/// files: the unit records the data directory (`TEMPS_DATA_DIR`), so a
+/// `leave` that fails partway can be run again bare and still find it.
+/// `Ok(false)` when there is no unit.
+///
+/// Only the agent: its standby resolver and redirect are routing it may
+/// still depend on, so `leave` removes them once it has confirmed no agent
+/// runs, foreground ones included ([`stop_standby_for_leave`], and its own
+/// nftables step).
+pub(super) fn stop_for_leave() -> anyhow::Result<bool> {
+    if installed_unit()?.is_none() {
+        return Ok(false);
+    }
+    stop_agent_unit()?;
+    Ok(true)
+}
+
+/// Stop the worker's standby DNS resolver for `temps agent leave`, whether
+/// or not the agent's unit is installed: a foreground agent run as root
+/// starts it too. `Ok(false)` when it was not running (or there is no
+/// systemd).
+pub(super) fn stop_standby_for_leave() -> anyhow::Result<bool> {
+    if !cfg!(target_os = "linux") || !Path::new("/run/systemd/system").is_dir() {
+        return Ok(false);
+    }
+    let unit = temps_node_agent::dns_standby::STANDBY_UNIT;
+    let mut command = Command::new("systemctl");
+    command.args(["is-active", unit]);
+    let state = temps_wireguard::vm::output_within(command, None, QUERY_TIMEOUT)
+        .ok()
+        .flatten()
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string());
+    if state.as_deref().is_some_and(is_stopped_state) {
+        return Ok(false);
+    }
+    stop_standby()?;
+    Ok(true)
+}
+
+/// `systemctl is-active` states of a unit that is not running.
+fn is_stopped_state(state: &str) -> bool {
+    matches!(state.trim(), "inactive" | "failed")
+}
+
+/// Remove the agent's (already stopped) unit files, the last step of
+/// `temps agent leave`. `Ok(false)` when there is no unit.
+pub(super) fn remove_units_for_leave() -> anyhow::Result<bool> {
+    let Some(unit) = installed_unit()? else {
+        return Ok(false);
+    };
+    remove_unit_files(unit)?;
+    Ok(true)
+}
+
+/// Stop and remove the agent's units. `Ok(false)` when the agent unit is not
+/// installed.
+fn uninstall_units() -> anyhow::Result<bool> {
+    let unit = Path::new(UNIT_PATH);
+    if !unit.exists() {
+        return Ok(false);
+    }
+    refuse_foreign_unit(unit)?;
+    stop_units()?;
+    remove_unit_files(unit)?;
+    Ok(true)
+}
+
+/// Stop and disable the agent, its standby resolver, and its redirect.
+fn stop_units() -> anyhow::Result<()> {
+    stop_agent_unit()?;
+    stop_dependencies()
+}
+
+/// Stop and disable the agent's unit, confirmed stopped.
+fn stop_agent_unit() -> anyhow::Result<()> {
+    // Bounded. A stop that did not complete (or timed out) is accepted only
+    // once systemd says the agent is stopped: the standby resolver and the
+    // redirect below are removed only from under a stopped agent, and the
+    // unit stays for a retry otherwise.
+    let stopped = systemctl_output(&["disable", "--now", SERVICE_NAME], UNIT_CHANGE_TIMEOUT);
+    let state = if stopped.is_err() {
+        agent_state()
+    } else {
+        Ok(String::new())
+    };
+    confirm_stopped(stopped.map(drop), state)
+}
+
+/// The standby resolver and the redirect, once the agent is stopped.
+fn stop_dependencies() -> anyhow::Result<()> {
     // The standby resolver outlives agent restarts on purpose; with the
     // agent removed, it goes too. Not running is not an error; one that
     // keeps running is, before the agent unit goes, so uninstall can run
@@ -342,17 +508,22 @@ fn uninstall() -> anyhow::Result<()> {
             temps_node_agent::internal_redirect::TABLE
         ),
     }
+    Ok(())
+}
+
+/// Remove the agent's unit files and the network policy boot guard's.
+fn remove_unit_files(unit: &Path) -> anyhow::Result<()> {
     std::fs::remove_file(unit)?;
     let guard = Path::new(GUARD_UNIT_PATH);
     if guard.exists() {
         refuse_foreign_unit(guard)?;
-        let _ = Command::new("systemctl")
-            .args(["disable", GUARD_SERVICE_NAME])
-            .status();
+        if let Err(error) = systemctl_output(&["disable", GUARD_SERVICE_NAME], UNIT_CHANGE_TIMEOUT)
+        {
+            tracing::warn!(%error, "disabling the network policy boot guard did not complete");
+        }
         std::fs::remove_file(guard)?;
     }
     systemctl(&["daemon-reload"])?;
-    println!("Removed {SERVICE_NAME}.");
     Ok(())
 }
 
@@ -639,22 +810,34 @@ pub(super) fn not_root_controlled(dir: &Path) -> anyhow::Result<Option<String>> 
     use std::os::unix::fs::MetadataExt;
     let lookup =
         |path: &Path| std::fs::metadata(path).map(|meta| (meta.uid(), meta.gid(), meta.mode()));
-    Ok(
-        first_unsafe_component(dir, lookup, edit_ownership_problem)?.map(|(path, problem)| {
-            let why = match problem {
-                UnsafeOwnership::NotOwnedByRoot { uid } => {
-                    format!("is owned by uid {uid}, not root")
-                }
-                UnsafeOwnership::WritableByGroup { gid, mode } => {
-                    format!("is writable by group {gid} (mode {mode:04o})")
-                }
-                UnsafeOwnership::WritableByOthers { mode } => {
-                    format!("is writable by everyone (mode {mode:04o})")
-                }
-            };
-            format!("{} {why}", path.display())
-        }),
-    )
+    Ok(first_unsafe_component(dir, lookup, edit_ownership_problem)?
+        .map(|(path, problem)| format!("{} {}", path.display(), describe_ownership(problem))))
+}
+
+/// [`not_root_controlled`] for `path` alone, from its own owner, group and
+/// mode: a caller walking a path checks each directory once, as it reaches
+/// it.
+pub(super) fn entry_not_root_controlled(
+    path: &Path,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+) -> Option<String> {
+    edit_ownership_problem(uid, gid, mode)
+        .map(|problem| format!("{} {}", path.display(), describe_ownership(problem)))
+}
+
+/// Why an entry is not root's alone, for [`not_root_controlled`].
+fn describe_ownership(problem: UnsafeOwnership) -> String {
+    match problem {
+        UnsafeOwnership::NotOwnedByRoot { uid } => format!("is owned by uid {uid}, not root"),
+        UnsafeOwnership::WritableByGroup { gid, mode } => {
+            format!("is writable by group {gid} (mode {mode:04o})")
+        }
+        UnsafeOwnership::WritableByOthers { mode } => {
+            format!("is writable by everyone (mode {mode:04o})")
+        }
+    }
 }
 
 /// [`ownership_problem`] for a root command that renames files into a
@@ -842,7 +1025,7 @@ fn refuse_foreign_unit(unit: &Path) -> anyhow::Result<()> {
     }
 }
 
-fn require_root() -> anyhow::Result<()> {
+pub(super) fn require_root() -> anyhow::Result<()> {
     // SAFETY: geteuid has no preconditions and cannot fail.
     if unsafe { libc::geteuid() } != 0 {
         anyhow::bail!("this needs root; rerun with sudo");
@@ -912,6 +1095,10 @@ pub(super) const STAY_UP_INTERVAL: Duration = Duration::from_millis(500);
 const RESTART_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long a read-only `systemctl` query may take.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a unit change (`enable`, `restart`, `disable --now`, `stop`,
+/// `daemon-reload`) may take: longer than a unit's stop timeout (the agent's
+/// is 30 s, systemd's default 90 s).
+pub(super) const UNIT_CHANGE_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long one stay-up sample may take, so the watch ends near its window.
 pub(super) const SAMPLE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -1389,7 +1576,7 @@ pub(super) fn systemctl_query(args: &[&str]) -> Result<String, String> {
 }
 
 /// Run `systemctl args`, killed after `timeout`, and return its stdout.
-fn systemctl_output(args: &[&str], timeout: Duration) -> Result<String, String> {
+pub(super) fn systemctl_output(args: &[&str], timeout: Duration) -> Result<String, String> {
     // By absolute path: join runs as root, maybe with the caller's PATH.
     let program = ["/usr/bin/systemctl", "/bin/systemctl"]
         .into_iter()
@@ -1415,25 +1602,82 @@ fn systemctl_output(args: &[&str], timeout: Duration) -> Result<String, String> 
     }
 }
 
+/// `systemctl is-active` for the agent: its answer whatever the exit code
+/// (`inactive` exits non-zero).
+fn agent_state() -> Result<String, String> {
+    let program = ["/usr/bin/systemctl", "/bin/systemctl"]
+        .into_iter()
+        .find(|candidate| Path::new(candidate).is_file())
+        .ok_or_else(|| "systemctl is not in /usr/bin or /bin".to_string())?;
+    let mut command = Command::new(program);
+    command.args(["is-active", SERVICE_NAME]);
+    match temps_wireguard::vm::output_within(command, None, QUERY_TIMEOUT) {
+        Ok(Some(output)) => Ok(String::from_utf8_lossy(&output.stdout).trim().to_string()),
+        Ok(None) => Err(format!(
+            "`systemctl is-active {SERVICE_NAME}` did not finish within {}s",
+            QUERY_TIMEOUT.as_secs()
+        )),
+        Err(error) => Err(format!("could not run systemctl: {error}")),
+    }
+}
+
+/// Whether the agent may be treated as stopped: `stop` succeeded, or it did
+/// not complete and `state` (`systemctl is-active`, asked then) says the
+/// agent is `inactive` or `failed`. Anything else, an unknown state
+/// included, is an error that leaves everything as it is.
+fn confirm_stopped(stop: Result<(), String>, state: Result<String, String>) -> anyhow::Result<()> {
+    let Err(stop_error) = stop else {
+        return Ok(());
+    };
+    match state {
+        Ok(state) if is_stopped_state(&state) => {
+            tracing::warn!(error = %stop_error, %state, "stopping the agent unit reported an error, but it is stopped");
+            Ok(())
+        }
+        Ok(state) => anyhow::bail!(
+            "{SERVICE_NAME} did not stop ({stop_error}) and systemd reports it {state}; nothing \
+             else was changed. Stop it (`sudo systemctl stop {SERVICE_NAME}`) and try again"
+        ),
+        Err(reason) => anyhow::bail!(
+            "{SERVICE_NAME} did not stop ({stop_error}), and whether it is still running could \
+             not be told ({reason}); nothing else was changed. Stop it (`sudo systemctl stop \
+             {SERVICE_NAME}`) and try again"
+        ),
+    }
+}
+
 /// Stop the standby resolver unit, or fail while it still runs.
 fn stop_standby() -> anyhow::Result<()> {
     let unit = temps_node_agent::dns_standby::STANDBY_UNIT;
-    let stopped = Command::new("systemctl").args(["stop", unit]).output();
-    let still_active = Command::new("systemctl")
-        .args(["is-active", "--quiet", unit])
-        .status()
-        .map(|status| status.success());
-    standby_stop_outcome(unit, stopped, still_active)
+    let bounded = |args: &[&str], timeout: Duration| {
+        let mut command = Command::new("systemctl");
+        command.args(args);
+        temps_wireguard::vm::output_within(command, None, timeout)?.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "`systemctl {}` did not finish within {}s and was stopped",
+                    args.join(" "),
+                    timeout.as_secs()
+                ),
+            )
+        })
+    };
+    let stopped = bounded(&["stop", unit], UNIT_CHANGE_TIMEOUT);
+    let state = bounded(&["is-active", unit], QUERY_TIMEOUT)
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string());
+    standby_stop_outcome(unit, stopped, state)
 }
 
 /// Whether stopping the standby unit succeeded: it stopped, or it was not
 /// running (`systemctl stop` fails for a unit that does not exist). A stop
-/// that failed while `systemctl is-active` still reports the unit active,
-/// or that cannot be checked, is an error.
+/// that failed (or timed out, leaving systemd's stop job running) counts
+/// only once `systemctl is-active` reports `inactive` or `failed`; any other
+/// state (`deactivating` included), or none, is an error.
 fn standby_stop_outcome(
     unit: &str,
     stopped: std::io::Result<std::process::Output>,
-    still_active: std::io::Result<bool>,
+    state: std::io::Result<String>,
 ) -> anyhow::Result<()> {
     let stop_error = match stopped {
         Ok(output) if output.status.success() => return Ok(()),
@@ -1444,12 +1688,17 @@ fn standby_stop_outcome(
         ),
         Err(error) => format!("could not run systemctl: {error}"),
     };
-    match still_active {
-        Ok(false) => Ok(()),
-        Ok(true) => anyhow::bail!(
-            "could not stop the standby DNS resolver {unit} ({stop_error}); it still runs, so \
-             the agent was left installed. Stop it with `sudo systemctl stop {unit}` and run \
-             `temps agent service uninstall` again"
+    match state {
+        Ok(state) if is_stopped_state(&state) => Ok(()),
+        Ok(state) => anyhow::bail!(
+            "could not stop the standby DNS resolver {unit} ({stop_error}); it still runs \
+             (systemd reports it {}), so the agent was left installed. Stop it with `sudo \
+             systemctl stop {unit}` and run `temps agent service uninstall` again",
+            if state.is_empty() {
+                "in no known state"
+            } else {
+                state.as_str()
+            }
         ),
         Err(error) => anyhow::bail!(
             "could not stop the standby DNS resolver {unit} ({stop_error}), and could not check \
@@ -1460,14 +1709,9 @@ fn standby_stop_outcome(
 }
 
 fn systemctl(args: &[&str]) -> anyhow::Result<()> {
-    let status = Command::new("systemctl")
-        .args(args)
-        .status()
-        .map_err(|error| anyhow::anyhow!("could not run systemctl: {error}"))?;
-    if !status.success() {
-        anyhow::bail!("systemctl {} failed ({status})", args.join(" "));
-    }
-    Ok(())
+    systemctl_output(args, UNIT_CHANGE_TIMEOUT)
+        .map(|_| ())
+        .map_err(|error| anyhow::anyhow!("{error}"))
 }
 
 #[cfg(unix)]
@@ -1494,7 +1738,7 @@ pub fn start_agent_hint(mac: bool, mac_worker: bool) -> Vec<&'static str> {
         );
     } else if mac_worker {
         lines.push(
-            "  temps agent service install   as a LaunchAgent, as you (no sudo), restarted on exit and at login",
+            "  temps agent service install   as a LaunchAgent, as you (no sudo), restarted if it fails and at login",
         );
     }
     lines.push("  temps agent                   in the foreground, or under your own supervisor");
@@ -1504,6 +1748,68 @@ pub fn start_agent_hint(mac: bool, mac_worker: bool) -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stop that did not complete is accepted only when systemd says the
+    /// agent is stopped; running, or unknown, stops before anything else.
+    #[test]
+    fn an_unfinished_stop_counts_only_once_the_agent_is_inactive() {
+        let timed_out = || Err("`systemctl disable --now` did not finish within 120s".to_string());
+
+        assert!(confirm_stopped(Ok(()), Err("not asked".to_string())).is_ok());
+        assert!(confirm_stopped(timed_out(), Ok("inactive".to_string())).is_ok());
+        assert!(confirm_stopped(timed_out(), Ok("failed\n".to_string())).is_ok());
+
+        let running = confirm_stopped(timed_out(), Ok("deactivating".to_string()))
+            .expect_err("still stopping");
+        assert!(
+            running.to_string().contains("reports it deactivating"),
+            "{running}"
+        );
+        assert!(
+            running.to_string().contains("nothing else was changed"),
+            "{running}"
+        );
+        let unknown =
+            confirm_stopped(timed_out(), Err("no answer".to_string())).expect_err("unknown");
+        assert!(
+            unknown
+                .to_string()
+                .contains("could not be told (no answer)"),
+            "{unknown}"
+        );
+    }
+
+    /// A drop-in that overrides `TEMPS_DATA_DIR` wins: the effective
+    /// environment names the directory the service really uses.
+    #[test]
+    fn the_effective_environment_names_the_data_directory() {
+        assert_eq!(
+            environment_data_dir("TEMPS_DATA_DIR=/var/lib/temps RUST_LOG=info"),
+            Some(PathBuf::from("/var/lib/temps"))
+        );
+        assert_eq!(
+            environment_data_dir(r#"RUST_LOG=info "TEMPS_DATA_DIR=/srv/my temps""#),
+            Some(PathBuf::from("/srv/my temps"))
+        );
+        // A later assignment (a drop-in's) overrides an earlier one.
+        assert_eq!(
+            environment_data_dir("TEMPS_DATA_DIR=/var/lib/temps TEMPS_DATA_DIR=/srv/other"),
+            Some(PathBuf::from("/srv/other"))
+        );
+        assert_eq!(environment_data_dir(""), None);
+        assert_eq!(environment_data_dir("RUST_LOG=info"), None);
+    }
+
+    /// After `agent service uninstall` the unit is gone, so the `leave` it
+    /// hands off to names the data directory the unit used.
+    #[test]
+    fn the_uninstall_handoff_names_the_units_data_directory() {
+        assert!(leave_handoff(Some(Path::new("/var/lib/temps")))
+            .contains("`sudo temps agent leave --data-dir /var/lib/temps`"));
+        assert!(leave_handoff(Some(Path::new("/srv/my temps")))
+            .contains("`sudo temps agent leave --data-dir '/srv/my temps'`"));
+        assert!(leave_handoff(None).contains("`sudo temps agent leave`"));
+    }
 
     #[cfg(unix)]
     #[test]
@@ -1517,16 +1823,29 @@ mod tests {
         let unit = "temps-dns-standby.service";
 
         // Stopped.
-        assert!(standby_stop_outcome(unit, Ok(output(0, "")), Ok(false)).is_ok());
+        let state = |s: &str| Ok(s.to_string());
+        assert!(standby_stop_outcome(unit, Ok(output(0, "")), state("")).is_ok());
         // Never started: `stop` fails, but nothing runs.
-        assert!(standby_stop_outcome(unit, Ok(output(5, "Unit not loaded.")), Ok(false)).is_ok());
+        assert!(
+            standby_stop_outcome(unit, Ok(output(5, "Unit not loaded.")), state("inactive"))
+                .is_ok()
+        );
+        assert!(standby_stop_outcome(unit, Ok(output(1, "x")), state("failed")).is_ok());
         // The stop failed and the standby still answers: keep the agent
         // installed so uninstall can run again.
-        let error = standby_stop_outcome(unit, Ok(output(1, "Access denied")), Ok(true))
+        let error = standby_stop_outcome(unit, Ok(output(1, "Access denied")), state("active"))
             .unwrap_err()
             .to_string();
         assert!(error.contains("Access denied"), "{error}");
         assert!(error.contains("uninstall` again"), "{error}");
+        // A stop that timed out leaves systemd's stop job running: still
+        // stopping, or no state at all, is not stopped.
+        for still in ["deactivating", "activating", ""] {
+            assert!(
+                standby_stop_outcome(unit, Ok(output(1, "timed out")), state(still)).is_err(),
+                "{still}"
+            );
+        }
         // Neither the stop nor the check could run.
         let error = standby_stop_outcome(
             unit,

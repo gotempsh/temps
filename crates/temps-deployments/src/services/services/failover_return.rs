@@ -14,10 +14,14 @@
 //!
 //! - still running the deployment, on the port it was routed on: it goes back
 //!   into routing as it is ([`ReturnedReplica::Reinstated`]);
+//! - running the deployment but published on another host port (the node
+//!   rebooted and the container came back on a new dynamic port): it goes
+//!   back into routing on the port it is on now;
 //! - stopped, gone, or no longer what was routed: whatever is left of it is
 //!   removed from the node ([`ReturnedReplica::Dropped`]), and only that
-//!   capacity is missing. The caller restores it from the deployment's image
-//!   ([`DeploymentService::redeploy_image_for_failover`]), never by a build.
+//!   capacity is missing. The caller re-creates it
+//!   ([`DeploymentService::restore_failover_capacity`]): from the
+//!   deployment's image when it has one, otherwise by rebuilding it.
 
 use super::*;
 use crate::jobs::mark_deployment_complete::environment_lifecycle_lock;
@@ -35,6 +39,18 @@ const REPLICA_INSPECT_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// accepts the connection and then stops answering must not hold it for the
 /// client's own, much longer, timeout.
 const REPLICA_REMOVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// How the capacity of a deployment's lost replicas is being re-created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CapacityRestore {
+    /// A recovery redeploy from the deployment's recorded image was queued.
+    FromImage,
+    /// The deployment records no image, so a recovery redeploy rebuilding it
+    /// from its source (uploaded archive or Git ref) was queued.
+    Rebuilt,
+    /// Nothing was queued: there is nothing to rebuild the deployment from.
+    Impossible { reason: String },
+}
 
 /// What became of a replica a failover took out of routing, now that its
 /// node is back.
@@ -54,27 +70,57 @@ pub enum ReturnedReplica {
     Postponed,
 }
 
+/// What the container Docker reports for a failed-over replica on its
+/// returned node is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplicaOnNode {
+    /// Still the replica that was routed: Temps' container of the project
+    /// and the row's deployment, running. `host_port` is the port it
+    /// publishes now when that is not the recorded one: a node that
+    /// rebooted restarts its containers once the mesh interface they bind
+    /// to exists, and Docker gives each a new dynamic host port. The
+    /// container is the same; only the row's port must follow.
+    Serves { host_port: Option<i32> },
+    /// Stopped, another deployment's or project's, or no longer publishing
+    /// the routed container port.
+    Gone,
+}
+
 /// Whether `info`, the container Docker reports for `row` on its node, is
-/// still the replica that was routed: Temps' container of `project_id` and
-/// `row`'s deployment, running, and publishing the port the route dialled.
-pub(crate) fn still_serves(
+/// still the replica that was routed, judged by its identity (labels and
+/// state), not by the host port Docker happened to give it.
+pub(crate) fn replica_on_node(
     row: &deployment_containers::Model,
     info: &temps_deployer::ContainerInfo,
     project_id: i32,
-) -> bool {
+) -> ReplicaOnNode {
     let label = |key: &str| info.labels.get(key).map(String::as_str);
     let ours = label("sh.temps.managed") == Some("true")
         && label("sh.temps.project_id") == Some(project_id.to_string().as_str())
         && label("sh.temps.deploy_id") == Some(row.deployment_id.to_string().as_str());
-    let published = match (row.container_port, row.host_port) {
-        (Some(container_port), Some(host_port)) => info.ports.iter().any(|mapping| {
-            i32::from(mapping.container_port) == container_port
-                && i32::from(mapping.host_port) == host_port
-        }),
+    if !ours || !matches!(info.status, temps_deployer::ContainerStatus::Running) {
+        return ReplicaOnNode::Gone;
+    }
+    let (Some(container_port), Some(host_port)) = (row.container_port, row.host_port) else {
         // Nothing was published: nothing to compare.
-        _ => true,
+        return ReplicaOnNode::Serves { host_port: None };
     };
-    ours && published && matches!(info.status, temps_deployer::ContainerStatus::Running)
+    let published: Vec<i32> = info
+        .ports
+        .iter()
+        .filter(|mapping| i32::from(mapping.container_port) == container_port)
+        .map(|mapping| i32::from(mapping.host_port))
+        .filter(|port| *port > 0)
+        .collect();
+    if published.contains(&host_port) {
+        ReplicaOnNode::Serves { host_port: None }
+    } else if let Some(moved) = published.iter().min() {
+        ReplicaOnNode::Serves {
+            host_port: Some(*moved),
+        }
+    } else {
+        ReplicaOnNode::Gone
+    }
 }
 
 /// Put the failed-over replica `container_row_id` back into routing. Only a
@@ -96,6 +142,7 @@ pub(crate) fn still_serves(
 pub(crate) async fn reinstate_failed_over_row(
     db: &temps_database::DbConnection,
     container_row_id: i32,
+    moved_host_port: Option<i32>,
 ) -> Result<bool, DeploymentError> {
     let failed = |step: &str, e: DbErr| DeploymentError::DatabaseError {
         reason: format!(
@@ -120,7 +167,7 @@ pub(crate) async fn reinstate_failed_over_row(
         // No longer the serving deployment: the next pass settles the row.
         return Ok(false);
     }
-    let result = deployment_containers::Entity::update_many()
+    let mut update = deployment_containers::Entity::update_many()
         .col_expr(
             deployment_containers::Column::Status,
             Expr::value(Some("running".to_string())),
@@ -128,7 +175,15 @@ pub(crate) async fn reinstate_failed_over_row(
         .col_expr(
             deployment_containers::Column::DeletedAt,
             Expr::value(Option::<chrono::DateTime<chrono::Utc>>::None),
-        )
+        );
+    if let Some(host_port) = moved_host_port {
+        // Routed on the port the container publishes now.
+        update = update.col_expr(
+            deployment_containers::Column::HostPort,
+            Expr::value(Some(host_port)),
+        );
+    }
+    let result = update
         .filter(deployment_containers::Column::Id.eq(container_row_id))
         .filter(deployment_containers::Column::Status.is_in([
             CONTAINER_STATUS_FAILED_OVER,
@@ -268,17 +323,19 @@ impl DeploymentService {
             }
         };
 
-        if info
-            .as_ref()
-            .is_some_and(|info| still_serves(&row, info, project_id))
-        {
+        let on_node = info.as_ref().map_or(ReplicaOnNode::Gone, |info| {
+            replica_on_node(&row, info, project_id)
+        });
+        if let ReplicaOnNode::Serves { host_port } = on_node {
             return Ok(
-                if reinstate_failed_over_row(self.db.as_ref(), row.id).await? {
+                if reinstate_failed_over_row(self.db.as_ref(), row.id, host_port).await? {
                     info!(
                         node_id,
                         project_id,
                         deployment_id = row.deployment_id,
                         container_id = %row.container_id,
+                        recorded_host_port = ?row.host_port,
+                        new_host_port = ?host_port,
                         "Node recovered: its replica still runs the deployment; put it back into \
                          routing without a redeploy"
                     );
@@ -356,50 +413,49 @@ impl DeploymentService {
         Ok(ReturnedReplica::Dropped)
     }
 
-    /// Restore the capacity a node's dropped replicas left missing from the
-    /// deployment's image, without a build: a recovery redeploy (fenced like
-    /// every failover recovery) when the deployment runs a recorded image.
-    /// Returns `false`, queuing nothing, when the deployment was built from
-    /// source (or is gone): rebuilding it would replace every replica on
-    /// every node for the sake of the ones that are missing. That is decided
-    /// from the recorded image alone, before any source input is checked, so
-    /// a deployment whose source can no longer be rebuilt is not an error
-    /// retried every pass.
-    pub async fn redeploy_image_for_failover(
+    /// Re-create the capacity a node's lost replicas left missing: a
+    /// recovery redeploy (fenced like every failover recovery) from the
+    /// deployment's recorded image when it has one, and otherwise a rebuild
+    /// from the source it was built from (its uploaded archive or its Git
+    /// ref). A rebuild replaces every replica, so it is the costlier path,
+    /// but leaving the environment short of replicas until someone notices
+    /// is worse. When there is nothing to rebuild from (the deployment is
+    /// gone, or records no image, archive or repository), nothing is queued
+    /// and the reason is returned, so a deployment that cannot be rebuilt is
+    /// not an error retried every pass.
+    pub async fn restore_failover_capacity(
         &self,
         project_id: i32,
         environment_id: i32,
         deployment_id: i32,
-    ) -> Result<bool, DeploymentError> {
-        let recorded_image = deployments::Entity::find_by_id(deployment_id)
-            .one(self.db.as_ref())
-            .await
-            .map_err(|e| DeploymentError::DatabaseError {
-                reason: format!(
-                    "Failed to read the recorded image of deployment {deployment_id} to replace \
-                     its failed-over replicas: {e}"
-                ),
-            })?
-            .and_then(|deployment| deployment.metadata)
-            .and_then(|metadata| metadata.external_image_ref);
-        if recorded_image.is_none() {
-            return Ok(false);
-        }
-        let source = self
+    ) -> Result<CapacityRestore, DeploymentError> {
+        let source = match self
             .plan_redeploys(&[(project_id, environment_id, deployment_id)])
             .await?
             .pop()
-            .unwrap_or_else(|| {
-                Err(DeploymentError::Other(format!(
-                    "No redeploy plan was produced for deployment {deployment_id}"
-                )))
-            })?;
-        if !matches!(source, RedeploySource::Image { .. }) {
-            return Ok(false);
-        }
+        {
+            Some(Ok(source)) => source,
+            Some(Err(
+                e @ (DeploymentError::NotFound(_) | DeploymentError::InvalidDeploymentState(_)),
+            )) => {
+                return Ok(CapacityRestore::Impossible {
+                    reason: e.to_string(),
+                })
+            }
+            Some(Err(e)) => return Err(e),
+            None => {
+                return Ok(CapacityRestore::Impossible {
+                    reason: format!("no redeploy plan was produced for deployment {deployment_id}"),
+                })
+            }
+        };
+        let restore = match source {
+            RedeploySource::Image { .. } => CapacityRestore::FromImage,
+            RedeploySource::SourceBundle | RedeploySource::Git { .. } => CapacityRestore::Rebuilt,
+        };
         self.dispatch_failover_redeploy(project_id, environment_id, deployment_id, source)
             .await?;
-        Ok(true)
+        Ok(restore)
     }
 
     /// Reload the route table now, for replicas put back into routing: a
@@ -479,11 +535,43 @@ mod tests {
     #[test]
     fn a_running_replica_on_its_routed_port_still_serves() {
         let row = row(Some(3000), Some(32012));
-        assert!(still_serves(
-            &row,
-            &info(ContainerStatus::Running, "12", &[(3000, 32012)]),
-            5
-        ));
+        assert_eq!(
+            replica_on_node(
+                &row,
+                &info(ContainerStatus::Running, "12", &[(3000, 32012)]),
+                5
+            ),
+            ReplicaOnNode::Serves { host_port: None }
+        );
+    }
+
+    /// The reported failure: a worker powered off past the failover grace
+    /// came back, its agent restarted the replicas once the mesh interface
+    /// existed, and Docker gave each a new host port. They were all dropped
+    /// as gone. The same container on a new port is the same replica: it is
+    /// put back on the port it publishes now.
+    #[test]
+    fn a_replica_restarted_on_a_new_host_port_still_serves_there() {
+        let row = row(Some(3000), Some(32012));
+        assert_eq!(
+            replica_on_node(
+                &row,
+                &info(ContainerStatus::Running, "12", &[(3000, 41877)]),
+                5
+            ),
+            ReplicaOnNode::Serves {
+                host_port: Some(41877)
+            }
+        );
+        // Another container port published is not the routed one.
+        assert_eq!(
+            replica_on_node(
+                &row,
+                &info(ContainerStatus::Running, "12", &[(9090, 41877)]),
+                5
+            ),
+            ReplicaOnNode::Gone
+        );
     }
 
     #[test]
@@ -506,12 +594,16 @@ mod tests {
                 6,
             ),
             (
-                "another host port",
-                info(ContainerStatus::Running, "12", &[(3000, 32013)]),
+                "the routed port no longer published",
+                info(ContainerStatus::Running, "12", &[]),
                 5,
             ),
         ] {
-            assert!(!still_serves(&row, &info, project_id), "{case}");
+            assert_eq!(
+                replica_on_node(&row, &info, project_id),
+                ReplicaOnNode::Gone,
+                "{case}"
+            );
         }
     }
 
@@ -658,17 +750,27 @@ mod tests {
         };
         let retired_epoch = epoch_before(db.clone()).await;
 
-        assert!(reinstate_failed_over_row(db.as_ref(), rows[0])
+        assert!(reinstate_failed_over_row(db.as_ref(), rows[0], None)
             .await
             .unwrap());
-        assert!(reinstate_failed_over_row(db.as_ref(), rows[1])
+        // Restarted by its rebooted node on a new host port: routed there.
+        assert!(reinstate_failed_over_row(db.as_ref(), rows[1], Some(41877))
             .await
             .unwrap());
-        assert!(!reinstate_failed_over_row(db.as_ref(), rows[2])
+        assert_eq!(
+            deployment_containers::Entity::find_by_id(rows[1])
+                .one(db.as_ref())
+                .await
+                .unwrap()
+                .expect("row")
+                .host_port,
+            Some(41877)
+        );
+        assert!(!reinstate_failed_over_row(db.as_ref(), rows[2], None)
             .await
             .unwrap());
         // Twice is a no-op: it is already back.
-        assert!(!reinstate_failed_over_row(db.as_ref(), rows[0])
+        assert!(!reinstate_failed_over_row(db.as_ref(), rows[0], None)
             .await
             .unwrap());
 
@@ -759,7 +861,7 @@ mod tests {
         .await
         .expect("container row");
         serve(None).await.expect("moved on");
-        assert!(!reinstate_failed_over_row(db.as_ref(), superseded.id)
+        assert!(!reinstate_failed_over_row(db.as_ref(), superseded.id, None)
             .await
             .unwrap());
         let kept = deployment_containers::Entity::find_by_id(superseded.id)
@@ -775,10 +877,11 @@ mod tests {
     }
 
     /// A paused deployment's failed-over replica is left out of routing,
-    /// untouched and without asking its node; a deployment with no recorded
-    /// image is never redeployed for a missing replica, whatever its source.
+    /// untouched and without asking its node. A deployment with no recorded
+    /// image is rebuilt from its source to replace a missing replica, and
+    /// one that is gone is reported as impossible to restore, not an error.
     #[tokio::test]
-    async fn a_paused_or_source_built_deployment_is_left_as_it_is() {
+    async fn a_paused_deployment_waits_and_a_source_built_one_is_rebuilt() {
         use sea_orm::{ActiveModelTrait, Set};
         use temps_entities::{nodes, preset::Preset, upstream_config::UpstreamList};
         let database = match temps_test_utils::TestDatabase::with_migrations().await {
@@ -898,23 +1001,41 @@ mod tests {
             "still out of routing"
         );
 
-        assert!(!service
-            .redeploy_image_for_failover(project.id, environment.id, from_source.id)
-            .await
-            .expect("classified from the recorded image alone"));
-        assert!(!service
-            .redeploy_image_for_failover(project.id, environment.id, i32::MAX)
-            .await
-            .expect("a deployment that is gone has nothing to replace"));
+        let mut queued = service.queue_service.subscribe();
+        assert_eq!(
+            service
+                .restore_failover_capacity(project.id, environment.id, from_source.id)
+                .await
+                .expect("a Git project can be rebuilt"),
+            CapacityRestore::Rebuilt
+        );
+        let rebuild = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match queued.recv().await {
+                    Ok(temps_core::Job::GitPushEvent(job)) => break job,
+                    Ok(_) => continue,
+                    Err(e) => panic!("queue closed before the rebuild was queued: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("the rebuild is queued");
+        assert_eq!(rebuild.recovery_of_deployment_id, Some(from_source.id));
+        assert!(matches!(
+            service
+                .restore_failover_capacity(project.id, environment.id, i32::MAX)
+                .await
+                .expect("a deployment that is gone has nothing to replace"),
+            CapacityRestore::Impossible { .. }
+        ));
     }
 
     #[test]
     fn a_replica_that_publishes_nothing_is_compared_on_ownership_and_state() {
         let row = row(None, None);
-        assert!(still_serves(
-            &row,
-            &info(ContainerStatus::Running, "12", &[]),
-            5
-        ));
+        assert_eq!(
+            replica_on_node(&row, &info(ContainerStatus::Running, "12", &[]), 5),
+            ReplicaOnNode::Serves { host_port: None }
+        );
     }
 }

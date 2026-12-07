@@ -13412,6 +13412,7 @@ name = "temps-config"
 version = "0.1.0-beta.67"
 dependencies = [
  "anyhow",
+ "arc-swap",
  "chrono",
  "dirs",
  "hex",
@@ -13765,6 +13766,7 @@ dependencies = [
  "temps-migrations",
  "temps-node-dns",
  "temps-projects",
+ "temps-service-protocol",
  "temps-test-containers",
  "temps-test-utils",
  "temps-workload",
@@ -15073,6 +15075,7 @@ dependencies = [
  "temps-monitoring",
  "temps-network",
  "temps-node-dns",
+ "temps-service-protocol",
  "temps-test-utils",
  "temps-wireguard",
  "temps-workload",

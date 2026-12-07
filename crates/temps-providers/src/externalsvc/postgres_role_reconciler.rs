@@ -46,6 +46,12 @@ use thiserror::Error;
 use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
+mod write_guard;
+pub use write_guard::{
+    guard_writes, GuardMemory, MemberFence, SwitchoverEpoch, WriteGuard, GUARD_COMMAND_TIMEOUT,
+    REFENCE_INTERVAL,
+};
+
 /// Cancellation handle for a running reconciler task.
 ///
 /// A bare `tokio::sync::Notify` is not enough here: `notify_waiters()` only
@@ -119,7 +125,7 @@ const REPLICA_TTL: i32 = 30;
 const VIP_TTL: i32 = 30;
 
 /// One row out of `pgautofailover.node`. We only carry the fields we need.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct MonitorNode {
     pub nodeid: i64,
     pub nodename: String,
@@ -135,6 +141,20 @@ pub struct MonitorNode {
     pub goal_state: String,
     /// The monitor's health check: -1 not checked yet, 0 failing, 1 ok.
     pub health: i32,
+    /// The pg_auto_failover formation the node belongs to (`default`).
+    pub formation: String,
+    /// 0 means the monitor never promotes the node.
+    pub candidate_priority: i32,
+    /// Whether the node counts in the synchronous replication quorum.
+    pub replication_quorum: bool,
+    /// `reportedrepstate`: on a primary, the best `sync_state` among its
+    /// standbys (`sync`, `quorum`, `potential`, `async`), empty without one.
+    pub replication_state: String,
+    /// `reportedlsn` as a byte position: a primary's flush position, a
+    /// standby's receive position. `None` before the node reported one.
+    pub reported_lsn: Option<u64>,
+    /// Seconds since the node last reported to the monitor.
+    pub seconds_since_report: i64,
 }
 
 impl MonitorNode {
@@ -202,6 +222,16 @@ pub enum ReconcilerError {
 
     #[error("Monitor query failed for service {service_id}: {reason}")]
     MonitorQuery { service_id: i32, reason: String },
+
+    #[error(
+        "The monitor at {host}:{port} for service {service_id} did not answer within {seconds}s"
+    )]
+    MonitorTimeout {
+        service_id: i32,
+        host: String,
+        port: i32,
+        seconds: u64,
+    },
 
     #[error("Failed to load monitor credentials for cluster service {service_id}: {reason}")]
     ClusterAuth { service_id: i32, reason: String },
@@ -528,11 +558,16 @@ fn lookup_ip(
 
 /// Single reconciliation pass. Public for tests; production callers use
 /// [`run`].
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each is a separate dependency of one pass; a struct would only rename them"
+)]
 pub async fn reconcile_once(
     db: &DatabaseConnection,
     encryption: &temps_core::EncryptionService,
     registry: &DnsRegistry,
     endpoints: &PrimaryEndpointTable,
+    guard: &WriteGuard,
     service_id: i32,
     service_name: &str,
 ) -> Result<(), ReconcilerError> {
@@ -605,6 +640,9 @@ pub async fn reconcile_once(
             service_id,
             reason: e.to_string(),
         })?;
+    // Before the monitor read: the write guard's restore must refuse if a
+    // switchover began after it (see `guard_writes`).
+    let switchover_epoch = guard.switchover_epoch(service_id);
     let monitor_nodes =
         match query_monitor(service_id, &monitor_host, monitor_port, auth.as_ref()).await {
             Ok(rows) => rows,
@@ -633,11 +671,21 @@ pub async fn reconcile_once(
     // we already do for the IP map below.
     sync_member_roles(db, service_id, &members, &monitor_nodes).await;
 
-    // ---- 2b. Point every node's stable primary endpoint at the primary ----
+    // ---- 2a'. Point every node's stable primary endpoint at the primary ----
     //
-    // Before the DNS records, which return early when no IP is known: the
-    // endpoints dial host addresses, not overlay IPs.
+    // First, so routing never waits on a member: the write guard below runs
+    // commands in members, each bounded but slow when a host stops
+    // answering. Before the DNS records, which return early when no IP is
+    // known: the endpoints dial host addresses, not overlay IPs.
     publish_primary_endpoint(db, endpoints, service_id, &members, &monitor_nodes).await;
+
+    // ---- 2b. No member the monitor is demoting may take writes ----
+    //
+    // The endpoint and DNS only stop routing new connections to it, while a
+    // fence also stops its open sessions and the apps that reach it
+    // directly (F-ha-21). The guard runs its member commands in its own
+    // task: routing below never waits on a member.
+    guard.start_pass(service_id, monitor_nodes.clone(), switchover_epoch);
 
     // ---- 3. Compute desired records + apply ----
     let drafts = drafts_for_snapshot(service_id, service_name, &monitor_nodes, &ip_by_hostname);
@@ -752,7 +800,39 @@ fn format_pg_error<E: std::error::Error>(err: &E) -> String {
 /// monitor traffic is minuscule (one SELECT every 5 s per cluster). The
 /// alternative — a long-lived connection — would need separate liveness
 /// management for failures we already handle by simply retrying next tick.
-async fn query_monitor(
+/// How long one read of the failover monitor (connect and query) may take.
+/// A monitor that stops answering must not hold up the tick that publishes
+/// the cluster's routes, nor a switchover step or a write-guard pass.
+pub(crate) const MONITOR_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The failover monitor's rows, within [`MONITOR_QUERY_TIMEOUT`].
+pub(crate) async fn query_monitor(
+    service_id: i32,
+    host: &str,
+    port: i32,
+    auth: Option<&super::postgres_cluster::ClusterAuthSecrets>,
+) -> Result<Vec<MonitorNode>, ReconcilerError> {
+    query_monitor_within(MONITOR_QUERY_TIMEOUT, service_id, host, port, auth).await
+}
+
+async fn query_monitor_within(
+    limit: Duration,
+    service_id: i32,
+    host: &str,
+    port: i32,
+    auth: Option<&super::postgres_cluster::ClusterAuthSecrets>,
+) -> Result<Vec<MonitorNode>, ReconcilerError> {
+    tokio::time::timeout(limit, query_monitor_unbounded(service_id, host, port, auth))
+        .await
+        .map_err(|_| ReconcilerError::MonitorTimeout {
+            service_id,
+            host: host.to_string(),
+            port,
+            seconds: limit.as_secs(),
+        })?
+}
+
+async fn query_monitor_unbounded(
     service_id: i32,
     host: &str,
     port: i32,
@@ -779,7 +859,11 @@ async fn query_monitor(
             // "error retrieving column reportedstate: error deserializing
             // column 4". The cast forces wire-format text.
             "SELECT nodeid::bigint, nodename, nodehost, \
-                    nodeport::int, reportedstate::text, goalstate::text, health::int \
+                    nodeport::int, reportedstate::text, goalstate::text, health::int, \
+                    formationid::text, candidatepriority::int, replicationquorum, \
+                    coalesce(reportedrepstate::text, '') AS reportedrepstate, \
+                    reportedlsn::text AS reportedlsn, \
+                    coalesce(EXTRACT(EPOCH FROM (now() - reporttime))::int8, 0) AS sec_since_report \
              FROM pgautofailover.node",
             &[],
         )
@@ -806,6 +890,7 @@ async fn query_monitor(
         let reported_state: String = row.get("reportedstate");
         let goal_state: String = row.get("goalstate");
         let health: i32 = row.get("health");
+        let reported_lsn: Option<String> = row.get("reportedlsn");
         out.push(MonitorNode {
             nodeid,
             nodename,
@@ -814,9 +899,29 @@ async fn query_monitor(
             reported_state,
             goal_state,
             health,
+            formation: row.get("formationid"),
+            candidate_priority: row.get("candidatepriority"),
+            replication_quorum: row.get("replicationquorum"),
+            replication_state: row.get("reportedrepstate"),
+            reported_lsn: reported_lsn
+                .as_deref()
+                .and_then(super::postgres_switchover::parse_lsn),
+            seconds_since_report: row.get("sec_since_report"),
         });
     }
     Ok(out)
+}
+
+/// What every cluster's role reconciler works with: one clone per
+/// reconciler task.
+#[derive(Clone)]
+pub struct ReconcilerDeps {
+    pub db: Arc<DatabaseConnection>,
+    pub encryption: Arc<temps_core::EncryptionService>,
+    pub registry: Arc<DnsRegistry>,
+    pub endpoints: Arc<PrimaryEndpointTable>,
+    /// Makes a member read-only (the write guard).
+    pub fence: Arc<dyn MemberFence>,
 }
 
 /// Long-running reconciler loop. Exits once `shutdown.signal()` has been
@@ -831,20 +936,19 @@ async fn query_monitor(
 /// loop shape and is generic over the tick body so it can be exercised
 /// directly in tests without a real monitor connection.
 pub async fn run(
-    db: Arc<DatabaseConnection>,
-    encryption: Arc<temps_core::EncryptionService>,
-    registry: Arc<DnsRegistry>,
-    endpoints: Arc<PrimaryEndpointTable>,
+    deps: ReconcilerDeps,
     service_id: i32,
     service_name: String,
     shutdown: Arc<ReconcilerShutdown>,
 ) {
+    let guard = WriteGuard::new(deps.fence.clone());
     run_loop(&shutdown, service_id, &service_name, || async {
         if let Err(e) = reconcile_once(
-            &db,
-            &encryption,
-            &registry,
-            &endpoints,
+            &deps.db,
+            &deps.encryption,
+            &deps.registry,
+            &deps.endpoints,
+            &guard,
             service_id,
             &service_name,
         )
@@ -952,6 +1056,37 @@ mod switchover_docker_tests;
 mod tests {
     use super::*;
 
+    /// A monitor that accepts the connection and never answers must not
+    /// hold the tick that publishes routes: the read gives up within its
+    /// bound with an error naming the monitor.
+    #[tokio::test]
+    async fn a_monitor_that_never_answers_does_not_hold_the_tick() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = i32::from(listener.local_addr().expect("addr").port());
+        let silent = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let started = std::time::Instant::now();
+        let error = query_monitor_within(Duration::from_millis(300), 7, "127.0.0.1", port, None)
+            .await
+            .expect_err("no answer");
+        silent.abort();
+        assert!(
+            matches!(&error, ReconcilerError::MonitorTimeout { service_id: 7, port: p, .. } if *p == port),
+            "{error:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
     fn published(draft: &EndpointDraft) -> service_endpoints::Model {
         let now = chrono::Utc::now();
         service_endpoints::Model {
@@ -1009,6 +1144,7 @@ mod tests {
             reported_state: state.to_string(),
             goal_state: state.to_string(),
             health: 1,
+            ..Default::default()
         }
     }
 
@@ -1331,6 +1467,7 @@ mod tests {
             config: None,
             provisioning_step: None,
             provisioning_error: None,
+            monitor_dropped_at: None,
             created_at: now,
             updated_at: now,
         }

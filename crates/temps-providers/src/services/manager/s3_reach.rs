@@ -4,14 +4,18 @@
 //! How backups reach a Temps-managed S3 service, from where they run.
 //!
 //! A backup client such as WAL-G runs inside the database's container. When
-//! the S3 source is a Temps-managed object store on another host, the
-//! source's endpoint is that host's address, and a container's new
-//! connection to another node's mesh address is dropped by the mesh
-//! lockdown (`temps_mesh`). The lockdown is a security boundary and stays.
-//! Instead, a container on another host addresses the store by its overlay
-//! name (`<service>.temps.local`, ADR-011), which resolves to the store's
-//! overlay IP that containers reach directly: the approach HA PostgreSQL
-//! cluster members use.
+//! the S3 source is a Temps-managed object store on a worker, the source's
+//! endpoint is one of that worker's addresses at the store's published
+//! port. A container cannot connect there: from another host, the mesh
+//! lockdown (`temps_mesh`) drops a container's new connection to a node's
+//! mesh address, and from the store's own worker, the node has no hairpin
+//! from its containers back to its own address. The lockdown is a security
+//! boundary and stays. Instead, the container addresses the store by its
+//! overlay name (`<service>.temps.local`, ADR-011), which resolves to the
+//! store's overlay IP that containers reach directly, wherever they run:
+//! the approach HA PostgreSQL cluster members use. Only on the control plane
+//! does a container keep the configured endpoint: there it is loopback,
+//! which the container's endpoint resolution points at the host.
 
 use crate::externalsvc::exec_util::run_exec;
 use crate::externalsvc::tcp_probe::{
@@ -31,14 +35,14 @@ const S3_SERVICE_TYPES: [&str; 2] = ["rustfs", "s3"];
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContainerS3Endpoint {
     /// The source's configured endpoint: it is not backed by a standalone
-    /// Temps-managed object store, or that store runs on the same host as
-    /// the container.
+    /// Temps-managed object store, or that store and the container both run
+    /// on the control plane ([`configured_endpoint_reaches_store`]).
     Configured,
     /// The backing store's overlay name, reached container to container.
     Overlay { endpoint: String },
-    /// The backing store is on another host but its overlay name cannot be
-    /// used, so the configured endpoint is kept. Containers on this host
-    /// usually cannot connect to it; `reason` says why and what to do.
+    /// The container needs the backing store's overlay name but it cannot be
+    /// used, so the configured endpoint is kept. The container usually
+    /// cannot connect to it; `reason` says why and what to do.
     OverlayUnavailable { reason: String },
 }
 
@@ -73,6 +77,18 @@ pub(crate) fn overlay_s3_endpoint(configured: Option<&str>, fqdn: &str, port: &s
 /// however it is spelled.
 fn host_of(node: Option<i32>) -> Option<i32> {
     node.filter(|id| *id != ExternalServiceManager::CONTROL_PLANE_NODE_ID)
+}
+
+/// Whether a container on `client_node` reaches a store on `store_node` at
+/// the source's configured endpoint, as it is. Only when both run on the
+/// control plane: the endpoint is then loopback, which
+/// `S3Credentials::resolve_endpoint_for_container` points at the host. On a
+/// worker the endpoint is one of the node's own addresses at the store's
+/// published port, which no container can connect to: from another host
+/// the mesh lockdown drops it, and from the same worker the node has no
+/// hairpin from its containers back to its own address. Pure.
+fn configured_endpoint_reaches_store(store_node: Option<i32>, client_node: Option<i32>) -> bool {
+    host_of(store_node).is_none() && host_of(client_node).is_none()
 }
 
 /// Where a store publishes its listener on its own host: the address
@@ -131,7 +147,7 @@ pub(crate) fn select_container_s3_endpoint(
     link: &crate::service_dns::ServiceCrossNodeLink,
     cluster_dns_enabled: bool,
 ) -> ContainerS3Endpoint {
-    if host_of(backing.node_id) == host_of(client_node)
+    if configured_endpoint_reaches_store(backing.node_id, client_node)
         || !names_published_listener(configured, listener)
     {
         return ContainerS3Endpoint::Configured;
@@ -140,16 +156,30 @@ pub(crate) fn select_container_s3_endpoint(
         Ok(fqdn) => ContainerS3Endpoint::Overlay {
             endpoint: overlay_s3_endpoint(configured, fqdn, &link.internal_port),
         },
-        Err(blocker) => ContainerS3Endpoint::OverlayUnavailable {
-            reason: format!(
-                "object store '{}' runs on {} and the backup runs on {}, but {} {}",
-                backing.name,
-                describe_host(backing.node_id),
-                describe_host(client_node),
-                blocker.detail(&backing.name),
-                blocker.remedy()
-            ),
-        },
+        Err(blocker) => {
+            let placement = if host_of(backing.node_id) == host_of(client_node) {
+                format!(
+                    "object store '{}' and the backup both run on {}, whose containers cannot \
+                     connect to the node's own address at the store's published port",
+                    backing.name,
+                    describe_host(client_node)
+                )
+            } else {
+                format!(
+                    "object store '{}' runs on {} and the backup runs on {}",
+                    backing.name,
+                    describe_host(backing.node_id),
+                    describe_host(client_node)
+                )
+            };
+            ContainerS3Endpoint::OverlayUnavailable {
+                reason: format!(
+                    "{placement}, but {} {}",
+                    blocker.detail(&backing.name),
+                    blocker.remedy()
+                ),
+            }
+        }
     }
 }
 
@@ -311,7 +341,7 @@ impl ExternalServiceManager {
         let backing_id = backing.id;
         if backing.topology == "cluster"
             || !S3_SERVICE_TYPES.contains(&backing.service_type.as_str())
-            || host_of(backing.node_id) == host_of(client_node)
+            || configured_endpoint_reaches_store(backing.node_id, client_node)
         {
             return Ok(ContainerS3Endpoint::Configured);
         }
@@ -337,13 +367,13 @@ impl ExternalServiceManager {
                 backing_service_id = backing_id,
                 client_node = ?client_node,
                 %endpoint,
-                "Containers on another host reach the S3 source's managed store by its overlay name"
+                "Containers reach the S3 source's managed store by its overlay name"
             ),
             ContainerS3Endpoint::OverlayUnavailable { reason } => warn!(
                 s3_source_id = source.id,
                 backing_service_id = backing_id,
                 client_node = ?client_node,
-                "Keeping the S3 source's configured endpoint for containers on another host: {reason}"
+                "Keeping the S3 source's configured endpoint, which containers on this node usually cannot reach: {reason}"
             ),
             ContainerS3Endpoint::Configured => {}
         }
@@ -819,14 +849,66 @@ mod tests {
         .is_none());
     }
 
+    /// Reported: a database on the same worker as its managed store could
+    /// not back up. Its source's endpoint is the worker's own address at the
+    /// store's published port, which the worker's containers cannot connect
+    /// to. It is given the store's overlay name, like a database on another
+    /// worker, whichever of the node's addresses the source names.
     #[test]
-    fn the_same_host_keeps_the_configured_endpoint() {
-        for (store_node, client) in [(Some(2), Some(2)), (None, None), (None, Some(0))] {
+    fn a_store_on_the_same_worker_is_reached_by_its_overlay_name() {
+        for configured in [
+            "http://10.100.0.7:9100",
+            "http://203.0.113.20:9100",
+            "http://[fd00::7]:9100",
+        ] {
+            let decision = select_container_s3_endpoint(
+                Some(configured),
+                &worker_listener(),
+                &store(Some(2)),
+                Some(2),
+                &link(true),
+                true,
+            );
+            assert_eq!(
+                decision,
+                ContainerS3Endpoint::Overlay {
+                    endpoint: "http://archive.temps.local:9000".to_string()
+                },
+                "{configured}"
+            );
+        }
+        // Another worker's database is given the same endpoint, as before.
+        assert_eq!(
+            select_container_s3_endpoint(
+                Some("http://10.100.0.7:9100"),
+                &worker_listener(),
+                &store(Some(2)),
+                Some(3),
+                &link(true),
+                true,
+            ),
+            select_container_s3_endpoint(
+                Some("http://10.100.0.7:9100"),
+                &worker_listener(),
+                &store(Some(2)),
+                Some(2),
+                &link(true),
+                true,
+            )
+        );
+    }
+
+    /// On the control plane a store publishes on loopback, which a container
+    /// there reaches through its endpoint resolution: the configured endpoint
+    /// is kept, however the control plane is spelled.
+    #[test]
+    fn a_store_and_database_on_the_control_plane_keep_the_configured_endpoint() {
+        for client in [None, Some(ExternalServiceManager::CONTROL_PLANE_NODE_ID)] {
             assert_eq!(
                 select_container_s3_endpoint(
-                    Some("http://10.100.0.7:9100"),
-                    &worker_listener(),
-                    &store(store_node),
+                    Some("http://127.0.0.1:9101"),
+                    &control_plane_listener("9101"),
+                    &store(None),
                     client,
                     &link(true),
                     true,
@@ -834,6 +916,32 @@ mod tests {
                 ContainerS3Endpoint::Configured
             );
         }
+    }
+
+    /// On the same worker without a usable overlay name the configured
+    /// endpoint is kept, and the reason says why it will not connect.
+    #[test]
+    fn a_same_worker_store_without_an_overlay_name_says_why() {
+        let decision = select_container_s3_endpoint(
+            Some("http://10.100.0.7:9100"),
+            &worker_listener(),
+            &store(Some(2)),
+            Some(2),
+            &link(false),
+            true,
+        );
+        let ContainerS3Endpoint::OverlayUnavailable { reason } = &decision else {
+            panic!("expected OverlayUnavailable, got {decision:?}");
+        };
+        assert!(
+            reason.contains("both run on node 2")
+                && reason.contains("cannot connect to the node's own address"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains(&CrossNodeBlockReason::DnsRecordMissing.detail("archive")),
+            "{reason}"
+        );
     }
 
     #[test]
@@ -926,6 +1034,8 @@ mod tests {
             compute_ip: None,
             provisioning_step: None,
             provisioning_error: None,
+            monitor_dropped_at: None,
+            created_at: chrono::Utc::now(),
             live_state: Some("primary".to_string()),
         };
         assert_eq!(

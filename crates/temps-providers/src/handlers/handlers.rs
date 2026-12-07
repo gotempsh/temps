@@ -50,7 +50,7 @@ use crate::handlers::types::{
     ServiceMemberInfo, ServiceParameter, ServiceTypeInfo, ServiceTypeParametersQuery,
     ServiceTypeRoute, UpdateExternalServiceRequest, UpgradeExternalServiceRequest,
 };
-use crate::services::{DatabaseProvisioningConfig, EnvironmentVariableOptions};
+use crate::services::{DatabaseProvisioningConfig, EnvironmentVariableOptions, SwitchoverStatus};
 use temps_core::AuditContext;
 use temps_core::RequestMetadata;
 
@@ -194,6 +194,7 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
         | E::ProjectNotFound { .. }
         | E::EnvironmentNotFound { .. }
         | E::DatabaseError { .. }
+        | E::MonitorDropNotRecorded { .. }
         | E::ArchiveSourceDesynced { .. }
         | E::ParameterValidationFailed { .. }
         | E::ClusterDnsUnavailable { .. }
@@ -224,6 +225,8 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
         | E::ClusterMemberProvisioning { .. }
         | E::ClusterNotSettled { .. }
         | E::ClusterBusy { .. }
+        | E::SwitchoverRefused { .. }
+        | E::SwitchoverFailed { .. }
         | E::ClusterMemberRemovalIncomplete { .. }
         | E::ClusterMemberRemovalUnconfirmed { .. }
         | E::ClusterClaimTakenOver { .. }
@@ -266,6 +269,7 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         | E::ProjectNotFound { .. }
         | E::EnvironmentNotFound { .. }
         | E::DatabaseError { .. }
+        | E::MonitorDropNotRecorded { .. }
         | E::ArchiveSourceDesynced { .. }
         | E::ParameterValidationFailed { .. }
         | E::DataSafetyRefusal { .. }
@@ -298,6 +302,8 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         | E::ClusterMemberProvisioning { .. }
         | E::ClusterNotSettled { .. }
         | E::ClusterBusy { .. }
+        | E::SwitchoverRefused { .. }
+        | E::SwitchoverFailed { .. }
         | E::ClusterMemberRemovalIncomplete { .. }
         | E::ClusterMemberRemovalUnconfirmed { .. }
         | E::ClusterClaimTakenOver { .. }
@@ -329,6 +335,12 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         E::ClusterMemberProvisioning { .. } => "Cluster Member Still Provisioning",
         E::ClusterNotSettled { .. } => "Cluster Not Ready",
         E::ClusterBusy { .. } => "Cluster Busy",
+        // The monitor's state would not keep every acknowledged write:
+        // nothing changed, retry once the cluster is protected.
+        E::SwitchoverRefused { .. } => "Switchover Refused",
+        // Stopped part way; `detail` says whether the primary is still
+        // read-only and what to do.
+        E::SwitchoverFailed { .. } => "Switchover Not Completed",
         // The monitor still lists the member: retrying finishes it.
         E::ClusterMemberRemovalIncomplete { .. } => "Cluster Member Removal Incomplete",
         E::ClusterMemberRemovalUnconfirmed { .. } => "Cluster Member Removal Unconfirmed",
@@ -380,6 +392,7 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         | E::ProjectNotFound { .. }
         | E::EnvironmentNotFound { .. }
         | E::DatabaseError { .. }
+        | E::MonitorDropNotRecorded { .. }
         | E::ArchiveSourceDesynced { .. }
         | E::ParameterValidationFailed { .. }
         | E::DataSafetyRefusal { .. }
@@ -1186,7 +1199,9 @@ fn service_create_failure_code(
         | E::ClusterMemberLimitExceeded { .. } => OperationFailureCode::InvalidConfiguration,
         E::DuplicateServiceType { .. } => OperationFailureCode::Conflict,
         E::ProjectNotFound { .. } | E::EnvironmentNotFound { .. } => OperationFailureCode::NotFound,
-        E::DatabaseError { .. } => OperationFailureCode::Database,
+        E::DatabaseError { .. } | E::MonitorDropNotRecorded { .. } => {
+            OperationFailureCode::Database
+        }
         other => OperationFailureCode::classify(&other.to_string()),
     }
 }
@@ -2117,7 +2132,12 @@ async fn get_cluster_health(
         .external_service_manager
         .cluster_health(&service)
         .await;
-    let body: ClusterHealthReportResponse = report.into();
+    let mut body: ClusterHealthReportResponse = report.into();
+    let (switchover, fenced_members) = app_state
+        .external_service_manager
+        .switchover_status(service.id);
+    body.switchover = switchover;
+    body.fenced_members = fenced_members;
     Ok((StatusCode::OK, Json(body)))
 }
 
@@ -2918,21 +2938,26 @@ async fn remove_cluster_member(
     }
 }
 
-/// Promote a replica to primary by triggering a pg_auto_failover
-/// failover. The monitor demotes the current primary and the chosen
-/// replica transitions to primary; the role reconciler then refreshes
-/// the role-aliased VIPs (≤30s).
+/// Promote a replica to primary: a planned switchover that keeps every
+/// acknowledged write. Refused unless the failover monitor shows the primary
+/// replicating synchronously and the member a healthy, caught-up standby.
+/// The primary is then made read-only, the member waits until it has flushed
+/// the primary's last write, and the monitor is asked to promote it. Answers
+/// once the promotion was requested (within seconds, never a minute): if the
+/// monitor's answer was lost, `detail` says so. The switchover runs on if
+/// the client disconnects; its outcome shows in the cluster health report's
+/// `switchover`.
 #[utoipa::path(
     post,
     path = "/external-services/{id}/members/{member_id}/promote",
     tag = "External Services",
     responses(
-        (status = 202, description = "Promotion initiated"),
+        (status = 202, description = "The promotion was requested, not yet confirmed: the old primary is read-only, and `detail` says whether the monitor's answer was lost. Follow the outcome in the cluster health report's `switchover`", body = SwitchoverStatus),
         (status = 400, description = "Validation failed (monitor, already primary, not running, etc.)"),
         (status = 403, description = "Insufficient permissions or deployment-token caller"),
         (status = 404, description = "Service or member not found"),
-        (status = 409, description = "This process has no local Docker daemon to run the promotion on, or the member's node stayed busy (another operation owned its container) and ran nothing: retry"),
-        (status = 500, description = "pg_autoctl perform promotion failed")
+        (status = 409, description = "Switchover refused because the cluster is not in a state that keeps every acknowledged write (nothing changed), or it stopped part way (`detail` says whether the primary is writable), or the member's node stayed busy and ran nothing: retry"),
+        (status = 500, description = "Internal error")
     ),
     params(
         ("id" = i32, Path, description = "External service ID"),
@@ -2958,7 +2983,7 @@ async fn promote_cluster_member(
         .promote_cluster_member(id, member_id)
         .await
     {
-        Ok(()) => {
+        Ok(status) => {
             // Pull the member name for the audit log; failure here is
             // non-fatal (we already promoted, the audit row just won't
             // include the container name).
@@ -2988,7 +3013,7 @@ async fn promote_cluster_member(
                 error!("Failed to create audit log: {}", e);
             }
 
-            Ok(StatusCode::ACCEPTED)
+            Ok((StatusCode::ACCEPTED, Json(status)))
         }
         Err(e) => {
             error!(
@@ -4383,6 +4408,9 @@ async fn update_service_log_ingestion(
         ServiceHealthStatusEntryResponse,
         ClusterHealthReportResponse,
         ClusterMemberHealthResponse,
+        crate::services::SwitchoverStatus,
+        crate::services::SwitchoverPhase,
+        crate::services::FencedMemberStatus,
         super::types::ClusterProtectionResponse,
         crate::services::ClusterProtectionState,
         crate::externalsvc::ServiceResourceLimits,

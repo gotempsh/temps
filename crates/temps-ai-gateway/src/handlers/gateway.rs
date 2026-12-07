@@ -983,9 +983,21 @@ async fn list_models(
     RequireAuth(auth): RequireAuth,
     State(app_state): State<Arc<AiGatewayAppState>>,
 ) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, AiGatewayRead);
+    // Operators (`ai_gateway:read`) see the whole catalog. A caller that may
+    // only run models (`ai_gateway:execute`, as every deployment token that
+    // uses the gateway holds) sees what its project may use, so an app can
+    // pick a model without operator rights.
+    let catalog = if auth.has_permission(&temps_authz::Permission::AiGatewayRead) {
+        app_state.provider_model_service.list_active_catalog().await
+    } else {
+        permission_guard!(auth, AiGatewayExecute);
+        app_state
+            .provider_model_service
+            .list_catalog_for_project(auth.project_id())
+            .await
+    };
 
-    match app_state.provider_model_service.list_active_catalog().await {
+    match catalog {
         Ok(models) => Ok((
             StatusCode::OK,
             Json(ModelListResponse {
@@ -2287,3 +2299,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod list_models_tests;

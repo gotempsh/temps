@@ -4671,10 +4671,15 @@ export const getClusterMember = <ThrowOnError extends boolean = false>(options: 
 });
 
 /**
- * Promote a replica to primary by triggering a pg_auto_failover
- * failover. The monitor demotes the current primary and the chosen
- * replica transitions to primary; the role reconciler then refreshes
- * the role-aliased VIPs (≤30s).
+ * Promote a replica to primary: a planned switchover that keeps every
+ * acknowledged write. Refused unless the failover monitor shows the primary
+ * replicating synchronously and the member a healthy, caught-up standby.
+ * The primary is then made read-only, the member waits until it has flushed
+ * the primary's last write, and the monitor is asked to promote it. Answers
+ * once the promotion was requested (within seconds, never a minute): if the
+ * monitor's answer was lost, `detail` says so. The switchover runs on if
+ * the client disconnects; its outcome shows in the cluster health report's
+ * `switchover`.
  */
 export const promoteClusterMember = <ThrowOnError extends boolean = false>(options: Options<PromoteClusterMemberData, ThrowOnError>): RequestResult<PromoteClusterMemberResponses, PromoteClusterMemberErrors, ThrowOnError> => (options.client ?? client).post<PromoteClusterMemberResponses, PromoteClusterMemberErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],

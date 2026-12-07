@@ -38,7 +38,7 @@ impl LoadBalancer {
         {
             return Ok(Flow::Continue);
         }
-        let settings = match self.config_service.get_settings().await {
+        let settings = match self.config_service.settings().await {
             Ok(settings) => settings,
             Err(error) => {
                 // Degrade to the console, as before this check existed,

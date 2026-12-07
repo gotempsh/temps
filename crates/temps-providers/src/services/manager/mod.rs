@@ -25,6 +25,7 @@ mod import;
 mod lifecycle;
 pub mod link_env_aliases;
 mod lost_members;
+mod lost_node_members;
 mod managed_s3;
 mod member_addresses;
 mod member_watch;
@@ -40,18 +41,27 @@ mod restored_databases;
 mod runtime_limits;
 mod s3_reach;
 mod server_tls;
+mod service_addresses;
 mod stale_member_links;
 mod stats_poll;
+mod unwritable_primary;
+#[cfg(all(test, feature = "docker-tests"))]
+pub(crate) use health::{monitor_report_from_rows, MONITOR_NODES_QUERY};
+mod switchover;
 mod wal_health;
 
 pub use archive_target::{ArchiveTargetTestError, ArchiveTargetTestOutcome};
 pub use cluster_dns_readiness::{ClusterDnsAction, ClusterDnsReadiness, ServiceClusterDnsStatus};
+pub(crate) use health::unregistered_members_note;
 pub use healthcheck::{
     service_overrides, HealthcheckApplied, HealthcheckCapability, ServiceHealthcheck,
     ServiceHealthcheckUpdate,
 };
 pub(crate) use lost_members::monitor_lost_member;
+#[cfg(all(test, feature = "docker-tests"))]
+pub(crate) use lost_members::{members_to_drop, monitor_has_live_writer};
 pub use lost_members::{LostClusterMember, LostMemberSweep};
+pub use lost_node_members::{LostMemberRetirementStopped, RetiredClusterMember};
 pub use member_addresses::{MemberAddressError, CONTROL_PLANE_MEMBER_FOLLOW_INTERVAL};
 pub use member_watch::{
     abandoned_cluster_claim, member_restart_delay, member_watch_decision, AbandonedClaim,
@@ -75,9 +85,17 @@ pub use s3_reach::{
     BackupUploadContainer, ContainerS3Endpoint, ManagedS3SourceDefaults, ServiceContainerProbe,
 };
 pub(super) use server_tls::ServiceTlsLocks;
+pub use service_addresses::StandaloneAddressFollower;
 pub use stats_poll::{
     cpu_utilization_percent, ContainerStatsBaseline, CpuLimit, PolledContainerStats,
     CPU_LIMIT_REFRESH,
+};
+pub use switchover::{FencedMemberStatus, SwitchoverPhase, SwitchoverRegistry, SwitchoverStatus};
+pub use unwritable_primary::{
+    decision_still_holds, unwritable_primary_verdict, FormationState, UnwritablePrimaryEpisodes,
+    UnwritablePrimaryFailover, UnwritablePrimaryFailoverAudit, UnwritablePrimaryFailoverError,
+    UnwritablePrimaryVerdict, UNWRITABLE_PRIMARY_FAILOVER_AFTER,
+    UNWRITABLE_PRIMARY_FAILOVER_TIMEOUT, UNWRITABLE_PRIMARY_RETRY_AFTER,
 };
 pub(crate) use wal_health::record_wal_outcome;
 pub use wal_health::{WalHealthReading, WalHealthUnchecked, WalProbeOutcome};

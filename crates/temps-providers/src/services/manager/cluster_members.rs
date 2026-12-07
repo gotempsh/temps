@@ -127,6 +127,8 @@ impl ExternalServiceManager {
                 compute_ip: m.compute_ip,
                 provisioning_step: m.provisioning_step,
                 provisioning_error: m.provisioning_error,
+                monitor_dropped_at: m.monitor_dropped_at,
+                created_at: m.created_at,
                 // Pure DB read — monitor enrichment is the caller's
                 // responsibility via `get_service_members_with_live_state`.
                 // Cheap callers (cluster_health, reconciler) avoid the
@@ -693,6 +695,8 @@ impl ExternalServiceManager {
             compute_ip: member_model.compute_ip,
             provisioning_step: member_model.provisioning_step,
             provisioning_error: member_model.provisioning_error,
+            monitor_dropped_at: member_model.monitor_dropped_at,
+            created_at: member_model.created_at,
             // Just-created members never have an FSM state to report
             // yet. The next polling cycle picks it up.
             live_state: None,
@@ -1132,6 +1136,14 @@ impl ExternalServiceManager {
                         return;
                     }
                 };
+                // Never an address another record on the node still names.
+                let overlay = match self.cluster_member_overlay_hint(service_id, nid).await {
+                    Ok(hint) => hint,
+                    Err(e) => {
+                        self.fail_member(member_id, e.to_string()).await;
+                        return;
+                    }
+                };
                 let volume_name = format!("{}_data", plan.container_name);
                 let limits_for_remote = if plan.member_params.resource_limits.is_unlimited() {
                     None
@@ -1151,6 +1163,7 @@ impl ExternalServiceManager {
                     network: Some(temps_core::NETWORK_NAME.to_string()),
                     command: plan.member_params.command.clone(),
                     resource_limits: limits_for_remote,
+                    overlay: Some(overlay),
                 };
                 client
                     .create_service(remote_params)
@@ -1545,6 +1558,8 @@ impl ExternalServiceManager {
             compute_ip: member.compute_ip,
             provisioning_step: member.provisioning_step,
             provisioning_error: member.provisioning_error,
+            monitor_dropped_at: member.monitor_dropped_at,
+            created_at: member.created_at,
             // Single-member fetch path. Callers that need live state for
             // a single member should use `member_is_live_primary` or
             // `get_service_members_with_live_state` instead.
@@ -1743,6 +1758,22 @@ impl ExternalServiceManager {
         service_id: i32,
         member_id: i32,
     ) -> Result<ClusterMemberRemoval, ExternalServiceError> {
+        self.remove_cluster_member_scoped(service_id, member_id, None)
+            .await
+    }
+
+    /// [`Self::remove_cluster_member`]. With `only_on_lost_node`, the
+    /// removal of a node gone for good retiring its members (F-node-8): the
+    /// member is removed only while it is on that node and the node is lost
+    /// by a fresh read taken right before the member's monitor drop and row
+    /// deletion. A node that came back keeps its member, which is refused
+    /// with [`ExternalServiceError::DataSafetyRefusal`] and left untouched.
+    pub(super) async fn remove_cluster_member_scoped(
+        &self,
+        service_id: i32,
+        member_id: i32,
+        only_on_lost_node: Option<i32>,
+    ) -> Result<ClusterMemberRemoval, ExternalServiceError> {
         info!(service_id, member_id, "Removing cluster member");
 
         let service = self.get_service(service_id).await?;
@@ -1833,6 +1864,28 @@ impl ExternalServiceManager {
             });
         }
 
+        // Retiring a removed node's members (F-node-8) acts only while the
+        // member is still on that node and the node is lost by the fresh
+        // read just above, taken right before the removal is admitted: a
+        // worker that came back keeps its member, untouched. Once admitted,
+        // a removal finishes even if the node returns meanwhile; its node
+        // is read again before the container step, so a returning node's
+        // container is removed rather than left running without a row.
+        if let Some(retiring_node) = only_on_lost_node {
+            if member.node_id != Some(retiring_node) || lost_node.is_none() {
+                return Err(ExternalServiceError::DataSafetyRefusal {
+                    service_id,
+                    name: service.name.clone(),
+                    reason: format!(
+                        "member '{}' (id {member_id}) was kept: node {retiring_node} is \
+                         reachable again, or not yet marked lost, so its members are not \
+                         retired. Remove the node normally once it is drained, or retry the \
+                         forced removal if the host is really gone",
+                        member.container_name
+                    ),
+                });
+            }
+        }
         // A lost member protects nothing, so it may go with one data member
         // left once the monitor confirms another member is the primary, or
         // once the monitor answered at all: dropping its registration is
@@ -1896,7 +1949,7 @@ impl ExternalServiceManager {
             Some(_) => self.member_node_state(&member).await?.0,
             None => lost_node,
         };
-        let (removal, container) = self
+        let (mut removal, container) = self
             .remove_member_container(service_id, &member, lost_node)
             .await;
         let container_gone = matches!(container, MemberContainer::Gone);
@@ -1942,6 +1995,7 @@ impl ExternalServiceManager {
                  the cluster may need a manual `pg_autoctl drop node --force` after cleanup"
             );
         }
+        removal.monitor_drop_error = final_drop.as_ref().err().map(ToString::to_string);
 
         // 3. Delete the service_members row, unless its container is still
         //    there on a worker that refused or did not answer: that keeps
@@ -2194,159 +2248,6 @@ impl ExternalServiceManager {
             );
         }
         (removal, container)
-    }
-
-    /// Promote a replica to primary by running `pg_autoctl perform
-    /// promotion` inside its container. The monitor coordinates the
-    /// failover: it demotes the current primary and the new replica
-    /// transitions through `wait_primary` → `single` → `primary`. The
-    /// role reconciler refreshes the role-aliased VIPs on its next tick.
-    ///
-    /// Refuses:
-    ///   * member doesn't belong to this service
-    ///   * member is the monitor (singletons can't be promoted)
-    ///   * member is already the primary
-    ///   * member is not running
-    ///   * service isn't a cluster
-    ///
-    /// The command is bounded and takes no user input beyond the
-    /// pre-validated `member_id` — same risk profile as the existing
-    /// `service_exec` endpoint, much lower than password-reset which
-    /// would have crossed user-supplied secrets.
-    pub async fn promote_cluster_member(
-        &self,
-        service_id: i32,
-        member_id: i32,
-    ) -> Result<(), ExternalServiceError> {
-        info!(service_id, member_id, "Promoting cluster member to primary");
-
-        let service = self.get_service(service_id).await?;
-        if service.topology != "cluster" {
-            return Err(ExternalServiceError::ParameterValidationFailed {
-                service_id,
-                reason: "promote_cluster_member is only valid for cluster topology services"
-                    .to_string(),
-            });
-        }
-        if service.service_type != "postgres" {
-            return Err(ExternalServiceError::ParameterValidationFailed {
-                service_id,
-                reason: format!(
-                    "promote_cluster_member is only supported for Postgres clusters (got '{}')",
-                    service.service_type
-                ),
-            });
-        }
-
-        let member = service_members::Entity::find_by_id(member_id)
-            .one(self.db.as_ref())
-            .await?
-            .ok_or(ExternalServiceError::ClusterMemberNotFound {
-                service_id,
-                member_id,
-            })?;
-
-        if member.service_id != service_id {
-            return Err(ExternalServiceError::ParameterValidationFailed {
-                service_id,
-                reason: format!(
-                    "Member {} does not belong to service {} (it belongs to {})",
-                    member_id, service_id, member.service_id
-                ),
-            });
-        }
-
-        if is_role_monitor(&member.role) {
-            return Err(ExternalServiceError::ParameterValidationFailed {
-                service_id,
-                reason: "Cannot promote the monitor — it is not a data node".to_string(),
-            });
-        }
-        if self.member_is_live_primary(&service, &member).await? {
-            return Err(ExternalServiceError::ParameterValidationFailed {
-                service_id,
-                reason: format!(
-                    "Member {} is already the primary; nothing to do",
-                    member.container_name
-                ),
-            });
-        }
-        if member.status != "running" {
-            return Err(ExternalServiceError::ParameterValidationFailed {
-                service_id,
-                reason: format!(
-                    "Member {} is not running (status: {}); start it before promoting",
-                    member.container_name, member.status
-                ),
-            });
-        }
-
-        // The standalone postgres image and the HA `postgres-ha` image
-        // both put pgdata under /var/lib/postgresql/pgdata. We pin it
-        // here rather than discovering at runtime — every cluster member
-        // we provision uses the same path (see PostgresClusterService).
-        let cmd = vec![
-            "pg_autoctl".to_string(),
-            "perform".to_string(),
-            "promotion".to_string(),
-            "--pgdata".to_string(),
-            "/var/lib/postgresql/pgdata".to_string(),
-        ];
-
-        let (exit_code, stdout, stderr) = if let Some(node_id) = member.node_id {
-            let client = self.get_remote_client(node_id).await?;
-            let params = crate::remote_service_client::RemoteExecParams {
-                container_name: member.container_name.clone(),
-                command: cmd,
-                environment: HashMap::new(),
-                user: Some("postgres".to_string()),
-                detach: false,
-            };
-            // Another operation (a background reconcile, a backup step) can
-            // own the member's container for a moment; the agent then turns
-            // the exec away before running anything. Wait briefly for it.
-            let result = retry_node_busy(&MEMBER_EXEC_BUSY_BACKOFF, || {
-                client.exec_in_service(params.clone())
-            })
-            .await
-            .map_err(|e| match e {
-                // Nothing ran: kept typed, so the API answers 409 Node Busy
-                // and the caller knows a retry is safe.
-                busy @ ExternalServiceError::NodeBusy { .. } => busy,
-                other => ExternalServiceError::InternalError {
-                    reason: format!(
-                        "Failed to promote member '{}' on node {}: {}",
-                        member.container_name, node_id, other
-                    ),
-                },
-            })?;
-            (result.exit_code, result.stdout, result.stderr)
-        } else {
-            self.exec_in_local_container(&member.container_name, &cmd, Some("postgres"))
-                .await?
-        };
-
-        if exit_code != 0 {
-            // Surface stderr first because pg_autoctl writes its real
-            // error there; stdout is just the progress chatter.
-            let detail = if !stderr.is_empty() { stderr } else { stdout };
-            return Err(ExternalServiceError::InternalError {
-                reason: format!(
-                    "pg_autoctl perform promotion failed (exit {}): {}",
-                    exit_code,
-                    detail.trim()
-                ),
-            });
-        }
-
-        info!(
-            service_id,
-            member_id,
-            container = %member.container_name,
-            "Promotion command accepted by monitor; reconciler will flip role records on next tick"
-        );
-
-        Ok(())
     }
 
     /// Drop a member from the monitor under its container name, or under
@@ -2723,7 +2624,7 @@ impl temps_metrics::ClusterPrimaryConnector for ExternalServiceManager {
 
 /// Waits between tries of a short, operator-triggered exec in a member
 /// whose node answered [`ExternalServiceError::NodeBusy`]: 7.5 s in all.
-const MEMBER_EXEC_BUSY_BACKOFF: [std::time::Duration; 4] = [
+pub(super) const MEMBER_EXEC_BUSY_BACKOFF: [std::time::Duration; 4] = [
     std::time::Duration::from_millis(500),
     std::time::Duration::from_secs(1),
     std::time::Duration::from_secs(2),
@@ -2733,7 +2634,7 @@ const MEMBER_EXEC_BUSY_BACKOFF: [std::time::Duration; 4] = [
 /// Run `attempt`, and again after each wait of `backoff` while it answers
 /// [`ExternalServiceError::NodeBusy`] (the node ran nothing). Any other
 /// outcome is returned at once; `NodeBusy` once the waits are used up.
-async fn retry_node_busy<T, F, Fut>(
+pub(super) async fn retry_node_busy<T, F, Fut>(
     backoff: &[std::time::Duration],
     mut attempt: F,
 ) -> Result<T, ExternalServiceError>

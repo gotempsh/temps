@@ -6624,6 +6624,12 @@ export type ClusterHealthReportResponse = {
      * ISO-8601 wall-clock when the report was generated.
      */
     checked_at: string;
+    /**
+     * Members Temps made read-only because the failover monitor is demoting
+     * them while they still reported a writable state, so they could take
+     * no write the new primary would lose.
+     */
+    fenced_members?: Array<FencedMemberStatus>;
     members: Array<ClusterMemberHealthResponse>;
     /**
      * Set when the monitor itself was unreachable. UI shows a banner.
@@ -6639,6 +6645,7 @@ export type ClusterHealthReportResponse = {
      * then this is `not_protected`.
      */
     protection: ClusterProtectionResponse;
+    switchover?: SwitchoverStatus | null;
 };
 
 /**
@@ -10535,7 +10542,7 @@ export type CreateS3SourceRequest = {
      * one, `use_tls` decides it (plain `http://` when that is unset too).
      * With `backing_service_id` and no endpoint, the address the control
      * plane reaches the managed service at is used; backups that run in a
-     * container on another host reach it by its internal name instead.
+     * container reach it by its internal name instead, unless both run on the control plane.
      */
     endpoint?: string | null;
     /**
@@ -14345,7 +14352,8 @@ export type DrainNodeResponse = {
  */
 export type DrainStatusResponse = {
     /**
-     * Can the node be safely removed?
+     * Can the node be safely removed? Never while it hosts sandboxes or
+     * managed services (`hosted_services`).
      */
     can_remove: boolean;
     /**
@@ -14353,6 +14361,12 @@ export type DrainStatusResponse = {
      * deployments may still be converging asynchronously on other nodes.
      */
     drain_complete: boolean;
+    /**
+     * Managed services and cluster members still on the node. Draining does
+     * not move them; each has to be moved or deleted before the node can be
+     * removed.
+     */
+    hosted_services?: Array<HostedServiceResponse>;
     message: string;
     node_id: number;
     node_name: string;
@@ -17453,6 +17467,16 @@ export type FeedbackView = {
 };
 
 /**
+ * A member Temps made read-only because the monitor is demoting it while
+ * it still reports a writable state.
+ */
+export type FencedMemberStatus = {
+    member: string;
+    reason: string;
+    since: string;
+};
+
+/**
  * One answer a [`FieldKind::Choice`] field offers.
  */
 export type FieldChoice = {
@@ -20099,6 +20123,7 @@ export type HeartbeatApiRequest = {
      * when the set changes. Absent from older agents.
      */
     overlay_addresses?: Array<OverlayAddressReport> | null;
+    overlay_addresses_observed?: ObservationStamp | null;
     /**
      * The VXLAN network ID this node's overlay follows (ADR 062): that of
      * the last peer list it acted on. Absent from older agents, which run
@@ -20273,6 +20298,33 @@ export type HostImagePreparation = {
      * Why the status could not be read.
      */
     status_error?: string | null;
+};
+
+/**
+ * A managed service on a node, or a member of one, that draining does not
+ * move: the node cannot be removed while any remain (F-node-2).
+ */
+export type HostedServiceResponse = {
+    /**
+     * One line naming it, e.g. `postgres 'orders' (id 4) member
+     * 'orders-node-2' (replica)`.
+     */
+    description: string;
+    /**
+     * The cluster member's container on the node; absent for a service that
+     * runs on the node as a whole.
+     */
+    member?: string | null;
+    /**
+     * The member's role in its cluster (`primary`, `replica`, `monitor`).
+     */
+    member_role?: string | null;
+    service_id: number;
+    service_name: string;
+    /**
+     * `postgres`, `redis`, ...
+     */
+    service_type: string;
 };
 
 /**
@@ -25613,6 +25665,12 @@ export type NodeInfoResponse = {
      */
     compute_cidr?: string | null;
     created_at: string;
+    /**
+     * Managed services and cluster members on this node (F-node-2).
+     * Draining does not move them: a node with any cannot be removed. `None`
+     * for the control plane, or when they could not be read.
+     */
+    hosted_services?: Array<HostedServiceResponse> | null;
     id: number;
     labels: unknown;
     last_heartbeat?: string | null;
@@ -26276,6 +26334,22 @@ export type ObservabilityRetentionSettings = {
      * Retain proxy request logs for this many days.
      */
     proxy_logs_days?: number;
+};
+
+/**
+ * When, in the reporting agent process's own order, an overlay address
+ * was observed: two stamps of one agent process (`boot`) are ordered by
+ * `seq`, and a stamp from another process counts as the newer one.
+ */
+export type ObservationStamp = {
+    /**
+     * The agent process that observed it, chosen at random when it starts.
+     */
+    boot: string;
+    /**
+     * The observation's place among that process's observations.
+     */
+    seq: number;
 };
 
 /**
@@ -32743,6 +32817,13 @@ export type RemoveNodeResponse = {
      * nodes they still target.
      */
     placements_updated?: Array<NodePlacementReference>;
+    /**
+     * Cluster members of managed services that ran on the node, retired with
+     * it when it was removed as gone (`force=true` on an unreachable node,
+     * F-node-8): dropped from their cluster's monitor and deleted. Add a
+     * member on another node to restore each cluster's redundancy.
+     */
+    retired_members?: Array<string>;
 };
 
 export type RenameApplicationRequest = {
@@ -34268,7 +34349,7 @@ export type S3ConnectionTestResponse = {
     ok: boolean;
     /**
      * With `service_id`: the endpoint that service's backups use, which is
-     * the managed store's internal name when it runs on another host.
+     * the managed store's internal name unless both run on the control plane.
      */
     service_endpoint?: string | null;
 };
@@ -39817,6 +39898,37 @@ export type SuspectCommitsView = {
      * Why there are no commits, when there are none.
      */
     reason?: string | null;
+};
+
+/**
+ * Where a switchover stands, as the console and the API show it.
+ */
+export type SwitchoverPhase = 'preflight' | 'fence' | 'catch_up' | 'promote' | 'waiting_for_promotion' | 'completed' | 'refused' | 'failed' | 'abandoned' | 'abandoned_read_only' | 'stalled';
+
+/**
+ * The last switchover of a cluster.
+ */
+export type SwitchoverStatus = {
+    /**
+     * What happened, in a sentence the operator can act on.
+     */
+    detail: string;
+    /**
+     * The WAL position (`pg_lsn`) every write the old primary acknowledged
+     * ends at or below; the target had flushed it before the promotion.
+     */
+    fence_lsn?: string | null;
+    phase: SwitchoverPhase;
+    /**
+     * The primary it replaces, once the preflight found it.
+     */
+    previous_primary?: string | null;
+    started_at: string;
+    /**
+     * The member being promoted.
+     */
+    target: string;
+    updated_at: string;
 };
 
 export type SyncedRepositoryListQuery = {
@@ -63926,21 +64038,23 @@ export type PromoteClusterMemberErrors = {
      */
     404: unknown;
     /**
-     * This process has no local Docker daemon to run the promotion on, or the member's node stayed busy (another operation owned its container) and ran nothing: retry
+     * Switchover refused because the cluster is not in a state that keeps every acknowledged write (nothing changed), or it stopped part way (`detail` says whether the primary is writable), or the member's node stayed busy and ran nothing: retry
      */
     409: unknown;
     /**
-     * pg_autoctl perform promotion failed
+     * Internal error
      */
     500: unknown;
 };
 
 export type PromoteClusterMemberResponses = {
     /**
-     * Promotion initiated
+     * The promotion was requested, not yet confirmed: the old primary is read-only, and `detail` says whether the monitor's answer was lost. Follow the outcome in the cluster health report's `switchover`
      */
-    202: unknown;
+    202: SwitchoverStatus;
 };
+
+export type PromoteClusterMemberResponse = PromoteClusterMemberResponses[keyof PromoteClusterMemberResponses];
 
 export type ExternalServiceMetricsGetRangeData = {
     body?: never;

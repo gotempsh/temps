@@ -479,11 +479,22 @@ async fn admin_drain_node(
     let mut redeployed_environments = HashSet::new();
     let mut failed_redeploys = BoundedReport::default();
     let mut to_retire = Vec::new();
-    let warnings: Vec<String> = affected
+    let mut warnings: Vec<String> = affected
         .iter()
         .flat_map(|dep| dep.drain_warnings())
         .take(MAX_DESCRIBED_UNREMOVED)
         .collect();
+    // F-node-2: draining moves deployment containers, not managed services
+    // or their cluster members; say which ones stay, so the operator moves
+    // them before trying to remove the node.
+    match app_state.node_service.hosted_services(node_id).await {
+        Ok(hosted) => warnings.extend(drain_hosted_warning(&node.name, &hosted)),
+        Err(error) => warn!(
+            node_id,
+            %error,
+            "Could not read the managed services on a draining node"
+        ),
+    }
 
     for batch in affected.chunks(MAX_REDEPLOY_PLAN_BATCH) {
         // Planned again for this batch: the redeploys use these plans, and
@@ -652,9 +663,34 @@ async fn admin_drain_node(
     }))
 }
 
+/// The drain warning for managed services and cluster members on the node,
+/// which the drain leaves where they are (F-node-2).
+fn drain_hosted_warning(
+    node_name: &str,
+    hosted: &[temps_nodes::services::hosted_services::NodeHostedService],
+) -> Option<String> {
+    temps_nodes::services::hosted_services::hosted_services_blocker(node_name, hosted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_drain_warns_about_the_members_it_does_not_move() {
+        assert_eq!(drain_hosted_warning("w2", &[]), None);
+        let member = temps_nodes::services::hosted_services::NodeHostedService {
+            node_id: 2,
+            service_id: 12,
+            service_name: "orders-db".to_string(),
+            service_type: "postgres".to_string(),
+            member: Some("orders-db-node-2".to_string()),
+            member_role: Some("replica".to_string()),
+        };
+        let warning = drain_hosted_warning("w2", &[member]).expect("a warning");
+        assert!(warning.contains("draining does not move"), "{warning}");
+        assert!(warning.contains("orders-db-node-2"), "{warning}");
+    }
 
     use crate::handlers::deployments::tests::create_test_app_state_for_http;
     use temps_nodes::handlers::wireguard_mesh::admin_test_support::{
