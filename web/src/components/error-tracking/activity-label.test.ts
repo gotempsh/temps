@@ -5,6 +5,7 @@ import { describe, expect, it } from 'bun:test'
 import type { ErrorGroupActivityResponse } from '@/api/client/types.gen'
 import {
   activityActor,
+  activityRuleHref,
   commentPreview,
   describeActivity,
 } from './activity-label'
@@ -204,5 +205,23 @@ describe('commentPreview', () => {
   it('falls back to "comment" when the body is empty', () => {
     expect(commentPreview('  ', 'Ada')).toBe("Ada's comment")
     expect(commentPreview(null, null)).toBe('comment')
+  })
+})
+
+describe('alert rule fires', () => {
+  it('names the rule, links to it, and has no person as actor', () => {
+    const fired = entry({
+      kind: 'alert_fired',
+      actor_name: null,
+      details: { rule_id: 4, rule_name: 'Checkout errors' },
+    })
+    expect(describeActivity(fired)).toBe('Alert rule Checkout errors fired')
+    expect(activityActor(fired)).toBeNull()
+    expect(activityRuleHref(fired, 'shop')).toBe(
+      '/projects/shop/errors/alert-rules/4'
+    )
+    expect(describeActivity(entry({ kind: 'alert_fired', details: {} }))).toBe(
+      'An alert rule fired'
+    )
   })
 })

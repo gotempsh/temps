@@ -80,6 +80,11 @@ export function describeActivity(entry: ErrorGroupActivityResponse): string {
           : `${hours} hour${hours === 1 ? '' : 's'}`
       return `Resolved automatically after ${window} without events`
     }
+    case 'alert_fired': {
+      const rule =
+        details.rule_name ?? (details.rule_id ? `#${details.rule_id}` : '')
+      return rule ? `Alert rule ${rule} fired` : 'An alert rule fired'
+    }
     default:
       return 'changed the group'
   }
@@ -89,11 +94,13 @@ export function describeActivity(entry: ErrorGroupActivityResponse): string {
 export function activityActor(
   entry: ErrorGroupActivityResponse
 ): string | null {
-  // An event, a commit or the auto-resolve setting did it, not a person.
+  // An event, a commit, an alert rule or the auto-resolve setting did it,
+  // not a person.
   if (
     entry.kind === 'regressed' ||
     entry.kind === 'resolved_by_commit' ||
-    entry.kind === 'auto_resolved'
+    entry.kind === 'auto_resolved' ||
+    entry.kind === 'alert_fired'
   )
     return null
   // An ownership rule, not a person, assigned the group.
@@ -110,4 +117,14 @@ export function commentPreview(
   const words = text.length > 40 ? `${text.slice(0, 40).trimEnd()}…` : text
   const quoted = words ? `"${words}"` : 'comment'
   return actor ? `${actor}'s ${quoted}` : quoted
+}
+
+/** The rule page an `alert_fired` entry links to, when the rule is known. */
+export function activityRuleHref(
+  entry: ErrorGroupActivityResponse,
+  projectSlug: string | undefined
+): string | null {
+  const ruleId = entry.details?.rule_id
+  if (entry.kind !== 'alert_fired' || !ruleId || !projectSlug) return null
+  return `/projects/${projectSlug}/errors/alert-rules/${ruleId}`
 }

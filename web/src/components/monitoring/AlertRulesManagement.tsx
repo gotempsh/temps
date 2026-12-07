@@ -43,19 +43,8 @@ import { useMemo, useState } from 'react'
 import { Link, useNavigate } from 'react-router'
 import { toast } from 'sonner'
 import { ruleFilterBadges } from '@/components/error-tracking/alert-rule-actions'
-
-const TRIGGER_TYPES = [
-  { value: 'new_issue', label: 'New issue' },
-  { value: 'regression', label: 'Regression' },
-  { value: 'frequency', label: 'Frequency' },
-  { value: 'new_user', label: 'New user affected' },
-  { value: 'user_count', label: 'User count' },
-  { value: 'status_change', label: 'Status change' },
-] as const
-
-function triggerTypeLabel(type: string): string {
-  return TRIGGER_TYPES.find((t) => t.value === type)?.label ?? type
-}
+import { triggerTypeLabel } from '@/components/error-tracking/alert-rule-fires'
+import { LastFired } from '@/components/error-tracking/LastFired'
 
 function priorityVariant(
   priority: string
@@ -117,7 +106,7 @@ export function AlertRulesManagement({
   // even with a single project, to make that scope explicit.
   const showProjectSelector = !fixedProjectId && (projectList?.length ?? 0) > 0
 
-  const navigateToRule = (suffix: 'new' | `${number}/edit`) => {
+  const navigateToRule = (suffix: 'new' | `${number}` | `${number}/edit`) => {
     if (fixedProjectId) {
       navigate(suffix)
       return
@@ -298,7 +287,7 @@ export function AlertRulesManagement({
             <Card
               key={rule.id}
               className="cursor-pointer hover:border-primary/50 transition-colors"
-              onClick={() => navigateToRule(`${rule.id}/edit`)}
+              onClick={() => navigateToRule(`${rule.id}`)}
             >
               <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
                 <div className="space-y-1 min-w-0 flex-1">
@@ -384,6 +373,10 @@ export function AlertRulesManagement({
                   )}
                 </div>
                 <div className="space-y-1 text-xs text-muted-foreground">
+                  <p>
+                    {rule.last_fired_at ? 'Last fired ' : null}
+                    <LastFired rule={rule} />
+                  </p>
                   <p>Cooldown: {rule.cooldown_minutes} min</p>
                   {renderTriggerConfig(rule)}
                 </div>

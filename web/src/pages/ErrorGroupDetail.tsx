@@ -664,6 +664,7 @@ export function ErrorGroupDetail({ project }: { project: ProjectResponse }) {
         <TabsContent value="activity" className="mt-6">
           <GroupActivity
             projectId={project.id}
+            projectSlug={project.slug}
             groupId={parseInt(errorGroupId!)}
             currentUserId={currentUser?.id}
             canModerate={currentUser?.role === 'admin'}

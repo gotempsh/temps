@@ -106,6 +106,7 @@ import { useAssistantProject } from '@/components/ai/AiAssistantContext'
 import { DeploymentDetails } from '@/pages/DeploymentDetails'
 import { ErrorEventDetail } from './ErrorEventDetail'
 import { ErrorGroupRoute } from './ErrorGroupRoute'
+import { AlertRuleDetail } from './AlertRuleDetail'
 import Observe from './Observe'
 import RequestLogs from './RequestLogs'
 import ProjectAiCrawlers from './ProjectAiCrawlers'
@@ -583,6 +584,15 @@ export function ProjectDetail() {
                       <AlertRuleForm
                         projectId={project.id}
                         projectName={project.name}
+                      />
+                    }
+                  />
+                  <Route
+                    path="errors/alert-rules/:ruleId"
+                    element={
+                      <AlertRuleDetail
+                        projectId={project.id}
+                        projectSlug={project.slug}
                       />
                     }
                   />
@@ -1109,6 +1119,15 @@ export function ProjectDetail() {
                     <AlertRuleForm
                       projectId={project.id}
                       projectName={project.name}
+                    />
+                  }
+                />
+                <Route
+                  path="errors/alert-rules/:ruleId"
+                  element={
+                    <AlertRuleDetail
+                      projectId={project.id}
+                      projectSlug={project.slug}
                     />
                   }
                 />
