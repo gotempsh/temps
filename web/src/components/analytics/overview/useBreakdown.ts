@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { getPropertyBreakdownOptions } from '@/api/client/@tanstack/react-query.gen'
+import {
+  getEventsCountOptions,
+  getPropertyBreakdownOptions,
+} from '@/api/client/@tanstack/react-query.gen'
 import type {
   GetPropertyBreakdownData,
   ProjectResponse,
@@ -62,6 +65,29 @@ export function useBreakdown({
       },
     }),
     enabled: enabled && !!startDate && !!endDate,
+  })
+}
+
+/**
+ * The custom events sent in the range. One key for the Events card and the
+ * page, which asks whether a range without visits still has events.
+ */
+export function useEventsCount({
+  project,
+  startDate,
+  endDate,
+  environment,
+}: OverviewRange) {
+  return useWindowQuery({
+    ...getEventsCountOptions({
+      path: { project_id: project.id },
+      query: {
+        start_date: startDate ? startDate.toISOString() : '',
+        end_date: endDate ? endDate.toISOString() : '',
+        environment_id: environment,
+      },
+    }),
+    enabled: !!startDate && !!endDate,
   })
 }
 

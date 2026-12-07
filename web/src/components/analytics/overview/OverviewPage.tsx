@@ -36,11 +36,33 @@ import {
 } from '@/hooks/useAnalyticsDateRange'
 import { analyticsAlertHref } from '@/lib/alert-analytics'
 import { FILE_DOWNLOAD_EVENT, OUTBOUND_CLICK_EVENT } from '@/lib/auto-events'
-import { comparisonLabel, rangePhrase } from '@/lib/overview-kpis'
+import {
+  comparisonLabel,
+  rangePhrase,
+  zoomResetPatch,
+} from '@/lib/overview-kpis'
 import { queryKeyPrefix } from '@/lib/refresh'
 import { useUrlState } from '@temps-sdk/ds'
 import { useQuery } from '@tanstack/react-query'
-import { BarChart3, BellPlus, Download, MoreHorizontal } from 'lucide-react'
+import {
+  AppWindow,
+  BarChart3,
+  BellPlus,
+  Cpu,
+  Download,
+  ExternalLink,
+  FileQuestion,
+  FileText,
+  Globe,
+  Languages,
+  Link2,
+  Megaphone,
+  Monitor,
+  MoreHorizontal,
+  RotateCcw,
+  Waypoints,
+  Zap,
+} from 'lucide-react'
 import * as React from 'react'
 import { Link, useSearchParams } from 'react-router'
 import {
@@ -60,7 +82,7 @@ import { OperatingSystemsPanel } from './OperatingSystemsPanel'
 import { OverviewTrendCard } from './OverviewTrendCard'
 import { PagesPanel } from './PagesPanel'
 import { ReferrersPanel } from './ReferrersPanel'
-import type { OverviewRange } from './useBreakdown'
+import { useEventsCount, type OverviewRange } from './useBreakdown'
 import { useOverviewKpis } from './useOverviewKpis'
 import { UtmPanel } from './UtmPanel'
 import {
@@ -133,6 +155,16 @@ export function ProjectAnalyticsOverview({
   )
   const comparison = comparisonLabel(dateFilter.quickFilter, startDate, endDate)
   const kpis = useOverviewKpis({ ...range, comparison })
+  // Empty only when the range has neither visits nor custom events: a range
+  // of events alone (a backend sending them) still has cards to show.
+  const events = useEventsCount(range)
+  const empty =
+    kpis.noVisits &&
+    events.isSuccess &&
+    !events.isPlaceholderData &&
+    events.data.length === 0
+  const zoomedFrom = searchParams.get('before_zoom')
+  const resetZoom = () => patch(zoomResetPatch(zoomedFrom), { replace: false })
 
   if (installed === 'not-installed') {
     return (
@@ -170,19 +202,27 @@ export function ProjectAnalyticsOverview({
         dateFilter={dateFilter}
         kpis={kpis}
         comparison={comparison}
-        showChart={!kpis.noVisits}
+        showChart={!empty}
       />
       {installed === 'checking' ? (
         <OverviewGridSkeleton />
-      ) : kpis.noVisits ? (
-        <OverviewEmptyRange
-          filter={dateFilter.quickFilter}
-          onShowWeek={() =>
-            updateDateFilter({ quickFilter: '7days', dateRange: undefined })
-          }
-        />
       ) : (
-        <OverviewGrid {...range} />
+        <>
+          {empty && (
+            <OverviewEmptyRange
+              filter={dateFilter.quickFilter}
+              onShowWeek={() =>
+                updateDateFilter({ quickFilter: '7days', dateRange: undefined })
+              }
+              onResetZoom={zoomedFrom !== null ? resetZoom : undefined}
+            />
+          )}
+          {/* Hidden, not unmounted: the cards keep their tab and drill-in
+              while a range comes up empty and the next one fills them. */}
+          <div hidden={empty}>
+            <OverviewGrid {...range} />
+          </div>
+        </>
       )}
     </div>
   )
@@ -274,9 +314,12 @@ function OverviewToolbar({
 export function OverviewEmptyRange({
   filter,
   onShowWeek,
+  onResetZoom,
 }: {
   filter: QuickFilter
   onShowWeek: () => void
+  /** Set when the range is a chart zoom: the way back to its preset. */
+  onResetZoom?: () => void
 }) {
   // A week is the next step up from the short presets; from a week, a
   // custom range or a month, the date picker is the way on.
@@ -289,7 +332,12 @@ export function OverviewEmptyRange({
         title={`No visits ${rangePhrase(filter)}`}
         description="Try a longer range."
         action={
-          offerWeek ? (
+          onResetZoom ? (
+            <Button variant="outline" size="sm" onClick={onResetZoom}>
+              <RotateCcw className="size-3.5" aria-hidden="true" />
+              Reset zoom
+            </Button>
+          ) : offerWeek ? (
             <Button variant="outline" size="sm" onClick={onShowWeek}>
               Show 7 days
             </Button>
@@ -334,6 +382,7 @@ function OverviewGrid(range: OverviewRange) {
           tabs={[
             {
               value: 'pages',
+              icon: FileText,
               label: 'Pages',
               viewAll: {
                 href: buildAnalyticsPagesUrl(slug, searchParams),
@@ -349,6 +398,7 @@ function OverviewGrid(range: OverviewRange) {
           tabs={[
             {
               value: 'channels',
+              icon: Waypoints,
               label: 'Channels',
               viewAll: {
                 href: dimension('channels'),
@@ -358,6 +408,7 @@ function OverviewGrid(range: OverviewRange) {
             },
             {
               value: 'referrers',
+              icon: Link2,
               label: 'Referrers',
               viewAll: {
                 href: dimension('referrers'),
@@ -367,6 +418,7 @@ function OverviewGrid(range: OverviewRange) {
             },
             {
               value: 'utm',
+              icon: Megaphone,
               label: 'UTM',
               viewAll: {
                 href: dimension('utm_source'),
@@ -382,6 +434,7 @@ function OverviewGrid(range: OverviewRange) {
           tabs={[
             {
               value: 'countries',
+              icon: Globe,
               label: 'Countries',
               viewAll: {
                 href: dimension('countries'),
@@ -391,6 +444,7 @@ function OverviewGrid(range: OverviewRange) {
             },
             {
               value: 'languages',
+              icon: Languages,
               label: 'Languages',
               viewAll: {
                 href: dimension('languages'),
@@ -406,6 +460,7 @@ function OverviewGrid(range: OverviewRange) {
           tabs={[
             {
               value: 'devices',
+              icon: Monitor,
               label: 'Devices',
               viewAll: {
                 href: dimension('devices'),
@@ -415,6 +470,7 @@ function OverviewGrid(range: OverviewRange) {
             },
             {
               value: 'browsers',
+              icon: AppWindow,
               label: 'Browsers',
               viewAll: {
                 href: dimension('browsers'),
@@ -424,6 +480,7 @@ function OverviewGrid(range: OverviewRange) {
             },
             {
               value: 'os',
+              icon: Cpu,
               label: 'OS',
               viewAll: {
                 href: dimension('operating_systems'),
@@ -441,12 +498,14 @@ function OverviewGrid(range: OverviewRange) {
           tabs={[
             {
               value: 'events',
+              icon: Zap,
               label: 'Events',
               viewAll: { href: dimension('events'), label: 'View all events' },
               content: <EventsPanel {...range} />,
             },
             {
               value: 'outbound',
+              icon: ExternalLink,
               label: 'Links',
               measure: 'Clicks',
               viewAll: {
@@ -461,6 +520,7 @@ function OverviewGrid(range: OverviewRange) {
             },
             {
               value: 'downloads',
+              icon: Download,
               label: 'Files',
               measure: 'Downloads',
               viewAll: {
@@ -475,6 +535,7 @@ function OverviewGrid(range: OverviewRange) {
             },
             {
               value: 'not-found',
+              icon: FileQuestion,
               label: '404s',
               measure: 'Hits',
               content: <NotFoundPanel {...range} />,

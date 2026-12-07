@@ -10,6 +10,7 @@ import {
   screen,
   waitFor,
 } from '@testing-library/react'
+import { Link2, Waypoints } from 'lucide-react'
 import { MemoryRouter, useSearchParams } from 'react-router'
 import type { ProjectResponse } from '@/api/client/types.gen'
 import { installBrowserWindow } from '@/test/dom'
@@ -43,6 +44,7 @@ function SourcesCard() {
         {
           value: 'channels',
           label: 'Channels',
+          icon: Waypoints,
           viewAll: {
             href: buildAnalyticsDimensionUrl('demo', 'channels', searchParams),
             label: 'View all channels',
@@ -52,6 +54,7 @@ function SourcesCard() {
         {
           value: 'referrers',
           label: 'Referrers',
+          icon: Link2,
           measure: 'Referred',
           viewAll: {
             href: buildAnalyticsDimensionUrl('demo', 'referrers', searchParams),
@@ -148,9 +151,10 @@ test('five rows from ten items', async () => {
 
 test('an empty range is one line, not an empty-state card', async () => {
   mockApi({ [BREAKDOWN]: () => jsonResponse({ items: [] }) })
-  const view = renderCard()
+  renderCard()
   await screen.findByText('No channels in this range.')
-  expect(view.container.querySelector('svg.lucide')).toBeNull()
+  // The tabs carry icons; the panel has no empty-state illustration.
+  expect(screen.getByRole('tabpanel').querySelector('svg.lucide')).toBeNull()
 })
 
 test('Retry asks again in place', async () => {

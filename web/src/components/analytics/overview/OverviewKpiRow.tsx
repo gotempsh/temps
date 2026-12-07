@@ -155,7 +155,8 @@ export function OverviewKpiRow({
     refs.current[metric]?.focus()
   }
 
-  const cell = 'flex min-w-0 flex-col justify-start bg-card p-3 text-left @lg:p-4'
+  const cell =
+    'flex min-w-0 flex-col justify-start bg-card p-3 text-left @lg:p-4'
   const odd = tiles.length % 2 === 1
 
   return (

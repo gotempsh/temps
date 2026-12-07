@@ -35,14 +35,14 @@ function goal(
   } as AnalyticsGoalStats
 }
 
-function renderCard() {
+function renderCard(search = '?filter=7days') {
   return render(
     <QueryClientProvider
       client={
         new QueryClient({ defaultOptions: { queries: { retry: false } } })
       }
     >
-      <MemoryRouter initialEntries={['/projects/demo/analytics?filter=7days']}>
+      <MemoryRouter initialEntries={[`/projects/demo/analytics${search}`]}>
         <ConversionsSummaryCard
           project={{ id: 7, slug: 'demo' } as ProjectResponse}
           startDate={new Date('2026-11-01T00:00:00Z')}
@@ -98,6 +98,18 @@ test('View all opens the conversions page in the same range', async () => {
   const link = await screen.findByRole('link', { name: 'View all conversions' })
   expect(link.getAttribute('href')).toBe(
     '/projects/demo/analytics/conversions?filter=7days'
+  )
+})
+
+test('a bare overview URL opens conversions on the overview default, not its own', async () => {
+  mockApi({
+    [STATS]: () =>
+      jsonResponse({ visitors: 10, goals: [goal(1, 'signup', 2)] }),
+  })
+  renderCard('')
+  const link = await screen.findByRole('link', { name: 'View all conversions' })
+  expect(link.getAttribute('href')).toBe(
+    '/projects/demo/analytics/conversions?filter=24hours'
   )
 })
 

@@ -86,6 +86,7 @@ export function ConversionsSummaryCard({
         {
           value: 'conversions',
           label: 'Conversions',
+          icon: Target,
           viewAll: {
             href: withAnalyticsRange(href, searchParams),
             label: 'View all conversions',

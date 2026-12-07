@@ -44,7 +44,14 @@ function counts(visitors: number) {
 function mockPage({
   hasEvents = true,
   visitors = 120,
-}: { hasEvents?: boolean; visitors?: number } = {}) {
+  events = [],
+}: {
+  hasEvents?: boolean
+  /** A number, or a getter for a range that changes between requests. */
+  visitors?: number | (() => number)
+  events?: { event_name: string; count: number; percentage: number }[]
+} = {}) {
+  const current = () => (typeof visitors === 'number' ? visitors : visitors())
   return mockApi({
     'GET /projects/17/has-events': () =>
       jsonResponse({ has_events: hasEvents }),
@@ -55,16 +62,16 @@ function mockPage({
           start: '2026-11-08T00:00:00Z',
           end: '2026-11-09T00:00:00Z',
         },
-        current: counts(visitors),
-        previous: counts(visitors),
+        current: counts(current()),
+        previous: counts(current()),
         returning_visitors: 0,
       }),
     'GET /projects/17/analytics/goals/stats': () =>
-      jsonResponse({ visitors, goals: [] }),
+      jsonResponse({ visitors: current(), goals: [] }),
     'GET /projects/17/hourly-visits': () => jsonResponse([]),
     'GET /projects/17/events/properties/breakdown': () =>
       jsonResponse({ items: [] }),
-    'GET /projects/17/events': () => jsonResponse([]),
+    'GET /projects/17/events': () => jsonResponse(events),
   })
 }
 
@@ -151,6 +158,60 @@ test('a range with no visits is one surface with a longer range to try', async (
   expect(view.queryByRole('region', { name: 'Top pages' })).toBeNull()
   fireEvent.click(view.getByRole('button', { name: 'Show 7 days' }))
   await waitFor(() => expect(location()).toContain('filter=7days'))
+})
+
+test('a range with custom events but no visits still shows the cards', async () => {
+  mockPage({
+    visitors: 0,
+    events: [{ event_name: 'job_finished', count: 12, percentage: 100 }],
+  })
+  const { view } = renderPage()
+  expect(await view.findByText('job_finished')).toBeTruthy()
+  expect(view.getByRole('region', { name: 'Events' })).toBeTruthy()
+  expect(view.queryByText('No visits in the last 24 hours')).toBeNull()
+})
+
+test('an empty zoom offers Reset zoom back to the preset it replaced', async () => {
+  mockPage({ visitors: 0 })
+  const { view, location } = renderPage(
+    '/projects/demo/analytics?filter=custom&from=2026-11-09T10%3A00%3A00.000Z&to=2026-11-09T11%3A00%3A00.000Z&before_zoom=6hours'
+  )
+  // The empty state, not the chart caption the page shows while loading.
+  const empty = await view.findByText(/^No visits/)
+  expect(view.queryByRole('tabpanel')).toBeNull()
+  const surface = within(empty.closest('.rounded-lg') as HTMLElement)
+  fireEvent.click(surface.getByRole('button', { name: 'Reset zoom' }))
+  await waitFor(() => expect(location()).toContain('filter=6hours'))
+  expect(location()).not.toContain('before_zoom')
+  expect(location()).not.toContain('from=')
+})
+
+test('the cards keep their tab through an empty range', async () => {
+  let visitors = 120
+  mockPage({ visitors: () => visitors })
+  const { view } = renderPage()
+  const sources = within(await view.findByRole('region', { name: 'Sources' }))
+  const referrers = sources.getByRole('tab', { name: /Referrers/ })
+  fireEvent.mouseDown(referrers, { button: 0, ctrlKey: false })
+  fireEvent.click(referrers)
+  await waitFor(() =>
+    expect(referrers.getAttribute('aria-selected')).toBe('true')
+  )
+
+  visitors = 0
+  fireEvent.click(header(view).getByRole('button', { name: 'Refresh' }))
+  await view.findByText('No visits in the last 24 hours')
+
+  visitors = 120
+  fireEvent.click(header(view).getByRole('button', { name: 'Refresh' }))
+  await waitFor(() =>
+    expect(view.queryByText('No visits in the last 24 hours')).toBeNull()
+  )
+  expect(
+    within(view.getByRole('region', { name: 'Sources' }))
+      .getByRole('tab', { name: /Referrers/ })
+      .getAttribute('aria-selected')
+  ).toBe('true')
 })
 
 test('one summary request, no unique counts, and all six cards', async () => {

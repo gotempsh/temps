@@ -240,3 +240,16 @@ export function presetBeforeZoom(value: string | null): QuickFilter {
   )
   return preset?.value ?? '24hours'
 }
+
+/**
+ * The URL change that undoes a chart zoom: back to the preset it replaced,
+ * with the zoom's own parameters cleared.
+ */
+export function zoomResetPatch(beforeZoom: string | null) {
+  return {
+    filter: presetBeforeZoom(beforeZoom),
+    from: undefined,
+    to: undefined,
+    before_zoom: undefined,
+  }
+}

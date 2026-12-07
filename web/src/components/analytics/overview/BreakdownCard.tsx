@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import type { LucideIcon } from 'lucide-react'
 import * as React from 'react'
 import { Link } from 'react-router'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
@@ -12,6 +13,8 @@ export type { ViewAll } from './BreakdownCard-shared'
 export interface BreakdownTab {
   value: string
   label: string
+  /** Leads the tab's label (DESIGN.md: every section tab has one). */
+  icon: LucideIcon
   viewAll?: ViewAll
   /** What this tab's numbers count, when not the card's measure. */
   measure?: string
@@ -56,6 +59,7 @@ export function BreakdownCard({
                 <TabsTrigger
                   key={tab.value}
                   value={tab.value}
+                  icon={tab.icon}
                   className="min-h-11 py-2"
                 >
                   {tab.label}

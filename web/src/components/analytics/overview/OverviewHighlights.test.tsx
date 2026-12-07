@@ -3,7 +3,7 @@
 
 import { afterEach, expect, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
 import type {
   EventTimeline,
@@ -103,15 +103,17 @@ function renderLine({
   filter = '24hours',
   data = summary(138, 100),
   summaryPending = false,
+  hourly = [],
+  breakdown = () => jsonResponse({ items: [] }),
 }: {
   filter?: QuickFilter
   data?: OverviewSummaryResponse
   summaryPending?: boolean
+  /** `null`: the chart's request has not answered. */
+  hourly?: EventTimeline[] | null
+  breakdown?: () => Response | Promise<Response>
 } = {}) {
-  mockApi({
-    'GET /projects/7/events/properties/breakdown': () =>
-      jsonResponse({ items: [] }),
-  })
+  mockApi({ 'GET /projects/7/events/properties/breakdown': breakdown })
   return render(
     <QueryClientProvider
       client={
@@ -131,7 +133,7 @@ function renderLine({
             comparison={comparison}
             summary={data}
             summaryPending={summaryPending}
-            hourly={[]}
+            hourly={hourly ?? undefined}
             hourlyPending={false}
             metric="visitors"
           />
@@ -168,6 +170,28 @@ test('"Ask AI" waits while the numbers are still the previous window\'s', async 
   expect(ask.hasAttribute('disabled')).toBe(true)
   cleanup()
   renderLine()
-  const ready = await screen.findByRole('button', { name: 'Ask AI' })
-  expect(ready.hasAttribute('disabled')).toBe(false)
+  await waitFor(() =>
+    expect(
+      screen.getByRole('button', { name: 'Ask AI' }).hasAttribute('disabled')
+    ).toBe(false)
+  )
+})
+
+test('"Ask AI" waits for the hourly chart', async () => {
+  renderLine({ hourly: null })
+  await screen.findByText('Visitors are up 38% on the previous 24 hours.')
+  // Let the breakdowns answer: only the chart is missing.
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  expect(
+    screen.getByRole('button', { name: 'Ask AI' }).hasAttribute('disabled')
+  ).toBe(true)
+})
+
+test('"Ask AI" waits for the channels and countries', async () => {
+  renderLine({ breakdown: () => new Promise<Response>(() => {}) })
+  await screen.findByText('Visitors are up 38% on the previous 24 hours.')
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  expect(
+    screen.getByRole('button', { name: 'Ask AI' }).hasAttribute('disabled')
+  ).toBe(true)
 })

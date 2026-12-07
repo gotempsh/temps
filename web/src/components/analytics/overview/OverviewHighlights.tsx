@@ -133,12 +133,17 @@ export function OverviewHighlights({
     [summary, comparison, hourly, metric, rangeHours, channels, countries]
   )
 
-  // While a moved window loads, some numbers are still the previous
-  // window's; the AI must not get a mix of two windows under one label.
+  // The AI gets every number of this range or none: not a part still
+  // loading (or failed), and not a part that is still the previous window's
+  // while a moved one loads.
   const pending =
+    summary === undefined ||
     summaryPending ||
+    hourly === undefined ||
     hourlyPending ||
+    !channelsQuery.isSuccess ||
     channelsQuery.isPlaceholderData ||
+    !countriesQuery.isSuccess ||
     countriesQuery.isPlaceholderData
   const aiContext = pending
     ? undefined

@@ -1,13 +1,11 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { getEventsCountOptions } from '@/api/client/@tanstack/react-query.gen'
-import { useWindowQuery } from '@/hooks/useWindowQuery'
 import { Zap } from 'lucide-react'
 import * as React from 'react'
 import { useSearchParams } from 'react-router'
 import { BreakdownList } from './BreakdownList'
-import type { OverviewRange } from './useBreakdown'
+import { useEventsCount, type OverviewRange } from './useBreakdown'
 import { buildAnalyticsEventUrl } from './viewAllUrl'
 
 /** The custom events sent most; each row opens the event's page. */
@@ -18,17 +16,7 @@ export function EventsPanel({
   environment,
 }: OverviewRange) {
   const [searchParams] = useSearchParams()
-  const query = useWindowQuery({
-    ...getEventsCountOptions({
-      path: { project_id: project.id },
-      query: {
-        start_date: startDate ? startDate.toISOString() : '',
-        end_date: endDate ? endDate.toISOString() : '',
-        environment_id: environment,
-      },
-    }),
-    enabled: !!startDate && !!endDate,
-  })
+  const query = useEventsCount({ project, startDate, endDate, environment })
   const rows = React.useMemo(
     () =>
       [...(query.data ?? [])]

@@ -18,8 +18,8 @@ import {
   metricToAggregation,
   OVERVIEW_METRIC_LABELS,
   parseOverviewMetric,
-  presetBeforeZoom,
   type OverviewMetric,
+  zoomResetPatch,
 } from '@/lib/overview-kpis'
 import { useUrlState } from '@temps-sdk/ds'
 import { useQueryClient } from '@tanstack/react-query'
@@ -29,6 +29,7 @@ import { OverviewHighlights } from './OverviewHighlights'
 import { OverviewKpiRow } from './OverviewKpiRow'
 import type { OverviewRange } from './useBreakdown'
 import type { useOverviewKpis } from './useOverviewKpis'
+import { useZoomSelection } from './useZoomSelection'
 
 const CHART_ID = 'overview-trend-chart'
 const NARROW = '(max-width: 639px)'
@@ -111,7 +112,9 @@ export function OverviewTrendCard({
   // Zoom: a dragged window stays provisional until applied. The preset it
   // replaced rides along in `before_zoom`, in the same navigation, so Reset
   // returns to it after a reload or from a shared link.
-  const [pending, setPending] = React.useState<ChartDateRange | null>(null)
+  const [pending, setPending] = useZoomSelection(
+    [get('filter'), get('from'), get('to')].join('|')
+  )
   const zoomed =
     dateFilter.quickFilter === 'custom' && dateFilter.dateRange !== undefined
   const applyZoom = () => {
@@ -132,15 +135,7 @@ export function OverviewTrendCard({
   }
   const resetZoom = () => {
     setPending(null)
-    patch(
-      {
-        filter: presetBeforeZoom(get('before_zoom')),
-        from: undefined,
-        to: undefined,
-        before_zoom: undefined,
-      },
-      { replace: false }
-    )
+    patch(zoomResetPatch(get('before_zoom')), { replace: false })
   }
 
   const points = React.useMemo(

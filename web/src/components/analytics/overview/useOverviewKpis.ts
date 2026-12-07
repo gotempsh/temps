@@ -9,6 +9,7 @@ import type {
   AnalyticsGoalStats,
   AnalyticsGoalStatsResponse,
 } from '@/api/client/types.gen'
+import { useSearchParams } from 'react-router'
 import { useWindowQuery } from '@/hooks/useWindowQuery'
 import { conversionsHref } from '@/lib/analytics-links'
 import { formatRevenue } from '@/lib/conversions'
@@ -22,6 +23,7 @@ import {
   type OverviewMetric,
 } from '@/lib/overview-kpis'
 import type { OverviewRange } from './useBreakdown'
+import { withAnalyticsRange } from './viewAllUrl'
 
 export type KpiId =
   OverviewMetric | 'bounce_rate' | 'conversion_rate' | 'revenue'
@@ -130,6 +132,7 @@ export function topRevenueGoal(
  */
 export function useOverviewKpis(range: OverviewRange & { comparison: string }) {
   const { project, startDate, endDate, environment, comparison } = range
+  const [searchParams] = useSearchParams()
   const enabled = !!startDate && !!endDate
   const summary = useWindowQuery({
     ...getAnalyticsOverviewSummaryOptions({
@@ -197,12 +200,17 @@ export function useOverviewKpis(range: OverviewRange & { comparison: string }) {
   }
 
   // A change only from two windows that both loaded for this range: while a
-  // moved window loads, one of them still shows the range before it.
+  // moved window loads, one of them still shows the range before it, and a
+  // previous window still loading (or failed) is unknown, not zero.
   const goalsSettled =
-    !goals.isPlaceholderData && !previousGoals.isPlaceholderData
+    goals.isSuccess &&
+    previousGoals.isSuccess &&
+    !goals.isPlaceholderData &&
+    !previousGoals.isPlaceholderData
   tiles.push(
     conversionTile(
       project.slug,
+      searchParams,
       goals.data,
       previousGoals.data,
       goalsSettled,
@@ -238,6 +246,7 @@ export function useOverviewKpis(range: OverviewRange & { comparison: string }) {
 
 function conversionTile(
   slug: string,
+  searchParams: URLSearchParams,
   goals: AnalyticsGoalStatsResponse | undefined,
   previousGoals: AnalyticsGoalStatsResponse | undefined,
   settled: boolean,
@@ -276,7 +285,12 @@ function conversionTile(
   return {
     ...tile,
     hint: goal.name,
-    link: { text: 'View', href, label: `View conversions of ${goal.name}` },
+    link: {
+      text: 'View',
+      // The conversions page defaults to 30 days: open it on this range.
+      href: withAnalyticsRange(href, searchParams),
+      label: `View conversions of ${goal.name}`,
+    },
   }
 }
 
