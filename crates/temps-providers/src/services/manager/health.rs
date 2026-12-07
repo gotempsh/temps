@@ -1086,6 +1086,7 @@ impl ExternalServiceManager {
         };
 
         let mut primary_app_access = None;
+        let access_probe = self.switchovers.access_probe_begins(service.id);
         if let Some((primary_host, primary_port)) = trusted_primary_endpoint {
             let app_creds = self
                 .get_service_parameters(service.id)
@@ -1155,6 +1156,7 @@ impl ExternalServiceManager {
             service.id,
             primary_member_name.as_deref(),
             primary_app_access,
+            access_probe,
         );
 
         // Stable-order output: by candidate_priority desc, then nodename

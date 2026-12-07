@@ -145,12 +145,24 @@ struct ClusterSwitchoverState {
     /// refusal is reported with, never inferred from the last switchover's
     /// status, which outlives its fence.
     switchover_fences: BTreeMap<String, SwitchoverFence>,
+    /// How many switchover fence records were written: each record keeps
+    /// its number, so a health check's reading can tell a record written
+    /// after its app login began ([`AccessProbe`]).
+    fence_records: u64,
 }
+
+/// When a health check's app login to the primary began, in switchover
+/// fence records written ([`SwitchoverRegistry::access_probe_begins`]): a
+/// writable reading clears only a record written before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccessProbe(u64);
 
 /// A fence a switchover put on a member and has not lifted.
 #[derive(Debug, Clone)]
 struct SwitchoverFence {
     switchover: u64,
+    /// Its number among the cluster's fence records.
+    recorded: u64,
     target: String,
     since: DateTime<Utc>,
     state: SwitchoverFenceState,
@@ -395,10 +407,13 @@ impl SwitchoverRegistry {
         state: SwitchoverFenceState,
     ) {
         self.with(service_id, |state_of| {
+            state_of.fence_records += 1;
+            let recorded = state_of.fence_records;
             state_of.switchover_fences.insert(
                 member.to_string(),
                 SwitchoverFence {
                     switchover,
+                    recorded,
                     target: target.to_string(),
                     since,
                     state,
@@ -429,6 +444,12 @@ impl SwitchoverRegistry {
         })
     }
 
+    /// Taken just before the health check's app login to the primary, and
+    /// passed to [`Self::note_primary_access`] with what it found.
+    pub fn access_probe_begins(&self, service_id: i32) -> AccessProbe {
+        self.with(service_id, |state| AccessProbe(state.fence_records))
+    }
+
     /// Record what the health check's app login to `primary` found
     /// (`access`, `None` when it said nothing either way), and, while it
     /// refuses the app's writes, since when and why (F-ha-23): when Temps
@@ -436,12 +457,15 @@ impl SwitchoverRegistry {
     /// write guard fenced it while it was being demoted, or a switchover
     /// did and has not lifted it), otherwise when the health check first
     /// saw it refusing. A writable primary carries no fence, so it clears
-    /// both what was seen and any switchover fence recorded for it.
+    /// both what was seen and any switchover fence recorded for it before
+    /// the login began (`probe`): a switchover may fence it while the check
+    /// is still running, and that reading is then out of date.
     pub fn note_primary_access(
         &self,
         service_id: i32,
         primary: Option<&str>,
         access: Option<PrimaryAppAccess>,
+        probe: AccessProbe,
     ) -> Option<PrimaryRefusal> {
         self.with(service_id, |state| {
             let primary = match (primary, access) {
@@ -451,7 +475,13 @@ impl SwitchoverRegistry {
                 // Nothing learned: keep what was seen.
                 (Some(_), None) => return None,
                 (Some(primary), Some(PrimaryAppAccess::Writable)) => {
-                    state.switchover_fences.remove(primary);
+                    if state
+                        .switchover_fences
+                        .get(primary)
+                        .is_some_and(|fence| fence.recorded <= probe.0)
+                    {
+                        state.switchover_fences.remove(primary);
+                    }
                     state.refusing = None;
                     return None;
                 }
@@ -1867,27 +1897,55 @@ mod tests {
     async fn a_refusing_primary_is_reported_with_since_when_and_why() {
         let registry = SwitchoverRegistry::default();
         let first = registry
-            .note_primary_access(7, Some("pg-1"), Some(PrimaryAppAccess::Rejected))
+            .note_primary_access(
+                7,
+                Some("pg-1"),
+                Some(PrimaryAppAccess::Rejected),
+                registry.access_probe_begins(7),
+            )
             .expect("refusing");
         assert_eq!(first.cause, None);
         let again = registry
-            .note_primary_access(7, Some("pg-1"), Some(PrimaryAppAccess::ReadOnly))
+            .note_primary_access(
+                7,
+                Some("pg-1"),
+                Some(PrimaryAppAccess::ReadOnly),
+                registry.access_probe_begins(7),
+            )
             .expect("still refusing");
         assert_eq!(again.since, first.since, "the first time is kept");
-        assert_eq!(registry.note_primary_access(7, Some("pg-1"), None), None);
+        assert_eq!(
+            registry.note_primary_access(7, Some("pg-1"), None, registry.access_probe_begins(7)),
+            None
+        );
         assert_eq!(
             registry
-                .note_primary_access(7, Some("pg-1"), Some(PrimaryAppAccess::Rejected))
+                .note_primary_access(
+                    7,
+                    Some("pg-1"),
+                    Some(PrimaryAppAccess::Rejected),
+                    registry.access_probe_begins(7)
+                )
                 .map(|r| r.since),
             Some(first.since),
             "a check that learned nothing forgets nothing"
         );
         assert_eq!(
-            registry.note_primary_access(7, Some("pg-1"), Some(PrimaryAppAccess::Writable)),
+            registry.note_primary_access(
+                7,
+                Some("pg-1"),
+                Some(PrimaryAppAccess::Writable),
+                registry.access_probe_begins(7)
+            ),
             None
         );
         let later = registry
-            .note_primary_access(7, Some("pg-1"), Some(PrimaryAppAccess::Rejected))
+            .note_primary_access(
+                7,
+                Some("pg-1"),
+                Some(PrimaryAppAccess::Rejected),
+                registry.access_probe_begins(7),
+            )
             .expect("refusing again");
         assert!(later.since >= first.since);
 
@@ -1904,7 +1962,12 @@ mod tests {
             SwitchoverFenceState::Completed,
         );
         let refusal = registry
-            .note_primary_access(8, Some("pg-1"), Some(PrimaryAppAccess::Rejected))
+            .note_primary_access(
+                8,
+                Some("pg-1"),
+                Some(PrimaryAppAccess::Rejected),
+                registry.access_probe_begins(8),
+            )
             .expect("refusing");
         assert_eq!(refusal.since, started_at);
         let cause = refusal.cause.expect("a cause");
@@ -1916,7 +1979,12 @@ mod tests {
         // A member the write guard fenced.
         registry.fenced(9, "pg-3", "being demoted".to_string());
         let cause = registry
-            .note_primary_access(9, Some("pg-3"), Some(PrimaryAppAccess::Rejected))
+            .note_primary_access(
+                9,
+                Some("pg-3"),
+                Some(PrimaryAppAccess::Rejected),
+                registry.access_probe_begins(9),
+            )
             .and_then(|r| r.cause)
             .expect("a cause");
         assert!(cause.contains("write guard fenced it") && cause.contains("being demoted"));
@@ -1931,7 +1999,12 @@ mod tests {
         let registry = SwitchoverRegistry::default();
         let refusal_cause = |member: &str| {
             registry
-                .note_primary_access(8, Some(member), Some(PrimaryAppAccess::ReadOnly))
+                .note_primary_access(
+                    8,
+                    Some(member),
+                    Some(PrimaryAppAccess::ReadOnly),
+                    registry.access_probe_begins(8),
+                )
                 .expect("refusing")
                 .cause
         };
@@ -1972,11 +2045,21 @@ mod tests {
         let cause = refusal_cause("pg-1").expect("a cause");
         assert!(cause.contains("abandoned"), "{cause}");
         assert_eq!(
-            registry.note_primary_access(8, Some("pg-1"), Some(PrimaryAppAccess::Writable)),
+            registry.note_primary_access(
+                8,
+                Some("pg-1"),
+                Some(PrimaryAppAccess::Writable),
+                registry.access_probe_begins(8)
+            ),
             None
         );
         let after_writable = registry
-            .note_primary_access(8, Some("pg-1"), Some(PrimaryAppAccess::ReadOnly))
+            .note_primary_access(
+                8,
+                Some("pg-1"),
+                Some(PrimaryAppAccess::ReadOnly),
+                registry.access_probe_begins(8),
+            )
             .expect("refusing");
         assert_eq!(after_writable.cause, None);
         assert!(after_writable.since > since, "dated from the new refusal");
@@ -2001,6 +2084,67 @@ mod tests {
         // A switchover that promotes the member lifted its fence first.
         registry.forget_switchover_fence(8, "pg-1");
         assert_eq!(refusal_cause("pg-1"), None);
+    }
+
+    /// A health check's writable reading of a primary that a switchover
+    /// fenced while the check was still running (between its app login and
+    /// its report) is out of date: it leaves that fence's record, and the
+    /// refusal the next check sees keeps the switchover as its cause and
+    /// time. A reading begun after the record clears it.
+    #[tokio::test]
+    async fn a_writable_reading_from_before_a_switchover_fenced_the_primary_keeps_its_record() {
+        let registry = SwitchoverRegistry::default();
+        let switchover = registry.begin(8, "pg-2").await.expect("begun");
+        let since = registry.switchover(8).expect("status").started_at;
+
+        let probe = registry.access_probe_begins(8);
+        registry.switchover_fence_kept(
+            8,
+            switchover,
+            "pg-1",
+            "pg-2",
+            since,
+            SwitchoverFenceState::Promoting,
+        );
+        assert_eq!(
+            registry.note_primary_access(8, Some("pg-1"), Some(PrimaryAppAccess::Writable), probe),
+            None
+        );
+        let refusal = registry
+            .note_primary_access(
+                8,
+                Some("pg-1"),
+                Some(PrimaryAppAccess::Rejected),
+                registry.access_probe_begins(8),
+            )
+            .expect("refusing");
+        assert_eq!(refusal.since, since, "{refusal:?}");
+        let cause = refusal
+            .cause
+            .expect("the switchover's fence is still the cause");
+        assert!(cause.contains("switchover to 'pg-2'"), "{cause}");
+
+        assert_eq!(
+            registry.note_primary_access(
+                8,
+                Some("pg-1"),
+                Some(PrimaryAppAccess::Writable),
+                registry.access_probe_begins(8),
+            ),
+            None
+        );
+        let later = registry
+            .note_primary_access(
+                8,
+                Some("pg-1"),
+                Some(PrimaryAppAccess::ReadOnly),
+                registry.access_probe_begins(8),
+            )
+            .expect("refusing");
+        assert_eq!(
+            later.cause, None,
+            "a reading begun after the record clears it"
+        );
     }
 
     #[test]

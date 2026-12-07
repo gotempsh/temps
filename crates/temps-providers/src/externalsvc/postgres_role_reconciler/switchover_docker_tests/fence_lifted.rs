@@ -634,66 +634,82 @@ async fn a_fenced_standby_promoted_while_the_old_primarys_keeper_is_frozen_takes
             .unwrap_or_else(|e| panic!("pause {n1}: {e}"));
         paused = Some(n1.clone());
 
-        // The reconciler: a guard pass every tick, the monitor read every
-        // second to see when the failover settles.
+        // The reconciler: a guard pass every tick, on the monitor's latest
+        // rows. The test reads the monitor every second on its own, so a
+        // guard pass that waits on the frozen member never delays the read
+        // that dates the promotion.
         let fence = GuardFence { host: &host };
         let memory = std::sync::Mutex::new(GuardMemory::default());
+        let latest = std::sync::Mutex::new(None::<Vec<MonitorNode>>);
+        let sampling_done = AtomicBool::new(false);
+        let started = Instant::now();
+        let n2_port = member_ports[1].to_string();
         // The clock starts no later than the promotion settled: at the
         // start of the last monitor read that still showed it unsettled,
         // not at the first read that shows it settled.
-        let mut promoted_at: Option<Instant> = None;
-        let mut last_pass: Option<Instant> = None;
-        let started = Instant::now();
-        let mut last_unsettled_read = started;
-        let n2_port = member_ports[1].to_string();
-        loop {
-            let read_at = Instant::now();
-            let nodes = host.monitor_nodes().await.expect("read the monitor");
-            let seen = nodes
-                .iter()
-                .map(|n| format!("{} {} -> {}", n.nodename, n.reported_state, n.goal_state))
-                .collect::<Vec<_>>()
-                .join(", ");
-            eprintln!("{:>4}s: {seen}", started.elapsed().as_secs());
-            let settled = nodes.iter().any(|n| {
-                n.nodename == n2
-                    && n.reported_state == n.goal_state
-                    && matches!(n.reported_state.as_str(), "wait_primary" | "primary")
-            });
-            if promoted_at.is_none() {
+        let sampler = async {
+            let mut last_unsettled_read = started;
+            let promoted_at = loop {
+                let read_at = Instant::now();
+                let nodes = host.monitor_nodes().await.expect("read the monitor");
+                let seen = nodes
+                    .iter()
+                    .map(|n| format!("{} {} -> {}", n.nodename, n.reported_state, n.goal_state))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                eprintln!("{:>4}s: {seen}", started.elapsed().as_secs());
+                let settled = nodes.iter().any(|n| {
+                    n.nodename == n2
+                        && n.reported_state == n.goal_state
+                        && matches!(n.reported_state.as_str(), "wait_primary" | "primary")
+                });
+                *latest.lock().expect("latest rows") = Some(nodes);
                 if settled {
                     eprintln!(
                         "the monitor promoted {n2} at most {:?} ago: {seen}",
                         last_unsettled_read.elapsed()
                     );
-                    promoted_at = Some(last_unsettled_read);
-                } else {
-                    last_unsettled_read = read_at;
+                    break last_unsettled_read;
                 }
+                last_unsettled_read = read_at;
+                assert!(
+                    started.elapsed() < Duration::from_secs(300),
+                    "the monitor never promoted {n2} within 300s; it shows {seen}"
+                );
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            };
+            // Keep feeding the guard fresh rows while the writes come back.
+            while promoted_at.elapsed() <= WRITES_BACK_WITHIN + Duration::from_secs(5) {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let nodes = host.monitor_nodes().await.expect("read the monitor");
+                *latest.lock().expect("latest rows") = Some(nodes);
             }
-            if last_pass.is_none_or(|at| at.elapsed() >= GUARD_TICK) {
-                last_pass = Some(Instant::now());
+            sampling_done.store(true, Ordering::Relaxed);
+            promoted_at
+        };
+        let guard = async {
+            while !sampling_done.load(Ordering::Relaxed) {
+                let nodes = latest.lock().expect("latest rows").clone();
+                let Some(nodes) = nodes else {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                };
+                let pass_started = Instant::now();
                 let pass = tokio::time::timeout(
                     Duration::from_secs(60),
                     guard_writes(&fence, 7, &nodes, &memory, SwitchoverEpoch::default()),
                 )
                 .await;
                 assert!(pass.is_ok(), "a guard pass did not end within 60s");
-            }
-            if let Some(at) = promoted_at {
-                if at.elapsed() > WRITES_BACK_WITHIN + Duration::from_secs(5) {
-                    break;
+                while pass_started.elapsed() < GUARD_TICK && !sampling_done.load(Ordering::Relaxed)
+                {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
                 }
             }
-            assert!(
-                started.elapsed() < Duration::from_secs(300),
-                "the monitor never promoted {n2} within 300s; it shows {seen}"
-            );
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
+        };
+        let (promoted_at, ()) = tokio::join!(sampler, guard);
         stop.store(true, Ordering::Relaxed);
         let acked = writer.await.expect("the writer ran");
-        let promoted_at = promoted_at.expect("promoted");
         let first_write = acked
             .iter()
             .find(|(at, port)| *at > promoted_at && *port == n2_port)
