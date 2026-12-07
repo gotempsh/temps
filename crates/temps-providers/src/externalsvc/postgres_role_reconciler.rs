@@ -46,6 +46,9 @@ use thiserror::Error;
 use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
+mod write_guard;
+pub use write_guard::{guard_writes, GuardMemory, MemberFence, REFENCE_INTERVAL};
+
 /// Cancellation handle for a running reconciler task.
 ///
 /// A bare `tokio::sync::Notify` is not enough here: `notify_waiters()` only
@@ -119,7 +122,7 @@ const REPLICA_TTL: i32 = 30;
 const VIP_TTL: i32 = 30;
 
 /// One row out of `pgautofailover.node`. We only carry the fields we need.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct MonitorNode {
     pub nodeid: i64,
     pub nodename: String,
@@ -135,6 +138,20 @@ pub struct MonitorNode {
     pub goal_state: String,
     /// The monitor's health check: -1 not checked yet, 0 failing, 1 ok.
     pub health: i32,
+    /// The pg_auto_failover formation the node belongs to (`default`).
+    pub formation: String,
+    /// 0 means the monitor never promotes the node.
+    pub candidate_priority: i32,
+    /// Whether the node counts in the synchronous replication quorum.
+    pub replication_quorum: bool,
+    /// `reportedrepstate`: on a primary, the best `sync_state` among its
+    /// standbys (`sync`, `quorum`, `potential`, `async`), empty without one.
+    pub replication_state: String,
+    /// `reportedlsn` as a byte position: a primary's flush position, a
+    /// standby's receive position. `None` before the node reported one.
+    pub reported_lsn: Option<u64>,
+    /// Seconds since the node last reported to the monitor.
+    pub seconds_since_report: i64,
 }
 
 impl MonitorNode {
@@ -528,11 +545,17 @@ fn lookup_ip(
 
 /// Single reconciliation pass. Public for tests; production callers use
 /// [`run`].
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each is a separate dependency of one pass; a struct would only rename them"
+)]
 pub async fn reconcile_once(
     db: &DatabaseConnection,
     encryption: &temps_core::EncryptionService,
     registry: &DnsRegistry,
     endpoints: &PrimaryEndpointTable,
+    fence: &dyn MemberFence,
+    guard: &std::sync::Mutex<GuardMemory>,
     service_id: i32,
     service_name: &str,
 ) -> Result<(), ReconcilerError> {
@@ -632,6 +655,13 @@ pub async fn reconcile_once(
     // is the worker's underlay IP) → `node.private_address`. Same join
     // we already do for the IP map below.
     sync_member_roles(db, service_id, &members, &monitor_nodes).await;
+
+    // ---- 2a'. No member the monitor is demoting may take writes ----
+    //
+    // Before the endpoint and DNS: those only stop routing new connections
+    // to it, while a fence also stops its open sessions and the apps that
+    // reach it directly (F-ha-21).
+    guard_writes(fence, service_id, &monitor_nodes, guard).await;
 
     // ---- 2b. Point every node's stable primary endpoint at the primary ----
     //
@@ -752,7 +782,7 @@ fn format_pg_error<E: std::error::Error>(err: &E) -> String {
 /// monitor traffic is minuscule (one SELECT every 5 s per cluster). The
 /// alternative — a long-lived connection — would need separate liveness
 /// management for failures we already handle by simply retrying next tick.
-async fn query_monitor(
+pub(crate) async fn query_monitor(
     service_id: i32,
     host: &str,
     port: i32,
@@ -779,7 +809,11 @@ async fn query_monitor(
             // "error retrieving column reportedstate: error deserializing
             // column 4". The cast forces wire-format text.
             "SELECT nodeid::bigint, nodename, nodehost, \
-                    nodeport::int, reportedstate::text, goalstate::text, health::int \
+                    nodeport::int, reportedstate::text, goalstate::text, health::int, \
+                    formationid::text, candidatepriority::int, replicationquorum, \
+                    coalesce(reportedrepstate::text, '') AS reportedrepstate, \
+                    reportedlsn::text AS reportedlsn, \
+                    coalesce(EXTRACT(EPOCH FROM (now() - reporttime))::int8, 0) AS sec_since_report \
              FROM pgautofailover.node",
             &[],
         )
@@ -806,6 +840,7 @@ async fn query_monitor(
         let reported_state: String = row.get("reportedstate");
         let goal_state: String = row.get("goalstate");
         let health: i32 = row.get("health");
+        let reported_lsn: Option<String> = row.get("reportedlsn");
         out.push(MonitorNode {
             nodeid,
             nodename,
@@ -814,9 +849,29 @@ async fn query_monitor(
             reported_state,
             goal_state,
             health,
+            formation: row.get("formationid"),
+            candidate_priority: row.get("candidatepriority"),
+            replication_quorum: row.get("replicationquorum"),
+            replication_state: row.get("reportedrepstate"),
+            reported_lsn: reported_lsn
+                .as_deref()
+                .and_then(super::postgres_switchover::parse_lsn),
+            seconds_since_report: row.get("sec_since_report"),
         });
     }
     Ok(out)
+}
+
+/// What every cluster's role reconciler works with: one clone per
+/// reconciler task.
+#[derive(Clone)]
+pub struct ReconcilerDeps {
+    pub db: Arc<DatabaseConnection>,
+    pub encryption: Arc<temps_core::EncryptionService>,
+    pub registry: Arc<DnsRegistry>,
+    pub endpoints: Arc<PrimaryEndpointTable>,
+    /// Makes a member read-only (the write guard).
+    pub fence: Arc<dyn MemberFence>,
 }
 
 /// Long-running reconciler loop. Exits once `shutdown.signal()` has been
@@ -831,20 +886,20 @@ async fn query_monitor(
 /// loop shape and is generic over the tick body so it can be exercised
 /// directly in tests without a real monitor connection.
 pub async fn run(
-    db: Arc<DatabaseConnection>,
-    encryption: Arc<temps_core::EncryptionService>,
-    registry: Arc<DnsRegistry>,
-    endpoints: Arc<PrimaryEndpointTable>,
+    deps: ReconcilerDeps,
     service_id: i32,
     service_name: String,
     shutdown: Arc<ReconcilerShutdown>,
 ) {
+    let guard = std::sync::Mutex::new(GuardMemory::default());
     run_loop(&shutdown, service_id, &service_name, || async {
         if let Err(e) = reconcile_once(
-            &db,
-            &encryption,
-            &registry,
-            &endpoints,
+            &deps.db,
+            &deps.encryption,
+            &deps.registry,
+            &deps.endpoints,
+            deps.fence.as_ref(),
+            &guard,
             service_id,
             &service_name,
         )
@@ -1009,6 +1064,7 @@ mod tests {
             reported_state: state.to_string(),
             goal_state: state.to_string(),
             health: 1,
+            ..Default::default()
         }
     }
 

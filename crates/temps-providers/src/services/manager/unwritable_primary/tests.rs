@@ -316,7 +316,7 @@ fn a_lagging_or_unknown_standby_position_means_no_request() {
     let verdict = unwritable_primary_verdict(&lagging);
     assert!(
         matches!(&verdict, UnwritablePrimaryVerdict::Hold { reason, .. }
-            if reason.contains("0/03000100") && reason.contains("app-ha-2 at 0/030000F8")),
+            if reason.contains("0/03000100") && reason.contains("'app-ha-2' at 0/030000F8")),
         "{verdict:?}"
     );
 

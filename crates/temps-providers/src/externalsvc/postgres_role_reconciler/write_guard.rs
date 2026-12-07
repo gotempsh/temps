@@ -1,0 +1,375 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The role reconciler's write guard (F-ha-21), run on every tick after the
+//! monitor read:
+//!
+//! - **Fence** every member the monitor is demoting that still reports a
+//!   writable state ([`stuck_demotions`]), whoever started the failover. Its
+//!   keeper should have stopped PostgreSQL; one that cannot (pg_auto_failover
+//!   2.2 has no `wait_primary` → `demote_timeout` transition) keeps taking
+//!   writes, directly or through `POSTGRES_URL`'s member fallback, until the
+//!   monitor promotes another node and those writes are lost. Read-only, it
+//!   takes none, and libpq's `target_session_attrs=read-write` skips it.
+//! - **Lift** a fence left on the member pg_auto_failover now runs as its
+//!   settled, writable primary (it came back as `single`, or a switchover was
+//!   cut short), checked once each time that member changes, never while a
+//!   switchover of the cluster is running.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use tracing::{info, warn};
+
+use super::MonitorNode;
+use crate::externalsvc::postgres_switchover::fence::{FenceReport, RestoreOutcome};
+use crate::externalsvc::postgres_switchover::{format_lsn, settled_writable, stuck_demotions};
+
+/// How often a stuck member is fenced again, ending sessions opened since
+/// (a client may override read-only mode in its own session).
+pub const REFENCE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// What the guard needs from the platform: scripts in a member's container
+/// and the switchover registry.
+#[async_trait::async_trait]
+pub trait MemberFence: Send + Sync {
+    /// Make the member the monitor calls `node.nodename` read-only and end
+    /// its client sessions.
+    async fn fence(&self, service_id: i32, node: &MonitorNode) -> Result<FenceReport, String>;
+
+    /// Lift a fence on `node` if one is set and it is a primary.
+    async fn restore_if_fenced(
+        &self,
+        service_id: i32,
+        node: &MonitorNode,
+    ) -> Result<RestoreOutcome, String>;
+
+    /// Whether a switchover of `service_id` is running: it owns the fence.
+    fn switchover_active(&self, service_id: i32) -> bool;
+
+    /// The members still stuck (and fenced); every other is forgotten.
+    fn still_fenced(&self, service_id: i32, nodenames: &[&str]);
+}
+
+/// What the guard remembers between ticks of one reconciler.
+#[derive(Debug, Default)]
+pub struct GuardMemory {
+    /// When each stuck member was last fenced.
+    fenced_at: HashMap<String, Instant>,
+    /// The writable primary whose read-write mode was last confirmed.
+    confirmed_writable: Option<String>,
+}
+
+/// One pass of the guard over the monitor's `nodes`.
+pub async fn guard_writes(
+    fence: &dyn MemberFence,
+    service_id: i32,
+    nodes: &[MonitorNode],
+    memory: &std::sync::Mutex<GuardMemory>,
+) {
+    let lock = || {
+        memory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+
+    // ---- fence what the monitor is demoting but still takes writes ----
+    let stuck = stuck_demotions(nodes);
+    let stuck_names: Vec<&str> = stuck.iter().map(|n| n.nodename.as_str()).collect();
+    lock()
+        .fenced_at
+        .retain(|name, _| stuck_names.contains(&name.as_str()));
+    for node in &stuck {
+        let due = lock()
+            .fenced_at
+            .get(&node.nodename)
+            .is_none_or(|at| at.elapsed() >= REFENCE_INTERVAL);
+        if !due {
+            continue;
+        }
+        match fence.fence(service_id, node).await {
+            Ok(FenceReport::Fenced {
+                sessions_ended,
+                lsn,
+            }) => {
+                lock()
+                    .fenced_at
+                    .insert(node.nodename.clone(), Instant::now());
+                warn!(
+                    service_id,
+                    member = %node.nodename,
+                    reported = %node.reported_state,
+                    goal = %node.goal_state,
+                    sessions_ended,
+                    lsn = %format_lsn(lsn),
+                    "Fenced a member the failover monitor is demoting but which still took writes: \
+                     it is read-only so it acknowledges none the new primary would lose"
+                );
+            }
+            Ok(FenceReport::InRecovery) => {
+                lock()
+                    .fenced_at
+                    .insert(node.nodename.clone(), Instant::now());
+            }
+            // PostgreSQL stopped (the keeper demoting it after all) also
+            // lands here: then nothing takes writes. Retried next tick.
+            Err(reason) => warn!(
+                service_id,
+                member = %node.nodename,
+                %reason,
+                "Could not fence a member the failover monitor is demoting; retrying next tick"
+            ),
+        }
+    }
+    fence.still_fenced(service_id, &stuck_names);
+
+    // ---- lift a fence left on the settled writable primary ----
+    if fence.switchover_active(service_id) {
+        // Check again once it ends: it may have left a fence it could not
+        // lift on a primary confirmed before.
+        lock().confirmed_writable = None;
+        return;
+    }
+    let writable: Vec<&MonitorNode> = nodes
+        .iter()
+        .filter(|n| settled_writable(n) && n.health == 1)
+        .collect();
+    let [primary] = writable.as_slice() else {
+        return;
+    };
+    if lock().confirmed_writable.as_deref() == Some(primary.nodename.as_str()) {
+        return;
+    }
+    match fence.restore_if_fenced(service_id, primary).await {
+        Ok(outcome) => {
+            if outcome == RestoreOutcome::Restored {
+                info!(
+                    service_id,
+                    member = %primary.nodename,
+                    "Lifted a read-only fence from the cluster's writable primary"
+                );
+            }
+            if outcome != RestoreOutcome::InRecovery {
+                lock().confirmed_writable = Some(primary.nodename.clone());
+            }
+        }
+        Err(reason) => warn!(
+            service_id,
+            member = %primary.nodename,
+            %reason,
+            "Could not check the primary's read-write mode; retrying next tick"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    fn node(name: &str, reported: &str, goal: &str) -> MonitorNode {
+        MonitorNode {
+            nodename: name.to_string(),
+            reported_state: reported.to_string(),
+            goal_state: goal.to_string(),
+            health: 1,
+            ..Default::default()
+        }
+    }
+
+    #[derive(Default)]
+    struct Recorder {
+        calls: Mutex<Vec<String>>,
+        active: bool,
+        fence_fails: bool,
+        restore: Option<RestoreOutcome>,
+        still: Mutex<Vec<String>>,
+    }
+
+    impl Recorder {
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MemberFence for Recorder {
+        async fn fence(&self, _: i32, node: &MonitorNode) -> Result<FenceReport, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("fence:{}", node.nodename));
+            if self.fence_fails {
+                return Err("connection refused".into());
+            }
+            Ok(FenceReport::Fenced {
+                sessions_ended: 1,
+                lsn: 1,
+            })
+        }
+
+        async fn restore_if_fenced(
+            &self,
+            _: i32,
+            node: &MonitorNode,
+        ) -> Result<RestoreOutcome, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("restore:{}", node.nodename));
+            self.restore.ok_or_else(|| "agent unreachable".to_string())
+        }
+
+        fn switchover_active(&self, _: i32) -> bool {
+            self.active
+        }
+
+        fn still_fenced(&self, _: i32, names: &[&str]) {
+            *self.still.lock().unwrap() = names.iter().map(|n| n.to_string()).collect();
+        }
+    }
+
+    /// F-ha-21: the old primary in `wait_primary` assigned `demote_timeout`,
+    /// the new one already promoting. The stuck one is fenced at once; the
+    /// promoting one is left alone.
+    #[tokio::test]
+    async fn a_member_stuck_in_a_demotion_is_fenced() {
+        let fence = Recorder {
+            restore: Some(RestoreOutcome::AlreadyWritable),
+            ..Default::default()
+        };
+        let nodes = [
+            node("old", "wait_primary", "demote_timeout"),
+            node("new", "stop_replication", "stop_replication"),
+        ];
+        let memory = Mutex::new(GuardMemory::default());
+        guard_writes(&fence, 7, &nodes, &memory).await;
+        assert_eq!(fence.calls(), ["fence:old"]);
+        assert_eq!(*fence.still.lock().unwrap(), ["old"]);
+
+        // The next tick does not fence it again before the interval.
+        guard_writes(&fence, 7, &nodes, &memory).await;
+        assert_eq!(fence.calls(), ["fence:old"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_fence_is_retried_on_the_next_tick() {
+        let fence = Recorder {
+            fence_fails: true,
+            ..Default::default()
+        };
+        let nodes = [node("old", "primary", "draining")];
+        let memory = Mutex::new(GuardMemory::default());
+        guard_writes(&fence, 7, &nodes, &memory).await;
+        guard_writes(&fence, 7, &nodes, &memory).await;
+        assert_eq!(fence.calls(), ["fence:old", "fence:old"]);
+    }
+
+    #[tokio::test]
+    async fn a_member_no_longer_stuck_is_forgotten() {
+        let fence = Recorder {
+            restore: Some(RestoreOutcome::AlreadyWritable),
+            ..Default::default()
+        };
+        let memory = Mutex::new(GuardMemory::default());
+        guard_writes(
+            &fence,
+            7,
+            &[node("old", "wait_primary", "demoted")],
+            &memory,
+        )
+        .await;
+        guard_writes(&fence, 7, &[node("old", "demoted", "catchingup")], &memory).await;
+        assert!(fence.still.lock().unwrap().is_empty());
+        assert!(memory.lock().unwrap().fenced_at.is_empty());
+    }
+
+    /// A fence left on a member that is the settled primary again (it came
+    /// back as `single`) is lifted, once per primary.
+    #[tokio::test]
+    async fn the_settled_primary_is_checked_once_per_change() {
+        let fence = Recorder {
+            restore: Some(RestoreOutcome::Restored),
+            ..Default::default()
+        };
+        let memory = Mutex::new(GuardMemory::default());
+        let one = [node("a", "single", "single")];
+        guard_writes(&fence, 7, &one, &memory).await;
+        guard_writes(&fence, 7, &one, &memory).await;
+        assert_eq!(fence.calls(), ["restore:a"]);
+        let other = [
+            node("a", "secondary", "secondary"),
+            node("b", "primary", "primary"),
+        ];
+        guard_writes(&fence, 7, &other, &memory).await;
+        assert_eq!(fence.calls(), ["restore:a", "restore:b"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_write_check_is_retried() {
+        let fence = Recorder::default();
+        let memory = Mutex::new(GuardMemory::default());
+        let one = [node("a", "primary", "primary")];
+        guard_writes(&fence, 7, &one, &memory).await;
+        guard_writes(&fence, 7, &one, &memory).await;
+        assert_eq!(fence.calls(), ["restore:a", "restore:a"]);
+    }
+
+    /// A switchover fences the primary while the monitor still shows it
+    /// settled: the guard must not lift that fence under it.
+    #[tokio::test]
+    async fn no_fence_is_lifted_while_a_switchover_runs() {
+        let fence = Recorder {
+            active: true,
+            restore: Some(RestoreOutcome::Restored),
+            ..Default::default()
+        };
+        let memory = Mutex::new(GuardMemory::default());
+        guard_writes(&fence, 7, &[node("a", "primary", "primary")], &memory).await;
+        assert!(fence.calls().is_empty());
+    }
+
+    /// A switchover that could not lift its fence leaves the primary
+    /// read-only; the guard checks it again once the switchover ends, even
+    /// if it had confirmed that primary before.
+    #[tokio::test]
+    async fn the_primary_is_checked_again_after_a_switchover() {
+        let memory = Mutex::new(GuardMemory::default());
+        let one = [node("a", "primary", "primary")];
+        let idle = Recorder {
+            restore: Some(RestoreOutcome::AlreadyWritable),
+            ..Default::default()
+        };
+        guard_writes(&idle, 7, &one, &memory).await;
+        let running = Recorder {
+            active: true,
+            ..Default::default()
+        };
+        guard_writes(&running, 7, &one, &memory).await;
+        let after = Recorder {
+            restore: Some(RestoreOutcome::Restored),
+            ..Default::default()
+        };
+        guard_writes(&after, 7, &one, &memory).await;
+        assert_eq!(after.calls(), ["restore:a"]);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_lifted_without_a_single_healthy_settled_primary() {
+        let fence = Recorder {
+            restore: Some(RestoreOutcome::Restored),
+            ..Default::default()
+        };
+        let memory = Mutex::new(GuardMemory::default());
+        let mut unhealthy = node("a", "primary", "primary");
+        unhealthy.health = 0;
+        guard_writes(&fence, 7, &[unhealthy], &memory).await;
+        guard_writes(&fence, 7, &[node("a", "primary", "draining")], &memory).await;
+        assert_eq!(
+            fence.calls(),
+            ["fence:a"],
+            "a draining primary is fenced, never lifted"
+        );
+    }
+}
