@@ -49,7 +49,7 @@ use crate::externalsvc::postgres_switchover::fence::{
 };
 use crate::externalsvc::postgres_switchover::{primary_may_resume_writes, stuck_demotions};
 use crate::services::{
-    probe_app_access, ClusterProtectionState, PrimaryAppAccess, NOT_ACCEPTING_WRITES,
+    ClusterProtectionState, LocalClusterHealth, PrimaryAppAccess, NOT_ACCEPTING_WRITES,
 };
 
 /// Writes taking longer than this to come back after a switch-back fail
@@ -324,26 +324,31 @@ async fn a_switchover_leaves_no_fence_behind_and_a_switch_back_stops_writes_for_
             "writes stopped for {longest:?} during the switch-back (at most {MAX_WRITE_GAP:?})"
         );
 
-        // ---- 3. a fenced primary is "Not accepting writes" ----
+        // ---- 3. the console says a fenced primary is "Not accepting writes" ----
         //
-        // First the same fixture with the primary writable: "Protected"
-        // once the standby is `secondary`, so the verdict below comes from
-        // the refused login and nothing else.
-        let primary_port = member_ports[0];
+        // Read as the console reads it, through `cluster_health`: a Temps
+        // database holding this cluster's service row and members.
+        let console = LocalClusterHealth::new(
+            &cluster.auth,
+            ("appuser", APP_PASSWORD, "appdb"),
+            (&monitor, monitor_port),
+            &[(&n1, member_ports[0]), (&n2, member_ports[1])],
+        )
+        .await
+        .unwrap_or_else(|e| panic!("the console's view of the cluster: {e}"));
+        // First with the primary writable: "Protected" once the standby is
+        // `secondary`, so the verdict below comes from the fence alone.
         let started = Instant::now();
         loop {
-            let (_, access) =
-                probe_app_access("127.0.0.1", primary_port, "appuser", APP_PASSWORD, "appdb").await;
-            assert_eq!(access, Some(PrimaryAppAccess::Writable));
-            let mut health = monitor_report(&cluster).await;
-            health.primary_app_access = access;
+            let health = console.report().await;
             let protection = health.protection();
             if protection.state == ClusterProtectionState::Protected {
+                assert_eq!(health.primary_app_access, Some(PrimaryAppAccess::Writable));
                 break;
             }
             assert!(
                 started.elapsed() < Duration::from_secs(120),
-                "the cluster never read as protected with {n1} writable: {}",
+                "the console never read the cluster as protected with {n1} writable: {}",
                 protection.detail
             );
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -359,11 +364,9 @@ async fn a_switchover_leaves_no_fence_behind_and_a_switch_back_stops_writes_for_
             matches!(report, FenceReport::Fenced { .. }),
             "{n1} is the primary: {report:?}"
         );
-        let (_, access) =
-            probe_app_access("127.0.0.1", primary_port, "appuser", APP_PASSWORD, "appdb").await;
-        assert_eq!(access, Some(PrimaryAppAccess::Rejected));
-        let mut health = monitor_report(&cluster).await;
-        health.primary_app_access = access;
+        let health = console.report().await;
+        assert_eq!(health.primary_app_access, Some(PrimaryAppAccess::Rejected));
+        assert!(health.primary_refusal.is_some(), "the refusal is dated");
         let protection = health.protection();
         assert_eq!(protection.state, ClusterProtectionState::NotProtected);
         assert!(
@@ -379,9 +382,14 @@ async fn a_switchover_leaves_no_fence_behind_and_a_switch_back_stops_writes_for_
             parse_unfence,
         )
         .await;
-        let (_, access) =
-            probe_app_access("127.0.0.1", primary_port, "appuser", APP_PASSWORD, "appdb").await;
-        assert_eq!(access, Some(PrimaryAppAccess::Writable));
+        let health = console.report().await;
+        assert_eq!(health.primary_app_access, Some(PrimaryAppAccess::Writable));
+        assert_eq!(
+            health.protection().state,
+            ClusterProtectionState::Protected,
+            "{}",
+            health.protection().detail
+        );
     })
     .catch_unwind()
     .await;

@@ -46,7 +46,7 @@ mod stale_member_links;
 mod stats_poll;
 mod unwritable_primary;
 #[cfg(all(test, feature = "docker-tests"))]
-pub(crate) use health::{monitor_report_from_rows, probe_app_access, MONITOR_NODES_QUERY};
+pub(crate) use health::{monitor_report_from_rows, MONITOR_NODES_QUERY};
 mod switchover;
 mod wal_health;
 

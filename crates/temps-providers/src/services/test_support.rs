@@ -514,6 +514,87 @@ pub(super) async fn insert_cluster_at_auth_version(
     service.id
 }
 
+/// The health report the console reads ([`ExternalServiceManager::cluster_health`]),
+/// for a cluster a Docker test runs itself: a Temps database whose service
+/// row holds that cluster's credentials (encrypted, as provisioning stores
+/// them) and whose members are local (no node), each at the port it
+/// publishes on the loopback and named as it registers with the monitor.
+#[cfg(feature = "docker-tests")]
+pub(crate) struct LocalClusterHealth {
+    manager: Arc<ExternalServiceManager>,
+    service: external_services::Model,
+    _db: TestDatabase,
+}
+
+#[cfg(feature = "docker-tests")]
+impl LocalClusterHealth {
+    /// `auth` the cluster's SCRAM secrets, `app` its user, password and
+    /// database, `monitor` and `data` each member's name and published port.
+    pub(crate) async fn new(
+        auth: &crate::externalsvc::postgres_cluster::ClusterAuthSecrets,
+        app: (&str, &str, &str),
+        monitor: (&str, u16),
+        data: &[(&str, u16)],
+    ) -> Result<Self, String> {
+        let (manager, db) = setup_test_manager().await?;
+        let mut parameters = HashMap::new();
+        auth.insert_into(&mut parameters);
+        let (username, password, database) = app;
+        for (key, value) in [
+            ("username", username),
+            ("password", password),
+            ("database", database),
+        ] {
+            parameters.insert(key.to_string(), serde_json::json!(value));
+        }
+        let parameters = serde_json::to_string(&parameters)
+            .map_err(|error| format!("serialize the cluster's parameters: {error}"))?;
+        let config = manager
+            .encryption_service
+            .encrypt_string(&parameters)
+            .map_err(|error| format!("encrypt the cluster's parameters: {error}"))?;
+        let service = external_services::ActiveModel {
+            name: Set("health-under-test".to_string()),
+            service_type: Set("postgres".to_string()),
+            status: Set("running".to_string()),
+            topology: Set("cluster".to_string()),
+            config: Set(Some(config)),
+            ..Default::default()
+        }
+        .insert(manager.db.as_ref())
+        .await
+        .map_err(|error| format!("insert the cluster's service row: {error}"))?;
+        let members = std::iter::once(("monitor", monitor))
+            .chain(data.iter().map(|member| ("replica", *member)));
+        for (ordinal, (role, (name, port))) in members.enumerate() {
+            service_members::ActiveModel {
+                service_id: Set(service.id),
+                role: Set(role.to_string()),
+                container_name: Set(name.to_string()),
+                port: Set(Some(i32::from(port))),
+                status: Set("running".to_string()),
+                ordinal: Set(ordinal as i32),
+                created_at: Set(Utc::now()),
+                updated_at: Set(Utc::now()),
+                ..Default::default()
+            }
+            .insert(manager.db.as_ref())
+            .await
+            .map_err(|error| format!("insert cluster member '{name}': {error}"))?;
+        }
+        Ok(Self {
+            manager,
+            service,
+            _db: db,
+        })
+    }
+
+    /// What the console shows for the cluster now.
+    pub(crate) async fn report(&self) -> ClusterHealthReport {
+        self.manager.cluster_health(&self.service).await
+    }
+}
+
 /// Build a manager whose `DockerHandle` is disabled, i.e. exactly the
 /// state of a `temps serve --profile control-plane` process.
 pub(super) fn control_plane_manager() -> ExternalServiceManager {

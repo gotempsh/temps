@@ -1013,16 +1013,41 @@ mod tests {
             // Never the old one: it is not settled writable.
             assert!(!primary_may_resume_writes(&nodes, "old"), "{goal}");
         }
+        // Every goal that could end with the other member promoted, or that
+        // Temps does not know, keeps the fence: only `secondary`,
+        // `catchingup`, the demotion goals and `dropped` let it be lifted,
+        // and none of those leads to a promotion without first streaming
+        // from the new primary.
         for goal in [
             "prepare_promotion",
             "stop_replication",
             "wait_primary",
+            "primary",
+            "single",
             "report_lsn",
+            "fast_forward",
+            "join_primary",
+            "join_secondary",
+            "wait_standby",
+            "apply_settings",
+            "init",
             "maintenance",
+            "prepare_maintenance",
+            "wait_maintenance",
+            "a_state_temps_does_not_know",
         ] {
             let nodes = vec![
                 node(1, "other", "secondary", goal),
                 node(2, "new", "primary", "primary"),
+            ];
+            assert!(!primary_may_resume_writes(&nodes, "new"), "{goal}");
+            // A hung old primary alongside does not change that.
+            let mut old = node(3, "old", "primary", "demote_timeout");
+            old.health = 0;
+            let nodes = vec![
+                old,
+                node(1, "other", "secondary", goal),
+                node(2, "new", "wait_primary", "wait_primary"),
             ];
             assert!(!primary_may_resume_writes(&nodes, "new"), "{goal}");
         }
