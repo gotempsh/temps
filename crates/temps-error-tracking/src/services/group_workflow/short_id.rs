@@ -155,8 +155,11 @@ pub struct ResolvedByCommit {
     pub group_id: i32,
     /// `SLUG-12`, as the message named it.
     pub short_id: String,
-    /// The commit SHA, which is also the release the group is resolved in.
+    /// The SHA of the commit whose message named the group.
     pub commit: String,
+    /// The release the group is resolved in: the commit the push deployed,
+    /// which carries the fix.
+    pub release: String,
 }
 
 /// The numbers a push closes in the project whose short IDs start with
@@ -186,23 +189,30 @@ pub fn references_for_project(prefix: &str, commits: &[PushedCommit]) -> Vec<(i3
 
 impl GroupWorkflowService {
     /// Resolve the groups of `project_id` that the messages of a push to its
-    /// main branch close ("Fixes SLUG-12"), each in the release of the
-    /// commit that names it: only an event from that release or a newer one
-    /// reopens the group. A push to any other branch, or a tag, resolves
+    /// main branch close ("Fixes SLUG-12"), in the release of the commit the
+    /// push deployed (`deployed_commit`): only an event from that release or
+    /// a newer one reopens the group. Not the release of the commit that
+    /// names it: in a push of several commits only the newest is deployed,
+    /// and its deployment can be created before this runs, so a release for
+    /// an earlier commit, first seen now, would sort after the deployment
+    /// that carries the fix and that deployment's events could never reopen
+    /// the group. A push to any other branch, or a tag, resolves
     /// nothing, so a fix counts once it lands, as with issues closed by a
     /// merge.
     ///
     /// Groups already resolved, and groups merged into another, are left
     /// alone; numbers that name no group are ignored. Each resolved group
-    /// gets a `resolved_by_commit` activity entry with the commit, and each
-    /// fix commit is registered as a release, so a later release can be
-    /// ordered against it even before the fix release reports an event. At
+    /// gets a `resolved_by_commit` activity entry with the commit, and the
+    /// deployed commit is registered as a release (at its deployment's time
+    /// when one exists), so a later release can be ordered against it even
+    /// before the fix release reports an event. At
     /// most five statements whatever the push holds, the writes in one
     /// transaction.
     pub async fn resolve_from_commits(
         &self,
         project_id: i32,
         branch: Option<&str>,
+        deployed_commit: &str,
         commits: &[PushedCommit],
     ) -> Result<Vec<ResolvedByCommit>, ErrorTrackingError> {
         let Some(branch) = branch.filter(|_| !commits.is_empty()) else {
@@ -231,6 +241,18 @@ impl GroupWorkflowService {
             return Ok(Vec::new());
         }
         let (numbers, shas): (Vec<i32>, Vec<String>) = references.into_iter().unzip();
+        // A push always names the commit it deployed; fall back to the
+        // naming commit for one that does not.
+        let releases: Vec<String> = shas
+            .iter()
+            .map(|sha| {
+                if deployed_commit.is_empty() {
+                    sha.clone()
+                } else {
+                    deployed_commit.to_owned()
+                }
+            })
+            .collect();
 
         let tx = self.db.begin().await?;
         let rows = tx
@@ -240,12 +262,17 @@ impl GroupWorkflowService {
                    status_changed_at = NOW(), ignore_until = NULL, ignore_until_event_count = NULL, \
                    ignore_until_user_count = NULL, ignore_user_count = 0, ignore_forever = FALSE, \
                    resolved_in_next_release = FALSE, resolved_in_release_after_id = NULL, \
-                   resolved_in_release = refs.sha \
-                 FROM unnest($2::int[], $3::text[]) AS refs(n, sha) \
+                   resolved_in_release = refs.release \
+                 FROM unnest($2::int[], $3::text[], $4::text[]) AS refs(n, sha, release) \
                  WHERE g.project_id = $1 AND g.short_id_number = refs.n \
                    AND g.merged_into_group_id IS NULL AND g.status <> 'resolved' \
-                 RETURNING g.id, g.short_id_number, refs.sha",
-                [project_id.into(), numbers.into(), shas.into()],
+                 RETURNING g.id, g.short_id_number, refs.sha, refs.release",
+                [
+                    project_id.into(),
+                    numbers.into(),
+                    shas.into(),
+                    releases.into(),
+                ],
             ))
             .await?;
         let mut resolved = Vec::with_capacity(rows.len());
@@ -255,6 +282,7 @@ impl GroupWorkflowService {
                 group_id: row.try_get("", "id")?,
                 short_id: format_short_id(slug, number),
                 commit: row.try_get("", "sha")?,
+                release: row.try_get("", "release")?,
             });
         }
         if resolved.is_empty() {
@@ -265,14 +293,14 @@ impl GroupWorkflowService {
         clear_ignore_users_many(&tx, &group_ids).await?;
         // Without the release row, no newer release compares against the
         // fix and the group would never reopen.
-        let fix_releases: Vec<String> = resolved.iter().map(|r| r.commit.clone()).collect();
+        let fix_releases: Vec<String> = resolved.iter().map(|r| r.release.clone()).collect();
         super::next_release::register_releases(&tx, project_id, &fix_releases).await?;
         let details = resolved
             .iter()
             .map(|r| {
                 serde_json::to_string(&ActivityDetails {
                     status: Some("resolved".into()),
-                    release: Some(r.commit.clone()),
+                    release: Some(r.release.clone()),
                     commit: Some(r.commit.clone()),
                     short_id: Some(r.short_id.clone()),
                     ..ActivityDetails::default()

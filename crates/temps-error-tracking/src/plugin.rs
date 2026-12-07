@@ -102,7 +102,12 @@ impl ErrorTrackingPlugin {
     ) {
         match tracking
             .workflow
-            .resolve_from_commits(push.project_id, push.branch.as_deref(), &push.commits)
+            .resolve_from_commits(
+                push.project_id,
+                push.branch.as_deref(),
+                &push.commit,
+                &push.commits,
+            )
             .await
         {
             Ok(resolved) => {
@@ -112,6 +117,7 @@ impl ErrorTrackingPlugin {
                         group_id = group.group_id,
                         short_id = %group.short_id,
                         commit = %group.commit,
+                        release = %group.release,
                         "error group resolved by a commit message"
                     );
                 }

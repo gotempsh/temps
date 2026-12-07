@@ -77,7 +77,12 @@ async fn expect_after_each(
 }
 
 /// A ready deployment of `project` carrying `commit_sha`, created `age_secs` ago.
-async fn create_deployment(db: &DatabaseConnection, project: i32, commit_sha: &str, age_secs: i64) {
+pub(super) async fn create_deployment(
+    db: &DatabaseConnection,
+    project: i32,
+    commit_sha: &str,
+    age_secs: i64,
+) {
     db.execute(Statement::from_sql_and_values(
         DatabaseBackend::Postgres,
         "INSERT INTO environments (name, slug, subdomain, host, upstreams, created_at, updated_at, project_id) \

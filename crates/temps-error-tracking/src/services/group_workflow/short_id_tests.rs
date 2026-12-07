@@ -6,6 +6,7 @@
 //! to the main branch resolves exactly the groups its messages name, in the
 //! release of the commit.
 
+use super::release_resolution_tests::create_deployment;
 use super::short_id::{format_short_id, ResolvedByCommit};
 use super::tests::{create_group, create_project, status_of, GroupSpec};
 use super::*;
@@ -143,14 +144,14 @@ async fn a_push_to_the_main_branch_resolves_the_named_groups_in_the_commits_rele
     ];
 
     let on_branch = service
-        .resolve_from_commits(project, Some("feature/carts"), &commits)
+        .resolve_from_commits(project, Some("feature/carts"), "bbb222", &commits)
         .await
         .expect("push to a branch");
     assert!(on_branch.is_empty(), "a branch push resolves nothing");
     assert_eq!(status_of(db.as_ref(), first).await, "unresolved");
 
     let mut resolved = service
-        .resolve_from_commits(project, Some("main"), &commits)
+        .resolve_from_commits(project, Some("main"), "bbb222", &commits)
         .await
         .expect("push to main");
     resolved.sort_by_key(|r| r.group_id);
@@ -161,11 +162,13 @@ async fn a_push_to_the_main_branch_resolves_the_named_groups_in_the_commits_rele
                 group_id: first,
                 short_id: format_short_id(&slug_upper, 1),
                 commit: "aaa111".into(),
+                release: "bbb222".into(),
             },
             ResolvedByCommit {
                 group_id: ignored,
                 short_id: format_short_id(&slug_upper, 3),
                 commit: "bbb222".into(),
+                release: "bbb222".into(),
             },
         ]
     );
@@ -176,7 +179,11 @@ async fn a_push_to_the_main_branch_resolves_the_named_groups_in_the_commits_rele
         "resolving by commit stamps when the status changed"
     );
     assert_eq!(group(db.as_ref(), second).await.status_changed_at, None);
-    assert_eq!(first_model.resolved_in_release.as_deref(), Some("aaa111"));
+    assert_eq!(
+        first_model.resolved_in_release.as_deref(),
+        Some("bbb222"),
+        "resolved in the release the push deployed, not the naming commit's"
+    );
     assert!(!first_model.resolved_in_next_release);
     let ignored_model = group(db.as_ref(), ignored).await;
     assert_eq!(ignored_model.status, "resolved");
@@ -196,13 +203,14 @@ async fn a_push_to_the_main_branch_resolves_the_named_groups_in_the_commits_rele
     assert_eq!(entry.kind, ActivityKind::ResolvedByCommit);
     assert_eq!(entry.actor_user_id, None);
     assert_eq!(entry.details.commit.as_deref(), Some("aaa111"));
+    assert_eq!(entry.details.release.as_deref(), Some("bbb222"));
     assert_eq!(
         entry.details.short_id.as_deref(),
         Some(format_short_id(&slug_upper, 1).as_str())
     );
 
     let again = service
-        .resolve_from_commits(project, Some("main"), &commits)
+        .resolve_from_commits(project, Some("main"), "bbb222", &commits)
         .await
         .expect("the same push again");
     assert!(again.is_empty(), "resolved groups are left alone");
@@ -227,6 +235,7 @@ async fn only_an_event_from_the_fix_release_or_newer_reopens_the_group() {
         .resolve_from_commits(
             project,
             Some("main"),
+            "fix222",
             &[commit("fix222", &format!("Fixes {short}"))],
         )
         .await
@@ -370,6 +379,7 @@ async fn a_newer_release_reopens_a_group_resolved_by_a_commit_that_never_reporte
         .resolve_from_commits(
             project,
             Some("main"),
+            "fix222",
             &[commit("fix222", &format!("Fixes {short}"))],
         )
         .await
@@ -402,4 +412,58 @@ async fn a_newer_release_reopens_a_group_resolved_by_a_commit_that_never_reporte
         .await
         .expect("ingest from a newer release");
     assert_eq!(status_of(db.as_ref(), id).await, "unresolved");
+}
+
+/// In a push of several commits only the newest is deployed, and its
+/// deployment is usually created before error tracking reads the push. The
+/// fix ships in that deployment, so its events reopen the group.
+#[tokio::test]
+async fn the_deployment_that_carries_a_fix_named_by_an_earlier_commit_reopens_the_group() {
+    let test_db = test_db!("resolved by an earlier commit of a push");
+    let db = test_db.connection_arc();
+    let project = create_project(db.as_ref()).await;
+    let ingestion = ErrorIngestionService::new(db.clone());
+    create_deployment(db.as_ref(), project, "old111", 3600).await;
+    let id = ingestion
+        .process_error_event(event(project, "cart total is undefined", Some("old111")))
+        .await
+        .expect("ingest from the old release");
+    let number = group(db.as_ref(), id)
+        .await
+        .short_id_number
+        .expect("numbered");
+    let short = format_short_id(&slug(db.as_ref(), project).await, number);
+    // The push's tip was deployed a minute before the listener ran.
+    create_deployment(db.as_ref(), project, "tip333", 60).await;
+    let resolved = GroupWorkflowService::new(db.clone())
+        .resolve_from_commits(
+            project,
+            Some("main"),
+            "tip333",
+            &[
+                commit("fix222", &format!("Fixes {short}")),
+                commit("tip333", "Update the changelog"),
+            ],
+        )
+        .await
+        .expect("resolve from the push");
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].commit, "fix222");
+    assert_eq!(resolved[0].release, "tip333");
+
+    ingestion
+        .process_error_event(event(project, "cart total is undefined", Some("old111")))
+        .await
+        .expect("ingest from the old release");
+    assert_eq!(status_of(db.as_ref(), id).await, "resolved");
+
+    ingestion
+        .process_error_event(event(project, "cart total is undefined", Some("tip333")))
+        .await
+        .expect("ingest from the deployed fix");
+    assert_eq!(
+        status_of(db.as_ref(), id).await,
+        "unresolved",
+        "the deployment carrying the fix reports the error: a regression"
+    );
 }
