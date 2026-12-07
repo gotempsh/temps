@@ -507,23 +507,34 @@ impl LeaveArgs {
         // meanwhile, so none saves another overlay name after the plan is
         // made or waits on a registration whose staged token this removes.
         // Held until `leave` ends. A dry run changes nothing and takes none.
-        let _join_lock = if self.dry_run {
-            None
+        let (data_dir, _join_lock) = if self.dry_run {
+            (data_dir, None)
         } else {
             super::agent_service::require_root()?;
             // Root removes what is in this directory: no other user may be
-            // able to swap it, or a directory above it, meanwhile.
-            if let Some(why) = data_dir_untrusted(&data_dir)? {
-                anyhow::bail!(
+            // able to swap it, a directory above it, or a link leading to
+            // it. From here on `leave` works on the real directory, every
+            // component of which only root controls.
+            let real = match trusted_data_dir(&data_dir, &SystemPaths)? {
+                Ok(real) => real,
+                Err(why) => anyhow::bail!(
                     "Refusing to clean up {dir} as root: {why}, so another user could swap \
                      files under this root process. Nothing was changed. Make it root's alone \
                      (`sudo chown -R root:root {dir} && sudo chmod -R go-w {dir}`, with no \
-                     directory above it writable by others and no symbolic link on the way), \
-                     then run `{retry}` again.",
+                     directory above it writable by others, and any symbolic link on the way \
+                     root's, in a directory only root can change), then run `{retry}` again.",
                     dir = data_dir.display()
+                ),
+            };
+            if real != data_dir {
+                println!(
+                    "{} leads to {}: cleaning that up.",
+                    data_dir.display(),
+                    real.display()
                 );
             }
-            Some(hold_join_lock(&data_dir, &retry)?)
+            let lock = hold_join_lock(&real, &retry)?;
+            (real, Some(lock))
         };
         if let Err(reason) = recorded_overlay(&data_dir) {
             anyhow::bail!(
@@ -581,31 +592,136 @@ impl LeaveArgs {
     }
 }
 
-/// Why root should not clean up `data_dir`, if it should not: a symbolic
-/// link on its path, or a directory on it (`data_dir` itself, or the
-/// nearest one that exists, and every one above) that someone other than
-/// root could change. Whoever can change one could swap what `leave`
+/// What [`trusted_data_dir`] asks of the filesystem, so the rule is
+/// testable with root-owned paths a test cannot create.
+trait PathFacts {
+    /// `path`'s target and owner when it is a symbolic link; `None` when it
+    /// is something else or does not exist.
+    fn link(&self, path: &Path) -> std::io::Result<Option<(PathBuf, u32)>>;
+    fn exists(&self, path: &Path) -> bool;
+    fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf>;
+    /// Why `dir` (canonical) or a directory above it is not root's alone.
+    fn not_root_controlled(&self, dir: &Path) -> anyhow::Result<Option<String>>;
+}
+
+/// [`PathFacts`] on this machine.
+struct SystemPaths;
+
+impl PathFacts for SystemPaths {
+    fn link(&self, path: &Path) -> std::io::Result<Option<(PathBuf, u32)>> {
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !metadata.file_type().is_symlink() {
+            return Ok(None);
+        }
+        #[cfg(unix)]
+        let owner = std::os::unix::fs::MetadataExt::uid(&metadata);
+        #[cfg(not(unix))]
+        let owner = 0;
+        Ok(Some((std::fs::read_link(path)?, owner)))
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        std::fs::symlink_metadata(path).is_ok()
+    }
+
+    fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
+        std::fs::canonicalize(path)
+    }
+
+    fn not_root_controlled(&self, dir: &Path) -> anyhow::Result<Option<String>> {
+        super::agent_service::not_root_controlled(dir)
+    }
+}
+
+/// How many links [`trusted_data_dir`] follows before it gives up.
+const MAX_LINKS: usize = 40;
+
+/// The real directory root may clean up for `data_dir`, or why it may not.
+/// A symbolic link on the way (a data directory moved onto a bigger volume)
+/// is fine when it is root's and sits in a directory only root can change,
+/// and so on for every link it leads through. The real directory, or the
+/// nearest one that exists, and every directory above it must be root's
+/// alone too. Whoever could change any of them could swap what `leave`
 /// removes for something else.
-fn data_dir_untrusted(data_dir: &Path) -> anyhow::Result<Option<String>> {
+fn trusted_data_dir(
+    data_dir: &Path,
+    facts: &dyn PathFacts,
+) -> anyhow::Result<Result<PathBuf, String>> {
     let absolute = std::path::absolute(data_dir)
         .map_err(|error| anyhow::anyhow!("could not resolve {}: {error}", data_dir.display()))?;
     let mut existing = absolute.as_path();
-    while std::fs::symlink_metadata(existing).is_err() {
+    while !facts.exists(existing) {
         match existing.parent() {
             Some(parent) => existing = parent,
             None => break,
         }
     }
-    let canonical = std::fs::canonicalize(existing)
+    if let Some(why) = untrusted_link(existing, facts, 0)? {
+        return Ok(Err(why));
+    }
+    let canonical = facts
+        .canonicalize(existing)
         .map_err(|error| anyhow::anyhow!("could not resolve {}: {error}", existing.display()))?;
-    if canonical != existing {
+    if let Some(why) = facts.not_root_controlled(&canonical)? {
+        return Ok(Err(why));
+    }
+    match absolute.strip_prefix(existing) {
+        Ok(missing) if !missing.as_os_str().is_empty() => Ok(Ok(canonical.join(missing))),
+        _ => Ok(Ok(canonical)),
+    }
+}
+
+/// Why a symbolic link on `path`, or on the way any of them leads, is not
+/// root's alone: owned by another user, or in a directory someone other
+/// than root could change (and so replace the link).
+fn untrusted_link(
+    path: &Path,
+    facts: &dyn PathFacts,
+    followed: usize,
+) -> anyhow::Result<Option<String>> {
+    if followed > MAX_LINKS {
         return Ok(Some(format!(
-            "{} goes through a symbolic link (it resolves to {})",
-            existing.display(),
-            canonical.display()
+            "{} leads through more than {MAX_LINKS} symbolic links",
+            path.display()
         )));
     }
-    super::agent_service::not_root_controlled(&canonical)
+    for component in path.ancestors() {
+        let Some((target, owner)) = facts
+            .link(component)
+            .map_err(|error| anyhow::anyhow!("could not check {}: {error}", component.display()))?
+        else {
+            continue;
+        };
+        if owner != 0 {
+            return Ok(Some(format!(
+                "{} is a symbolic link owned by uid {owner}, not root",
+                component.display()
+            )));
+        }
+        let parent = component.parent().unwrap_or(Path::new("/"));
+        let real_parent = facts
+            .canonicalize(parent)
+            .map_err(|error| anyhow::anyhow!("could not resolve {}: {error}", parent.display()))?;
+        if let Some(why) = facts.not_root_controlled(&real_parent)? {
+            return Ok(Some(format!(
+                "{why}, and it holds the symbolic link {}",
+                component.display()
+            )));
+        }
+        let target = if target.is_absolute() {
+            target
+        } else {
+            parent.join(target)
+        };
+        if let Some(why) = untrusted_link(&target, facts, followed + 1)? {
+            return Ok(Some(why));
+        }
+    }
+    Ok(None)
 }
 
 /// Take `temps join`'s lock for `data_dir`, refusing while a join holds it.
@@ -1485,37 +1601,165 @@ mod tests {
         }
     }
 
-    /// `leave` runs as root: a data directory another user owns, or reached
-    /// through a symbolic link, is refused before anything is touched, with
-    /// the path and why. A root-owned one is accepted, and so is one that
-    /// does not exist yet under a root-owned directory.
+    /// A filesystem a test describes: symbolic links (target, owner) and
+    /// the directories someone other than root can change. Everything else
+    /// exists and is root's.
+    #[derive(Default)]
+    struct FakePaths {
+        links: std::collections::HashMap<PathBuf, (PathBuf, u32)>,
+        user_writable: Vec<PathBuf>,
+    }
+
+    impl FakePaths {
+        fn link(mut self, link: &str, target: &str, owner: u32) -> Self {
+            self.links
+                .insert(PathBuf::from(link), (PathBuf::from(target), owner));
+            self
+        }
+        fn user_writable(mut self, dir: &str) -> Self {
+            self.user_writable.push(PathBuf::from(dir));
+            self
+        }
+    }
+
+    impl FakePaths {
+        /// `path` with every link on it followed and `..` applied.
+        fn resolve(&self, path: &Path, hops: usize) -> std::io::Result<PathBuf> {
+            if hops > MAX_LINKS {
+                return Err(std::io::Error::other("link loop"));
+            }
+            let mut resolved = PathBuf::from("/");
+            for component in path.components() {
+                match component {
+                    std::path::Component::RootDir | std::path::Component::CurDir => {}
+                    std::path::Component::ParentDir => {
+                        resolved.pop();
+                    }
+                    other => {
+                        resolved.push(other);
+                        if let Some((target, _)) = self.links.get(&resolved) {
+                            let parent = resolved.parent().unwrap_or(Path::new("/"));
+                            resolved = self.resolve(&parent.join(target), hops + 1)?;
+                        }
+                    }
+                }
+            }
+            Ok(resolved)
+        }
+    }
+
+    impl PathFacts for FakePaths {
+        fn link(&self, path: &Path) -> std::io::Result<Option<(PathBuf, u32)>> {
+            Ok(self.links.get(path).cloned())
+        }
+        fn exists(&self, _path: &Path) -> bool {
+            true
+        }
+        fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
+            self.resolve(path, 0)
+        }
+        fn not_root_controlled(&self, dir: &Path) -> anyhow::Result<Option<String>> {
+            Ok(dir
+                .ancestors()
+                .find(|ancestor| self.user_writable.iter().any(|w| w == ancestor))
+                .map(|ancestor| format!("{} is writable by uid 1000", ancestor.display())))
+        }
+    }
+
+    /// A data directory moved onto a bigger volume through a root-owned
+    /// link, to a root-owned target, is accepted, and `leave` works on the
+    /// real directory.
+    #[test]
+    fn a_root_owned_link_to_a_root_owned_target_is_accepted() {
+        let paths = FakePaths::default().link("/var/lib/temps", "/mnt/data/temps", 0);
+        assert_eq!(
+            trusted_data_dir(Path::new("/var/lib/temps"), &paths).expect("checked"),
+            Ok(PathBuf::from("/mnt/data/temps"))
+        );
+        // A chain of root's links, one relative, is fine too.
+        let chained = FakePaths::default()
+            .link("/var/lib/temps", "/mnt/data/temps", 0)
+            .link("/mnt/data", "volumes/big", 0);
+        assert_eq!(
+            trusted_data_dir(Path::new("/var/lib/temps"), &chained).expect("checked"),
+            Ok(PathBuf::from("/mnt/volumes/big/temps"))
+        );
+    }
+
+    /// A link whose target sits under a directory another user can change,
+    /// a link that is not root's, a link in such a directory, or such a link
+    /// further down the chain: each is refused, naming why.
+    #[test]
+    fn a_link_to_a_target_under_a_user_writable_directory_is_refused() {
+        let cases = [
+            (
+                FakePaths::default()
+                    .link("/var/lib/temps", "/mnt/data/temps", 0)
+                    .user_writable("/mnt/data"),
+                "/mnt/data is writable by uid 1000",
+            ),
+            (
+                FakePaths::default().link("/var/lib/temps", "/mnt/data/temps", 1000),
+                "/var/lib/temps is a symbolic link owned by uid 1000",
+            ),
+            (
+                FakePaths::default()
+                    .link("/home/ops/temps", "/mnt/data/temps", 0)
+                    .user_writable("/home/ops"),
+                "holds the symbolic link /home/ops/temps",
+            ),
+            (
+                FakePaths::default()
+                    .link("/var/lib/temps", "/mnt/data/temps", 0)
+                    .link("/mnt/data", "/home/ops/data", 1000),
+                "/mnt/data is a symbolic link owned by uid 1000",
+            ),
+        ];
+        for (paths, why) in cases {
+            let first = paths
+                .links
+                .keys()
+                .find(|link| link.ends_with("temps"))
+                .cloned()
+                .expect("a data link");
+            let refused = trusted_data_dir(&first, &paths)
+                .expect("checked")
+                .expect_err("refused");
+            assert!(refused.contains(why), "{refused}");
+        }
+    }
+
+    /// On this machine: this test's own directory (not root's unless the
+    /// test runs as root) and a link in it are refused; a root-owned
+    /// directory, or one missing under it, is accepted.
     #[cfg(unix)]
     #[test]
     fn a_data_directory_root_does_not_control_is_refused() {
-        // This test's own directory, owned by whoever runs it.
         let dir = tempfile::tempdir().expect("tempdir");
         let real = std::fs::canonicalize(dir.path()).expect("canonical");
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        if unsafe { libc::geteuid() } != 0 {
-            let why = data_dir_untrusted(&real)
-                .expect("checked")
-                .expect("refused");
-            assert!(why.contains("owned by uid"), "{why}");
-        }
         let link = real.join("link");
         std::os::unix::fs::symlink(&real, &link).expect("symlink");
-        let why = data_dir_untrusted(&link)
-            .expect("checked")
-            .expect("refused");
-        assert!(why.contains("symbolic link"), "{why}");
-
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            let why = trusted_data_dir(&real, &SystemPaths)
+                .expect("checked")
+                .expect_err("refused");
+            assert!(why.contains("owned by uid"), "{why}");
+            let why = trusted_data_dir(&link, &SystemPaths)
+                .expect("checked")
+                .expect_err("refused");
+            assert!(why.contains("symbolic link"), "{why}");
+        }
         assert_eq!(
-            data_dir_untrusted(Path::new("/usr")).expect("checked"),
-            None
+            trusted_data_dir(Path::new("/usr"), &SystemPaths).expect("checked"),
+            Ok(std::fs::canonicalize("/usr").expect("usr"))
         );
         assert_eq!(
-            data_dir_untrusted(Path::new("/usr/temps-leave-test-missing")).expect("checked"),
-            None
+            trusted_data_dir(Path::new("/usr/temps-leave-test-missing"), &SystemPaths)
+                .expect("checked"),
+            Ok(std::fs::canonicalize("/usr")
+                .expect("usr")
+                .join("temps-leave-test-missing"))
         );
     }
 
