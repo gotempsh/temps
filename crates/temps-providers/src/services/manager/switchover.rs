@@ -181,6 +181,26 @@ pub enum SwitchoverFenceState {
     Abandoned,
     /// The promotion did not finish in time; the member stays read-only.
     Stalled,
+    /// The switchover stopped at `stage`, before the monitor took the
+    /// promotion, and its fence was not lifted (`kept`).
+    NotStarted {
+        stage: SwitchoverStage,
+        kept: FenceKeptAfterFailure,
+    },
+}
+
+/// Why a switchover that stopped before the promotion left its fence on
+/// the old primary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FenceKeptAfterFailure {
+    /// The failover monitor did not confirm the member may take writes
+    /// again ([`PrimaryAfterFailure::KeptReadOnly`]).
+    Unconfirmed,
+    /// Lifting it failed ([`PrimaryAfterFailure::StillReadOnly`]).
+    LiftFailed,
+    /// It was lifted, but an earlier re-application may still land
+    /// ([`PrimaryAfterFailure::MayBeFencedAgain`]).
+    MayApplyAgain,
 }
 
 impl SwitchoverFence {
@@ -204,6 +224,25 @@ impl SwitchoverFence {
                 "Temps fenced it at {at} for the switchover to '{target}', whose promotion did \
                  not finish, so it cannot take writes the new primary would lose"
             ),
+            SwitchoverFenceState::NotStarted { stage, kept } => {
+                let why = match kept {
+                    FenceKeptAfterFailure::Unconfirmed => {
+                        "the failover monitor did not confirm it may take writes again, so the \
+                         fence is still on it"
+                    }
+                    FenceKeptAfterFailure::LiftFailed => {
+                        "lifting the fence failed, so it is still on it"
+                    }
+                    FenceKeptAfterFailure::MayApplyAgain => {
+                        "the fence was lifted, but an earlier re-application of it may have \
+                         landed after the lift"
+                    }
+                };
+                format!(
+                    "Temps fenced it at {at} for the switchover to '{target}', which stopped at \
+                     the {stage} step before any promotion; {why}"
+                )
+            }
         }
     }
 }
@@ -420,6 +459,49 @@ impl SwitchoverRegistry {
                 },
             );
         })
+    }
+
+    /// Record what switchover number `switchover` (to `target`), which
+    /// stopped before the promotion with `error`, left on the old primary:
+    /// a fence it did not lift is the cause of that primary's refusals,
+    /// dated from when the switchover began, until a writable reading or a
+    /// later switchover replaces it.
+    pub fn switchover_failed_to_start(
+        &self,
+        service_id: i32,
+        switchover: u64,
+        target: &str,
+        error: &SwitchoverError,
+    ) {
+        let SwitchoverError::Failed {
+            stage,
+            primary,
+            primary_after,
+            ..
+        } = error
+        else {
+            return;
+        };
+        let kept = match primary_after {
+            PrimaryAfterFailure::Untouched | PrimaryAfterFailure::WritableAgain => return,
+            PrimaryAfterFailure::KeptReadOnly { .. } => FenceKeptAfterFailure::Unconfirmed,
+            PrimaryAfterFailure::StillReadOnly { .. } => FenceKeptAfterFailure::LiftFailed,
+            PrimaryAfterFailure::MayBeFencedAgain { .. } => FenceKeptAfterFailure::MayApplyAgain,
+        };
+        let since = self
+            .switchover(service_id)
+            .map_or_else(Utc::now, |status| status.started_at);
+        self.switchover_fence_kept(
+            service_id,
+            switchover,
+            primary,
+            target,
+            since,
+            SwitchoverFenceState::NotStarted {
+                stage: *stage,
+                kept,
+            },
+        );
     }
 
     /// Record that the fence switchover number `switchover` put on `member`
@@ -1155,6 +1237,7 @@ impl ExternalServiceManager {
                     status.phase = phase;
                     status.detail = detail.clone();
                 });
+                registry.switchover_failed_to_start(service_id, switchover, &target, &error);
                 warn!(service_id, member_id, target = %target, %detail, "Switchover did not start");
                 return reply(
                     answer,
@@ -2084,6 +2167,94 @@ mod tests {
         // A switchover that promotes the member lifted its fence first.
         registry.forget_switchover_fence(8, "pg-1");
         assert_eq!(refusal_cause("pg-1"), None);
+    }
+
+    /// A switchover that stopped before the promotion and left its fence on
+    /// the old primary (kept unconfirmed, a failed lift, or a lift an
+    /// earlier re-application may undo) is that primary's refusal cause,
+    /// dated from when it began, until a writable reading clears it; one
+    /// that changed nothing or lifted the fence is not.
+    #[tokio::test]
+    async fn a_switchover_that_stopped_with_its_fence_on_is_the_refusal_cause() {
+        let failed = |stage, primary_after| SwitchoverError::Failed {
+            stage,
+            primary: "pg-1".to_string(),
+            reason: "the target fell behind".to_string(),
+            primary_after,
+        };
+        let refusal = |registry: &SwitchoverRegistry| {
+            registry
+                .note_primary_access(
+                    8,
+                    Some("pg-1"),
+                    Some(PrimaryAppAccess::ReadOnly),
+                    registry.access_probe_begins(8),
+                )
+                .expect("refusing")
+        };
+        for (primary_after, why) in [
+            (
+                PrimaryAfterFailure::KeptReadOnly {
+                    reason: "it could not be read".to_string(),
+                },
+                "did not confirm",
+            ),
+            (
+                PrimaryAfterFailure::StillReadOnly {
+                    reason: "agent unreachable".to_string(),
+                },
+                "lifting the fence failed",
+            ),
+            (
+                PrimaryAfterFailure::MayBeFencedAgain {
+                    reason: "no answer".to_string(),
+                },
+                "may have landed",
+            ),
+        ] {
+            let registry = SwitchoverRegistry::default();
+            let switchover = registry.begin(8, "pg-2").await.expect("begun");
+            let since = registry.switchover(8).expect("status").started_at;
+            registry.switchover_failed_to_start(
+                8,
+                switchover,
+                "pg-2",
+                &failed(SwitchoverStage::CatchUp, primary_after),
+            );
+            let refused = refusal(&registry);
+            assert_eq!(refused.since, since, "{refused:?}");
+            let cause = refused.cause.expect("the kept fence is the cause");
+            assert!(
+                cause.contains("switchover to 'pg-2'")
+                    && cause.contains("catch-up step")
+                    && cause.contains(why),
+                "{cause}"
+            );
+            assert_eq!(
+                registry.note_primary_access(
+                    8,
+                    Some("pg-1"),
+                    Some(PrimaryAppAccess::Writable),
+                    registry.access_probe_begins(8)
+                ),
+                None
+            );
+            assert_eq!(
+                refusal(&registry).cause,
+                None,
+                "a writable reading clears it"
+            );
+        }
+
+        for error in [
+            failed(SwitchoverStage::Fence, PrimaryAfterFailure::Untouched),
+            failed(SwitchoverStage::CatchUp, PrimaryAfterFailure::WritableAgain),
+        ] {
+            let registry = SwitchoverRegistry::default();
+            let switchover = registry.begin(8, "pg-2").await.expect("begun");
+            registry.switchover_failed_to_start(8, switchover, "pg-2", &error);
+            assert_eq!(refusal(&registry).cause, None, "{error}");
+        }
     }
 
     /// A health check's writable reading of a primary that a switchover
