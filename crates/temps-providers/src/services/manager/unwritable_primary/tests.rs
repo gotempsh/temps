@@ -773,10 +773,13 @@ fn a_stale_standby_is_not_offered_and_a_held_failover_says_why() {
     report.members[0].goal_state = "wait_primary".to_string();
     let detail = report.protection().detail;
     assert!(
-        detail.contains("Temps is not asking the monitor to fail over on its own")
-            && detail.contains("app-ha-2 can take over"),
+        detail.contains("Temps is not asking the monitor to fail over: ")
+            && detail.contains("Do not promote a standby by hand"),
         "{detail}"
     );
+    // CodeRabbit on #2323: a held failover never comes with advice to
+    // promote, as the hold may be what keeps acknowledged writes.
+    assert!(!detail.contains("promote it"), "{detail}");
 
     // A healthy primary with only a stale standby is not protected either.
     let mut healthy = health_report(vec![
@@ -896,4 +899,165 @@ async fn the_standby_is_checked_under_the_lock_on_a_one_connection_pool() {
         "{held:?}"
     );
     assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+/// CodeRabbit on #2323: a request that sends nothing (the row lock timed
+/// out, the members could not be read, the standby is unknown) starts no
+/// cooldown; while one is on its way no second one is asked; and the
+/// cooldown counts from when a promotion was sent, not from when the
+/// request queued.
+#[test]
+fn the_cooldown_counts_only_from_a_promotion_sent() {
+    let episodes = UnwritablePrimaryEpisodes::default();
+    let start = Instant::now();
+    let at = |secs| start + Duration::from_secs(secs);
+    assert!(!episodes.should_ask(7, &fail_over(), &formation(), start));
+
+    let generation = episodes
+        .ask_in_episode(7, &fail_over(), &formation(), at(60))
+        .expect("due");
+    assert_eq!(
+        episodes.ask_in_episode(7, &fail_over(), &formation(), at(61)),
+        None,
+        "one request at a time"
+    );
+    // Nothing was sent: the reservation ends with the request.
+    drop(RequestReservation::new(&episodes, 7, generation));
+    let generation = episodes
+        .ask_in_episode(7, &fail_over(), &formation(), at(62))
+        .expect("asked again at once");
+
+    // Queued four minutes, then sent.
+    {
+        let _reservation = RequestReservation::new(&episodes, 7, generation);
+        assert!(episodes.dispatch(7, generation, at(300)));
+    }
+    assert!(!episodes.should_ask(7, &fail_over(), &formation(), at(400)));
+    assert!(!episodes.should_ask(7, &fail_over(), &formation(), at(599)));
+    assert!(episodes.should_ask(7, &fail_over(), &formation(), at(600)));
+}
+
+/// CodeRabbit on #2323: under the lock, right before sending, the request
+/// is sent only in the episode it was asked in, and a primary found
+/// writable again ends that episode, so a relapse waits the full 60s.
+#[test]
+fn a_promotion_is_sent_only_in_its_own_due_episode() {
+    let episodes = UnwritablePrimaryEpisodes::default();
+    let start = Instant::now()
+        .checked_sub(Duration::from_secs(120))
+        .expect("a monotonic clock running for two minutes");
+    assert!(!episodes.should_ask(7, &fail_over(), &formation(), start));
+    let generation = episodes
+        .ask_in_episode(
+            7,
+            &fail_over(),
+            &formation(),
+            start + Duration::from_secs(60),
+        )
+        .expect("due");
+    let report = stuck_primary_report();
+    assert_eq!(
+        send_only_while_due(
+            &episodes,
+            7,
+            generation,
+            &fail_over(),
+            &formation(),
+            &report
+        ),
+        Ok(())
+    );
+
+    // The episode ended and a new one began while the request waited.
+    episodes.clear(7);
+    assert!(!episodes.should_ask(7, &fail_over(), &formation(), start));
+    let refused = send_only_while_due(
+        &episodes,
+        7,
+        generation,
+        &fail_over(),
+        &formation(),
+        &report,
+    )
+    .expect_err("another episode");
+    assert!(refused.contains("episode ended"), "{refused}");
+
+    // The primary takes writes again: its episode ends.
+    let current = episodes
+        .ask_in_episode(
+            7,
+            &fail_over(),
+            &formation(),
+            start + Duration::from_secs(60),
+        )
+        .expect("due");
+    let writable = health_report(vec![
+        cluster_member_health("app-ha-1", "primary"),
+        cluster_member_health("app-ha-2", "secondary"),
+    ]);
+    assert!(
+        send_only_while_due(&episodes, 7, current, &fail_over(), &formation(), &writable).is_err()
+    );
+    assert_eq!(episodes.unwritable_for(7, Instant::now()), None);
+}
+
+/// CodeRabbit on #2323: once the step succeeded (the monitor accepted the
+/// promotion), a commit of the lock's transaction that fails does not
+/// turn it into a failure: the transaction wrote nothing.
+#[tokio::test]
+async fn a_failed_commit_after_the_step_succeeded_keeps_its_result() {
+    use sea_orm::{ActiveModelTrait, ConnectionTrait, Set};
+    let database = match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(database) => database,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker runtime unavailable, skipping");
+            return;
+        }
+        Err(error) => panic!("could not create the test database: {error}"),
+    };
+    let mut options = sea_orm::ConnectOptions::new(database.database_url.clone());
+    options.max_connections(1).min_connections(1);
+    let db = std::sync::Arc::new(
+        sea_orm::Database::connect(options)
+            .await
+            .expect("a one-connection pool"),
+    );
+    let Some(manager) = crate::services::test_support::mock_manager(db.clone()) else {
+        println!("Docker not available, skipping");
+        return;
+    };
+    let now = chrono::Utc::now();
+    let service = external_services::ActiveModel {
+        name: Set("orders-db".to_string()),
+        service_type: Set("postgres".to_string()),
+        status: Set("running".to_string()),
+        topology: Set("cluster".to_string()),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .expect("service");
+    // The pool's only connection: the one the lock's transaction uses.
+    let pid: i32 = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT pg_backend_pid()",
+        ))
+        .await
+        .expect("read the backend pid")
+        .and_then(|row| row.try_get_by_index(0).ok())
+        .expect("a pid");
+    let other = database.connection_arc();
+    let held = manager
+        .with_running_cluster_held(service.id, None, not_eligible, || async {
+            other
+                .execute_unprepared(&format!("SELECT pg_terminate_backend({pid})"))
+                .await
+                .expect("end the lock's connection");
+            Ok(42)
+        })
+        .await;
+    assert!(matches!(held, Ok(42)), "{held:?}");
 }

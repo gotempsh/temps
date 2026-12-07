@@ -300,6 +300,12 @@ struct Episode {
     primary: String,
     formation: FormationState,
     since: Instant,
+    /// A request asked in this episode is on its way and has not finished:
+    /// no second one is asked meanwhile. Cleared however it ends
+    /// ([`RequestReservation`]).
+    reserved: bool,
+    /// When a promotion was last sent to the monitor in this episode: the
+    /// retry cooldown counts from here, and only a sent request sets it.
     asked_at: Option<Instant>,
 }
 
@@ -340,8 +346,8 @@ impl UnwritablePrimaryEpisodes {
     /// for a [`UnwritablePrimaryVerdict::FailOver`] whose primary has taken
     /// no writes, with no member changing state, for
     /// [`UNWRITABLE_PRIMARY_FAILOVER_AFTER`], and at most once per
-    /// [`UNWRITABLE_PRIMARY_RETRY_AFTER`]. A `true` counts as asked, until
-    /// [`Self::release`] gives it back because no promotion was sent.
+    /// [`UNWRITABLE_PRIMARY_RETRY_AFTER`] after the last promotion sent. A
+    /// `true` counts as a promotion sent at `now`.
     pub fn should_ask(
         &self,
         service_id: i32,
@@ -349,12 +355,18 @@ impl UnwritablePrimaryEpisodes {
         formation: &FormationState,
         now: Instant,
     ) -> bool {
-        self.ask_in_episode(service_id, verdict, formation, now)
-            .is_some()
+        let Some(generation) = self.ask_in_episode(service_id, verdict, formation, now) else {
+            return false;
+        };
+        self.dispatch(service_id, generation, now);
+        self.release(service_id, generation);
+        true
     }
 
-    /// [`Self::should_ask`], returning the generation of the episode asked
-    /// in, for [`Self::request_slot`].
+    /// Whether to ask for a failover now, as [`Self::should_ask`] decides,
+    /// without recording a promotion as sent: the episode is reserved
+    /// until [`Self::release`], and the cooldown starts only at
+    /// [`Self::dispatch`]. Returns the generation of the episode asked in.
     pub fn ask_in_episode(
         &self,
         service_id: i32,
@@ -374,6 +386,7 @@ impl UnwritablePrimaryEpisodes {
             primary: primary.to_string(),
             formation: formation.clone(),
             since: now,
+            reserved: false,
             asked_at: None,
         };
         let episode = episodes.entry(service_id).or_insert_with(fresh);
@@ -383,6 +396,7 @@ impl UnwritablePrimaryEpisodes {
             *episode = fresh();
         }
         if !matches!(verdict, UnwritablePrimaryVerdict::FailOver { .. })
+            || episode.reserved
             || now.saturating_duration_since(episode.since) < UNWRITABLE_PRIMARY_FAILOVER_AFTER
             || episode.asked_at.is_some_and(|at| {
                 now.saturating_duration_since(at) < UNWRITABLE_PRIMARY_RETRY_AFTER
@@ -390,8 +404,40 @@ impl UnwritablePrimaryEpisodes {
         {
             return None;
         }
-        episode.asked_at = Some(now);
+        episode.reserved = true;
         Some(episode.generation)
+    }
+
+    /// Record that the promotion asked in episode `generation` of
+    /// `service_id` is being sent at `now`, if that episode is still the
+    /// current one and past [`UNWRITABLE_PRIMARY_FAILOVER_AFTER`]: the
+    /// retry cooldown starts here. `false` means it must not be sent.
+    pub fn dispatch(&self, service_id: i32, generation: u64, now: Instant) -> bool {
+        let mut episodes = self.lock();
+        let Some(episode) = episodes.get_mut(&service_id) else {
+            return false;
+        };
+        if episode.generation != generation
+            || now.saturating_duration_since(episode.since) < UNWRITABLE_PRIMARY_FAILOVER_AFTER
+        {
+            return false;
+        }
+        episode.asked_at = Some(now);
+        true
+    }
+
+    /// End episode `generation` of `service_id`: the primary was found
+    /// taking writes again, so a later failure waits the full
+    /// [`UNWRITABLE_PRIMARY_FAILOVER_AFTER`] anew. A later episode is left
+    /// alone.
+    pub fn end(&self, service_id: i32, generation: u64) {
+        let mut episodes = self.lock();
+        if episodes
+            .get(&service_id)
+            .is_some_and(|episode| episode.generation == generation)
+        {
+            episodes.remove(&service_id);
+        }
     }
 
     /// Wait for one of the [`MAX_CONCURRENT_FAILOVER_REQUESTS`] request
@@ -416,15 +462,15 @@ impl UnwritablePrimaryEpisodes {
         due.then_some(permit)
     }
 
-    /// Give back the ask of episode `generation` of `service_id` when no
-    /// promotion was sent (the fresh read under the lock no longer
-    /// qualified, or the request was dropped while queued): the retry
-    /// cooldown is for requests the monitor received, so the next check
-    /// that qualifies asks at once. A later episode is left alone.
+    /// The request asked in episode `generation` of `service_id` has
+    /// finished, sent or not: the next check that qualifies may ask again,
+    /// at once if nothing was sent ([`Self::dispatch`] never ran), else
+    /// once the cooldown from that dispatch has passed. A later episode is
+    /// left alone.
     pub fn release(&self, service_id: i32, generation: u64) {
         if let Some(episode) = self.lock().get_mut(&service_id) {
             if episode.generation == generation {
-                episode.asked_at = None;
+                episode.reserved = false;
             }
         }
     }
@@ -453,6 +499,61 @@ impl UnwritablePrimaryEpisodes {
 
     pub fn is_empty(&self) -> bool {
         self.lock().is_empty()
+    }
+}
+
+/// The last check before a promotion is sent, on the monitor's nodes `now`
+/// read again under the row lock: the decision still holds
+/// ([`decision_still_holds`]) and its episode is still the current one and
+/// due ([`UnwritablePrimaryEpisodes::dispatch`], which starts the retry
+/// cooldown). A primary found taking writes again ends the episode, so a
+/// relapse waits the full [`UNWRITABLE_PRIMARY_FAILOVER_AFTER`].
+pub(crate) fn send_only_while_due(
+    episodes: &UnwritablePrimaryEpisodes,
+    service_id: i32,
+    generation: u64,
+    decided: &UnwritablePrimaryVerdict,
+    formation: &FormationState,
+    now: &ClusterHealthReport,
+) -> Result<(), String> {
+    if unwritable_primary_verdict(now) == UnwritablePrimaryVerdict::Writable {
+        episodes.end(service_id, generation);
+    }
+    decision_still_holds(decided, formation, now)?;
+    if !episodes.dispatch(service_id, generation, Instant::now()) {
+        return Err(
+            "its outage episode ended, or is not yet due, while the request waited".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// The reservation of a request asked in one episode, released however
+/// the request ends: sent, refused, dropped or abandoned on an early
+/// return ([`UnwritablePrimaryEpisodes::release`]).
+pub(crate) struct RequestReservation<'a> {
+    episodes: &'a UnwritablePrimaryEpisodes,
+    service_id: i32,
+    generation: u64,
+}
+
+impl<'a> RequestReservation<'a> {
+    pub(crate) fn new(
+        episodes: &'a UnwritablePrimaryEpisodes,
+        service_id: i32,
+        generation: u64,
+    ) -> Self {
+        Self {
+            episodes,
+            service_id,
+            generation,
+        }
+    }
+}
+
+impl Drop for RequestReservation<'_> {
+    fn drop(&mut self) {
+        self.episodes.release(self.service_id, self.generation);
     }
 }
 
@@ -697,7 +798,18 @@ impl ExternalServiceManager {
         .await;
         match held {
             Ok(value) => {
-                lock.commit().await.map_err(database)?;
+                // The lock's transaction wrote nothing: a commit that fails
+                // loses nothing, and what `step` did (a promotion the
+                // monitor accepted) stands. Reporting it failed would be
+                // false.
+                if let Err(error) = lock.commit().await {
+                    warn!(
+                        service_id,
+                        error = %error,
+                        "Could not commit the failover request's row lock after its step \
+                         succeeded; the connection drops the lock"
+                    );
+                }
                 Ok(value)
             }
             Err(error) => {
@@ -743,6 +855,8 @@ impl ExternalServiceManager {
             }
             return None;
         };
+        // Released however this request ends, sent or not.
+        let _reservation = RequestReservation::new(episodes, service.id, generation);
         let decided = verdict.clone();
         let UnwritablePrimaryVerdict::FailOver { primary, standby } = verdict else {
             return None;
@@ -783,7 +897,6 @@ impl ExternalServiceManager {
                 reason = %reason,
                 "Not asking for a failover to a standby Temps does not record as running"
             );
-            episodes.release(service.id, generation);
             return None;
         }
         warn!(
@@ -809,13 +922,17 @@ impl ExternalServiceManager {
                 "Dropping the queued failover request: the cluster wrote again or changed \
                  while it waited"
             );
-            episodes.release(service.id, generation);
             return None;
         };
         let outcome = match tokio::time::timeout(
             UNWRITABLE_PRIMARY_FAILOVER_TIMEOUT,
             self.request_promotion_from_monitor(
-                service.id, &members, member.id, &decided, &formation,
+                service.id,
+                &members,
+                member.id,
+                &decided,
+                &formation,
+                (episodes, generation),
             ),
         )
         .await
@@ -843,7 +960,6 @@ impl ExternalServiceManager {
                     "Not asking for the failover away from the unwritable primary: the cluster \
                      changed right before"
                 );
-                episodes.release(service.id, generation);
                 return None;
             }
             Err(error) => warn!(
@@ -879,6 +995,7 @@ impl ExternalServiceManager {
         standby_member_id: i32,
         decided: &UnwritablePrimaryVerdict,
         formation: &FormationState,
+        (episodes, generation): (&UnwritablePrimaryEpisodes, u64),
     ) -> Result<(), UnwritablePrimaryFailoverError> {
         let not_eligible = |reason: String| {
             let (primary, standby) = match decided {
@@ -967,7 +1084,8 @@ impl ExternalServiceManager {
                         ))
                     })?;
                 let now = super::health::monitor_report_from_rows(&rows);
-                decision_still_holds(decided, formation, &now).map_err(not_eligible)?;
+                send_only_while_due(episodes, service_id, generation, decided, formation, &now)
+                    .map_err(not_eligible)?;
                 match request_promotion(&client, standby).await {
                     Ok(true) => Ok(()),
                     Ok(false) => Err(rejected(format!("{standby} is already the primary"))),

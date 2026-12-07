@@ -577,6 +577,10 @@ impl ExternalServiceHealthMonitor {
             match lifecycle_probe(&service.status) {
                 LifecycleProbe::Probe => self.probe_service(service).await,
                 LifecycleProbe::NotApplicable => {
+                    // F-ha-20: a cluster not running (a member restart, a
+                    // Stop) ends any unwritable-primary episode, so time
+                    // from before it never counts towards a failover.
+                    self.unwritable_primaries.clear(service.id);
                     // Still being provisioned, or deliberately stopped: there
                     // is nothing that should be answering yet, so this is
                     // neither a failed check nor downtime. Write no history
