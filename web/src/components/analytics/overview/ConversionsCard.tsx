@@ -11,12 +11,10 @@
  */
 
 import {
-  createAnalyticsGoalMutation,
   deleteAnalyticsGoalMutation,
   getAnalyticsGoalBreakdownOptions,
   getAnalyticsGoalStatsOptions,
   listAnalyticsGoalsOptions,
-  updateAnalyticsGoalMutation,
 } from '@/api/client/@tanstack/react-query.gen'
 import type {
   AnalyticsGoal,
@@ -35,30 +33,11 @@ import {
 } from '@/components/ui/card'
 import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
 import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog'
-import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
-import {
-  Form,
-  FormControl,
-  FormDescription,
-  FormField,
-  FormItem,
-  FormLabel,
-  FormMessage,
-} from '@/components/ui/form'
-import { Input } from '@/components/ui/input'
-import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
 import {
   Select,
   SelectContent,
@@ -78,21 +57,15 @@ import {
 import { problemDetail } from '@/lib/api-problem'
 import {
   BREAKDOWN_DIMENSIONS,
-  EMPTY_CONVERSION_FORM,
-  conversionFormSchema,
   describeGoal,
-  formValuesToInput,
   formatRate,
   formatRevenue,
-  goalToFormValues,
-  type ConversionFormValues,
 } from '@/lib/conversions'
-import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { MoreHorizontal, Plus, Target } from 'lucide-react'
-import { useEffect, useState } from 'react'
-import { useForm } from 'react-hook-form'
-import { Link } from 'react-router'
+import { useState } from 'react'
+import { Link, useNavigate } from 'react-router'
+import { conversionsHref } from '@/lib/analytics-links'
 import { analyticsAlertHref } from '@/lib/alert-analytics'
 import { toast } from 'sonner'
 
@@ -124,8 +97,6 @@ export function ConversionsCard({
   environment,
 }: ConversionsCardProps) {
   const [selectedId, setSelectedId] = useState<number | null>(null)
-  const [editing, setEditing] = useState<AnalyticsGoal | null>(null)
-  const [dialogOpen, setDialogOpen] = useState(false)
   const [deleting, setDeleting] = useState<AnalyticsGoal | null>(null)
   const [dimension, setDimension] =
     useState<AnalyticsGoalBreakdownDimension>('channel')
@@ -168,10 +139,8 @@ export function ConversionsCard({
   const hasRevenue = rows.some((row) => row.revenue)
   const selected = rows.find((row) => row.goal_id === selectedId) ?? null
 
-  const openCreate = () => {
-    setEditing(null)
-    setDialogOpen(true)
-  }
+  const navigate = useNavigate()
+  const openCreate = () => void navigate(`${conversionsHref(project.slug)}/new`)
 
   return (
     <Card>
@@ -205,9 +174,8 @@ export function ConversionsCard({
           onCreate={openCreate}
           onEdit={(id) => {
             const goal = definitionOrExplain(definitions, id)
-            if (!goal) return
-            setEditing(goal)
-            setDialogOpen(true)
+            if (goal)
+              void navigate(`${conversionsHref(project.slug)}/${goal.id}/edit`)
           }}
           onDelete={(id) => {
             const goal = definitionOrExplain(definitions, id)
@@ -231,13 +199,6 @@ export function ConversionsCard({
         )}
       </CardContent>
 
-      <ConversionDialog
-        open={dialogOpen}
-        onOpenChange={setDialogOpen}
-        projectId={project.id}
-        goal={editing}
-        onSaved={invalidate}
-      />
       <ConfirmDeleteDialog
         open={deleting !== null}
         onOpenChange={(open) => !open && setDeleting(null)}
@@ -525,256 +486,5 @@ function ConversionBreakdown({
         />
       )}
     </section>
-  )
-}
-
-function ConversionDialog({
-  open,
-  onOpenChange,
-  projectId,
-  goal,
-  onSaved,
-}: {
-  open: boolean
-  onOpenChange: (open: boolean) => void
-  projectId: number
-  goal: AnalyticsGoal | null
-  onSaved: () => Promise<unknown>
-}) {
-  const form = useForm<ConversionFormValues>({
-    resolver: zodResolver(conversionFormSchema),
-    defaultValues: EMPTY_CONVERSION_FORM,
-  })
-  useEffect(() => {
-    if (open) form.reset(goal ? goalToFormValues(goal) : EMPTY_CONVERSION_FORM)
-  }, [open, goal, form])
-
-  const onSuccess = async (saved: AnalyticsGoal) => {
-    toast.success(`Conversion "${saved.name}" saved`)
-    onOpenChange(false)
-    await onSaved()
-  }
-  const onError = (error: unknown) =>
-    toast.error(problemDetail(error, 'Could not save the conversion'))
-  const create = useMutation({
-    ...createAnalyticsGoalMutation(),
-    onSuccess,
-    onError,
-  })
-  const update = useMutation({
-    ...updateAnalyticsGoalMutation(),
-    onSuccess,
-    onError,
-  })
-  const kind = form.watch('kind')
-
-  const submit = form.handleSubmit((values) => {
-    const body = formValuesToInput(values, goal ?? undefined)
-    if (goal) {
-      update.mutate({
-        path: { project_id: projectId, goal_id: goal.id },
-        body,
-      })
-    } else {
-      create.mutate({ path: { project_id: projectId }, body })
-    }
-  })
-
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
-        <DialogHeader>
-          <DialogTitle>
-            {goal ? `Edit ${goal.name}` : 'Add a conversion'}
-          </DialogTitle>
-          <DialogDescription>
-            Count the visitors who did something that matters. Applies to events
-            already recorded too.
-          </DialogDescription>
-        </DialogHeader>
-        <Form {...form}>
-          <form onSubmit={submit} className="space-y-4">
-            <FormField
-              control={form.control}
-              name="name"
-              render={({ field }) => (
-                <FormItem>
-                  <FormLabel>Name</FormLabel>
-                  <FormControl>
-                    <Input placeholder="Signup" {...field} />
-                  </FormControl>
-                  <FormMessage />
-                </FormItem>
-              )}
-            />
-            <FormField
-              control={form.control}
-              name="kind"
-              render={({ field }) => (
-                <FormItem>
-                  <FormLabel>Counts when a visitor</FormLabel>
-                  <FormControl>
-                    <RadioGroup
-                      value={field.value}
-                      onValueChange={field.onChange}
-                      className="grid grid-cols-1 gap-2 sm:grid-cols-2"
-                    >
-                      <KindCard
-                        value="event"
-                        title="Triggers an event"
-                        example="signup, purchase, outbound_click"
-                      />
-                      <KindCard
-                        value="page"
-                        title="Visits a page"
-                        example="/thank-you or /docs/*"
-                      />
-                    </RadioGroup>
-                  </FormControl>
-                </FormItem>
-              )}
-            />
-            {kind === 'event' ? (
-              <>
-                <FormField
-                  control={form.control}
-                  name="eventName"
-                  render={({ field }) => (
-                    <FormItem>
-                      <FormLabel>Event name</FormLabel>
-                      <FormControl>
-                        <Input placeholder="signup" {...field} />
-                      </FormControl>
-                      <FormDescription>
-                        The name passed to <code>track()</code>, or a built-in
-                        event such as <code>file_download</code>.
-                      </FormDescription>
-                      <FormMessage />
-                    </FormItem>
-                  )}
-                />
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  <FormField
-                    control={form.control}
-                    name="propertyKey"
-                    render={({ field }) => (
-                      <FormItem>
-                        <FormLabel>Only when property (optional)</FormLabel>
-                        <FormControl>
-                          <Input placeholder="plan" {...field} />
-                        </FormControl>
-                        <FormMessage />
-                      </FormItem>
-                    )}
-                  />
-                  <FormField
-                    control={form.control}
-                    name="propertyValue"
-                    render={({ field }) => (
-                      <FormItem>
-                        <FormLabel>equals</FormLabel>
-                        <FormControl>
-                          <Input placeholder="pro" {...field} />
-                        </FormControl>
-                        <FormMessage />
-                      </FormItem>
-                    )}
-                  />
-                </div>
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_120px]">
-                  <FormField
-                    control={form.control}
-                    name="revenueProperty"
-                    render={({ field }) => (
-                      <FormItem>
-                        <FormLabel>Revenue property (optional)</FormLabel>
-                        <FormControl>
-                          <Input placeholder="amount" {...field} />
-                        </FormControl>
-                        <FormDescription>
-                          An event property holding a number, e.g.{' '}
-                          <code>{"track('purchase', { amount: 49 })"}</code>.
-                        </FormDescription>
-                        <FormMessage />
-                      </FormItem>
-                    )}
-                  />
-                  <FormField
-                    control={form.control}
-                    name="revenueCurrency"
-                    render={({ field }) => (
-                      <FormItem>
-                        <FormLabel>Currency</FormLabel>
-                        <FormControl>
-                          <Input placeholder="EUR" maxLength={3} {...field} />
-                        </FormControl>
-                        <FormMessage />
-                      </FormItem>
-                    )}
-                  />
-                </div>
-              </>
-            ) : (
-              <FormField
-                control={form.control}
-                name="pagePath"
-                render={({ field }) => (
-                  <FormItem>
-                    <FormLabel>Page path</FormLabel>
-                    <FormControl>
-                      <Input placeholder="/thank-you" {...field} />
-                    </FormControl>
-                    <FormDescription>
-                      <code>*</code> matches anything, e.g. <code>/blog/*</code>
-                      .
-                    </FormDescription>
-                    <FormMessage />
-                  </FormItem>
-                )}
-              />
-            )}
-            <DialogFooter>
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => onOpenChange(false)}
-              >
-                Cancel
-              </Button>
-              <Button
-                type="submit"
-                disabled={create.isPending || update.isPending}
-              >
-                {goal ? 'Save' : 'Add conversion'}
-              </Button>
-            </DialogFooter>
-          </form>
-        </Form>
-      </DialogContent>
-    </Dialog>
-  )
-}
-
-function KindCard({
-  value,
-  title,
-  example,
-}: {
-  value: string
-  title: string
-  example: string
-}) {
-  const id = `conversion-kind-${value}`
-  return (
-    <label
-      htmlFor={id}
-      className="flex cursor-pointer items-start gap-3 rounded-md border p-3 has-[[data-state=checked]]:border-primary"
-    >
-      <RadioGroupItem id={id} value={value} className="mt-0.5" />
-      <span>
-        <span className="block text-sm font-medium">{title}</span>
-        <span className="block text-xs text-muted-foreground">{example}</span>
-      </span>
-    </label>
   )
 }

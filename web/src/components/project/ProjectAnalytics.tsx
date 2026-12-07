@@ -1203,7 +1203,7 @@ export function ProjectAnalytics({ project }: ProjectAnalyticsProps) {
         element={<AnalyticsSettingsPage project={project} />}
       />
       <Route
-        path="conversions"
+        path="conversions/*"
         element={<AnalyticsConversionsPage project={project} />}
       />
       <Route
