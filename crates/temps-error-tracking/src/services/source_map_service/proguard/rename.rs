@@ -11,15 +11,15 @@
 //!
 //! Bounded: only the [`SCAN_GROUPS`] most recently seen groups of the last
 //! [`WINDOW_DAYS`] days are looked at, the database picks the ones whose
-//! newest event names the mapping, and their stacks are read
-//! [`CHUNK_GROUPS`] at a time, never whole events. A group past the bound
-//! is still renamed when it is read.
+//! newest event names the mapping, and [`CHUNK_GROUPS`] groups at a time
+//! have their stacks read (never whole events) and are renamed in one
+//! statement. A group past the bound is still renamed when it is read.
 
 use sea_orm::{ConnectionTrait, DbBackend, DbErr, Statement};
 use serde_json::Value;
 
 use super::super::SourceMapService;
-use crate::services::error_crud_service::rename_deobfuscated_group;
+use crate::services::error_crud_service::{rename_deobfuscated_groups, DeobfuscatedRename};
 
 /// Most recently seen groups of a project an upload looks at, at most.
 const SCAN_GROUPS: i64 = 500;
@@ -126,28 +126,24 @@ impl SourceMapService {
                     [project_id.into(), chunk.to_vec().into()],
                 ))
                 .await?;
+            let mut renames = Vec::with_capacity(rows.len());
             for row in rows {
                 let group_id: i32 = row.try_get("", "id")?;
                 let stored_type: String = row.try_get("", "exception_type")?;
                 let stacks: Value = row.try_get("", "stacks")?;
                 let event = serde_json::json!({ "sentry": stacks });
-                let Some(revealed) = self.proguard_exception_type(project_id, &event).await else {
-                    continue;
-                };
-                // Only a group still carrying the newest event's stored
-                // type is renamed: one renamed in between keeps its name.
-                if rename_deobfuscated_group(
-                    self.db.as_ref(),
-                    project_id,
-                    group_id,
-                    &stored_type,
-                    &revealed,
-                )
-                .await?
-                {
-                    renamed += 1;
+                if let Some(revealed) = self.proguard_exception_type(project_id, &event).await {
+                    renames.push(DeobfuscatedRename {
+                        group_id,
+                        from: stored_type,
+                        to: revealed,
+                    });
                 }
             }
+            // One statement per chunk. Only a group still carrying the
+            // newest event's stored type is renamed: one renamed in between
+            // keeps its name.
+            renamed += rename_deobfuscated_groups(self.db.as_ref(), project_id, &renames).await?;
         }
         Ok(renamed)
     }

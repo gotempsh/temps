@@ -635,6 +635,10 @@ mod database {
             .process_error_event(obfuscated_crash(project, &[BUILD_UUID], "waiting"))
             .await
             .expect("ingest");
+        let waiting_too = tracking
+            .process_error_event(obfuscated_crash(project, &[BUILD_UUID], "waiting-too"))
+            .await
+            .expect("ingest");
         let renamed_since = tracking
             .process_error_event(obfuscated_crash(project, &[BUILD_UUID], "renamed-since"))
             .await
@@ -674,6 +678,14 @@ mod database {
         }
         assert_eq!(
             stored(&tracking, waiting, project).await,
+            (
+                "PaymentFailed".into(),
+                "PaymentFailed: Card declined".into()
+            )
+        );
+        // Both waiting groups are renamed by the same statement.
+        assert_eq!(
+            stored(&tracking, waiting_too, project).await,
             (
                 "PaymentFailed".into(),
                 "PaymentFailed: Card declined".into()

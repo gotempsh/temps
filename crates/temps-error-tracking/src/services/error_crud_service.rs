@@ -1078,6 +1078,14 @@ pub(crate) fn canonical_group_status(status: &str) -> Result<&'static str, Error
         })
 }
 
+/// One group a ProGuard mapping renames: the obfuscated type `from` it
+/// still carries, and the type `to` the mapping revealed.
+pub(crate) struct DeobfuscatedRename {
+    pub group_id: i32,
+    pub from: String,
+    pub to: String,
+}
+
 /// Give group `group_id` the exception type `to` that a ProGuard mapping
 /// revealed for `from`, and the title that goes with it (`Type: message`).
 /// Only a group still named `from` changes, so a group renamed since, or
@@ -1089,21 +1097,49 @@ pub(crate) async fn rename_deobfuscated_group<C: ConnectionTrait>(
     from: &str,
     to: &str,
 ) -> Result<bool, sea_orm::DbErr> {
-    if from == to || to.trim().is_empty() {
-        return Ok(false);
+    let rename = DeobfuscatedRename {
+        group_id,
+        from: from.to_string(),
+        to: to.to_string(),
+    };
+    Ok(rename_deobfuscated_groups(db, project_id, &[rename]).await? > 0)
+}
+
+/// [`rename_deobfuscated_group`] for many groups of one project, in one
+/// statement. A rename that changes nothing (same type, or an empty one) is
+/// skipped. The number of groups changed.
+pub(crate) async fn rename_deobfuscated_groups<C: ConnectionTrait>(
+    db: &C,
+    project_id: i32,
+    renames: &[DeobfuscatedRename],
+) -> Result<usize, sea_orm::DbErr> {
+    let renames: Vec<&DeobfuscatedRename> = renames
+        .iter()
+        .filter(|rename| rename.from != rename.to && !rename.to.trim().is_empty())
+        .collect();
+    if renames.is_empty() {
+        return Ok(0);
     }
-    let changed = db
-        .execute(Statement::from_sql_and_values(
+    let ids: Vec<i32> = renames.iter().map(|rename| rename.group_id).collect();
+    let froms: Vec<String> = renames.iter().map(|rename| rename.from.clone()).collect();
+    let tos: Vec<String> = renames.iter().map(|rename| rename.to.clone()).collect();
+    let rows = db
+        .query_all(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
-            "UPDATE error_groups SET error_type = $4, updated_at = NOW(), \
-               title = CASE WHEN left(title, char_length($3)) = $3 \
-                 THEN $4 || substr(title, char_length($3) + 1) ELSE title END \
-             WHERE id = $1 AND project_id = $2 AND error_type = $3",
-            [group_id.into(), project_id.into(), from.into(), to.into()],
+            "UPDATE error_groups g SET error_type = v.to_type, updated_at = NOW(), \
+               title = CASE WHEN left(g.title, char_length(v.from_type)) = v.from_type \
+                 THEN v.to_type || substr(g.title, char_length(v.from_type) + 1) \
+                 ELSE g.title END \
+             FROM unnest($2::int4[], $3::text[], $4::text[]) AS v(id, from_type, to_type) \
+             WHERE g.id = v.id AND g.project_id = $1 AND g.error_type = v.from_type \
+             RETURNING g.id, v.from_type, v.to_type",
+            [project_id.into(), ids.into(), froms.into(), tos.into()],
         ))
-        .await?
-        .rows_affected();
-    if changed > 0 {
+        .await?;
+    for row in &rows {
+        let group_id: i32 = row.try_get("", "id")?;
+        let from: String = row.try_get("", "from_type")?;
+        let to: String = row.try_get("", "to_type")?;
         tracing::info!(
             project_id,
             group_id,
@@ -1112,7 +1148,7 @@ pub(crate) async fn rename_deobfuscated_group<C: ConnectionTrait>(
             "Error group renamed after its ProGuard mapping was uploaded"
         );
     }
-    Ok(changed > 0)
+    Ok(rows.len())
 }
 
 #[cfg(test)]
