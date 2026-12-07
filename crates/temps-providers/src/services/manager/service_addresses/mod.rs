@@ -94,8 +94,40 @@ pub(super) fn record_observation(
     };
 }
 
+/// Keep in `proposed` (a configuration about to replace `stored` under the
+/// service's row lock) the overlay address and order `stored` records, when
+/// `proposed` carries an older observation of the address or none at all
+/// ([`ObservationOrder::may_replace`]): a copy read before a later
+/// observation was stored (a create's answer that waited, a settings save)
+/// does not write its older address back. The pair is kept or replaced
+/// together; every other key of `proposed` is left as it is. Returns the
+/// order kept, `None` when `proposed` is written as it is.
+pub(super) fn keep_later_observed_address(
+    stored: &HashMap<String, serde_json::Value>,
+    proposed: &mut HashMap<String, serde_json::Value>,
+) -> Option<ObservationOrder> {
+    let stored_order = stored_observation(stored)?;
+    let proposed_order = stored_observation(proposed);
+    if proposed_order
+        .as_ref()
+        .is_some_and(|order| order.may_replace(Some(&stored_order)))
+    {
+        return None;
+    }
+    let stored_ip = stored.get(COMPUTE_IP);
+    if proposed.get(COMPUTE_IP) == stored_ip && proposed_order.as_ref() == Some(&stored_order) {
+        return None;
+    }
+    match stored_ip {
+        Some(ip) => proposed.insert(COMPUTE_IP.to_string(), ip.clone()),
+        None => proposed.remove(COMPUTE_IP),
+    };
+    record_observation(proposed, Some(&stored_order));
+    Some(stored_order)
+}
+
 /// [`ObservationOrder`] for a log line.
-fn describe(order: &ObservationOrder) -> String {
+pub(super) fn describe(order: &ObservationOrder) -> String {
     match order {
         ObservationOrder::Stamped(stamp) => stamp.to_parameter(),
         ObservationOrder::Received(at) => format!("unstamped, received {}", at.to_rfc3339()),

@@ -520,43 +520,51 @@ impl ExternalServiceManager {
             };
         if let Some(encrypted) = current.config.as_deref() {
             let stored = parse(encrypted)?;
-            if let Some(auth) =
+            let auth =
                 crate::externalsvc::postgres_cluster::ClusterAuthSecrets::from_parameters(&stored)
                     .map_err(|e| ExternalServiceError::ParameterValidationFailed {
-                    service_id,
-                    reason: e.to_string(),
-                })?
-            {
-                let proposed = match &active.config {
-                    sea_orm::ActiveValue::Set(Some(value))
-                    | sea_orm::ActiveValue::Unchanged(Some(value)) => value,
-                    _ => {
-                        return Err(ExternalServiceError::ParameterValidationFailed {
-                            service_id,
-                            reason: "Cluster credentials cannot be removed".to_string(),
-                        })
-                    }
-                };
-                let mut parameters = parse(proposed)?;
-                auth.insert_into(&mut parameters);
-                if cluster_auth_version(&stored) >= CLUSTER_INFRA_AUTH_VERSION {
-                    parameters.insert(
-                        CLUSTER_AUTH_VERSION_KEY.to_string(),
-                        stored[CLUSTER_AUTH_VERSION_KEY].clone(),
+                        service_id,
+                        reason: e.to_string(),
+                    })?;
+            let proposed = match &active.config {
+                sea_orm::ActiveValue::Set(Some(value))
+                | sea_orm::ActiveValue::Unchanged(Some(value)) => Some(parse(value)?),
+                _ if auth.is_some() => {
+                    return Err(ExternalServiceError::ParameterValidationFailed {
+                        service_id,
+                        reason: "Cluster credentials cannot be removed".to_string(),
+                    })
+                }
+                _ => None,
+            };
+            if let Some(mut parameters) = proposed {
+                // The overlay address and its order are merged here, under
+                // the lock: a copy read before a later observation of the
+                // address was stored does not write the older one back.
+                let kept =
+                    super::service_addresses::keep_later_observed_address(&stored, &mut parameters);
+                if let Some(kept) = &kept {
+                    tracing::info!(
+                        service_id,
+                        stored_observed = %super::service_addresses::describe(kept),
+                        "kept the stored overlay address, observed after the one in the \
+                         configuration being saved"
                     );
                 }
-                let json = serde_json::to_string(&parameters).map_err(|e| {
-                    ExternalServiceError::InternalError {
-                        reason: e.to_string(),
+                let mut changed = kept.is_some();
+                if let Some(auth) = auth {
+                    auth.insert_into(&mut parameters);
+                    if cluster_auth_version(&stored) >= CLUSTER_INFRA_AUTH_VERSION {
+                        parameters.insert(
+                            CLUSTER_AUTH_VERSION_KEY.to_string(),
+                            stored[CLUSTER_AUTH_VERSION_KEY].clone(),
+                        );
                     }
-                })?;
-                active.config = Set(Some(
-                    self.encryption_service.encrypt_string(&json).map_err(|e| {
-                        ExternalServiceError::InternalError {
-                            reason: e.to_string(),
-                        }
-                    })?,
-                ));
+                    changed = true;
+                }
+                if changed {
+                    active.config = Set(Some(self.encrypt_parameters(&parameters)?));
+                }
             }
         }
         Ok(active.update(txn).await?)
@@ -720,6 +728,121 @@ mod tests {
                 "'{operator_set}' is operator-facing and must survive a plugin re-init"
             );
         }
+    }
+
+    /// Saves service 9's configuration over `stored`, as `proposed` (read
+    /// before `stored` was written), and returns the parameters written.
+    async fn save_over(
+        stored: serde_json::Value,
+        proposed: serde_json::Value,
+    ) -> HashMap<String, serde_json::Value> {
+        let row = encrypted_service_model(9, stored);
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_exec_results([sea_orm::MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 0,
+                }])
+                .append_query_results([vec![row.clone()]])
+                .append_query_results([vec![row.clone()]])
+                .into_connection(),
+        );
+        let manager = mock_service_manager_with_db(db.clone());
+        let proposed: HashMap<String, serde_json::Value> =
+            serde_json::from_value(proposed).unwrap();
+        let mut active: external_services::ActiveModel = row.into();
+        active.config = Set(Some(manager.encrypt_parameters(&proposed).unwrap()));
+        manager.persist_service_config(9, active).await.unwrap();
+        let encryption = Arc::clone(&manager.encryption_service);
+        drop(manager);
+        let db = Arc::try_unwrap(db).unwrap_or_else(|_| panic!("test database still has owners"));
+        let log = db.into_transaction_log();
+        let update = log[0]
+            .statements()
+            .iter()
+            .find(|s| s.sql.starts_with("UPDATE"))
+            .cloned()
+            .expect("the configuration is written");
+        update
+            .values
+            .expect("the update binds its values")
+            .0
+            .into_iter()
+            .find_map(|value| match value {
+                sea_orm::Value::String(Some(text)) => encryption.decrypt_string(&text).ok(),
+                _ => None,
+            })
+            .map(|json| serde_json::from_str(&json).unwrap())
+            .expect("an encrypted configuration is written")
+    }
+
+    /// A configuration read before a later observation of the service's
+    /// overlay address was stored (a create's answer that waited while a
+    /// heartbeat stored seq 3, a settings save) does not write its older
+    /// address and order back: the pair stored under the row lock is kept,
+    /// and the rest of the configuration is saved.
+    #[tokio::test]
+    async fn a_save_keeps_an_overlay_address_observed_after_the_copy_it_carries() {
+        let written = save_over(
+            serde_json::json!({
+                "compute_ip": "10.0.4.251",
+                "compute_ip_observed": "test-agent-boot/3",
+                "port": "5432",
+            }),
+            serde_json::json!({
+                "compute_ip": "10.0.4.252",
+                "compute_ip_observed": "test-agent-boot/2",
+                "port": "5433",
+            }),
+        )
+        .await;
+        assert_eq!(written["compute_ip"], "10.0.4.251");
+        assert_eq!(written["compute_ip_observed"], "test-agent-boot/3");
+        assert_eq!(written["port"], "5433", "the rest is saved");
+
+        // No order at all (a copy read before any was recorded) does not
+        // replace a recorded one either.
+        let written = save_over(
+            serde_json::json!({
+                "compute_ip": "10.0.4.251",
+                "compute_ip_observed": "test-agent-boot/3",
+            }),
+            serde_json::json!({ "compute_ip": "10.0.4.250", "port": "5433" }),
+        )
+        .await;
+        assert_eq!(written["compute_ip"], "10.0.4.251");
+        assert_eq!(written["compute_ip_observed"], "test-agent-boot/3");
+    }
+
+    /// A newer observation (a create answered after what is stored) is
+    /// written, as is one confirming the stored pair, and an address with
+    /// no order stored is replaced by any.
+    #[tokio::test]
+    async fn a_save_writes_an_overlay_address_observed_after_the_stored_one() {
+        let written = save_over(
+            serde_json::json!({
+                "compute_ip": "10.0.4.251",
+                "compute_ip_observed": "test-agent-boot/3",
+            }),
+            serde_json::json!({
+                "compute_ip": "10.0.4.252",
+                "compute_ip_observed": "test-agent-boot/4",
+            }),
+        )
+        .await;
+        assert_eq!(written["compute_ip"], "10.0.4.252");
+        assert_eq!(written["compute_ip_observed"], "test-agent-boot/4");
+
+        let written = save_over(
+            serde_json::json!({ "compute_ip": "10.0.4.251" }),
+            serde_json::json!({
+                "compute_ip": "10.0.4.252",
+                "compute_ip_received_at": "2030-03-17T17:46:40Z",
+            }),
+        )
+        .await;
+        assert_eq!(written["compute_ip"], "10.0.4.252");
+        assert_eq!(written["compute_ip_received_at"], "2030-03-17T17:46:40Z");
     }
 
     #[tokio::test]
