@@ -1110,6 +1110,22 @@ pub async fn update_database_backup_schedule(
         project_id,
         &state.project_access_checker
     );
+    // The scheduler dumps a shared database for every project the schedule
+    // was authorized for at creation, so changing or re-enabling it needs
+    // what creating it needed in each of them.
+    let current = state.service.get_schedule(project_id, schedule_id).await?;
+    require_permission_on_projects(
+        state.project_access_checker.as_deref(),
+        &auth,
+        &current.authorized_project_ids,
+        Permission::BackupsCreate,
+        &format!(
+            "database '{}' on service {} (schedule {})",
+            current.database_name, current.service_id, current.id
+        ),
+        "change the schedule of",
+    )
+    .await?;
     let mut fields_changed = Vec::new();
     if request.cron_expression.is_some() {
         fields_changed.push("cron_expression".to_string());

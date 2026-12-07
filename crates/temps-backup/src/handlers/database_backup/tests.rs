@@ -112,7 +112,14 @@ fn metadata() -> RequestMetadata {
 /// The state over an empty database: an authorized request gets past the
 /// guards and fails in the service (never with 401 or 403).
 fn state(checker: Option<Arc<dyn ProjectAccessChecker>>) -> Arc<DatabaseBackupAppState> {
-    let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+    state_over(MockDatabase::new(DatabaseBackend::Postgres), checker)
+}
+
+fn state_over(
+    db: MockDatabase,
+    checker: Option<Arc<dyn ProjectAccessChecker>>,
+) -> Arc<DatabaseBackupAppState> {
+    let db = Arc::new(db.into_connection());
     let encryption = Arc::new(temps_core::EncryptionService::new_from_password(
         "database-backup-handler-tests",
     ));
@@ -450,6 +457,100 @@ async fn a_database_shared_with_another_project_needs_the_permission_there_too()
     )
     .await
     .is_ok());
+}
+
+/// A schedule of a database shared with `OTHER_PROJECT`, as the mock
+/// database returns it.
+fn shared_schedule() -> database_backup_schedules::Model {
+    let now = chrono::Utc::now();
+    database_backup_schedules::Model {
+        id: 9,
+        project_id: PROJECT,
+        service_id: 10,
+        database_name: "shop".to_string(),
+        cron_expression: "0 3 * * *".to_string(),
+        retention_days: 7,
+        enabled: false,
+        authorized_project_ids: vec![OTHER_PROJECT],
+        next_run_at: None,
+        last_run_at: None,
+        created_by: None,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+#[tokio::test]
+async fn changing_a_shared_schedule_needs_the_permission_in_every_project_it_dumps_for() {
+    // Owner here, nothing in the project the schedule also dumps for:
+    // re-enabling it would start backups they could not create.
+    let only_here: Arc<dyn ProjectAccessChecker> =
+        Arc::new(TeamRoles(BTreeMap::from([(PROJECT, TeamRole::Owner)])));
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![shared_schedule()]]);
+    let mut enable = request(Action::UpdateSchedule, PROJECT);
+    *enable.body_mut() = Body::from(r#"{"enabled":true}"#);
+    enable.extensions_mut().insert(metadata());
+    enable
+        .extensions_mut()
+        .insert(AuthContext::new_session(user(), Role::User));
+    let response = configure_routes()
+        .with_state(state_over(db, Some(only_here)))
+        .oneshot(enable)
+        .await
+        .expect("router response");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let problem: serde_json::Value = serde_json::from_slice(&body).expect("problem json");
+    let detail = problem["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains("schedule 9") && detail.contains("shared with projects [8]"),
+        "{detail}"
+    );
+
+    // A deployer there may back the database up now but not schedule it,
+    // like creating the schedule; an admin there may.
+    let deployer_there: Arc<dyn ProjectAccessChecker> = Arc::new(TeamRoles(BTreeMap::from([
+        (PROJECT, TeamRole::Owner),
+        (OTHER_PROJECT, TeamRole::Deployer),
+    ])));
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![shared_schedule()]]);
+    let mut enable = request(Action::UpdateSchedule, PROJECT);
+    *enable.body_mut() = Body::from(r#"{"enabled":true}"#);
+    enable.extensions_mut().insert(metadata());
+    enable
+        .extensions_mut()
+        .insert(AuthContext::new_session(user(), Role::User));
+    let status = configure_routes()
+        .with_state(state_over(db, Some(deployer_there)))
+        .oneshot(enable)
+        .await
+        .expect("router response")
+        .status();
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let both: Arc<dyn ProjectAccessChecker> = Arc::new(TeamRoles(BTreeMap::from([
+        (PROJECT, TeamRole::Owner),
+        (OTHER_PROJECT, TeamRole::Admin),
+    ])));
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![shared_schedule()]]);
+    let mut enable = request(Action::UpdateSchedule, PROJECT);
+    *enable.body_mut() = Body::from(r#"{"enabled":true}"#);
+    enable.extensions_mut().insert(metadata());
+    enable
+        .extensions_mut()
+        .insert(AuthContext::new_session(user(), Role::User));
+    let status = configure_routes()
+        .with_state(state_over(db, Some(both)))
+        .oneshot(enable)
+        .await
+        .expect("router response")
+        .status();
+    assert!(!is_denied(status), "{status}");
 }
 
 // ── Errors ────────────────────────────────────────────────────────────────
