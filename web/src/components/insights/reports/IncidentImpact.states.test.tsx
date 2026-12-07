@@ -125,6 +125,35 @@ test('a metric with no earlier weeks draws no bars to compare', () => {
   expect(html).not.toContain('role="img"')
 })
 
+test('a metric without enough earlier weeks shows no usual value or shortfall', () => {
+  const c = client()
+  c.setQueryData(
+    key,
+    response({
+      baseline_weeks: 1,
+      metrics: [
+        metric({
+          during: 12,
+          baseline: [{ weeks_ago: 1, value: 88, start: '', end: '' }],
+          baseline_mean: 88,
+          baseline_min: 88,
+          baseline_max: 88,
+          change: -76,
+          relative_change: -0.86,
+          estimated_shortfall: 76,
+          verdict: 'not_enough_data',
+          verdict_reason:
+            'Only 1 earlier week(s) at the same weekday and hour to compare with; 2 are needed',
+        }),
+      ],
+    })
+  )
+  const html = render(c)
+  expect(html).toContain('Only 1 earlier week(s)')
+  expect(html).not.toContain('usually 88')
+  expect(html).not.toContain('76 fewer than usual')
+})
+
 test('an ongoing incident says so', () => {
   const c = client()
   c.setQueryData(

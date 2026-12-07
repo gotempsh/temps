@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import type { IncidentMetric, IncidentSource } from '@/api/client/types.gen'
-import { fmtMinorMoney } from '@/lib/insights-format'
+import { fmtMinorMoney, fmtRelativeChange } from '@/lib/insights-format'
 
 /** The incident a report reads, from its URL; null when it names none. */
 export function incidentParams(state: {
@@ -54,8 +54,27 @@ export function fmtIncidentValue(
   return Math.round(value).toLocaleString('en-US')
 }
 
+/**
+ * "usually 88 · −12.0%", only when there is a baseline to judge against: a
+ * metric without enough earlier weeks says so in its verdict, and a
+ * "usual" value beside it would contradict that.
+ */
+export function usualLine(metric: IncidentMetric): string | null {
+  if (
+    metric.verdict === 'not_enough_data' ||
+    metric.baseline_mean === null ||
+    metric.baseline_mean === undefined
+  )
+    return null
+  const usual = `usually ${fmtIncidentValue(metric, metric.baseline_mean)}`
+  return metric.relative_change === null || metric.relative_change === undefined
+    ? usual
+    : `${usual} · ${fmtRelativeChange(metric.relative_change)}`
+}
+
 /** "≈ 120 fewer than usual" from the shortfall against the baseline. */
 export function shortfallLine(metric: IncidentMetric): string | null {
+  if (metric.verdict === 'not_enough_data') return null
   const gap = metric.estimated_shortfall
   if (gap === null || gap === undefined || Math.round(gap) === 0) return null
   const amount = fmtIncidentValue(metric, Math.abs(gap))

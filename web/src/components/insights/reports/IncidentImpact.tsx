@@ -24,7 +24,6 @@ import { ReadFailure } from '@/components/ui/read-failure'
 import { Skeleton } from '@/components/ui/skeleton'
 import { baselineVerdict } from '@/components/insights/verdict'
 import { InsightUnavailable } from '@/components/insights/InsightUnavailable'
-import { fmtRelativeChange } from '@/lib/insights-format'
 import {
   INCIDENT_METRIC_LABEL,
   baselineWeeksLabel,
@@ -33,6 +32,7 @@ import {
   fmtIncidentValue,
   incidentParams,
   shortfallLine,
+  usualLine,
 } from './incident-impact-params'
 
 function MetricCard({ metric }: { metric: IncidentMetric }) {
@@ -47,6 +47,7 @@ function MetricCard({ metric }: { metric: IncidentMetric }) {
   ]
   const top = Math.max(1, ...bars.map((b) => b.value))
   const shortfall = shortfallLine(metric)
+  const usual = usualLine(metric)
   return (
     <Card>
       <CardContent className="space-y-3 p-4">
@@ -60,13 +61,9 @@ function MetricCard({ metric }: { metric: IncidentMetric }) {
           <p className="text-2xl font-semibold tabular-nums">
             {fmtIncidentValue(metric, metric.during)}
           </p>
-          <p className="text-xs text-muted-foreground">
-            usually {fmtIncidentValue(metric, metric.baseline_mean)}
-            {metric.relative_change !== null &&
-            metric.relative_change !== undefined
-              ? ` · ${fmtRelativeChange(metric.relative_change)}`
-              : ''}
-          </p>
+          {usual ? (
+            <p className="text-xs text-muted-foreground">{usual}</p>
+          ) : null}
           {shortfall ? (
             <p className="text-sm font-medium">{shortfall}</p>
           ) : null}
