@@ -226,6 +226,8 @@ use absent_removal::{container_already_absent, remove_absent_service_volumes};
 mod overlay_address;
 pub(crate) use overlay_address::attach_to_overlay_if_present;
 use overlay_address::{created_as_managed_service, extract_overlay_ip};
+mod started_container;
+use started_container::{assigned_host_port, started_container_id, started_host_port};
 
 fn error_response(status: StatusCode, message: String) -> impl IntoResponse {
     (
@@ -618,28 +620,30 @@ async fn run_service_create(
             // auto-assign port path.
             let mut compute_ip: Option<String> = None;
             // Stamped as read ([`crate::observation::observe_fallible`]).
-            let (inspected, stamp) = crate::observation::observe_fallible(
-                &container_name,
-                docker.inspect_container(&container_name, None::<InspectContainerOptions>),
-            )
-            .await;
+            let inspect = || {
+                crate::observation::observe_fallible(
+                    &container_name,
+                    docker.inspect_container(&container_name, None::<InspectContainerOptions>),
+                )
+            };
+            // A port left to Docker is assigned at start: without a fixed
+            // one, read once more, under the same bound, if the first read
+            // did not see it.
+            let auto_only = has_auto_assign && first_host_port == 0;
+            let (mut inspected, mut stamp) = inspect().await;
+            if auto_only
+                && inspected
+                    .as_ref()
+                    .ok()
+                    .and_then(assigned_host_port)
+                    .is_none()
+            {
+                (inspected, stamp) = inspect().await;
+            }
             match inspected {
                 Ok(info) => {
-                    if has_auto_assign && first_host_port == 0 {
-                        if let Some(network_settings) = &info.network_settings {
-                            if let Some(ports) = &network_settings.ports {
-                                'find: for bindings in ports.values().flatten() {
-                                    for binding in bindings {
-                                        if let Some(hp) = &binding.host_port {
-                                            if let Ok(port) = hp.parse::<u16>() {
-                                                first_host_port = port;
-                                                break 'find;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    if auto_only {
+                        first_host_port = assigned_host_port(&info).unwrap_or(0);
                     }
                     compute_ip = extract_overlay_ip(&info);
                 }
@@ -660,6 +664,16 @@ async fn run_service_create(
                     &created_volumes,
                 )
                 .await;
+            }
+
+            if auto_only && first_host_port == 0 {
+                let message = format!(
+                    "container {container_name} ({}) of service {} was started, but the host \
+                     port Docker assigned to it could not be read",
+                    response.id, request.name
+                );
+                tracing::error!(container = %container_name, "{}", message);
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
             }
 
             tracing::info!(
@@ -940,14 +954,6 @@ pub(crate) fn node_attachment(state: &AgentState, network: Option<String>) -> No
     }
 }
 
-/// The ID of a container just started: the one its inspect read, else the
-/// one its create returned; `None` when neither is known.
-fn started_container_id(inspected: Option<String>, created: Option<String>) -> Option<String> {
-    inspected
-        .filter(|id| !id.is_empty())
-        .or(created.filter(|id| !id.is_empty()))
-}
-
 /// Create (or recreate) a database container from its admitted workload
 /// spec (ADR-055 Phase 4, `enforce` mode).
 ///
@@ -1097,32 +1103,36 @@ pub async fn create_service_workload(
         );
     }
 
-    let mut host_port = plan.host_port().unwrap_or(0);
+    // Stamped as read ([`crate::observation::observe_fallible`]).
+    let inspect = || {
+        crate::observation::observe_fallible(
+            &container_name,
+            docker.inspect_container(&container_name, None::<InspectContainerOptions>),
+        )
+    };
+    let (mut inspected, mut stamp) = inspect().await;
+    if plan.host_port().is_none()
+        && inspected
+            .as_ref()
+            .ok()
+            .and_then(assigned_host_port)
+            .is_none()
+    {
+        // Docker assigns the host port at start: read once more, under the
+        // same bound, before answering without one.
+        tracing::warn!(
+            container = %container_name,
+            "The host port Docker assigned was not read after start; reading the container again"
+        );
+        (inspected, stamp) = inspect().await;
+    }
     let mut compute_ip = None;
     let mut inspected_id = None;
-    // Stamped as read ([`crate::observation::observe_fallible`]).
-    let (inspected, stamp) = crate::observation::observe_fallible(
-        &container_name,
-        docker.inspect_container(&container_name, None::<InspectContainerOptions>),
-    )
-    .await;
+    let mut assigned = None;
     match inspected {
         Ok(info) => {
             inspected_id = info.id.clone();
-            if host_port == 0 {
-                host_port = info
-                    .network_settings
-                    .as_ref()
-                    .and_then(|n| n.ports.as_ref())
-                    .and_then(|ports| {
-                        ports
-                            .values()
-                            .flatten()
-                            .flatten()
-                            .find_map(|b| b.host_port.as_deref()?.parse::<u16>().ok())
-                    })
-                    .unwrap_or(0);
-            }
+            assigned = assigned_host_port(&info);
             compute_ip = extract_overlay_ip(&info);
         }
         Err(e) => tracing::warn!(
@@ -1139,6 +1149,16 @@ pub async fn create_service_workload(
              not be read"
         );
         tracing::error!(container = %container_name, "{}", message);
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
+    };
+    // Nor without the host port it answers on: never port 0.
+    let Some(host_port) = started_host_port(plan.host_port(), assigned) else {
+        let message = format!(
+            "container {container_name} ({container_id}) of service {} was started, but the \
+             host port Docker assigned to it could not be read",
+            request.service_name
+        );
+        tracing::error!(container = %container_name, container_id = %container_id, "{}", message);
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
     };
     tracing::info!(
@@ -3663,32 +3683,6 @@ mod injected_engine_tests {
                     .expect("an address")
             )]
         );
-    }
-}
-
-#[cfg(test)]
-mod started_container_id_tests {
-    use super::started_container_id;
-
-    /// A create whose inspect after start failed or timed out still answers
-    /// with the ID of the container it started (from the create itself);
-    /// with neither, there is no ID to answer with.
-    #[test]
-    fn a_started_container_keeps_the_id_its_create_returned() {
-        let created = || Some("created-id".to_string());
-        assert_eq!(
-            started_container_id(None, created()).as_deref(),
-            Some("created-id")
-        );
-        assert_eq!(
-            started_container_id(Some(String::new()), created()).as_deref(),
-            Some("created-id")
-        );
-        assert_eq!(
-            started_container_id(Some("inspected-id".to_string()), created()).as_deref(),
-            Some("inspected-id")
-        );
-        assert_eq!(started_container_id(None, None), None);
     }
 }
 
