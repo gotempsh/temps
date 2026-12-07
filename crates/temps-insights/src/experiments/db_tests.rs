@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
-use sea_orm::{ActiveModelTrait, ConnectionTrait, DatabaseConnection, Set, TransactionTrait};
+use sea_orm::{ActiveModelTrait, ConnectionTrait, DatabaseConnection, Set};
 use temps_analytics_funnels::goals::{AnalyticsGoalInput, AnalyticsGoalKind, AnalyticsGoalService};
 use temps_analytics_funnels::services::FunnelService;
 use temps_core::flag_exposure::{FlagExposure, FlagExposureSink};
@@ -316,15 +316,15 @@ async fn an_experiment_runs_reports_and_stops_itself_on_a_breach() {
         )
         .await
         .expect("settings");
-    let outcome = checker.tick(now).await.expect("tick").expect("leader");
+    let outcome = checker.tick(now).await.expect("tick");
     assert_eq!(outcome.notified, vec![draft.id]);
-    assert!(checker
-        .tick(now)
+    // Checked again on the next tick, but notified only the once.
+    let again = checker
+        .tick(now + Duration::minutes(5))
         .await
-        .expect("tick")
-        .expect("leader")
-        .notified
-        .is_empty());
+        .expect("tick");
+    assert_eq!(again.checked, vec![draft.id]);
+    assert!(again.notified.is_empty());
     assert_eq!(notifications.0.lock().unwrap().len(), 1);
 
     // With it, the next tick stops the experiment and serves the control.
@@ -341,7 +341,10 @@ async fn an_experiment_runs_reports_and_stops_itself_on_a_breach() {
         .await
         .expect("settings");
     assert!(after.auto_stop && !after.is_default && after.min_exposed_per_variant == 100);
-    let outcome = checker.tick(now).await.expect("tick").expect("leader");
+    let outcome = checker
+        .tick(now + Duration::minutes(10))
+        .await
+        .expect("tick");
     assert_eq!(outcome.stopped, vec![draft.id]);
     let stopped = service.get(project_id, draft.id).await.unwrap();
     assert_eq!(stopped.status, ExperimentStatus::Stopped);
@@ -373,7 +376,7 @@ async fn an_experiment_runs_reports_and_stops_itself_on_a_breach() {
         .start(project_id, second.id, now - Duration::days(8))
         .await
         .expect("start second");
-    let outcome = checker.tick(now).await.expect("tick").expect("leader");
+    let outcome = checker.tick(now).await.expect("tick");
     assert_eq!(outcome.completed, vec![second.id]);
     let error = service
         .end(
@@ -839,52 +842,91 @@ async fn the_safety_checker_reaches_every_running_experiment_in_turn() {
     )
     .with_per_tick(2);
     let now = Utc::now();
-    let first = checker.tick(now).await.expect("tick").expect("leader");
+    let first = checker.tick(now).await.expect("tick");
     assert_eq!(first.checked, vec![ids[0], ids[1]]);
     // The one left out goes first next time, then the least recent.
     let second = checker
         .tick(now + Duration::minutes(5))
         .await
-        .expect("tick")
-        .expect("leader");
+        .expect("tick");
     assert_eq!(second.checked, vec![ids[2], ids[0]]);
 }
 
 #[tokio::test]
-async fn only_the_process_holding_the_leader_lock_checks() {
+async fn two_servers_ticking_at_once_check_different_experiments() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let mut ids = Vec::new();
+    let mut service = None;
+    for slug in ["claim-a", "claim-b", "claim-c"] {
+        let real: Arc<dyn super::flags::ExperimentFlags> = Arc::new(FlagService::new(db.clone()));
+        let (_, id, svc, _) = running_experiment(&db, slug, real).await;
+        ids.push(id);
+        service = Some(svc);
+    }
+    let service = service.expect("service");
+    let checker = |per_tick| {
+        SafetyChecker::new(
+            service.clone(),
+            Arc::new(Notifications::default()),
+            Arc::new(NoopAuditLogger),
+        )
+        .with_per_tick(per_tick)
+    };
+    let (one, other) = (checker(2), checker(2));
+    let now = Utc::now();
+    let (a, b) = tokio::join!(one.tick(now), other.tick(now));
+    let (a, b) = (a.expect("tick"), b.expect("tick"));
+    let mut both: Vec<i32> = a.checked.iter().chain(&b.checked).copied().collect();
+    both.sort_unstable();
+    assert_eq!(both, ids, "each experiment checked once, by one server");
+    // Within the recheck gap, nothing is claimed again.
+    let soon = one.tick(now + Duration::seconds(30)).await.expect("tick");
+    assert!(soon.checked.is_empty());
+}
+
+#[tokio::test]
+async fn a_tick_completes_on_a_pool_of_one_connection() {
     let Some(test_db) = test_db().await else {
         return;
     };
     let db = test_db.connection_arc();
     let real: Arc<dyn super::flags::ExperimentFlags> = Arc::new(FlagService::new(db.clone()));
-    let (_, id, service, _) = running_experiment(&db, "leader", real).await;
+    let (_, id, _, _) = running_experiment(&db, "one-connection", real).await;
+    // TEMPS_DB_MAX_CONNECTIONS=1: the checker must not hold a connection
+    // while its checks ask the pool for another.
+    let mut options = sea_orm::ConnectOptions::new(test_db.database_url.clone());
+    options
+        .max_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(10));
+    let single = Arc::new(sea_orm::Database::connect(options).await.expect("connect"));
+    let flags: Arc<dyn super::flags::ExperimentFlags> = Arc::new(FlagService::new(single.clone()));
+    let (recorder, _receiver) = ExposureRecorder::new();
+    let service = Arc::new(ExperimentService::new(
+        single.clone(),
+        flags,
+        Arc::new(AnalyticsGoalService::new(single.clone())),
+        Arc::new(FunnelService::new(single.clone())),
+        Arc::new(recorder),
+        StorageProfile::postgres_only(),
+    ));
     let checker = SafetyChecker::new(
         service,
         Arc::new(Notifications::default()),
         Arc::new(NoopAuditLogger),
     );
-    // Another process is checking.
-    let other = db.begin().await.expect("begin");
-    other
-        .execute(sea_orm::Statement::from_sql_and_values(
-            sea_orm::DatabaseBackend::Postgres,
-            "SELECT pg_advisory_xact_lock($1)",
-            [super::safety::SAFETY_CHECKER_LOCK.into()],
-        ))
-        .await
-        .expect("lock");
-    assert_eq!(checker.tick(Utc::now()).await.expect("tick"), None);
-    other.commit().await.expect("release");
-    let outcome = checker
-        .tick(Utc::now())
-        .await
-        .expect("tick")
-        .expect("leader");
+    let outcome =
+        tokio::time::timeout(std::time::Duration::from_secs(30), checker.tick(Utc::now()))
+            .await
+            .expect("the tick finished")
+            .expect("tick");
     assert_eq!(outcome.checked, vec![id]);
 }
 
 #[tokio::test]
-async fn a_process_that_is_not_the_leader_still_records_running_experiments() {
+async fn every_server_records_running_experiments_on_its_tick() {
     let Some(test_db) = test_db().await else {
         return;
     };
@@ -899,17 +941,7 @@ async fn a_process_that_is_not_the_leader_still_records_running_experiments() {
         Arc::new(Notifications::default()),
         Arc::new(NoopAuditLogger),
     );
-    let other = db.begin().await.expect("begin");
-    other
-        .execute(sea_orm::Statement::from_sql_and_values(
-            sea_orm::DatabaseBackend::Postgres,
-            "SELECT pg_advisory_xact_lock($1)",
-            [super::safety::SAFETY_CHECKER_LOCK.into()],
-        ))
-        .await
-        .expect("lock");
-    assert_eq!(checker.tick(Utc::now()).await.expect("tick"), None);
-    other.commit().await.expect("release");
+    checker.tick(Utc::now()).await.expect("tick");
 
     let recorder = service.recorder();
     let offered = recorder.accepted() + recorder.dropped();
@@ -923,7 +955,7 @@ async fn a_process_that_is_not_the_leader_still_records_running_experiments() {
     assert_eq!(
         recorder.accepted() + recorder.dropped(),
         offered + 1,
-        "the tick refreshed the running experiments though it did not lead"
+        "the tick refreshed the running experiments"
     );
 }
 
@@ -1098,8 +1130,7 @@ async fn the_safety_checker_finishes_an_automatic_stop_that_failed_part_way() {
     let outcome = checker
         .tick(now + Duration::minutes(1))
         .await
-        .expect("tick")
-        .expect("leader");
+        .expect("tick");
     assert_eq!(outcome.resumed, vec![experiment_id]);
     let stopped = service.get(project_id, experiment_id).await.unwrap();
     assert_eq!(stopped.status, ExperimentStatus::Stopped);
