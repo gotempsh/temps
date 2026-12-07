@@ -1018,7 +1018,16 @@ async fn a_primary_that_takes_no_writes_while_its_keeper_reports_is_failed_over_
             .await;
         fx.wait_for(&monitor, &n2, "secondary", Duration::from_secs(240))
             .await;
-        write_on(ports[1], "before").await.expect("n1 takes writes");
+        // The app's user and database are created once the primary is up,
+        // after the monitor already reports it `primary`: wait for them.
+        let started = Instant::now();
+        while let Err(error) = write_on(ports[1], "before").await {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "n1 did not take the app's writes within 60s: {error}"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
         assert_eq!(
             unwritable_primary_verdict(&monitor_report(&cluster).await),
             UnwritablePrimaryVerdict::Writable

@@ -628,7 +628,14 @@ impl ExternalServiceManager {
     /// every lifecycle action takes before changing its status, and only
     /// while it is still a running Postgres cluster
     /// ([`lifecycle_allows_failover`], else [`UnwritablePrimaryFailoverError::NotEligible`]
-    /// via `not_eligible`). A Stop that begins meanwhile waits for the lock.
+    /// via `not_eligible`) and, with a `standby_member_id`, that member is
+    /// still one Temps may promote ([`standby_member_allows_promotion`]). A
+    /// Stop or a removal that begins meanwhile waits for the lock.
+    ///
+    /// Every read here goes through the lock's own transaction, and `step`
+    /// must not use the pool either: on a pool of one connection
+    /// (`TEMPS_DB_MAX_CONNECTIONS=1`) it would wait for the connection the
+    /// lock holds.
     ///
     /// Bounded so a stalled monitor cannot tie up a control-plane
     /// connection: the lock is waited for at most [`FAILOVER_LOCK_WAIT`]
@@ -637,6 +644,7 @@ impl ExternalServiceManager {
     pub(crate) async fn with_running_cluster_held<T, Fut>(
         &self,
         service_id: i32,
+        standby_member_id: Option<i32>,
         not_eligible: impl Fn(String) -> UnwritablePrimaryFailoverError,
         step: impl FnOnce() -> Fut,
     ) -> Result<T, UnwritablePrimaryFailoverError>
@@ -667,6 +675,18 @@ impl ExternalServiceManager {
                 return Err(not_eligible("the service was deleted".to_string()));
             };
             lifecycle_allows_failover(&service).map_err(&not_eligible)?;
+            // A removal marks its member under this same lock and commits
+            // before tearing it down, so what is read here is final.
+            if let Some(member_id) = standby_member_id {
+                let member = service_members::Entity::find_by_id(member_id)
+                    .one(&lock)
+                    .await
+                    .map_err(database)?
+                    .ok_or_else(|| {
+                        not_eligible(format!("standby member {member_id} was removed"))
+                    })?;
+                standby_member_allows_promotion(&member).map_err(&not_eligible)?;
+            }
             tokio::time::timeout(FAILOVER_LOCK_HELD_AT_MOST, step())
                 .await
                 .map_err(|_| UnwritablePrimaryFailoverError::LockHeldTooLong {
@@ -932,34 +952,29 @@ impl ExternalServiceManager {
             reason,
         };
 
-        self.with_running_cluster_held(service_id, &not_eligible, || async {
-            // A removal marks its member under this same lock and commits
-            // before tearing it down, so what is read here is final.
-            let standby_member = service_members::Entity::find_by_id(standby_member_id)
-                .one(self.db.as_ref())
-                .await
-                .map_err(|source| UnwritablePrimaryFailoverError::Database { service_id, source })?
-                .ok_or_else(|| {
-                    not_eligible(format!("standby member {standby_member_id} was removed"))
-                })?;
-            standby_member_allows_promotion(&standby_member).map_err(not_eligible)?;
-            let rows = client
-                .query(super::health::MONITOR_NODES_QUERY, &[])
-                .await
-                .map_err(|e| {
-                    unreachable(format!(
-                        "reading its nodes again failed: {}",
-                        super::health::format_pg_error(&e)
-                    ))
-                })?;
-            let now = super::health::monitor_report_from_rows(&rows);
-            decision_still_holds(decided, formation, &now).map_err(not_eligible)?;
-            match request_promotion(&client, standby).await {
-                Ok(true) => Ok(()),
-                Ok(false) => Err(rejected(format!("{standby} is already the primary"))),
-                Err(e) => Err(rejected(super::health::format_pg_error(&e))),
-            }
-        })
+        self.with_running_cluster_held(
+            service_id,
+            Some(standby_member_id),
+            &not_eligible,
+            || async {
+                let rows = client
+                    .query(super::health::MONITOR_NODES_QUERY, &[])
+                    .await
+                    .map_err(|e| {
+                        unreachable(format!(
+                            "reading its nodes again failed: {}",
+                            super::health::format_pg_error(&e)
+                        ))
+                    })?;
+                let now = super::health::monitor_report_from_rows(&rows);
+                decision_still_holds(decided, formation, &now).map_err(not_eligible)?;
+                match request_promotion(&client, standby).await {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(rejected(format!("{standby} is already the primary"))),
+                    Err(e) => Err(rejected(super::health::format_pg_error(&e))),
+                }
+            },
+        )
         .await
     }
 }

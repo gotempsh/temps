@@ -508,7 +508,7 @@ async fn a_stopping_cluster_is_seen_under_the_lifecycle_row_lock() {
     };
     let ran = std::sync::atomic::AtomicBool::new(false);
     let result = manager
-        .with_running_cluster_held(7, not_eligible, || async {
+        .with_running_cluster_held(7, None, not_eligible, || async {
             ran.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         })
@@ -535,7 +535,7 @@ async fn a_stalled_monitor_releases_the_row_lock_within_the_bound() {
     };
     let started = tokio::time::Instant::now();
     let result: Result<(), _> = manager
-        .with_running_cluster_held(7, not_eligible, std::future::pending)
+        .with_running_cluster_held(7, None, not_eligible, std::future::pending)
         .await;
     assert!(
         matches!(
@@ -561,7 +561,7 @@ async fn a_request_made_in_time_commits_and_releases_the_lock() {
         return;
     };
     let value = manager
-        .with_running_cluster_held(7, not_eligible, || async { Ok(42) })
+        .with_running_cluster_held(7, None, not_eligible, || async { Ok(42) })
         .await
         .expect("held and run");
     assert_eq!(value, 42);
@@ -808,4 +808,92 @@ fn a_failover_without_a_writer_is_not_protected() {
         "{}",
         protection.detail
     );
+}
+
+/// Greptile on #2323: everything read while the row lock is held goes
+/// through the lock's own transaction. On a pool of one connection
+/// (`TEMPS_DB_MAX_CONNECTIONS=1`) a read through the pool would wait for
+/// the connection the lock holds, and the failover would never be asked.
+/// The standby's member row is read under the lock, so a removal is seen.
+#[tokio::test]
+async fn the_standby_is_checked_under_the_lock_on_a_one_connection_pool() {
+    use sea_orm::{ActiveModelTrait, Set};
+    let database = match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(database) => database,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker runtime unavailable, skipping");
+            return;
+        }
+        Err(error) => panic!("could not create the test database: {error}"),
+    };
+    let mut options = sea_orm::ConnectOptions::new(database.database_url.clone());
+    options
+        .max_connections(1)
+        .min_connections(1)
+        .acquire_timeout(Duration::from_secs(3));
+    let db = std::sync::Arc::new(
+        sea_orm::Database::connect(options)
+            .await
+            .expect("a one-connection pool"),
+    );
+    let Some(manager) = crate::services::test_support::mock_manager(db.clone()) else {
+        println!("Docker not available, skipping");
+        return;
+    };
+    let now = chrono::Utc::now();
+    let service = external_services::ActiveModel {
+        name: Set("orders-db".to_string()),
+        service_type: Set("postgres".to_string()),
+        status: Set("running".to_string()),
+        topology: Set("cluster".to_string()),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .expect("service");
+    let standby = service_members::ActiveModel {
+        service_id: Set(service.id),
+        role: Set("replica".to_string()),
+        container_name: Set("app-ha-2".to_string()),
+        status: Set("running".to_string()),
+        ordinal: Set(2),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .expect("standby member");
+
+    let held = tokio::time::timeout(
+        Duration::from_secs(20),
+        manager.with_running_cluster_held(service.id, Some(standby.id), not_eligible, || async {
+            Ok(())
+        }),
+    )
+    .await
+    .expect("the lock's own reads never wait for the pool");
+    assert!(held.is_ok(), "{held:?}");
+
+    let mut removing: service_members::ActiveModel = standby.clone().into();
+    removing.status = Set(crate::services::MEMBER_REMOVING_STATUS.to_string());
+    removing.update(db.as_ref()).await.expect("mark removing");
+    let ran = std::sync::atomic::AtomicBool::new(false);
+    let held = tokio::time::timeout(
+        Duration::from_secs(20),
+        manager.with_running_cluster_held(service.id, Some(standby.id), not_eligible, || async {
+            ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }),
+    )
+    .await
+    .expect("the lock's own reads never wait for the pool");
+    assert!(
+        matches!(&held, Err(UnwritablePrimaryFailoverError::NotEligible { reason, .. })
+            if reason.contains("'removing'")),
+        "{held:?}"
+    );
+    assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
 }
