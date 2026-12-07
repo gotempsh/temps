@@ -706,3 +706,89 @@ async fn an_assistant_reads_the_timeline_without_the_persons_payments() {
     assert_eq!(status, axum::http::StatusCode::OK, "{body}");
     assert!(!has_payment(&body), "{body}");
 }
+
+#[tokio::test]
+async fn a_shared_emails_activity_shows_only_the_persons_own_opens_and_clicks() {
+    let Some(s) = scenario("persons-timeline-shared-email").await else {
+        return;
+    };
+    let email = |to: serde_json::Value, subject: &str| {
+        let db = s.db.clone();
+        let project_id = s.project_id;
+        let subject = subject.to_string();
+        async move {
+            db.query_one(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "INSERT INTO emails (id, project_id, from_address, to_addresses, subject, status, created_at, \
+                                     track_opens, track_clicks, open_count, click_count) \
+                 VALUES (gen_random_uuid(), $1, 'hello@site.example', $2, $3, 'sent', now() - interval '2 hours', \
+                         true, true, 0, 0) RETURNING id::text AS id",
+                [project_id.into(), to.into(), subject.into()],
+            ))
+            .await
+            .expect("email")
+            .expect("row")
+            .try_get::<String>("", "id")
+            .expect("id")
+        }
+    };
+    let event = |email_id: String, kind: &'static str, recipient: Option<&'static str>| {
+        let db = s.db.clone();
+        async move {
+            db.execute(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "INSERT INTO email_events (email_id, event_type, recipient, link_url, created_at) \
+                 VALUES ($1::uuid, $2, $3, 'https://site.example/', now() - interval '1 hour')",
+                [email_id.into(), kind.into(), recipient.into()],
+            ))
+            .await
+            .expect("email event");
+        }
+    };
+    // Sent only to the person: a pixel open without a recipient is theirs.
+    let own = email(serde_json::json!(["Ada <ada@example.com>"]), "Just Ada").await;
+    event(own.clone(), "opened", None).await;
+    event(own, "clicked", Some("ada@example.com")).await;
+    // Shared with someone else: only what carries the person's address.
+    let shared = email(
+        serde_json::json!(["ada@example.com", "bob@example.com"]),
+        "Shared",
+    )
+    .await;
+    event(shared.clone(), "opened", Some("bob@example.com")).await;
+    event(shared.clone(), "opened", None).await;
+    event(shared, "clicked", Some("Ada@Example.com")).await;
+
+    let page = s
+        .persons
+        .timeline(
+            s.project_id,
+            &timeline("u-1", None, 100),
+            TimelineReader::Api,
+        )
+        .await
+        .expect("timeline");
+    let mut activity: Vec<(TimelineKind, String)> = page
+        .items
+        .iter()
+        .filter(|i| {
+            matches!(
+                i.kind,
+                TimelineKind::EmailOpened | TimelineKind::EmailClicked
+            )
+        })
+        .map(|i| match &i.detail {
+            TimelineDetail::Email { subject, .. } => (i.kind, subject.clone()),
+            other => panic!("not an email: {other:?}"),
+        })
+        .collect();
+    activity.sort_by_key(|(kind, subject)| (kind.rank(), subject.clone()));
+    assert_eq!(
+        activity,
+        vec![
+            (TimelineKind::EmailOpened, "Just Ada".to_string()),
+            (TimelineKind::EmailClicked, "Just Ada".to_string()),
+            (TimelineKind::EmailClicked, "Shared".to_string()),
+        ]
+    );
+}

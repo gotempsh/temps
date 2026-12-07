@@ -448,7 +448,7 @@ async fn read_replays(
     Ok(())
 }
 
-/// Emails sent to the person, and their opens and clicks.
+/// Emails sent to the person, and their own opens and clicks.
 async fn read_emails(
     s: &TimelineSources<'_>,
     fetch: i64,
@@ -503,13 +503,27 @@ async fn read_emails(
         let start = b.push(s.window.start);
         let end = b.push(s.window.end);
         let recipients = recipient_condition(&mut b, &s.emails);
+        // An open or click is the person's when its recipient is one of
+        // their addresses. One without a recipient (a tracking pixel) is
+        // theirs only when every recipient of the email is them: on a
+        // shared email it could be anyone's, so it is left out, as person
+        // deletion leaves it.
+        let list = b.push(s.emails.to_vec());
+        let recipient = super::deletion::NORMALIZED_ADDRESS.replace("a.addr", "ev.recipient");
+        let everyone = super::deletion::all_recipients();
+        let theirs = format!(
+            "({recipient} = ANY({list}::text[]) \
+              OR (ev.recipient IS NULL \
+                  AND NOT EXISTS (SELECT 1 FROM {everyone} x WHERE x.r <> ALL({list}::text[]))))"
+        );
         let after_events = after(&mut b, s.cursor, "ev.created_at", &ev_rank, "ev.id");
         let events_sql = format!(
             "SELECT ev.id AS item_id, ({ev_rank}) AS rank, ev.created_at AS at, m.id::text AS email_id, \
                     m.subject, m.status, ev.link_url \
              FROM email_events ev JOIN emails m ON m.id = ev.email_id \
              WHERE m.project_id = {p} AND ev.event_type IN ('opened', 'clicked') \
-               AND ev.created_at >= {start} AND ev.created_at < {end} AND {recipients}{after_events} \
+               AND ev.created_at >= {start} AND ev.created_at < {end} AND {recipients} \
+               AND {theirs}{after_events} \
              ORDER BY ev.created_at DESC, rank DESC, ev.id DESC LIMIT {fetch}"
         );
         rows.extend(

@@ -397,7 +397,7 @@ impl PersonTraits {
 
 /// An email address as recorded, lower-cased, from `a@b.c` or
 /// `Name <a@b.c>`.
-const NORMALIZED_ADDRESS: &str = "lower(btrim(CASE WHEN a.addr LIKE '%<%' \
+pub(super) const NORMALIZED_ADDRESS: &str = "lower(btrim(CASE WHEN a.addr LIKE '%<%' \
      THEN rtrim(split_part(a.addr, '<', 2), '> ') ELSE a.addr END))";
 
 /// A JSON column of addresses as a JSON array, empty when unset.
@@ -406,7 +406,7 @@ fn address_array(column: &str) -> String {
 }
 
 /// Every recipient of `emails m` (to, cc and bcc), normalised, as `a.addr`.
-fn all_recipients() -> String {
+pub(super) fn all_recipients() -> String {
     format!(
         "(SELECT {NORMALIZED_ADDRESS} AS r FROM jsonb_array_elements_text({} || {} || {}) AS a(addr))",
         address_array("m.to_addresses"),
