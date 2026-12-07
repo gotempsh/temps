@@ -621,6 +621,7 @@ impl WhatChangedService {
     ) -> Result<Vec<Change>, InsightsError> {
         let mut b = Binds::default();
         let p = b.push(project_id);
+        let (start, end) = (from, to);
         let from = b.push(from);
         let to = b.push(to);
         let sql = format!(
@@ -638,22 +639,7 @@ impl WhatChangedService {
                 project_id,
                 "list experiments in the window",
             ))?;
-        let mut out = Vec::new();
-        for r in rows {
-            let path = format!("/projects/{project_id}/experiments/{}", r.id);
-            for (at, what) in [(r.started_at, "started"), (r.stopped_at, "stopped")] {
-                if let Some(at) = at {
-                    out.push(Change {
-                        kind: CauseKind::Experiment,
-                        id: format!("{}:{what}", r.id),
-                        title: format!("Experiment {} {what}", r.name),
-                        at,
-                        api_path: Some(path.clone()),
-                    });
-                }
-            }
-        }
-        Ok(out)
+        Ok(experiment_changes(project_id, rows, start, end))
     }
 
     async fn incidents(
@@ -821,6 +807,35 @@ impl WhatChangedService {
     }
 }
 
+/// The starts and stops of experiments as changes, keeping only those inside
+/// `[from, to)`: an experiment that stopped in the window but started long
+/// before it is listed by its stop alone, so its old start is never scored
+/// against a period it had nothing to do with.
+fn experiment_changes(
+    project_id: i32,
+    rows: Vec<ExperimentRow>,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Vec<Change> {
+    let mut out = Vec::new();
+    for r in rows {
+        let path = format!("/projects/{project_id}/experiments/{}", r.id);
+        for (at, what) in [(r.started_at, "started"), (r.stopped_at, "stopped")] {
+            let Some(at) = at.filter(|at| *at >= from && *at < to) else {
+                continue;
+            };
+            out.push(Change {
+                kind: CauseKind::Experiment,
+                id: format!("{}:{what}", r.id),
+                title: format!("Experiment {} {what}", r.name),
+                at,
+                api_path: Some(path.clone()),
+            });
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -933,5 +948,33 @@ mod tests {
         assert_eq!(causes[0].id, "Organic Search");
         // 300 of the 325 visitors that moved, aligned with fewer visitors.
         assert_eq!(causes[0].score, 0.923);
+    }
+
+    #[test]
+    fn an_experiment_started_before_the_window_is_listed_by_its_stop_alone() {
+        let from = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 7, 9, 0, 0).unwrap();
+        let to = from + chrono::Duration::hours(24);
+        let row = |id, started_at, stopped_at| ExperimentRow {
+            id,
+            name: format!("exp-{id}"),
+            started_at,
+            stopped_at,
+        };
+        let changes = experiment_changes(
+            4,
+            vec![
+                row(
+                    1,
+                    Some(from - chrono::Duration::days(20)),
+                    Some(from + chrono::Duration::hours(2)),
+                ),
+                row(2, Some(from + chrono::Duration::hours(1)), None),
+                row(3, Some(from + chrono::Duration::hours(3)), Some(to)),
+            ],
+            from,
+            to,
+        );
+        let ids: Vec<&str> = changes.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["1:stopped", "2:started", "3:started"]);
     }
 }
