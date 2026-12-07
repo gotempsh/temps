@@ -309,13 +309,20 @@ pub async fn create_snapshot(
 
     let user_id = auth.user_id();
 
-    // Resolve the sandbox (ownership check + not-destroyed guard inside
-    // find_by_public_id; non-owners get NotFound so we don't leak existence).
+    // Resolve the sandbox for writing: its creator, or a project member
+    // whose grant allows writing to a shared workspace. Anyone else gets
+    // NotFound so we don't leak existence. The snapshot belongs to, and
+    // counts against the quota of, the user who takes it.
     let sandbox = state
         .sandbox_service
-        .find_by_public_id(&sandbox_id, user_id)
+        .find_accessible(
+            &sandbox_id,
+            crate::handlers::sandboxes::sandbox_caller(&auth),
+            crate::services::sandbox_service::SandboxAction::Write,
+        )
         .await
-        .map_err(Problem::from)?;
+        .map_err(Problem::from)?
+        .row;
 
     // Validate the label early so the caller gets a 400, not a 500 from
     // the provider. An empty or all-whitespace label is not a valid Docker

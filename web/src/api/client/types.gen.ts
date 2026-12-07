@@ -35145,6 +35145,36 @@ export type SandboxAccessPolicy = {
 };
 
 /**
+ * How the caller reaches a sandbox.
+ */
+export type SandboxAccessResponse = {
+    /**
+     * What the caller may do with this credential: `read` (see it, read
+     * files and logs, open its preview), `write` (write files, pause,
+     * resume, restart, extend, snapshot, mint an expiring preview link),
+     * `exec` (run commands, open a terminal) and `manage` (destroy it).
+     * Both what the sandbox allows the caller (the creator: all four; a
+     * project member: what their project role allows) and what the
+     * credential's scopes allow, so a read-only API key reports `read` only.
+     * Taking a snapshot needs the `sandboxes:write` scope itself: a key
+     * that reports `write` through the older `projects:write` scope alone
+     * can do everything else `write` lists, but not snapshot.
+     */
+    actions: Array<SandboxAction>;
+    /**
+     * `false` for the sandbox's creator. `true` when the caller is someone
+     * else who reaches this workspace through a team grant on its project.
+     */
+    shared: boolean;
+};
+
+/**
+ * What a caller wants to do with a sandbox. Ordered from least to most
+ * privileged only for display; each action has its own permission set.
+ */
+export type SandboxAction = 'read' | 'write' | 'exec' | 'manage';
+
+/**
  * Which isolation backend a sandbox runs on (ADR-029, ADR-050). Docker
  * containers, Firecracker microVMs and microsandbox (libkrun) microVMs
  * coexist on the same host behind the same `SandboxProvider` seam;
@@ -35376,6 +35406,7 @@ export type SandboxImagePreparationResponse = {
  * the SDK's zod validator rejects missing required fields.
  */
 export type SandboxInner = {
+    access?: SandboxAccessResponse | null;
     /**
      * Agent run this sandbox executes (autofixer / workflow agent).
      * `None` for sandboxes created via this API.
@@ -35426,6 +35457,11 @@ export type SandboxInner = {
      * sandboxes.
      */
     node_name: string;
+    /**
+     * The Temps user who created the sandbox (temps-native). A workspace
+     * shared through its project shows its creator here, not the caller.
+     */
+    owner_user_id?: number | null;
     /**
      * Who may open the preview URLs: `temps_login` (a signed-in Temps user
      * who may read this sandbox; the default), `password` (whoever knows the

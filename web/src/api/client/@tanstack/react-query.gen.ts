@@ -32875,6 +32875,10 @@ export const getSandboxOptions = (options: Options<GetSandboxData>) => queryOpti
  *
  * `wait=true` streams `application/x-ndjson`: the first line is the
  * running envelope, the second is the finished envelope with `exitCode`.
+ * When the command's state can no longer be read before it finishes (the
+ * caller's access to a shared workspace ended, the command is gone), the
+ * second line is `{"error": {"code", "message"}}` instead; the command may
+ * still be running.
  */
 export const cmdMutation = (options?: Partial<Options<CmdData>>): UseMutationOptions<CmdResponse2, DefaultError, Options<CmdData>> => {
     const mutationOptions: UseMutationOptions<CmdResponse2, DefaultError, Options<CmdData>> = {
@@ -32911,7 +32915,9 @@ export const cmdLogsQueryKey = (options: Options<CmdLogsData>) => createQueryKey
  * Stream a command's stdout/stderr as `application/x-ndjson`
  * (`@vercel/sandbox`-compatible). Each line is either
  * `{stream:"stdout"|"stderr", data:"..."}` or
- * `{stream:"error", data:{code, message}}`.
+ * `{stream:"error", data:{code, message}}`. A project member's stream on a
+ * workspace shared with them ends with an `access_ended` error line once
+ * their access ends.
  */
 export const cmdLogsOptions = (options: Options<CmdLogsData>) => queryOptions<unknown, DefaultError, unknown, ReturnType<typeof cmdLogsQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
@@ -33379,7 +33385,9 @@ export const jobLogsQueryKey = (options: Options<JobLogsData>) => createQueryKey
  *
  * A "done" sentinel event fires when the broadcast channel closes
  * (the exec task has exited and dropped the sender), signalling
- * callers they can stop reading.
+ * callers they can stop reading. A project member's stream on a workspace
+ * shared with them ends instead with an `error` event (`{code, message}`)
+ * once their access ends; the job may still be running.
  */
 export const jobLogsOptions = (options: Options<JobLogsData>) => queryOptions<unknown, DefaultError, unknown, ReturnType<typeof jobLogsQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {

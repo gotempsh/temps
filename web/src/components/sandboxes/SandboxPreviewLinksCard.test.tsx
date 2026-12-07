@@ -17,6 +17,8 @@ const READY = {
   hasPassword: true,
   running: true,
   destroyed: false,
+  canWrite: true,
+  shared: false,
   configured: true,
 }
 
@@ -74,6 +76,29 @@ test('without a preview password it explains and links to the fix', () => {
     (view.getByRole('button', { name: 'Create link' }) as HTMLButtonElement)
       .disabled
   ).toBe(true)
+  api.restore()
+})
+
+test('a project viewer sees why they cannot share, with the form disabled', () => {
+  const api = mockApi({})
+  const view = renderCard({ canWrite: false })
+
+  expect(view.getByText(/needs write access/)).toBeTruthy()
+  // Nothing to fix on the preview access card: the role is what blocks.
+  expect(view.queryByRole('link', { name: 'Go to preview access' })).toBeNull()
+  expect(
+    (view.getByRole('button', { name: 'Create link' }) as HTMLButtonElement)
+      .disabled
+  ).toBe(true)
+  api.restore()
+})
+
+test('a collaborator with write access is not sent to settings only the creator can change', () => {
+  const api = mockApi({})
+  const view = renderCard({ shared: true, hasPassword: false })
+
+  expect(view.getByText(/not behind a password/)).toBeTruthy()
+  expect(view.queryByRole('link', { name: 'Go to preview access' })).toBeNull()
   api.restore()
 })
 

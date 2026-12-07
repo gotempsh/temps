@@ -221,6 +221,12 @@ impl TempsPlugin for SandboxPlugin {
                     ),
                 }
             }
+            if let (Some(service), Some(audit)) = (
+                context.get_service::<SandboxService>(),
+                context.get_service::<dyn temps_core::AuditLogger>(),
+            ) {
+                service.set_audit_logger(audit);
+            }
 
             // Recover live handles for any sandbox row still marked running.
             // Without this, a server restart leaves zombie DB rows whose
