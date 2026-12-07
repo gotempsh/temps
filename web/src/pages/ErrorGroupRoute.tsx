@@ -64,7 +64,7 @@ function ShortIdRedirect({
   }
   if (lookup.isPending) {
     return (
-      <div className="space-y-3" aria-label={`Looking up ${shortId}`}>
+      <div className="space-y-3" role="status" aria-label={`Looking up ${shortId}`}>
         <Skeleton className="h-6 w-40" />
         <Skeleton className="h-8 w-2/3" />
       </div>

@@ -4,14 +4,14 @@
 import { useQuery } from '@tanstack/react-query'
 import { Disclosure, PageHeader, Status } from '@temps-sdk/ds'
 import { useEffect, useRef, useState } from 'react'
-import type { ErrorIngestSettings, ErrorIngestStatus } from '@/api/client'
+import type { ErrorIngestStatus } from '@/api/client'
 import {
   getErrorIngestStatusOptions,
   getErrorIngestStatusQueryKey,
-  getSettingsOptions,
 } from '@/api/client/@tanstack/react-query.gen'
 import { StatCard } from '@/components/settings/StatCard'
 import { ForwardingStatusTable } from '@/components/error-tracking/ForwardingStatusTable'
+import { IngestLimits } from '@/components/error-tracking/IngestLimits'
 import {
   anyLost,
   backlogTrend,
@@ -61,7 +61,6 @@ export function ErrorIngestStatusPage() {
     ...getErrorIngestStatusOptions(),
     refetchInterval: (query) => ingestPollMs(query.state.data),
   })
-  const settings = useQuery({ ...getSettingsOptions(), retry: false })
   const trend = useBacklogTrend(status.data, status.dataUpdatedAt)
 
   const header = (
@@ -117,7 +116,7 @@ export function ErrorIngestStatusPage() {
       </div>
       <Refusals status={data} />
       <Forwarding pollMs={ingestPollMs(data)} />
-      <Limits settings={settings.data?.error_ingest} />
+      <IngestLimits />
       <Disclosure label="Measure capacity">
         <p>
           Sends synthetic events to a DSN and reports what this server took,
@@ -262,35 +261,6 @@ function Forwarding({ pollMs }: { pollMs: number }) {
         Forwarding
       </h2>
       <ForwardingStatusTable refetchInterval={pollMs} />
-    </section>
-  )
-}
-
-function Limits({ settings }: { settings: ErrorIngestSettings | undefined }) {
-  if (!settings) return null
-  const facts: Array<[string, string]> = [
-    ['Backlog size', formatBytesBinary(settings.spool_max_bytes)],
-    [
-      'Waiting for disk writes',
-      formatBytesBinary(settings.spool_max_inflight_bytes),
-    ],
-    ['Free disk kept', formatBytesBinary(settings.spool_min_free_disk_bytes)],
-    ['Events per batch', settings.batch_events?.toLocaleString() ?? '—'],
-    ['Attempts before dead-letter', settings.max_attempts?.toString() ?? '—'],
-  ]
-  return (
-    <section aria-labelledby="ingest-limits" className="space-y-2">
-      <h2 id="ingest-limits" className="text-base font-semibold">
-        Limits
-      </h2>
-      <dl className="grid grid-cols-1 gap-x-6 gap-y-1 text-sm md:grid-cols-2">
-        {facts.map(([label, value]) => (
-          <div key={label} className="flex justify-between gap-4">
-            <dt className="text-muted-foreground">{label}</dt>
-            <dd className="tabular-nums">{value}</dd>
-          </div>
-        ))}
-      </dl>
     </section>
   )
 }

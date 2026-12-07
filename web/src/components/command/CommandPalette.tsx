@@ -55,6 +55,7 @@ import { resolvePluginIcon } from '@/lib/pluginIcons'
 import { TERMS, groupHref } from '@/lib/terminology'
 import { groupSectionDestinations } from '@/lib/console-scope'
 import { ALERTS_URL } from '@/lib/server-navigation'
+import { shortIdCommand } from '@/lib/command-short-id'
 import { isSettingsSidebarRoute } from '@/components/dashboard/primary-navigation'
 import { openOperationsTray } from '@/components/operations/operations-tray-store'
 import { CLUSTER_DNS_URL, WORKER_NODES_URL } from '@/lib/worker-nodes'
@@ -73,6 +74,7 @@ import {
   HeartPulse,
   BadgeCheck,
   BarChart3,
+  AlertOctagon,
   Bell,
   FileCode,
   BellPlus,
@@ -1399,6 +1401,12 @@ export function CommandPalette() {
     return match ? match[1] : null
   }, [location.pathname])
 
+  // A typed short ID (SHOP-12) opens its issue from anywhere.
+  const issueCommand = useMemo(
+    () => shortIdCommand(search, projects),
+    [search, projects]
+  )
+
   const currentProject = useMemo(() => {
     if (!currentProjectSlug) return null
     return projects.find((p) => p.slug === currentProjectSlug)
@@ -2179,6 +2187,22 @@ export function CommandPalette() {
               queries={sampleQueries}
               onSelect={setSearch}
             />
+          )}
+
+          {issueCommand && (
+            <CommandGroup heading="Issue">
+              <CommandItem
+                value={`issue-${issueCommand.url}`}
+                onSelect={() => runCommand(() => navigate(issueCommand.url))}
+                className="flex items-center gap-2"
+              >
+                <AlertOctagon className="size-4 text-muted-foreground" />
+                <span className="truncate">{issueCommand.title}</span>
+                <span className="ml-auto shrink-0 pl-2 text-xs text-muted-foreground">
+                  {issueCommand.project}
+                </span>
+              </CommandItem>
+            </CommandGroup>
           )}
 
           {/* Typing: one list, best match first, regardless of section. The

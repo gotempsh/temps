@@ -86,7 +86,7 @@ export function ProguardMappingList({
   }
   if (!list.data) {
     return (
-      <div className="space-y-2" aria-label="Loading mappings">
+      <div className="space-y-2" role="status" aria-label="Loading mappings">
         {['pm-1', 'pm-2', 'pm-3'].map((key) => (
           <Skeleton key={key} className="h-10 w-full" />
         ))}

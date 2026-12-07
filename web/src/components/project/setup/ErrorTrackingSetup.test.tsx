@@ -86,3 +86,50 @@ test('skipping to errors opens every environment, where the first events land', 
     '/projects/my-app/errors?env=all'
   )
 })
+
+function renderSetup() {
+  const client = ingestSetupClient({
+    kind: 'loaded',
+    data: ingestSetupFixture(),
+  })
+  client.setQueryData(listDsnsOptions({ path: { project_id: 42 } }).queryKey, [
+    {
+      dsn: 'https://0123456789abcdef@temps.example.com/42',
+    } as ProjectDsnResponse,
+  ])
+  return render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter>
+        <ErrorTrackingSetup
+          project={
+            { id: 42, name: 'My app', slug: 'my-app' } as ProjectResponse
+          }
+        />
+      </MemoryRouter>
+    </QueryClientProvider>
+  )
+}
+
+test('Android setup reads the DSN from BuildConfig and links mapping upload', () => {
+  const view = renderSetup()
+  fireEvent.click(view.getByText('Android'))
+  fireEvent.click(view.getByRole('button', { name: 'Continue' }))
+
+  expect(view.container.textContent).toContain('io.sentry:sentry-android')
+  expect(view.container.textContent).toContain(
+    'options.dsn = BuildConfig.SENTRY_DSN'
+  )
+  expect(view.getByText('3. Readable stack traces')).toBeTruthy()
+  expect(
+    view.getByRole('link', { name: 'Upload mappings' }).getAttribute('href')
+  ).toBe('/projects/my-app/errors/source-maps#proguard-mappings')
+})
+
+test('platforms whose traces are readable as sent skip the upload step', () => {
+  const view = renderSetup()
+  fireEvent.click(view.getByText('Python'))
+  fireEvent.click(view.getByRole('button', { name: 'Continue' }))
+
+  expect(view.getByText('2. Initialize the SDK')).toBeTruthy()
+  expect(view.queryByText('3. Readable stack traces')).toBeNull()
+})

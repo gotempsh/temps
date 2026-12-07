@@ -59,6 +59,7 @@ export function OpenIssueField({
             {status.isPending ? (
               <Skeleton
                 className="h-4 w-64"
+                role="status"
                 aria-label="Checking the repository"
               />
             ) : status.isError ? (

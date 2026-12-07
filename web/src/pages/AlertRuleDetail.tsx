@@ -95,7 +95,7 @@ export function AlertRuleDetail({
   }
   if (!rule.data) {
     return (
-      <div className="space-y-4" aria-label="Loading the alert rule">
+      <div className="space-y-4" role="status" aria-label="Loading the alert rule">
         <Skeleton className="h-8 w-64" />
         <Skeleton className="h-20 w-full" />
         <FireRowsSkeleton />

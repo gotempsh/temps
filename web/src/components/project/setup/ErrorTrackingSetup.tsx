@@ -56,6 +56,7 @@ type PlatformId =
   | 'dotnet'
   | 'reactnative'
   | 'flutter'
+  | 'android'
 
 type CodeLanguage = 'javascript' | 'typescript' | 'python' | 'go' | 'text'
 
@@ -517,6 +518,34 @@ Sentry.init({
 export default Sentry.wrap(App);`,
   },
   {
+    id: 'android',
+    name: 'Android',
+    description: 'Kotlin, Java',
+    category: 'mobile',
+    packageName: 'io.sentry:sentry-android',
+    installCommand:
+      '// app/build.gradle.kts\nimplementation("io.sentry:sentry-android:7.14.0")',
+    language: 'text',
+    envVarName: 'SENTRY_DSN',
+    dsnExpression: 'BuildConfig.SENTRY_DSN',
+    icon: <MonoLetterIcon letter="An" />,
+    buildSnippet: (dsnExpr) => `// app/build.gradle.kts: give the build the DSN
+// buildConfigField("String", "SENTRY_DSN", "\\"\${System.getenv("SENTRY_DSN")}\\"")
+
+// MyApplication.kt
+import io.sentry.android.core.SentryAndroid
+
+class MyApplication : Application() {
+    override fun onCreate() {
+        super.onCreate()
+        SentryAndroid.init(this) { options ->
+            options.dsn = ${dsnExpr}
+            options.tracesSampleRate = 1.0
+        }
+    }
+}`,
+  },
+  {
     id: 'flutter',
     name: 'Flutter',
     description: 'iOS + Android + Web',
@@ -541,6 +570,14 @@ Future<void> main() async {
 }`,
   },
 ]
+
+/** Platforms whose release builds need a mapping or source maps to read. */
+const READABLE_TRACES_PLATFORMS: ReadonlySet<PlatformId> = new Set([
+  'java',
+  'android',
+  'reactnative',
+  'flutter',
+])
 
 function buildBrowserReportExample(dsn: string, projectId: number): string {
   const url = new URL(dsn)
@@ -992,6 +1029,33 @@ ${platform.buildSnippet(platform.dsnExpression)}
                   showCopy
                 />
               </div>
+
+              {READABLE_TRACES_PLATFORMS.has(platform.id) && (
+                <div className="space-y-2">
+                  <h3 className="text-sm font-medium">
+                    3. Readable stack traces
+                  </h3>
+                  <p className="text-sm text-muted-foreground">
+                    Release builds are minified or obfuscated. Upload the
+                    build&apos;s ProGuard/R8 mapping or source maps so stack
+                    traces show your code.
+                  </p>
+                  <div className="flex flex-wrap gap-3 text-sm">
+                    <Link
+                      className="font-medium underline"
+                      to={`/projects/${project.slug}/errors/source-maps#proguard-mappings`}
+                    >
+                      Upload mappings
+                    </Link>
+                    <Link
+                      className="font-medium underline"
+                      to={`/projects/${project.slug}/errors/source-maps`}
+                    >
+                      Upload source maps
+                    </Link>
+                  </div>
+                </div>
+              )}
 
               <p className="text-sm text-muted-foreground">
                 Already using another tracker?{' '}
