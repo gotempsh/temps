@@ -169,6 +169,62 @@ async fn a_heartbeat_with_nothing_moved_reads_services_and_records_once() {
     );
 }
 
+/// A stamped report that confirms a stored address, with nothing later to
+/// record than the order stored with it (a resent report), costs the same
+/// two reads and writes nothing: the row read already shows it.
+#[tokio::test]
+async fn a_resent_confirming_report_writes_nothing() {
+    use crate::services::test_support::*;
+    let mut service = encrypted_service_model(
+        21,
+        serde_json::json!({
+            "container_name": "postgres-a",
+            "port": "5432",
+            "compute_ip": "10.0.4.254",
+            "compute_ip_observed": "test-agent-boot/5",
+        }),
+    );
+    service.node_id = Some(4);
+    let record = temps_entities::service_endpoints::Model {
+        id: 1,
+        fqdn: "svc-21.temps.local".to_string(),
+        record_type: "A".to_string(),
+        target_ip: Some("10.0.4.254".to_string()),
+        target_port: Some(5432),
+        ttl: 30,
+        owner_kind: "service_role".to_string(),
+        owner_id: 21,
+        node_id: Some(4),
+        generation: 1,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let db = Arc::new(
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![service]])
+            .append_query_results([vec![record]])
+            .into_connection(),
+    );
+    let manager = control_plane_manager_with_db(db.clone());
+    let observed = [("postgres-a".to_string(), "10.0.4.254".parse().unwrap())];
+    let resent = ObservationOrder::Stamped(ObservationStamp {
+        boot: "test-agent-boot".to_string(),
+        seq: 5,
+    });
+
+    let moved = manager
+        .follow_standalone_service_addresses(4, &observed, &resent, &|_| {})
+        .await
+        .unwrap();
+
+    assert!(moved.is_empty(), "{moved:?}");
+    drop(manager);
+    let log = Arc::try_unwrap(db)
+        .unwrap_or_else(|_| panic!("db still has owners"))
+        .into_transaction_log();
+    assert_eq!(log.len(), 2, "{log:#?}");
+}
+
 /// A settings save that lands while a moved address is being stored is
 /// kept: the address is merged into the configuration under the row
 /// lock, not into a copy read before the save.
@@ -934,6 +990,94 @@ async fn a_live_confirmation_outranks_an_older_queued_report() {
         Some("10.0.4.254")
     );
     agent.abort();
+}
+
+/// A heartbeat report that confirms the stored address records its later
+/// order, without rewriting the record: an agent answer it made before
+/// (a status call whose reply was delayed, naming another address) does
+/// not move the service afterwards. A report older than the stored order
+/// records nothing.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn a_confirming_report_outranks_an_older_delayed_answer() {
+    use crate::services::test_support::*;
+    use sea_orm::ActiveModelTrait;
+    let (manager, test_db) = setup_test_manager_or_skip!();
+    let db = test_db.db.clone();
+    let node_id = insert_worker_node(db.as_ref(), "confirming-report-node").await;
+    let service = worker_service(&manager, node_id, "confirmeddb", "standalone", "10.0.4.254")
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+    manager
+        .store_compute_ip_if(service.id, None, "10.0.4.254", &stamp(1))
+        .await
+        .unwrap();
+    manager
+        .register_standalone_service_dns(service.id)
+        .await
+        .unwrap()
+        .expect("record published");
+    let records = || {
+        let manager = manager.clone();
+        async move {
+            manager
+                .dns_registry
+                .list_by_owner(
+                    temps_dns::InternalOwnerKind::ServiceRole,
+                    i64::from(service.id),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let before = records().await;
+
+    // The heartbeat (seq 3) confirms .254.
+    let observed = [(
+        "postgres-confirmeddb".to_string(),
+        "10.0.4.254".parse().unwrap(),
+    )];
+    let moved = manager
+        .follow_standalone_service_addresses(node_id, &observed, &stamp(3), &|_| {})
+        .await
+        .unwrap();
+    assert!(moved.is_empty(), "{moved:?}");
+    let parameters = manager.get_service_parameters(service.id).await.unwrap();
+    assert_eq!(stored_observation(&parameters), Some(stamp(3)));
+    let after = records().await;
+    assert_eq!(
+        after
+            .iter()
+            .map(|r| (r.id, r.updated_at))
+            .collect::<Vec<_>>(),
+        before
+            .iter()
+            .map(|r| (r.id, r.updated_at))
+            .collect::<Vec<_>>(),
+        "the record is not rewritten"
+    );
+
+    // The status answer the agent gave before it (seq 2, .252) arrives now.
+    let kept = manager
+        .store_compute_ip_if(
+            service.id,
+            Some(Some("10.0.4.254")),
+            "10.0.4.252",
+            &stamp(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(kept.as_deref(), Some("10.0.4.254"));
+
+    // A report older than the stored order records nothing.
+    let moved = manager
+        .follow_standalone_service_addresses(node_id, &observed, &stamp(2), &|_| {})
+        .await
+        .unwrap();
+    assert!(moved.is_empty(), "{moved:?}");
+    let parameters = manager.get_service_parameters(service.id).await.unwrap();
+    assert_eq!(stored_observation(&parameters), Some(stamp(3)));
 }
 
 /// A stamp is stored beside the address, the same observation again
