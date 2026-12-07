@@ -320,13 +320,13 @@ jobs:
           no-cache: true
       - name: Install Node for SDK packaging
         if: needs.validate-release-ref.outputs.sdk_selected == 'true'
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           package-manager-cache: false
       - name: Install uv for Python SDK packaging
         if: contains(fromJSON(needs.validate-release-ref.outputs.sdk_kinds), 'pypi')
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
       - name: Install Go for SDK packaging
@@ -391,7 +391,7 @@ jobs:
         with:
           name: sdk-packages
           path: sdk-artifacts/
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: contains(fromJSON(needs.validate-release-ref.outputs.sdk_kinds), 'npm')
         with:
           # Exact, not '24': a cached older Node 24 on the runner can bundle an

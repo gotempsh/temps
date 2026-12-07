@@ -14171,6 +14171,13 @@
             "example": "2025-10-12T12:15:47.609192Z",
             "type": "string"
           },
+          "fenced_members": {
+            "description": "Members Temps made read-only because the failover monitor is demoting\nthem while they still reported a writable state, so they could take\nno write the new primary would lose.",
+            "items": {
+              "$ref": "#/components/schemas/FencedMemberStatus"
+            },
+            "type": "array"
+          },
           "members": {
             "items": {
               "$ref": "#/components/schemas/ClusterMemberHealthResponse"
@@ -14192,6 +14199,17 @@
           "protection": {
             "$ref": "#/components/schemas/ClusterProtectionResponse",
             "description": "Whether a standby could take over if the primary failed now. A new\ncluster accepts SQL before its first standby is `secondary`; until\nthen this is `not_protected`."
+          },
+          "switchover": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SwitchoverStatus",
+                "description": "The cluster's last planned switchover (Promote), while this process\nremembers it: its phase and what it left the old primary as."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -38164,6 +38182,27 @@
           "status",
           "message",
           "context"
+        ],
+        "type": "object"
+      },
+      "FencedMemberStatus": {
+        "description": "A member Temps made read-only because the monitor is demoting it while\nit still reports a writable state.",
+        "properties": {
+          "member": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "since": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "member",
+          "reason",
+          "since"
         ],
         "type": "object"
       },
@@ -87975,6 +88014,69 @@
         ],
         "type": "object"
       },
+      "SwitchoverPhase": {
+        "description": "Where a switchover stands, as the console and the API show it.",
+        "enum": [
+          "preflight",
+          "fence",
+          "catch_up",
+          "promote",
+          "waiting_for_promotion",
+          "completed",
+          "refused",
+          "failed",
+          "abandoned",
+          "abandoned_read_only",
+          "stalled"
+        ],
+        "type": "string"
+      },
+      "SwitchoverStatus": {
+        "description": "The last switchover of a cluster.",
+        "properties": {
+          "detail": {
+            "description": "What happened, in a sentence the operator can act on.",
+            "type": "string"
+          },
+          "fence_lsn": {
+            "description": "The WAL position (`pg_lsn`) every write the old primary acknowledged\nends at or below; the target had flushed it before the promotion.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "phase": {
+            "$ref": "#/components/schemas/SwitchoverPhase"
+          },
+          "previous_primary": {
+            "description": "The primary it replaces, once the preflight found it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "target": {
+            "description": "The member being promoted.",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "phase",
+          "detail",
+          "started_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
       "SyncedRepositoryListQuery": {
         "properties": {
           "direction": {
@@ -132588,7 +132690,14 @@
         ],
         "responses": {
           "202": {
-            "description": "Promotion initiated"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SwitchoverStatus"
+                }
+              }
+            },
+            "description": "The promotion was requested, not yet confirmed: the old primary is read-only, and `detail` says whether the monitor's answer was lost. Follow the outcome in the cluster health report's `switchover`"
           },
           "400": {
             "description": "Validation failed (monitor, already primary, not running, etc.)"
@@ -132600,10 +132709,10 @@
             "description": "Service or member not found"
           },
           "409": {
-            "description": "This process has no local Docker daemon to run the promotion on, or the member's node stayed busy (another operation owned its container) and ran nothing: retry"
+            "description": "Switchover refused because the cluster is not in a state that keeps every acknowledged write (nothing changed), or it stopped part way (`detail` says whether the primary is writable), or the member's node stayed busy and ran nothing: retry"
           },
           "500": {
-            "description": "pg_autoctl perform promotion failed"
+            "description": "Internal error"
           }
         },
         "security": [
@@ -132611,7 +132720,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Promote a replica to primary by triggering a pg_auto_failover\nfailover. The monitor demotes the current primary and the chosen\nreplica transitions to primary; the role reconciler then refreshes\nthe role-aliased VIPs (≤30s).",
+        "summary": "Promote a replica to primary: a planned switchover that keeps every\nacknowledged write. Refused unless the failover monitor shows the primary\nreplicating synchronously and the member a healthy, caught-up standby.\nThe primary is then made read-only, the member waits until it has flushed\nthe primary's last write, and the monitor is asked to promote it. Answers\nonce the promotion was requested (within seconds, never a minute): if the\nmonitor's answer was lost, `detail` says so. The switchover runs on if\nthe client disconnects; its outcome shows in the cluster health report's\n`switchover`.",
         "tags": [
           "External Services"
         ]

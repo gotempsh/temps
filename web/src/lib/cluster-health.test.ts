@@ -41,3 +41,17 @@ test('protected and unknown map to their own tones', () => {
     describeProtection({ state: 'unknown', detail: 'monitor unreachable' }).tone
   ).toBe('unknown')
 })
+
+test('a primary that takes no writes is an outage, not a missing standby', () => {
+  expect(
+    describeProtection({
+      state: 'not_protected',
+      detail:
+        "Not accepting writes: primary app-ha-1 fails the monitor's health check while its keeper still reports it primary (4s ago), so failover has not happened.",
+    })
+  ).toEqual({
+    tone: 'no-writes',
+    title: 'Not accepting writes',
+    body: "Primary app-ha-1 fails the monitor's health check while its keeper still reports it primary (4s ago), so failover has not happened.",
+  })
+})

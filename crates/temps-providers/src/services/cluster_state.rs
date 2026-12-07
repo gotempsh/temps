@@ -21,6 +21,16 @@ pub(super) fn live_state_is_writable_primary(state: Option<&str>) -> bool {
         .is_some_and(PgAutoFailoverState::is_primary)
 }
 
+/// Whether a member reporting `state` is the writer as the health probe
+/// counts it ([`cluster_states::WRITABLE`]): [`live_state_is_writable_primary`]
+/// plus `apply_settings`, the state a primary passes through while it
+/// applies a new replication setting. Outage detection uses this one, so a
+/// primary failing its check mid-`apply_settings` is still an outage; the
+/// automatic failover keeps requiring a `primary`.
+pub(crate) fn reports_writer_state(state: &str) -> bool {
+    cluster_states::WRITABLE.contains(&state)
+}
+
 /// Return the monitor identity of the sole healthy, recently reporting writer.
 ///
 /// pg_auto_failover retains a stopped node's last `reported_state`, so a stale
@@ -41,9 +51,48 @@ pub(super) fn healthy_writable_primary_nodename(health: &ClusterHealthReport) ->
     Some(&candidate.nodename)
 }
 
+/// The primary the monitor still lists as the writer while it takes no
+/// writes (F-ha-20): every member in a writable state either fails the
+/// monitor's health check or has stopped reporting, so no member serves
+/// writes. With several such rows, the one that reported last.
+///
+/// A full disk is the usual cause: PostgreSQL crashes and sticks in
+/// recovery, refusing connections, while its keeper keeps reporting
+/// `primary`. pg_auto_failover then fails over only once the keeper
+/// stops reporting, which may be never. A check not run yet (`health` -1)
+/// is not a failing one; a monitor that could not be read says nothing.
+pub(crate) fn unwritable_primary(health: &ClusterHealthReport) -> Option<&ClusterMemberHealth> {
+    if health.monitor_error.is_some() {
+        return None;
+    }
+    let writers: Vec<&ClusterMemberHealth> = health
+        .members
+        .iter()
+        .filter(|m| reports_writer_state(&m.reported_state))
+        .collect();
+    if writers.iter().any(|m| monitor_hears(m)) {
+        return None;
+    }
+    writers.into_iter().min_by_key(|m| m.seconds_since_report)
+}
+
+/// Whether the monitor still hears this member: its health check is not
+/// failing (`-1`, not checked yet, is not failing) and its keeper reported
+/// within [`STALE_MONITOR_REPORT_SECS`].
+pub(crate) fn monitor_hears(member: &ClusterMemberHealth) -> bool {
+    member.health != 0 && keeper_reports(member)
+}
+
+/// Whether this member's keeper reported within
+/// [`STALE_MONITOR_REPORT_SECS`], whatever the monitor's health check of
+/// its PostgreSQL says.
+pub(crate) fn keeper_reports(member: &ClusterMemberHealth) -> bool {
+    member.seconds_since_report < STALE_MONITOR_REPORT_SECS
+}
+
 /// Seconds without a report after which the monitor's row for a node is
 /// stale: what it last reported no longer says what the node is now.
-const STALE_MONITOR_REPORT_SECS: i64 = 30;
+pub(crate) const STALE_MONITOR_REPORT_SECS: i64 = 30;
 
 /// The monitor heard from this node recently and its health check passes.
 pub(crate) fn monitor_row_is_fresh(member: &ClusterMemberHealth) -> bool {
@@ -332,11 +381,33 @@ pub(crate) fn classify_cluster_states(
         // A failover in flight passes through `prepare_promotion` /
         // `stop_replication` / `demoted` for a few seconds. Saying "no leader,
         // go fix it" there would flap on every normal failover.
+        // F-ha-20: a primary whose PostgreSQL fails the monitor's check
+        // while its keeper keeps reporting is not failed over by
+        // pg_auto_failover. There is a primary; it takes no writes.
+        let stuck_primary = states.iter().find(|n| {
+            cluster_states::WRITABLE.contains(&n.state.as_str())
+                && n.health == 0
+                && n.seconds_since_report < STALE_MONITOR_REPORT_SECS
+        });
         let message = if failing_over {
             format!(
                 "{FAILOVER_WITHOUT_WRITER} Node states: {}. This normally clears within \
                  seconds; if it persists, promote a member explicitly.",
                 listed(states)
+            )
+        } else if let Some(primary) = stuck_primary {
+            format!(
+                "Cluster is not accepting writes — writes will fail. Primary {} fails the \
+                 monitor's health check while its keeper still reports {}, so pg_auto_failover \
+                 has not failed over (it does only once the keeper stops reporting). A full \
+                 disk on the primary's node is the usual cause. Node states: {}. Once this \
+                 lasts {}s Temps asks the monitor to fail over, if a standby is in sync and \
+                 eligible; the cluster's failover protection says whether one is, and why \
+                 not.",
+                primary.name,
+                primary.state,
+                listed(states),
+                crate::services::UNWRITABLE_PRIMARY_FAILOVER_AFTER.as_secs(),
             )
         } else {
             format!(
@@ -940,6 +1011,7 @@ mod tests {
         let unhealthy_report = ClusterHealthReport {
             configured_standbys: 0,
             down_members: Vec::new(),
+            data_members: Vec::new(),
             checked_at: chrono::Utc::now(),
             monitor_response_ms: 5,
             monitor_error: None,
@@ -956,6 +1028,7 @@ mod tests {
         let stale_report = ClusterHealthReport {
             configured_standbys: 0,
             down_members: Vec::new(),
+            data_members: Vec::new(),
             checked_at: chrono::Utc::now(),
             monitor_response_ms: 5,
             monitor_error: None,
@@ -969,6 +1042,7 @@ mod tests {
         let ambiguous = ClusterHealthReport {
             configured_standbys: 0,
             down_members: Vec::new(),
+            data_members: Vec::new(),
             checked_at: chrono::Utc::now(),
             monitor_response_ms: 5,
             monitor_error: None,
@@ -982,6 +1056,7 @@ mod tests {
         let unreachable = ClusterHealthReport {
             configured_standbys: 0,
             down_members: Vec::new(),
+            data_members: Vec::new(),
             checked_at: chrono::Utc::now(),
             monitor_response_ms: 0,
             monitor_error: Some("monitor unavailable".to_string()),
@@ -1114,11 +1189,51 @@ mod tests {
             HealthProbeStatus::Down,
             "no writable primary is an outage"
         );
-        assert!(msg.contains("no leader"), "got: {msg}");
+        // Its keeper still reports, so it is a primary taking no writes
+        // (F-ha-20), not a cluster without one.
+        assert!(msg.contains("not accepting writes"), "got: {msg}");
         assert!(msg.contains("writes will fail"), "got: {msg}");
         // The operator needs to see it is a reachability problem, not an
         // election problem — the state still reads "primary".
         assert!(msg.contains("node-1=primary (unreachable)"), "got: {msg}");
+    }
+
+    /// F-ha-20: a primary whose keeper reports while its PostgreSQL fails
+    /// the monitor's check is named, with why the monitor has not failed
+    /// over and what Temps does about it. Once its keeper is silent too,
+    /// that is the monitor's own failover case: the cluster has no leader.
+    #[test]
+    fn a_reporting_primary_failing_its_check_is_named_as_not_accepting_writes() {
+        let (status, msg) = classify_cluster_states(
+            3,
+            &st_h(&[("app-ha-1", "primary", 0), ("app-ha-2", "secondary", 1)]),
+        );
+        let msg = msg.expect("an outage explains itself");
+        assert_eq!(status, HealthProbeStatus::Down);
+        assert!(
+            msg.starts_with("Cluster is not accepting writes — writes will fail. Primary app-ha-1 fails the monitor's health check while its keeper still reports primary"),
+            "got: {msg}"
+        );
+        assert!(msg.contains("has not failed over"), "got: {msg}");
+        assert!(msg.contains("Once this lasts 60s"), "got: {msg}");
+        // CodeRabbit on #2323: whether a standby may be promoted is the
+        // protection verdict's to say; the probe never advises it.
+        assert!(
+            msg.contains("if a standby is in sync and eligible"),
+            "got: {msg}"
+        );
+        assert!(!msg.contains("promote"), "got: {msg}");
+        assert!(
+            !msg.contains("No node is in a writable state"),
+            "got: {msg}"
+        );
+
+        let mut silent = st_h(&[("app-ha-1", "primary", 0), ("app-ha-2", "secondary", 1)]);
+        silent[0].seconds_since_report = 45;
+        let (status, msg) = classify_cluster_states(3, &silent);
+        let msg = msg.expect("an outage explains itself");
+        assert_eq!(status, HealthProbeStatus::Down);
+        assert!(msg.contains("no leader"), "got: {msg}");
     }
 
     /// A primary the monitor has not yet health-checked (-1) must not be

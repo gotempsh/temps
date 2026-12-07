@@ -424,6 +424,45 @@ fn provisioning_and_stopped_services_are_not_checks() {
     }
 }
 
+/// F-ha-20: only a running Postgres cluster found down is checked for a
+/// primary that takes no writes; anything else ends such an episode.
+#[test]
+fn only_a_running_postgres_cluster_found_down_is_checked_for_an_unwritable_primary() {
+    let mut cluster = running_service();
+    cluster.topology = "cluster".to_string();
+    assert!(checks_for_unwritable_primary(
+        &cluster,
+        HealthProbeStatus::Down
+    ));
+    assert!(!checks_for_unwritable_primary(
+        &cluster,
+        HealthProbeStatus::Degraded
+    ));
+    assert!(!checks_for_unwritable_primary(
+        &cluster,
+        HealthProbeStatus::Operational
+    ));
+
+    let mut stopped = cluster.clone();
+    stopped.status = "stopped".to_string();
+    assert!(!checks_for_unwritable_primary(
+        &stopped,
+        HealthProbeStatus::Down
+    ));
+
+    let mut redis = cluster.clone();
+    redis.service_type = "redis".to_string();
+    assert!(!checks_for_unwritable_primary(
+        &redis,
+        HealthProbeStatus::Down
+    ));
+
+    assert!(!checks_for_unwritable_primary(
+        &running_service(),
+        HealthProbeStatus::Down
+    ));
+}
+
 fn member_watch_with(down: bool) -> ClusterMemberWatchReport {
     use crate::services::{DownMember, MemberRestartOutcome};
     ClusterMemberWatchReport {
@@ -918,6 +957,7 @@ fn monitor_over(db: Arc<sea_orm::DatabaseConnection>) -> ExternalServiceHealthMo
         ExternalServiceHealthConfig::default(),
         docker,
         encryption,
+        Arc::new(temps_core::NoopAuditLogger),
     )
 }
 
@@ -1291,4 +1331,68 @@ async fn a_result_read_before_a_lost_node_was_restored_is_dropped() {
         Some(read_at.timestamp_micros()),
         "no healthy probe is recorded after the alarm"
     );
+}
+
+/// CodeRabbit on #2323: a check that finds a cluster not running (a Stop,
+/// a member restart) ends its unwritable-primary episode, so time from
+/// before never counts towards a failover once it runs again.
+#[tokio::test]
+async fn a_cluster_found_not_running_ends_its_unwritable_primary_episode() {
+    use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
+    let mut stopped = running_service();
+    stopped.topology = "cluster".to_string();
+    stopped.status = "stopped".to_string();
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![stopped.clone()]])
+            .append_exec_results([
+                MockExecResult::default(),
+                MockExecResult::default(),
+                MockExecResult::default(),
+            ])
+            .into_connection(),
+    );
+    let monitor = monitor_over(db);
+    let primary = crate::services::ClusterMemberHealth {
+        nodename: "app-ha-1".to_string(),
+        nodehost: "app-ha-1".to_string(),
+        nodeport: 5432,
+        reported_state: "primary".to_string(),
+        goal_state: "primary".to_string(),
+        health: 0,
+        seconds_since_report: 4,
+        candidate_priority: 50,
+        replication_quorum: true,
+        sync_state: None,
+        replay_lag_ms: None,
+        reported_lsn: Some(1),
+    };
+    let report = crate::services::ClusterHealthReport {
+        configured_standbys: 1,
+        down_members: Vec::new(),
+        data_members: Vec::new(),
+        checked_at: Utc::now(),
+        monitor_response_ms: 1,
+        monitor_error: None,
+        members: vec![primary],
+    };
+    let verdict = crate::services::UnwritablePrimaryVerdict::FailOver {
+        primary: "app-ha-1".to_string(),
+        standby: "app-ha-2".to_string(),
+    };
+    monitor.unwritable_primaries.should_ask(
+        stopped.id,
+        &verdict,
+        &crate::services::FormationState::of(&report),
+        std::time::Instant::now(),
+    );
+    assert_eq!(monitor.unwritable_primaries.len(), 1);
+
+    let mut snapshot = stopped.clone();
+    snapshot.status = "running".to_string();
+    monitor
+        .check_service(&snapshot)
+        .await
+        .expect("the check runs");
+    assert!(monitor.unwritable_primaries.is_empty());
 }

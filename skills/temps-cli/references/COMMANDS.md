@@ -5084,7 +5084,7 @@ Manage external services (databases, caches, storage)
 - `add-cluster-member` - Begin adding a single new member to a running cluster
 - `remove-cluster-member` - Remove a single member from a running cluster
 - `get-cluster-member` - Get a single cluster member's current state
-- `promote-cluster-member` - Promote a replica to primary by triggering a pg_auto_failover failover
+- `promote-cluster-member` - Switch the primary over to a replica: refused unless the primary replicates synchronously and the replica is caught up; the old primary is made read-only first. Returns the switchover status (202)
 - `migrate-s3` - Copy every bucket of another managed S3 service into this one
 - `reveal-parameter` - Reveal one sensitive service parameter
 - `get-preview-environment-variables-masked` - Get environment variables preview with masked sensitive values
@@ -5996,7 +5996,7 @@ Get a single cluster member's current state
 
 ### `services promote-cluster-member`
 
-Promote a replica to primary by triggering a pg_auto_failover failover
+Switch the primary over to a replica: refused unless the primary replicates synchronously and the replica is caught up; the old primary is made read-only first. Returns the switchover status (202)
 
 **Usage:** `services promote-cluster-member <id> <member-id> [options]`
 
