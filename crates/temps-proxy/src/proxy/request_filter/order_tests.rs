@@ -301,6 +301,7 @@ fn upstream() -> BackendType {
             tier: 0,
             capacity: None,
             check_health: false,
+            direct: None,
             pinned: None,
             address: "127.0.0.1:9".to_string(),
             container_id: None,

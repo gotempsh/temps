@@ -63,6 +63,9 @@ pub struct PeerSelection {
     pub peer: Box<HttpPeer>,
     pub container_id: Option<String>,
     pub container_name: Option<String>,
+    /// Set when `peer` is a local container's Docker network address rather
+    /// than its published port; see [`temps_routes::direct_dial`].
+    pub direct: Option<temps_routes::direct_dial::DirectDialUsed>,
 }
 
 /// Trait for resolving upstream peers based on host and request information

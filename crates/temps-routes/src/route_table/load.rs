@@ -669,11 +669,13 @@ impl CachedPeerTable {
                                                 node_addr.as_deref(),
                                                 port,
                                                 self.runtime_context.as_ref(),
+                                                self.direct_dial.get().map(Arc::as_ref),
                                             ),
                                             None => build_backend_entry(
                                                 c,
                                                 node_addr.as_deref(),
                                                 self.runtime_context.as_ref(),
+                                                self.direct_dial.get().map(Arc::as_ref),
                                             ),
                                         };
                                         if let Some(entry) = entry {
@@ -919,6 +921,7 @@ impl CachedPeerTable {
                         tier: 0,
                         capacity: None,
                         check_health: false,
+                        direct: None,
                         pinned,
                         address: backend_addr.clone(),
                         container_id: None,
@@ -1167,6 +1170,7 @@ impl CachedPeerTable {
                                     c,
                                     node_addr.as_deref(),
                                     self.runtime_context.as_ref(),
+                                    self.direct_dial.get().map(Arc::as_ref),
                                 ) {
                                     backend_entries.push(entry);
                                 }
@@ -1485,11 +1489,13 @@ impl CachedPeerTable {
                                     node_addr.as_deref(),
                                     port,
                                     self.runtime_context.as_ref(),
+                                    self.direct_dial.get().map(Arc::as_ref),
                                 ),
                                 None => build_backend_entry(
                                     c,
                                     node_addr.as_deref(),
                                     self.runtime_context.as_ref(),
+                                    self.direct_dial.get().map(Arc::as_ref),
                                 ),
                             };
                             if let Some(entry) = entry {
@@ -1750,6 +1756,7 @@ impl CachedPeerTable {
                                         node_addr.as_deref(),
                                         public_port,
                                         self.runtime_context.as_ref(),
+                                        self.direct_dial.get().map(Arc::as_ref),
                                     ) else {
                                         warn!(
                                             service = %public_port.service,
@@ -1950,11 +1957,13 @@ impl CachedPeerTable {
                                             node_addr.as_deref(),
                                             port,
                                             self.runtime_context.as_ref(),
+                                            self.direct_dial.get().map(Arc::as_ref),
                                         ),
                                         None => build_backend_entry(
                                             c,
                                             node_addr.as_deref(),
                                             self.runtime_context.as_ref(),
+                                            self.direct_dial.get().map(Arc::as_ref),
                                         ),
                                     };
                                     if let Some(entry) = entry {
@@ -2170,6 +2179,7 @@ impl CachedPeerTable {
                             tier: 0,
                             capacity: None,
                             check_health: false,
+                            direct: None,
                             pinned: None,
                             address: address.clone(),
                             container_id: Some(discovered.target_container_id.clone()),
@@ -2816,6 +2826,7 @@ mod tests {
                     address: "127.0.0.1:9000".into(),
                     container_id: Some("private-replica".into()),
                     container_name: None,
+                    direct: None,
                     pinned: None,
                     compose_service: Some(("internal".into(), 9000)),
                     node_id: Some(3),
@@ -2925,6 +2936,7 @@ mod tests {
                     address: "192.0.2.8:32000".into(),
                     container_id: Some("replica-8".into()),
                     container_name: Some("replica-8".into()),
+                    direct: None,
                     pinned: None,
                     compose_service: None,
                     node_id: Some(8),

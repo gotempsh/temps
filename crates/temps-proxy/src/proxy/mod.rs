@@ -173,6 +173,25 @@ fn connect_failure_retries(failed: &mut Vec<String>, tries: usize, address: Stri
     connect_retry_allowed(tries, address_already_failed)
 }
 
+/// A connect to a container's Docker network address failed although the
+/// watcher verified it. That says nothing about the replica, which its
+/// published port may still reach: forget the address and retry there,
+/// without counting a failure against the replica. The address is skipped
+/// from then on, so this happens once per address until it is verified again.
+/// `false` when the peer was not a direct address.
+fn retry_after_direct_dial_failure(
+    direct: &mut Option<temps_routes::direct_dial::DirectDialUsed>,
+    failed: &mut Vec<String>,
+    address: &impl std::fmt::Display,
+) -> bool {
+    let Some(direct) = direct.take() else {
+        return false;
+    };
+    direct.connect_failed();
+    failed.push(address.to_string());
+    true
+}
+
 /// Serve requests a client pipelines on one HTTP/1.1 connection in order (RFC 9112
 /// §9.3.2), instead of closing the connection and dropping the rest. Only read once
 /// a response is done, so setting it here is in time for the first request. Each
@@ -475,6 +494,10 @@ pub struct ProxyContext {
     /// Whether this request was already replayed on another replica after
     /// its replica's host stopped answering: that happens at most once.
     pub dead_peer_replayed: bool,
+    /// Set while the selected upstream is a local container's Docker network
+    /// address: a failed connect to it falls back to the published port
+    /// without counting against the replica.
+    pub direct_dial: Option<temps_routes::direct_dial::DirectDialUsed>,
     /// Time upstream took to accept the request body (upload diagnostics, Pingora 0.8.0)
     pub upstream_write_pending_time_ms: Option<i32>,
     /// When `upstream_peer` started resolving/connecting the upstream. Basis
@@ -3923,6 +3946,7 @@ impl ProxyHttp for LoadBalancer {
             upstream_connect_tries: 0,
             failed_upstreams: Vec::new(),
             dead_peer_replayed: false,
+            direct_dial: None,
             upstream_write_pending_time_ms: None,
             upstream_start_time: None,
             upstream_response_time_ms: None,
@@ -4665,6 +4689,7 @@ impl ProxyHttp for LoadBalancer {
                 in_flight: None,
                 peer: Box::new(HttpPeer::new(ingress_address, false, String::new())),
                 container_id: None,
+                direct: None,
                 container_name: None,
             }
         } else if let Some(target) = path_target {
@@ -4708,6 +4733,7 @@ impl ProxyHttp for LoadBalancer {
         };
 
         ctx.replica_in_flight = selection.in_flight;
+        ctx.direct_dial = selection.direct;
         let mut peer = selection.peer;
 
         // The console failed to start: nothing is listening on its address
@@ -4833,6 +4859,13 @@ impl ProxyHttp for LoadBalancer {
     ) -> Box<Error> {
         let dead_peer =
             outlier::record_dead_peer(ctx.replica_in_flight.as_ref(), peer.address(), &e).is_some();
+        if dead_peer {
+            // The container behind a direct address is gone; later requests
+            // take its published port until the address is verified again.
+            if let Some(direct) = ctx.direct_dial.take() {
+                direct.connect_failed();
+            }
+        }
         let mut e = e.more_context(format!("Peer: {}", peer));
         let replayable = session.req_header().method.is_idempotent()
             && !session.as_ref().retry_buffer_truncated();
@@ -4872,6 +4905,20 @@ impl ProxyHttp for LoadBalancer {
         ctx: &mut Self::CTX,
         mut e: Box<Error>,
     ) -> Box<Error> {
+        if retry_after_direct_dial_failure(
+            &mut ctx.direct_dial,
+            &mut ctx.failed_upstreams,
+            peer.address(),
+        ) {
+            ctx.replica_in_flight.take();
+            debug!(
+                "Direct connect to container at {} failed, retrying through its published port: {:?}",
+                peer.address(),
+                e
+            );
+            e.set_retry(true);
+            return e;
+        }
         outlier::record_connect_failure(ctx.replica_in_flight.as_ref(), peer.address(), &e);
         ctx.replica_in_flight.take();
         // Retry on connection failure — handles stale pooled connections where

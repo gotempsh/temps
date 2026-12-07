@@ -800,6 +800,7 @@ mod admin_gate_tests {
                     in_flight: None,
                     peer: Box::new(HttpPeer::new("127.0.0.1:1".to_string(), false, "".into())),
                     container_id: None,
+                    direct: None,
                     container_name: None,
                 })
             }
@@ -2278,6 +2279,7 @@ pub(super) mod status_page_host_tests {
                         tier: 0,
                         capacity: None,
                         check_health: false,
+                        direct: None,
                         pinned: None,
                         address: "127.0.0.1:2".to_string(),
                         container_id: None,
@@ -2643,6 +2645,7 @@ mod shield_enforcement_tests {
                         tier: 0,
                         capacity: None,
                         check_health: false,
+                        direct: None,
                         pinned: None,
                         address: "127.0.0.1:9".to_string(),
                         container_id: None,
@@ -3672,8 +3675,8 @@ mod client_fingerprint_tests {
 mod upstream_retry_tests {
     use super::{
         connect_failure_retries, connect_retry_allowed, dead_peer_retries, enable_http1_pipelining,
-        final_response_started, idle_dead_peer_bound, upstream_tcp_keepalive,
-        MAX_UPSTREAM_CONNECT_RETRIES,
+        final_response_started, idle_dead_peer_bound, retry_after_direct_dial_failure,
+        upstream_tcp_keepalive, MAX_UPSTREAM_CONNECT_RETRIES,
     };
     use pingora_proxy::Session;
     use tokio::io::AsyncWriteExt;
@@ -3780,6 +3783,43 @@ mod upstream_retry_tests {
         assert!(connect_retry_allowed(1, false));
         assert!(!connect_retry_allowed(1, true));
         assert!(!connect_retry_allowed(MAX_UPSTREAM_CONNECT_RETRIES, false));
+    }
+
+    /// A container's verified Docker network address stops answering: the
+    /// request retries on the same replica's published port, and the address
+    /// is not used again until the watcher verifies it.
+    #[test]
+    fn a_failed_direct_dial_retries_through_the_published_port() {
+        use std::sync::Arc;
+        use temps_routes::direct_dial::{DirectDial, DirectDialUsed};
+
+        let slot = Arc::new(DirectDial::default());
+        slot.set("172.17.0.2:3000".parse().unwrap());
+        let mut direct = DirectDialUsed::pick(&slot, &[]);
+        let mut failed = Vec::new();
+
+        assert!(retry_after_direct_dial_failure(
+            &mut direct,
+            &mut failed,
+            &"172.17.0.2:3000"
+        ));
+        assert!(direct.is_none());
+        assert_eq!(slot.get(), None, "the address is forgotten");
+        assert_eq!(failed, vec!["172.17.0.2:3000".to_string()]);
+        // The retry's connect to the published port is an ordinary one: it
+        // still gets the usual retry, as no try was counted.
+        assert!(connect_failure_retries(
+            &mut failed,
+            0,
+            "127.0.0.1:32768".into()
+        ));
+
+        // A peer that was not a direct address takes the ordinary path.
+        assert!(!retry_after_direct_dial_failure(
+            &mut None,
+            &mut failed,
+            &"127.0.0.1:32768"
+        ));
     }
 
     /// A preview gateway or status page listener only has the one address, and

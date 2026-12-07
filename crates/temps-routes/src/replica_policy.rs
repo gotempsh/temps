@@ -587,6 +587,7 @@ mod tests {
     fn entry(tier: usize) -> BackendEntry {
         BackendEntry {
             compose_service: None,
+            direct: None,
             pinned: None,
             address: format!("127.0.0.1:{}", 8000 + tier),
             container_id: None,
