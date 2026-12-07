@@ -871,12 +871,22 @@ impl ExperimentService {
         // only then is the flag's rate raised: no connection is held while
         // the flag service takes its own, and a crash after this commit
         // leaves a running experiment whose stop restores the right rate.
+        //
+        // It runs only while the flag is live, holding a share lock on the
+        // flag's row: an archive locks that row before it looks for a
+        // running experiment, so it either sees this one or archives first,
+        // and then this finds no live flag.
         let mut b = Binds::default();
         let sql = format!(
-            "UPDATE experiments SET status = 'running', started_at = {now}, ends_at = {ends}, \
+            "WITH live_flag AS ( \
+                 SELECT id FROM feature_flags \
+                 WHERE id = {flag} AND archived_at IS NULL FOR SHARE) \
+             UPDATE experiments SET status = 'running', started_at = {now}, ends_at = {ends}, \
                  previous_exposure_sample_rate = {previous}, stopped_at = NULL, stop_reason = NULL, \
                  breach_notified_at = NULL, updated_at = {now} \
-             WHERE id = {id} AND project_id = {p} AND status = 'draft'",
+             WHERE id = {id} AND project_id = {p} AND status = 'draft' \
+                 AND EXISTS (SELECT 1 FROM live_flag)",
+            flag = b.push(flag.id),
             now = b.push(now),
             ends = b.push(ends_at),
             previous = b.push(previous),
@@ -897,9 +907,14 @@ impl ExperimentService {
                 _ => InsightsError::db(project_id, format!("start experiment {experiment_id}"))(e),
             })?;
         if result.rows_affected() == 0 {
+            let archived = self.flag_variants(project_id, &flag_key).await.is_err();
             return Err(InsightsError::Conflict {
                 project_id,
-                message: format!("experiment {experiment_id} changed while it was being started"),
+                message: if archived {
+                    format!("flag '{flag_key}' was archived while experiment {experiment_id} was being started")
+                } else {
+                    format!("experiment {experiment_id} changed while it was being started")
+                },
             });
         }
         if raised != previous {

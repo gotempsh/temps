@@ -2386,3 +2386,125 @@ async fn a_stopped_experiment_runs_again_as_a_new_draft() {
     let original_still = service.get(project_id, experiment_id).await.unwrap();
     assert_eq!(original_still.status, ExperimentStatus::Stopped);
 }
+
+/// Archives the flag right after a start has read it as live, the way an
+/// archive that commits between the start's read and its write would.
+struct ArchivingFlags {
+    inner: Arc<FlagService>,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl super::flags::ExperimentFlags for ArchivingFlags {
+    async fn get(
+        &self,
+        project_id: i32,
+        key: &str,
+    ) -> Result<temps_flags::services::flag_service::FlagWithEnvironments, temps_flags::FlagError>
+    {
+        let read = self.inner.get(project_id, key).await?;
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.inner.archive(project_id, key).await?;
+        }
+        Ok(read)
+    }
+
+    async fn update(
+        &self,
+        project_id: i32,
+        key: &str,
+        request: temps_flags::services::flag_service::UpdateFlag,
+    ) -> Result<(), temps_flags::FlagError> {
+        super::flags::ExperimentFlags::update(self.inner.as_ref(), project_id, key, request).await
+    }
+
+    async fn set_rules(
+        &self,
+        project_id: i32,
+        key: &str,
+        environment_id: i32,
+        request: SetRules,
+    ) -> Result<(), temps_flags::FlagError> {
+        super::flags::ExperimentFlags::set_rules(
+            self.inner.as_ref(),
+            project_id,
+            key,
+            environment_id,
+            request,
+        )
+        .await
+    }
+
+    async fn set_environment_value(
+        &self,
+        project_id: i32,
+        key: &str,
+        environment_id: i32,
+        request: temps_flags::services::flag_service::SetEnvironmentValue,
+    ) -> Result<(), temps_flags::FlagError> {
+        super::flags::ExperimentFlags::set_environment_value(
+            self.inner.as_ref(),
+            project_id,
+            key,
+            environment_id,
+            request,
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+async fn a_flag_archived_while_its_experiment_starts_does_not_run_it() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db: Arc<DatabaseConnection> = test_db.connection_arc();
+    let real = Arc::new(FlagService::new(db.clone()));
+    let flags = Arc::new(ArchivingFlags {
+        inner: real.clone(),
+        armed: std::sync::atomic::AtomicBool::new(false),
+    });
+    let (project_id, experiment_id, service, _split) =
+        running_experiment(&db, "archive-race", flags.clone()).await;
+    service
+        .end(
+            project_id,
+            experiment_id,
+            StopIntent {
+                outcome: ExperimentStatus::Stopped,
+                reason: Some("Done".into()),
+                serve_control: false,
+                by: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .expect("stop");
+    let draft = service
+        .duplicate(project_id, experiment_id, None, Utc::now())
+        .await
+        .expect("copy")
+        .experiment;
+
+    // The start reads the flag live; the archive commits before it writes.
+    flags.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let error = service
+        .start(project_id, draft.id, Utc::now())
+        .await
+        .expect_err("the flag was archived under the start");
+    assert!(
+        matches!(&error, crate::error::InsightsError::Conflict { message, .. } if message.contains("was archived")),
+        "{error}"
+    );
+    let flag = real.get(project_id, "checkout-button").await.unwrap().flag;
+    assert!(flag.archived_at.is_some(), "the archive stands");
+    let stored = temps_entities::experiments::Entity::find_by_id(draft.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.status, "draft",
+        "an archived flag runs no experiment"
+    );
+}
