@@ -964,6 +964,7 @@ mod tests {
             config: None,
             provisioning_step: None,
             provisioning_error: None,
+            monitor_dropped_at: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         }

@@ -52,6 +52,8 @@ pub use manager::{
     MEMBER_REMOVING_STATUS, MEMBER_RESTART_BASE_DELAY, MEMBER_RESTART_CLAIM_STATUS,
     MEMBER_RESTART_MAX_DELAY, MEMBER_RESTART_STABLE_AFTER,
 };
+#[cfg(all(test, feature = "docker-tests"))]
+pub(crate) use manager::{members_to_drop, monitor_has_live_writer};
 pub use manager::{routes_to, OverlayRestoreNetwork};
 pub use manager::{
     service_overrides, HealthcheckApplied, HealthcheckCapability, ServiceHealthcheck,
@@ -72,6 +74,7 @@ pub use manager::{
     ServiceLinkedDatabases, MAX_INVENTORY_ENTRIES,
 };
 pub use manager::{LostClusterMember, LostMemberSweep};
+pub use manager::{LostMemberRetirementStopped, RetiredClusterMember};
 pub use manager::{MemberAddressError, CONTROL_PLANE_MEMBER_FOLLOW_INTERVAL};
 pub use manager::{WalHealthReading, WalHealthUnchecked, WalProbeOutcome};
 #[cfg(test)]

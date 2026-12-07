@@ -186,6 +186,10 @@ pub enum AgentSubcommand {
     /// `temps.sh/role=dedicated` (ADR-091)
     #[command(subcommand)]
     Labels(super::agent_labels::AgentLabelsCommand),
+    /// Remove everything joining set up on this machine: the agent service,
+    /// mesh interface, overlay bridge and VXLAN device, nftables tables,
+    /// overlay Docker network and the agent's keys and config
+    Leave(super::agent_leave::LeaveArgs),
     /// Run only the edge (routes, Shield, tunnels), from `agent.json` in
     /// `TEMPS_DATA_DIR`: what a Mac worker's edge container runs (ADR-123)
     #[command(hide = true)]
@@ -196,12 +200,45 @@ pub enum AgentSubcommand {
     DnsStandby(super::agent_dns_standby::AgentDnsStandbyCommand),
 }
 
+/// Take the agent lock for this data directory, held for as long as the
+/// agent runs. Another holder (a second agent, or `temps agent leave`
+/// cleaning this data directory up) stops this one before it touches
+/// anything. A lock that cannot be taken at all only warns: `leave` then
+/// sees this agent in the process list.
+fn take_agent_lock(path: &std::path::Path) -> anyhow::Result<Option<std::fs::File>> {
+    match super::process_lock::hold(path) {
+        Ok(Some(lock)) => Ok(Some(lock)),
+        Ok(None) => {
+            let holder = match super::process_lock::probe(path) {
+                super::process_lock::LockState::Held { pid: Some(pid) } => format!("process {pid}"),
+                _ => "another process".to_string(),
+            };
+            anyhow::bail!(
+                "{holder} holds {} (another temps agent, or `temps agent leave` removing this \
+                 data directory); this agent did not start. Stop the other agent, or wait for \
+                 `leave` to finish",
+                path.display()
+            )
+        }
+        Err(error) => {
+            tracing::warn!(
+                lock = %path.display(),
+                error = %error,
+                "could not take the agent lock; `temps agent leave` falls back to the process \
+                 list to see this agent"
+            );
+            Ok(None)
+        }
+    }
+}
+
 impl AgentCommand {
     pub fn execute(self) -> anyhow::Result<()> {
         match &self.service {
             Some(AgentSubcommand::Service(command)) => return command.execute(),
             Some(AgentSubcommand::Ingress(command)) => return command.execute(),
             Some(AgentSubcommand::Labels(command)) => return command.execute(),
+            Some(AgentSubcommand::Leave(command)) => return command.execute(),
             Some(AgentSubcommand::Edge(command)) => return command.execute(),
             Some(AgentSubcommand::DnsStandby(command)) => return command.execute(),
             None => {}
@@ -218,6 +255,15 @@ impl AgentCommand {
                 path.display()
             );
         }
+        // A root agent writes its keys, lock and state in its data
+        // directory: as for `temps join`, only one root controls.
+        super::agent_labels::check_join_target(&agent_data_dir().join("agent.json")).map_err(
+            |error| anyhow::anyhow!("The agent will not start with this data directory: {error}"),
+        )?;
+        // F-node-7: held for as long as this agent runs, so `temps agent
+        // leave` sees a running agent whatever the binary is called.
+        let _agent_lock =
+            take_agent_lock(&agent_data_dir().join(super::process_lock::AGENT_LOCK_FILE))?;
         let available_parallelism = std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(1);
@@ -233,6 +279,16 @@ impl AgentCommand {
         rt.block_on(async move {
             let disable_state_stream = self.disable_state_stream;
             let config = self.resolve_config()?;
+            // F-node-7: the control plane removed this node; stop at once
+            // with the same explanation, instead of retrying against it.
+            if let Some(removed) = temps_node_agent::node_removed::recorded(
+                &agent_data_dir(),
+                config.node_id,
+                &config.control_plane_url,
+            ) {
+                eprintln!("{}", removed.explanation());
+                return Ok(());
+            }
             let labels = self.labels_settings();
 
             #[cfg(target_os = "macos")]
@@ -540,7 +596,7 @@ impl AgentCommand {
                 });
             }
 
-            temps_node_agent::server::start_agent_server_with(
+            let served = temps_node_agent::server::start_agent_server_with(
                 deployer,
                 builder,
                 Some(docker),
@@ -564,12 +620,19 @@ impl AgentCommand {
                     },
                 },
             )
-            .await
-            .map_err(|e| anyhow::anyhow!("Agent server error: {}", e))?;
-
+            .await;
             // Best-effort shutdown of the sync client on agent exit.
             route_sync_shutdown.notify_waiters();
-            Ok(())
+            match served {
+                Ok(()) => Ok(()),
+                // F-node-7: a clean stop, so a service manager that restarts
+                // the agent only on failure leaves it stopped.
+                Err(removed @ temps_node_agent::AgentError::NodeRemoved { .. }) => {
+                    eprintln!("{removed}");
+                    Ok(())
+                }
+                Err(e) => Err(anyhow::anyhow!("Agent server error: {}", e)),
+            }
         })
     }
 
@@ -940,6 +1003,30 @@ async fn read_bridge_ip_from_kernel(iface: &str) -> Option<std::net::IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A second agent, or `temps agent leave` holding the lock while it
+    /// removes this data directory, stops the agent before it starts.
+    #[test]
+    fn an_agent_whose_lock_is_held_does_not_start() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(super::super::process_lock::AGENT_LOCK_FILE);
+        let held = super::super::process_lock::hold(&path)
+            .expect("hold")
+            .expect("free");
+        let refused = take_agent_lock(&path).expect_err("held elsewhere");
+        assert!(refused.to_string().contains("did not start"), "{refused}");
+        drop(held);
+        // A process another test spawns meanwhile shares the lock's open
+        // file until it execs: wait for that brief hold to end.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while super::super::process_lock::probe(&path)
+            != super::super::process_lock::LockState::Free
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(take_agent_lock(&path).expect("take").is_some());
+    }
 
     /// Another overlay name chosen at join must be what a cold start looks
     /// for: the default bridge may be another Temps install's (ADR-098).

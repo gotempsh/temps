@@ -684,6 +684,7 @@ pub fn enable_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
         | ExternalServiceError::ProjectNotFound { .. }
         | ExternalServiceError::EnvironmentNotFound { .. }
         | ExternalServiceError::DatabaseError { .. }
+        | ExternalServiceError::MonitorDropNotRecorded { .. }
         | ExternalServiceError::ArchiveSourceDesynced { .. }
         | ExternalServiceError::ParameterValidationFailed { .. }
         | ExternalServiceError::DataSafetyRefusal { .. }
