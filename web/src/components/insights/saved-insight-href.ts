@@ -3,6 +3,12 @@
 
 import type { SavedInsightDefinition } from '@/api/client/types.gen'
 import { DIMENSIONS } from '@/components/analytics/DimensionList-shared'
+import {
+  ALL_ENVIRONMENTS,
+  ENVIRONMENT_PARAM,
+  LEGACY_ENVIRONMENT_PARAM,
+} from '@/lib/project-environment-selection'
+import { RETENTION_COHORT_COUNTS } from './reports/retention-grid'
 import { WHAT_CHANGED_WINDOWS } from './reports/what-changed-params'
 
 const DAY = 86_400_000
@@ -42,9 +48,22 @@ export function dimensionOfColumn(column: string): string | null {
 }
 
 /**
+ * The environment a link opens in: the saved one (by id, which the project
+ * bar turns into its slug), or every environment when none was saved.
+ */
+function environmentParam(environmentId: number | null | undefined) {
+  return environmentId
+    ? { [LEGACY_ENVIRONMENT_PARAM]: environmentId }
+    : { [ENVIRONMENT_PARAM]: ALL_ENVIRONMENTS }
+}
+
+/**
  * The console page that runs a saved insight, with its settings in the URL.
  * Opening it is running it: the console never calls `run_path` itself.
- * `null` when no page shows that report.
+ * `null` when no page shows that report, or when a page would show it with
+ * different settings than were saved (an environment the page does not
+ * filter by, a window it does not offer): those stay API-only rather than
+ * open as a different report.
  */
 export function savedInsightHref(
   definition: SavedInsightDefinition,
@@ -53,7 +72,17 @@ export function savedInsightHref(
 ): string | null {
   const analytics = `/projects/${projectSlug}/analytics`
   switch (definition.kind) {
-    case 'retention':
+    case 'retention': {
+      // The page shows as many periods as cohorts, for every environment.
+      const cohorts = definition.cohorts ?? 8
+      if (
+        definition.environment_id ||
+        !(RETENTION_COHORT_COUNTS as readonly number[]).includes(cohorts) ||
+        (definition.periods !== null &&
+          definition.periods !== undefined &&
+          definition.periods !== cohorts)
+      )
+        return null
       return `${analytics}/insights/retention${query({
         start_event: definition.start_event,
         return_event: definition.return_event,
@@ -61,6 +90,7 @@ export function savedInsightHref(
         split: definition.split,
         flag: definition.flag_key,
       })}`
+    }
     case 'impact':
       return `${analytics}/insights/impact${query({
         change_kind: definition.change_kind,
@@ -71,10 +101,8 @@ export function savedInsightHref(
         metrics: definition.metrics?.join(','),
       })}`
     case 'what_changed': {
-      const hours = String(definition.window_hours ?? 24)
-      const window = WHAT_CHANGED_WINDOWS.some((w) => w.value === hours)
-        ? hours
-        : '24'
+      const window = String(definition.window_hours ?? 24)
+      if (!WHAT_CHANGED_WINDOWS.some((w) => w.value === window)) return null
       return `${analytics}/insights/what-changed${query({
         metric: definition.metric,
         window,
@@ -82,18 +110,27 @@ export function savedInsightHref(
       })}`
     }
     case 'funnel_drop_off':
+      // The funnel page counts every environment.
+      if (definition.environment_id) return null
       return `${analytics}/funnels/${definition.funnel_id}${query({
         step: definition.step,
         days: definition.window_days ?? 30,
       })}`
     case 'breakdown': {
       const dimension = dimensionOfColumn(definition.group_by)
-      if (!dimension) return null
+      // The dimension page counts visitors over every event.
+      if (
+        !dimension ||
+        definition.event_name ||
+        (definition.aggregation_level ?? 'visitors') !== 'visitors'
+      )
+        return null
       const days = definition.window_days ?? 30
       return `${analytics}/dimensions/${dimension}${query({
         filter: 'custom',
         from: new Date(now - days * DAY).toISOString(),
         to: new Date(now).toISOString(),
+        ...environmentParam(definition.environment_id),
       })}`
     }
   }

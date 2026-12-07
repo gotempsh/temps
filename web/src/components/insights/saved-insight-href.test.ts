@@ -26,6 +26,15 @@ test('retention opens the retention report with its settings', () => {
   )
 })
 
+test('retention a page cannot show as saved stays API-only', () => {
+  expect(href({ kind: 'retention', environment_id: 3 })).toBeNull()
+  expect(href({ kind: 'retention', cohorts: 8, periods: 4 })).toBeNull()
+  expect(href({ kind: 'retention', cohorts: 6 })).toBeNull()
+  expect(href({ kind: 'retention', cohorts: 4, periods: 4 })).toBe(
+    '/projects/shop/analytics/insights/retention?cohorts=4'
+  )
+})
+
 test('impact opens the impact page around its change', () => {
   expect(
     href({
@@ -40,7 +49,7 @@ test('impact opens the impact page around its change', () => {
   )
 })
 
-test('what changed keeps a window the report offers, else 24 hours', () => {
+test('what changed keeps its window, or stays API-only', () => {
   expect(
     href({
       kind: 'what_changed',
@@ -53,21 +62,36 @@ test('what changed keeps a window the report offers, else 24 hours', () => {
   )
   expect(
     href({ kind: 'what_changed', metric: 'visitors', window_hours: 48 })
-  ).toBe(
-    '/projects/shop/analytics/insights/what-changed?metric=visitors&window=24'
-  )
+  ).toBeNull()
 })
 
 test('a funnel drop-off opens the funnel on its step and window', () => {
   expect(
     href({ kind: 'funnel_drop_off', funnel_id: 7, step: 2, window_days: 14 })
   ).toBe('/projects/shop/analytics/funnels/7?step=2&days=14')
+  // The funnel page has no environment filter.
+  expect(
+    href({ kind: 'funnel_drop_off', funnel_id: 7, step: 2, environment_id: 3 })
+  ).toBeNull()
 })
 
 test('a breakdown opens its dimension page over its window', () => {
   expect(href({ kind: 'breakdown', group_by: 'browser', window_days: 7 })).toBe(
-    '/projects/shop/analytics/dimensions/browsers?filter=custom&from=2026-11-30T12%3A00%3A00.000Z&to=2026-12-07T12%3A00%3A00.000Z'
+    '/projects/shop/analytics/dimensions/browsers?filter=custom&from=2026-11-30T12%3A00%3A00.000Z&to=2026-12-07T12%3A00%3A00.000Z&env=all'
   )
+  expect(
+    href({ kind: 'breakdown', group_by: 'browser', environment_id: 3 })
+  ).toContain('&environment=3')
+  expect(
+    href({ kind: 'breakdown', group_by: 'browser', event_name: 'signup' })
+  ).toBeNull()
+  expect(
+    href({
+      kind: 'breakdown',
+      group_by: 'browser',
+      aggregation_level: 'events',
+    })
+  ).toBeNull()
   expect(dimensionOfColumn('event_name')).toBe('events')
   expect(href({ kind: 'breakdown', group_by: 'browser_version' })).toBeNull()
 })
