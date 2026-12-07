@@ -65,9 +65,14 @@ impl LoadBalancer {
         // the rate limits below (an in-memory read, not a DB round-trip).
         let (connection_limits, instance_rate_limiting) = self
             .config_service
-            .get_settings()
+            .settings()
             .await
-            .map(|settings| (settings.connection_limits, settings.rate_limiting))
+            .map(|settings| {
+                (
+                    settings.connection_limits.clone(),
+                    settings.rate_limiting.clone(),
+                )
+            })
             .unwrap_or_default();
         let project_config = project_ctx
             .project

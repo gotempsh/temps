@@ -152,7 +152,7 @@ impl LoadBalancer {
         // would turn a transient database blip into a console that 301s to a
         // certificate it may not have.
         let console_force_https = if ctx.environment.is_none() {
-            match self.config_service.get_settings().await {
+            match self.config_service.settings().await {
                 Ok(settings) => {
                     let request_host = ctx
                         .host

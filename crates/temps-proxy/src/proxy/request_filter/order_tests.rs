@@ -3184,3 +3184,56 @@ async fn an_application_cannot_name_the_source_of_its_response() {
         }
     }
 }
+
+/// Records the level of every event emitted while it is the current
+/// subscriber, so a test can see what a call would have logged.
+#[derive(Default)]
+struct LevelRecorder {
+    levels: std::sync::Mutex<Vec<tracing::Level>>,
+    next_span: std::sync::atomic::AtomicU64,
+}
+
+impl tracing::Subscriber for LevelRecorder {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(self.next_span.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        self.levels
+            .lock()
+            .expect("level recorder lock")
+            .push(*event.metadata().level());
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// The per-request access line is DEBUG: at INFO every proxy thread wrote it
+/// to stdout under the stdout lock, which serialised the data plane. It still
+/// exists for an operator who turns on debug logging.
+#[tokio::test]
+async fn the_per_request_access_line_is_logged_at_debug_not_info() {
+    let fixture = fixture();
+    let mut ctx = fixture.lb.new_ctx();
+    ctx.method = "GET".to_string();
+    ctx.host = "app.example.test".to_string();
+    ctx.path = "/".to_string();
+    ctx.ip_address = Some("192.0.2.10".to_string());
+    let mut response = pingora_http::ResponseHeader::build(200, None).unwrap();
+
+    let recorder = Arc::new(LevelRecorder::default());
+    tracing::subscriber::with_default(recorder.clone(), || {
+        fixture.lb.add_response_timing(&mut response, &ctx).unwrap();
+    });
+
+    let levels = recorder.levels.lock().unwrap().clone();
+    assert!(
+        levels.iter().all(|level| *level > tracing::Level::INFO),
+        "a proxied response must log nothing at INFO or above, got {levels:?}"
+    );
+    assert!(levels.contains(&tracing::Level::DEBUG), "got {levels:?}");
+}

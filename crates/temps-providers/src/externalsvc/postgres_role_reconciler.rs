@@ -47,7 +47,7 @@ use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
 mod write_guard;
-pub use write_guard::{guard_writes, GuardMemory, MemberFence, REFENCE_INTERVAL};
+pub use write_guard::{guard_writes, GuardMemory, MemberFence, SwitchoverEpoch, REFENCE_INTERVAL};
 
 /// Cancellation handle for a running reconciler task.
 ///

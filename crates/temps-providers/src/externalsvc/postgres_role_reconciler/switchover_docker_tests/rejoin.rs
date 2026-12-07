@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use super::*;
 use crate::externalsvc::postgres_cluster_walg_backup::CLUSTER_PGDATA;
 use crate::externalsvc::postgres_role_reconciler::{
-    guard_writes, query_monitor, GuardMemory, MemberFence, MonitorNode,
+    guard_writes, query_monitor, GuardMemory, MemberFence, MonitorNode, SwitchoverEpoch,
 };
 use crate::externalsvc::postgres_switchover::fence::{FenceReport, RestoreOutcome};
 use crate::externalsvc::postgres_walg_backup::repair_pgdata_ownership;
@@ -38,8 +38,9 @@ impl MemberFence for RepairingFence {
         &self,
         _service_id: i32,
         _node: &MonitorNode,
-    ) -> Result<RestoreOutcome, String> {
-        Ok(RestoreOutcome::AlreadyWritable)
+        _seen: SwitchoverEpoch,
+    ) -> Result<Option<RestoreOutcome>, String> {
+        Ok(Some(RestoreOutcome::AlreadyWritable))
     }
 
     async fn repair_rejoin(&self, _service_id: i32, node: &MonitorNode) -> Result<u64, String> {
@@ -54,8 +55,8 @@ impl MemberFence for RepairingFence {
         .map_err(|e| e.to_string())
     }
 
-    fn switchover_active(&self, _service_id: i32) -> bool {
-        false
+    fn switchover_epoch(&self, _service_id: i32) -> SwitchoverEpoch {
+        SwitchoverEpoch::default()
     }
 
     fn still_fenced(&self, _service_id: i32, _nodenames: &[&str]) {}

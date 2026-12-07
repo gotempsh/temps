@@ -13,8 +13,10 @@
 //!   takes none, and libpq's `target_session_attrs=read-write` skips it.
 //! - **Lift** a fence left on the member pg_auto_failover now runs as its
 //!   settled, writable primary (it came back as `single`, or a switchover was
-//!   cut short), checked once each time that member changes, never while a
-//!   switchover of the cluster is running.
+//!   cut short), checked once each time that member changes or a switchover
+//!   of the cluster begins, never while one is running, and never in a way a
+//!   switchover starting at the same moment could undo (see
+//!   [`MemberFence::restore_if_fenced`]).
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -51,22 +53,38 @@ pub trait MemberFence: Send + Sync {
     /// its client sessions.
     async fn fence(&self, service_id: i32, node: &MonitorNode) -> Result<FenceReport, String>;
 
-    /// Lift a fence on `node` if one is set and it is a primary.
+    /// Lift a fence on `node` if one is set and it is a primary, unless a
+    /// switchover of `service_id` is running or began after `seen` was read:
+    /// then `Ok(None)` and nothing is done, because that switchover owns the
+    /// fence. The check and the restore must be atomic with a switchover's
+    /// start, so a restore in flight can never lift a fence a switchover
+    /// that began meanwhile set.
     async fn restore_if_fenced(
         &self,
         service_id: i32,
         node: &MonitorNode,
-    ) -> Result<RestoreOutcome, String>;
+        seen: SwitchoverEpoch,
+    ) -> Result<Option<RestoreOutcome>, String>;
 
     /// Give back to the postgres user every entry of `node`'s data
     /// directory it does not own (as root); the number given back.
     async fn repair_rejoin(&self, service_id: i32, node: &MonitorNode) -> Result<u64, String>;
 
-    /// Whether a switchover of `service_id` is running: it owns the fence.
-    fn switchover_active(&self, service_id: i32) -> bool;
+    /// The switchovers of `service_id`: whether one is running, and how many
+    /// have begun.
+    fn switchover_epoch(&self, service_id: i32) -> SwitchoverEpoch;
 
     /// The members still stuck (and fenced); every other is forgotten.
     fn still_fenced(&self, service_id: i32, nodenames: &[&str]);
+}
+
+/// The switchovers of one cluster, as the write guard sees them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SwitchoverEpoch {
+    /// A switchover is running: it owns the fence.
+    pub active: bool,
+    /// How many switchovers have begun (since the process started).
+    pub begun: u64,
 }
 
 /// What the guard remembers between ticks of one reconciler.
@@ -74,8 +92,11 @@ pub trait MemberFence: Send + Sync {
 pub struct GuardMemory {
     /// When each stuck member was last fenced.
     fenced_at: HashMap<String, Instant>,
-    /// The writable primary whose read-write mode was last confirmed.
-    confirmed_writable: Option<String>,
+    /// The writable primary whose read-write mode was last confirmed, and
+    /// how many switchovers had begun then: any switchover since, even one
+    /// that began and failed between two ticks, may have left a fence it
+    /// could not lift, so the primary is checked again.
+    confirmed_writable: Option<(String, u64)>,
     /// When each member stuck rejoining last had its ownership repaired.
     repaired_at: HashMap<String, Instant>,
 }
@@ -179,10 +200,8 @@ pub async fn guard_writes(
     fence.still_fenced(service_id, &stuck_names);
 
     // ---- lift a fence left on the settled writable primary ----
-    if fence.switchover_active(service_id) {
-        // Check again once it ends: it may have left a fence it could not
-        // lift on a primary confirmed before.
-        lock().confirmed_writable = None;
+    let epoch = fence.switchover_epoch(service_id);
+    if epoch.active {
         return;
     }
     let writable: Vec<&MonitorNode> = nodes
@@ -192,11 +211,17 @@ pub async fn guard_writes(
     let [primary] = writable.as_slice() else {
         return;
     };
-    if lock().confirmed_writable.as_deref() == Some(primary.nodename.as_str()) {
+    let confirmed = lock()
+        .confirmed_writable
+        .as_ref()
+        .is_some_and(|(name, begun)| *name == primary.nodename && *begun == epoch.begun);
+    if confirmed {
         return;
     }
-    match fence.restore_if_fenced(service_id, primary).await {
-        Ok(outcome) => {
+    match fence.restore_if_fenced(service_id, primary, epoch).await {
+        // A switchover began since the epoch was read; it owns the fence.
+        Ok(None) => {}
+        Ok(Some(outcome)) => {
             if outcome == RestoreOutcome::Restored {
                 info!(
                     service_id,
@@ -205,7 +230,7 @@ pub async fn guard_writes(
                 );
             }
             if outcome != RestoreOutcome::InRecovery {
-                lock().confirmed_writable = Some(primary.nodename.clone());
+                lock().confirmed_writable = Some((primary.nodename.clone(), epoch.begun));
             }
         }
         Err(reason) => warn!(
@@ -237,6 +262,7 @@ mod tests {
     struct Recorder {
         calls: Mutex<Vec<String>>,
         active: bool,
+        begun: u64,
         fence_fails: bool,
         restore: Option<RestoreOutcome>,
         still: Mutex<Vec<String>>,
@@ -268,12 +294,16 @@ mod tests {
             &self,
             _: i32,
             node: &MonitorNode,
-        ) -> Result<RestoreOutcome, String> {
+            seen: SwitchoverEpoch,
+        ) -> Result<Option<RestoreOutcome>, String> {
+            assert_eq!(seen, self.switchover_epoch(7), "the epoch the guard read");
             self.calls
                 .lock()
                 .unwrap()
                 .push(format!("restore:{}", node.nodename));
-            self.restore.ok_or_else(|| "agent unreachable".to_string())
+            self.restore
+                .map(Some)
+                .ok_or_else(|| "agent unreachable".to_string())
         }
 
         async fn repair_rejoin(&self, _: i32, node: &MonitorNode) -> Result<u64, String> {
@@ -284,8 +314,11 @@ mod tests {
             Ok(1)
         }
 
-        fn switchover_active(&self, _: i32) -> bool {
-            self.active
+        fn switchover_epoch(&self, _: i32) -> SwitchoverEpoch {
+            SwitchoverEpoch {
+                active: self.active,
+                begun: self.begun,
+            }
         }
 
         fn still_fenced(&self, _: i32, names: &[&str]) {
@@ -440,13 +473,40 @@ mod tests {
         guard_writes(&idle, 7, &one, &memory).await;
         let running = Recorder {
             active: true,
+            begun: 1,
             ..Default::default()
         };
         guard_writes(&running, 7, &one, &memory).await;
         let after = Recorder {
+            begun: 1,
             restore: Some(RestoreOutcome::Restored),
             ..Default::default()
         };
+        guard_writes(&after, 7, &one, &memory).await;
+        assert_eq!(after.calls(), ["restore:a"]);
+    }
+
+    /// A switchover that began and failed between two ticks, leaving its
+    /// fence on the primary, is never seen running by the guard: the
+    /// primary it confirmed before is checked again all the same.
+    #[tokio::test]
+    async fn the_primary_is_checked_again_after_a_switchover_the_guard_never_saw() {
+        let memory = Mutex::new(GuardMemory::default());
+        let one = [node("a", "primary", "primary")];
+        let idle = Recorder {
+            restore: Some(RestoreOutcome::AlreadyWritable),
+            ..Default::default()
+        };
+        guard_writes(&idle, 7, &one, &memory).await;
+        guard_writes(&idle, 7, &one, &memory).await;
+        assert_eq!(idle.calls(), ["restore:a"], "confirmed once");
+
+        let after = Recorder {
+            begun: 1,
+            restore: Some(RestoreOutcome::Restored),
+            ..Default::default()
+        };
+        guard_writes(&after, 7, &one, &memory).await;
         guard_writes(&after, 7, &one, &memory).await;
         assert_eq!(after.calls(), ["restore:a"]);
     }

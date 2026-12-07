@@ -168,6 +168,10 @@ pub struct SwitchoverStarted {
     pub target_flushed: u64,
     /// Client sessions the fence ended.
     pub sessions_ended: u32,
+    /// Set when the promotion call failed and the monitor could not be read
+    /// afterwards, so whether it took the promotion is unknown: why. The
+    /// fence stays and [`supervise_promotion`] finds out.
+    pub unconfirmed: Option<String>,
 }
 
 /// Run `future` within `limit`, as `Err(what timed out)` past it.
@@ -391,6 +395,7 @@ pub async fn start_switchover(
         fence_lsn,
         target_flushed,
         sessions_ended,
+        unconfirmed: None,
     };
     match promoted {
         Ok(true) => Ok(started),
@@ -403,17 +408,34 @@ pub async fn start_switchover(
             ))
         }
         Err(reason) => {
-            // The call may have committed although its answer was lost: if
-            // the monitor is promoting the target now, the fence must stay.
-            let underway = read_monitor(host, timings).await.is_ok_and(|nodes| {
-                promotion_progress(&nodes, &primary, &target) != PromotionProgress::Abandoned
-            });
-            if underway {
-                warn!(primary, target, %reason, "The promotion call failed but the monitor is promoting the target; keeping the fence");
-                return Ok(started);
+            // The call may have committed although its answer was lost. Only
+            // a monitor read showing the old primary kept as primary proves
+            // it did not: anything else keeps the fence, because a fence
+            // lifted under a promotion that goes ahead lets the old primary
+            // acknowledge writes the new one never gets.
+            match read_monitor(host, timings).await {
+                Ok(nodes)
+                    if promotion_progress(&nodes, &primary, &target)
+                        == PromotionProgress::Abandoned =>
+                {
+                    let after = lift_fence(host, timings, &primary).await;
+                    Err(failed(SwitchoverStage::Promote, reason, after))
+                }
+                Ok(_) => {
+                    warn!(primary, target, %reason, "The promotion call failed but the monitor is promoting the target; keeping the fence");
+                    Ok(started)
+                }
+                Err(read) => {
+                    warn!(primary, target, %reason, %read, "The promotion call failed and the monitor cannot be read; keeping the fence until the monitor shows whether it took the promotion");
+                    Ok(SwitchoverStarted {
+                        unconfirmed: Some(format!(
+                            "the promotion call failed ({reason}) and the failover monitor \
+                             could not be read afterwards ({read})"
+                        )),
+                        ..started
+                    })
+                }
             }
-            let after = lift_fence(host, timings, &primary).await;
-            Err(failed(SwitchoverStage::Promote, reason, after))
         }
     }
 }

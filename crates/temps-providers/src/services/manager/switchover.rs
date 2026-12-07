@@ -13,6 +13,8 @@
 //! carries to the console and the API, so nothing about it is silent.
 
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
@@ -22,7 +24,7 @@ use tracing::{error, info, warn};
 use utoipa::ToSchema;
 
 use super::cluster_members::{monitor_names, retry_node_busy, MEMBER_EXEC_BUSY_BACKOFF};
-use crate::externalsvc::postgres_role_reconciler::{query_monitor, MonitorNode};
+use crate::externalsvc::postgres_role_reconciler::{query_monitor, MonitorNode, SwitchoverEpoch};
 use crate::externalsvc::postgres_switchover::driver::{
     start_switchover, supervise_promotion, PromotionEnd, ScriptOutput, SwitchoverError,
     SwitchoverHost, SwitchoverStage, SwitchoverTimings,
@@ -114,12 +116,18 @@ pub struct FencedMemberStatus {
 struct ClusterSwitchoverState {
     switchover: Option<SwitchoverStatus>,
     fenced: BTreeMap<String, FencedMemberStatus>,
+    /// Switchovers begun since the process started.
+    begun: u64,
+    /// Held by a switchover's start and by the write guard's restore of a
+    /// fenced primary, so neither runs inside the other.
+    gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Each cluster's last switchover and fenced members, in memory: a
 /// switchover lasts seconds to a couple of minutes, and the fence itself
 /// lives in the member's configuration, not here. Shared by every clone of
-/// the manager. Never held across an `.await`.
+/// the manager. Its lock is never held across an `.await`; each cluster's
+/// `gate` is.
 #[derive(Debug, Default)]
 pub struct SwitchoverRegistry {
     clusters: std::sync::Mutex<HashMap<i32, ClusterSwitchoverState>>,
@@ -135,12 +143,17 @@ impl SwitchoverRegistry {
     }
 
     /// Record a new switchover to `target`, unless one is running: then the
-    /// running one.
-    pub fn begin(&self, service_id: i32, target: &str) -> Result<(), Box<SwitchoverStatus>> {
+    /// running one. Waits for a write-guard restore in flight on the cluster
+    /// ([`Self::unless_switchover_began`]), so that restore cannot lift the
+    /// fence this switchover sets.
+    pub async fn begin(&self, service_id: i32, target: &str) -> Result<(), Box<SwitchoverStatus>> {
+        let gate = self.with(service_id, |state| state.gate.clone());
+        let _held = gate.lock().await;
         self.with(service_id, |state| {
             if let Some(running) = state.switchover.as_ref().filter(|s| s.phase.is_active()) {
                 return Err(Box::new(running.clone()));
             }
+            state.begun += 1;
             let now = Utc::now();
             state.switchover = Some(SwitchoverStatus {
                 target: target.to_string(),
@@ -167,12 +180,36 @@ impl SwitchoverRegistry {
 
     /// Whether a switchover of `service_id` is running.
     pub fn active(&self, service_id: i32) -> bool {
-        self.with(service_id, |state| {
-            state
+        self.epoch(service_id).active
+    }
+
+    /// Whether a switchover of `service_id` is running, and how many began.
+    pub fn epoch(&self, service_id: i32) -> SwitchoverEpoch {
+        self.with(service_id, |state| SwitchoverEpoch {
+            active: state
                 .switchover
                 .as_ref()
-                .is_some_and(|s| s.phase.is_active())
+                .is_some_and(|s| s.phase.is_active()),
+            begun: state.begun,
         })
+    }
+
+    /// Run `restore` unless a switchover of `service_id` is running or began
+    /// after `seen` was read: then `None`, and `restore` never runs. A
+    /// switchover's [`Self::begin`] waits until `restore` has finished.
+    pub async fn unless_switchover_began<T>(
+        &self,
+        service_id: i32,
+        seen: SwitchoverEpoch,
+        restore: impl Future<Output = T>,
+    ) -> Option<T> {
+        let gate = self.with(service_id, |state| state.gate.clone());
+        let _held = gate.lock().await;
+        let now = self.epoch(service_id);
+        if now.active || now.begun != seen.begun {
+            return None;
+        }
+        Some(restore.await)
     }
 
     /// The last switchover of `service_id`.
@@ -235,6 +272,53 @@ fn failure_status(error: &SwitchoverError, target: &str) -> (SwitchoverPhase, St
     }
 }
 
+/// Why Temps cannot reach a cluster's monitor or one of its members for a
+/// switchover or the write guard.
+#[derive(Debug, thiserror::Error)]
+pub enum SwitchoverHostError {
+    #[error("could not load the members of cluster service {service_id}: {source}")]
+    Members {
+        service_id: i32,
+        #[source]
+        source: sea_orm::DbErr,
+    },
+    #[error("cluster service {service_id} has no monitor member")]
+    NoMonitor { service_id: i32 },
+    #[error(
+        "the failover monitor of cluster service {service_id} ('{container}') cannot be \
+         reached: {reason}"
+    )]
+    MonitorUnreachable {
+        service_id: i32,
+        container: String,
+        reason: String,
+    },
+    #[error("could not load the monitor credentials of cluster service {service_id}: {source}")]
+    Credentials {
+        service_id: i32,
+        #[source]
+        source: crate::externalsvc::postgres_cluster::ClusterAuthError,
+    },
+    #[error("cluster service {service_id} has no member the failover monitor calls '{nodename}'")]
+    UnknownMember { service_id: i32, nodename: String },
+}
+
+/// The member of cluster service `service_id` the monitor calls `nodename`.
+fn member_called(
+    members: &[service_members::Model],
+    service_id: i32,
+    nodename: &str,
+) -> Result<service_members::Model, SwitchoverHostError> {
+    members
+        .iter()
+        .find(|m| monitor_names(m).iter().any(|name| name == nodename))
+        .cloned()
+        .ok_or_else(|| SwitchoverHostError::UnknownMember {
+            service_id,
+            nodename: nodename.to_string(),
+        })
+}
+
 /// The platform side of a switchover of one cluster.
 struct ManagerHost<'a> {
     manager: &'a ExternalServiceManager,
@@ -246,16 +330,8 @@ struct ManagerHost<'a> {
 }
 
 impl ManagerHost<'_> {
-    fn member(&self, nodename: &str) -> Result<&service_members::Model, String> {
-        self.members
-            .iter()
-            .find(|m| monitor_names(m).iter().any(|name| name == nodename))
-            .ok_or_else(|| {
-                format!(
-                    "cluster service {} has no member the failover monitor calls '{nodename}'",
-                    self.service_id
-                )
-            })
+    fn member(&self, nodename: &str) -> Result<service_members::Model, SwitchoverHostError> {
+        member_called(&self.members, self.service_id, nodename)
     }
 }
 
@@ -273,9 +349,9 @@ impl SwitchoverHost for ManagerHost<'_> {
     }
 
     async fn run_in_member(&self, nodename: &str, script: &str) -> Result<ScriptOutput, String> {
-        let member = self.member(nodename)?;
+        let member = self.member(nodename).map_err(|e| e.to_string())?;
         self.manager
-            .run_script_in_member(member, script)
+            .run_script_in_member(&member, script)
             .await
             .map_err(|e| e.to_string())
     }
@@ -337,23 +413,26 @@ impl ExternalServiceManager {
 
     /// The switchover host of a cluster: its members and how to reach its
     /// monitor from this process.
-    async fn switchover_host(&self, service_id: i32) -> Result<ManagerHost<'_>, String> {
-        let members = service_members::Entity::find()
-            .filter(service_members::Column::ServiceId.eq(service_id))
-            .all(self.db.as_ref())
-            .await
-            .map_err(|e| format!("could not load the cluster's members: {e}"))?;
+    async fn switchover_host(
+        &self,
+        service_id: i32,
+    ) -> Result<ManagerHost<'_>, SwitchoverHostError> {
+        let members = self.cluster_members(service_id).await?;
         let monitor = members
             .iter()
             .find(|m| is_role_monitor(&m.role))
-            .ok_or_else(|| "the cluster has no monitor member".to_string())?;
+            .ok_or(SwitchoverHostError::NoMonitor { service_id })?;
         let monitor_host = control_plane_member_dial_host(
             self.db.as_ref(),
             monitor.node_id,
             &monitor.container_name,
         )
         .await
-        .map_err(|reason| format!("the failover monitor cannot be reached: {reason}"))?;
+        .map_err(|reason| SwitchoverHostError::MonitorUnreachable {
+            service_id,
+            container: monitor.container_name.clone(),
+            reason,
+        })?;
         let monitor_port = monitor.port.unwrap_or(5432);
         let auth = crate::externalsvc::postgres_cluster::load_cluster_auth_secrets(
             self.db.as_ref(),
@@ -361,7 +440,7 @@ impl ExternalServiceManager {
             service_id,
         )
         .await
-        .map_err(|e| format!("could not load the monitor's credentials: {e}"))?;
+        .map_err(|source| SwitchoverHostError::Credentials { service_id, source })?;
         Ok(ManagerHost {
             manager: self,
             service_id,
@@ -430,7 +509,7 @@ impl ExternalServiceManager {
             .map_err(|reason| invalid(format!("{reason}; start it before promoting")))?;
 
         let target = member.container_name.clone();
-        if let Err(running) = self.switchovers.begin(service_id, &target) {
+        if let Err(running) = self.switchovers.begin(service_id, &target).await {
             return Err(ExternalServiceError::SwitchoverRefused {
                 service_id,
                 member: target,
@@ -456,7 +535,7 @@ impl ExternalServiceManager {
 
         let host = match self.switchover_host(service_id).await {
             Ok(host) => host,
-            Err(reason) => return Err(refuse(reason)),
+            Err(reason) => return Err(refuse(reason.to_string())),
         };
         let names = monitor_names(&member);
         let timings = SwitchoverTimings::default();
@@ -532,12 +611,22 @@ impl ExternalServiceManager {
             status.phase = SwitchoverPhase::WaitingForPromotion;
             status.previous_primary = Some(started.primary.clone());
             status.fence_lsn = Some(fence_lsn.clone());
-            status.detail = format!(
-                "'{}' is read-only ({} sessions ended) and '{}' has every write it acknowledged \
-                 (up to {fence_lsn}); the failover monitor is promoting '{}'. Writes fail until \
-                 it takes them, usually within seconds and at most about 30 s",
-                started.primary, started.sessions_ended, started.target, started.target
-            );
+            status.detail = match &started.unconfirmed {
+                None => format!(
+                    "'{}' is read-only ({} sessions ended) and '{}' has every write it \
+                     acknowledged (up to {fence_lsn}); the failover monitor is promoting '{}'. \
+                     Writes fail until it takes them, usually within seconds and at most about \
+                     30 s",
+                    started.primary, started.sessions_ended, started.target, started.target
+                ),
+                Some(why) => format!(
+                    "'{}' is read-only ({} sessions ended) and '{}' has every write it \
+                     acknowledged (up to {fence_lsn}), but whether the failover monitor took the \
+                     promotion is unknown: {why}. '{}' stays read-only until the monitor shows \
+                     the promotion done or abandoned",
+                    started.primary, started.sessions_ended, started.target, started.primary
+                ),
+            };
         });
         let Some(status) = registry.switchover(service_id) else {
             return Err(ExternalServiceError::InternalError {
@@ -620,15 +709,21 @@ impl ExternalServiceManager {
         &self,
         service_id: i32,
         nodename: &str,
-    ) -> Result<service_members::Model, String> {
+    ) -> Result<service_members::Model, SwitchoverHostError> {
+        let members = self.cluster_members(service_id).await?;
+        member_called(&members, service_id, nodename)
+    }
+
+    /// Every member row of cluster service `service_id`.
+    async fn cluster_members(
+        &self,
+        service_id: i32,
+    ) -> Result<Vec<service_members::Model>, SwitchoverHostError> {
         service_members::Entity::find()
             .filter(service_members::Column::ServiceId.eq(service_id))
             .all(self.db.as_ref())
             .await
-            .map_err(|e| format!("could not load the cluster's members: {e}"))?
-            .into_iter()
-            .find(|m| monitor_names(m).iter().any(|name| name == nodename))
-            .ok_or_else(|| format!("no member the failover monitor calls '{nodename}'"))
+            .map_err(|source| SwitchoverHostError::Members { service_id, source })
     }
 }
 
@@ -637,7 +732,8 @@ impl crate::externalsvc::postgres_role_reconciler::MemberFence for ExternalServi
     async fn fence(&self, service_id: i32, node: &MonitorNode) -> Result<FenceReport, String> {
         let member = self
             .member_by_monitor_name(service_id, &node.nodename)
-            .await?;
+            .await
+            .map_err(|e| e.to_string())?;
         let output = self
             .run_script_in_member(&member, FENCE_SCRIPT)
             .await
@@ -666,22 +762,30 @@ impl crate::externalsvc::postgres_role_reconciler::MemberFence for ExternalServi
         &self,
         service_id: i32,
         node: &MonitorNode,
-    ) -> Result<RestoreOutcome, String> {
+        seen: SwitchoverEpoch,
+    ) -> Result<Option<RestoreOutcome>, String> {
         let member = self
             .member_by_monitor_name(service_id, &node.nodename)
-            .await?;
-        let output = self
-            .run_script_in_member(&member, RESTORE_IF_FENCED_SCRIPT)
             .await
             .map_err(|e| e.to_string())?;
-        if output.exit_code != 0 {
-            return Err(format!(
-                "the read-write check exited with {}: {}",
-                output.exit_code,
-                output.stderr.trim()
-            ));
-        }
-        parse_restore(&output.stdout)
+        let restore = async {
+            let output = self
+                .run_script_in_member(&member, RESTORE_IF_FENCED_SCRIPT)
+                .await
+                .map_err(|e| e.to_string())?;
+            if output.exit_code != 0 {
+                return Err(format!(
+                    "the read-write check exited with {}: {}",
+                    output.exit_code,
+                    output.stderr.trim()
+                ));
+            }
+            parse_restore(&output.stdout)
+        };
+        self.switchovers
+            .unless_switchover_began(service_id, seen, restore)
+            .await
+            .transpose()
     }
 
     async fn repair_rejoin(&self, service_id: i32, node: &MonitorNode) -> Result<u64, String> {
@@ -691,7 +795,8 @@ impl crate::externalsvc::postgres_role_reconciler::MemberFence for ExternalServi
         };
         let member = self
             .member_by_monitor_name(service_id, &node.nodename)
-            .await?;
+            .await
+            .map_err(|e| e.to_string())?;
         // As root: only root can give back what root owns.
         let output = self
             .run_script_in_member_as(&member, "root", &ownership_repair_command(CLUSTER_PGDATA))
@@ -707,8 +812,8 @@ impl crate::externalsvc::postgres_role_reconciler::MemberFence for ExternalServi
         }
     }
 
-    fn switchover_active(&self, service_id: i32) -> bool {
-        self.switchovers.active(service_id)
+    fn switchover_epoch(&self, service_id: i32) -> SwitchoverEpoch {
+        self.switchovers.epoch(service_id)
     }
 
     fn still_fenced(&self, service_id: i32, nodenames: &[&str]) {
@@ -721,21 +826,107 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_one_switchover_runs_per_cluster() {
+    fn an_unknown_member_error_names_the_cluster_and_the_monitor_name() {
+        let error = member_called(&[], 7, "pg-9").expect_err("no members");
+        assert!(matches!(
+            &error,
+            SwitchoverHostError::UnknownMember { service_id: 7, nodename } if nodename == "pg-9"
+        ));
+        assert_eq!(
+            error.to_string(),
+            "cluster service 7 has no member the failover monitor calls 'pg-9'"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_one_switchover_runs_per_cluster() {
         let registry = SwitchoverRegistry::default();
-        registry.begin(7, "pg-2").expect("first");
-        let running = registry.begin(7, "pg-3").expect_err("second refused");
+        registry.begin(7, "pg-2").await.expect("first");
+        let running = registry.begin(7, "pg-3").await.expect_err("second refused");
         assert_eq!(running.target, "pg-2");
         assert!(registry.active(7));
         // Another cluster is independent.
-        registry.begin(8, "other").expect("other cluster");
+        registry.begin(8, "other").await.expect("other cluster");
 
         registry.update(7, |s| s.phase = SwitchoverPhase::Completed);
         assert!(!registry.active(7));
-        registry.begin(7, "pg-3").expect("after the first ended");
+        registry
+            .begin(7, "pg-3")
+            .await
+            .expect("after the first ended");
         assert_eq!(
             registry.switchover(7).map(|s| s.target),
             Some("pg-3".into())
+        );
+        assert_eq!(
+            registry.epoch(7),
+            SwitchoverEpoch {
+                active: true,
+                begun: 2
+            },
+            "a refused begin is not counted"
+        );
+    }
+
+    /// The write guard's restore of a fenced primary and a switchover's
+    /// start never interleave: a switchover that begins while a restore is
+    /// running waits for it (and only then fences), and a restore whose
+    /// epoch predates a switchover never runs, even once that switchover
+    /// has ended.
+    #[tokio::test]
+    async fn a_restore_never_runs_inside_a_switchover_start() {
+        let registry = Arc::new(SwitchoverRegistry::default());
+        let seen = registry.epoch(7);
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let (entered, restoring) = tokio::sync::oneshot::channel::<()>();
+        let restore = tokio::spawn({
+            let registry = registry.clone();
+            async move {
+                registry
+                    .unless_switchover_began(7, seen, async {
+                        let _ = entered.send(());
+                        let _ = held.await;
+                        "restored"
+                    })
+                    .await
+            }
+        });
+        restoring.await.expect("the restore started");
+        let begin = tokio::spawn({
+            let registry = registry.clone();
+            async move { registry.begin(7, "pg-2").await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!begin.is_finished(), "the switchover waits for the restore");
+        assert!(!registry.active(7));
+
+        release.send(()).expect("release");
+        assert_eq!(restore.await.expect("joined"), Some("restored"));
+        begin.await.expect("joined").expect("begins after it");
+
+        // The switchover owns the fence while it runs...
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        let during = registry
+            .unless_switchover_began(7, registry.epoch(7), async {
+                ran.store(true, std::sync::atomic::Ordering::SeqCst)
+            })
+            .await;
+        assert!(during.is_none());
+        // ...and a restore decided before it began stays skipped after it
+        // ended: the guard reads the epoch again first.
+        registry.update(7, |s| s.phase = SwitchoverPhase::Failed);
+        let stale = registry
+            .unless_switchover_began(7, seen, async {
+                ran.store(true, std::sync::atomic::Ordering::SeqCst)
+            })
+            .await;
+        assert!(stale.is_none());
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            registry
+                .unless_switchover_began(7, registry.epoch(7), async { "restored" })
+                .await,
+            Some("restored")
         );
     }
 

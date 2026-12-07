@@ -1008,6 +1008,7 @@ mod tests {
                 ),
             ),
             metrics_store: None,
+            service_address_follower: None,
         });
         Router::new()
             .route("/internal/nodes/{node_id}/network/peers", get(list_peers))
