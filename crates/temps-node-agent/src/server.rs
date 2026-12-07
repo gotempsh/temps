@@ -1009,12 +1009,13 @@ fn spawn_heartbeat_loop(
             let mut addresses_to_send = None;
             if let Some(docker) = docker.as_ref() {
                 // Stamped as listed, in the order of every read of one
-                // container ([`crate::observation::observe_all`]).
-                let (listed, stamp) =
-                    crate::observation::observe_all(crate::overlay_addresses::collect(docker))
-                        .await;
-                match listed {
-                    Ok(addresses) => {
+                // container ([`crate::observation::observe_all`]). Bounded: a
+                // Docker busy with one container skips the addresses for this
+                // beat (the next one sends them), never the heartbeat.
+                match crate::observation::observe_all(crate::overlay_addresses::collect(docker))
+                    .await
+                {
+                    Ok((Ok(addresses), stamp)) => {
                         if addresses_sent.as_ref() != Some(&addresses)
                             || beats_since_addresses_sent >= OVERLAY_ADDRESSES_RESEND_BEATS
                         {
@@ -1022,10 +1023,16 @@ fn spawn_heartbeat_loop(
                             addresses_to_send = Some(addresses);
                         }
                     }
-                    Err(e) => tracing::warn!(
+                    Ok((Err(e), _)) => tracing::warn!(
                         node_id,
                         error = %e,
                         "Could not list container overlay addresses for the heartbeat"
+                    ),
+                    Err(e) => tracing::warn!(
+                        node_id,
+                        error = %e,
+                        "This heartbeat goes without container overlay addresses; a later \
+                         one sends them"
                     ),
                 }
             }

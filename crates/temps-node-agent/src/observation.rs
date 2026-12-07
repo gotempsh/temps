@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, Weak};
+use std::time::Duration;
 
 use temps_service_protocol::ObservationStamp;
 
@@ -58,40 +59,134 @@ fn container_lock(name: &str) -> Arc<tokio::sync::Mutex<()>> {
     lock
 }
 
+/// How long a read of one container (a Docker inspect) may take under its
+/// lock. A Docker that does not answer for one container fails that read
+/// instead of holding up the others, and the heartbeat's listing.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the heartbeat's listing waits for the reads of single
+/// containers in progress before it goes without addresses for this beat.
+pub const LISTING_LOCK_WAIT: Duration = Duration::from_secs(2);
+
+/// How long the heartbeat's listing of every container may take.
+pub const LISTING_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Why a read of Docker was not made, or not stamped.
+#[derive(Debug, thiserror::Error)]
+pub enum ObserveError {
+    #[error("reading container {container} from Docker took longer than {timeout:?}")]
+    ReadTimedOut {
+        container: String,
+        timeout: Duration,
+    },
+    #[error(
+        "reads of single containers kept Docker busy for {waited:?}; the overlay address \
+         listing was skipped for this heartbeat"
+    )]
+    ListingLockBusy { waited: Duration },
+    #[error("listing the containers' overlay addresses took longer than {timeout:?}")]
+    ListingTimedOut { timeout: Duration },
+}
+
 /// Read container `name` (`read`, a Docker inspect) and stamp what it read
 /// before any other read of it starts: a read that waited for Docker longer
 /// cannot be stamped after one that started later and read a newer state.
 /// Reads of other containers are not held back; the heartbeat's listing
-/// ([`observe_all`]) is.
+/// ([`observe_all`]) is, but only while a read is with Docker: a read
+/// waiting for its container's lock does not hold the listing up, and a
+/// read with Docker gives up after [`READ_TIMEOUT`].
 pub async fn observe_container<T>(
     name: &str,
     read: impl std::future::Future<Output = T>,
-) -> (T, ObservationStamp) {
-    let _all = ALL_CONTAINERS.read().await;
+) -> Result<(T, ObservationStamp), ObserveError> {
     let lock = container_lock(name);
     let _container = lock.lock().await;
-    let value = read.await;
-    (value, next())
+    let _all = ALL_CONTAINERS.read().await;
+    let value = tokio::time::timeout(READ_TIMEOUT, read)
+        .await
+        .map_err(|_| ObserveError::ReadTimedOut {
+            container: name.to_string(),
+            timeout: READ_TIMEOUT,
+        })?;
+    Ok((value, next()))
 }
 
 /// Read every container (`read`, the heartbeat's listing) and stamp what it
 /// read, with no read of one container ([`observe_container`]) in progress
-/// meanwhile.
-pub async fn observe_all<T>(read: impl std::future::Future<Output = T>) -> (T, ObservationStamp) {
-    let _all = ALL_CONTAINERS.write().await;
-    let value = read.await;
-    (value, next())
+/// meanwhile. Bounded so it never holds the heartbeat up: it waits at most
+/// [`LISTING_LOCK_WAIT`] for reads in progress and [`LISTING_TIMEOUT`] for
+/// the listing, and fails otherwise (the beat goes without addresses).
+pub async fn observe_all<T>(
+    read: impl std::future::Future<Output = T>,
+) -> Result<(T, ObservationStamp), ObserveError> {
+    let _all = tokio::time::timeout(LISTING_LOCK_WAIT, ALL_CONTAINERS.write())
+        .await
+        .map_err(|_| ObserveError::ListingLockBusy {
+            waited: LISTING_LOCK_WAIT,
+        })?;
+    let value = tokio::time::timeout(LISTING_TIMEOUT, read)
+        .await
+        .map_err(|_| ObserveError::ListingTimedOut {
+            timeout: LISTING_TIMEOUT,
+        })?;
+    Ok((value, next()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
     use tokio::sync::oneshot;
 
     /// The locks are the process's: tests that hold them run one at a time,
     /// or one's listing queued for the write lock holds back another's read.
     static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A container whose inspect hangs does not hold the heartbeat up: the
+    /// listing gives up within a bounded wait (and the beat goes without
+    /// addresses), and the hung inspect itself times out. A read waiting
+    /// for that container's lock does not hold the listing up either.
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_inspect_does_not_delay_the_heartbeat() {
+        let _serial = SERIAL.lock().await;
+        let hung = tokio::spawn(observe_container(
+            "postgres-hung",
+            std::future::pending::<()>(),
+        ));
+        tokio::task::yield_now().await;
+        let queued = tokio::spawn(observe_container("postgres-hung", async { "queued" }));
+        tokio::task::yield_now().await;
+        let started = tokio::time::Instant::now();
+        let listing =
+            tokio::time::timeout(Duration::from_secs(3), observe_all(async { "listing" })).await;
+        assert!(
+            matches!(listing, Ok(Err(ObserveError::ListingLockBusy { .. }))),
+            "the listing gave up within 3 s: {listing:?}"
+        );
+        assert!(started.elapsed() <= LISTING_LOCK_WAIT);
+
+        assert!(matches!(
+            hung.await.unwrap(),
+            Err(ObserveError::ReadTimedOut { .. })
+        ));
+        assert!(started.elapsed() <= READ_TIMEOUT);
+        let (answer, _) = queued.await.unwrap().unwrap();
+        assert_eq!(
+            answer, "queued",
+            "the next read goes ahead once it timed out"
+        );
+        let (listed, _) = observe_all(async { "listing" }).await.unwrap();
+        assert_eq!(listed, "listing");
+    }
+
+    /// A listing that hangs gives up after its own timeout.
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_listing_gives_up() {
+        let _serial = SERIAL.lock().await;
+        let listing = observe_all(std::future::pending::<()>()).await;
+        assert!(matches!(listing, Err(ObserveError::ListingTimedOut { .. })));
+        let read = observe_container("postgres-after", async { "read" }).await;
+        assert!(read.is_ok(), "the lock is released");
+    }
 
     /// A read of `name` that answers `ip` once `release` fires.
     async fn held_read(release: oneshot::Receiver<()>, ip: &'static str) -> &'static str {
@@ -125,15 +220,18 @@ mod tests {
             observe_container("postgres-other", async { "10.0.4.9" }),
         )
         .await;
-        assert!(other.is_ok(), "another container is not held back");
+        assert!(
+            matches!(other, Ok(Ok(_))),
+            "another container is not held back"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(
             !read_second.load(Ordering::SeqCst),
             "the second read waits for the first"
         );
         release.send(()).unwrap();
-        let (first_ip, first_stamp) = first.await.unwrap();
-        let (second_ip, second_stamp) = second.await.unwrap();
+        let (first_ip, first_stamp) = first.await.unwrap().unwrap();
+        let (second_ip, second_stamp) = second.await.unwrap().unwrap();
         assert_eq!((first_ip, second_ip), ("10.0.4.252", "10.0.4.251"));
         assert!(second_stamp.is_newer_than(&first_stamp));
     }
@@ -154,8 +252,8 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!listing.is_finished(), "the listing waits for the read");
         release.send(()).unwrap();
-        let (_, container_stamp) = container.await.unwrap();
-        let (_, listing_stamp) = listing.await.unwrap();
+        let (_, container_stamp) = container.await.unwrap().unwrap();
+        let (_, listing_stamp) = listing.await.unwrap().unwrap();
         assert!(listing_stamp.is_newer_than(&container_stamp));
 
         let (release, held) = oneshot::channel();
@@ -175,8 +273,8 @@ mod tests {
             "a read waits for the listing"
         );
         release.send(()).unwrap();
-        let (_, listing_stamp) = listing.await.unwrap();
-        let (_, container_stamp) = container.await.unwrap();
+        let (_, listing_stamp) = listing.await.unwrap().unwrap();
+        let (_, container_stamp) = container.await.unwrap().unwrap();
         assert!(container_stamp.is_newer_than(&listing_stamp));
     }
 

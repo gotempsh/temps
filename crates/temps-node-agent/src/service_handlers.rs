@@ -618,11 +618,15 @@ async fn run_service_create(
             let mut compute_ip: Option<String> = None;
             // Stamped as it is read, in the order of every other read of
             // this container ([`crate::observation::observe_container`]).
-            let (inspected, stamp) = crate::observation::observe_container(
+            let (inspected, stamp) = match crate::observation::observe_container(
                 &container_name,
                 docker.inspect_container(&container_name, None::<InspectContainerOptions>),
             )
-            .await;
+            .await
+            {
+                Ok((inspected, stamp)) => (inspected.map_err(|e| e.to_string()), Some(stamp)),
+                Err(timed_out) => (Err(timed_out.to_string()), None),
+            };
             match inspected {
                 Ok(info) => {
                     if has_auto_assign && first_host_port == 0 {
@@ -670,7 +674,7 @@ async fn run_service_create(
                 "Service container created and started"
             );
 
-            let observed = compute_ip.as_ref().map(|_| stamp);
+            let observed = compute_ip.as_ref().and(stamp);
             ok_response(ServiceCreateResponse {
                 container_id: response.id,
                 container_name,
@@ -1086,11 +1090,15 @@ pub async fn create_service_workload(
     let mut container_id = String::new();
     // Stamped as it is read, in the order of every other read of this
     // container ([`crate::observation::observe_container`]).
-    let (inspected, stamp) = crate::observation::observe_container(
+    let (inspected, stamp) = match crate::observation::observe_container(
         &container_name,
         docker.inspect_container(&container_name, None::<InspectContainerOptions>),
     )
-    .await;
+    .await
+    {
+        Ok((inspected, stamp)) => (inspected.map_err(|e| e.to_string()), Some(stamp)),
+        Err(timed_out) => (Err(timed_out.to_string()), None),
+    };
     match inspected {
         Ok(info) => {
             container_id = info.id.clone().unwrap_or_default();
@@ -1124,7 +1132,7 @@ pub async fn create_service_workload(
         workload_mode = "enforce",
         "Database container created from its workload spec and started"
     );
-    let observed = compute_ip.as_ref().map(|_| stamp);
+    let observed = compute_ip.as_ref().and(stamp);
     ok_response(ServiceCreateResponse {
         container_id,
         container_name,
@@ -1468,11 +1476,19 @@ pub async fn service_status(
     // Stamped as it is read, in the order of every other read of this
     // container ([`crate::observation::observe_container`]): a status call
     // still waiting for Docker is not stamped after one that read later.
-    let (inspected, stamp) = crate::observation::observe_container(
+    let (inspected, stamp) = match crate::observation::observe_container(
         &name,
         docker.inspect_container(&name, None::<InspectContainerOptions>),
     )
-    .await;
+    .await
+    {
+        Ok(read) => read,
+        Err(timed_out) => {
+            tracing::warn!(container = %name, error = %timed_out, "status read timed out");
+            return error_response(StatusCode::GATEWAY_TIMEOUT, timed_out.to_string())
+                .into_response();
+        }
+    };
     match inspected {
         Ok(info) => {
             let state_info = info.state.as_ref();
