@@ -25,7 +25,8 @@ pub struct Model {
     pub engine: String,
     /// `pg_custom` (`pg_dump -Fc`) or `sql_gzip` (gzipped SQL).
     pub format: String,
-    /// `pending`, `running`, `completed` or `failed`.
+    /// `pending`, `running`, `completed`, `failed`, or `deleting` while its
+    /// stored dump is being deleted.
     pub status: String,
     /// `manual` or `scheduled`.
     pub trigger: String,
@@ -41,6 +42,11 @@ pub struct Model {
     pub created_at: DBDateTime,
     pub started_at: Option<DBDateTime>,
     pub finished_at: Option<DBDateTime>,
+    /// While `deleting`: when the deleting caller claimed the dump. It
+    /// identifies that caller's claim (only it may release the claim or
+    /// delete the row), and a claim older than the lease is abandoned and may
+    /// be taken over.
+    pub deletion_claimed_at: Option<DBDateTime>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

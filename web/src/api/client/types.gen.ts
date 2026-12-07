@@ -88018,7 +88018,7 @@ export type DeleteDatabaseBackupErrors = {
      */
     404: ProblemDetails;
     /**
-     * The dump is still running
+     * The dump is still running, is being restored, or is already being deleted
      */
     409: ProblemDetails;
     /**

@@ -166698,7 +166698,7 @@
                 }
               }
             },
-            "description": "The dump is still running"
+            "description": "The dump is still running, is being restored, or is already being deleted"
           },
           "502": {
             "content": {

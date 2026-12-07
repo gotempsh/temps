@@ -493,6 +493,24 @@ fn every_error_has_its_status_and_names_what_failed() {
             StatusCode::CONFLICT,
             "5",
         ),
+        (
+            E::BackupInUse {
+                backup_id: 5,
+                restore_id: 9,
+            },
+            StatusCode::CONFLICT,
+            "9",
+        ),
+        (
+            E::BackupBeingDeleted {
+                backup_id: 5,
+                claimed_at: chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 12, 7, 3, 0, 0)
+                    .single()
+                    .expect("time"),
+            },
+            StatusCode::CONFLICT,
+            "already being deleted",
+        ),
     ];
     for (error, expected, mentions) in cases {
         let problem = Problem::from(error);

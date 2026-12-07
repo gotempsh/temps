@@ -82,6 +82,7 @@ fn backup_row(status: &str) -> database_backups::Model {
             .expect("time"),
         started_at: None,
         finished_at: None,
+        deletion_claimed_at: None,
     }
 }
 
@@ -1263,34 +1264,137 @@ mod with_database {
         );
     }
 
-    #[tokio::test]
-    async fn a_dump_left_deleting_is_retried_by_retention() {
-        let Some((_db, service)) = shared_server().await else {
-            return;
-        };
-        let stuck = insert_backup(&service, Some(Utc::now() - chrono::Duration::days(1))).await;
-        let mut deleting = stuck.clone().into_active_model();
+    /// Mark `backup` `deleting` under a claim made at `claimed_at`.
+    async fn mark_deleting(
+        service: &DatabaseBackupService,
+        backup: &database_backups::Model,
+        claimed_at: DateTime<Utc>,
+    ) {
+        let mut deleting = backup.clone().into_active_model();
         deleting.status = Set(STATUS_DELETING.to_string());
+        deleting.deletion_claimed_at = Set(Some(claimed_at));
         deleting
             .update(service.db.as_ref())
             .await
             .expect("mark deleting");
+    }
 
-        service.tick().await.expect("tick");
-        let kept = database_backups::Entity::find_by_id(stuck.id)
+    async fn reload(
+        service: &DatabaseBackupService,
+        backup: &database_backups::Model,
+    ) -> database_backups::Model {
+        database_backups::Entity::find_by_id(backup.id)
             .one(service.db.as_ref())
             .await
             .expect("load")
-            .expect("kept, its object still cannot be deleted");
+            .expect("kept")
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_delete_is_retried_by_retention_even_if_the_dump_never_expires() {
+        let Some((_db, service)) = shared_server().await else {
+            return;
+        };
+        let abandoned = insert_backup(&service, None).await;
+        mark_deleting(
+            &service,
+            &abandoned,
+            Utc::now() - chrono::Duration::hours(2),
+        )
+        .await;
+        let live = insert_backup(&service, Some(Utc::now() - chrono::Duration::days(1))).await;
+        let live_claim = (Utc::now() - chrono::Duration::minutes(1)).trunc_subsecs(6);
+        mark_deleting(&service, &live, live_claim).await;
+
+        service.tick().await.expect("tick");
+
+        let retried = reload(&service, &abandoned).await;
         assert_eq!(
-            kept.status, STATUS_DELETING,
-            "never offered for restore again"
+            retried.status, STATUS_DELETING,
+            "its object still cannot be deleted, and it is never offered for restore again"
         );
         assert!(
-            kept.expires_at
-                .is_some_and(|at| at > Utc::now() + chrono::Duration::minutes(50)),
-            "picked up by retention and retried in an hour"
+            retried
+                .deletion_claimed_at
+                .is_some_and(|at| at > Utc::now() - chrono::Duration::minutes(1)),
+            "retention took the abandoned claim over"
         );
+        assert_eq!(
+            reload(&service, &live).await.deletion_claimed_at,
+            Some(live_claim),
+            "a live claim is left to its owner"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dump_another_caller_is_deleting_is_refused() {
+        let Some((_db, service)) = shared_server().await else {
+            return;
+        };
+        let backup = insert_backup(&service, None).await;
+        let claim = (Utc::now() - chrono::Duration::minutes(1)).trunc_subsecs(6);
+        mark_deleting(&service, &backup, claim).await;
+
+        let refused = service
+            .delete_backup(1, backup.id)
+            .await
+            .expect_err("another caller's claim is live");
+
+        assert!(matches!(
+            refused,
+            DatabaseBackupError::BackupBeingDeleted { backup_id, claimed_at }
+                if backup_id == backup.id && claimed_at == claim
+        ));
+        assert_eq!(
+            reload(&service, &backup).await.deletion_claimed_at,
+            Some(claim)
+        );
+    }
+
+    /// A caller whose claim was taken over, and whose own delete then fails,
+    /// must not put the dump back to `completed` under the new owner: a
+    /// restore could then start from a dump the new owner is deleting.
+    #[tokio::test]
+    async fn a_failed_delete_does_not_release_a_claim_it_no_longer_owns() {
+        let Some((_db, service)) = shared_server().await else {
+            return;
+        };
+        let backup = insert_backup(&service, None).await;
+        let (claimed, first) = service
+            .claim_for_deletion(backup.id)
+            .await
+            .expect("claim")
+            .expect("the dump exists");
+        assert_eq!(claimed.status, STATUS_COMPLETED);
+        // The first claim lapses and a second caller takes it over.
+        let lapsed = first - chrono::Duration::hours(2);
+        mark_deleting(&service, &backup, lapsed).await;
+        let (_, second) = service
+            .claim_for_deletion(backup.id)
+            .await
+            .expect("take the lapsed claim over")
+            .expect("the dump exists");
+
+        service.release_deletion_claim(&claimed, first).await;
+
+        let row = reload(&service, &backup).await;
+        assert_eq!(row.status, STATUS_DELETING, "still the second caller's");
+        assert_eq!(row.deletion_claimed_at, Some(second));
+    }
+
+    #[tokio::test]
+    async fn a_failed_delete_releases_its_own_claim() {
+        let Some((_db, service)) = shared_server().await else {
+            return;
+        };
+        let backup = insert_backup(&service, None).await;
+        service
+            .delete_backup(1, backup.id)
+            .await
+            .expect_err("the storage source is unreachable");
+        let row = reload(&service, &backup).await;
+        assert_eq!(row.status, STATUS_COMPLETED);
+        assert_eq!(row.deletion_claimed_at, None);
     }
 
     /// Deleting a dump must not hold a pooled connection across the S3 call:

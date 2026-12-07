@@ -406,6 +406,9 @@ impl From<DatabaseBackupError> for Problem {
             DatabaseBackupError::BackupInUse { .. } => {
                 (StatusCode::CONFLICT, "Backup Being Restored")
             }
+            DatabaseBackupError::BackupBeingDeleted { .. } => {
+                (StatusCode::CONFLICT, "Backup Being Deleted")
+            }
             DatabaseBackupError::Validation { .. } => (StatusCode::BAD_REQUEST, "Invalid Request"),
             DatabaseBackupError::DockerUnavailable { .. } => {
                 (StatusCode::SERVICE_UNAVAILABLE, "Docker Unavailable")
@@ -707,7 +710,7 @@ pub async fn get_database_backup(
         (status = 401, description = "Unauthorized", body = ProblemDetails),
         (status = 403, description = "Insufficient permissions", body = ProblemDetails),
         (status = 404, description = "No such dump in this project", body = ProblemDetails),
-        (status = 409, description = "The dump is still running", body = ProblemDetails),
+        (status = 409, description = "The dump is still running, is being restored, or is already being deleted", body = ProblemDetails),
         (status = 502, description = "The backup storage refused the delete", body = ProblemDetails)
     ),
     security(("bearer_auth" = []))

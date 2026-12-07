@@ -100,6 +100,15 @@ pub enum DatabaseBackupError {
     )]
     BackupInUse { backup_id: i32, restore_id: i32 },
 
+    #[error(
+        "Database backup {backup_id} is already being deleted (since {claimed_at}); try again \
+         once that delete has finished"
+    )]
+    BackupBeingDeleted {
+        backup_id: i32,
+        claimed_at: chrono::DateTime<chrono::Utc>,
+    },
+
     #[error("Invalid {field}: {message}")]
     Validation {
         field: &'static str,

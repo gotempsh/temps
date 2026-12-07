@@ -82,7 +82,8 @@ impl MigrationTrait for Migration {
                 created_by integer,
                 created_at timestamptz NOT NULL DEFAULT now(),
                 started_at timestamptz,
-                finished_at timestamptz
+                finished_at timestamptz,
+                deletion_claimed_at timestamptz
             )",
         )
         .await?;

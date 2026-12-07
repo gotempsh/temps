@@ -33,7 +33,7 @@ use std::collections::BTreeSet;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SubsecRound, Utc};
 use cron::Schedule;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
@@ -69,6 +69,11 @@ pub const STATUS_FAILED: &str = "failed";
 /// `completed`, so none can start from it; a delete that did not finish
 /// leaves it here, and the next delete (by hand or by retention) retries it.
 pub const STATUS_DELETING: &str = "deleting";
+/// How long a deletion claim is live. A claim older than this was abandoned
+/// (its process stopped) and may be taken over, by hand or by retention.
+pub(crate) const DELETION_LEASE_MINUTES: i64 = 60;
+/// The longest a dump's object delete may take; far inside the lease.
+const DELETE_OBJECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 pub const TRIGGER_MANUAL: &str = "manual";
 pub const TRIGGER_SCHEDULED: &str = "scheduled";
 
@@ -495,13 +500,19 @@ impl DatabaseBackupService {
     ///
     /// The dump is first claimed in a short transaction under its row lock,
     /// which restore admission also takes (see [`Self::start_restore`]): it is
-    /// refused while a restore that reads it has not finished, and otherwise
-    /// marked `deleting`, so no restore or download can start from it. The
-    /// object is then deleted with no transaction or lock held, so a slow or
-    /// failing S3 call never ties up a pooled connection. If it fails, the
-    /// dump goes back to its previous status and keeps its row.
+    /// refused while a restore that reads it has not finished, or while
+    /// another caller's claim on it is live, and otherwise marked `deleting`,
+    /// so no restore or download can start from it. The object is then
+    /// deleted with no transaction or lock held, so a slow or failing S3 call
+    /// never ties up a pooled connection. If it fails, the dump goes back to
+    /// its previous status and keeps its row.
+    ///
+    /// The claim belongs to this caller (it is identified by its
+    /// `deletion_claimed_at`): only this caller may release it or delete the
+    /// row, so a caller whose abandoned claim was taken over can never undo
+    /// or finish the new owner's delete.
     async fn delete_backup_row(&self, backup: &database_backups::Model) -> Result<()> {
-        let Some(claimed) = self.claim_for_deletion(backup.id).await? else {
+        let Some((claimed, claim)) = self.claim_for_deletion(backup.id).await? else {
             return Ok(());
         };
         let engine =
@@ -524,20 +535,33 @@ impl DatabaseBackupService {
         };
         if let Some((s3_source_id, key)) = object {
             if let Err(failure) = self.delete_object(s3_source_id, key).await {
-                self.release_deletion_claim(&claimed).await;
+                self.release_deletion_claim(&claimed, claim).await;
                 return Err(failure);
             }
         }
-        database_backups::Entity::delete_by_id(claimed.id)
+        let deleted = database_backups::Entity::delete_many()
+            .filter(database_backups::Column::Id.eq(claimed.id))
+            .filter(database_backups::Column::DeletionClaimedAt.eq(claim))
             .exec(self.db.as_ref())
             .await?;
+        if deleted.rows_affected == 0 {
+            warn!(
+                backup_id = claimed.id,
+                "a database backup's deletion claim was taken over while its dump was deleted; \
+                 the new owner deletes the row"
+            );
+        }
         Ok(())
     }
 
     /// Mark the dump `deleting` under its row lock, unless a pending or
-    /// running restore reads it. Returns the row as it was before the claim,
-    /// or `None` when it is already gone.
-    async fn claim_for_deletion(&self, backup_id: i32) -> Result<Option<database_backups::Model>> {
+    /// running restore reads it or another caller's claim is live. Returns
+    /// the row as it was before the claim and this caller's claim, or `None`
+    /// when the dump is already gone.
+    async fn claim_for_deletion(
+        &self,
+        backup_id: i32,
+    ) -> Result<Option<(database_backups::Model, DateTime<Utc>)>> {
         let txn = self.db.begin().await?;
         let Some(locked) = database_backups::Entity::find_by_id(backup_id)
             .lock_exclusive()
@@ -546,6 +570,17 @@ impl DatabaseBackupService {
         else {
             return Ok(None);
         };
+        let now = Utc::now();
+        if let (STATUS_DELETING, Some(claimed_at)) =
+            (locked.status.as_str(), locked.deletion_claimed_at)
+        {
+            if claimed_at > now - chrono::Duration::minutes(DELETION_LEASE_MINUTES) {
+                return Err(DatabaseBackupError::BackupBeingDeleted {
+                    backup_id: locked.id,
+                    claimed_at,
+                });
+            }
+        }
         if let Some(restore) = database_restores::Entity::find()
             .filter(database_restores::Column::BackupId.eq(locked.id))
             .filter(database_restores::Column::Status.is_in([STATUS_PENDING, STATUS_RUNNING]))
@@ -557,31 +592,47 @@ impl DatabaseBackupService {
                 restore_id: restore.id,
             });
         }
+        // PostgreSQL keeps microseconds; the claim is compared by value.
+        let claim = now.trunc_subsecs(6);
         database_backups::Entity::update_many()
             .col_expr(
                 database_backups::Column::Status,
                 Expr::value(STATUS_DELETING),
             )
+            .col_expr(
+                database_backups::Column::DeletionClaimedAt,
+                Expr::value(claim),
+            )
             .filter(database_backups::Column::Id.eq(locked.id))
             .exec(&txn)
             .await?;
         txn.commit().await?;
-        Ok(Some(locked))
+        Ok(Some((locked, claim)))
     }
 
     /// Put a dump whose object could not be deleted back to the status it
-    /// had before [`Self::claim_for_deletion`]. A dump claimed again by a
-    /// retry that was itself interrupted keeps `deleting`, and the next
-    /// delete retries it.
-    async fn release_deletion_claim(&self, claimed: &database_backups::Model) {
+    /// had before [`Self::claim_for_deletion`], if `claim` is still the
+    /// dump's claim. A dump that was already `deleting` (an abandoned claim
+    /// this caller took over) keeps `deleting`, and retention retries it once
+    /// this claim's lease runs out.
+    async fn release_deletion_claim(
+        &self,
+        claimed: &database_backups::Model,
+        claim: DateTime<Utc>,
+    ) {
         if claimed.status == STATUS_DELETING {
             return;
         }
         let previous = claimed.status.as_str();
         if let Err(failure) = database_backups::Entity::update_many()
             .col_expr(database_backups::Column::Status, Expr::value(previous))
+            .col_expr(
+                database_backups::Column::DeletionClaimedAt,
+                Expr::value(Option::<DateTime<Utc>>::None),
+            )
             .filter(database_backups::Column::Id.eq(claimed.id))
             .filter(database_backups::Column::Status.eq(STATUS_DELETING))
+            .filter(database_backups::Column::DeletionClaimedAt.eq(claim))
             .exec(self.db.as_ref())
             .await
         {
@@ -590,25 +641,39 @@ impl DatabaseBackupService {
                 status = previous,
                 error = %failure,
                 "could not return a database backup to its status after its dump could not be \
-                 deleted; it stays 'deleting' until a later delete succeeds"
+                 deleted; it stays 'deleting' and retention retries it once the claim lapses"
             );
         }
     }
 
+    /// Delete the dump's object, bounded well inside the claim's lease so a
+    /// claim is never taken over while its owner may still delete.
     async fn delete_object(&self, s3_source_id: i32, key: &str) -> Result<()> {
-        let (source, client) = self.storage(s3_source_id, "delete the dump").await?;
-        client
-            .delete_object()
-            .bucket(&source.bucket_name)
-            .key(key)
-            .send()
+        let delete = async {
+            let (source, client) = self.storage(s3_source_id, "delete the dump").await?;
+            client
+                .delete_object()
+                .bucket(&source.bucket_name)
+                .key(key)
+                .send()
+                .await
+                .map_err(|error| DatabaseBackupError::Storage {
+                    s3_source_id,
+                    operation: "delete the dump",
+                    reason: aws_sdk_s3::error::DisplayErrorContext(&error).to_string(),
+                })?;
+            Ok(())
+        };
+        tokio::time::timeout(DELETE_OBJECT_TIMEOUT, delete)
             .await
-            .map_err(|error| DatabaseBackupError::Storage {
+            .map_err(|_| DatabaseBackupError::Storage {
                 s3_source_id,
                 operation: "delete the dump",
-                reason: aws_sdk_s3::error::DisplayErrorContext(&error).to_string(),
-            })?;
-        Ok(())
+                reason: format!(
+                    "no answer within {} seconds",
+                    DELETE_OBJECT_TIMEOUT.as_secs()
+                ),
+            })?
     }
 
     /// The other projects whose links resolve, now, to the database `backup`

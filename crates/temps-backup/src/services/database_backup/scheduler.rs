@@ -11,14 +11,17 @@
 
 use chrono::{DateTime, Utc};
 use sea_orm::sea_query::Expr;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait};
+use sea_orm::{
+    ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
+};
 use temps_entities::{database_backup_schedules, database_backups, database_restores};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use super::{
-    next_scheduled_run, DatabaseBackupError, DatabaseBackupService, Result, STATUS_COMPLETED,
-    STATUS_DELETING, STATUS_FAILED, STATUS_PENDING, STATUS_RUNNING, TRIGGER_SCHEDULED,
+    next_scheduled_run, DatabaseBackupError, DatabaseBackupService, Result, DELETION_LEASE_MINUTES,
+    STATUS_COMPLETED, STATUS_DELETING, STATUS_FAILED, STATUS_PENDING, STATUS_RUNNING,
+    TRIGGER_SCHEDULED,
 };
 
 /// Schedules started, and expired dumps deleted, per tick at most.
@@ -300,13 +303,32 @@ impl DatabaseBackupService {
     /// dump whose object cannot be deleted is kept, and tried again next
     /// tick.
     async fn delete_expired(&self) -> Result<usize> {
+        let now = Utc::now();
+        // Finished dumps past their expiry, and dumps whose deletion was
+        // abandoned (its claim outlived the lease), whether or not they expire.
         let expired = database_backups::Entity::find()
-            .filter(database_backups::Column::ExpiresAt.lte(Utc::now()))
-            .filter(database_backups::Column::Status.is_in([
-                STATUS_COMPLETED,
-                STATUS_FAILED,
-                STATUS_DELETING,
-            ]))
+            .filter(
+                Condition::any()
+                    .add(
+                        Condition::all()
+                            .add(database_backups::Column::ExpiresAt.lte(now))
+                            .add(
+                                database_backups::Column::Status
+                                    .is_in([STATUS_COMPLETED, STATUS_FAILED]),
+                            ),
+                    )
+                    .add(
+                        Condition::all()
+                            .add(database_backups::Column::Status.eq(STATUS_DELETING))
+                            .add(
+                                Condition::any()
+                                    .add(database_backups::Column::DeletionClaimedAt.is_null())
+                                    .add(database_backups::Column::DeletionClaimedAt.lt(
+                                        now - chrono::Duration::minutes(DELETION_LEASE_MINUTES)
+                                    )),
+                            ),
+                    ),
+            )
             .order_by_asc(database_backups::Column::ExpiresAt)
             .limit(TICK_BATCH)
             .all(self.db.as_ref())
@@ -315,6 +337,11 @@ impl DatabaseBackupService {
         for backup in expired {
             match self.delete_backup_row(&backup).await {
                 Ok(()) => deleted += 1,
+                Err(DatabaseBackupError::BackupBeingDeleted { claimed_at, .. }) => debug!(
+                    backup_id = backup.id,
+                    %claimed_at,
+                    "an expired database backup is already being deleted"
+                ),
                 Err(DatabaseBackupError::BackupInUse { restore_id, .. }) => debug!(
                     backup_id = backup.id,
                     restore_id,
