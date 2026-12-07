@@ -143,6 +143,8 @@ export function WhatChanged({
     })
   )
   const data = report.data
+  // Without a choice the server explains its default goal: show which.
+  const measuredGoalId = goalId ?? data?.goal_id ?? undefined
   const metricLabel =
     WHAT_CHANGED_METRICS.find((m) => m.value === metric)?.label ?? metric
 
@@ -340,16 +342,13 @@ export function WhatChanged({
         </Select>
         {metric === 'conversion' && (goals.data?.items.length ?? 0) > 0 ? (
           <Select
-            value={goalId ? String(goalId) : 'default'}
-            onValueChange={(value) =>
-              patch({ goal: value === 'default' ? undefined : value })
-            }
+            value={measuredGoalId ? String(measuredGoalId) : ''}
+            onValueChange={(value) => patch({ goal: value })}
           >
             <SelectTrigger aria-label="Goal" className="w-full sm:w-[200px]">
-              <SelectValue />
+              <SelectValue placeholder="Goal" />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="default">Every goal</SelectItem>
               {(goals.data?.items ?? []).map((goal) => (
                 <SelectItem key={goal.id} value={String(goal.id)}>
                   {goal.name}

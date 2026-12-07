@@ -15,7 +15,11 @@ import type {
   ProjectResponse,
 } from '@/api/client/types.gen'
 import { DeploymentImpactCard } from './DeploymentImpactCard'
-import { impactReadyAt, servedTraffic } from './deployment-impact'
+import {
+  impactReadyAt,
+  measuredGoalId,
+  servedTraffic,
+} from './deployment-impact'
 
 const project = { id: 4, slug: 'shop' } as ProjectResponse
 const deployment = {
@@ -58,6 +62,19 @@ test('only deployments that served traffic have an impact', () => {
   expect(servedTraffic(deployment)).toBe(true)
   expect(servedTraffic({ ...deployment, status: 'failed' })).toBe(false)
   expect(impactReadyAt({ ...deployment, finished_at: null })).toBeNull()
+})
+
+test('the goal shown is the one the server measured, not "every goal"', () => {
+  const comparisons = [
+    { metric: 'bounce_rate' },
+    { metric: 'conversion', goal_id: 8 },
+  ]
+  expect(measuredGoalId(undefined, comparisons)).toBe(8)
+  expect(measuredGoalId(3, comparisons)).toBe(3)
+  expect(measuredGoalId(undefined, undefined)).toBeUndefined()
+  expect(render(client(), Date.parse('2026-12-03T00:00:00Z'))).not.toContain(
+    'Every goal'
+  )
 })
 
 test('a deployment under an hour old says when to check back', () => {

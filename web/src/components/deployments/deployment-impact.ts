@@ -17,3 +17,18 @@ export function impactReadyAt(deployment: DeploymentResponse): Date | null {
   if (!live) return null
   return new Date(new Date(live).getTime() + 60 * 60 * 1000)
 }
+
+/**
+ * The goal a conversion comparison measured: the one asked for, else the
+ * server's default, which the response names.
+ */
+export function measuredGoalId(
+  chosen: number | undefined,
+  comparisons: { metric: string; goal_id?: number | null }[] | undefined
+): number | undefined {
+  return (
+    chosen ??
+    comparisons?.find((c) => c.metric === 'conversion')?.goal_id ??
+    undefined
+  )
+}

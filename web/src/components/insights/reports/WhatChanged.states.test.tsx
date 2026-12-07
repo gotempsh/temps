@@ -30,10 +30,10 @@ const key = explainWhatChangedOptions({
   query: { metric: 'visitors', start: START, end: END, goal_id: undefined },
 }).queryKey
 
-function render(c: QueryClient) {
+function render(c: QueryClient, url = '/') {
   return renderToStaticMarkup(
     <QueryClientProvider client={c}>
-      <MemoryRouter>
+      <MemoryRouter initialEntries={[url]}>
         <WhatChanged project={project} now={NOW} />
       </MemoryRouter>
     </QueryClientProvider>
