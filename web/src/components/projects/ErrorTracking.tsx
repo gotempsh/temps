@@ -95,6 +95,7 @@ import { BulkTriageBar } from './BulkTriageBar'
 import type { IgnoreConditions } from '@/components/error-tracking/ignore-presets'
 import { errorGroupSortQuery, EVENT_COUNT_SORT } from './error-group-sort'
 import { errorRowText } from './error-row-text'
+import { errorListEmptyCopy } from './error-list-empty'
 import { useWindowQuery } from '@/hooks/useWindowQuery'
 import { usePageInRange } from '@/hooks/usePageInRange'
 
@@ -253,6 +254,14 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
   }
 
   // Fetch error groups for the project (only if we have errors)
+  const listFilters = {
+    status: statusFilter === 'all' ? null : statusFilter,
+    assignee: assigneeFilter === 'any' ? null : assigneeFilter,
+    search: search || null,
+    issue_type: issueType === 'all' ? null : issueType,
+    start_date: timeRange.startTime,
+    end_date: timeRange.endTime,
+  }
   const {
     data: errorGroupsResponse,
     isLoading: isLoadingGroups,
@@ -261,19 +270,28 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
     ...listErrorGroupsOptions({
       path: { project_id: project.id },
       query: {
+        ...listFilters,
         page,
         page_size: pageSize,
-        status: statusFilter === 'all' ? null : statusFilter,
-        assignee: assigneeFilter === 'any' ? null : assigneeFilter,
-        search: search || null,
-        issue_type: issueType === 'all' ? null : issueType,
-        start_date: timeRange.startTime,
-        end_date: timeRange.endTime,
         environment_id: environmentFilter,
         ...errorGroupSortQuery(groupSort),
       },
     }),
     enabled: hasErrors,
+  })
+  // Nothing in the selected environment: count what the same filters find
+  // in every environment, so the empty list can say the groups are there
+  // (a DSN not tied to an environment stores groups with none).
+  const listIsEmpty =
+    errorGroupsResponse !== undefined &&
+    !groupsArePlaceholder &&
+    errorGroupsResponse.pagination.total_count === 0
+  const inOtherEnvironments = useWindowQuery({
+    ...listErrorGroupsOptions({
+      path: { project_id: project.id },
+      query: { ...listFilters, page: 1, page_size: 1 },
+    }),
+    enabled: hasErrors && environmentFilter != null && listIsEmpty,
   })
   // Refresh keeps the page; a moved window can hold fewer groups.
   usePageInRange(
@@ -559,6 +577,16 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
   }
 
   const visibleGroupIds = (errorGroupsResponse?.data ?? []).map((g) => g.id)
+  const emptyCopy = errorListEmptyCopy({
+    status: statusFilter,
+    rangeLabel,
+    environmentName:
+      environmentFilter == null
+        ? undefined
+        : (environments?.find((e) => e.id === environmentFilter)?.name ??
+          'the selected environment'),
+    elsewhere: inOtherEnvironments.data?.pagination.total_count,
+  })
   const trendDelta = dashboardStats?.total_errors_change_percent ?? 0
   const trendUp = trendDelta > 0
 
@@ -630,6 +658,15 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
                 className="capitalize text-[10px] px-1.5 py-0"
               >
                 {envName}
+              </Badge>
+            )}
+            {environmentFilter == null && group.environment_id == null && (
+              <Badge
+                variant="outline"
+                className="text-[10px] px-1.5 py-0 text-muted-foreground"
+                title="Its DSN is not tied to an environment"
+              >
+                No environment
               </Badge>
             )}
             {/* Basis 0 keeps the message on the badges' line, truncated, so
@@ -1085,17 +1122,17 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
             <EmptyState
               size="compact"
               icon={AlertTriangle}
-              title={
-                statusFilter === 'unresolved'
-                  ? 'No unresolved errors'
-                  : statusFilter === 'resolved'
-                    ? 'No resolved errors'
-                    : 'No errors in this period'
-              }
-              description={
-                statusFilter === 'unresolved'
-                  ? `Nothing needs attention in the ${rangeLabel}${environmentFilter != null ? ' for the selected environment' : ''}.`
-                  : `No ${statusFilter === 'all' ? '' : statusFilter + ' '}error groups found in the ${rangeLabel}${environmentFilter != null ? ' for the selected environment' : ''}.`
+              title={emptyCopy.title}
+              description={emptyCopy.description}
+              action={
+                emptyCopy.offerAllEnvironments && (
+                  <Button
+                    variant="outline"
+                    onClick={() => setEnvironmentFilter(undefined)}
+                  >
+                    All environments
+                  </Button>
+                )
               }
             />
           )

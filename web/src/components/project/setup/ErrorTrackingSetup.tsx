@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { errorsForAllEnvironments } from './error-setup-links'
 import { ProjectResponse } from '@/api/client/types.gen'
 import {
   getOrCreateDsnMutation,
@@ -625,7 +626,7 @@ export function ErrorTrackingSetup({ project }: ErrorTrackingSetupProps) {
   useEffect(() => {
     if (celebrate) {
       const timer = setTimeout(() => {
-        navigate(`/projects/${project.slug}/errors`)
+        navigate(errorsForAllEnvironments(project.slug))
       }, 1600)
       return () => clearTimeout(timer)
     }
@@ -1133,7 +1134,7 @@ ${platform.buildSnippet(platform.dsnExpression)}
             </Button>
             <Button
               variant="outline"
-              onClick={() => navigate(`/projects/${project.slug}/errors`)}
+              onClick={() => navigate(errorsForAllEnvironments(project.slug))}
             >
               Skip to errors
             </Button>
