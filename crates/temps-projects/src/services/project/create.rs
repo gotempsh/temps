@@ -631,10 +631,7 @@ impl ProjectService {
         // a signed-in caller; importers and internal callers record nobody.
         let finalized = match finalized {
             Ok(env) => self
-                .record_project_creator(
-                    project_id,
-                    caller.step_up.as_ref().and_then(|s| s.auth.user_id_opt()),
-                )
+                .record_project_creator(project_id, caller.creator_user_id)
                 .await
                 .map(|()| env),
             Err(err) => Err(err),

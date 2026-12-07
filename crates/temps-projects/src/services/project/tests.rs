@@ -9655,4 +9655,20 @@ async fn create_project_records_the_signed_in_creator() {
             .is_none(),
         "nobody created an imported project through a session"
     );
+
+    // A path with no step-up session (an application's starter project)
+    // still records the signed-in user it knows.
+    let starter = project_service
+        .create_project_as(
+            create_request("Starter App"),
+            &SlugClaimCaller::project_writer().created_by(Some(writer.auth.user_id())),
+        )
+        .await
+        .expect("a starter project is created");
+    let creator = temps_entities::project_creators::Entity::find_by_id(starter.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .expect("the starter project's creator is recorded");
+    assert_eq!(creator.user_id, writer.auth.user_id());
 }
