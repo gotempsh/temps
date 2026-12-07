@@ -73,6 +73,7 @@ pub use services::{
     DnsRecordService, DnsRegistry, DnsRegistryError, EndpointDraft, ManagedDnsRecordService,
     ManualDnsInstructions, MemberFollow, OwnerKind as InternalOwnerKind, OwnershipScope,
     RecordOwnership, RecordSnapshot, RecordType as InternalRecordType, ResolverHealth,
-    StaleResolver, ZoneSnapshot, CLUSTER_MEMBER_RECORD_TTL,
+    ServiceAddressDrift, ServiceAddressFollowError, ServiceAddressFollower, StaleResolver,
+    ZoneSnapshot, CLUSTER_MEMBER_RECORD_TTL,
 };
 pub use temps_node_dns::{open_dns_policy_slot, DnsPolicySlot};

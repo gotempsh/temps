@@ -402,6 +402,7 @@ impl ExternalServiceManager {
                         secrets,
                         network: Some(temps_core::NETWORK_NAME.to_string()),
                         replace_existing: true,
+                        overlay: None,
                     })
                     .await?;
             }
@@ -505,6 +506,7 @@ impl ExternalServiceManager {
                 secrets: process.secret_values(),
                 network: create_params.network.clone(),
                 replace_existing: false,
+                overlay: create_params.overlay.clone(),
             })
             .await
     }

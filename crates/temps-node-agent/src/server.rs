@@ -630,6 +630,19 @@ struct HeartbeatAck {
     labels_refused: Option<String>,
 }
 
+/// Put the overlay addresses just listed into heartbeat `body`, with the
+/// stamp of their listing ([`crate::observation::observe_all`]). The
+/// heartbeat's retries resend this body, so a resent report carries the
+/// stamp of its listing and the control plane can tell it from a newer one.
+fn add_overlay_addresses(
+    body: &mut serde_json::Value,
+    addresses: &[crate::overlay_addresses::OverlayAddress],
+    listed: &temps_service_protocol::ObservationStamp,
+) {
+    body["overlay_addresses"] = serde_json::json!(addresses);
+    body["overlay_addresses_observed"] = serde_json::json!(listed);
+}
+
 /// What a successful heartbeat's response says, or `None` for one that cannot
 /// be read: nothing it carried counts as recorded then.
 fn heartbeat_ack(body: &[u8]) -> Option<HeartbeatAck> {
@@ -998,20 +1011,39 @@ fn spawn_heartbeat_loop(
             // under the records the control plane holds.
             beats_since_addresses_sent = beats_since_addresses_sent.saturating_add(1);
             let mut addresses_to_send = None;
+            // Taken before listing: an answer made after it is not covered
+            // by this beat's report.
+            let answers_mark = crate::observation::answers_mark();
             if let Some(docker) = docker.as_ref() {
-                match crate::overlay_addresses::collect(docker).await {
-                    Ok(addresses) => {
+                // Stamped as listed, in the order of every read of one
+                // container ([`crate::observation::observe_all`]). Bounded: a
+                // Docker busy with one container skips the addresses for this
+                // beat (the next one sends them), never the heartbeat.
+                match crate::observation::observe_all(crate::overlay_addresses::collect(docker))
+                    .await
+                {
+                    Ok((Ok(addresses), stamp)) => {
+                        // Also unchanged ones when a status or create answer
+                        // named another address since the last report: the
+                        // control plane may have published that one.
                         if addresses_sent.as_ref() != Some(&addresses)
                             || beats_since_addresses_sent >= OVERLAY_ADDRESSES_RESEND_BEATS
+                            || crate::observation::answered_other_since_report()
                         {
-                            body["overlay_addresses"] = serde_json::json!(addresses);
+                            add_overlay_addresses(&mut body, &addresses, &stamp);
                             addresses_to_send = Some(addresses);
                         }
                     }
-                    Err(e) => tracing::warn!(
+                    Ok((Err(e), _)) => tracing::warn!(
                         node_id,
                         error = %e,
                         "Could not list container overlay addresses for the heartbeat"
+                    ),
+                    Err(e) => tracing::warn!(
+                        node_id,
+                        error = %e,
+                        "This heartbeat goes without container overlay addresses; a later \
+                         one sends them"
                     ),
                 }
             }
@@ -1124,6 +1156,7 @@ fn spawn_heartbeat_loop(
                                     occupied_sent = Some(ranges);
                                 }
                                 if let Some(addresses) = addresses_to_send.clone() {
+                                    crate::observation::report_accepted(&addresses, answers_mark);
                                     addresses_sent = Some(addresses);
                                     beats_since_addresses_sent = 0;
                                 }
@@ -1873,6 +1906,34 @@ pub(crate) async fn serve_mtls(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// The overlay report carries the stamp of its listing, not of when it
+    /// is sent: a retry resends the same stamp, and the next listing gets a
+    /// newer one.
+    #[test]
+    fn an_overlay_report_is_stamped_once_when_listed() {
+        let addresses = vec![crate::overlay_addresses::OverlayAddress {
+            container_name: "postgres-appdb".to_string(),
+            ip: "10.0.4.12".to_string(),
+        }];
+        let mut body = serde_json::json!({});
+        add_overlay_addresses(&mut body, &addresses, &crate::observation::next());
+        let sent: temps_service_protocol::ObservationStamp =
+            serde_json::from_value(body["overlay_addresses_observed"].clone()).unwrap();
+        // What a retry sends is this same body.
+        let resent: temps_service_protocol::ObservationStamp = serde_json::from_slice(
+            &serde_json::to_vec(&body["overlay_addresses_observed"]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resent, sent);
+        assert_eq!(body["overlay_addresses"][0]["ip"], "10.0.4.12");
+
+        let mut next = serde_json::json!({});
+        add_overlay_addresses(&mut next, &addresses, &crate::observation::next());
+        let listed_again: temps_service_protocol::ObservationStamp =
+            serde_json::from_value(next["overlay_addresses_observed"].clone()).unwrap();
+        assert!(listed_again.is_newer_than(&sent));
+    }
 
     /// F-node-7: once the heartbeat loop says the node was removed, the
     /// server stops with an error that explains it, and the marker is
