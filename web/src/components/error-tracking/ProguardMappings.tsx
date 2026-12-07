@@ -3,10 +3,14 @@
 
 import { useQuery } from '@tanstack/react-query'
 import { Callout } from '@temps-sdk/ds'
+import { useContext } from 'react'
 import { Link, useSearchParams } from 'react-router'
 import type { ProjectResponse } from '@/api/client'
 import { listProguardMappingsOptions } from '@/api/client/@tanstack/react-query.gen'
 import { CodeTabs } from '@/components/ui/code-tabs'
+import { AuthContext } from '@/contexts/AuthContext-shared'
+import { canGrantProjectWrites } from '@/lib/instance-admin'
+import { ProguardMappingList } from './ProguardMappingList'
 import {
   PROGUARD_SECTION_ID,
   WAIT_POLL_MS,
@@ -22,6 +26,8 @@ export function ProguardMappings({ project }: { project: ProjectResponse }) {
   const [params] = useSearchParams()
   const { uuid, fromGroupId } = waitingFor(params)
   const commands = uploadCommands(window.location.origin, project.slug, uuid)
+  // Roles that change projects may delete a mapping; readers only list them.
+  const canDelete = canGrantProjectWrites(useContext(AuthContext)?.user?.role)
 
   return (
     <section id={PROGUARD_SECTION_ID} className="space-y-4 scroll-mt-4">
@@ -62,6 +68,11 @@ export function ProguardMappings({ project }: { project: ProjectResponse }) {
       >
         Manage build tokens
       </Link>
+      <ProguardMappingList
+        projectId={project.id}
+        canDelete={canDelete}
+        pollMs={uuid ? WAIT_POLL_MS : false}
+      />
     </section>
   )
 }
