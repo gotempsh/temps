@@ -3244,6 +3244,12 @@ async fn a_response_of_1_kb_or_more_is_still_compressed() {
 }
 
 #[tokio::test]
+async fn a_small_response_is_compressed_for_a_client_that_refuses_identity() {
+    let response = compress_for_client("gzip, identity;q=0", "300").await;
+    assert_eq!(response.headers.get("content-encoding").unwrap(), "gzip");
+}
+
+#[tokio::test]
 async fn a_browser_gets_zstd_although_it_lists_gzip_first() {
     let response = compress_for_client("gzip, deflate, br, zstd", "4096").await;
     assert_eq!(response.headers.get("content-encoding").unwrap(), "zstd");

@@ -4170,16 +4170,20 @@ impl ProxyHttp for LoadBalancer {
     where
         Self::CTX: Send + Sync,
     {
+        // Decide from the borrowed request header first; the compression ctx is
+        // changed only after that borrow ends.
+        let accept_encoding = session
+            .req_header()
+            .headers
+            .get("accept-encoding")
+            .map(|value| value.as_bytes());
+        let send_uncompressed =
+            compression::send_small_body_uncompressed(upstream_response, accept_encoding);
+        let client = compression::client_encodings(accept_encoding);
         compression::skip_compression_for_small_body(
             &mut session.upstream_compression,
             upstream_response,
-        );
-        let client = compression::client_encodings(
-            session
-                .req_header()
-                .headers
-                .get("accept-encoding")
-                .map(|value| value.as_bytes()),
+            send_uncompressed,
         );
         compression::choose_client_encoding(
             &mut session.upstream_compression,

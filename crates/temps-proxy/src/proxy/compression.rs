@@ -174,8 +174,62 @@ pub(super) fn below_compression_threshold(response: &ResponseHeader) -> bool {
         .is_some_and(|length| length < MIN_COMPRESSED_BODY_BYTES)
 }
 
-/// Turn response compression off for a final response whose declared body is
-/// below [`MIN_COMPRESSED_BODY_BYTES`].
+/// Whether the client's `Accept-Encoding` refuses an uncompressed body
+/// (RFC 9110 §12.5.3): `identity;q=0`, or `*;q=0` without `identity` listed
+/// with a non-zero weight. A weight that does not parse counts as `q=0`, as
+/// in [`client_encodings`].
+pub(super) fn identity_refused(accept_encoding: Option<&[u8]>) -> bool {
+    let Some(Ok(value)) = accept_encoding.map(std::str::from_utf8) else {
+        return false;
+    };
+    let (mut identity, mut wildcard_refused) = (None, false);
+    for item in value.split(',') {
+        let mut parts = item.split(';');
+        let token = parts.next().unwrap_or_default().trim();
+        let is_identity = token.eq_ignore_ascii_case("identity");
+        if !is_identity && token != "*" {
+            continue;
+        }
+        let accepts = match parts.find_map(|param| {
+            let (name, value) = param.split_once('=')?;
+            name.trim()
+                .eq_ignore_ascii_case("q")
+                .then(|| value.trim().parse::<f32>().ok())
+        }) {
+            None => true,
+            Some(Some(q)) => q > 0.0,
+            Some(None) => false,
+        };
+        if is_identity {
+            // A refusal anywhere wins over an acceptance elsewhere, as for the
+            // codings in `client_encodings`.
+            identity = Some(identity.unwrap_or(true) && accepts);
+        } else if !accepts {
+            wildcard_refused = true;
+        }
+    }
+    match identity {
+        Some(accepted) => !accepted,
+        None => wildcard_refused,
+    }
+}
+
+/// Whether a final response should go out uncompressed because its declared
+/// body is below [`MIN_COMPRESSED_BODY_BYTES`]: only when the client accepts an
+/// uncompressed body, so a client that refuses `identity` still gets an
+/// encoding it asked for.
+pub(super) fn send_small_body_uncompressed(
+    response: &ResponseHeader,
+    accept_encoding: Option<&[u8]>,
+) -> bool {
+    below_compression_threshold(response) && !identity_refused(accept_encoding)
+}
+
+/// Turn response compression off for a final response when `send_uncompressed`
+/// (from [`send_small_body_uncompressed`]: its declared body is below
+/// [`MIN_COMPRESSED_BODY_BYTES`] and the client accepts an uncompressed body).
+/// The caller decides first, so the request header is only borrowed, never
+/// copied, while the session's compression ctx is changed.
 ///
 /// Must run before the compression ctx sees the response header (Pingora's
 /// `adjust_upstream_modules`, or before a manual `response_header_filter`):
@@ -186,11 +240,12 @@ pub(super) fn below_compression_threshold(response: &ResponseHeader) -> bool {
 pub(super) fn skip_compression_for_small_body(
     compression: &mut ResponseCompressionCtx,
     response: &ResponseHeader,
+    send_uncompressed: bool,
 ) {
     if response.status.is_informational() || !compression.is_header_phase() {
         return;
     }
-    if below_compression_threshold(response) {
+    if send_uncompressed {
         compression.adjust_level(0);
     }
 }
@@ -251,7 +306,11 @@ mod tests {
     fn a_small_body_is_sent_uncompressed_with_its_length() {
         let mut compression = gzip_ctx();
         let mut small = response(Some("900"));
-        skip_compression_for_small_body(&mut compression, &small);
+        skip_compression_for_small_body(
+            &mut compression,
+            &small,
+            send_small_body_uncompressed(&small, None),
+        );
         compression.response_header_filter(&mut small, false);
 
         assert_eq!(content_encoding(&small), None);
@@ -267,7 +326,11 @@ mod tests {
         for length in ["1024", "2338"] {
             let mut compression = gzip_ctx();
             let mut large = response(Some(length));
-            skip_compression_for_small_body(&mut compression, &large);
+            skip_compression_for_small_body(
+                &mut compression,
+                &large,
+                send_small_body_uncompressed(&large, None),
+            );
             compression.response_header_filter(&mut large, false);
             assert_eq!(content_encoding(&large), Some(&b"gzip"[..]), "{length}");
         }
@@ -277,7 +340,11 @@ mod tests {
     fn a_body_of_unknown_length_is_still_compressed() {
         let mut compression = gzip_ctx();
         let mut chunked = response(None);
-        skip_compression_for_small_body(&mut compression, &chunked);
+        skip_compression_for_small_body(
+            &mut compression,
+            &chunked,
+            send_small_body_uncompressed(&chunked, None),
+        );
         compression.response_header_filter(&mut chunked, false);
         assert_eq!(content_encoding(&chunked), Some(&b"gzip"[..]));
     }
@@ -287,11 +354,19 @@ mod tests {
         let mut compression = gzip_ctx();
         let mut early_hints = ResponseHeader::build(103, None).unwrap();
         early_hints.insert_header("Content-Length", "0").unwrap();
-        skip_compression_for_small_body(&mut compression, &early_hints);
+        skip_compression_for_small_body(
+            &mut compression,
+            &early_hints,
+            send_small_body_uncompressed(&early_hints, None),
+        );
         compression.response_header_filter(&mut early_hints, false);
 
         let mut large = response(Some("4096"));
-        skip_compression_for_small_body(&mut compression, &large);
+        skip_compression_for_small_body(
+            &mut compression,
+            &large,
+            send_small_body_uncompressed(&large, None),
+        );
         compression.response_header_filter(&mut large, false);
         assert_eq!(content_encoding(&large), Some(&b"gzip"[..]));
     }
@@ -316,6 +391,52 @@ mod tests {
             client_encodings(Some(b"GZip , ZSTD")),
             ClientEncodings::Preferred("zstd, gzip")
         );
+    }
+
+    #[test]
+    fn identity_is_refused_only_by_q_0_on_identity_or_the_wildcard() {
+        for refusing in [
+            &b"gzip, identity;q=0"[..],
+            b"gzip, IDENTITY; Q=0",
+            b"gzip, *;q=0",
+            b"gzip, identity;q=nope",
+            b"identity, gzip, identity;q=0",
+        ] {
+            assert!(
+                identity_refused(Some(refusing)),
+                "{}",
+                String::from_utf8_lossy(refusing)
+            );
+        }
+        for accepting in [
+            &b"gzip"[..],
+            b"gzip, identity",
+            b"gzip, identity;q=0.5",
+            b"identity;q=1, *;q=0",
+            b"gzip, br;q=0",
+            b"",
+        ] {
+            assert!(
+                !identity_refused(Some(accepting)),
+                "{}",
+                String::from_utf8_lossy(accepting)
+            );
+        }
+        assert!(!identity_refused(None));
+    }
+
+    #[test]
+    fn a_small_body_is_still_compressed_for_a_client_that_refuses_identity() {
+        let small = response(Some("300"));
+        assert!(send_small_body_uncompressed(&small, Some(b"gzip")));
+        assert!(send_small_body_uncompressed(&small, None));
+        assert!(!send_small_body_uncompressed(
+            &small,
+            Some(b"gzip, identity;q=0")
+        ));
+        assert!(!send_small_body_uncompressed(&small, Some(b"gzip, *;q=0")));
+        let large = response(Some("4096"));
+        assert!(!send_small_body_uncompressed(&large, Some(b"gzip")));
     }
 
     #[test]
@@ -352,7 +473,11 @@ mod tests {
     fn encode_for(client: &[u8], length: &str) -> Option<Vec<u8>> {
         let mut compression = gzip_ctx();
         let mut response = response(Some(length));
-        skip_compression_for_small_body(&mut compression, &response);
+        skip_compression_for_small_body(
+            &mut compression,
+            &response,
+            send_small_body_uncompressed(&response, None),
+        );
         choose_client_encoding(&mut compression, client_encodings(Some(client)), &response);
         compression.response_header_filter(&mut response, false);
         content_encoding(&response).map(<[u8]>::to_vec)
@@ -439,7 +564,12 @@ mod tests {
         compression.response_header_filter(&mut large, false);
         assert!(!compression.is_header_phase());
 
-        skip_compression_for_small_body(&mut compression, &response(Some("10")));
+        let small = response(Some("10"));
+        skip_compression_for_small_body(
+            &mut compression,
+            &small,
+            send_small_body_uncompressed(&small, None),
+        );
         assert!(compression.is_enabled());
     }
 }

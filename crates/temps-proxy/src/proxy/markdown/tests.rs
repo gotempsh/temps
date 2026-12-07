@@ -952,6 +952,22 @@ mod markdown_pipeline_tests {
     }
 
     #[test]
+    fn small_pass_through_response_is_compressed_when_identity_is_refused() {
+        // A client that refuses an uncompressed body (RFC 9110 §12.5.3) still
+        // gets an encoding it accepts, however small the body.
+        let mut compression = ResponseCompressionCtx::new(0, false, false);
+        let mut upstream_req = RequestHeader::build("GET", b"/api/data", None).unwrap();
+        request_identity_encoding_for_markdown(&mut upstream_req);
+        compression.request_filter(&upstream_req);
+
+        let mut resp = make_response(200, Some("application/json"));
+        resp.insert_header("Content-Length", "300").unwrap();
+        restore_client_compression(&mut compression, "gzip, identity;q=0", &mut resp, false);
+
+        assert_eq!(resp.headers.get("content-encoding").unwrap(), "gzip");
+    }
+
+    #[test]
     fn pass_through_response_without_a_body_is_never_compressed() {
         for (is_head, status) in [(true, 200), (false, 204), (false, 304)] {
             let (resp, sent) = pass_through_in_pingora_order(is_head, status, b"");

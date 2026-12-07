@@ -382,9 +382,13 @@ pub(super) fn restore_client_compression(
     upstream_response: &mut ResponseHeader,
     no_body: bool,
 ) {
-    // Same rules as every other response: a small body goes out uncompressed,
-    // and the encoding is the proxy's choice among those the client accepts.
-    if super::compression::below_compression_threshold(upstream_response) {
+    // Same rules as every other response: a small body goes out uncompressed
+    // unless the client refuses that, and the encoding is the proxy's choice
+    // among those the client accepts.
+    if super::compression::send_small_body_uncompressed(
+        upstream_response,
+        Some(accept_encoding.as_bytes()),
+    ) {
         return;
     }
     let super::compression::ClientEncodings::Preferred(preferred) =
