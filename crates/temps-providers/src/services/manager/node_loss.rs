@@ -1382,6 +1382,82 @@ mod tests {
         assert_eq!(failures(alarmed[1].id).await, 0, "counts afresh");
     }
 
+    /// Greptile on #2322: a member force-dropped while its node comes back
+    /// ends lost whichever runs first, the node's recovery or the drop's
+    /// record, and a member being removed keeps that status.
+    #[cfg(feature = "docker-tests")]
+    #[tokio::test]
+    async fn a_member_dropped_as_its_node_returns_ends_lost_whichever_runs_first() {
+        use sea_orm::{ActiveModelTrait, Set};
+        let (manager, test_db) = setup_test_manager_or_skip!();
+        let db = test_db.db.clone();
+        let node = insert_node(db.as_ref(), "returning-worker", "offline").await;
+        let cluster =
+            insert_worker_service(&manager, db.as_ref(), "orders-ha", node.id, "cluster").await;
+        let insert = |ordinal: i32, status: &str| service_members::ActiveModel {
+            service_id: Set(cluster.id),
+            node_id: Set(Some(node.id)),
+            role: Set("replica".to_string()),
+            container_name: Set(format!("orders-ha-{ordinal}")),
+            status: Set(status.to_string()),
+            ordinal: Set(ordinal),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        };
+        let restored_first = insert(1, MEMBER_STATUS_UNREACHABLE)
+            .insert(db.as_ref())
+            .await
+            .expect("insert member");
+        let removing = insert(2, crate::services::MEMBER_REMOVING_STATUS)
+            .insert(db.as_ref())
+            .await
+            .expect("insert member being removed");
+        let mut back: nodes::ActiveModel = node.into();
+        back.status = Set("active".to_string());
+        back.failover_at = Set(None);
+        back.last_heartbeat = Set(Some(Utc::now()));
+        back.update(db.as_ref()).await.expect("node back");
+
+        // The node's recovery runs first, then the drop is recorded.
+        manager
+            .restore_services_on_recovered_nodes()
+            .await
+            .expect("restore");
+        let read = |id: i32| {
+            let db = db.clone();
+            async move {
+                service_members::Entity::find_by_id(id)
+                    .one(db.as_ref())
+                    .await
+                    .expect("query")
+                    .expect("member")
+            }
+        };
+        assert_eq!(read(restored_first.id).await.status, "running");
+        manager
+            .record_monitor_drop(cluster.id, restored_first.id)
+            .await;
+        manager.record_monitor_drop(cluster.id, removing.id).await;
+        let dropped = read(restored_first.id).await;
+        assert_eq!(dropped.status, MEMBER_STATUS_UNREACHABLE);
+        assert!(dropped.monitor_dropped_at.is_some());
+        let still_removing = read(removing.id).await;
+        assert_eq!(
+            still_removing.status,
+            crate::services::MEMBER_REMOVING_STATUS
+        );
+        // Later recovery passes leave it lost.
+        manager
+            .restore_services_on_recovered_nodes()
+            .await
+            .expect("restore again");
+        assert_eq!(
+            read(restored_first.id).await.status,
+            MEMBER_STATUS_UNREACHABLE
+        );
+    }
+
     /// The marking and restoring SQL against a real database, end to end:
     /// failover marks, a deploy is refused naming the node, the node's
     /// heartbeat restores.

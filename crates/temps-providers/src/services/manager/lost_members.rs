@@ -519,12 +519,28 @@ impl ExternalServiceManager {
     /// itself already happened, and without the mark the health verdict
     /// still reports a member the monitor does not list as not registered
     /// once it is past its setup window.
-    async fn record_monitor_drop(&self, service_id: i32, member_id: i32) {
+    ///
+    /// Its node may have come back between the last check and this write,
+    /// and its recovery already put it back to `running`: the same
+    /// statement marks a `running` member lost again, so whichever runs
+    /// first, a dropped member ends lost. Any other status (being removed)
+    /// is left as it is.
+    pub(crate) async fn record_monitor_drop(&self, service_id: i32, member_id: i32) {
         let now = chrono::Utc::now();
         let recorded = service_members::Entity::update_many()
             .col_expr(
                 service_members::Column::MonitorDroppedAt,
                 sea_orm::sea_query::Expr::value(now),
+            )
+            .col_expr(
+                service_members::Column::Status,
+                sea_orm::sea_query::Expr::cust_with_values(
+                    "CASE WHEN \"status\" = $1 THEN $2 ELSE \"status\" END",
+                    [
+                        sea_orm::Value::from("running"),
+                        sea_orm::Value::from(MEMBER_STATUS_UNREACHABLE),
+                    ],
+                ),
             )
             .col_expr(
                 service_members::Column::UpdatedAt,
@@ -1164,8 +1180,13 @@ mod tests {
         let first = log[0].statements()[0].to_string();
         assert!(
             first.starts_with("UPDATE \"service_members\" SET \"monitor_dropped_at\"")
+                && first.contains(
+                    "\"status\" = CASE WHEN \"status\" = 'running' THEN 'unreachable' \
+                     ELSE \"status\" END"
+                )
                 && first.contains("WHERE \"service_members\".\"id\" = 7"),
-            "{first}"
+            "a member its node's recovery put back to running is marked lost again \
+             (Greptile on #2322): {first}"
         );
     }
 
