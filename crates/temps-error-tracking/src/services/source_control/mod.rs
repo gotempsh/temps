@@ -762,6 +762,7 @@ impl SourceControlService {
                     project_id,
                     source: error,
                 })?;
+            let found = self.unless_linked_before(group_id, found).await?;
             if let Some(issue) = found {
                 tracing::info!(
                     project_id,
@@ -798,10 +799,14 @@ impl SourceControlService {
             Ok(issue) => issue,
             Err(error @ SourceControlError::Ambiguous { .. }) => {
                 // The issue may exist: look for it before saying anything.
-                match source_control
+                let found = match source_control
                     .find_issue_with_marker(project_id, &marker)
                     .await
                 {
+                    Ok(found) => Ok(self.unless_linked_before(group_id, found).await?),
+                    Err(search) => Err(search),
+                };
+                match found {
                     Ok(Some(issue)) => {
                         tracing::warn!(project_id, group_id, number = issue.number, %error, "Opening an issue looked like it failed, but the issue exists; linking it");
                         issue
@@ -840,6 +845,43 @@ impl SourceControlService {
         tracing::info!(project_id, group_id, number = issue.number, repository = %repository.repository, "Opened an issue for an error group");
         self.store_opened_issue(project_id, group_id, &repository, issue, actor_user_id)
             .await
+    }
+
+    /// Whether the issue at `url` is linked to the group already.
+    async fn issue_linked(&self, group_id: i32, url: &str) -> Result<bool, ErrorTrackingError> {
+        Ok(self
+            .db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT 1 AS linked FROM error_group_issue_links \
+                 WHERE error_group_id = $1 AND url = $2 LIMIT 1",
+                [group_id.into(), url.into()],
+            ))
+            .await?
+            .is_some())
+    }
+
+    /// The issue a marker search found, unless it is linked to the group
+    /// already. Every issue opened for a group carries the same marker, so
+    /// after an earlier issue was closed and another is being opened, the
+    /// search finds the earlier one until the new one is listed: that one
+    /// is not this attempt's, and the next attempt searches again.
+    async fn unless_linked_before(
+        &self,
+        group_id: i32,
+        found: Option<temps_core::source_control::RepositoryIssue>,
+    ) -> Result<Option<temps_core::source_control::RepositoryIssue>, ErrorTrackingError> {
+        match found {
+            Some(issue) if self.issue_linked(group_id, &issue.url).await? => {
+                tracing::debug!(
+                    group_id,
+                    number = issue.number,
+                    "The marker search found an issue already linked to the error group; ignoring it"
+                );
+                Ok(None)
+            }
+            other => Ok(other),
+        }
     }
 
     /// The URL of the group's open issue in the repository, if one is linked.
@@ -1053,17 +1095,7 @@ impl SourceControlService {
             self.release_claim(project_id, group_id).await;
             return Ok(false);
         };
-        let already_linked = self
-            .db
-            .query_one(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                "SELECT 1 AS linked FROM error_group_issue_links \
-                 WHERE error_group_id = $1 AND url = $2 LIMIT 1",
-                [group_id.into(), issue.url.clone().into()],
-            ))
-            .await?
-            .is_some();
-        if already_linked {
+        if self.issue_linked(group_id, &issue.url).await? {
             self.release_claim(project_id, group_id).await;
             return Ok(false);
         }

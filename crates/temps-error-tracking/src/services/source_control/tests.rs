@@ -2062,4 +2062,50 @@ mod database {
         assert_eq!(previous.len(), 2);
         assert!(!ownership.may_have_rules(project));
     }
+
+    #[tokio::test]
+    async fn a_search_that_finds_the_groups_earlier_issue_does_not_link_it_again() {
+        let test_db = test_db!("earlier issue found by marker");
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let group = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        let service = service(&db);
+        let fake = FakeRepository::on(github());
+        service.set_source_control(fake.clone());
+        service
+            .create_issue(project, group, Some("Cart total fails"), None, None)
+            .await
+            .expect("first issue");
+        // Someone closed it; the group gets a new issue, and the answer to
+        // opening it is lost before the provider lists it.
+        db.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE error_group_issue_links SET state = 'closed' WHERE error_group_id = $1",
+            [group.into()],
+        ))
+        .await
+        .expect("close");
+        fake.fail_create_ambiguously.store(true, Ordering::SeqCst);
+
+        let error = service
+            .create_issue(project, group, Some("Cart total fails again"), None, None)
+            .await
+            .expect_err("the new issue is not found yet");
+        assert!(
+            matches!(error, ErrorTrackingError::SourceControl { .. }),
+            "the search found only the earlier issue, which is not this attempt's: {error:?}"
+        );
+        // The claim is kept for the next attempt, which does not take the
+        // earlier issue for this attempt's either.
+        let again = service
+            .create_issue(project, group, Some("Cart total fails again"), None, None)
+            .await
+            .expect_err("still being opened");
+        assert!(
+            matches!(again, ErrorTrackingError::IssueCreationInProgress { group_id } if group_id == group),
+            "{again:?}"
+        );
+        let links = service.list_links(project, group).await.expect("links");
+        assert_eq!(links.len(), 1, "only the earlier issue is linked");
+    }
 }
