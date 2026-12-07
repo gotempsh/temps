@@ -164,6 +164,12 @@ export type FilterOptionSource = {
   isLoading?: boolean
   isError?: boolean
   onRetry?: () => void
+  /**
+   * Called with the typed text when the page can search its options on the
+   * server, because `options` holds only the first page of them. The list
+   * keeps filtering what it has while the answer loads.
+   */
+  onSearch?: (query: string) => void
 }
 
 /** How the bar shows an active filter: a chip, a pressed preset, or the search box. */

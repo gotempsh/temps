@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { useCallback, useEffect, useMemo, useRef } from 'react'
+import { useLocation, useNavigationType } from 'react-router'
 import { useComposedSearchParams, useUrlBoundText } from '../url-state'
 import { normalizeValue, parseFilters, sameValue, writeFilters } from './codec'
 import { chipText, filterSummary } from './format'
@@ -137,22 +138,44 @@ export function useFilterState<Fields extends readonly FilterField[]>(
     },
     [search, write]
   )
+  // The timer calls the commit of the render it fires in, not the one it was
+  // set in: the router's setter carries the parameters of its own render, so
+  // an older one would undo a preset or time range chosen during the pause.
+  const commitLatest = useRef(commitSearchNow)
+  useEffect(() => {
+    commitLatest.current = commitSearchNow
+  })
   const commitSearch = useCallback(
     (text: string) => {
       clearTimeout(timer.current)
       pending.current = text
-      timer.current = setTimeout(() => commitSearchNow(text), debounceMs)
+      timer.current = setTimeout(() => commitLatest.current(text), debounceMs)
     },
-    [commitSearchNow, debounceMs]
+    [debounceMs]
   )
   useEffect(() => () => clearTimeout(timer.current), [])
+
+  // Back or Forward during the pause restores another state of the page; the
+  // abandoned text must not be written over it.
+  const { key } = useLocation()
+  const navigationType = useNavigationType()
+  useEffect(() => {
+    if (navigationType !== 'POP') return
+    clearTimeout(timer.current)
+    pending.current = null
+  }, [key, navigationType])
+
+  const [searchText, setSearchText, resetSearchText] = useUrlBoundText(
+    urlSearch,
+    commitSearch
+  )
   /** Clears every filter, preset and the search text; never the time range. */
   const clear = useCallback(() => {
     clearTimeout(timer.current)
     pending.current = null
+    resetSearchText('')
     write(null)
-  }, [write])
-  const [searchText, setSearchText] = useUrlBoundText(urlSearch, commitSearch)
+  }, [write, resetSearchText])
   /** Applies typed search text now (Enter) instead of after the pause. */
   const flushSearch = useCallback(() => {
     if (pending.current !== null) commitSearchNow(pending.current)

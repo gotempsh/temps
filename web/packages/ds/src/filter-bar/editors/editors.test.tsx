@@ -85,6 +85,36 @@ describe('enum', () => {
     expect(retries).toBe(1)
   })
 
+  test('a failed refresh keeps the options it had usable', () => {
+    let retries = 0
+    const view = edit('service', {
+      source: {
+        options: [{ value: '12', label: 'web' }],
+        isError: true,
+        onRetry: () => retries++,
+      },
+    })
+    expect(view.getByText('Could not refresh service options.')).toBeDefined()
+    fireEvent.click(view.getByRole('button', { name: 'Retry' }))
+    expect(retries).toBe(1)
+    fireEvent.click(view.getByRole('option', { name: /web/ }))
+    expect(view.changes).toEqual(['12'])
+  })
+
+  test('a page that searches on the server hears what was typed', () => {
+    const searched: string[] = []
+    const view = edit('service', {
+      source: {
+        options: [{ value: '12', label: 'web' }],
+        onSearch: (query) => searched.push(query),
+      },
+    })
+    fireEvent.change(view.getByPlaceholderText('Search service…'), {
+      target: { value: ' billing ' },
+    })
+    expect(searched).toEqual(['billing'])
+  })
+
   test('multiple toggles values and stays open', () => {
     const view = edit('country', {
       value: ['Spain'],
@@ -128,6 +158,29 @@ describe('text', () => {
       value: '/api/v2',
     })
     expect(view.done()).toBe(1)
+  })
+
+  test('Enter that confirms an IME composition neither applies nor closes', async () => {
+    const view = edit('path')
+    const input = view.getByLabelText('Path')
+    fireEvent.change(input, { target: { value: 'にほん' } })
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true })
+    expect(view.changes).toEqual([])
+    expect(view.done()).toBe(0)
+    // The pause still applies it.
+    await waitFor(() =>
+      expect(view.changes).toEqual([{ op: 'contains', value: 'にほん' }])
+    )
+  })
+
+  test('unmounting does not apply what is pending', async () => {
+    const view = edit('path')
+    fireEvent.change(view.getByLabelText('Path'), {
+      target: { value: '/abandoned' },
+    })
+    view.unmount()
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(view.changes).toEqual([])
   })
 
   test('switching the operator moves the value to the other param', () => {
@@ -178,6 +231,22 @@ describe('number range', () => {
     expect(view.changes).toEqual([])
   })
 
+  test('bounds are compared as typed, before rounding to the API unit', async () => {
+    const view = edit('response_time')
+    // 1.4 and 1.3 ms both round to 1; the reversed range must still fail.
+    fireEvent.change(view.getByLabelText(/Minimum response time/), {
+      target: { value: '1.4' },
+    })
+    fireEvent.change(view.getByLabelText(/Maximum response time/), {
+      target: { value: '1.3' },
+    })
+    expect(view.getByRole('alert').textContent).toBe(
+      'The minimum is above the maximum.'
+    )
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(view.changes).toEqual([])
+  })
+
   test('a value in whole seconds opens in seconds', () => {
     const view = edit('response_time', { value: { max: 2000 } })
     expect(
@@ -190,12 +259,14 @@ describe('number range', () => {
 describe('boolean', () => {
   test('offers both sides by their own labels', () => {
     const view = edit('is_bot', { value: true })
+    // Buttons that apply at once, not radios: no arrow-key contract to keep.
+    expect(view.queryByRole('radio')).toBeNull()
     expect(
       view
-        .getByRole('radio', { name: 'Bots only' })
-        .getAttribute('aria-checked')
+        .getByRole('button', { name: 'Bots only' })
+        .getAttribute('aria-pressed')
     ).toBe('true')
-    fireEvent.click(view.getByRole('radio', { name: 'No bots' }))
+    fireEvent.click(view.getByRole('button', { name: 'No bots' }))
     expect(view.changes).toEqual([false])
     expect(view.done()).toBe(1)
   })

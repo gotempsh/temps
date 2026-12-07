@@ -83,6 +83,7 @@ export function NumberEditor({
           }}
           onKeyDown={(event) => {
             if (event.key === 'Enter') {
+              if (event.nativeEvent.isComposing) return
               event.preventDefault()
               if (invalid) return
               commit.flush()

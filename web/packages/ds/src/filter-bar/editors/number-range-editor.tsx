@@ -33,12 +33,16 @@ function display(n: number | undefined, factor: number) {
   return n === undefined ? '' : String(Number((n / factor).toFixed(3)))
 }
 
-/** `undefined` for an empty box, `null` for one that is not a number. */
-function toApiUnit(text: string, factor: number): number | undefined | null {
+/** The typed number: `undefined` for an empty box, `null` for one that is not a number. */
+function typedNumber(text: string): number | undefined | null {
   const trimmed = text.trim()
   if (trimmed === '') return undefined
-  if (!/^\d+(\.\d+)?$/.test(trimmed)) return null
-  const value = Math.round(Number(trimmed) * factor)
+  return /^\d+(\.\d+)?$/.test(trimmed) ? Number(trimmed) : null
+}
+
+/** A typed number in the field's base unit, which the API takes as an integer. */
+function toApiUnit(typed: number, factor: number): number | null {
+  const value = Math.round(typed * factor)
   return Number.isSafeInteger(value) ? value : null
 }
 
@@ -71,12 +75,23 @@ export function NumberRangeEditor({
   )
 
   const resolve = (minRaw: string, maxRaw: string, unitFactor: number) => {
-    const min = toApiUnit(minRaw, unitFactor)
-    const max = toApiUnit(maxRaw, unitFactor)
-    if (min === null || max === null) return { error: 'Enter a number.' }
-    if (min !== undefined && max !== undefined && min > max) {
+    const minTyped = typedNumber(minRaw)
+    const maxTyped = typedNumber(maxRaw)
+    if (minTyped === null || maxTyped === null)
+      return { error: 'Enter a number.' }
+    // Compared as typed: 1.4 and 1.3 both round to 1, which would pass.
+    if (
+      minTyped !== undefined &&
+      maxTyped !== undefined &&
+      minTyped > maxTyped
+    ) {
       return { error: 'The minimum is above the maximum.' }
     }
+    const min =
+      minTyped === undefined ? undefined : toApiUnit(minTyped, unitFactor)
+    const max =
+      maxTyped === undefined ? undefined : toApiUnit(maxTyped, unitFactor)
+    if (min === null || max === null) return { error: 'Enter a number.' }
     const range: RangeValue = {}
     if (min !== undefined) range.min = min
     if (max !== undefined) range.max = max
@@ -94,6 +109,7 @@ export function NumberRangeEditor({
   }
   const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.key === 'Enter') {
+      if (event.nativeEvent.isComposing) return
       event.preventDefault()
       if (result.error) return
       commit.flush()

@@ -187,6 +187,7 @@ function mountFiltered(
   { rows = true }: { rows?: boolean } = {}
 ) {
   const requests: URLSearchParams[] = []
+  const projectSearches: string[] = []
   mockApi({
     'GET /proxy-logs': (request) => {
       requests.push(new URL(request.url).searchParams)
@@ -198,13 +199,19 @@ function mountFiltered(
         total_pages: rows ? 1 : 0,
       })
     },
-    'GET /projects': () =>
-      jsonResponse({
-        projects: [{ id: 42, name: 'web', slug: 'web' }],
+    'GET /projects': (request) => {
+      // The first page holds "web"; "billing" is only found by searching.
+      const search = new URL(request.url).searchParams.get('search')
+      if (search) projectSearches.push(search)
+      return jsonResponse({
+        projects: search
+          ? [{ id: 101, name: 'billing', slug: 'billing' }]
+          : [{ id: 42, name: 'web', slug: 'web' }],
         page: 1,
         per_page: 100,
         total: 1,
-      }),
+      })
+    },
     'GET /projects/42/environments': () =>
       jsonResponse([{ id: 7, name: 'production' }]),
   })
@@ -227,6 +234,7 @@ function mountFiltered(
   return {
     ...view,
     requests,
+    projectSearches,
     location,
     last: () => requests[requests.length - 1],
   }
@@ -338,8 +346,8 @@ test('an API traffic drill-down link shows its filters as chips and keeps its wi
     view.getByRole('group', { name: 'Method filter' }).textContent
   ).toContain('Method: GET')
   expect(
-    view.getByRole('group', { name: 'Path filter' }).textContent
-  ).toContain('Path is /api/users')
+    view.getByRole('group', { name: 'Exact path filter' }).textContent
+  ).toContain('Exact path is /api/users')
   expect(
     view.getByRole('group', { name: 'Exclude Temps monitor filter' })
       .textContent
@@ -378,5 +386,54 @@ test('a parameter the filters do not own survives a filter change', async () => 
   expect(view.location().get('custom')).toBe('keep')
   // The old panel's toggle is gone from the URL at the first write.
   expect(view.location().has('filters')).toBe(false)
+  view.unmount()
+})
+
+test('removing the service from a 30-day window explains the limit instead of sending it', async () => {
+  const view = mountFiltered('/proxy-logs?project_id=42&time_range=30d')
+  await view.findByText('/checkout/1')
+  const sent = view.requests.length
+  fireEvent.click(view.getByRole('button', { name: 'Remove Service filter' }))
+  await view.findByText('Ranges over 7 days need a service')
+  // The range stays as chosen, and no request the server would refuse is sent.
+  expect(view.location().get('time_range')).toBe('30d')
+  expect(view.requests).toHaveLength(sent)
+  fireEvent.click(view.getByRole('button', { name: 'Last 7 days' }))
+  await waitFor(() => expect(view.location().get('time_range')).toBe('7d'))
+  await waitFor(() => expect(view.requests.length).toBe(sent + 1))
+  view.unmount()
+})
+
+test('a link whose window ends before it starts says so and offers the last hour', async () => {
+  const view = mountFiltered(
+    '/proxy-logs?time_range=custom:2026-11-01T10:00:00.000Z/2026-11-01T09:00:00.000Z'
+  )
+  await view.findByText('This time range is not valid')
+  expect(view.requests).toHaveLength(0)
+  fireEvent.click(view.getByRole('button', { name: 'Last hour' }))
+  await view.findByText('/checkout/1')
+  expect(view.location().has('time_range')).toBe(false)
+  view.unmount()
+})
+
+test('the Service editor searches every service, not only the first page', async () => {
+  const view = mountFiltered('/proxy-logs')
+  await view.findByText('/checkout/1')
+  fireEvent.click(view.getByRole('button', { name: 'Filter' }))
+  fireEvent.change(await view.findByPlaceholderText('Filter by…'), {
+    target: { value: 'serv' },
+  })
+  fireEvent.click(await view.findByRole('option', { name: 'Service' }))
+  fireEvent.change(await view.findByPlaceholderText('Search service…'), {
+    target: { value: 'bill' },
+  })
+  await waitFor(() => expect(view.projectSearches).toContain('bill'))
+  fireEvent.click(await view.findByRole('option', { name: /billing/ }))
+  await waitFor(() => expect(view.location().get('project_id')).toBe('101'))
+  await waitFor(() =>
+    expect(
+      view.getByRole('group', { name: 'Service filter' }).textContent
+    ).toContain('Service: billing')
+  )
   view.unmount()
 })

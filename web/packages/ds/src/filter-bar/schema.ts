@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+// A cycle with `codec.ts`, which needs `fieldParams`: both sides only call
+// each other's function declarations, never at import time.
+import { normalizeValue, sameValue } from './codec'
 import type {
   AnyFilterValue,
   FilterField,
@@ -134,7 +137,17 @@ export function defineFilters<
   })
 }
 
+/**
+ * A preset's value is the right shape for its field and survives the codec
+ * unchanged: an enum value outside its options, or a number outside its
+ * bounds, would be dropped on write and the preset would never turn on.
+ */
 function presetValueFits(field: FilterField, value: AnyFilterValue): boolean {
+  if (!presetShapeFits(field, value)) return false
+  return sameValue(normalizeValue(field, value), value)
+}
+
+function presetShapeFits(field: FilterField, value: AnyFilterValue): boolean {
   switch (field.kind) {
     case 'enum':
       return field.multiple ? Array.isArray(value) : typeof value === 'string'

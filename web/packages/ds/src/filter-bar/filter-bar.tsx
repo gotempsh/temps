@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { ChevronLeft, ChevronRight, ListFilter, Search, X } from 'lucide-react'
 import {
   Button,
@@ -19,6 +19,10 @@ import {
 import { cn } from '../lib/cn'
 import { sameValue } from './codec'
 import { FieldEditor } from './editors/field-editor'
+import {
+  PendingEditContext,
+  type PendingEdit,
+} from './editors/use-debounced-commit'
 import { FilterChip } from './filter-chip'
 import { FilterFieldList } from './filter-menu'
 import type {
@@ -133,6 +137,16 @@ export function FilterBar<Fields extends readonly FilterField[]>({
     return () => document.removeEventListener('keydown', onKey)
   }, [hasSearch])
 
+  // The open editor's typed-but-unapplied value. Dismissing the editor applies
+  // it; removing or clearing the filter drops it, so a late write cannot bring
+  // a removed filter back.
+  const pendingEdit = useRef<PendingEdit | null>(null)
+  const registerEdit = useCallback((edit: PendingEdit | null) => {
+    pendingEdit.current = edit
+  }, [])
+  const finishEdit = () => pendingEdit.current?.flush()
+  const dropEdit = () => pendingEdit.current?.cancel()
+
   const openEditor = (id: string) => onOpenField?.(id as Fields[number]['id'])
   const set = (id: string, value: AnyFilterValue | undefined) =>
     state.set(id as Fields[number]['id'], value)
@@ -140,11 +154,13 @@ export function FilterBar<Fields extends readonly FilterField[]>({
   const remove = (id: string) => {
     const index = chips.findIndex(({ field }) => field.id === id)
     focusAfterRemove.current = chips[index + 1]?.field.id ?? ''
+    dropEdit()
     setChipOpen(null)
     set(id, undefined)
   }
   const clearAll = () => {
     focusAfterRemove.current = ''
+    dropEdit()
     state.clear()
   }
 
@@ -169,16 +185,18 @@ export function FilterBar<Fields extends readonly FilterField[]>({
             {field.label}
           </p>
         ) : null}
-        <FieldEditor
-          key={id}
-          field={field}
-          value={values[id] as AnyFilterValue | undefined}
-          onChange={(value) => set(id, value)}
-          onDone={onDone}
-          onBack={onBack}
-          source={optionSources[id]}
-          debounceMs={state.debounceMs}
-        />
+        <PendingEditContext.Provider value={registerEdit}>
+          <FieldEditor
+            key={id}
+            field={field}
+            value={values[id] as AnyFilterValue | undefined}
+            onChange={(value) => set(id, value)}
+            onDone={onDone}
+            onBack={onBack}
+            source={optionSources[id]}
+            debounceMs={state.debounceMs}
+          />
+        </PendingEditContext.Provider>
       </div>
     )
   }
@@ -230,7 +248,9 @@ export function FilterBar<Fields extends readonly FilterField[]>({
         value={state.searchText}
         onChange={(event) => state.setSearchText(event.target.value)}
         onKeyDown={(event) => {
-          if (event.key === 'Enter') state.flushSearch()
+          // Enter that confirms an IME composition is not a submit.
+          if (event.key === 'Enter' && !event.nativeEvent.isComposing)
+            state.flushSearch()
         }}
         className="h-9 ps-8"
       />
@@ -282,7 +302,10 @@ export function FilterBar<Fields extends readonly FilterField[]>({
         {editable && !isMobile ? (
           <Popover
             open={chipOpen === field.id}
-            onOpenChange={(open) => setChipOpen(open ? field.id : null)}
+            onOpenChange={(open) => {
+              if (!open) finishEdit()
+              setChipOpen(open ? field.id : null)
+            }}
           >
             {chip}
             <PopoverContent align="start" className="w-72 p-0">
@@ -374,6 +397,7 @@ export function FilterBar<Fields extends readonly FilterField[]>({
         <Sheet
           open={sheetOpen}
           onOpenChange={(open) => {
+            if (!open) finishEdit()
             setSheetOpen(open)
             if (!open) setSheetField(null)
           }}
@@ -389,7 +413,10 @@ export function FilterBar<Fields extends readonly FilterField[]>({
                   variant="ghost"
                   size="sm"
                   className="-ms-2"
-                  onClick={() => setSheetField(null)}
+                  onClick={() => {
+                    finishEdit()
+                    setSheetField(null)
+                  }}
                 >
                   <ChevronLeft aria-hidden="true" />
                   Back
@@ -472,11 +499,7 @@ export function FilterBar<Fields extends readonly FilterField[]>({
             </div>
             <div className="flex items-center justify-between gap-2 border-t p-3">
               {!sheetField && chips.length > 0 ? (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  onClick={() => state.clear()}
-                >
+                <Button type="button" variant="ghost" onClick={clearAll}>
                   Clear all
                 </Button>
               ) : (
@@ -501,6 +524,7 @@ export function FilterBar<Fields extends readonly FilterField[]>({
           <Popover
             open={addOpen}
             onOpenChange={(open) => {
+              if (!open) finishEdit()
               setAddOpen(open)
               if (!open) setAddField(null)
             }}
@@ -523,6 +547,7 @@ export function FilterBar<Fields extends readonly FilterField[]>({
                 // Escape in an editor goes back to the field list first.
                 if (addField) {
                   event.preventDefault()
+                  finishEdit()
                   setAddField(null)
                 }
               }}

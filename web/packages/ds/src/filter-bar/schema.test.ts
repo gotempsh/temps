@@ -20,6 +20,16 @@ const path: FilterField = {
   operators: { contains: 'path', is: 'path_exact' },
 }
 
+test('a preset value inside the options is accepted', () => {
+  expect(() =>
+    defineFilters({
+      groups: ['Request'],
+      fields: [method],
+      presets: [{ id: 'x', label: 'X', field: 'method', value: 'GET' }],
+    })
+  ).not.toThrow()
+})
+
 test('a valid schema is frozen and indexed by id', () => {
   const schema = defineFilters({ groups: ['Request'], fields: [method, path] })
   expect(Object.isFrozen(schema)).toBe(true)
@@ -63,6 +73,17 @@ test.each([
         groups: ['Request'],
         fields: [method],
         presets: [{ id: 'x', label: 'X', field: 'method', value: true }],
+      }),
+    /cannot take/,
+  ],
+  [
+    // The codec would drop it on write, so the preset could never turn on.
+    'a preset value outside the options of an enum without allowCustom',
+    () =>
+      defineFilters({
+        groups: ['Request'],
+        fields: [method],
+        presets: [{ id: 'x', label: 'X', field: 'method', value: 'TRACE' }],
       }),
     /cannot take/,
   ],

@@ -335,11 +335,15 @@ test('empty filtered results clear every filter but keep the time range and unre
     )
   ).toBeDefined()
   fireEvent.click(view.getByRole('button', { name: 'Clear filters' }))
-  await view.findByText('No visitors yet')
-  // Clearing filters no longer resets the window: the range is not a filter.
+  // Clearing filters does not reset the window: the range is not a filter,
+  // and an empty narrower range is not the same as no visitors at all.
+  await view.findByText('No visitors in the last 7 days')
   expect(view.getByTestId('location').textContent).toBe(
     `${base}?time_range=7d&custom=keep`
   )
+  fireEvent.click(view.getByRole('button', { name: 'Last 30 days' }))
+  await view.findByText('No visitors yet')
+  expect(view.getByTestId('location').textContent).toBe(`${base}?custom=keep`)
   view.dispose()
 })
 

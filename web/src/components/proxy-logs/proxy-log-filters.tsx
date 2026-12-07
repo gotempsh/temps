@@ -5,6 +5,7 @@ import { defineFilters, type FilterOption } from '@temps-sdk/ds'
 import { AlertTriangle, Bot, EyeOff } from 'lucide-react'
 import { AiAgentLogo } from '@/components/ui/ai-agent-logo'
 import { AI_PROVIDERS } from '@/lib/ai-agents'
+import { resolveTimeRange } from '@/lib/time-range-filter'
 
 /** Common status codes, grouped by class, offered under the status code box. */
 export const STATUS_CODE_OPTIONS: readonly FilterOption[] = [
@@ -109,6 +110,9 @@ export const proxyLogFilters = defineFilters({
       label: 'Method',
       group: 'Request',
       kind: 'enum',
+      // A drill-down can carry any method the proxy saw (TRACE, a custom
+      // verb); it must keep its scope rather than be dropped.
+      allowCustom: true,
       options: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS'].map(
         (value) => ({ value })
       ),
@@ -128,8 +132,20 @@ export const proxyLogFilters = defineFilters({
       group: 'Request',
       kind: 'text',
       mono: true,
-      operators: { contains: 'path', is: 'path_exact' },
+      operators: { contains: 'path' },
+      placeholder: '/api',
+    },
+    // Its own field, not an operator of Path: the API applies both together,
+    // and links that carry both must keep both.
+    {
+      id: 'path_exact',
+      label: 'Exact path',
+      group: 'Request',
+      kind: 'text',
+      mono: true,
+      operators: { is: 'path_exact' },
       placeholder: '/api/orders',
+      keywords: ['path', 'url'],
     },
     {
       id: 'status_code',
@@ -412,28 +428,73 @@ export function proxyLogMaxRangeDays(projectScoped: boolean): number {
   return projectScoped ? 30 : 7
 }
 
+const HOUR_MS = 3_600_000
+
+function validDate(value: string | null | undefined): string | undefined {
+  return value && Number.isFinite(Date.parse(value)) ? value : undefined
+}
+
+/** The window a proxy-log URL asks for, and whether it can be queried. */
+export type ProxyLogWindow = {
+  /** For the picker, in the canonical encoding: `1h`, `custom:<from>/<to>`. */
+  range: string
+  start: string
+  /** `null` leaves the end open, so the server reads up to now. */
+  end: string | null
+  /**
+   * Why it cannot be sent: it ends before it starts (`invalid`), or it is
+   * longer than the server allows without a service (`too-long`). The page
+   * shows that and offers a range that works, instead of a silent fallback.
+   */
+  problem?: 'invalid' | 'too-long'
+}
+
 /**
- * The time range for the proxy-log URL, in the canonical `time_range` encoding
- * (`1h`, `custom:<from>/<to>`). Older links carry `time_range=custom` with
- * `start_date`/`end_date`, or the dates alone; both read as a custom window.
+ * Reads the window from the URL. Older links carry `time_range=custom` with
+ * `start_date`/`end_date`, or the dates alone; each bound they carry is kept:
+ * an end alone looks back one hour from it, as the server did, and a start
+ * alone leaves the end open, so a refresh still brings in new requests.
  */
-export function proxyLogTimeRange(
+export function proxyLogWindow(
   params: URLSearchParams,
-  now: number
-): string {
+  now: number,
+  scoped: boolean
+): ProxyLogWindow {
   const range = params.get('time_range')
-  const start = params.get('start_date')
-  const end = params.get('end_date')
-  const legacyCustom = range === 'custom' || (!range && (start || end))
-  if (legacyCustom && start && Number.isFinite(Date.parse(start))) {
-    const to =
-      end && Number.isFinite(Date.parse(end))
-        ? end
-        : new Date(now).toISOString()
-    return `custom:${start}/${to}`
+  const start = validDate(params.get('start_date'))
+  const end = validDate(params.get('end_date'))
+  const legacy = range === 'custom' || (!range && (start || end))
+  let window: ProxyLogWindow
+  if (legacy && (start || end)) {
+    const from =
+      start ?? new Date(Date.parse(end as string) - HOUR_MS).toISOString()
+    window = {
+      range: `custom:${from}/${end ?? new Date(now).toISOString()}`,
+      start: from,
+      end: end ?? null,
+    }
+  } else if (range?.startsWith('custom:')) {
+    const [from = '', to = ''] = range.slice('custom:'.length).split('/')
+    window = { range, start: from, end: to }
+  } else {
+    const preset =
+      !range || range === 'custom' ? DEFAULT_PROXY_LOG_RANGE : range
+    window = {
+      range: preset,
+      start: resolveTimeRange(preset, now).from,
+      end: null,
+    }
   }
-  if (!range || range === 'custom') return DEFAULT_PROXY_LOG_RANGE
-  return range
+  const from = Date.parse(window.start)
+  const to = window.end === null ? now : Date.parse(window.end)
+  if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from) {
+    return { ...window, problem: 'invalid' }
+  }
+  // A minute of slack for a "7d" preset read a moment after it was chosen.
+  if (to - from > proxyLogMaxRangeDays(scoped) * 24 * HOUR_MS + 60_000) {
+    return { ...window, problem: 'too-long' }
+  }
+  return window
 }
 
 /**

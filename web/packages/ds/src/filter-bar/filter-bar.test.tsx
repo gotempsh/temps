@@ -10,7 +10,7 @@ import {
   waitFor,
   within,
 } from '@testing-library/react'
-import { MemoryRouter, useLocation } from 'react-router'
+import { MemoryRouter, useLocation, useNavigate } from 'react-router'
 import { installBrowserWindow } from '../../../../src/test/dom'
 import { FilterBar } from './filter-bar'
 import { exampleFilters as schema } from './test-schema'
@@ -30,6 +30,7 @@ const happyDOM = () =>
 function Bar({ debounceMs = 300 }: { debounceMs?: number }) {
   const state = useFilterState(schema, { dropParams: ['filters'], debounceMs })
   const location = useLocation()
+  const navigate = useNavigate()
   return (
     <>
       <FilterBar
@@ -47,13 +48,20 @@ function Bar({ debounceMs = 300 }: { debounceMs?: number }) {
         timeRange={<span>Last hour</span>}
       />
       <output data-testid="search">{location.search}</output>
+      <button type="button" onClick={() => void navigate(-1)}>
+        History back
+      </button>
     </>
   )
 }
 
-function mount(initial = '/', props: { debounceMs?: number } = {}) {
+function mount(
+  initial: string | string[] = '/',
+  props: { debounceMs?: number } = {}
+) {
+  const entries = Array.isArray(initial) ? initial : [initial]
   const view = render(
-    <MemoryRouter initialEntries={[initial]}>
+    <MemoryRouter initialEntries={entries} initialIndex={entries.length - 1}>
       <Bar {...props} />
     </MemoryRouter>
   )
@@ -264,7 +272,7 @@ test('mobile: "Filters · N" opens the sheet, and add, edit and remove work insi
     // Back on the list: add a field.
     fireEvent.click(await within(sheet).findByRole('option', { name: 'Bots' }))
     fireEvent.click(
-      await within(sheet).findByRole('radio', { name: 'No bots' })
+      await within(sheet).findByRole('button', { name: 'No bots' })
     )
     await waitFor(() => expect(view.search().get('is_bot')).toBe('false'))
     // Remove from its row.
@@ -291,4 +299,72 @@ test('mobile: past three chips the rest fold into "+N more"', () => {
   } finally {
     happyDOM()?.setViewport({ width })
   }
+})
+
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+test('removing a chip while its editor holds a typed value keeps it removed', async () => {
+  const view = mount('/?status_code=200')
+  fireEvent.click(view.getByRole('button', { name: 'Edit Status code filter' }))
+  const box = await view.findByRole('textbox', { name: 'Status code' })
+  fireEvent.change(box, { target: { value: '500' } })
+  fireEvent.click(
+    view.getByRole('button', { name: 'Remove Status code filter' })
+  )
+  await pause(400)
+  expect(view.search().has('status_code')).toBe(false)
+})
+
+test('Clear all drops a value typed in an open editor', async () => {
+  const view = mount('/?status_code=200&method=GET')
+  fireEvent.click(view.getByRole('button', { name: 'Edit Status code filter' }))
+  const box = await view.findByRole('textbox', { name: 'Status code' })
+  fireEvent.change(box, { target: { value: '500' } })
+  fireEvent.click(view.getByRole('button', { name: 'Clear all' }))
+  await pause(400)
+  expect(view.search().toString()).toBe('')
+})
+
+test('dismissing an editor applies what was typed at once', async () => {
+  const view = mount('/?status_code=200')
+  fireEvent.click(view.getByRole('button', { name: 'Edit Status code filter' }))
+  const box = await view.findByRole('textbox', { name: 'Status code' })
+  fireEvent.change(box, { target: { value: '404' } })
+  fireEvent.keyDown(box, { key: 'Escape' })
+  await waitFor(() => expect(view.search().get('status_code')).toBe('404'))
+})
+
+test('a preset chosen while the search waits survives the search write', async () => {
+  const view = mount('/', { debounceMs: 100 })
+  fireEvent.change(view.getByRole('searchbox', { name: 'Search path' }), {
+    target: { value: '/api' },
+  })
+  fireEvent.click(view.getByRole('button', { name: 'Bots' }))
+  await waitFor(() => expect(view.search().get('is_bot')).toBe('true'))
+  await waitFor(() => expect(view.search().get('path')).toBe('/api'))
+  expect(view.search().get('is_bot')).toBe('true')
+})
+
+test('Back while the search waits drops the abandoned text', async () => {
+  const view = mount(['/?method=GET', '/?method=POST'], { debounceMs: 100 })
+  fireEvent.change(view.getByRole('searchbox', { name: 'Search path' }), {
+    target: { value: '/abandoned' },
+  })
+  fireEvent.click(view.getByRole('button', { name: 'History back' }))
+  await waitFor(() => expect(view.search().get('method')).toBe('GET'))
+  await pause(250)
+  expect(view.search().get('method')).toBe('GET')
+  expect(view.search().has('path')).toBe(false)
+})
+
+test('Clear all empties the search box at once, even before its text was written', async () => {
+  const view = mount('/?method=GET&time_range=7d')
+  const box = view.getByRole('searchbox', {
+    name: 'Search path',
+  }) as HTMLInputElement
+  fireEvent.change(box, { target: { value: '/api' } })
+  fireEvent.click(view.getByRole('button', { name: 'Clear all' }))
+  await waitFor(() => expect(box.value).toBe(''))
+  await pause(400)
+  expect(view.search().toString()).toBe('time_range=7d')
 })

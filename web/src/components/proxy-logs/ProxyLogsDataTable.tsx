@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { useQuery } from '@tanstack/react-query'
+import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { format } from 'date-fns'
 import {
   AlertCircle,
+  CalendarClock,
   ArrowDown,
   ArrowUp,
   ChevronDown,
@@ -54,18 +55,19 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { TimeRangeFilter } from '@/components/ui/time-range-filter'
+import { useDebounce } from '@/hooks/useDebounce'
 import { usePageInRange } from '@/hooks/usePageInRange'
 import { useWindowQuery } from '@/hooks/useWindowQuery'
 import { AGENT_TO_PROVIDER } from '@/lib/ai-agents'
 import { httpStatusClass } from '@/lib/http-status-class'
 import { proxyLogDetailUrl } from '@/lib/proxy-log-navigation'
-import { rangePhrase, resolveTimeRange } from '@/lib/time-range-filter'
+import { rangePhrase } from '@/lib/time-range-filter'
 import {
   AI_AGENT_OPTIONS,
   DEFAULT_PROXY_LOG_RANGE,
   proxyLogFilters,
   proxyLogMaxRangeDays,
-  proxyLogTimeRange,
+  proxyLogWindow,
 } from './proxy-log-filters'
 
 interface ProxyLogsDataTableProps {
@@ -144,11 +146,57 @@ function positiveInteger(value: string | undefined, fallback: number): number {
 }
 
 /**
- * The ISO start of a relative window. The clock read lives here, outside the
- * component, so the `useMemo` that calls it stays pure.
+ * The window the URL asks for, read against the clock now. The clock read
+ * lives here, outside the component, so the `useMemo` that calls it stays pure.
  */
-function presetStart(range: string): string {
-  return resolveTimeRange(range, Date.now()).from
+function currentWindow(params: URLSearchParams, scoped: boolean) {
+  return proxyLogWindow(params, Date.now(), scoped)
+}
+
+/**
+ * A window the server would refuse, said in words with a range that works one
+ * click away. The range stays as chosen until then, so nothing changes behind
+ * the user's back (removing the service does not silently shorten it).
+ */
+function WindowProblem({
+  problem,
+  maxDays,
+  onFix,
+}: {
+  problem: 'invalid' | 'too-long'
+  maxDays: number
+  onFix: (range: string) => void
+}) {
+  return problem === 'too-long' ? (
+    <PageState
+      size="compact"
+      variant="empty"
+      icon={CalendarClock}
+      title={`Ranges over ${maxDays} days need a service`}
+      description={`Without a service, proxy logs cover at most ${maxDays} days. Choose a service, or a shorter range.`}
+      action={
+        <Button variant="outline" onClick={() => onFix(`${maxDays}d`)}>
+          Last {maxDays} days
+        </Button>
+      }
+    />
+  ) : (
+    <PageState
+      size="compact"
+      variant="empty"
+      icon={CalendarClock}
+      title="This time range is not valid"
+      description="It ends before it starts, or a date could not be read."
+      action={
+        <Button
+          variant="outline"
+          onClick={() => onFix(DEFAULT_PROXY_LOG_RANGE)}
+        >
+          Last hour
+        </Button>
+      }
+    />
+  )
 }
 
 function formatBytes(bytes: number | null | undefined): string {
@@ -183,7 +231,6 @@ export function ProxyLogsDataTable({
 }: ProxyLogsDataTableProps) {
   const { params, state, patch } = useUrlState()
   const filters = useFilterState(proxyLogFilters, { dropParams: ['filters'] })
-  const [mountedAt] = useState(Date.now)
 
   const page = positiveInteger(state.page, 1)
   const requestedSize = positiveInteger(state.page_size, DEFAULT_PAGE_SIZE)
@@ -192,11 +239,11 @@ export function ProxyLogsDataTable({
     : DEFAULT_PAGE_SIZE
   const sortBy = state.sort_by || 'timestamp'
   const sortOrder: 'asc' | 'desc' = state.sort_order === 'asc' ? 'asc' : 'desc'
-  const timeRange = proxyLogTimeRange(params, mountedAt)
   const projectId =
     filters.values.project_id !== undefined
       ? Number(filters.values.project_id)
       : undefined
+  const scoped = projectId !== undefined
 
   const [visibleColumns, setVisibleColumns] = useState<Set<ColumnKey>>(
     getInitialVisibleColumns
@@ -216,14 +263,18 @@ export function ProxyLogsDataTable({
    * moves when the range changes or the page asks for a refresh. Recomputing
    * `Date.now()` every render would make the query key unstable.
    */
+  const rangeParam = params.get('time_range')
+  const startParam = params.get('start_date')
+  const endParam = params.get('end_date')
   const timeWindow = useMemo(() => {
     void refreshedAt
-    if (timeRange.startsWith('custom:')) {
-      const { from, to } = resolveTimeRange(timeRange)
-      return { start: from, end: to }
-    }
-    return { start: presetStart(timeRange), end: null }
-  }, [timeRange, refreshedAt])
+    const windowParams = new URLSearchParams()
+    if (rangeParam) windowParams.set('time_range', rangeParam)
+    if (startParam) windowParams.set('start_date', startParam)
+    if (endParam) windowParams.set('end_date', endParam)
+    return currentWindow(windowParams, scoped)
+  }, [rangeParam, startParam, endParam, scoped, refreshedAt])
+  const timeRange = timeWindow.range
 
   // The request is built from the parsed filters, never from raw URL
   // parameters, so a chip can never disagree with what was sent.
@@ -235,7 +286,7 @@ export function ProxyLogsDataTable({
       query: {
         ...filterQuery,
         start_date: timeWindow.start,
-        end_date: timeWindow.end,
+        end_date: timeWindow.end ?? undefined,
         page,
         page_size: pageSize,
         sort_by: sortBy,
@@ -243,6 +294,8 @@ export function ProxyLogsDataTable({
       },
     }),
     staleTime: 1000 * 30,
+    // A window the server would refuse is explained on the page instead.
+    enabled: !timeWindow.problem,
   })
   const { data, isLoading, error, isPlaceholderData } = query
   // A moved window can hold fewer pages than the one on screen.
@@ -261,22 +314,56 @@ export function ProxyLogsDataTable({
     ...getProjectsOptions({ query: { page: 1, per_page: 100 } }),
     enabled: projectsWanted || projectId !== undefined,
   })
+  // The list holds the first 100 services; typing searches all of them.
+  const [serviceSearch, setServiceSearch] = useState('')
+  const serviceQuery = useDebounce(serviceSearch, 300)
+  const projectSearch = useQuery({
+    ...getProjectsOptions({
+      query: { page: 1, per_page: 100, search: serviceQuery },
+    }),
+    enabled: serviceQuery !== '',
+    placeholderData: keepPreviousData,
+  })
   const environments = useQuery({
     ...getEnvironmentsOptions({ path: { project_id: projectId ?? 0 } }),
     enabled: projectId !== undefined,
   })
+  // Search results while a search is typed, else the first page; the chosen
+  // service stays listed either way, so its chip keeps its name.
+  const baseProjects = projects.data?.projects ?? []
+  const shownProjects =
+    serviceQuery !== '' && projectSearch.data
+      ? projectSearch.data.projects
+      : baseProjects
+  const chosenProject = [...baseProjects, ...shownProjects].find(
+    (project) => project.id === projectId
+  )
+  const serviceOptions =
+    projects.data || projectSearch.data
+      ? [
+          ...shownProjects,
+          ...(chosenProject && !shownProjects.includes(chosenProject)
+            ? [chosenProject]
+            : []),
+        ].map((project) => ({
+          value: String(project.id),
+          label: project.name,
+          icon: <ServiceIcon service={project} size="xxs" />,
+          keywords: [project.slug],
+        }))
+      : undefined
   const provider = filters.values.ai_provider
   const optionSources: Partial<Record<string, FilterOptionSource>> = {
     project_id: {
-      options: projects.data?.projects.map((project) => ({
-        value: String(project.id),
-        label: project.name,
-        icon: <ServiceIcon service={project} size="xxs" />,
-        keywords: [project.slug],
-      })),
-      isLoading: projects.isLoading,
-      isError: projects.isError,
-      onRetry: () => void projects.refetch(),
+      options: serviceOptions,
+      isLoading:
+        projects.isLoading || (serviceQuery !== '' && projectSearch.isLoading),
+      isError: projects.isError || projectSearch.isError,
+      onRetry: () => {
+        void projects.refetch()
+        if (serviceQuery !== '') void projectSearch.refetch()
+      },
+      onSearch: setServiceSearch,
     },
     environment_id: {
       options: environments.data?.map((environment) => ({
@@ -409,7 +496,9 @@ export function ProxyLogsDataTable({
         noun="requests"
         optionSources={optionSources}
         onOpenField={(id) => {
-          if (id === 'project_id') setProjectsWanted(true)
+          if (id !== 'project_id') return
+          setProjectsWanted(true)
+          setServiceSearch('')
         }}
         disabledFields={{
           environment_id:
@@ -419,7 +508,7 @@ export function ProxyLogsDataTable({
           <TimeRangeFilter
             value={timeRange}
             onChange={changeTimeRange}
-            maxRangeDays={proxyLogMaxRangeDays(projectId !== undefined)}
+            maxRangeDays={proxyLogMaxRangeDays(scoped)}
           />
         }
         trailing={columnsMenu}
@@ -441,7 +530,13 @@ export function ProxyLogsDataTable({
       ) : null}
 
       <div className="rounded-lg border bg-card text-card-foreground">
-        {isLoading ? (
+        {timeWindow.problem ? (
+          <WindowProblem
+            problem={timeWindow.problem}
+            maxDays={proxyLogMaxRangeDays(scoped)}
+            onFix={(range) => changeTimeRange(range)}
+          />
+        ) : isLoading ? (
           <TableSkeleton />
         ) : error && !data ? (
           <PageState

@@ -73,6 +73,8 @@ export function TextEditor({
           }}
           onKeyDown={(event) => {
             if (event.key === 'Enter') {
+              // Enter that confirms an IME composition is not a submit.
+              if (event.nativeEvent.isComposing) return
               event.preventDefault()
               commit.flush()
               onDone()

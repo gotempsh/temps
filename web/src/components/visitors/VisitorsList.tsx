@@ -115,6 +115,9 @@ export function VisitorsList({
   const filters = useFilterState(visitorFilters, { dropParams: ['filters'] })
   const activityOnly = !filters.values.activity
   const hasFilters = filters.activeCount > 0
+  // A range other than the default can hide older visitors: an empty list
+  // then says so, rather than "No visitors yet".
+  const narrowedRange = timeRange !== '30d'
   const { visibleKeys, changeColumns, resetColumns } = useTableColumns({
     options: VISITOR_COLUMNS,
     defaults: DEFAULT_VISITOR_COLUMNS,
@@ -369,16 +372,33 @@ export function VisitorsList({
             size="compact"
             variant="empty"
             icon={Users}
-            title={hasFilters ? 'No matching visitors' : 'No visitors yet'}
+            title={
+              hasFilters
+                ? 'No matching visitors'
+                : narrowedRange
+                  ? `No visitors in ${rangePhrase(timeRange)}`
+                  : 'No visitors yet'
+            }
             description={
               hasFilters
                 ? `Nothing in ${rangePhrase(timeRange)} matches ${filters.summaryWith(optionSources)}.`
-                : 'Visitors with recorded activity will appear here.'
+                : narrowedRange
+                  ? 'Try a longer time range.'
+                  : 'Visitors with recorded activity will appear here.'
             }
             action={
               hasFilters ? (
                 <Button variant="outline" onClick={filters.clear}>
                   Clear filters
+                </Button>
+              ) : narrowedRange ? (
+                <Button
+                  variant="outline"
+                  onClick={() =>
+                    patch({ time_range: undefined, page: undefined })
+                  }
+                >
+                  Last 30 days
                 </Button>
               ) : undefined
             }

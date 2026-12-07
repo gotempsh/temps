@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import {
   filterParams,
   parseFilters,
@@ -12,7 +12,7 @@ import type { GetProxyLogsData } from '@/api/client/types.gen'
 import {
   DEFAULT_PROXY_LOG_RANGE,
   proxyLogFilters,
-  proxyLogTimeRange,
+  proxyLogWindow,
 } from './proxy-log-filters'
 
 type ApiFilterKey = Exclude<
@@ -109,9 +109,9 @@ test('a legacy URL with every old parameter parses into the request the old tabl
     deployment_id: 7,
     method: 'POST',
     host: 'example',
-    // `path` and `path_exact` were two boxes; they are one field now, and
-    // "contains" (the search box) is declared first.
+    // Two boxes then, two fields now: a link carrying both keeps both.
     path: '/api',
+    path_exact: '/api/orders',
     client_ip: '203.0.113.7',
     exclude_synthetic: true,
     status_code: 500,
@@ -163,51 +163,84 @@ test('routing status offers what the proxy writes, and still takes any other val
   // The old list offered values the proxy never writes.
   expect(values).not.toContain('failed')
   expect(values).not.toContain('not_found')
-  expect(
-    parseFilters(
-      proxyLogFilters,
-      new URLSearchParams('routing_status=password_wall')
-    )
-  ).toEqual({ routing_status: 'password_wall' })
+  // A value the list does not offer still reaches the request.
+  expect(values).not.toContain('future_status')
+  const parsed = parseFilters(
+    proxyLogFilters,
+    new URLSearchParams('routing_status=future_status')
+  )
+  expect(toQuery(proxyLogFilters, parsed)).toEqual({
+    routing_status: 'future_status',
+  })
 })
 
-test('the old custom-window encodings read as a custom window', () => {
+test('a method outside the offered list keeps its scope', () => {
+  const parsed = parseFilters(
+    proxyLogFilters,
+    new URLSearchParams('method=TRACE')
+  )
+  expect(toQuery(proxyLogFilters, parsed)).toEqual({ method: 'TRACE' })
+})
+
+describe('proxyLogWindow', () => {
   const now = Date.parse('2026-08-15T12:00:00.000Z')
   const from = '2026-08-14T10:15:00.000Z'
   const to = '2026-08-15T10:15:00.000Z'
-  expect(
-    proxyLogTimeRange(
-      new URLSearchParams({
-        time_range: 'custom',
-        start_date: from,
-        end_date: to,
-      }),
-      now
-    )
-  ).toBe(`custom:${from}/${to}`)
-  expect(
-    proxyLogTimeRange(
-      new URLSearchParams({ start_date: from, end_date: to }),
-      now
-    )
-  ).toBe(`custom:${from}/${to}`)
-  // A start with no end runs to now.
-  expect(
-    proxyLogTimeRange(new URLSearchParams({ start_date: from }), now)
-  ).toBe(`custom:${from}/2026-08-15T12:00:00.000Z`)
-  expect(
-    proxyLogTimeRange(
-      new URLSearchParams({ time_range: `custom:${from}/${to}` }),
-      now
-    )
-  ).toBe(`custom:${from}/${to}`)
-  expect(
-    proxyLogTimeRange(new URLSearchParams({ time_range: '7d' }), now)
-  ).toBe('7d')
-  expect(proxyLogTimeRange(new URLSearchParams(), now)).toBe(
-    DEFAULT_PROXY_LOG_RANGE
-  )
-  expect(
-    proxyLogTimeRange(new URLSearchParams({ time_range: 'custom' }), now)
-  ).toBe(DEFAULT_PROXY_LOG_RANGE)
+  const read = (query: Record<string, string>, scoped = false) =>
+    proxyLogWindow(new URLSearchParams(query), now, scoped)
+
+  test('the old custom encodings send both bounds unchanged', () => {
+    for (const query of <Record<string, string>[]>[
+      { time_range: 'custom', start_date: from, end_date: to },
+      { start_date: from, end_date: to },
+      { time_range: `custom:${from}/${to}` },
+    ]) {
+      expect(read(query)).toEqual({
+        range: `custom:${from}/${to}`,
+        start: from,
+        end: to,
+      })
+    }
+  })
+
+  test('a start alone leaves the end open, so a refresh reads new requests', () => {
+    expect(read({ start_date: from })).toEqual({
+      range: `custom:${from}/2026-08-15T12:00:00.000Z`,
+      start: from,
+      end: null,
+    })
+  })
+
+  test('an end alone looks back one hour from it, as the server did', () => {
+    expect(read({ time_range: 'custom', end_date: to })).toEqual({
+      range: `custom:2026-08-15T09:15:00.000Z/${to}`,
+      start: '2026-08-15T09:15:00.000Z',
+      end: to,
+    })
+  })
+
+  test('a preset reads back from now with an open end', () => {
+    expect(read({ time_range: '6h' })).toEqual({
+      range: '6h',
+      start: '2026-08-15T06:00:00.000Z',
+      end: null,
+    })
+    expect(read({}).range).toBe(DEFAULT_PROXY_LOG_RANGE)
+  })
+
+  test('a window that ends before it starts is reported, not replaced', () => {
+    expect(read({ time_range: `custom:${to}/${from}` }).problem).toBe('invalid')
+    expect(read({ time_range: 'custom:soon/later' }).problem).toBe('invalid')
+  })
+
+  test('over seven days needs a service; with one, up to thirty', () => {
+    expect(read({ time_range: '7d' }).problem).toBeUndefined()
+    expect(read({ time_range: '30d' }).problem).toBe('too-long')
+    expect(read({ time_range: '30d' }, true).problem).toBeUndefined()
+    const fourteen = '2026-08-01T12:00:00.000Z'
+    expect(
+      read({ time_range: `custom:${fourteen}/2026-08-15T12:00:00.000Z` })
+        .problem
+    ).toBe('too-long')
+  })
 })

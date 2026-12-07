@@ -6,7 +6,11 @@ import { cn } from '../../lib/cn'
 import type { BooleanField } from '../types'
 import { RemoveFilterRow, type EditorProps } from './shared'
 
-/** The two sides of a yes/no field, each by its own label; applies on click. */
+/**
+ * The two sides of a yes/no field, each by its own label. Each is an action
+ * that applies at once and closes, so they are buttons (`aria-pressed` marks
+ * the current side), not a radio group that would need arrow-key focus.
+ */
 export function BooleanEditor({
   field,
   value,
@@ -19,15 +23,14 @@ export function BooleanEditor({
   ]
   return (
     <div>
-      <div role="radiogroup" aria-label={field.label} className="p-1">
+      <div role="group" aria-label={field.label} className="p-1">
         {sides.map((side) => {
           const checked = value === side.value
           return (
             <button
               key={String(side.value)}
               type="button"
-              role="radio"
-              aria-checked={checked}
+              aria-pressed={checked}
               className="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-sm hover:bg-accent focus-visible:bg-accent focus-visible:outline-none"
               onClick={() => {
                 onChange(side.value)

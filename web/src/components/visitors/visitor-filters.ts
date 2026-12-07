@@ -122,6 +122,7 @@ export function visitorQuery(values: VisitorFilterValues): VisitorQuery {
     filter_city: values.filter_city,
     filter_channel: values.filter_channel,
     filter_referrer: values.filter_referrer,
-    filter_user_id: values.filter_user_id?.value.trim(),
+    // Sent as typed: identities are matched exactly, spaces included.
+    filter_user_id: values.filter_user_id?.value,
   }
 }

@@ -62,3 +62,11 @@ test('the schema owns the parameters the old list read, and nothing else', () =>
     ].sort()
   )
 })
+
+test('a user id is sent exactly as typed, spaces included', () => {
+  const values = parseFilters(
+    visitorFilters,
+    new URLSearchParams({ filter_user_id: ' user-1 ' })
+  )
+  expect(visitorQuery(values).filter_user_id).toBe(' user-1 ')
+})

@@ -1,12 +1,31 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { useCallback, useEffect, useRef } from 'react'
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+} from 'react'
+
+/** What an open editor has typed but not applied yet. */
+export type PendingEdit = { flush: () => void; cancel: () => void }
 
 /**
- * Typed values apply after a pause, on Enter and when the editor closes.
- * `schedule` restarts the pause; `flush` applies what is pending now. Anything
- * still pending when the editor unmounts (the popover closed) is applied.
+ * Where an editor registers its pending value, so the bar decides what happens
+ * to it: applied when the editor is dismissed (closed, Back, Done), dropped
+ * when its filter is removed or cleared. `null` unregisters.
+ */
+export const PendingEditContext = createContext<
+  ((edit: PendingEdit | null) => void) | null
+>(null)
+
+/**
+ * Typed values apply after a pause, or on Enter. `schedule` restarts the pause,
+ * `flush` applies what is pending now and `cancel` drops it. Unmounting alone
+ * never applies anything: the page may be going away (Back), and a write then
+ * would land on the page the user is leaving. The bar flushes on dismissal.
  */
 export function useDebouncedCommit<T>(
   apply: (value: T) => void,
@@ -36,6 +55,16 @@ export function useDebouncedCommit<T>(
     clearTimeout(timer.current)
     pending.current = null
   }, [])
-  useEffect(() => flush, [flush])
+
+  const register = useContext(PendingEditContext)
+  useEffect(() => {
+    const edit = { flush, cancel }
+    register?.(edit)
+    return () => {
+      cancel()
+      register?.(null)
+    }
+  }, [register, flush, cancel])
+
   return { schedule, flush, cancel }
 }

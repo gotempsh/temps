@@ -29,6 +29,39 @@ function groupOptions(options: readonly FilterOption[]) {
   return groups
 }
 
+function OptionsError({
+  noun,
+  onRetry,
+  compact = false,
+}: {
+  noun: string
+  onRetry?: () => void
+  compact?: boolean
+}) {
+  return (
+    <div
+      role="alert"
+      className={cn(
+        'text-sm',
+        compact
+          ? 'flex items-center justify-between gap-2 border-b px-3 py-2'
+          : 'space-y-2 p-3'
+      )}
+    >
+      <p>
+        {compact
+          ? `Could not refresh ${noun} options.`
+          : `Could not load ${noun} options.`}
+      </p>
+      {onRetry ? (
+        <Button type="button" variant="outline" size="sm" onClick={onRetry}>
+          Retry
+        </Button>
+      ) : null}
+    </div>
+  )
+}
+
 /**
  * A searchable list of a field's values, with an icon and a count per value
  * when the page has them. One value applies on click and closes; `multiple`
@@ -134,7 +167,10 @@ export function EnumEditor({
           autoFocus
           placeholder={`Search ${noun}…`}
           value={query}
-          onValueChange={setQuery}
+          onValueChange={(next) => {
+            setQuery(next)
+            source?.onSearch?.(next.trim())
+          }}
           onKeyDown={(event) => {
             if (event.key === 'Backspace' && query === '' && onBack) {
               event.preventDefault()
@@ -143,29 +179,21 @@ export function EnumEditor({
           }}
         />
         <CommandList className="max-h-72">
-          {source?.isLoading ? (
+          {source?.isLoading && options.length === 0 ? (
             <div aria-busy="true" className="space-y-1 p-2">
               <span className="sr-only">Loading {noun} options</span>
               {[0, 1, 2, 3].map((index) => (
                 <Skeleton key={index} className="h-7 w-full" />
               ))}
             </div>
-          ) : source?.isError ? (
-            <div role="alert" className="space-y-2 p-3 text-sm">
-              <p>Could not load {noun} options.</p>
-              {source.onRetry ? (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={source.onRetry}
-                >
-                  Retry
-                </Button>
-              ) : null}
-            </div>
+          ) : source?.isError && options.length === 0 ? (
+            <OptionsError noun={noun} onRetry={source.onRetry} />
           ) : (
             <>
+              {/* A refresh that failed keeps the options it had usable. */}
+              {source?.isError ? (
+                <OptionsError noun={noun} onRetry={source.onRetry} compact />
+              ) : null}
               <CommandEmpty>
                 {options.length === 0 && !field.allowCustom
                   ? 'No values in this range.'
