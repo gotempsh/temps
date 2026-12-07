@@ -366,7 +366,11 @@ export function EntityTree() {
   })
   const stateOf = (service: ServiceNode) => {
     const reported = health.data?.projects[String(service.id)]
-    return serviceState(reported?.status, reported?.runtime_status)
+    return serviceState(
+      reported?.status,
+      reported?.runtime_status,
+      reported?.reachable
+    )
   }
   const nodeState = (node: ProjectNode) =>
     node.kind === 'project'
@@ -375,8 +379,9 @@ export function EntityTree() {
   const projects = pickProjects(nodes, PROJECT_ROWS, {
     isCurrent: (node) => node === current,
     inTrouble: (node) => {
-      const tone = nodeState(node)?.tone
-      return tone === 'bad' || tone === 'warn'
+      const state = nodeState(node)
+      // A route that broke is trouble too, under a service that is up.
+      return state?.tone === 'bad' || state?.tone === 'warn' || !!state?.reach
     },
     recent,
   })

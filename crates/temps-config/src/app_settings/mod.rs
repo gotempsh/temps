@@ -11,6 +11,7 @@ use temps_core::{
 use utoipa::ToSchema;
 
 mod env_migration;
+mod on_demand_zone;
 mod otel_backup;
 #[cfg(test)]
 mod tests;
@@ -21,6 +22,7 @@ pub use env_migration::{
     EnvMigrationLedger, EnvSecret, EnvSettingMigratedAudit, EnvSettingMigration,
     ENV_MIGRATION_LEDGER_KEY,
 };
+pub use on_demand_zone::{zone_admits, OnDemandZoneUnavailable};
 pub use otel_backup::{
     BackupExecutorSettings, OtelIngestSettings, OtelIngestSettingsError, OtelS3ArchiveSettings,
     OtelS3Credentials, DEFAULT_BACKUP_EXECUTOR_MAX_CONCURRENT, DEFAULT_OTEL_RATE_LIMIT_REQUESTS,
@@ -1436,7 +1438,28 @@ pub struct AgentSandboxSettings {
     #[serde(default)]
     #[schema(example = 10, minimum = 1)]
     pub max_sandboxes_per_user: Option<u32>,
+    /// Days an *ephemeral* sandbox may stay stopped before Temps destroys it,
+    /// counted from when it stopped (idle expiry, or a pause through
+    /// `POST /v1/sandboxes/{id}/pause`; `POST /v1/sandboxes/{id}/stop`
+    /// destroys a sandbox at once). A sandbox paused before its idle deadline
+    /// is also kept until that deadline is this many days old, so it can stay
+    /// stopped longer than the period. An ephemeral sandbox cannot be used
+    /// while stopped, only resumed, so one left stopped keeps its container,
+    /// volumes and work directory for nothing. Workspace sandboxes, AI
+    /// application workspaces and agent-run sandboxes are never destroyed by
+    /// this. Omitted from a settings save, the stored value is kept; `null`
+    /// means the default of 7 days; `0` keeps stopped sandboxes forever.
+    #[serde(default)]
+    #[schema(example = 7, minimum = 0, maximum = 3650)]
+    pub stopped_sandbox_retention_days: Option<u32>,
 }
+
+/// How long a stopped ephemeral sandbox is kept when
+/// `agent_sandbox.stopped_sandbox_retention_days` is not set.
+pub const DEFAULT_STOPPED_SANDBOX_RETENTION_DAYS: u32 = 7;
+
+/// Highest `agent_sandbox.stopped_sandbox_retention_days` a save accepts.
+pub const MAX_STOPPED_SANDBOX_RETENTION_DAYS: u32 = 3650;
 
 /// Global AI configuration settings. Controls the default config repo
 /// containing `.claude/` directory (skills, MCP servers, plugins) that
@@ -1497,11 +1520,22 @@ impl Default for AgentSandboxSettings {
             max_memory_limit_mb: None,
             max_pids_limit: None,
             max_sandboxes_per_user: None,
+            stopped_sandbox_retention_days: None,
         }
     }
 }
 
 impl AgentSandboxSettings {
+    /// How long a stopped ephemeral sandbox is kept before it is destroyed;
+    /// `None` when stopped sandboxes are kept forever (`0` days).
+    pub fn stopped_sandbox_retention(&self) -> Option<chrono::Duration> {
+        let days = self
+            .stopped_sandbox_retention_days
+            .unwrap_or(DEFAULT_STOPPED_SANDBOX_RETENTION_DAYS)
+            .min(MAX_STOPPED_SANDBOX_RETENTION_DAYS);
+        (days > 0).then(|| chrono::Duration::days(i64::from(days)))
+    }
+
     /// Returns the per-provider config, falling back to the deprecated flat
     /// `auth_type` / `api_key_encrypted` fields when the provider entry is
     /// missing. New code reads through this helper so legacy settings rows

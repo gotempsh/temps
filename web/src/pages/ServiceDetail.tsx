@@ -8,10 +8,17 @@ import {
 import { linkedResourceCopy } from '@/lib/service-link-copy'
 import {
   clusterDownMembers,
+  canOfferPromote,
+  clusterHasNoWritablePrimary,
   describeClusterMember,
+  memberRemovalBreaksQuorum,
 } from '@/lib/cluster-member-status'
+import { serviceRefreshQueryKeys } from '@/lib/service-refresh-keys'
+import { serviceDeletionPlan } from '@/lib/lost-service-deletion'
+import { ROUTE_FAILURE_IGNORE_REFUSAL } from '@/lib/route-query-failures'
 import { formatParameterValue } from '@/components/storage/edit-service-payload'
 import {
+  adminListNodesOptions,
   deleteServiceMutation,
   getClusterHealthOptions,
   getClusterHealthQueryKey,
@@ -19,11 +26,9 @@ import {
   getRestoredDatabasesQueryKey,
   getServiceOptions,
   getServiceClusterDnsQueryKey,
-  getServiceQueryKey,
   getServicePreviewEnvironmentVariablesMaskedOptions,
   linkServiceToProjectMutation,
   listServiceProjectsOptions,
-  listServiceProjectsQueryKey,
   startServiceMutation,
   stopServiceMutation,
 } from '@/api/client/@tanstack/react-query.gen'
@@ -294,6 +299,17 @@ export function ServiceDetail() {
   // health panel below, so it is fetched once.
   const isPostgresCluster =
     isPostgres && service?.service?.topology === 'cluster'
+  // Whether a member's node is lost decides how many data members its
+  // removal must leave, as on the server. Without access to the node list
+  // (it needs SettingsRead) the member's own `unreachable` mark stands in,
+  // so a refusal is expected and not reported as a page failure.
+  const { data: nodeList } = useQuery({
+    ...adminListNodesOptions(),
+    enabled: !!id && isPostgresCluster,
+    retry: false,
+    refetchInterval: 15000,
+    meta: { routeFailure: ROUTE_FAILURE_IGNORE_REFUSAL },
+  })
   const clusterHealthQuery = useQuery({
     ...getClusterHealthOptions({ path: { id: parseInt(id!) } }),
     enabled: !!id && isPostgresCluster,
@@ -683,8 +699,12 @@ export function ServiceDetail() {
     )
   }
 
+  const deletionPlan = serviceDeletionPlan(service?.service.status ?? '')
   const handleDelete = () => {
-    deleteService.mutate({ path: { id: parseInt(id!) } })
+    deleteService.mutate({
+      path: { id: parseInt(id!) },
+      ...(deletionPlan.unlink ? { query: { unlink: true } } : {}),
+    })
   }
 
   if (isLoading) {
@@ -751,6 +771,8 @@ export function ServiceDetail() {
     starting: { tone: 'running', label: 'Starting' },
     restarting: { tone: 'running', label: 'Restarting' },
     failed: { tone: 'error', label: 'Failed' },
+    // Its node stopped sending heartbeats and was failed over.
+    unavailable: { tone: 'error', label: 'Node lost' },
   }
   // A running cluster with a member whose container is not running is not
   // "Running": that is how a cluster without its monitor looked healthy.
@@ -761,12 +783,20 @@ export function ServiceDetail() {
           service.service.members ?? []
         )
       : undefined
-  const verdict = downMembers
-    ? { tone: 'warn' as StatusTone, label: 'Degraded' }
-    : (SERVICE_STATUS_VERDICT[service.service.status] ?? {
-        tone: 'idle' as StatusTone,
-        label: service.service.status,
-      })
+  // A running cluster with no member that can take a write is an outage
+  // for every linked app, whatever its own status says (F-ui-4).
+  const noWritablePrimary =
+    service.service.topology === 'cluster' &&
+    service.service.status === 'running' &&
+    clusterHasNoWritablePrimary(clusterHealth, service.service.members ?? [])
+  const verdict = noWritablePrimary
+    ? { tone: 'error' as StatusTone, label: 'No writable primary' }
+    : downMembers
+      ? { tone: 'warn' as StatusTone, label: 'Degraded' }
+      : (SERVICE_STATUS_VERDICT[service.service.status] ?? {
+          tone: 'idle' as StatusTone,
+          label: service.service.status,
+        })
 
   const s3Engine = s3EngineLabel(
     service.service.service_type,
@@ -826,16 +856,11 @@ export function ServiceDetail() {
         actions={
           <>
             <RefreshButton
-              queryKeys={[
-                getServiceQueryKey({ path: { id: service.service.id } }),
-                listServiceProjectsQueryKey({
-                  path: { id: service.service.id },
-                }),
-                ['pg-upgrades', id],
-                externalServiceBackupsQueryKey(service.service.id),
-                // The header badge and the health strip.
-                ['service-health', service.service.id],
-              ]}
+              queryKeys={serviceRefreshQueryKeys(
+                service.service.id,
+                id,
+                externalServiceBackupsQueryKey(service.service.id)
+              )}
             />
             {/*
               Linked projects: collapsed into a header chip so the body of the
@@ -1173,6 +1198,20 @@ export function ServiceDetail() {
               />
             )}
 
+            {service.service.status === 'unavailable' && (
+              <Callout
+                tone="error"
+                title="The node this service runs on is lost"
+              >
+                {service.service.error_message ??
+                  `Node ${service.service.node_id ?? ''} is offline and was failed over.`}{' '}
+                Deploys of linked projects fail until it is back. If it is gone
+                for good, restore a backup onto another node, delete this
+                service (deleting it also unlinks it from its projects), then
+                link the projects to the restored service.
+              </Callout>
+            )}
+
             {downMembers && (
               <Callout tone="warning" title="Cluster member not running">
                 {downMembers.join(', ')}{' '}
@@ -1280,13 +1319,15 @@ export function ServiceDetail() {
                         // The backend rejects removal of monitor + current
                         // primary + members below quorum; mirror those rules
                         // here so the UI doesn't show a button that will
-                        // 400. Quorum check uses the wire-side member list:
-                        // 2 data members minimum to keep HA.
-                        const dataMembers = (
-                          service.service.members ?? []
-                        ).filter((m) => m.role !== 'monitor')
-                        const wouldBreakQuorum =
-                          member.role !== 'monitor' && dataMembers.length <= 2
+                        // 400. A member whose node is lost protects nothing,
+                        // so once the monitor confirms another member as
+                        // the primary, it only needs one data member left.
+                        const wouldBreakQuorum = memberRemovalBreaksQuorum(
+                          member,
+                          service.service.members ?? [],
+                          nodeList?.nodes,
+                          clusterHealth
+                        )
                         // "Is this currently the primary?" is a runtime
                         // question — read live_state, not the stored role
                         // (which is now `replica` for every data node).
@@ -1294,7 +1335,6 @@ export function ServiceDetail() {
                           member,
                           clusterHealth
                         )
-                        const isLivePrimary = presentation.isPrimary
                         // Remove: only a member a current answer says is
                         // not the primary; an unknown role keeps it.
                         const removable =
@@ -1303,14 +1343,13 @@ export function ServiceDetail() {
                           !wouldBreakQuorum &&
                           service.service.status === 'running'
                         // Promote: a running data member the monitor
-                        // confirms is registered, and not already the
-                        // primary. Backend re-validates.
-                        const promotable =
-                          member.role !== 'monitor' &&
-                          !isLivePrimary &&
-                          presentation.registered === true &&
-                          member.status === 'running' &&
-                          service.service.status === 'running'
+                        // confirms is registered and not the primary.
+                        // Backend re-validates.
+                        const promotable = canOfferPromote(
+                          member,
+                          presentation,
+                          service.service.status
+                        )
                         return (
                           <div
                             key={member.id}
@@ -2055,7 +2094,7 @@ export function ServiceDetail() {
         resourceType="service"
         resourceName={service.service.name}
         requireTypedName
-        consequences="All data associated with this service will be permanently removed."
+        consequences={deletionPlan.consequences}
         isPending={deleteService.isPending}
         onConfirm={handleDelete}
       />

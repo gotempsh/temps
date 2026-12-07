@@ -144,6 +144,14 @@ export const SANDBOX_API_LIMIT_FIELDS = [
     integer: true,
     empty: 'No cap',
   },
+  {
+    key: 'stopped_sandbox_retention_days',
+    label: 'Destroy stopped sandboxes after (days)',
+    min: 0,
+    max: 3650,
+    integer: true,
+    empty: 'Default (7 days)',
+  },
 ] as const
 
 export type SandboxApiLimitKey =

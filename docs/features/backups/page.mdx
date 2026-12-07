@@ -66,7 +66,7 @@ Both commands start the backup in the background and print its ID. If `backups s
 
 Each managed service is backed up with its engine's own tooling:
 
-- **PostgreSQL** - WAL-G or `pg_dump` backups, with point-in-time recovery where WAL archiving is enabled
+- **PostgreSQL** - WAL-G or `pg_dump` backups, with point-in-time recovery where WAL archiving is enabled. An HA cluster's backups carry their own WAL and restore to the end of a backup: clusters do not archive WAL continuously, so they have no point-in-time recovery, and re-pointing their archive source answers `409` (`CONTINUOUS_ARCHIVE_UNSUPPORTED`)
 - **MariaDB** - Physical backups when the point-in-time tools are available, database dumps otherwise
 - **Redis** - RDB snapshots
 - **MongoDB** - Archive dumps
@@ -117,6 +117,10 @@ Without `--yes` and all of the flags above, `schedules create` asks for the miss
 
 **Frequency:**
 - Any cron expression whose runs are **at least one hour apart**. A more frequent schedule is rejected with `Backup schedule must be at least 1 hour apart`.
+- The expression has six fields with **seconds first** (`second minute hour day-of-month month day-of-week`; `0 0 2 * * *` is 02:00 UTC daily). An optional seventh field limits it to given years (`0 0 2 * * * 2027` runs only in 2027). A standard five-field expression (`0 2 * * *`) is rejected with what to send instead.
+- On a standalone managed PostgreSQL backed up with WAL-G (its image includes `wal-g`) whose WAL archiving is off, the first scheduled backup turns archiving on. That recreates the database container, a short restart that a schedule does not ask you to confirm (a manual backup does). From then on its changes are archived, but a point in time becomes recoverable only once the WAL that follows it has been archived: right after the first backup, the recovery window can still be unknown, and a time after that backup is reachable only once a later WAL segment has been archived (PostgreSQL archives a segment when it fills or at `archive_timeout`). To control when the restart happens, run one manual backup first.
+- A PostgreSQL service whose image has no `wal-g` is backed up with `pg_dumpall`, a logical dump of every database and role on that server: a schedule never restarts it or turns archiving on, and its backups restore to the time each one was taken, not to any point in between.
+- A schedule never turns archiving on for an HA PostgreSQL cluster: a cluster has base backups only and no point-in-time recovery.
 
 **Targets:**
 - A schedule created from the CLI backs up every managed service on the host, including services created later, plus Temps' own database. To back up only selected databases, create the schedule from the database's **Backups** card in the console.
@@ -253,6 +257,8 @@ temps services restore-cancel --id <run-id>
 ```
 
 `services restore` waits and prints each phase until the run finishes; pass `--no-wait` to return immediately. Restoring a backup that came from a *different* service in place also needs `--confirm-cross-service`.
+
+An HA PostgreSQL cluster's backup restored into a new service becomes a standalone PostgreSQL. Before its first start, the restore turns off what only a cluster member had: pg_auto_failover's configuration includes (the member's TLS certificate, port, synchronous standbys and upstream), a standby's `standby.signal`, the members' replication slots and their `pg_hba.conf` rules. The new service serves TLS only if you turn TLS on for it. If the restored database still cannot start, the restore fails with the container's state and its last log lines, rather than a network error.
 
 To restore a whole Temps instance (its own database) onto a new host, use the server binary instead; see [Restore a Temps instance from S3](/docs/restore-instance-from-s3).
 

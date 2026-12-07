@@ -614,6 +614,7 @@ mod environment_link_tests {
             ),
             no_address_reason: no_address.map(str::to_string),
             warning: None,
+            reach: None,
         }
     }
 

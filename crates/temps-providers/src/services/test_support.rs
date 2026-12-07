@@ -28,6 +28,7 @@ pub(super) fn st(pairs: &[(&str, &str)]) -> Vec<ClusterNodeState> {
             name: n.to_string(),
             state: s.to_string(),
             health: 1,
+            seconds_since_report: 0,
         })
         .collect()
 }
@@ -73,6 +74,7 @@ pub(super) fn cluster_member_health(nodename: &str, reported_state: &str) -> Clu
 pub(super) fn health_report(members: Vec<ClusterMemberHealth>) -> ClusterHealthReport {
     ClusterHealthReport {
         configured_standbys: 0,
+        down_members: Vec::new(),
         checked_at: chrono::Utc::now(),
         monitor_response_ms: 5,
         monitor_error: None,

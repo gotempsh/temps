@@ -104,6 +104,7 @@ pub fn start(config: &AgentConfig, docker: Arc<bollard::Docker>, slot: NodeEndpo
         temps_core::NETWORK_NAME.clone(),
         slot,
         receiver,
+        temps_network::resolver_access::ResolverAccessOwner::NodeEndpoints,
     );
 }
 

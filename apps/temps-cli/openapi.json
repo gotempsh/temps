@@ -2954,6 +2954,18 @@
               "string",
               "null"
             ]
+          },
+          "stopped_sandbox_retention_days": {
+            "default": null,
+            "description": "Days an *ephemeral* sandbox may stay stopped before Temps destroys it,\ncounted from when it stopped (idle expiry, or a pause through\n`POST /v1/sandboxes/{id}/pause`; `POST /v1/sandboxes/{id}/stop`\ndestroys a sandbox at once). A sandbox paused before its idle deadline\nis also kept until that deadline is this many days old, so it can stay\nstopped longer than the period. An ephemeral sandbox cannot be used\nwhile stopped, only resumed, so one left stopped keeps its container,\nvolumes and work directory for nothing. Workspace sandboxes, AI\napplication workspaces and agent-run sandboxes are never destroyed by\nthis. Omitted from a settings save, the stored value is kept; `null`\nmeans the default of 7 days; `0` keeps stopped sandboxes forever.",
+            "example": 7,
+            "format": "int32",
+            "maximum": 3650,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -3038,6 +3050,16 @@
           },
           "sandbox_backend": {
             "type": "string"
+          },
+          "stopped_sandbox_retention_days": {
+            "description": "Days a stopped ephemeral sandbox is kept before it is destroyed;\n`null` = the default (7), `0` = keep stopped sandboxes forever.\nWorkspace sandboxes are never destroyed by this.",
+            "format": "int32",
+            "maximum": 3650,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
@@ -5614,7 +5636,8 @@
               "network_mode": "full",
               "providers": {},
               "runtime": "node",
-              "sandbox_backend": null
+              "sandbox_backend": null,
+              "stopped_sandbox_retention_days": null
             }
           },
           "ai_chat_limits": {
@@ -21450,7 +21473,7 @@
             "type": "string"
           },
           "endpoint": {
-            "description": "Optional endpoint for S3-compatible services like MinIO or RustFS,\nwith or without a scheme. Stored with an explicit scheme: without\none, `use_tls` decides it (plain `http://` when that is unset too).\nWith `backing_service_id` and no endpoint, the address the control\nplane reaches the managed service at is used; backups that run in a\ncontainer on another host reach it by its internal name instead.",
+            "description": "Optional endpoint for S3-compatible services like MinIO or RustFS,\nwith or without a scheme. Stored with an explicit scheme: without\none, `use_tls` decides it (plain `http://` when that is unset too).\nWith `backing_service_id` and no endpoint, the address the control\nplane reaches the managed service at is used; backups that run in a\ncontainer reach it by its internal name instead, unless both run on the control plane.",
             "example": "http://minio.example.com:9000",
             "type": [
               "string",
@@ -37092,7 +37115,8 @@
         "enum": [
           "plain_http_served",
           "plain_http_not_chosen",
-          "plain_http_allowed"
+          "plain_http_allowed",
+          "certificate_expiring"
         ],
         "type": "string"
       },
@@ -63415,6 +63439,17 @@
             "format": "int32",
             "type": "integer"
           },
+          "reachable": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReachSummary",
+                "description": "Whether visitors can get to the environment, which `status` does not\nsay. `status` rolls up the project's uptime monitors: a monitor Temps\nmanages asks this server's own proxy whether the app answers (an app\non a worker is asked at its address instead, when that address is\npublic or not settled yet), and a monitor created by hand asks the\naddress it was given. An app can be up and not reachable (DNS, a\ntunnel, a certificate). For an address whose TLS ends at this\nserver, a missing or expired certificate is not reachable, and one\nthat is being issued is still being checked (`unknown` when it is\nthe only address). `None` when there is nothing to say: reachability\nhas not judged the environment recently, the environment has no\naddress to judge, or the project has no active monitor."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "runtime_reason": {
             "description": "Short, credential-free explanation of the worker observation.",
             "type": [
@@ -67406,6 +67441,53 @@
           "reachable",
           "not_reachable",
           "checking",
+          "unknown"
+        ],
+        "type": "string"
+      },
+      "ReachSummary": {
+        "description": "\"Can a visitor get to it?\", beside \"does the app answer?\" (the uptime\nmonitor). Counted over the addresses visitors could use: an address that\nonly opens on this computer is left out once the environment has another.",
+        "properties": {
+          "reachable": {
+            "description": "How many of `total` are reachable.",
+            "example": 1,
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "description": "What reachability said about one address: the first that is not\nreachable when there is one, otherwise the first Temps is still\nchecking or cannot tell about, and for `local_only` the first address\nof the environment. `None` when every address is reachable. A\ncertificate is part of it: for an address this server serves over\nHTTPS itself, one that is missing or expired is the reason.",
+            "example": "No DNS record for myapp.example.com exists yet.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/ReachSummaryState"
+          },
+          "total": {
+            "description": "How many addresses were counted.",
+            "example": 2,
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "state",
+          "reachable",
+          "total"
+        ],
+        "type": "object"
+      },
+      "ReachSummaryState": {
+        "description": "Whether visitors can get to an environment, over all its addresses.",
+        "enum": [
+          "reachable",
+          "partly_reachable",
+          "not_reachable",
+          "local_only",
           "unknown"
         ],
         "type": "string"
@@ -72765,7 +72847,7 @@
             "type": "boolean"
           },
           "service_endpoint": {
-            "description": "With `service_id`: the endpoint that service's backups use, which is\nthe managed store's internal name when it runs on another host.",
+            "description": "With `service_id`: the endpoint that service's backups use, which is\nthe managed store's internal name unless both run on the control plane.",
             "type": [
               "string",
               "null"
@@ -73214,7 +73296,7 @@
             "description": "Optional structured context (shape depends on `event_type`)."
           },
           "event_type": {
-            "description": "Machine-readable operation (`created`, `stopped`, `resumed`,\n`restarted`, `timeout_extended`, `resized`, `preview_password_set`,\n`preview_password_cleared`, `preview_share_link_created`, `source_seeded`,\n`destroyed`).",
+            "description": "Machine-readable operation (`created`, `stopped`, `resumed`,\n`restarted`, `timeout_extended`, `resized`, `preview_password_set`,\n`preview_password_cleared`, `preview_share_link_created`, `source_seeded`,\n`destroyed`, `destroyed_by_retention`). `destroyed_by_retention` is the\nstopped-sandbox retention pass, not a user; its detail carries\n`stopped_at` and `idle_deadline`.",
             "type": "string"
           }
         },
@@ -73450,6 +73532,14 @@
             "description": "Creation time as Unix epoch milliseconds.",
             "format": "int64",
             "type": "integer"
+          },
+          "retention_destroys_at": {
+            "description": "When this sandbox becomes eligible to be destroyed, with its files,\nbecause it has stayed stopped for the stopped-sandbox retention\nperiod (`agent_sandbox.stopped_sandbox_retention_days`) and was not\nresumed (temps-native, ISO 8601). It is destroyed on a retention pass\nafter that time: passes run every 15 minutes and take at most 25\nsandboxes each, and a worker that does not answer delays it further.\n`null` when the retention will not destroy it (it is running, a\nworkspace, an agent run's or an AI application workspace, or the\nretention is set to 0), and also when the date could not be worked\nout because the retention setting or its start could not be read; in\nthat case `null` does not mean the sandbox is kept.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "runtime": {
             "type": "string"
@@ -83003,6 +83093,13 @@
       "StatusPageMonitorInput": {
         "description": "A monitor to show on a status page, with the name the public sees. The\nmonitor may belong to any project the caller can manage status pages of.",
         "properties": {
+          "counts_unreachable": {
+            "description": "Show an outage while visitors cannot reach the monitor's environment,\neven though the app answers. Only a managed monitor of an environment\nhas it; it is ignored for any other. Omit to keep what the page has\nfor this monitor; a monitor new to the page starts with it on.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "display_name": {
             "description": "Public name shown instead of the monitor's internal name, e.g. \"API\".",
             "type": "string"
@@ -83027,6 +83124,13 @@
       },
       "StatusPageMonitorResponse": {
         "properties": {
+          "counts_unreachable": {
+            "description": "Whether the page shows an outage while visitors cannot reach the\nmonitor's environment, even though the app answers. `None` for a\nmonitor it does not apply to: one created by hand probes the address\nvisitors use itself.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "display_name": {
             "description": "The name shown on the public page.",
             "type": "string"
@@ -205739,7 +205843,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "The operations timeline for a sandbox (lifecycle events only — never\nshell/exec activity), newest first.",
+        "summary": "The operations timeline for a sandbox (lifecycle events only — never\nshell/exec activity), newest first. Still readable by its owner after the\nsandbox is destroyed, so the last event (`destroyed` or\n`destroyed_by_retention`) says why it is gone.",
         "tags": [
           "Sandboxes"
         ],

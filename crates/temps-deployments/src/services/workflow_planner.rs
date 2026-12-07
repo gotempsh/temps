@@ -12,6 +12,7 @@ use temps_core::{EncryptionService, SecretsManagerResolver};
 use temps_deployment_logs::LogService;
 use temps_entities::{deployment_jobs, deployments, environments, projects, types::JobStatus};
 use temps_presets::templates::canonical_managed_service_type;
+use temps_providers::ExternalServiceError;
 use thiserror::Error;
 use tracing::{debug, info, warn};
 
@@ -32,6 +33,16 @@ pub enum WorkflowPlanningError {
         #[source]
         source: crate::services::sensitive_envelope::SensitiveEnvelopeError,
     },
+
+    /// A linked service runs on a node that is lost: the operator has to
+    /// bring the node back or replace the service, so the deploy is refused
+    /// (409) instead of failing as an internal error.
+    #[error(
+        "Failed to gather environment variables from {failed} external service(s), at least \
+         one of them on a lost node. The deployment cannot proceed without all required \
+         external services:\n{details}"
+    )]
+    LinkedServiceNodeLost { failed: usize, details: String },
 
     #[error("Failed to serialize {count} cross-node service blocker(s) into the deploy job config: {source}")]
     SerializeCrossNodeBlockers {
@@ -579,6 +590,9 @@ impl WorkflowPlanner {
 
         // Track failed services to provide detailed error messages
         let mut failed_services: Vec<(i32, String)> = Vec::new();
+        // Whether one failed because its node is lost (see
+        // [`WorkflowPlanningError::LinkedServiceNodeLost`]).
+        let mut node_lost = false;
         let mut linked_service_vars: BTreeMap<String, Vec<HashMap<String, String>>> =
             BTreeMap::new();
 
@@ -624,6 +638,7 @@ impl WorkflowPlanner {
                 }
                 Err(e) => {
                     // Collect the error - we'll fail the entire deployment if any service fails
+                    node_lost |= matches!(e, ExternalServiceError::ServiceNodeLost { .. });
                     let error_msg = format!("{}", e);
                     failed_services.push((project_service.service_id, error_msg));
                     tracing::error!(
@@ -644,6 +659,13 @@ impl WorkflowPlanner {
                 .collect::<Vec<_>>()
                 .join("\n");
 
+            if node_lost {
+                return Err(WorkflowPlanningError::LinkedServiceNodeLost {
+                    failed: failed_services.len(),
+                    details: failure_details,
+                }
+                .into());
+            }
             let error_message = format!(
                 "Failed to gather environment variables from {} external service(s). \
                 The deployment cannot proceed without all required external services configured:\n{}",

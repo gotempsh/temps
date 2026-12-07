@@ -122,6 +122,7 @@ fn healthcheck_specific_problem(error: &ExternalServiceError) -> Option<Problem>
         | E::NoSandboxAccessEngine { .. }
         | E::SandboxAccessUnsupported { .. }
         | E::SandboxNamespaceConflict { .. }
+        | E::ContinuousArchiveUnsupported { .. }
         | E::ServiceClaimDenied { .. }
         | E::InvalidDatabaseProvisioning { .. }
         | E::ProjectNotFound { .. }
@@ -137,6 +138,8 @@ fn healthcheck_specific_problem(error: &ExternalServiceError) -> Option<Problem>
         | E::ClusterMemberProvisioning { .. }
         | E::ClusterNotSettled { .. }
         | E::ClusterBusy { .. }
+        | E::ClusterMemberRemovalIncomplete { .. }
+        | E::ClusterMemberRemovalUnconfirmed { .. }
         | E::ClusterClaimTakenOver { .. }
         | E::ClusterClaimUnconfirmed { .. }
         | E::LockTimeout { .. }
@@ -150,6 +153,7 @@ fn healthcheck_specific_problem(error: &ExternalServiceError) -> Option<Problem>
         | E::DuplicateServiceType { .. }
         | E::InternalError { .. }
         | E::NodeBusy { .. }
+        | E::ServiceNodeLost { .. }
         | E::AgentUnanswered { .. }
         | E::DockerUnavailable(_)
         | E::LocalWorkloadsDisabled { .. }

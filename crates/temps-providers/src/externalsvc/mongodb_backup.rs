@@ -779,6 +779,7 @@ pub async fn mongodb_restore_on_node(
             pool: &pool,
             gate: writes.as_ref(),
             restored_login: crate::externalsvc::RestoredLogin::AsConfigured,
+            container_network: None,
         })
         .await;
     match result {

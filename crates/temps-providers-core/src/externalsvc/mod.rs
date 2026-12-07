@@ -141,6 +141,7 @@ pub mod managed_s3;
 pub mod naming;
 pub mod port_util;
 pub mod recreate_guard;
+pub mod restore_container_state;
 pub mod restore_helper;
 pub mod restore_image;
 pub mod restore_staging;
@@ -1046,6 +1047,155 @@ pub struct RestoreContext<'a> {
     /// Whether the restore sets the configured login inside the restored
     /// data. Only physical PostgreSQL restores act on it.
     pub restored_login: RestoredLogin,
+    /// Networks a container the restore creates on this host must join
+    /// before it reads the backup, besides the host's own bridge: set when
+    /// the store is on another node and reached over the overlay, as the
+    /// control plane's managed containers reach it. `None` when the store
+    /// is reachable from the bridge alone.
+    pub container_network: Option<std::sync::Arc<dyn RestoreContainerNetwork>>,
+}
+
+/// Puts a container a restore uses on this host on the networks it needs to
+/// reach the backup's store (ADR 059 overlay), as a managed service's
+/// container is once it is created.
+///
+/// A container on the host's bridge alone resolves the store's overlay name
+/// but has no route to another node's overlay subnet. Engines call
+/// [`Self::attach`] on every container they create for a restore before
+/// starting it, including one rebuilt after the data swap (it starts straight
+/// into recovery, which fetches WAL from the store), then
+/// [`Self::await_routes`] once it runs, before anything in it reads the store.
+/// Routes can only be confirmed once the container runs, so recovery is
+/// held at [`RESTORE_STORE_ROUTED_MARKER`] until they are.
+#[async_trait]
+pub trait RestoreContainerNetwork: Send + Sync {
+    /// Attach `container`, created or running. A container already attached
+    /// is left as it is.
+    async fn attach(&self, container: &str) -> std::result::Result<(), RestoreNetworkError>;
+
+    /// Return once the running `container` routes to the backup's store
+    /// over the network, having written [`RESTORE_STORE_ROUTED_MARKER`] in
+    /// it.
+    async fn await_routes(&self, container: &str) -> std::result::Result<(), RestoreNetworkError>;
+}
+
+/// Written in a restore's container by
+/// [`RestoreContainerNetwork::await_routes`] once it routes to the backup's
+/// store, holding the identity of the network namespace whose routes were
+/// confirmed ([`RESTORE_NETNS_IDENTITY`]). A server that starts straight
+/// into recovery runs its `restore_command` before the routes can be
+/// confirmed; that command waits until this file names its own namespace,
+/// so a store not yet reachable is never read as the end of the WAL archive.
+/// A container restarted keeps its files but gets a new namespace without
+/// the routes, so a marker left from before the restart does not count.
+pub const RESTORE_STORE_ROUTED_MARKER: &str = "/tmp/temps-restore-store-routed";
+
+/// Shell printing the network namespace of the process running it (the
+/// container's, inside it): `net:[<inode>]`, different after a restart.
+pub const RESTORE_NETNS_IDENTITY: &str = "readlink /proc/self/ns/net";
+
+/// The failure of a source behind a [`RestoreNetworkError`].
+pub type RestoreNetworkSource = Box<dyn std::error::Error + Send + Sync>;
+
+/// Why a restore's container could not join the network that reaches the
+/// backup's store ([`RestoreContainerNetwork`]).
+#[derive(Debug, thiserror::Error)]
+pub enum RestoreNetworkError {
+    #[error("Docker is not available on the control plane")]
+    DockerUnavailable,
+
+    #[error("the overlay network '{network}' is not set up on this host: {source}")]
+    OverlayNotSetUp {
+        network: String,
+        #[source]
+        source: RestoreNetworkSource,
+    },
+
+    #[error(
+        "could not attach container '{container}' to the overlay network '{network}': {source}"
+    )]
+    AttachFailed {
+        container: String,
+        network: String,
+        #[source]
+        source: RestoreNetworkSource,
+    },
+
+    #[error("could not read the overlay network '{network}': {source}")]
+    OverlayUnreadable {
+        network: String,
+        #[source]
+        source: RestoreNetworkSource,
+    },
+
+    #[error("the overlay network '{network}' has no gateway")]
+    NoGateway { network: String },
+
+    #[error(
+        "container '{container}' could not resolve the store '{store_host}' within \
+         {waited_secs}s; check that the control plane's overlay is up and reaches the store's \
+         node (`temps network status`)"
+    )]
+    StoreUnresolved {
+        container: String,
+        store_host: String,
+        waited_secs: u64,
+    },
+
+    #[error(
+        "container '{container}' got no route to the store '{store_host}' ({address}) \
+         through the overlay gateway {gateway} within {waited_secs}s; the control plane's \
+         overlay route reconciler gives every container on '{network}' a route to each peer, \
+         so check that the control plane's overlay is up and reaches the store's node \
+         (`temps network status`)"
+    )]
+    NoRouteToStore {
+        container: String,
+        store_host: String,
+        address: std::net::Ipv4Addr,
+        gateway: std::net::Ipv4Addr,
+        network: String,
+        waited_secs: u64,
+    },
+    #[error(
+        "This Temps runs with local workloads disabled (control-plane profile), so it does not \
+         put the restore's container '{container}' on the overlay network; restore into a \
+         service on a worker node, or run the control plane with `--profile full`"
+    )]
+    LocalWorkloadsDisabled { container: String },
+    #[error(
+        "Container '{container}' routes to the backup's store, but recording that in it \
+         ({marker}) failed, so its recovery would not fetch WAL: {source}"
+    )]
+    RoutedMarkerUnwritten {
+        container: String,
+        marker: &'static str,
+        #[source]
+        source: RestoreNetworkSource,
+    },
+    /// The container stopped serving while the restore waited for its
+    /// routes, so every probe in it failed: what failed is the container,
+    /// not the network ([`restore_container_state`]).
+    #[error(
+        "container '{container}' stopped or restarted ({}), so the restore stopped waiting for \
+         it; its last log lines:\n{last_logs}",
+        restore_container_state::describe_stopped(.status, .exit_code, .restarts)
+    )]
+    ContainerNotRunning {
+        container: String,
+        status: String,
+        exit_code: Option<i64>,
+        restarts: i64,
+        last_logs: String,
+    },
+}
+
+impl RestoreNetworkError {
+    /// Whether the failure is the network's: `false` when the restore's
+    /// container itself stopped, which no network setting would fix.
+    pub fn is_network_failure(&self) -> bool {
+        !matches!(self, Self::ContainerNotRunning { .. })
+    }
 }
 
 /// Returned by [`RestoreGate::begin_target_writes`] when a cancellation won

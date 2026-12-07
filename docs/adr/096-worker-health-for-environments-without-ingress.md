@@ -71,3 +71,22 @@ acceptance is a later step on an internal canary; this change stays local until
 that validation. The batch monitor-health API adds optional runtime status and a bounded reason,
 plus an optional environment filter for the environment bar. Existing external
 status fields keep their meaning; older clients can ignore the additive fields.
+
+## Amendment (2026-12-05): a managed monitor asks this machine
+
+[ADR-068 D4's amendment](./068-environment-addresses-without-a-public-preview-domain.md)
+makes Up and Reachable two statuses. It changes two sentences above.
+
+"For environments with public addresses, preserve external monitoring" now
+holds only for an app whose containers run on a worker: its managed monitor
+is still asked at the public primary address. A managed monitor of an app
+this machine runs asks this machine's own proxy whatever addresses exist,
+and a failed public route is said as "not reachable", with its own alarm and
+status-page setting, beside an unchanged Up.
+
+"Keep ... single-host local monitoring semantics" now reads: the local probe
+starts at the local HTTP listener with the generated host and never takes
+its scheme or listener from the visitor's address.
+
+Runtime health for an environment with worker placements and no address is
+unchanged.

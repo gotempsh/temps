@@ -32,15 +32,92 @@ pub(super) fn healthy_writable_primary_nodename(health: &ClusterHealthReport) ->
         return None;
     }
     let mut candidates = health.members.iter().filter(|member| {
-        member.health == 1
-            && member.seconds_since_report < 30
-            && live_state_is_writable_primary(Some(&member.reported_state))
+        monitor_row_is_fresh(member) && live_state_is_writable_primary(Some(&member.reported_state))
     });
     let candidate = candidates.next()?;
     if candidates.next().is_some() {
         return None;
     }
     Some(&candidate.nodename)
+}
+
+/// Seconds without a report after which the monitor's row for a node is
+/// stale: what it last reported no longer says what the node is now.
+const STALE_MONITOR_REPORT_SECS: i64 = 30;
+
+/// The monitor heard from this node recently and its health check passes.
+pub(crate) fn monitor_row_is_fresh(member: &ClusterMemberHealth) -> bool {
+    monitor_vouches(member.health, member.seconds_since_report)
+}
+
+/// Whether a monitor row with this `health` and report age vouches for its
+/// member: its health check passes and its keeper reported within
+/// [`STALE_MONITOR_REPORT_SECS`]. Such a member serves, primary or standby,
+/// whatever its worker's agent heartbeat says.
+pub(crate) fn monitor_vouches(health: i32, seconds_since_report: i64) -> bool {
+    health == 1 && seconds_since_report < STALE_MONITOR_REPORT_SECS
+}
+
+/// The one rule for whether a data member is lost with its node, used by
+/// the health verdict, the lost-member sweep, removal admission and the
+/// member list: its node was failed over (`node_failed_over`, either judged
+/// from the node now or by the node failover's `unreachable` mark) and the
+/// monitor does not vouch for it (`vouched`, see [`monitor_vouches`]). The
+/// mark lags a returning node, and a worker's agent may stop reporting
+/// while its PostgreSQL keeps serving: a fresh, healthy row overrides both.
+pub(crate) fn lost_with_its_node(node_failed_over: bool, vouched: bool) -> bool {
+    node_failed_over && !vouched
+}
+
+/// Whether the monitor has moved the primary role away from `nodename`
+/// although that node's own row still says `primary`.
+///
+/// pg_auto_failover keeps a lost node's last `reported_state`, so after a
+/// failover the dead former primary still reads `primary` next to the
+/// promoted node. It is superseded when its row is stale (health check
+/// failing, or no report for 30s) and another node is the sole healthy,
+/// recently reporting writer. A fresh row is never superseded, nor one with
+/// no other trustworthy primary (a total outage, or an ambiguous report):
+/// both fail closed and keep it treated as the primary.
+pub(super) fn primary_superseded(health: &ClusterHealthReport, nodename: &str) -> bool {
+    let Some(row) = health.members.iter().find(|m| m.nodename == nodename) else {
+        return false;
+    };
+    if monitor_row_is_fresh(row) {
+        return false;
+    }
+    healthy_writable_primary_nodename(health).is_some_and(|primary| primary != nodename)
+}
+
+/// The state to show for a node: what it last reported, except for a
+/// superseded former primary, which shows what the monitor wants it to be
+/// (`demoted` once failover settled), so no two nodes read `primary`.
+pub(super) fn effective_member_state(
+    health: &ClusterHealthReport,
+    row: &ClusterMemberHealth,
+) -> String {
+    if live_state_is_writable_primary(Some(&row.reported_state))
+        && primary_superseded(health, &row.nodename)
+    {
+        if !live_state_is_writable_primary(Some(&row.goal_state)) {
+            return row.goal_state.clone();
+        }
+        return "demoted".to_string();
+    }
+    row.reported_state.clone()
+}
+
+/// Whether removing a data member would leave the cluster without HA.
+///
+/// pg_auto_failover needs two data members for a standby to take over. A
+/// member on a lost node already contributes nothing, so removing it never
+/// lowers protection; it is refused only when it is the last data member.
+pub(super) fn member_removal_breaks_quorum(data_member_count: usize, member_lost: bool) -> bool {
+    if member_lost {
+        data_member_count < 2
+    } else {
+        data_member_count <= 2
+    }
 }
 
 /// Which cluster member a `pg_stat_replication` row on the primary
@@ -176,6 +253,8 @@ pub(crate) struct ClusterNodeState {
     pub state: String,
     /// Monitor's own health check: -1 not yet checked, 0 failing, 1 responding.
     pub health: i32,
+    /// Seconds since the node's keeper last reported to the monitor.
+    pub seconds_since_report: i64,
 }
 
 impl ClusterNodeState {
@@ -191,14 +270,32 @@ impl ClusterNodeState {
         cluster_states::WRITABLE.contains(&self.state.as_str()) && self.health != 0
     }
 
+    /// Whether the monitor still hears this node: its check is not failing
+    /// and its keeper reported within [`STALE_MONITOR_REPORT_SECS`]. A node
+    /// silent longer is not trusted to be in the state it last reported.
+    fn is_reachable(&self) -> bool {
+        self.health != 0 && self.seconds_since_report < STALE_MONITOR_REPORT_SECS
+    }
+
     fn label(&self) -> String {
         if self.health == 0 {
             format!("{}={} (unreachable)", self.name, self.state)
+        } else if !self.is_reachable() {
+            format!(
+                "{}={} (silent for {}s)",
+                self.name, self.state, self.seconds_since_report
+            )
         } else {
             format!("{}={}", self.name, self.state)
         }
     }
 }
+
+/// Opens the verdict of a cluster with no writable primary that a reachable
+/// member is failing over: `degraded`, as it normally clears in seconds, but
+/// still no writer, so it neither ends an outage nor resolves its alarm.
+pub(crate) const FAILOVER_WITHOUT_WRITER: &str =
+    "Failover in progress — no node is accepting writes right now.";
 
 /// Turn the monitor's per-node states into a health verdict.
 ///
@@ -226,18 +323,19 @@ pub(crate) fn classify_cluster_states(
     // `wait_primary` and `single` are writable, so treating those as
     // leaderless would cry wolf on a cluster that is merely unprotected.
     if !has_writer {
+        // Only a node the monitor still hears can be failing over: a dead
+        // or silent node's last state stays whatever it was, forever.
         let failing_over = states
             .iter()
-            .any(|n| cluster_states::TRANSITIONAL.contains(&n.state.as_str()));
+            .any(|n| n.is_reachable() && cluster_states::TRANSITIONAL.contains(&n.state.as_str()));
 
         // A failover in flight passes through `prepare_promotion` /
         // `stop_replication` / `demoted` for a few seconds. Saying "no leader,
         // go fix it" there would flap on every normal failover.
         let message = if failing_over {
             format!(
-                "Failover in progress — no node is accepting writes right now. \
-                 Node states: {}. This normally clears within seconds; if it \
-                 persists, promote a member explicitly.",
+                "{FAILOVER_WITHOUT_WRITER} Node states: {}. This normally clears within \
+                 seconds; if it persists, promote a member explicitly.",
                 listed(states)
             )
         } else {
@@ -253,7 +351,14 @@ pub(crate) fn classify_cluster_states(
                 service_id
             )
         };
-        return (HealthProbeStatus::Degraded, Some(message));
+        // No writable primary is an outage for every linked app, not a
+        // degradation (F-ui-4); only a failover in flight is given time.
+        let status = if failing_over {
+            HealthProbeStatus::Degraded
+        } else {
+            HealthProbeStatus::Down
+        };
+        return (status, Some(message));
     }
 
     if unhealthy.is_empty() {
@@ -631,11 +736,18 @@ pub(super) fn settle_members_of_failed_cluster(members: &mut [service_members::M
 /// reports that its container does not exist. A member being removed is
 /// settled too: Stop stops what is left of it and Start skips it (see
 /// [`member_is_never_started`]), so a removal that was interrupted never
-/// blocks the cluster's Stop or Start.
+/// blocks the cluster's Stop or Start. An `unreachable` member (its node
+/// is offline) is settled as well: no task owns it, and calling it "still
+/// being provisioned" would send the operator after the wrong cause.
 pub(super) fn cluster_member_is_settled(status: &str) -> bool {
     matches!(
         status,
-        "running" | "stopped" | "failed" | MEMBER_EXITED_STATUS | MEMBER_REMOVING_STATUS
+        "running"
+            | "stopped"
+            | "failed"
+            | MEMBER_EXITED_STATUS
+            | MEMBER_REMOVING_STATUS
+            | super::MEMBER_STATUS_UNREACHABLE
     )
 }
 
@@ -761,6 +873,7 @@ mod tests {
                 name: n.to_string(),
                 state: s.to_string(),
                 health: *h,
+                seconds_since_report: 0,
             })
             .collect()
     }
@@ -826,6 +939,7 @@ mod tests {
         let promoted = cluster_member_health("orders-2", "wait_primary");
         let unhealthy_report = ClusterHealthReport {
             configured_standbys: 0,
+            down_members: Vec::new(),
             checked_at: chrono::Utc::now(),
             monitor_response_ms: 5,
             monitor_error: None,
@@ -841,6 +955,7 @@ mod tests {
         stale_primary.seconds_since_report = 30;
         let stale_report = ClusterHealthReport {
             configured_standbys: 0,
+            down_members: Vec::new(),
             checked_at: chrono::Utc::now(),
             monitor_response_ms: 5,
             monitor_error: None,
@@ -853,6 +968,7 @@ mod tests {
 
         let ambiguous = ClusterHealthReport {
             configured_standbys: 0,
+            down_members: Vec::new(),
             checked_at: chrono::Utc::now(),
             monitor_response_ms: 5,
             monitor_error: None,
@@ -865,12 +981,98 @@ mod tests {
 
         let unreachable = ClusterHealthReport {
             configured_standbys: 0,
+            down_members: Vec::new(),
             checked_at: chrono::Utc::now(),
             monitor_response_ms: 0,
             monitor_error: Some("monitor unavailable".to_string()),
             members: vec![cluster_member_health("orders-2", "wait_primary")],
         };
         assert!(healthy_writable_primary_nodename(&unreachable).is_none());
+    }
+
+    /// F-ha-6: the former primary on a deleted node keeps reporting
+    /// `primary` in the monitor, next to the standby it promoted. The monitor
+    /// says who the primary is: the dead row is superseded and shows its
+    /// demotion, so no two members read `primary`.
+    fn failed_over_report(dead_goal: &str) -> ClusterHealthReport {
+        let mut dead = cluster_member_health("orders-1", "primary");
+        dead.health = 0;
+        dead.seconds_since_report = 600;
+        dead.goal_state = dead_goal.to_string();
+        health_report(vec![
+            dead,
+            cluster_member_health("orders-2", "wait_primary"),
+        ])
+    }
+
+    #[test]
+    fn a_failed_over_primary_is_superseded_by_the_promoted_standby() {
+        let report = failed_over_report("demoted");
+        assert!(primary_superseded(&report, "orders-1"));
+        assert!(!primary_superseded(&report, "orders-2"));
+        assert!(!primary_superseded(&report, "orders-absent"));
+
+        assert_eq!(
+            effective_member_state(&report, &report.members[0]),
+            "demoted"
+        );
+        assert_eq!(
+            effective_member_state(&report, &report.members[1]),
+            "wait_primary"
+        );
+        // The monitor may not have moved its goal yet: still not `primary`.
+        let lagging = failed_over_report("primary");
+        assert_eq!(
+            effective_member_state(&lagging, &lagging.members[0]),
+            "demoted"
+        );
+    }
+
+    /// Fail closed: a primary is only superseded when its own row is stale
+    /// AND another node is the sole trustworthy writer.
+    #[test]
+    fn a_primary_is_not_superseded_without_a_trustworthy_replacement() {
+        // Total outage: the stale primary is all there is.
+        let mut dead = cluster_member_health("orders-1", "primary");
+        dead.health = 0;
+        dead.seconds_since_report = 600;
+        let outage = health_report(vec![
+            dead.clone(),
+            cluster_member_health("orders-2", "secondary"),
+        ]);
+        assert!(!primary_superseded(&outage, "orders-1"));
+        assert_eq!(
+            effective_member_state(&outage, &outage.members[0]),
+            "primary"
+        );
+
+        // A fresh row (node reachable, still reporting primary) never is.
+        let fresh = health_report(vec![
+            cluster_member_health("orders-1", "primary"),
+            cluster_member_health("orders-2", "secondary"),
+        ]);
+        assert!(!primary_superseded(&fresh, "orders-1"));
+
+        // The monitor itself could not be read.
+        let mut unreadable = failed_over_report("demoted");
+        unreadable.monitor_error = Some("monitor unavailable".to_string());
+        assert!(!primary_superseded(&unreadable, "orders-1"));
+    }
+
+    #[test]
+    fn removing_a_member_on_a_lost_node_keeps_only_the_last_data_member() {
+        // A healthy member: the usual 2-member floor.
+        assert!(member_removal_breaks_quorum(2, false));
+        assert!(!member_removal_breaks_quorum(3, false));
+        // A lost member protects nothing: removable down to one survivor.
+        assert!(!member_removal_breaks_quorum(2, true));
+        assert!(member_removal_breaks_quorum(1, true));
+    }
+
+    #[test]
+    fn an_unreachable_member_is_settled_for_cluster_lifecycle_actions() {
+        assert!(cluster_member_is_settled(super::MEMBER_STATUS_UNREACHABLE));
+        assert!(!cluster_member_is_settled("creating"));
     }
 
     /// When no primary can be trusted, the error says what the monitor saw,
@@ -907,7 +1109,11 @@ mod tests {
         );
         let msg = msg.expect("a dead cluster must not be silent");
 
-        assert_eq!(status, HealthProbeStatus::Degraded);
+        assert_eq!(
+            status,
+            HealthProbeStatus::Down,
+            "no writable primary is an outage"
+        );
         assert!(msg.contains("no leader"), "got: {msg}");
         assert!(msg.contains("writes will fail"), "got: {msg}");
         // The operator needs to see it is a reachability problem, not an
@@ -953,7 +1159,7 @@ mod tests {
         );
         let msg = msg.expect("must explain itself");
 
-        assert_eq!(status, HealthProbeStatus::Degraded);
+        assert_eq!(status, HealthProbeStatus::Down);
         assert!(msg.contains("no leader"), "got: {msg}");
         assert!(msg.contains("writes will fail"), "got: {msg}");
         // Actionable: names the endpoint and the service it applies to.
@@ -1003,14 +1209,68 @@ mod tests {
 
             assert_eq!(status, HealthProbeStatus::Degraded);
             assert!(
-                msg.contains("Failover in progress"),
-                "{transient} should read as a failover, got: {msg}"
+                msg.starts_with(FAILOVER_WITHOUT_WRITER),
+                "{transient} should read as a failover still without a writer, got: {msg}"
             );
             assert!(
                 !msg.contains("writes will fail"),
                 "{transient} must not be reported as permanently broken, got: {msg}"
             );
         }
+    }
+
+    /// F-ha-11's stuck cluster: the lost members still read `primary` and
+    /// `demoted`-bound, the survivor waits in `report_lsn`. The dead nodes'
+    /// stale states are not a failover in progress: it is an outage.
+    #[test]
+    fn test_dead_nodes_stale_states_are_not_a_failover_in_progress() {
+        let (status, msg) = classify_cluster_states(
+            3,
+            &st_h(&[
+                ("node-1", "primary", 0),
+                ("node-2", "draining", 0),
+                ("node-3", "report_lsn", 1),
+            ]),
+        );
+        let msg = msg.expect("must explain itself");
+        assert_eq!(status, HealthProbeStatus::Down, "got: {msg}");
+        assert!(!msg.contains("Failover in progress"), "got: {msg}");
+
+        // The same states with the draining node still reachable: a real
+        // failover, given time.
+        let (status, _) = classify_cluster_states(
+            3,
+            &st_h(&[
+                ("node-1", "primary", 0),
+                ("node-2", "draining", 1),
+                ("node-3", "report_lsn", 1),
+            ]),
+        );
+        assert_eq!(status, HealthProbeStatus::Degraded);
+    }
+
+    /// CodeRabbit on #2306: a keeper silent for 30s or more, though the
+    /// monitor's check of it has not failed yet, is not trusted to be failing
+    /// over: with no writer and only silent transitional members, the
+    /// cluster is down. A member that reported a moment ago still is.
+    #[test]
+    fn a_silent_keepers_transitional_state_is_not_a_failover_in_progress() {
+        let aged = |secs| {
+            let mut states = st(&[("node-1", "demoted"), ("node-2", "prepare_promotion")]);
+            for state in &mut states {
+                state.seconds_since_report = secs;
+            }
+            states
+        };
+        let (status, msg) = classify_cluster_states(1, &aged(45));
+        assert_eq!(status, HealthProbeStatus::Down, "{msg:?}");
+        assert!(
+            msg.as_deref().is_some_and(|m| m.contains("silent for 45s")),
+            "{msg:?}"
+        );
+        let (status, msg) = classify_cluster_states(1, &aged(2));
+        assert_eq!(status, HealthProbeStatus::Degraded);
+        assert!(msg.is_some_and(|m| m.contains(FAILOVER_WITHOUT_WRITER)));
     }
 
     /// A healthy pair stays quiet — no warning fatigue.

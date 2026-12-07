@@ -17,6 +17,7 @@ use temps_entities::{external_services, nodes};
 use temps_core::EncryptionService;
 
 mod cluster_state;
+pub(crate) use cluster_state::FAILOVER_WITHOUT_WRITER;
 mod cluster_topology;
 mod engine_selection;
 mod healthcheck_defaults;
@@ -43,6 +44,7 @@ pub use manager::link_env_aliases::{
     apply_env_aliases, stored_env_aliases, validate_env_aliases, MAX_LINK_ENV_ALIASES,
 };
 pub(crate) use manager::record_wal_outcome;
+pub use manager::FinishedMemberRemovals;
 pub use manager::{
     abandoned_cluster_claim, member_restart_delay, member_watch_decision, AbandonedClaim,
     ClusterMemberWatchReport, DownMember, MemberContainerState, MemberRestartBackoff,
@@ -50,6 +52,7 @@ pub use manager::{
     MEMBER_REMOVING_STATUS, MEMBER_RESTART_BASE_DELAY, MEMBER_RESTART_CLAIM_STATUS,
     MEMBER_RESTART_MAX_DELAY, MEMBER_RESTART_STABLE_AFTER,
 };
+pub use manager::{routes_to, OverlayRestoreNetwork};
 pub use manager::{
     service_overrides, HealthcheckApplied, HealthcheckCapability, ServiceHealthcheck,
     ServiceHealthcheckUpdate,
@@ -60,9 +63,15 @@ pub use manager::{
 };
 pub use manager::{ClusterDnsAction, ClusterDnsReadiness, ServiceClusterDnsStatus};
 pub use manager::{
+    ClusterMemberRemoval, LostNode, OrphanedServiceContainer, RestoredLostServices,
+    ServiceDeletion, ServiceOnLostNode, LOST_NODE_ALARM_REASON, LOST_NODE_RECOVERY_HEARTBEAT_SECS,
+    MEMBER_STATUS_UNREACHABLE, SERVICE_STATUS_UNAVAILABLE,
+};
+pub use manager::{
     InventoryError, InventoryRole, LinkedDatabase, LinkedEnvironment, PostgresInventory,
     ServiceLinkedDatabases, MAX_INVENTORY_ENTRIES,
 };
+pub use manager::{LostClusterMember, LostMemberSweep};
 pub use manager::{MemberAddressError, CONTROL_PLANE_MEMBER_FOLLOW_INTERVAL};
 pub use manager::{WalHealthReading, WalHealthUnchecked, WalProbeOutcome};
 #[cfg(test)]

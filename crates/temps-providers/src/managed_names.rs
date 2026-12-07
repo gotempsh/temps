@@ -694,6 +694,8 @@ pub fn enable_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
         | ExternalServiceError::ClusterMemberProvisioning { .. }
         | ExternalServiceError::ClusterNotSettled { .. }
         | ExternalServiceError::ClusterBusy { .. }
+        | ExternalServiceError::ClusterMemberRemovalIncomplete { .. }
+        | ExternalServiceError::ClusterMemberRemovalUnconfirmed { .. }
         | ExternalServiceError::ClusterClaimTakenOver { .. }
         | ExternalServiceError::ClusterClaimUnconfirmed { .. }
         | ExternalServiceError::LockTimeout { .. }
@@ -709,6 +711,7 @@ pub fn enable_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
         | ExternalServiceError::InternalError { .. }
         | ExternalServiceError::AgentUnanswered { .. }
         | ExternalServiceError::NodeBusy { .. }
+        | ExternalServiceError::ServiceNodeLost { .. }
         | ExternalServiceError::DockerUnavailable { .. }
         | ExternalServiceError::LocalWorkloadsDisabled { .. }
         | ExternalServiceError::ControlPlaneAddressRequired { .. }
@@ -717,6 +720,7 @@ pub fn enable_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
         | ExternalServiceError::ClusterMemberLimitExceeded { .. }
         | ExternalServiceError::InvalidHealthcheck { .. }
         | ExternalServiceError::HealthcheckUnsupported { .. }
+        | ExternalServiceError::ContinuousArchiveUnsupported { .. }
         | ExternalServiceError::HealthcheckDefaultConflictsWithService { .. }
         | ExternalServiceError::NoSandboxAccessEngine { .. }
         | ExternalServiceError::SandboxAccessUnsupported { .. } => error_builder::internal_server_error()

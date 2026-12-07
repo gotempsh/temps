@@ -279,147 +279,113 @@ async fn app_write(endpoint_port: u16, label: &str) -> Result<u16, tokio_postgre
     Ok(port.parse().expect("a port"))
 }
 
-#[tokio::test]
-async fn an_app_on_the_stable_endpoint_writes_to_the_new_primary_after_a_switchover_without_a_redeploy(
-) {
-    let Some(mut fx) = Fixture::new().await else {
-        return;
-    };
-    let suffix = fx.network[fx.network.len() - 8..].to_string();
-    let svc = PostgresClusterService::new(format!("haep{suffix}"));
-    let auth = ClusterAuthSecrets::generate();
-    let config = PostgresClusterConfig {
-        database: "appdb".to_string(),
-        username: "appuser".to_string(),
-        password: Some(APP_PASSWORD.to_string()),
-        max_connections: 100,
-        replicas: 1,
-        docker_image: None,
-        ssl_mode: "prefer".to_string(),
-    };
-    let ports = free_ports(4);
-    let (monitor_port, endpoint_port) = (ports[0], ports[3]);
-    let member_ports = [ports[0], ports[1], ports[2]];
-    let spec = |ordinal: i32, hostname: Option<String>| ClusterMemberSpec {
-        role: if ordinal == 0 { "monitor" } else { "replica" }.to_string(),
-        node_id: None,
-        ordinal,
-        hostname,
-    };
-    // The container names the members get, which are also the names they
-    // register under and reach each other by on the test network.
-    let name = |ordinal: i32| {
-        svc.build_member_params(
-            &spec(ordinal, None),
-            &config,
-            "monitor",
-            monitor_port,
-            member_ports[ordinal as usize],
-            ServiceResourceLimits::default(),
-            &auth,
-        )
-        .container_name
-    };
-    let (monitor, n1, n2) = (name(0), name(1), name(2));
+/// A pg_auto_failover cluster under test: its service, secrets and
+/// settings, and the monitor every member registers with.
+struct TestCluster {
+    svc: PostgresClusterService,
+    auth: ClusterAuthSecrets,
+    config: PostgresClusterConfig,
+    monitor_port: u16,
+    monitor: String,
+}
 
-    let result = std::panic::AssertUnwindSafe(async {
-        // ---- A cluster: n1 primary, n2 its standby ----
-        for ordinal in 0..3 {
-            let member = spec(ordinal, Some(name(ordinal)));
-            let port = member_ports[ordinal as usize];
-            let params = svc.build_member_params(
-                &member,
-                &config,
-                &monitor,
-                monitor_port,
+impl TestCluster {
+    fn new(fx: &Fixture, monitor_port: u16) -> Self {
+        let suffix = fx.network[fx.network.len() - 8..].to_string();
+        let mut cluster = Self {
+            svc: PostgresClusterService::new(format!("haep{suffix}")),
+            auth: ClusterAuthSecrets::generate(),
+            config: PostgresClusterConfig {
+                database: "appdb".to_string(),
+                username: "appuser".to_string(),
+                password: Some(APP_PASSWORD.to_string()),
+                max_connections: 100,
+                replicas: 1,
+                docker_image: None,
+                ssl_mode: "prefer".to_string(),
+            },
+            monitor_port,
+            monitor: String::new(),
+        };
+        cluster.monitor = cluster.name(0, monitor_port);
+        cluster
+    }
+
+    fn spec(ordinal: i32, hostname: Option<String>) -> ClusterMemberSpec {
+        ClusterMemberSpec {
+            role: if ordinal == 0 { "monitor" } else { "replica" }.to_string(),
+            node_id: None,
+            ordinal,
+            hostname,
+        }
+    }
+
+    /// The container name member `ordinal` gets, which is also the name it
+    /// registers under and is reached by on the test network.
+    fn name(&self, ordinal: i32, port: u16) -> String {
+        self.svc
+            .build_member_params(
+                &Self::spec(ordinal, None),
+                &self.config,
+                "monitor",
+                self.monitor_port,
                 port,
                 ServiceResourceLimits::default(),
-                &auth,
-            );
-            let command = params.command.clone().expect("member command");
-            fx.run(&params.container_name, &params.environment, command, port)
-                .await;
-            if ordinal == 1 {
-                fx.wait_for(&monitor, &n1, "single", Duration::from_secs(240))
-                    .await;
-            }
-        }
-        fx.wait_for(&monitor, &n1, "primary", Duration::from_secs(240))
-            .await;
-        fx.wait_for(&monitor, &n2, "secondary", Duration::from_secs(240))
-            .await;
+                &self.auth,
+            )
+            .container_name
+    }
 
-        // ---- The role reconciler's monitor query and choice, feeding the
-        // endpoint (every 500 ms here, every TICK_INTERVAL in production) ----
-        let rows = vec![
-            member_row(0, "monitor", &monitor, monitor_port),
-            member_row(1, "replica", &n1, member_ports[1]),
-            member_row(2, "replica", &n2, member_ports[2]),
-        ];
-        let table = Arc::new(PrimaryEndpointTable::new());
-        let feeder_table = table.clone();
-        let feeder_auth = auth.clone();
-        let feeder = tokio::spawn(async move {
+    /// Start member `ordinal` (0 is the monitor) listening on `port`.
+    async fn start_member(&self, fx: &mut Fixture, ordinal: i32, port: u16) -> String {
+        let params = self.svc.build_member_params(
+            &Self::spec(ordinal, Some(self.name(ordinal, port))),
+            &self.config,
+            &self.monitor,
+            self.monitor_port,
+            port,
+            ServiceResourceLimits::default(),
+            &self.auth,
+        );
+        let command = params.command.clone().expect("member command");
+        fx.run(&params.container_name, &params.environment, command, port)
+            .await;
+        params.container_name
+    }
+
+    /// Feed the endpoint from the role reconciler's monitor query and
+    /// choice over the member rows `rows` holds at each read (every 500 ms
+    /// here, every TICK_INTERVAL in production), as the control plane does
+    /// over the `service_members` table.
+    fn feed(
+        &self,
+        table: Arc<PrimaryEndpointTable>,
+        endpoint_port: u16,
+        rows: Arc<std::sync::Mutex<Vec<service_members::Model>>>,
+    ) -> tokio::task::JoinHandle<()> {
+        let auth = self.auth.clone();
+        let monitor_port = self.monitor_port;
+        tokio::spawn(async move {
             loop {
-                if let Ok(nodes) = query_monitor(
-                    7,
-                    "127.0.0.1",
-                    i32::from(monitor_port),
-                    Some(&feeder_auth),
-                )
-                .await
+                if let Ok(nodes) =
+                    query_monitor(7, "127.0.0.1", i32::from(monitor_port), Some(&auth)).await
                 {
-                    feeder_table.set(
+                    let rows = rows.lock().unwrap().clone();
+                    table.set(
                         7,
                         cluster_primary(endpoint_port, &nodes, &rows, &HashMap::new()),
                     );
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
-        });
-        let _endpoint = PrimaryEndpointServer::spawn(
-            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            table.control_plane(),
-            ForwarderSettings::default(),
-        );
+        })
+    }
 
-        // ---- The app, deployed once, writes through the endpoint ----
-        let mut first = None;
-        let started = Instant::now();
-        while started.elapsed() < Duration::from_secs(60) {
-            if let Ok((client, connection)) = tokio_postgres::connect(
-                &format!(
-                    "host=127.0.0.1 port={endpoint_port} user=appuser \
-                     password={APP_PASSWORD} dbname=appdb connect_timeout=3"
-                ),
-                tokio_postgres::NoTls,
-            )
-            .await
-            {
-                tokio::spawn(connection);
-                client
-                    .batch_execute(
-                        "CREATE TABLE IF NOT EXISTS writes \
-                         (id serial PRIMARY KEY, label text NOT NULL, member_port text NOT NULL)",
-                    )
-                    .await
-                    .expect("create the app's table on the primary");
-                first = Some(client);
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-        let pooled = first.expect("the endpoint forwards to the primary within 60s");
-        assert_eq!(
-            app_write(endpoint_port, "before").await.expect("write before"),
-            member_ports[1],
-            "before the switchover writes land on n1"
-        );
-
-        // ---- Planned switchover to n2, as the console's Promote runs it ----
+    /// A planned switchover to `node`, as the console's Promote runs it.
+    async fn promote(&self, fx: &Fixture, node: &str) {
         let (code, out) = fx
             .exec(
-                &n2,
+                node,
                 vec![
                     "pg_autoctl".into(),
                     "perform".into(),
@@ -430,38 +396,129 @@ async fn an_app_on_the_stable_endpoint_writes_to_the_new_primary_after_a_switcho
                 Some("postgres"),
             )
             .await;
-        assert_eq!(code, 0, "perform promotion: {out}");
-        fx.wait_for(&monitor, &n2, "primary", Duration::from_secs(180))
+        assert_eq!(code, 0, "perform promotion on {node}: {out}");
+        fx.wait_for(&self.monitor, node, "primary", Duration::from_secs(180))
             .await;
+    }
+}
+
+/// The app's first connection through the endpoint, once it forwards, with
+/// the app's table created on the primary.
+async fn open_app_through(endpoint_port: u16) -> tokio_postgres::Client {
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(60) {
+        if let Ok((client, connection)) = tokio_postgres::connect(
+            &format!(
+                "host=127.0.0.1 port={endpoint_port} user=appuser \
+                 password={APP_PASSWORD} dbname=appdb connect_timeout=3"
+            ),
+            tokio_postgres::NoTls,
+        )
+        .await
+        {
+            tokio::spawn(connection);
+            client
+                .batch_execute(
+                    "CREATE TABLE IF NOT EXISTS writes \
+                     (id serial PRIMARY KEY, label text NOT NULL, member_port text NOT NULL)",
+                )
+                .await
+                .expect("create the app's table on the primary");
+            return client;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!("the endpoint did not forward to the primary within 60s");
+}
+
+/// Write through the endpoint until a write lands, within 30 s of
+/// `switched`, never on a read-only standby. Returns the member's port.
+async fn first_write_after(
+    fx: &Fixture,
+    monitor: &str,
+    endpoint_port: u16,
+    switched: Instant,
+) -> u16 {
+    let mut errors = Vec::new();
+    let landed = loop {
+        match app_write(endpoint_port, "after").await {
+            Ok(port) => break port,
+            Err(error) => {
+                assert_ne!(
+                    error.code(),
+                    Some(&SqlState::READ_ONLY_SQL_TRANSACTION),
+                    "the endpoint sent a write to a read-only standby: {error}"
+                );
+                errors.push(error.to_string());
+            }
+        }
+        assert!(
+            switched.elapsed() < Duration::from_secs(30),
+            "no write through the endpoint landed within 30s of the switchover: {errors:?}\n{}",
+            fx.state(monitor).await
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    eprintln!(
+        "first write through the endpoint after the switchover: {:?} later, on port {landed} \
+         ({} failed attempts)",
+        switched.elapsed(),
+        errors.len()
+    );
+    landed
+}
+
+#[tokio::test]
+async fn an_app_on_the_stable_endpoint_writes_to_the_new_primary_after_a_switchover_without_a_redeploy(
+) {
+    let Some(mut fx) = Fixture::new().await else {
+        return;
+    };
+    let ports = free_ports(4);
+    let (monitor_port, endpoint_port) = (ports[0], ports[3]);
+    let member_ports = [ports[0], ports[1], ports[2]];
+    let cluster = TestCluster::new(&fx, monitor_port);
+    let monitor = cluster.monitor.clone();
+
+    let result = std::panic::AssertUnwindSafe(async {
+        // ---- A cluster: n1 primary, n2 its standby ----
+        cluster.start_member(&mut fx, 0, member_ports[0]).await;
+        let n1 = cluster.start_member(&mut fx, 1, member_ports[1]).await;
+        fx.wait_for(&monitor, &n1, "single", Duration::from_secs(240))
+            .await;
+        let n2 = cluster.start_member(&mut fx, 2, member_ports[2]).await;
+        fx.wait_for(&monitor, &n1, "primary", Duration::from_secs(240))
+            .await;
+        fx.wait_for(&monitor, &n2, "secondary", Duration::from_secs(240))
+            .await;
+
+        let rows = Arc::new(std::sync::Mutex::new(vec![
+            member_row(0, "monitor", &monitor, monitor_port),
+            member_row(1, "replica", &n1, member_ports[1]),
+            member_row(2, "replica", &n2, member_ports[2]),
+        ]));
+        let table = Arc::new(PrimaryEndpointTable::new());
+        let feeder = cluster.feed(table.clone(), endpoint_port, rows);
+        let _endpoint = PrimaryEndpointServer::spawn(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            table.control_plane(),
+            ForwarderSettings::default(),
+        );
+
+        // ---- The app, deployed once, writes through the endpoint ----
+        let pooled = open_app_through(endpoint_port).await;
+        assert_eq!(
+            app_write(endpoint_port, "before").await.expect("write before"),
+            member_ports[1],
+            "before the switchover writes land on n1"
+        );
+
+        // ---- Planned switchover to n2 ----
+        cluster.promote(&fx, &n2).await;
         let switched = Instant::now();
 
         // ---- The same app, same connection string, no redeploy ----
-        let mut errors = Vec::new();
-        let landed = loop {
-            match app_write(endpoint_port, "after").await {
-                Ok(port) => break port,
-                Err(error) => {
-                    assert_ne!(
-                        error.code(),
-                        Some(&SqlState::READ_ONLY_SQL_TRANSACTION),
-                        "the endpoint sent a write to a read-only standby: {error}"
-                    );
-                    errors.push(error.to_string());
-                }
-            }
-            assert!(
-                switched.elapsed() < Duration::from_secs(30),
-                "no write through the endpoint landed within 30s of the switchover: {errors:?}\n{}",
-                fx.state(&monitor).await
-            );
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        };
-        eprintln!(
-            "first write through the endpoint after the switchover: {:?} later, on port {landed} \
-             ({} failed attempts)",
-            switched.elapsed(),
-            errors.len()
-        );
+        let landed = first_write_after(&fx, &monitor, endpoint_port, switched).await;
         assert_eq!(landed, member_ports[2], "after the switchover writes land on n2");
 
         // A connection the pool held across the switchover is closed, never
@@ -511,6 +568,375 @@ async fn an_app_on_the_stable_endpoint_writes_to_the_new_primary_after_a_switcho
         assert_eq!(before, 1);
 
         feeder.abort();
+    })
+    .catch_unwind()
+    .await;
+    fx.cleanup().await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// F-ha-7 after a member change, as a multi-node test reported it: members
+/// n1 (primary) and n2, add n3, remove n2, switch over to n3. An app that
+/// keeps the endpoint it was deployed with writes to n3 with no redeploy,
+/// while the member list it would have been deployed with (n1, n2) holds no
+/// writable member any more, which is what left an app down until it was
+/// redeployed.
+#[tokio::test]
+async fn an_app_on_the_stable_endpoint_follows_an_added_member_after_another_is_removed() {
+    let Some(mut fx) = Fixture::new().await else {
+        return;
+    };
+    let ports = free_ports(5);
+    let (monitor_port, endpoint_port) = (ports[0], ports[4]);
+    let member_ports = [ports[0], ports[1], ports[2], ports[3]];
+    let cluster = TestCluster::new(&fx, monitor_port);
+    let monitor = cluster.monitor.clone();
+
+    let result = std::panic::AssertUnwindSafe(async {
+        // ---- n1 primary, n2 its standby, the app on the endpoint ----
+        cluster.start_member(&mut fx, 0, member_ports[0]).await;
+        let n1 = cluster.start_member(&mut fx, 1, member_ports[1]).await;
+        fx.wait_for(&monitor, &n1, "single", Duration::from_secs(240))
+            .await;
+        let n2 = cluster.start_member(&mut fx, 2, member_ports[2]).await;
+        fx.wait_for(&monitor, &n1, "primary", Duration::from_secs(240))
+            .await;
+        fx.wait_for(&monitor, &n2, "secondary", Duration::from_secs(240))
+            .await;
+
+        let rows = Arc::new(std::sync::Mutex::new(vec![
+            member_row(0, "monitor", &monitor, monitor_port),
+            member_row(1, "replica", &n1, member_ports[1]),
+            member_row(2, "replica", &n2, member_ports[2]),
+        ]));
+        let table = Arc::new(PrimaryEndpointTable::new());
+        let feeder = cluster.feed(table.clone(), endpoint_port, rows.clone());
+        let _endpoint = PrimaryEndpointServer::spawn(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            table.control_plane(),
+            ForwarderSettings::default(),
+        );
+        let _app = open_app_through(endpoint_port).await;
+        assert_eq!(
+            app_write(endpoint_port, "before")
+                .await
+                .expect("write before"),
+            member_ports[1],
+            "before the member change writes land on n1"
+        );
+
+        // ---- Add n3 ----
+        let n3 = cluster.start_member(&mut fx, 3, member_ports[3]).await;
+        fx.wait_for(&monitor, &n3, "secondary", Duration::from_secs(240))
+            .await;
+        rows.lock()
+            .unwrap()
+            .push(member_row(3, "replica", &n3, member_ports[3]));
+
+        // ---- Remove n2, as remove_cluster_member does: its container,
+        // then its registration with the monitor, then its row ----
+        fx.docker
+            .remove_container(
+                &n2,
+                Some(RemoveContainerOptions {
+                    force: true,
+                    v: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("remove n2's container");
+        // As production removes a member: a graceful drop, which n2 never
+        // confirms with its container gone, then a forced one while the
+        // monitor still lists it. n2 must end up gone from the monitor, not
+        // merely assigned `dropped`.
+        use temps_providers_postgres::cluster_membership::{drop_node_command, MonitorDrop};
+        let listed = |state: &str| {
+            state
+                .lines()
+                .any(|line| line.split('|').next().map(str::trim) == Some(n2.as_str()))
+        };
+        let (code, out) = fx
+            .exec(
+                &monitor,
+                drop_node_command(&n2, MonitorDrop::Graceful),
+                Some("postgres"),
+            )
+            .await;
+        let mut state = fx.state(&monitor).await;
+        if listed(&state) {
+            let (forced_code, forced_out) = fx
+                .exec(
+                    &monitor,
+                    drop_node_command(&n2, MonitorDrop::Force),
+                    Some("postgres"),
+                )
+                .await;
+            assert_eq!(
+                forced_code, 0,
+                "the forced drop of n2 failed (the graceful one exited {code}: {out}): {forced_out}"
+            );
+            state = fx.state(&monitor).await;
+        }
+        assert!(!listed(&state), "the monitor still lists n2:\n{state}");
+        rows.lock().unwrap().retain(|row| row.container_name != n2);
+        assert_eq!(
+            app_write(endpoint_port, "between")
+                .await
+                .expect("write between"),
+            member_ports[1],
+            "with n2 gone writes still land on n1"
+        );
+
+        // ---- Switch over to n3, the member added after the app deployed ----
+        fx.wait_for(&monitor, &n3, "secondary", Duration::from_secs(120))
+            .await;
+        cluster.promote(&fx, &n3).await;
+        let switched = Instant::now();
+        let landed = first_write_after(&fx, &monitor, endpoint_port, switched).await;
+        assert_eq!(
+            landed, member_ports[3],
+            "the app's unchanged connection string reaches n3, a member it was never told about"
+        );
+
+        // The member list the app would have been deployed with instead
+        // (n1, n2; POSTGRES_URL without the endpoint) has no writable member
+        // left: n1 is a standby and n2 is gone.
+        let stale_list = tokio_postgres::connect(
+            &format!(
+                "host=127.0.0.1,127.0.0.1 port={},{} user=appuser password={APP_PASSWORD} \
+                 dbname=appdb connect_timeout=3 target_session_attrs=read-write",
+                member_ports[1], member_ports[2]
+            ),
+            tokio_postgres::NoTls,
+        )
+        .await;
+        assert!(
+            stale_list.is_err(),
+            "the deploy-time member list found no writable member after the change"
+        );
+
+        feeder.abort();
+    })
+    .catch_unwind()
+    .await;
+    fx.cleanup().await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// The writable member among `candidates` the monitor reports and assigns,
+/// if any.
+fn writable_member(state: &str, candidates: &[&str]) -> Option<String> {
+    state.lines().find_map(|line| {
+        let cols: Vec<&str> = line.split('|').map(str::trim).collect();
+        let writable = |s: &str| matches!(s, "primary" | "wait_primary" | "single");
+        (cols.len() >= 7 && candidates.contains(&cols[0]) && writable(cols[5]) && writable(cols[6]))
+            .then(|| cols[0].to_string())
+    })
+}
+
+/// Whether a monitor `state` read lists every one of `lost` and shows
+/// `survivor` at the failover's `report_lsn` step (reported or assigned),
+/// where it waits for every listed member's LSN.
+fn stalled_on_lost_members(state: &str, lost: &[&str], survivor: &str) -> bool {
+    let rows: Vec<Vec<&str>> = state
+        .lines()
+        .map(|line| line.split('|').map(str::trim).collect::<Vec<_>>())
+        .filter(|cols| cols.len() >= 7)
+        .collect();
+    let listed = |name: &str| rows.iter().any(|cols| cols[0] == name);
+    let waiting = rows
+        .iter()
+        .any(|cols| cols[0] == survivor && (cols[5] == "report_lsn" || cols[6] == "report_lsn"));
+    lost.iter().all(|name| listed(name)) && waiting
+}
+
+/// Cut `container` off the test network, as its host disappearing does: the
+/// monitor and the other members stop reaching it and it stops reaching
+/// them.
+async fn lose_host(fx: &Fixture, container: &str) {
+    fx.docker
+        .disconnect_network(
+            &fx.network,
+            bollard::models::NetworkDisconnectRequest {
+                container: container.to_string(),
+                force: Some(true),
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("disconnect {container}: {e}"));
+}
+
+/// F-ha-11: lose the primary's host, let the cluster fail over, then lose
+/// the new primary's host too. The monitor keeps both lost members, still
+/// reading `primary` (assigned `demoted`/`draining`), and the last member
+/// waits in `report_lsn` for their WAL positions: no primary. Once they are
+/// dropped from the monitor with `--force` (a plain drop waits for a
+/// confirmation a lost member never sends) it is promoted within seconds,
+/// and a dropped old primary whose host returns does not accept writes.
+#[tokio::test]
+async fn the_last_member_is_promoted_once_lost_members_are_force_dropped() {
+    use temps_providers_postgres::cluster_membership::{drop_node_command, MonitorDrop};
+
+    let Some(mut fx) = Fixture::new().await else {
+        return;
+    };
+    let ports = free_ports(4);
+    let member_ports = [ports[0], ports[1], ports[2], ports[3]];
+    let cluster = TestCluster::new(&fx, ports[0]);
+    let monitor = cluster.monitor.clone();
+
+    let result = std::panic::AssertUnwindSafe(async {
+        cluster.start_member(&mut fx, 0, member_ports[0]).await;
+        let n1 = cluster.start_member(&mut fx, 1, member_ports[1]).await;
+        fx.wait_for(&monitor, &n1, "single", Duration::from_secs(240))
+            .await;
+        let n2 = cluster.start_member(&mut fx, 2, member_ports[2]).await;
+        let n3 = cluster.start_member(&mut fx, 3, member_ports[3]).await;
+        fx.wait_for(&monitor, &n1, "primary", Duration::from_secs(240))
+            .await;
+        fx.wait_for(&monitor, &n2, "secondary", Duration::from_secs(240))
+            .await;
+        fx.wait_for(&monitor, &n3, "secondary", Duration::from_secs(240))
+            .await;
+
+        // ---- The primary's host disappears; the cluster fails over ----
+        lose_host(&fx, &n1).await;
+        let started = Instant::now();
+        let second = loop {
+            let state = fx.state(&monitor).await;
+            if let Some(name) = writable_member(&state, &[&n2, &n3]) {
+                break name;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(180),
+                "no failover after losing n1:\n{state}"
+            );
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        };
+        let last = if second == n2 { n3.clone() } else { n2.clone() };
+        eprintln!("failed over to {second} after {:?}", started.elapsed());
+
+        // ---- The new primary's host disappears too ----
+        // The survivor reaches the failover's `report_lsn` step and waits
+        // there on the lost registrations, which never report theirs.
+        lose_host(&fx, &second).await;
+        let lost_at = Instant::now();
+        let stuck = loop {
+            let state = fx.state(&monitor).await;
+            if stalled_on_lost_members(&state, &[&n1, &second], &last) {
+                break state;
+            }
+            // Generous: the poll ends as soon as the stall shows, and a
+            // loaded host can take minutes to notice two lost keepers.
+            assert!(
+                lost_at.elapsed() < Duration::from_secs(240),
+                "{last} never reached report_lsn with {n1} and {second} still listed:\n{state}"
+            );
+            assert_eq!(
+                writable_member(&state, &[&last]),
+                None,
+                "with both lost members still listed the last member is not promoted:\n{state}"
+            );
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        };
+        eprintln!("{last} waits on the lost members:\n{stuck}");
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let still = fx.state(&monitor).await;
+        assert!(
+            stalled_on_lost_members(&still, &[&n1, &second], &last)
+                && writable_member(&still, &[&last]).is_none(),
+            "{last} stays waiting, unpromoted, while the lost members are listed:\n{still}"
+        );
+
+        // ---- Temps drops the lost members, forced ----
+        for lost in [&n1, &second] {
+            let (code, out) = fx
+                .exec(
+                    &monitor,
+                    drop_node_command(lost, MonitorDrop::Force),
+                    Some("postgres"),
+                )
+                .await;
+            assert_eq!(code, 0, "force-drop {lost}: {out}");
+        }
+        let dropped = Instant::now();
+        let promoted = loop {
+            let state = fx.state(&monitor).await;
+            if let Some(name) = writable_member(&state, &[&last]) {
+                break (name, state);
+            }
+            assert!(
+                dropped.elapsed() < Duration::from_secs(180),
+                "{last} was not promoted after the lost members were dropped:\n{state}"
+            );
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        };
+        eprintln!(
+            "{} writable {:?} after the forced drops:\n{}",
+            promoted.0,
+            dropped.elapsed(),
+            promoted.1
+        );
+        assert!(
+            !promoted.1.contains(&n1) && !promoted.1.contains(&second),
+            "the dropped members are gone from the monitor:\n{}",
+            promoted.1
+        );
+
+        // ---- n1's host comes back: what does a dropped old primary do? ----
+        fx.docker
+            .connect_network(
+                &fx.network,
+                bollard::models::NetworkConnectRequest {
+                    container: n1.clone(),
+                    endpoint_config: None,
+                },
+            )
+            .await
+            .expect("reconnect n1");
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        let (code, out) = fx
+            .exec(
+                &n1,
+                vec![
+                    "bash".into(),
+                    "-c".into(),
+                    format!(
+                        "psql -h /tmp -p {} -U postgres -d postgres -Atc 'select pg_is_in_recovery()' \
+                         || psql -p {} -U postgres -d postgres -Atc 'select pg_is_in_recovery()'",
+                        member_ports[1], member_ports[1]
+                    ),
+                ],
+                Some("postgres"),
+            )
+            .await;
+        // Cut off from the monitor and its standbys, its keeper stopped
+        // Postgres during the partition, so the forced drop leaves no second
+        // writable primary behind when the host returns. Accepted: a standby
+        // answer, or psql's own "could not connect" (exit 2) because no
+        // server is running. Anything else (the exec failing, another
+        // error) proves nothing about n1 and fails the test.
+        let refused_connection = code == 2
+            && (out.contains("No such file or directory")
+                || out.contains("Connection refused")
+                || out.contains("could not connect")
+                || out.contains("the database system is shutting down"));
+        assert!(
+            out.trim() == "t" || refused_connection,
+            "the dropped old primary must be a standby or not running after its host \
+             returned (exit {code}): {out}"
+        );
+        let after = fx.state(&monitor).await;
+        assert_eq!(
+            writable_member(&after, &[&last]),
+            Some(last.clone()),
+            "the promoted member stays the primary:\n{after}"
+        );
     })
     .catch_unwind()
     .await;

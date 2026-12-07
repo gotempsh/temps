@@ -62,6 +62,7 @@ mod node_placement;
 mod preview;
 mod reconcile;
 mod records;
+mod retention;
 mod source_import;
 
 use agent_run::{ensure_not_agent_run, run_status_is_terminal};
@@ -315,6 +316,17 @@ pub struct SandboxSummary {
     pub egress_policy: temps_sandbox_providers::SandboxEgressPolicy,
     /// Whether the sandbox's outbound connections are recorded.
     pub egress_recording: bool,
+    /// When the sandbox started counting toward the stopped-sandbox
+    /// retention (see [`retention::retention_counted_from`]); `None` for a
+    /// sandbox the retention never destroys. Internal: the response carries
+    /// [`Self::retention_destroys_at`] instead.
+    pub retention_counted_from: Option<chrono::DateTime<chrono::Utc>>,
+    /// When this sandbox becomes eligible for the stopped-sandbox retention
+    /// to destroy it, unless it is resumed first; a later pass destroys it.
+    /// `None` when it never will (running, a workspace, retention set to 0),
+    /// or when the setting or the retention clock could not be read. Filled
+    /// by the service with the stored setting.
+    pub retention_destroys_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl From<&sandboxes::Model> for SandboxSummary {
@@ -354,6 +366,8 @@ impl From<&sandboxes::Model> for SandboxSummary {
             },
             egress_policy: m.egress_policy.0.clone(),
             egress_recording: m.egress_recording,
+            retention_counted_from: retention::retention_counted_from(m),
+            retention_destroys_at: None,
         }
     }
 }
@@ -675,6 +689,24 @@ impl SandboxService {
         public_id_value: &str,
         user_id: i32,
     ) -> Result<sandboxes::Model, SandboxError> {
+        let row = self.find_owned(public_id_value, user_id).await?;
+        if row.status == "destroyed" {
+            return Err(SandboxError::NotFound {
+                sandbox_id: public_id_value.to_string(),
+            });
+        }
+        Ok(row)
+    }
+
+    /// [`Self::find_by_public_id`] without refusing a destroyed sandbox, for
+    /// reading its history only (the events timeline says why it is gone).
+    /// Ownership is enforced the same way; nothing that acts on a sandbox
+    /// may use this.
+    pub(crate) async fn find_owned(
+        &self,
+        public_id_value: &str,
+        user_id: i32,
+    ) -> Result<sandboxes::Model, SandboxError> {
         if !public_id::is_valid(public_id_value) {
             return Err(SandboxError::NotFound {
                 sandbox_id: public_id_value.to_string(),
@@ -689,11 +721,6 @@ impl SandboxService {
             })?;
         if row.user_id != Some(user_id) {
             // Don't leak existence to non-owners.
-            return Err(SandboxError::NotFound {
-                sandbox_id: public_id_value.to_string(),
-            });
-        }
-        if row.status == "destroyed" {
             return Err(SandboxError::NotFound {
                 sandbox_id: public_id_value.to_string(),
             });

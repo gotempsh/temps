@@ -75,6 +75,7 @@ mod domains;
 mod drain_plan;
 mod error;
 mod failover_recovery;
+mod failover_return;
 mod guards;
 mod images;
 mod lifecycle;
@@ -95,6 +96,7 @@ pub use containers::{
 pub use domains::ComposePublicUrlContext;
 pub use error::DeploymentError;
 pub use failover_recovery::RecoveryPlacement;
+pub use failover_return::ReturnedReplica;
 pub use queries::RepoReference;
 pub use redeploy::{RedeploySource, MAX_REDEPLOY_PLAN_BATCH};
 pub use route_confirm::ROUTE_REMOVAL_CONFIRM_TIMEOUT;

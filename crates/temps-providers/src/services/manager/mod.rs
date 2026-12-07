@@ -24,18 +24,23 @@ pub(crate) use healthcheck::{HEALTHCHECK_CHANNEL, HEALTHCHECK_WRITES};
 mod import;
 mod lifecycle;
 pub mod link_env_aliases;
+mod lost_members;
 mod managed_s3;
 mod member_addresses;
 mod member_watch;
 mod networking;
+mod node_loss;
+mod pending_removals;
 mod persistence;
 mod project_links;
 mod readiness;
 mod remote;
+mod restore_network;
 mod restored_databases;
 mod runtime_limits;
 mod s3_reach;
 mod server_tls;
+mod stale_member_links;
 mod stats_poll;
 mod wal_health;
 
@@ -45,6 +50,8 @@ pub use healthcheck::{
     service_overrides, HealthcheckApplied, HealthcheckCapability, ServiceHealthcheck,
     ServiceHealthcheckUpdate,
 };
+pub(crate) use lost_members::monitor_lost_member;
+pub use lost_members::{LostClusterMember, LostMemberSweep};
 pub use member_addresses::{MemberAddressError, CONTROL_PLANE_MEMBER_FOLLOW_INTERVAL};
 pub use member_watch::{
     abandoned_cluster_claim, member_restart_delay, member_watch_decision, AbandonedClaim,
@@ -53,6 +60,13 @@ pub use member_watch::{
     MEMBER_REMOVING_STATUS, MEMBER_RESTART_BASE_DELAY, MEMBER_RESTART_CLAIM_STATUS,
     MEMBER_RESTART_MAX_DELAY, MEMBER_RESTART_STABLE_AFTER,
 };
+pub use node_loss::{
+    ClusterMemberRemoval, LostNode, OrphanedServiceContainer, RestoredLostServices,
+    ServiceDeletion, ServiceOnLostNode, LOST_NODE_ALARM_REASON, LOST_NODE_RECOVERY_HEARTBEAT_SECS,
+    MEMBER_STATUS_UNREACHABLE, SERVICE_STATUS_UNAVAILABLE,
+};
+pub use pending_removals::FinishedMemberRemovals;
+pub use restore_network::{routes_to, OverlayRestoreNetwork};
 pub use restored_databases::{
     InventoryError, InventoryRole, LinkedDatabase, LinkedEnvironment, PostgresInventory,
     ServiceLinkedDatabases, MAX_INVENTORY_ENTRIES,

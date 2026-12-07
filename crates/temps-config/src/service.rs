@@ -1668,10 +1668,19 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
     /// installs emit `http://` links instead of dead `https://` ones.
     pub async fn get_url_scheme(&self) -> Result<String, ConfigServiceError> {
         let settings = self.get_settings().await?;
-        Ok(match settings.external_url.as_deref() {
-            Some(url) if url.starts_with("http://") => "http".to_string(),
-            _ => "https".to_string(),
-        })
+        Ok(Self::url_scheme_of(settings.external_url.as_deref()).to_string())
+    }
+
+    /// The rule of [`Self::get_url_scheme`] over a console URL already read:
+    /// "http" only when one is set and starts with `http://`, "https"
+    /// otherwise, a missing one included. The proxy's redirect default and
+    /// the reachability check of a certificate both follow it, so they
+    /// cannot disagree about which installs send their apps on to HTTPS.
+    pub fn url_scheme_of(external_url: Option<&str>) -> &'static str {
+        match external_url {
+            Some(url) if url.starts_with("http://") => "http",
+            _ => "https",
+        }
     }
 
     /// Why CDN `provider` (`"cloudflare"` or `"bunny"`) cannot be turned on as

@@ -621,7 +621,8 @@ down together.
   | `POSTGRES_URL` | `postgresql://user:pass@temps-node.internal:6040,host1:port1,host2:port2/db?target_session_attrs=read-write&tcp_user_timeout=30000` | Drivers that understand multi-host URLs: psycopg, asyncpg, pgx, postgres.js, tokio-postgres. The cluster's stable primary endpoint comes first and the members follow, so the app reaches the primary even where the endpoint is not served. |
   | `POSTGRES_PRIMARY_URL` | `postgresql://user:pass@temps-node.internal:6040/db`, the cluster's stable primary endpoint | Drivers that cannot parse a multi-host URL, such as node-postgres (`pg`), which throws `TypeError: Invalid URL` on `POSTGRES_URL`. Read it in the app, or alias `DATABASE_URL` to it on the service link. |
   | `PGCONNECT_TIMEOUT` | `3` | libpq and pgx: how many seconds to wait for one host before trying the next. |
-  | `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | The member hosts, the first member's port and the credentials | Building a connection yourself. |
+  | `POSTGRES_HOST`, `POSTGRES_PORT` | Always the same hosts: `temps-node.internal` and the endpoint's port while apps get the endpoint; otherwise the member hosts and one port per host (`host1,host2` and `6041,6042`), or one port when every member uses the same one | Building a connection yourself, read together as libpq reads `PGHOST` and `PGPORT`. Prefer `POSTGRES_URL` or `POSTGRES_PRIMARY_URL`: only they carry `target_session_attrs=read-write` or name the primary, so a connection built from the member list alone can land on a read-only standby. |
+  | `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB` | The credentials and the database | Building a connection yourself. |
 
   `DATABASE_URL` is a variable alias on the service link, not a variable the
   cluster injects. Temps adds `{"DATABASE_URL": "POSTGRES_URL"}` when the
@@ -657,6 +658,8 @@ of these holds, until it no longer does and the app is redeployed:
   the app's policy, so such a node serves no endpoints;
 - another process holds a cluster's endpoint port on a node (only that
   cluster's apps are affected; each node reports the ports it listens on);
+- the node's host firewall drops containers' connections to a cluster's
+  endpoint port (see [the host firewall](#endpoint-host-firewall) below);
 - the cluster has members on the control plane that workers cannot reach,
   because its members address each other by overlay name.
 
@@ -671,7 +674,10 @@ of these holds, until it no longer does and the app is redeployed:
   primary, and a write there can fail with SQLSTATE `25006` (read-only
   transaction) once it is a standby. A new connection made mid-switchover waits
   up to 5 seconds for the new primary.
-- **Members added, removed or moved** are followed the same way.
+- **Members added, removed or moved** are followed the same way. An app that
+  was given the members' addresses instead keeps the ones it was deployed with:
+  after a member is added or removed, Temps logs which linked projects still
+  hold the old list, and they reach the new members only once redeployed.
 - **When the control plane is unreachable or restarting**, every endpoint keeps
   forwarding to the last primary it was told about, until the control plane has
   heard from that cluster's monitor again.
@@ -691,6 +697,25 @@ What your app should do:
   should use `POSTGRES_URL`, whose members follow the endpoint.
 - Apps deployed before this release keep the members' addresses they were
   deployed with: redeploy them once to use the endpoint.
+
+#### The host firewall {{ anchor: true, id: 'endpoint-host-firewall' }}
+
+The endpoint listens on an address of the host, so an app's connection to it
+passes the host's inbound firewall. Each node adds one accept rule per endpoint
+port, from its app network's bridge to the gateway, with the iptables backends
+it finds (ufw's included). The rule is tagged and removed when the cluster goes
+away. firewalld already accepts traffic from Docker's bridges.
+
+Each node also connects to its endpoint ports from inside a running app
+container every minute. A port the firewall still drops (a pure-nftables rule
+set, or a rule ahead of Temps') is no longer reported as served, so apps
+deployed afterwards get the members' addresses instead of waiting out
+`PGCONNECT_TIMEOUT` on every new connection, and the node logs a warning with
+the rule to add, for example:
+
+```bash
+sudo ufw allow in on br-0123456789ab from 172.20.0.0/16 to 172.20.0.1 proto tcp port 6040
+```
 
 <Warning>
   The endpoint is not served where Docker runs in a VM (Docker Desktop, Colima),

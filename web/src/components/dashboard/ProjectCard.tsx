@@ -29,6 +29,7 @@ import { VisitorSparkline } from './VisitorSparkline'
 import { ProjectCardMedia } from './ProjectCardMedia'
 import { projectCardTraffic } from './project-card-traffic'
 import {
+  healthLabel,
   projectHealthIndicator,
   type ProjectHealthIndicator,
   type ProjectHealthTone,
@@ -82,8 +83,27 @@ const HEALTH_TONE_STYLES: Record<
 }
 
 /**
+ * A project's name and its health on one row. The health can be two statuses
+ * ("Up · this computer only") and is never cut, so where the two do not fit
+ * (a phone, a narrow column) it goes under the name instead of squeezing the
+ * name to nothing.
+ */
+const NAME_ROW = 'flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5'
+
+const REACH_TONE_TEXT = {
+  ok: 'text-emerald-700 dark:text-emerald-400',
+  warn: 'text-amber-700 dark:text-amber-400',
+  bad: 'text-red-700 dark:text-red-400',
+  idle: 'text-muted-foreground',
+} as const
+
+/**
  * Always rendered. There is no health state — including "we could not measure
  * it" — that is better communicated by drawing nothing.
+ *
+ * Whether the app answers is the dot. Whether visitors can get to it is said
+ * beside it, in words and in its own colour, when it is not simply yes: "Up ·
+ * not reachable" is two statuses, never one merged colour.
  */
 export function ProjectHealth({
   indicator,
@@ -91,15 +111,37 @@ export function ProjectHealth({
   indicator: ProjectHealthIndicator
 }) {
   const tone = HEALTH_TONE_STYLES[indicator.tone]
+  const reach = indicator.reach
 
   return (
     <span
       className={`inline-flex shrink-0 items-center gap-1.5 text-xs ${tone.text}`}
-      title={`${indicator.label}: ${indicator.detail}`}
+      title={
+        reach
+          ? `${healthLabel(indicator)}: ${indicator.detail} ${reach.detail}`
+          : `${indicator.label}: ${indicator.detail}`
+      }
     >
       <span className={`inline-block size-2 rounded-full ${tone.dot}`} />
-      <span className="sr-only">{indicator.label}</span>
-      <span className="sr-only">. {indicator.detail}</span>
+      {reach ? (
+        <>
+          <span data-status="answers">{indicator.label}</span>
+          <span className="text-muted-foreground" aria-hidden="true">
+            ·
+          </span>
+          <span data-status="reach" className={REACH_TONE_TEXT[reach.tone]}>
+            {reach.label}
+          </span>
+          <span className="sr-only">
+            . {indicator.detail} {reach.detail}
+          </span>
+        </>
+      ) : (
+        <>
+          <span className="sr-only">{indicator.label}</span>
+          <span className="sr-only">. {indicator.detail}</span>
+        </>
+      )}
     </span>
   )
 }
@@ -360,8 +402,8 @@ export function ProjectCard({
               plugin={project.is_plugin}
             />
             <div className="min-w-0 flex-1">
-              <div className="flex min-w-0 items-center gap-2">
-                <span className="truncate font-semibold group-hover:underline">
+              <div data-row="name" className={NAME_ROW}>
+                <span className="min-w-0 max-w-full truncate font-semibold group-hover:underline">
                   {project.name}
                 </span>
                 <ProjectHealth indicator={healthIndicator} />
@@ -438,8 +480,8 @@ export function ProjectCard({
             className="size-8"
           />
           <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <span className="truncate text-sm font-medium group-hover:underline">
+            <div data-row="name" className={NAME_ROW}>
+              <span className="min-w-0 max-w-full truncate text-sm font-medium group-hover:underline">
                 {project.name}
               </span>
               <ProjectHealth indicator={healthIndicator} />
@@ -507,8 +549,8 @@ export function ProjectCard({
           className="size-9"
         />
         <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <span className="truncate font-medium group-hover:underline">
+          <div data-row="name" className={NAME_ROW}>
+            <span className="min-w-0 max-w-full truncate font-medium group-hover:underline">
               {project.name}
             </span>
             <ProjectHealth indicator={healthIndicator} />

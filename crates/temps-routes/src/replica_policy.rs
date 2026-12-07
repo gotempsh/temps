@@ -4,7 +4,7 @@
 //! Runtime state is shared by every hostname for a replica and retained on reload.
 use crate::BackendEntry;
 use std::sync::{
-    atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering},
     Arc, OnceLock,
 };
 use std::time::{Duration, Instant};
@@ -75,6 +75,10 @@ pub struct ReplicaState {
     /// [`now_ms`] until which the replica is out of rotation; 0 when it is
     /// in rotation.
     ejected_until_ms: AtomicU64,
+    /// The node the replica runs on has stopped sending heartbeats
+    /// ([`temps_core::node_liveness`]). Set by each route reload, which the
+    /// node liveness watch triggers when a node goes silent or comes back.
+    node_unreachable: AtomicBool,
 }
 
 impl ReplicaState {
@@ -87,6 +91,23 @@ impl ReplicaState {
     fn out_of_rotation_at(&self, now: impl FnOnce() -> u64) -> bool {
         let until = self.ejected_until_ms.load(Ordering::Relaxed);
         until != 0 && until > now()
+    }
+
+    /// Whether the node the replica runs on has gone silent. Requests skip
+    /// such a replica while any other is available, without paying a connect
+    /// timeout to find out.
+    pub fn node_unreachable(&self) -> bool {
+        self.node_unreachable.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_node_unreachable(&self, unreachable: bool) {
+        self.node_unreachable.store(unreachable, Ordering::Relaxed);
+    }
+
+    /// Whether selection passes the replica over while another is
+    /// available: its node is silent, or the request path ejected it.
+    fn passed_over_at(&self, now: impl FnOnce() -> u64) -> bool {
+        self.node_unreachable() || self.out_of_rotation_at(now)
     }
 
     /// Called for the replica a request was given: when its ejection has
@@ -316,7 +337,7 @@ fn another_in_rotation(backends: &[BackendEntry], index: usize, avoid: &[String]
     backends
         .iter()
         .enumerate()
-        .any(|(i, b)| i != index && !avoid.contains(&b.address) && !b.state.out_of_rotation())
+        .any(|(i, b)| i != index && !avoid.contains(&b.address) && !b.state.passed_over_at(now_ms))
 }
 
 fn reserve_candidate(backend: &BackendEntry, had_capacity: bool) -> Option<InFlightGuard> {
@@ -365,11 +386,12 @@ fn select_candidate_after_snapshot(
     }
     let has_untried = backends.iter().any(|b| !avoid.contains(&b.address));
     let tried_or_untried = |b: &BackendEntry| !has_untried || !avoid.contains(&b.address);
-    // Replicas the request path took out of rotation are skipped while any
-    // other candidate is in it; a route whose every replica is out still
-    // tries them, so ejection can never make it unreachable on its own.
+    // Replicas the request path took out of rotation, and replicas on a
+    // node that stopped sending heartbeats, are skipped while any other
+    // candidate is in rotation; a route whose every replica is out still
+    // tries them, so neither can make it unreachable on its own.
     let now = std::cell::OnceCell::new();
-    let out = |b: &BackendEntry| b.state.out_of_rotation_at(|| *now.get_or_init(now_ms));
+    let out = |b: &BackendEntry| b.state.passed_over_at(|| *now.get_or_init(now_ms));
     let has_in_rotation = backends.iter().any(|b| tried_or_untried(b) && !out(b));
     let untried = |b: &BackendEntry| tried_or_untried(b) && (!has_in_rotation || !out(b));
     let has_healthy = backends
@@ -729,6 +751,52 @@ mod tests {
         for cursor in 0..6 {
             let (index, _guard) = reserve(&backends, cursor).unwrap();
             assert_eq!(index, 1, "cursor {cursor} chose the ejected replica");
+        }
+    }
+
+    /// A replica at its own address, with no capacity limit or probe.
+    fn replica(port: u16) -> BackendEntry {
+        BackendEntry {
+            address: format!("10.0.0.1:{port}"),
+            capacity: None,
+            check_health: false,
+            ..entry(0)
+        }
+    }
+
+    #[test]
+    fn a_replica_on_a_silent_node_gets_no_requests_while_another_can_serve() {
+        let backends = vec![replica(8001), replica(8002), replica(8003)];
+        backends[1].state.set_node_unreachable(true);
+        for cursor in 0..12 {
+            let (index, _guard) = reserve(&backends, cursor).unwrap();
+            assert_ne!(
+                index, 1,
+                "cursor {cursor} chose the replica on the silent node"
+            );
+        }
+        // Its node is back: it is in rotation again on the next request.
+        backends[1].state.set_node_unreachable(false);
+        assert!((0..6).any(|cursor| reserve(&backends, cursor).unwrap().0 == 1));
+    }
+
+    #[test]
+    fn a_route_whose_every_replica_is_on_silent_nodes_still_tries_them() {
+        let backends = vec![replica(8001), replica(8002)];
+        backends[0].state.set_node_unreachable(true);
+        backends[1].state.set_node_unreachable(true);
+        let (index, _guard) = reserve(&backends, 0).expect("fails open");
+        assert!(index < 2);
+    }
+
+    #[test]
+    fn a_retry_avoids_the_replica_it_tried_and_the_silent_node() {
+        let backends = vec![replica(8001), replica(8002), replica(8003)];
+        backends[2].state.set_node_unreachable(true);
+        let tried = [backends[0].address.clone()];
+        for cursor in 0..6 {
+            let (index, _guard) = reserve_avoiding(&backends, cursor, &tried).unwrap();
+            assert_eq!(index, 1, "cursor {cursor}");
         }
     }
 

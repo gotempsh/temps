@@ -775,6 +775,13 @@ impl SandboxExt for SandboxBackendDriver {
             .map_err(|e| self.fail("release orphaned resources of", name, e))
     }
 
+    async fn release_orphaned_keeping_data(&self, name: &str) -> Result<(), DriverError> {
+        self.provider
+            .release_orphaned_resources_keeping_data(name)
+            .await
+            .map_err(|e| self.fail("release orphaned resources of", name, e))
+    }
+
     async fn is_alive(&self, handle: &InstanceHandle) -> Result<bool, DriverError> {
         self.provider
             .is_alive(&self.handle(handle))

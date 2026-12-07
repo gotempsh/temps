@@ -1897,3 +1897,611 @@ mod env_override_tests {
             .contains("PG*"));
     }
 }
+
+/// What the restore asked of its network, and the state of the container
+/// each time it did.
+#[derive(Default)]
+struct RecordingRestoreNetwork {
+    calls: tokio::sync::Mutex<Vec<(String, String, Option<String>)>>,
+    docker: Option<Arc<Docker>>,
+    refuse: Option<String>,
+}
+
+impl RecordingRestoreNetwork {
+    async fn record(
+        &self,
+        step: &str,
+        container: &str,
+    ) -> std::result::Result<(), crate::externalsvc::RestoreNetworkError> {
+        let state = match &self.docker {
+            Some(docker) => docker
+                .inspect_container(
+                    container,
+                    None::<bollard::query_parameters::InspectContainerOptions>,
+                )
+                .await
+                .ok()
+                .and_then(|c| c.state)
+                .and_then(|s| s.status)
+                .map(|s| s.to_string()),
+            None => None,
+        };
+        self.calls
+            .lock()
+            .await
+            .push((step.to_string(), container.to_string(), state));
+        match &self.refuse {
+            Some(reason) => Err(crate::externalsvc::RestoreNetworkError::OverlayNotSetUp {
+                network: "temps0".to_string(),
+                source: reason.clone().into(),
+            }),
+            None => Ok(()),
+        }
+    }
+
+    async fn steps(&self) -> Vec<(String, String, Option<String>)> {
+        self.calls.lock().await.clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::externalsvc::RestoreContainerNetwork for RecordingRestoreNetwork {
+    async fn attach(
+        &self,
+        container: &str,
+    ) -> std::result::Result<(), crate::externalsvc::RestoreNetworkError> {
+        self.record("attach", container).await
+    }
+
+    async fn await_routes(
+        &self,
+        container: &str,
+    ) -> std::result::Result<(), crate::externalsvc::RestoreNetworkError> {
+        self.record("await_routes", container).await
+    }
+}
+
+fn unreachable_docker_service(name: &str) -> PostgresService {
+    PostgresService::new(
+        name.to_string(),
+        Arc::new(
+            Docker::connect_with_http("http://127.0.0.1:1", 1, bollard::API_DEFAULT_VERSION)
+                .unwrap(),
+        ),
+    )
+}
+
+/// Inside a restore with a network every container joins it; outside one,
+/// or once the restore ended, nothing is asked of any network.
+#[tokio::test]
+async fn a_restore_network_is_joined_only_during_its_restore() {
+    let service = unreachable_docker_service("restore-network-scope");
+    let network = Arc::new(RecordingRestoreNetwork::default());
+
+    service
+        .join_restore_network("postgres-before")
+        .await
+        .expect("no network outside a restore");
+    let joined = service
+        .with_restore_network(
+            Some(network.clone() as Arc<dyn crate::externalsvc::RestoreContainerNetwork>),
+            service.join_restore_network("postgres-during"),
+        )
+        .await;
+    joined.expect("the network accepted the container");
+    service
+        .join_restore_network("postgres-after")
+        .await
+        .expect("the network is forgotten when the restore ends");
+
+    let steps: Vec<_> = network
+        .steps()
+        .await
+        .into_iter()
+        .map(|(step, container, _)| (step, container))
+        .collect();
+    assert_eq!(
+        steps,
+        vec![
+            ("attach".to_string(), "postgres-during".to_string()),
+            ("await_routes".to_string(), "postgres-during".to_string()),
+        ]
+    );
+}
+
+/// Reported in review: a rollback after a failed restore recreated the
+/// original container through the same path, so a network that failed the
+/// restore kept the original stopped too. The rollback joins nothing, and
+/// the restore's network is back once it ends.
+#[tokio::test]
+async fn a_rollback_does_not_join_the_restores_network() {
+    let service = unreachable_docker_service("restore-network-rollback");
+    let network = Arc::new(RecordingRestoreNetwork::default());
+
+    service
+        .with_restore_network(
+            Some(network.clone() as Arc<dyn crate::externalsvc::RestoreContainerNetwork>),
+            async {
+                service
+                    .without_restore_network(service.join_restore_network("postgres-original"))
+                    .await
+                    .expect("nothing to join during a rollback");
+                service
+                    .join_restore_network("postgres-restored")
+                    .await
+                    .expect("the restore's network is back");
+            },
+        )
+        .await;
+
+    let containers: Vec<_> = network
+        .steps()
+        .await
+        .into_iter()
+        .map(|(_, container, _)| container)
+        .collect();
+    assert_eq!(
+        containers,
+        vec![
+            "postgres-restored".to_string(),
+            "postgres-restored".to_string()
+        ]
+    );
+}
+
+/// A container that cannot join fails the restore with the container and
+/// the reason, and the network is still forgotten afterwards.
+#[tokio::test]
+async fn a_container_that_cannot_join_fails_the_restore_saying_why() {
+    let service = unreachable_docker_service("restore-network-refused");
+    let network = Arc::new(RecordingRestoreNetwork {
+        refuse: Some("no such network".to_string()),
+        ..Default::default()
+    });
+
+    let error = service
+        .with_restore_network(
+            Some(network.clone() as Arc<dyn crate::externalsvc::RestoreContainerNetwork>),
+            service.attach_restore_network("postgres-copy"),
+        )
+        .await
+        .expect_err("the attach was refused");
+
+    let message = error.to_string();
+    assert!(message.contains("postgres-copy"), "{message}");
+    assert!(message.contains("overlay network"), "{message}");
+    assert!(message.contains("is not set up on this host"), "{message}");
+    service
+        .attach_restore_network("postgres-copy")
+        .await
+        .expect("forgotten after a failed restore too");
+    assert_eq!(network.steps().await.len(), 1);
+}
+
+/// Reported: the container a new-service restore created on the control
+/// plane was never attached to the overlay, so it could not reach the
+/// backup's store on a worker. It is attached once created and before it
+/// starts (a container rebuilt after the data swap starts straight into
+/// recovery, which fetches WAL from the store), and the restore waits for
+/// its routes once it runs.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn a_restore_container_joins_its_network_before_it_starts() {
+    let docker = match Docker::connect_with_local_defaults() {
+        Ok(d) => d,
+        Err(_) => {
+            println!("Docker not available, skipping");
+            return;
+        }
+    };
+    if docker.ping().await.is_err() {
+        println!("Docker not available, skipping");
+        return;
+    }
+    let docker = Arc::new(docker);
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let service = PostgresService::new(format!("restore-net-{}", &suffix[..8]), docker.clone());
+    let network = Arc::new(RecordingRestoreNetwork {
+        docker: Some(docker.clone()),
+        ..Default::default()
+    });
+    let port = find_available_port(5432).expect("an OS-bindable port should exist");
+    let config = ServiceConfig {
+        name: service.name.clone(),
+        service_type: ServiceType::Postgres,
+        version: None,
+        parameters: serde_json::json!({
+            "host": "localhost",
+            "port": port.to_string(),
+            "database": "testdb",
+            "username": "testuser",
+            "password": "testpass123",
+            "max_connections": 100,
+            "ssl_mode": "disable",
+            "docker_image": "gotempsh/postgres-walg:18-bookworm"
+        }),
+    };
+
+    let created = service
+        .with_restore_network(
+            Some(network.clone() as Arc<dyn crate::externalsvc::RestoreContainerNetwork>),
+            service.init(config),
+        )
+        .await;
+    let steps = network.steps().await;
+    let container = service.get_container_name();
+    let _ = service.remove().await;
+    created.expect("the restore's container is created");
+
+    assert_eq!(
+        steps,
+        vec![
+            (
+                "attach".to_string(),
+                container.clone(),
+                Some("created".to_string())
+            ),
+            (
+                "await_routes".to_string(),
+                container,
+                Some("running".to_string())
+            ),
+        ],
+        "attached while created, routes awaited once running"
+    );
+}
+
+/// CodeRabbit on #2305: an imported container is started again, not
+/// rebuilt, after the data swap. It starts straight into recovery too, so
+/// it joins the restore's network before it starts and its routes (and the
+/// marker its recovery waits for) are confirmed before Temps waits for its
+/// health.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn an_imported_container_restarted_by_a_restore_rejoins_its_network() {
+    let docker = match Docker::connect_with_local_defaults() {
+        Ok(d) => d,
+        Err(_) => {
+            println!("Docker not available, skipping");
+            return;
+        }
+    };
+    if docker.ping().await.is_err() {
+        println!("Docker not available, skipping");
+        return;
+    }
+    let docker = Arc::new(docker);
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let service = PostgresService::new(format!("restore-imp-{}", &suffix[..8]), docker.clone());
+    let port = find_available_port(5432).expect("an OS-bindable port should exist");
+    let config = ServiceConfig {
+        name: service.name.clone(),
+        service_type: ServiceType::Postgres,
+        version: None,
+        parameters: serde_json::json!({
+            "host": "localhost",
+            "port": port.to_string(),
+            "database": "testdb",
+            "username": "testuser",
+            "password": "testpass123",
+            "max_connections": 100,
+            "ssl_mode": "disable",
+            "docker_image": "gotempsh/postgres-walg:18-bookworm"
+        }),
+    };
+
+    let outcome = async {
+        service
+            .init(config)
+            .await
+            .map_err(|e| format!("init: {e}"))?;
+        let container = service.get_container_name();
+        // From here on the service treats the container as imported: the
+        // operator's, started again rather than rebuilt.
+        if let Some(config) = service.config.write().await.as_mut() {
+            config.container_name = Some(container.clone());
+        }
+        docker
+            .stop_container(
+                &container,
+                None::<bollard::query_parameters::StopContainerOptions>,
+            )
+            .await
+            .map_err(|e| format!("stop: {e}"))?;
+
+        let network = Arc::new(RecordingRestoreNetwork {
+            docker: Some(docker.clone()),
+            ..Default::default()
+        });
+        service
+            .with_restore_network(
+                Some(network.clone() as Arc<dyn crate::externalsvc::RestoreContainerNetwork>),
+                service.start(),
+            )
+            .await
+            .map_err(|e| format!("start: {e}"))?;
+        Ok::<_, String>((container, network.steps().await))
+    }
+    .await;
+    if let Some(config) = service.config.write().await.as_mut() {
+        config.container_name = None;
+    }
+    let _ = service.remove().await;
+    let (container, steps) = outcome.expect("the imported container restarts");
+
+    assert_eq!(
+        steps,
+        vec![
+            (
+                "attach".to_string(),
+                container.clone(),
+                Some("exited".to_string())
+            ),
+            (
+                "await_routes".to_string(),
+                container,
+                Some("running".to_string())
+            ),
+        ],
+        "attached while stopped, routes awaited once running"
+    );
+}
+
+/// A restore whose container could not join its network leaves that
+/// container created but never started. Removing the service (what a failed
+/// restore does) must remove it and its volume all the same: Docker answers
+/// "already stopped" to the stop that comes first.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn a_container_that_never_started_is_removed_with_its_volume() {
+    let docker = match Docker::connect_with_local_defaults() {
+        Ok(d) => d,
+        Err(_) => {
+            println!("Docker not available, skipping");
+            return;
+        }
+    };
+    if docker.ping().await.is_err() {
+        println!("Docker not available, skipping");
+        return;
+    }
+    let docker = Arc::new(docker);
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let service = PostgresService::new(format!("restore-gone-{}", &suffix[..8]), docker.clone());
+    let network = Arc::new(RecordingRestoreNetwork {
+        refuse: Some("no such network".to_string()),
+        ..Default::default()
+    });
+    let port = find_available_port(5432).expect("an OS-bindable port should exist");
+    let config = ServiceConfig {
+        name: service.name.clone(),
+        service_type: ServiceType::Postgres,
+        version: None,
+        parameters: serde_json::json!({
+            "host": "localhost",
+            "port": port.to_string(),
+            "database": "testdb",
+            "username": "testuser",
+            "password": "testpass123",
+            "max_connections": 100,
+            "ssl_mode": "disable",
+            "docker_image": "gotempsh/postgres-walg:18-bookworm"
+        }),
+    };
+
+    let created = service
+        .with_restore_network(
+            Some(network as Arc<dyn crate::externalsvc::RestoreContainerNetwork>),
+            service.init(config),
+        )
+        .await;
+    assert!(created.is_err(), "the attach was refused");
+    let container = service.get_container_name();
+    let state = docker
+        .inspect_container(&container, None::<InspectContainerOptions>)
+        .await
+        .ok()
+        .and_then(|c| c.state)
+        .and_then(|s| s.status)
+        .map(|s| s.to_string());
+    let removed = service.remove().await;
+    let container_left = docker
+        .inspect_container(&container, None::<InspectContainerOptions>)
+        .await
+        .is_ok();
+    let [volume] = postgres_volume_names(&service.name);
+    let volume_left = docker.inspect_volume(&volume).await.is_ok();
+    if container_left || volume_left {
+        let _ = docker
+            .remove_container(
+                &container,
+                Some(bollard::query_parameters::RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                }),
+            )
+            .await;
+        let _ = docker
+            .remove_volume(
+                &volume,
+                None::<bollard::query_parameters::RemoveVolumeOptions>,
+            )
+            .await;
+    }
+
+    assert_eq!(state.as_deref(), Some("created"), "it never started");
+    removed.expect("removing a container that never started succeeds");
+    assert!(!container_left, "the container {container} was left behind");
+    assert!(!volume_left, "the volume {volume} was left behind");
+}
+
+#[test]
+fn a_failed_health_wait_carries_the_containers_state_and_last_log_lines() {
+    let stopped = crate::externalsvc::restore_container_state::StoppedContainer {
+        status: "restarting".to_string(),
+        exit_code: Some(1),
+        restarts: 3,
+    };
+    let message = container_health_message(
+        "PostgreSQL container 'orders' health check timed out after 90s".to_string(),
+        Some((
+            stopped,
+            "FATAL:  could not load server certificate file \"/missing/server.crt\"".to_string(),
+        )),
+    );
+    assert_eq!(
+        message,
+        "PostgreSQL container 'orders' health check timed out after 90s: the container is \
+         restarting, last exit code 1, restarted 3 times while Temps waited for it; its last \
+         log lines:\nFATAL:  could not load server certificate file \"/missing/server.crt\""
+    );
+    // A container that is serving but not healthy yet adds nothing.
+    assert_eq!(
+        container_health_message("timed out".to_string(), None),
+        "timed out"
+    );
+}
+
+/// A PostgreSQL container that refuses to start (here: TLS on, naming a
+/// certificate that is not there) under a restart policy never exits: the
+/// health wait used to end with a bare timeout. It now reports the
+/// server's own error.
+#[cfg(feature = "docker-tests")]
+#[tokio::test]
+async fn a_crash_looping_container_fails_the_health_wait_with_its_startup_error() {
+    use bollard::models::{
+        ContainerCreateBody, HealthConfig, HostConfig, RestartPolicy, RestartPolicyNameEnum,
+    };
+    use bollard::query_parameters::{
+        CreateContainerOptionsBuilder, CreateImageOptionsBuilder, RemoveContainerOptions,
+        StartContainerOptions,
+    };
+    use futures::StreamExt;
+
+    let docker = match Docker::connect_with_local_defaults() {
+        Ok(d) => d,
+        Err(_) => {
+            println!("Docker not available, skipping");
+            return;
+        }
+    };
+    if docker.ping().await.is_err() {
+        println!("Docker not available, skipping");
+        return;
+    }
+    let Some(image) = super::super::config::default_docker_image() else {
+        panic!("no default image");
+    };
+    if docker.inspect_image(&image).await.is_err() {
+        let (repo, tag) = image.rsplit_once(':').unwrap_or((&image, "latest"));
+        let mut pull = docker.create_image(
+            Some(
+                CreateImageOptionsBuilder::new()
+                    .from_image(repo)
+                    .tag(tag)
+                    .build(),
+            ),
+            None,
+            None,
+        );
+        while let Some(step) = pull.next().await {
+            if let Err(e) = step {
+                println!("Cannot pull {image}, skipping: {e}");
+                return;
+            }
+        }
+    }
+
+    let name = format!(
+        "health-crash-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    );
+    let docker = Arc::new(docker);
+    struct Remove(Arc<Docker>, String);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            let docker = self.0.clone();
+            let name = self.1.clone();
+            let _ = std::thread::spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                runtime.block_on(async move {
+                    let _ = docker
+                        .remove_container(
+                            &name,
+                            Some(RemoveContainerOptions {
+                                force: true,
+                                v: true,
+                                ..Default::default()
+                            }),
+                        )
+                        .await;
+                });
+            })
+            .join();
+        }
+    }
+    let _remove = Remove(docker.clone(), name.clone());
+    docker
+        .create_container(
+            Some(CreateContainerOptionsBuilder::new().name(&name).build()),
+            ContainerCreateBody {
+                image: Some(image.clone()),
+                cmd: Some(
+                    [
+                        "postgres",
+                        "-c",
+                        "ssl=on",
+                        "-c",
+                        "ssl_cert_file=/var/lib/postgresql/missing/server.crt",
+                        "-c",
+                        "ssl_key_file=/var/lib/postgresql/missing/server.key",
+                    ]
+                    .map(String::from)
+                    .to_vec(),
+                ),
+                env: Some(vec!["POSTGRES_PASSWORD=health-crash-test".to_string()]),
+                healthcheck: Some(HealthConfig {
+                    test: Some(
+                        ["CMD-SHELL", "pg_isready -U postgres"]
+                            .map(String::from)
+                            .to_vec(),
+                    ),
+                    interval: Some(1_000_000_000),
+                    timeout: Some(1_000_000_000),
+                    retries: Some(3),
+                    ..Default::default()
+                }),
+                host_config: Some(HostConfig {
+                    restart_policy: Some(RestartPolicy {
+                        name: Some(RestartPolicyNameEnum::ALWAYS),
+                        maximum_retry_count: None,
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    docker
+        .start_container(&name, None::<StartContainerOptions>)
+        .await
+        .unwrap();
+
+    let service = PostgresService::new("health-crash-test".to_string(), docker.clone());
+    let error = service
+        .wait_for_container_health_within(&docker, &name, Duration::from_secs(30))
+        .await
+        .expect_err("a server that cannot start is never healthy")
+        .to_string();
+    assert!(error.contains("its last log lines"), "{error}");
+    assert!(
+        error.contains("could not load server certificate file"),
+        "{error}"
+    );
+}

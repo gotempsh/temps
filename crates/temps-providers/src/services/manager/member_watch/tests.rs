@@ -518,6 +518,7 @@ fn abandoned_cluster_claims_are_told_apart() {
 #[cfg(feature = "docker-tests")]
 mod docker {
     use super::*;
+    use crate::services::manager::cluster_members::RemovalQuorum;
     use crate::services::test_support::*;
     use bollard::query_parameters::{
         CreateContainerOptionsBuilder, InspectContainerOptions, RemoveContainerOptions,
@@ -940,6 +941,214 @@ mod docker {
     }
 
     /// The member row of cluster `service_id`'s only member.
+    async fn member_at(
+        manager: &ExternalServiceManager,
+        service_id: i32,
+        ordinal: i32,
+    ) -> service_members::Model {
+        service_members::Entity::find()
+            .filter(service_members::Column::ServiceId.eq(service_id))
+            .filter(service_members::Column::Ordinal.eq(ordinal))
+            .one(manager.db.as_ref())
+            .await
+            .unwrap()
+            .expect("the member")
+    }
+
+    /// CodeRabbit on #2287: two removals that both counted the data members
+    /// before either held the cluster could both pass the quorum check, and
+    /// two lost members could leave the cluster with none. The count is
+    /// taken under the row lock and skips members already being removed.
+    #[tokio::test]
+    async fn concurrent_member_removals_cannot_both_pass_the_quorum_check() {
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let name = unique("quorum-lost");
+        let lost = insert_cluster_at_auth_version(
+            &manager,
+            &name,
+            None,
+            &[
+                ("monitor", "running"),
+                ("replica", "unreachable"),
+                ("replica", "unreachable"),
+            ],
+        )
+        .await;
+        let (first, second) = (
+            member_at(&manager, lost, 1).await,
+            member_at(&manager, lost, 2).await,
+        );
+        let admitted = manager
+            .hold_member_for_removal(
+                lost,
+                &first,
+                &RemovalQuorum::replaced_by(Some(second.container_name.as_str())),
+            )
+            .await
+            .expect("a lost member of two may go once the other is the primary");
+        assert!(!admitted.already_admitted, "a first removal");
+        // A provisioning task failing late must not hand the reserved
+        // member back to the count.
+        manager
+            .fail_member(first.id, "late provisioning failure".to_string())
+            .await;
+        assert_eq!(
+            member_at(&manager, lost, 1).await.status,
+            MEMBER_REMOVING_STATUS
+        );
+        let refused = manager
+            .hold_member_for_removal(
+                lost,
+                &second,
+                &RemovalQuorum::replaced_by(Some(first.container_name.as_str())),
+            )
+            .await;
+        assert!(
+            matches!(
+                &refused,
+                Err(ExternalServiceError::ParameterValidationFailed { reason, .. })
+                    if reason.contains("1 data member(s) that still protect it")
+            ),
+            "the last data member stays: {refused:?}"
+        );
+        assert_eq!(member_at(&manager, lost, 2).await.status, "unreachable");
+        // CodeRabbit on #2306: `first` is the row as read before the
+        // removal above marked it (`unreachable`), as a second, concurrent
+        // DELETE would hold it. The hold tells a retry from the row it reads
+        // under the lock, so that request keeps the member registered when
+        // its drop fails, even with the monitor unreadable.
+        assert_eq!(first.status, "unreachable");
+        let retried = manager
+            .hold_member_for_removal(lost, &first, &RemovalQuorum::replaced_by(None))
+            .await
+            .expect("a retried removal finishes, even once its node is back");
+        assert!(retried.already_admitted, "decided from the locked row");
+        let failed_drop = Err(ExternalServiceError::InternalError {
+            reason: "pg_autoctl drop node failed".to_string(),
+        });
+        assert!(
+            crate::services::manager::cluster_members::removal_left_registered(
+                &failed_drop,
+                false,
+                retried.already_admitted,
+            )
+            .is_some(),
+            "a retried removal whose drop failed keeps the member"
+        );
+
+        let name = unique("quorum-live");
+        let live = insert_cluster_at_auth_version(
+            &manager,
+            &name,
+            None,
+            &[
+                ("replica", "running"),
+                ("replica", "running"),
+                ("replica", "running"),
+            ],
+        )
+        .await;
+        manager
+            .hold_member_for_removal(
+                live,
+                &member_at(&manager, live, 0).await,
+                &RemovalQuorum::replaced_by(None),
+            )
+            .await
+            .expect("one of three may go");
+        let refused = manager
+            .hold_member_for_removal(
+                live,
+                &member_at(&manager, live, 1).await,
+                &RemovalQuorum::replaced_by(None),
+            )
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(ExternalServiceError::ParameterValidationFailed { .. })
+            ),
+            "a second removal would leave one: {refused:?}"
+        );
+    }
+
+    /// CodeRabbit on #2287: the lowered floor for a lost member rests on the
+    /// primary that replaced it. A writer Temps does not track, or one a
+    /// concurrent removal already holds, confirms nothing about the member
+    /// that would remain, so the usual floor applies.
+    #[tokio::test]
+    async fn the_lowered_floor_needs_a_tracked_replacement_not_being_removed() {
+        let (manager, _test_db) = setup_test_manager_or_skip!();
+        let name = unique("quorum-replacement");
+        let service_id = insert_cluster_at_auth_version(
+            &manager,
+            &name,
+            None,
+            &[
+                ("monitor", "running"),
+                ("replica", "unreachable"),
+                ("replica", "running"),
+                ("replica", "running"),
+            ],
+        )
+        .await;
+        let lost = member_at(&manager, service_id, 1).await;
+        let promoted = member_at(&manager, service_id, 2).await;
+        // CodeRabbit on #2306: the member marked lost protects nothing, so
+        // of these three only two count, and neither may go.
+        let refused = manager
+            .hold_member_for_removal(service_id, &promoted, &RemovalQuorum::replaced_by(None))
+            .await;
+        assert!(
+            matches!(
+                &refused,
+                Err(ExternalServiceError::ParameterValidationFailed { reason, .. })
+                    if reason.contains("2 data member(s) that still protect it")
+            ),
+            "a member marked lost does not count for another's removal: {refused:?}"
+        );
+        // A removal of the promoted member already under way (admitted
+        // before the other was lost).
+        let mut removing: service_members::ActiveModel = promoted.clone().into();
+        removing.status = Set(MEMBER_REMOVING_STATUS.to_string());
+        removing.update(manager.db.as_ref()).await.unwrap();
+
+        for (replacement, why) in [
+            (promoted.container_name.as_str(), "is itself being removed"),
+            ("postgres-untracked-9", "is not a member Temps tracks"),
+        ] {
+            let refused = manager
+                .hold_member_for_removal(
+                    service_id,
+                    &lost,
+                    &RemovalQuorum::replaced_by(Some(replacement)),
+                )
+                .await;
+            assert!(
+                matches!(
+                    &refused,
+                    Err(ExternalServiceError::ParameterValidationFailed { reason, .. })
+                        if reason.contains("2 data member(s) that still protect it")
+                ),
+                "a replacement that {why} keeps the usual floor: {refused:?}"
+            );
+            assert_eq!(
+                member_at(&manager, service_id, 1).await.status,
+                "unreachable"
+            );
+        }
+
+        let remaining = member_at(&manager, service_id, 3).await;
+        manager
+            .hold_member_for_removal(
+                service_id,
+                &lost,
+                &RemovalQuorum::replaced_by(Some(format!("node-{}", remaining.ordinal).as_str())),
+            )
+            .await
+            .expect("a tracked replacement, known by its legacy monitor name, lowers the floor");
+    }
+
     async fn only_member(
         manager: &ExternalServiceManager,
         service_id: i32,
@@ -1300,11 +1509,17 @@ mod docker {
     async fn removing_a_member_fences_a_stale_claim() {
         let (manager, _test_db) = setup_test_manager_or_skip!();
         let name = unique("removefence");
+        // Three data members, so removing one keeps quorum.
         let service_id = insert_cluster_at_auth_version(
             &manager,
             &name,
             None,
-            &[("monitor", "running"), ("replica", "stopped")],
+            &[
+                ("monitor", "running"),
+                ("replica", "stopped"),
+                ("replica", "stopped"),
+                ("replica", "stopped"),
+            ],
         )
         .await;
         let (_, stalled) = manager
@@ -1327,7 +1542,7 @@ mod docker {
             .expect("the replica");
 
         manager
-            .hold_member_for_removal(service_id, &replica)
+            .hold_member_for_removal(service_id, &replica, &RemovalQuorum::replaced_by(None))
             .await
             .unwrap();
         assert!(!manager.refresh_cluster_claim(&stalled).await.unwrap());
@@ -1784,19 +1999,31 @@ mod docker {
         let (manager, _test_db) = setup_test_manager_or_skip!();
         let mut containers = containers_for(&manager);
         let name = unique("removing");
-        let service_id =
-            insert_cluster_at_auth_version(&manager, &name, None, &[("replica", "exited")]).await;
+        // Two more data members, so removing one keeps quorum.
+        let service_id = insert_cluster_at_auth_version(
+            &manager,
+            &name,
+            None,
+            &[
+                ("replica", "exited"),
+                ("replica", "stopped"),
+                ("replica", "stopped"),
+            ],
+        )
+        .await;
         let container = format!("postgres-{name}-0");
         exited_container(&mut containers, &container).await;
         let service = manager.get_service(service_id).await.unwrap();
-        let member = only_member(&manager, service_id).await;
+        let member = member_at(&manager, service_id, 0).await;
 
         let claim = manager
             .claim_running_cluster_for_member_restart(service_id)
             .await
             .unwrap()
             .expect("claim");
-        let refused = manager.hold_member_for_removal(service_id, &member).await;
+        let refused = manager
+            .hold_member_for_removal(service_id, &member, &RemovalQuorum::replaced_by(None))
+            .await;
         assert!(
             matches!(
                 refused,
@@ -1805,13 +2032,13 @@ mod docker {
             "{refused:?}"
         );
         assert_eq!(
-            member_status(&manager, service_id).await,
+            member_at(&manager, service_id, 0).await.status,
             MEMBER_EXITED_STATUS
         );
         assert!(manager.release_member_restart_claim(&claim).await.unwrap());
 
         manager
-            .hold_member_for_removal(service_id, &member)
+            .hold_member_for_removal(service_id, &member, &RemovalQuorum::replaced_by(None))
             .await
             .expect("removal may begin on a running cluster");
         let mut claim = manager
