@@ -568,9 +568,10 @@ impl AttachmentService {
     }
 
     /// [`Self::store_batch`], except that with `defer_missing_owner` a batch
-    /// whose event or feedback is not stored yet is handed back untouched
-    /// and uncounted, for the uploader to try again: the error spool writes
-    /// an event after ingest has acknowledged it.
+    /// whose event or feedback is not stored yet, or whose owner cannot be
+    /// looked up because the database is unavailable, is handed back
+    /// untouched and uncounted, for the uploader to try again: the error
+    /// spool writes an event after ingest has acknowledged it.
     pub async fn try_store_batch(
         &self,
         store: &dyn PayloadBlobStore,
@@ -581,6 +582,17 @@ impl AttachmentService {
         let project_id = batch.project_id;
         let owner = match self.resolve_owner(batch).await {
             Ok(owner) => owner,
+            // A database that is down delays the owner without making it
+            // missing: the batch waits, within the same limits, as for an
+            // owner the spool has not written yet.
+            Err(ErrorTrackingError::Database(error)) if defer_missing_owner => {
+                tracing::warn!(
+                    project_id,
+                    "could not look up the owner of the attachments of event {} in project {project_id}; they wait and are tried again: {error}",
+                    batch.sdk_event_id
+                );
+                return Ok(StoreAttempt::OwnerPending);
+            }
             Err(error) => {
                 outcome.failed = batch.attachments.len() as u64;
                 self.record(outcome);

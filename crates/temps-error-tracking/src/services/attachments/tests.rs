@@ -1207,6 +1207,40 @@ mod storage {
 /// Attachments wait for their owner for a minute, and longer while the
 /// error spool still holds events acknowledged before they arrived: the
 /// owner is behind the digester, not missing.
+/// An envelope the spool accepted while the database is down: its event
+/// arrives after recovery, so its files wait instead of being dropped, and
+/// count as failed only once the uploader stops waiting.
+#[tokio::test]
+async fn attachments_wait_while_the_database_is_unavailable() {
+    let service = AttachmentService::new(Arc::new(DatabaseConnection::Disconnected));
+    let store = MemoryStore::default();
+    let batch = AttachmentBatch {
+        project_id: 4,
+        environment_id: None,
+        deployment_id: None,
+        sdk_event_id: "0123456789abcdef0123456789abcdef".into(),
+        attachments: vec![IncomingAttachment {
+            filename: "a.txt".into(),
+            content_type: "text/plain".into(),
+            attachment_type: STORED_ATTACHMENT_TYPE.into(),
+            body: Bytes::from_static(b"abc"),
+        }],
+    };
+    let attempt = service
+        .try_store_batch(&store, &batch, true)
+        .await
+        .expect("a deferred batch is handed back, not failed");
+    assert_eq!(attempt, StoreAttempt::OwnerPending);
+    assert_eq!(service.counts().failed, 0, "a waiting batch is not counted");
+
+    // Past the wait, the files are counted as failed.
+    assert!(service
+        .try_store_batch(&store, &batch, false)
+        .await
+        .is_err());
+    assert_eq!(service.counts().failed, 1);
+}
+
 #[test]
 fn attachments_wait_for_an_owner_the_spool_has_not_digested() {
     let late = OWNER_WAIT + Duration::from_secs(30);
