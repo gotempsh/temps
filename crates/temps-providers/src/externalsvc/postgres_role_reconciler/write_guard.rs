@@ -29,6 +29,20 @@ use crate::externalsvc::postgres_switchover::{format_lsn, settled_writable, stuc
 /// (a client may override read-only mode in its own session).
 pub const REFENCE_INTERVAL: Duration = Duration::from_secs(10);
 
+/// How often a member stuck rejoining gets its data directory's ownership
+/// repaired: [`rejoin_stuck`].
+pub const REJOIN_REPAIR_INTERVAL: Duration = Duration::from_secs(30);
+
+/// A member the monitor wants back as a standby (goal `catchingup`) that
+/// has not got there: pg_auto_failover is rewinding or copying it, and
+/// retries forever if its data directory holds an entry the postgres user
+/// cannot remove (one a WAL-G run as root left, F-ha-21). Temps' wrappers
+/// of `pg_rewind` and `pg_basebackup` then refuse before touching anything;
+/// giving those entries back lets the next attempt through.
+pub fn rejoin_stuck(node: &MonitorNode) -> bool {
+    node.goal_state == "catchingup" && node.reported_state != "catchingup"
+}
+
 /// What the guard needs from the platform: scripts in a member's container
 /// and the switchover registry.
 #[async_trait::async_trait]
@@ -44,6 +58,10 @@ pub trait MemberFence: Send + Sync {
         node: &MonitorNode,
     ) -> Result<RestoreOutcome, String>;
 
+    /// Give back to the postgres user every entry of `node`'s data
+    /// directory it does not own (as root); the number given back.
+    async fn repair_rejoin(&self, service_id: i32, node: &MonitorNode) -> Result<u64, String>;
+
     /// Whether a switchover of `service_id` is running: it owns the fence.
     fn switchover_active(&self, service_id: i32) -> bool;
 
@@ -58,6 +76,8 @@ pub struct GuardMemory {
     fenced_at: HashMap<String, Instant>,
     /// The writable primary whose read-write mode was last confirmed.
     confirmed_writable: Option<String>,
+    /// When each member stuck rejoining last had its ownership repaired.
+    repaired_at: HashMap<String, Instant>,
 }
 
 /// One pass of the guard over the monitor's `nodes`.
@@ -72,6 +92,41 @@ pub async fn guard_writes(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
+
+    // ---- give a member stuck rejoining its data directory back ----
+    let rejoining: Vec<&MonitorNode> = nodes.iter().filter(|n| rejoin_stuck(n)).collect();
+    lock()
+        .repaired_at
+        .retain(|name, _| rejoining.iter().any(|n| &n.nodename == name));
+    for node in rejoining {
+        let due = lock()
+            .repaired_at
+            .get(&node.nodename)
+            .is_none_or(|at| at.elapsed() >= REJOIN_REPAIR_INTERVAL);
+        if !due {
+            continue;
+        }
+        lock()
+            .repaired_at
+            .insert(node.nodename.clone(), Instant::now());
+        match fence.repair_rejoin(service_id, node).await {
+            Ok(0) => {}
+            Ok(repaired) => warn!(
+                service_id,
+                member = %node.nodename,
+                reported = %node.reported_state,
+                repaired,
+                "Gave back to the postgres user data-directory entries root owned on a member \
+                 rejoining as a standby, so pg_auto_failover can rewind or copy it"
+            ),
+            Err(reason) => warn!(
+                service_id,
+                member = %node.nodename,
+                %reason,
+                "Could not repair the data directory of a member stuck rejoining; retrying"
+            ),
+        }
+    }
 
     // ---- fence what the monitor is demoting but still takes writes ----
     let stuck = stuck_demotions(nodes);
@@ -221,6 +276,14 @@ mod tests {
             self.restore.ok_or_else(|| "agent unreachable".to_string())
         }
 
+        async fn repair_rejoin(&self, _: i32, node: &MonitorNode) -> Result<u64, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("repair:{}", node.nodename));
+            Ok(1)
+        }
+
         fn switchover_active(&self, _: i32) -> bool {
             self.active
         }
@@ -251,6 +314,39 @@ mod tests {
         // The next tick does not fence it again before the interval.
         guard_writes(&fence, 7, &nodes, &memory).await;
         assert_eq!(fence.calls(), ["fence:old"]);
+    }
+
+    /// F-ha-21: an old primary the monitor wants back as a standby that
+    /// cannot get there (pg_auto_failover retrying a rewind or a copy) gets
+    /// its data directory's ownership repaired, at most once per interval,
+    /// also while a switchover runs; one that rejoined does not.
+    #[tokio::test]
+    async fn a_member_stuck_rejoining_gets_its_data_directory_back() {
+        let fence = Recorder {
+            active: true,
+            ..Default::default()
+        };
+        let nodes = [
+            node("old", "demoted", "catchingup"),
+            node("new", "wait_primary", "wait_primary"),
+            node("rejoined", "catchingup", "catchingup"),
+        ];
+        let memory = Mutex::new(GuardMemory::default());
+        guard_writes(&fence, 7, &nodes, &memory).await;
+        assert_eq!(fence.calls(), ["repair:old"]);
+        guard_writes(&fence, 7, &nodes, &memory).await;
+        assert_eq!(
+            fence.calls(),
+            ["repair:old"],
+            "not again before the interval"
+        );
+
+        // Once it rejoined it is forgotten: a later stuck rejoin is repaired
+        // at once.
+        let rejoined = [node("old", "catchingup", "catchingup")];
+        guard_writes(&fence, 7, &rejoined, &memory).await;
+        guard_writes(&fence, 7, &nodes, &memory).await;
+        assert_eq!(fence.calls(), ["repair:old", "repair:old"]);
     }
 
     #[tokio::test]

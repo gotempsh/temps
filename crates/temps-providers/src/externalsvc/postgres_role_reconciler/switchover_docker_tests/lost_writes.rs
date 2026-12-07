@@ -394,6 +394,10 @@ impl super::super::MemberFence for RecordingFence<'_> {
         parse_restore(&out.stdout)
     }
 
+    async fn repair_rejoin(&self, _service_id: i32, _node: &MonitorNode) -> Result<u64, String> {
+        Ok(0)
+    }
+
     fn switchover_active(&self, _service_id: i32) -> bool {
         false
     }

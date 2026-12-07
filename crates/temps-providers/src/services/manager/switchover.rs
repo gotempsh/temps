@@ -298,6 +298,17 @@ impl ExternalServiceManager {
         member: &service_members::Model,
         script: &str,
     ) -> Result<ScriptOutput, ExternalServiceError> {
+        self.run_script_in_member_as(member, "postgres", script)
+            .await
+    }
+
+    /// [`Self::run_script_in_member`] as `user`.
+    pub(super) async fn run_script_in_member_as(
+        &self,
+        member: &service_members::Model,
+        user: &str,
+        script: &str,
+    ) -> Result<ScriptOutput, ExternalServiceError> {
         let cmd = vec!["sh".to_string(), "-c".to_string(), script.to_string()];
         let (exit_code, stdout, stderr) = if let Some(node_id) = member.node_id {
             let client = self.get_remote_client(node_id).await?;
@@ -305,7 +316,7 @@ impl ExternalServiceManager {
                 container_name: member.container_name.clone(),
                 command: cmd,
                 environment: HashMap::new(),
-                user: Some("postgres".to_string()),
+                user: Some(user.to_string()),
                 detach: false,
             };
             let result = retry_node_busy(&MEMBER_EXEC_BUSY_BACKOFF, || {
@@ -314,7 +325,7 @@ impl ExternalServiceManager {
             .await?;
             (result.exit_code, result.stdout, result.stderr)
         } else {
-            self.exec_in_local_container(&member.container_name, &cmd, Some("postgres"))
+            self.exec_in_local_container(&member.container_name, &cmd, Some(user))
                 .await?
         };
         Ok(ScriptOutput {
@@ -671,6 +682,29 @@ impl crate::externalsvc::postgres_role_reconciler::MemberFence for ExternalServi
             ));
         }
         parse_restore(&output.stdout)
+    }
+
+    async fn repair_rejoin(&self, service_id: i32, node: &MonitorNode) -> Result<u64, String> {
+        use crate::externalsvc::postgres_cluster_walg_backup::CLUSTER_PGDATA;
+        use crate::externalsvc::postgres_walg_backup::{
+            ownership_repair_command, parse_ownership_repair,
+        };
+        let member = self
+            .member_by_monitor_name(service_id, &node.nodename)
+            .await?;
+        // As root: only root can give back what root owns.
+        let output = self
+            .run_script_in_member_as(&member, "root", &ownership_repair_command(CLUSTER_PGDATA))
+            .await
+            .map_err(|e| e.to_string())?;
+        match (output.exit_code, parse_ownership_repair(&output.stdout)) {
+            (0, Some(repaired)) => Ok(repaired),
+            _ => Err(format!(
+                "the data directory's ownership repair exited with {}: {}",
+                output.exit_code,
+                output.stderr.trim()
+            )),
+        }
     }
 
     fn switchover_active(&self, service_id: i32) -> bool {

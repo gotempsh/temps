@@ -682,6 +682,19 @@ of these holds, until it no longer does and the app is redeployed:
   primary to step down and it still reports itself writable, Temps makes it
   read-only within one monitor read (about 5 seconds) and shows it under
   read-only members until the member is a standby again.
+- **The old primary rejoins as a standby on its own, and keeps its data until
+  it has.** pg_auto_failover rewinds it with `pg_rewind`, or else copies the
+  new primary into a separate directory and then replaces the data directory
+  with that copy. Temps runs WAL-G as the `postgres` user and, before each
+  backup, gives back to `postgres` any file in the data directory another user
+  owns, so nothing in it blocks that replacement. As a further guard, the
+  rewind runs only on a stopped, complete data directory, and neither step
+  starts while the data directory holds a file `postgres` cannot remove:
+  removal would otherwise stop half way and leave the member with no data. A
+  member waiting to rejoin has such files given back to `postgres` within about
+  30 seconds, and the next attempt succeeds without a restart. Its container
+  log shows `temps: refusing to let pg_autoctl replace ...` with the files
+  until then.
 - **A switchover or failover reaches a running app without a redeploy.** The
   control plane reads the monitor every 5 seconds and workers pick the change up
   within about 2 more.
