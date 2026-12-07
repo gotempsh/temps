@@ -42,6 +42,8 @@ import { ValidationError } from '../../utils/errors.js'
 import type { ListErrorEventsData } from '../../api/types.gen.js'
 
 interface ListOptions {
+  /** Set by the preAction hook once `-p` resolved a slug. */
+  projectName?: string
   projectId: string
   status?: string
   page?: string
@@ -219,6 +221,8 @@ export function groupLabel(group: Pick<ErrorGroupResponse, 'id' | 'short_id'>): 
 }
 
 interface StatsOptions {
+  /** Set by the preAction hook once `-p` resolved a slug. */
+  projectName?: string
   projectId: string
   json?: boolean
 }
@@ -232,6 +236,8 @@ interface TimelineOptions {
 }
 
 interface DashboardOptions {
+  /** Set by the preAction hook once `-p` resolved a slug. */
+  projectName?: string
   projectId: string
   days?: string
   compare?: boolean
@@ -421,6 +427,8 @@ interface SourceMapListOptions {
 }
 
 interface SourceMapReleasesOptions {
+  /** Set by the preAction hook once `-p` resolved a slug. */
+  projectName?: string
   projectId: string
   json?: boolean
 }
@@ -528,6 +536,55 @@ export async function resolveProjectOptions(command: Command): Promise<void> {
   if (value === undefined || !/^\d+$/.test(value)) await setupClient()
   const resolved = await resolveProjectFlag(value)
   command.setOptionValue('projectId', String(resolved.id))
+  command.setOptionValue('projectName', resolved.slug)
+}
+
+/**
+ * The project as output names it: its slug once `-p` resolved one, and the
+ * number only when the number is all the user gave.
+ */
+export function projectLabel(options: { projectId: string | number; projectName?: string }): string {
+  const name = options.projectName?.trim()
+  return name && name !== String(options.projectId) ? name : `project ${options.projectId}`
+}
+
+/** A group's short ID: the project's prefix and the group's number, `SHOP-12`. */
+const GROUP_SHORT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]*-\d+$/
+
+/** Help for `--group-id`, which takes a short ID as well as the number. */
+const GROUP_HELP = 'Error group ID or short ID (SHOP-12)'
+
+/**
+ * Resolve `--group-id` given as a short ID (`SHOP-12`, as the console and
+ * commit messages show it) to the group's number. Needs the project, so it
+ * runs after {@link resolveProjectOptions}. Only an exact match counts:
+ * `SHOP-1` never opens `SHOP-12`.
+ */
+export async function resolveGroupIdOption(command: Command): Promise<void> {
+  if (!command.options.some((option) => option.long === '--group-id')) return
+  const { groupId, projectId, projectName } = command.opts<{
+    groupId?: string
+    projectId?: string
+    projectName?: string
+  }>()
+  const value = groupId?.trim()
+  if (value === undefined || /^\d+$/.test(value) || projectId === undefined) return
+  if (!GROUP_SHORT_ID.test(value)) {
+    throw new ValidationError(`--group-id takes a group number or a short ID such as SHOP-12, not '${value}'`)
+  }
+  await setupClient()
+  const { data, error } = await listErrorGroups({
+    client,
+    path: { project_id: Number(projectId) },
+    query: { search: value, page_size: 5 },
+  })
+  if (error || !data) {
+    throw new Error(getErrorMessage(error) ?? `Could not look up error group ${value}`)
+  }
+  const wanted = value.toUpperCase()
+  const group = data.data.find((candidate) => candidate.short_id?.toUpperCase() === wanted)
+  if (!group) throw new ValidationError(`No error group ${wanted} in ${projectLabel({ projectId, projectName })}`)
+  command.setOptionValue('groupId', String(group.id))
 }
 
 export function registerErrorsCommands(program: Command): void {
@@ -535,7 +592,10 @@ export function registerErrorsCommands(program: Command): void {
     .command('errors')
     .alias('error')
     .description('Manage error tracking and error groups')
-    .hook('preAction', (_errors, action) => resolveProjectOptions(action))
+    .hook('preAction', async (_errors, action) => {
+      await resolveProjectOptions(action)
+      await resolveGroupIdOption(action)
+    })
 
   errors
     .command('list')
@@ -563,7 +623,7 @@ export function registerErrorsCommands(program: Command): void {
     .description('Assign an error group to a user or team, or unassign it')
     .option('-p, --project <slug-or-id>', PROJECT_HELP)
     .option('--project-id <slug-or-id>', 'Same as --project')
-    .requiredOption('--group-id <id>', 'Error group ID')
+    .requiredOption('--group-id <id>', GROUP_HELP)
     .option('--user-id <id>', 'Assign to this user')
     .option('--team-id <id>', 'Assign to this team')
     .option('--me', 'Assign to yourself')
@@ -576,7 +636,7 @@ export function registerErrorsCommands(program: Command): void {
     .description('Show error group details')
     .option('-p, --project <slug-or-id>', PROJECT_HELP)
     .option('--project-id <slug-or-id>', 'Same as --project')
-    .requiredOption('--group-id <id>', 'Error group ID')
+    .requiredOption('--group-id <id>', GROUP_HELP)
     .option('--json', 'Output in JSON format')
     .action(showErrorGroup)
 
@@ -586,7 +646,7 @@ export function registerErrorsCommands(program: Command): void {
       .description('Update error group status')
       .option('-p, --project <slug-or-id>', PROJECT_HELP)
     .option('--project-id <slug-or-id>', 'Same as --project')
-      .requiredOption('--group-id <id>', 'Error group ID')
+      .requiredOption('--group-id <id>', GROUP_HELP)
       .requiredOption('--status <status>', 'New status (unresolved, resolved, ignored)')
       .option('--assigned-to <email>', 'Assign to the user with this email ("" unassigns); see also errors assign')
   ).action(updateErrorGroupAction)
@@ -612,7 +672,7 @@ export function registerErrorsCommands(program: Command): void {
     .description('Merge other error groups into one surviving group')
     .option('-p, --project <slug-or-id>', PROJECT_HELP)
     .option('--project-id <slug-or-id>', 'Same as --project')
-    .requiredOption('--group-id <id>', 'Surviving error group ID')
+    .requiredOption('--group-id <id>', 'Surviving error group ID or short ID')
     .requiredOption('--source-group-ids <ids>', `Comma-separated group IDs to merge in (at most ${MAX_MERGE_SOURCES})`)
     .option('--json', 'Output in JSON format')
     .action(mergeErrorGroupsAction)
@@ -622,7 +682,7 @@ export function registerErrorsCommands(program: Command): void {
     .description('Take an error group back out of the merge it is part of')
     .option('-p, --project <slug-or-id>', PROJECT_HELP)
     .option('--project-id <slug-or-id>', 'Same as --project')
-    .requiredOption('--group-id <id>', 'Merged-away error group ID')
+    .requiredOption('--group-id <id>', 'Merged-away error group ID or short ID')
     .option('--json', 'Output in JSON format')
     .action(unmergeErrorGroupAction)
 
@@ -631,7 +691,7 @@ export function registerErrorsCommands(program: Command): void {
     .description('Split fingerprints out of an error group into a new one')
     .option('-p, --project <slug-or-id>', PROJECT_HELP)
     .option('--project-id <slug-or-id>', 'Same as --project')
-    .requiredOption('--group-id <id>', 'Error group ID')
+    .requiredOption('--group-id <id>', GROUP_HELP)
     .requiredOption('--fingerprints <hashes>', 'Comma-separated fingerprint hashes to move out')
     .option('--title <title>', 'Title for the new group')
     .option('--json', 'Output in JSON format')
@@ -642,7 +702,7 @@ export function registerErrorsCommands(program: Command): void {
     .description('List the fingerprints routing to an error group')
     .option('-p, --project <slug-or-id>', PROJECT_HELP)
     .option('--project-id <slug-or-id>', 'Same as --project')
-    .requiredOption('--group-id <id>', 'Error group ID')
+    .requiredOption('--group-id <id>', GROUP_HELP)
     .option('--json', 'Output in JSON format')
     .action(listErrorGroupFingerprintsAction)
 
@@ -660,7 +720,7 @@ export function registerErrorsCommands(program: Command): void {
       .description('List events in an error group')
       .option('-p, --project <slug-or-id>', PROJECT_HELP)
     .option('--project-id <slug-or-id>', 'Same as --project')
-      .requiredOption('--group-id <id>', 'Error group ID')
+      .requiredOption('--group-id <id>', GROUP_HELP)
       .option('--page <page>', 'Page number')
       .option('--page-size <size>', 'Page size')
       .option('--json', 'Output in JSON format'),
@@ -671,7 +731,7 @@ export function registerErrorsCommands(program: Command): void {
     .description('Show a specific error event, by its stored ID or the ID the SDK returned')
     .option('-p, --project <slug-or-id>', PROJECT_HELP)
     .option('--project-id <slug-or-id>', 'Same as --project')
-    .option('--group-id <id>', 'Error group ID (needed with a stored event ID)')
+    .option('--group-id <id>', 'Error group ID or short ID (needed with a stored event ID)')
     .requiredOption('--event-id <id>', 'Stored event ID, or the 32-hex-digit event ID the SDK returned')
     .option('--json', 'Output in JSON format')
     .action(showErrorEvent)
@@ -869,7 +929,7 @@ async function listErrorGroupsAction(flags: ListOptions): Promise<void> {
   }
 
   newline()
-  header(`${icons.info} Error Groups for Project ${projectId} (${pagination?.total_count ?? groups.length})`)
+  header(`${icons.info} Error Groups for ${projectLabel({ projectId, projectName: flags.projectName })} (${pagination?.total_count ?? groups.length})`)
 
   if (groups.length === 0) {
     info('No error groups found')
@@ -1485,7 +1545,7 @@ async function getErrorStatsAction(options: StatsOptions): Promise<void> {
   }
 
   newline()
-  header(`${icons.info} Error Statistics for Project ${projectId}`)
+  header(`${icons.info} Error Statistics for ${projectLabel({ projectId, projectName: options.projectName })}`)
   keyValue('Total Groups', stats.total_groups.toString())
   keyValue('Unresolved', colors.error(stats.unresolved_groups.toString()))
   keyValue('Resolved', colors.success(stats.resolved_groups.toString()))
@@ -1928,7 +1988,7 @@ async function listSourceMapReleases(options: SourceMapReleasesOptions): Promise
   }
 
   newline()
-  header(`${icons.info} Releases with Source Maps for Project ${projectId}`)
+  header(`${icons.info} Releases with Source Maps for ${projectLabel({ projectId, projectName: options.projectName })}`)
 
   if (result.releases.length === 0) {
     info('No releases with source maps found')
@@ -2059,7 +2119,7 @@ async function getErrorDashboardAction(options: DashboardOptions): Promise<void>
   }
 
   newline()
-  header(`${icons.info} Error Dashboard for Project ${projectId} (Last ${days} days)`)
+  header(`${icons.info} Error Dashboard for ${projectLabel({ projectId, projectName: options.projectName })} (Last ${days} days)`)
   keyValue('Period', `${new Date(dashboard.start_time).toLocaleDateString()} - ${new Date(dashboard.end_time).toLocaleDateString()}`)
   keyValue('Total Errors', dashboard.total_errors.toString())
   keyValue('Error Groups', dashboard.error_groups.toString())

@@ -51,6 +51,53 @@ describe('errors commands take the project like every other command', () => {
   })
 })
 
+describe('errors output names the project', () => {
+  test('by its slug once -p resolved one, by number only when a number is all it got', async () => {
+    const groups = { 'GET /projects/7/error-groups': { data: [], pagination: { total_count: 0 } } }
+    const bySlug = await runWithApi(registerErrorsCommands, ['errors', 'list', '-p', 'web'], { ...project, ...groups })
+    expect(bySlug.error).toBeUndefined()
+    expect(bySlug.stdout).toContain('Error Groups for web (0)')
+    expect(bySlug.stdout).not.toContain('Project 7')
+
+    const byId = await runWithApi(registerErrorsCommands, ['errors', 'list', '--project-id', '7'], groups)
+    expect(byId.stdout).toContain('Error Groups for project 7 (0)')
+  })
+})
+
+describe('errors commands take a group short ID', () => {
+  test('--group-id SHOP-12 is looked up, exact match only', async () => {
+    const run = await runWithApi(registerErrorsCommands, ['errors', 'show', '-p', 'web', '--group-id', 'r3-web-9', '--json'], {
+      ...project,
+      'GET /projects/7/error-groups': {
+        data: [
+          { id: 90, short_id: 'R3-WEB-90' },
+          { id: 9, short_id: 'R3-WEB-9' },
+        ],
+        page: 1,
+        page_size: 5,
+        total_count: 2,
+      },
+      'GET /projects/7/error-groups/9': group,
+    })
+    expect(run.error).toBeUndefined()
+    expect(run.requests).toEqual([
+      'GET /projects/by-slug/web',
+      'GET /projects/7/error-groups?search=r3-web-9&page_size=5',
+      'GET /projects/7/error-groups/9',
+    ])
+  })
+
+  test('an unknown short ID says so; a number needs no lookup', async () => {
+    const missing = await runWithApi(registerErrorsCommands, ['errors', 'show', '--project-id', '7', '--group-id', 'WEB-12', '--json'], {
+      'GET /projects/7/error-groups': { data: [], page: 1, page_size: 5, total_count: 0 },
+    })
+    expect(missing.error?.message).toBe('No error group WEB-12 in project 7')
+    const bad = await runWithApi(registerErrorsCommands, ['errors', 'show', '--project-id', '7', '--group-id', 'twelve', '--json'], {})
+    expect(bad.error?.message).toContain('--group-id takes a group number or a short ID')
+    expect(bad.requests).toEqual([])
+  })
+})
+
 describe('errors help', () => {
   test('every flag a command description names is one of its own options', () => {
     const errors = createProgram().commands.find((c) => c.name() === 'errors') as Command

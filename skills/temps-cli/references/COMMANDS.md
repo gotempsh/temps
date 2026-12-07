@@ -9818,7 +9818,7 @@ Assign an error group to a user or team, or unassign it
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--project-id <slug-or-id>` | Same as --project | - | No |
-| `--group-id <id>` | Error group ID | - | Yes |
+| `--group-id <id>` | Error group ID or short ID (SHOP-12) | - | Yes |
 | `--user-id <id>` | Assign to this user | - | No |
 | `--team-id <id>` | Assign to this team | - | No |
 | `--me` | Assign to yourself | - | No |
@@ -9837,7 +9837,7 @@ Show error group details
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--project-id <slug-or-id>` | Same as --project | - | No |
-| `--group-id <id>` | Error group ID | - | Yes |
+| `--group-id <id>` | Error group ID or short ID (SHOP-12) | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
 ### `errors update`
@@ -9850,7 +9850,7 @@ Update error group status
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--project-id <slug-or-id>` | Same as --project | - | No |
-| `--group-id <id>` | Error group ID | - | Yes |
+| `--group-id <id>` | Error group ID or short ID (SHOP-12) | - | Yes |
 | `--status <status>` | New status (unresolved, resolved, ignored) | - | Yes |
 | `--assigned-to <email>` | Assign to the user with this email ("" unassigns); see also errors assign | - | No |
 | `--ignore-for <duration>` | With ignore: come back after this long (30m, 12h, 7d, 2w) | - | No |
@@ -9899,7 +9899,7 @@ Merge other error groups into one surviving group
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--project-id <slug-or-id>` | Same as --project | - | No |
-| `--group-id <id>` | Surviving error group ID | - | Yes |
+| `--group-id <id>` | Surviving error group ID or short ID | - | Yes |
 | `--source-group-ids <ids>` | Comma-separated group IDs to merge in (at most 50) | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
@@ -9913,7 +9913,7 @@ Take an error group back out of the merge it is part of
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--project-id <slug-or-id>` | Same as --project | - | No |
-| `--group-id <id>` | Merged-away error group ID | - | Yes |
+| `--group-id <id>` | Merged-away error group ID or short ID | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
 ### `errors split`
@@ -9926,7 +9926,7 @@ Split fingerprints out of an error group into a new one
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--project-id <slug-or-id>` | Same as --project | - | No |
-| `--group-id <id>` | Error group ID | - | Yes |
+| `--group-id <id>` | Error group ID or short ID (SHOP-12) | - | Yes |
 | `--fingerprints <hashes>` | Comma-separated fingerprint hashes to move out | - | Yes |
 | `--title <title>` | Title for the new group | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -9941,7 +9941,7 @@ List the fingerprints routing to an error group
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--project-id <slug-or-id>` | Same as --project | - | No |
-| `--group-id <id>` | Error group ID | - | Yes |
+| `--group-id <id>` | Error group ID or short ID (SHOP-12) | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
 ### `errors filters`
@@ -10033,7 +10033,7 @@ Comment on an error group, or edit or delete a comment
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--project-id <id>` | Project ID | - | Yes |
-| `--group-id <id>` | Error group ID | - | Yes |
+| `--group-id <id>` | Error group ID or short ID (SHOP-12) | - | Yes |
 | `--body <text>` | The comment (at most 10,000 characters) | - | No |
 | `--edit <comment-id>` | Replace the text of your comment with --body | - | No |
 | `--delete <comment-id>` | Delete a comment (yours, or any as an administrator) | - | No |
@@ -10048,7 +10048,7 @@ Show the comments and history of an error group, newest first
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--project-id <id>` | Project ID | - | Yes |
-| `--group-id <id>` | Error group ID | - | Yes |
+| `--group-id <id>` | Error group ID or short ID (SHOP-12) | - | Yes |
 | `--page <n>` | Page number | `1` | No |
 | `--page-size <n>` | Entries per page (max 100) | `20` | No |
 | `--json` | Output in JSON format | - | No |
@@ -10263,7 +10263,7 @@ List the issues linked to an error group
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--project-id <id>` | Project ID | - | Yes |
-| `--group-id <id>` | Error group ID | - | Yes |
+| `--group-id <id>` | Error group ID or short ID (SHOP-12) | - | Yes |
 | `--refresh` | Read again whether each GitHub or GitLab issue is open | - | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -10276,7 +10276,7 @@ Open an issue for an error group in the project's GitHub or GitLab repository
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--project-id <id>` | Project ID | - | Yes |
-| `--group-id <id>` | Error group ID | - | Yes |
+| `--group-id <id>` | Error group ID or short ID (SHOP-12) | - | Yes |
 | `--title <title>` | Issue title (default: the group's title) | - | No |
 | `--json` | Output in JSON format | - | No |
 
@@ -10289,7 +10289,7 @@ Link an existing issue from any tracker to an error group
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--project-id <id>` | Project ID | - | Yes |
-| `--group-id <id>` | Error group ID | - | Yes |
+| `--group-id <id>` | Error group ID or short ID (SHOP-12) | - | Yes |
 | `--url <url>` | The issue URL | - | Yes |
 | `--title <title>` | What to call it (default: the issue's title, or its URL) | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -10303,7 +10303,7 @@ Unlink an issue from an error group; the issue itself is left as it is
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--project-id <id>` | Project ID | - | Yes |
-| `--group-id <id>` | Error group ID | - | Yes |
+| `--group-id <id>` | Error group ID or short ID (SHOP-12) | - | Yes |
 | `--link-id <id>` | Issue link ID (from `temps errors issues list`) | - | Yes |
 | `-y, --yes` | Skip confirmation | - | No |
 
@@ -10316,7 +10316,7 @@ Show the commits that last touched the code an error group fails in
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--project-id <id>` | Project ID | - | Yes |
-| `--group-id <id>` | Error group ID | - | Yes |
+| `--group-id <id>` | Error group ID or short ID (SHOP-12) | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
 ### `errors ownership`
@@ -10364,7 +10364,7 @@ List events in an error group
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--project-id <slug-or-id>` | Same as --project | - | No |
-| `--group-id <id>` | Error group ID | - | Yes |
+| `--group-id <id>` | Error group ID or short ID (SHOP-12) | - | Yes |
 | `--page <page>` | Page number | - | No |
 | `--page-size <size>` | Page size | - | No |
 | `--json` | Output in JSON format | - | No |
@@ -10383,7 +10383,7 @@ Show a specific error event, by its stored ID or the ID the SDK returned
 |------|-------------|---------|----------|
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--project-id <slug-or-id>` | Same as --project | - | No |
-| `--group-id <id>` | Error group ID (needed with a stored event ID) | - | No |
+| `--group-id <id>` | Error group ID or short ID (needed with a stored event ID) | - | No |
 | `--event-id <id>` | Stored event ID, or the 32-hex-digit event ID the SDK returned | - | Yes |
 | `--json` | Output in JSON format | - | No |
 
