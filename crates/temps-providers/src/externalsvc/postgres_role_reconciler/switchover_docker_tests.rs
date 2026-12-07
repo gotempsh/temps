@@ -1060,6 +1060,12 @@ async fn a_primary_that_takes_no_writes_while_its_keeper_reports_is_failed_over_
             );
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
+        let protection = monitor_report(&cluster).await.protection();
+        assert!(
+            protection.detail.starts_with("Not accepting writes"),
+            "{}",
+            protection.detail
+        );
 
         // ---- pg_auto_failover does not fail over on its own ----
         tokio::time::sleep(Duration::from_secs(45)).await;

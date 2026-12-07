@@ -371,11 +371,34 @@ pub(crate) fn classify_cluster_states(
         // A failover in flight passes through `prepare_promotion` /
         // `stop_replication` / `demoted` for a few seconds. Saying "no leader,
         // go fix it" there would flap on every normal failover.
+        // F-ha-20: a primary whose PostgreSQL fails the monitor's check
+        // while its keeper keeps reporting is not failed over by
+        // pg_auto_failover. There is a primary; it takes no writes.
+        let stuck_primary = states.iter().find(|n| {
+            cluster_states::WRITABLE.contains(&n.state.as_str())
+                && n.health == 0
+                && n.seconds_since_report < STALE_MONITOR_REPORT_SECS
+        });
         let message = if failing_over {
             format!(
                 "{FAILOVER_WITHOUT_WRITER} Node states: {}. This normally clears within \
                  seconds; if it persists, promote a member explicitly.",
                 listed(states)
+            )
+        } else if let Some(primary) = stuck_primary {
+            format!(
+                "Cluster is not accepting writes — writes will fail. Primary {} fails the \
+                 monitor's health check while its keeper still reports {}, so pg_auto_failover \
+                 has not failed over (it does only once the keeper stops reporting). A full \
+                 disk on the primary's node is the usual cause. Node states: {}. Temps asks \
+                 the monitor to fail over to an in-sync standby once this lasts {}s; to fail \
+                 over now, promote a running standby \
+                 (POST /external-services/{}/members/{{member_id}}/promote).",
+                primary.name,
+                primary.state,
+                listed(states),
+                crate::services::UNWRITABLE_PRIMARY_FAILOVER_AFTER.as_secs(),
+                service_id
             )
         } else {
             format!(
@@ -1153,11 +1176,45 @@ mod tests {
             HealthProbeStatus::Down,
             "no writable primary is an outage"
         );
-        assert!(msg.contains("no leader"), "got: {msg}");
+        // Its keeper still reports, so it is a primary taking no writes
+        // (F-ha-20), not a cluster without one.
+        assert!(msg.contains("not accepting writes"), "got: {msg}");
         assert!(msg.contains("writes will fail"), "got: {msg}");
         // The operator needs to see it is a reachability problem, not an
         // election problem — the state still reads "primary".
         assert!(msg.contains("node-1=primary (unreachable)"), "got: {msg}");
+    }
+
+    /// F-ha-20: a primary whose keeper reports while its PostgreSQL fails
+    /// the monitor's check is named, with why the monitor has not failed
+    /// over and what Temps does about it. Once its keeper is silent too,
+    /// that is the monitor's own failover case: the cluster has no leader.
+    #[test]
+    fn a_reporting_primary_failing_its_check_is_named_as_not_accepting_writes() {
+        let (status, msg) = classify_cluster_states(
+            3,
+            &st_h(&[("app-ha-1", "primary", 0), ("app-ha-2", "secondary", 1)]),
+        );
+        let msg = msg.expect("an outage explains itself");
+        assert_eq!(status, HealthProbeStatus::Down);
+        assert!(
+            msg.starts_with("Cluster is not accepting writes — writes will fail. Primary app-ha-1 fails the monitor's health check while its keeper still reports primary"),
+            "got: {msg}"
+        );
+        assert!(msg.contains("has not failed over"), "got: {msg}");
+        assert!(msg.contains("once this lasts 60s"), "got: {msg}");
+        assert!(msg.contains("/external-services/3/members/"), "got: {msg}");
+        assert!(
+            !msg.contains("No node is in a writable state"),
+            "got: {msg}"
+        );
+
+        let mut silent = st_h(&[("app-ha-1", "primary", 0), ("app-ha-2", "secondary", 1)]);
+        silent[0].seconds_since_report = 45;
+        let (status, msg) = classify_cluster_states(3, &silent);
+        let msg = msg.expect("an outage explains itself");
+        assert_eq!(status, HealthProbeStatus::Down);
+        assert!(msg.contains("no leader"), "got: {msg}");
     }
 
     /// A primary the monitor has not yet health-checked (-1) must not be

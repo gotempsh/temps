@@ -284,7 +284,7 @@ function ProtectionBanner({
     )
   }
   return (
-    <Alert variant="warning">
+    <Alert variant={tone === 'no-writes' ? 'destructive' : 'warning'}>
       <ShieldAlert className="h-4 w-4" aria-hidden="true" />
       <AlertTitle>{title}</AlertTitle>
       <AlertDescription>{body}</AlertDescription>

@@ -359,9 +359,10 @@ pub struct ClusterMemberHealth {
     /// the middle of a transition (failover, demotion, etc.) and the UI
     /// should render an arrow.
     pub goal_state: String,
-    /// `pgautofailover.node.health`: `1` healthy, `0` unknown (no recent
-    /// report), `-1` unhealthy (monitor probe failed). The single most
-    /// reliable signal that a node is reachable RIGHT NOW.
+    /// `pgautofailover.node.health`, the monitor's own check of the node's
+    /// PostgreSQL: `1` it answers, `0` the check fails, `-1` not checked
+    /// yet. A node whose PostgreSQL stopped answering can still have a
+    /// fresh `seconds_since_report`, its keeper being alive (F-ha-20).
     pub health: i32,
     /// Wall-clock seconds since pg_auto_failover last received a status
     /// report from this node. Computed server-side as
@@ -439,10 +440,16 @@ pub enum ClusterProtectionState {
     /// No standby could take over: none is configured, the first one is
     /// still being cloned (`wait_standby`/`catchingup`), or all are unhealthy.
     /// The cluster accepts writes, but a primary failure would be an outage.
+    /// Also the state of a cluster whose primary takes no writes, whatever
+    /// its standbys (the detail then opens with [`NOT_ACCEPTING_WRITES`]).
     NotProtected,
     /// The monitor could not be read, so it is not known.
     Unknown,
 }
+
+/// How [`ClusterProtection::detail`] opens when the primary the monitor
+/// lists takes no writes (F-ha-20). The console titles the verdict by it.
+pub const NOT_ACCEPTING_WRITES: &str = "Not accepting writes";
 
 /// [`ClusterProtectionState`] plus the sentence that explains it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -483,17 +490,82 @@ impl ClusterHealthReport {
         // F-ha-12: a lost member is reported whatever else holds, even with
         // a standby still protecting the primary.
         let data_members = self.configured_standbys + 1;
+        let degraded = format!(
+            "Degraded: {} of {} data members lost ({}): remove {} and add a replica on \
+             another node to restore the cluster's redundancy.",
+            lost.len(),
+            data_members.max(lost.len()),
+            lost.join(", "),
+            if lost.len() == 1 { "it" } else { "them" },
+        );
+        // F-ha-20: an outage of writes is what an operator reads first.
+        let detail = if protection.detail.starts_with(NOT_ACCEPTING_WRITES) {
+            format!("{} {degraded}", protection.detail)
+        } else {
+            format!("{degraded} {}", protection.detail)
+        };
         ClusterProtection {
             state: protection.state,
-            detail: format!(
-                "Degraded: {} of {} data members lost ({}): remove {} and add a replica on \
-                 another node to restore the cluster's redundancy. {}",
-                lost.len(),
-                data_members.max(lost.len()),
-                lost.join(", "),
-                if lost.len() == 1 { "it" } else { "them" },
-                protection.detail
+            detail,
+        }
+    }
+
+    /// The verdict for a cluster whose `primary` takes no writes (see
+    /// [`crate::services::cluster_state::unwritable_primary`]), naming what
+    /// the monitor sees and who can take over. `ready` are the standbys
+    /// that could.
+    fn not_accepting_writes(
+        report: &ClusterHealthReport,
+        primary: &ClusterMemberHealth,
+        ready: &[&str],
+    ) -> ClusterProtection {
+        use crate::services::cluster_state::keeper_reports;
+        use crate::services::UNWRITABLE_PRIMARY_FAILOVER_AFTER;
+
+        let keeper_reporting = keeper_reports(primary);
+        let what = if keeper_reporting {
+            format!(
+                "{NOT_ACCEPTING_WRITES}: primary {} fails the monitor's health check while \
+                 its keeper still reports it {} ({}s ago), so failover has not happened: \
+                 pg_auto_failover fails over only once the keeper stops reporting.",
+                primary.nodename, primary.reported_state, primary.seconds_since_report
+            )
+        } else {
+            format!(
+                "{NOT_ACCEPTING_WRITES}: primary {} has not reported to the monitor for {}s{}, \
+                 and failover has not happened yet.",
+                primary.nodename,
+                primary.seconds_since_report,
+                if primary.health == 0 {
+                    " and fails its health check"
+                } else {
+                    ""
+                }
+            )
+        };
+        let standbys = ready.join(", ");
+        let next = match crate::services::unwritable_primary_verdict(report) {
+            crate::services::UnwritablePrimaryVerdict::FailOver { standby, .. } => format!(
+                "Standby {standby} is in sync and can take over: Temps asks the monitor to \
+                 fail over to it once the primary has taken no writes for {}s, or promote it \
+                 now. A full disk on the primary's node is the usual cause.",
+                UNWRITABLE_PRIMARY_FAILOVER_AFTER.as_secs()
             ),
+            _ if ready.is_empty() => "No standby is ready to take over: bring the primary \
+                 back (check its node's free disk space and its PostgreSQL log)."
+                .to_string(),
+            _ if keeper_reporting => format!(
+                "Standby {standbys} can take over: promote it to fail over. A full disk on \
+                 the primary's node is the usual cause."
+            ),
+            _ => format!(
+                "The monitor promotes standby {standbys} once it gives up on the primary; \
+                 promote it now to fail over sooner."
+            ),
+        };
+        ClusterProtection {
+            state: ClusterProtectionState::NotProtected,
+            detail: format!("{what} {next}"),
         }
     }
 
@@ -566,6 +638,11 @@ impl ClusterHealthReport {
             })
             .map(|m| m.nodename.as_str())
             .collect();
+        // F-ha-20: a standby in sync does not make a cluster whose primary
+        // takes no writes "Protected"; that is an outage, said first.
+        if let Some(primary) = crate::services::cluster_state::unwritable_primary(self) {
+            return Self::not_accepting_writes(self, primary, &ready);
+        }
         if !ready.is_empty() {
             return ClusterProtection {
                 state: ClusterProtectionState::Protected,
@@ -1122,6 +1199,104 @@ mod tests {
                 protection.detail
             );
         }
+    }
+
+    /// F-ha-20: the primary's disk filled, its PostgreSQL stuck in crash
+    /// recovery and refused connections, while its keeper kept reporting
+    /// `primary`. The monitor's check of it failed, so no write was taken,
+    /// yet the in-sync standby made the panel say "Protected" for the
+    /// whole outage, and pg_auto_failover did not fail over.
+    #[test]
+    fn a_primary_failing_its_health_check_is_not_protected_by_its_standby() {
+        let mut primary = cluster_member_health("app-ha-1", "primary");
+        primary.health = 0;
+        primary.seconds_since_report = 4;
+        let report = health_report(vec![
+            primary,
+            cluster_member_health("app-ha-2", "secondary"),
+        ]);
+        let protection = report.protection();
+        assert_eq!(protection.state, ClusterProtectionState::NotProtected);
+        let detail = &protection.detail;
+        assert!(
+            detail.starts_with(
+                "Not accepting writes: primary app-ha-1 fails the monitor's health check"
+            ),
+            "{detail}"
+        );
+        assert!(detail.contains("failover has not happened"), "{detail}");
+        assert!(detail.contains("Standby app-ha-2 is in sync and can take over: Temps asks the monitor to fail over"), "{detail}");
+        assert!(!detail.contains("Protected"), "{detail}");
+    }
+
+    /// A primary whose keeper went silent too takes no writes: until the
+    /// monitor gives up on it, failover has not happened either.
+    #[test]
+    fn a_silent_failing_primary_is_not_accepting_writes() {
+        let mut primary = cluster_member_health("app-ha-1", "primary");
+        primary.health = 0;
+        primary.seconds_since_report = 45;
+        let report = health_report(vec![
+            primary,
+            cluster_member_health("app-ha-2", "secondary"),
+        ]);
+        let detail = report.protection().detail;
+        assert!(
+            detail.starts_with("Not accepting writes: primary app-ha-1 has not reported"),
+            "{detail}"
+        );
+        assert!(detail.contains("failover has not happened"), "{detail}");
+    }
+
+    /// Only an actively failing check stops a primary: a fresh one the
+    /// monitor has not checked yet (`-1`) is not an outage, and a stale,
+    /// failing former primary next to a healthy promoted one is superseded.
+    #[test]
+    fn a_primary_is_unwritable_only_without_any_serving_writer() {
+        let mut unchecked = cluster_member_health("app-ha-1", "primary");
+        unchecked.health = -1;
+        let report = health_report(vec![
+            unchecked,
+            cluster_member_health("app-ha-2", "secondary"),
+        ]);
+        assert_eq!(report.protection().state, ClusterProtectionState::Protected);
+
+        let mut former = cluster_member_health("app-ha-1", "primary");
+        former.health = 0;
+        former.seconds_since_report = 40;
+        let mut standby = cluster_member_health("app-ha-3", "secondary");
+        standby.health = 1;
+        let report = health_report(vec![
+            former,
+            cluster_member_health("app-ha-2", "primary"),
+            standby,
+        ]);
+        let protection = report.protection();
+        assert!(
+            !protection.detail.starts_with("Not accepting writes"),
+            "{}",
+            protection.detail
+        );
+    }
+
+    /// A lost primary that takes no writes leads with that, then names the
+    /// lost member: the title the console shows is the outage.
+    #[test]
+    fn a_lost_unwritable_primary_leads_with_the_outage() {
+        let mut primary = cluster_member_health("app-ha-1", "primary");
+        primary.health = 0;
+        primary.seconds_since_report = 300;
+        let mut report = health_report(vec![
+            primary,
+            cluster_member_health("app-ha-2", "secondary"),
+        ]);
+        report.configured_standbys = 1;
+        let detail = report.protection().detail;
+        assert!(detail.starts_with("Not accepting writes"), "{detail}");
+        assert!(
+            detail.contains("Degraded: 1 of 2 data members lost (app-ha-1)"),
+            "{detail}"
+        );
     }
 
     #[test]
