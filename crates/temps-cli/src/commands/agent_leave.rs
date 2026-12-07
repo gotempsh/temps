@@ -22,10 +22,13 @@
 //! agent's alone and says what it left for the control plane. The control
 //! plane's own tables (`*_cp`) are never touched.
 //!
-//! The agent is stopped first: if it cannot be, nothing else is removed, so
-//! a running agent never loses its network. `agent.json` goes last, and only
-//! once everything before it was removed, so a run that stopped partway can
-//! be repeated and still finds the overlay name the worker used.
+//! The agent is stopped and disabled first: if it cannot be, nothing else is
+//! removed, so a running agent never loses its network. `agent.json` and
+//! then the agent's unit files go last, and only once everything before them
+//! was removed, so a run that stopped partway can be repeated and still
+//! finds the data directory (in the unit) and the overlay name (in
+//! `agent.json`) the worker used. Every retry it prints names that data
+//! directory when it is not the default.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -53,8 +56,8 @@ const AGENT_FILES: &[&str] = &[
     "labels-status.json",
     temps_node_agent::node_removed::MARKER_FILE,
     super::join_staged_token::STAGED_TOKEN_FILE,
-    super::process_lock::AGENT_LOCK_FILE,
-    super::process_lock::JOIN_LOCK_FILE,
+    // Not the lock files (`agent.lock`, `join.lock`): one unlinked while
+    // held would let another process lock a new file at the same path.
 ];
 
 /// Directories in the data directory a control plane on the same machine
@@ -93,9 +96,13 @@ pub struct LeaveArgs {
 /// One thing `leave` removes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LeaveStep {
-    /// The agent's systemd units (agent, network policy boot guard, standby
-    /// resolver).
+    /// The agent's systemd service (agent, network policy boot guard,
+    /// standby resolver): stopped and disabled, its unit files kept until
+    /// [`LeaveStep::AgentUnit`].
     AgentService,
+    /// The agent's unit files, removed last: the unit records the data
+    /// directory a retry needs.
+    AgentUnit,
     /// A Docker network, removed only when Temps labelled it as its own.
     DockerNetwork(String),
     /// A network interface (`ip link delete`).
@@ -107,6 +114,10 @@ pub enum LeaveStep {
     OverlayInterface { name: String, network: String },
     /// An nftables table, as `family name`.
     NftTable { family: String, name: String },
+    /// The agent's nftables tables, when `nft list tables` failed: which
+    /// are there is not known, so this step fails with the reason and
+    /// `agent.json` is kept for a retry.
+    UnlistedNftTables(String),
     /// The firewalld zone the mesh opened.
     FirewalldZone(String),
     /// A file or directory in the data directory.
@@ -119,11 +130,13 @@ impl std::fmt::Display for LeaveStep {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::AgentService => write!(f, "the temps-agent systemd service"),
+            Self::AgentUnit => write!(f, "the temps-agent systemd unit files"),
             Self::DockerNetwork(name) => write!(f, "Docker network '{name}'"),
             Self::Interface(name) | Self::OverlayInterface { name, .. } => {
                 write!(f, "network interface '{name}'")
             }
             Self::NftTable { family, name } => write!(f, "nftables table {family} {name}"),
+            Self::UnlistedNftTables(_) => write!(f, "the agent's nftables tables"),
             Self::FirewalldZone(zone) => write!(f, "firewalld zone '{zone}'"),
             Self::Path(path) => write!(f, "{}", path.display()),
             Self::Shared(step) => write!(f, "{step}"),
@@ -157,12 +170,14 @@ pub struct LeaveReport {
 /// The machine operations `leave` needs, so the plan and its reporting are
 /// testable without a host to change.
 pub trait LeaveHost {
-    fn uninstall_service(&mut self) -> StepOutcome;
+    /// Stop and disable the agent's service, keeping its unit files.
+    fn stop_service(&mut self) -> StepOutcome;
     /// The agent still running on this machine, described, if one is:
     /// checked after its service is removed, whatever that step reported.
     fn running_agent(&mut self) -> Option<String>;
-    /// `nft list tables` output, or `None` without nftables.
-    fn nft_tables(&mut self) -> Option<String>;
+    /// `nft list tables` output, `Ok(None)` without nftables, or why the
+    /// listing failed.
+    fn nft_tables(&mut self) -> Result<Option<String>, String>;
     fn remove(&mut self, step: &LeaveStep) -> StepOutcome;
 }
 
@@ -233,10 +248,11 @@ pub fn lists_control_plane_table(listing: &str) -> bool {
 /// left.
 pub fn leave_plan(
     data_dir: &Path,
-    nft_listing: Option<&str>,
+    nft_listing: Result<Option<&str>, &str>,
     control_plane_here: bool,
 ) -> Vec<LeaveStep> {
-    let listing = nft_listing.unwrap_or_default();
+    let unlisted = nft_listing.err();
+    let listing = nft_listing.ok().flatten().unwrap_or_default();
     let control_plane_here = control_plane_here || lists_control_plane_table(listing);
     let shared = |step: LeaveStep| {
         if control_plane_here {
@@ -261,6 +277,9 @@ pub fn leave_plan(
             temps_wireguard::mesh::MESH_INTERFACE.to_string(),
         )),
     ];
+    if let Some(reason) = unlisted {
+        steps.push(LeaveStep::UnlistedNftTables(reason.to_string()));
+    }
     steps.extend(
         agent_nft_tables(listing)
             .into_iter()
@@ -287,6 +306,7 @@ pub fn leave_plan(
             .map(|dir| shared(LeaveStep::Path(data_dir.join(dir)))),
     );
     steps.push(LeaveStep::Path(data_dir.join(AGENT_CONFIG)));
+    steps.push(LeaveStep::AgentUnit);
     steps
 }
 
@@ -297,10 +317,13 @@ fn is_agent_config(step: &LeaveStep) -> bool {
 /// Run `steps` on `host`, saying what happened to each. If the agent cannot
 /// be stopped, or is still running afterwards, nothing else is tried; an
 /// overlay Docker network that could not be removed keeps its interfaces;
-/// `agent.json` is kept when anything before it failed.
+/// `agent.json` and the unit files are kept when anything before them
+/// failed. `retry` is the command that runs `leave` again for this data
+/// directory, quoted in what it prints.
 pub fn run_plan(
     host: &mut dyn LeaveHost,
     steps: &[LeaveStep],
+    retry: &str,
     out: &mut dyn std::io::Write,
 ) -> LeaveReport {
     let mut report = LeaveReport::default();
@@ -308,18 +331,20 @@ pub fn run_plan(
     for (index, step) in steps.iter().enumerate() {
         let outcome = match step {
             LeaveStep::AgentService => {
-                let outcome = host.uninstall_service();
+                let outcome = host.stop_service();
                 let stopped = matches!(outcome, StepOutcome::Removed | StepOutcome::Absent);
                 match stopped.then(|| host.running_agent()).flatten() {
                     Some(running) => StepOutcome::Failed(format!(
                         "the agent may still be running ({running}); stop it (`sudo systemctl \
-                         stop temps-agent`, or end that process) and run `sudo temps agent leave` \
-                         again"
+                         stop temps-agent`, or end that process) and run `{retry}` again"
                     )),
                     None => outcome,
                 }
             }
             LeaveStep::Shared(_) => StepOutcome::Kept(USED_BY_CONTROL_PLANE.to_string()),
+            LeaveStep::UnlistedNftTables(reason) => {
+                StepOutcome::Failed(format!("`nft list tables` failed: {reason}"))
+            }
             LeaveStep::OverlayInterface { network, .. }
                 if networks_left.contains(&network.as_str()) =>
             {
@@ -328,11 +353,14 @@ pub fn run_plan(
                      would lose their network"
                 ))
             }
-            config if is_agent_config(config) && report.failed > 0 => StepOutcome::Kept(
+            config if is_agent_config(config) && report.failed > 0 => StepOutcome::Kept(format!(
                 "something above was not removed, and it records this worker's overlay network \
-                 name for the next `sudo temps agent leave`"
-                    .to_string(),
-            ),
+                 name for the next `{retry}`"
+            )),
+            LeaveStep::AgentUnit if report.failed > 0 => StepOutcome::Kept(format!(
+                "something above was not removed, and the unit records this worker's data \
+                 directory for the next `{retry}` (the service stays stopped and disabled)"
+            )),
             other => host.remove(other),
         };
         // A network that is still there (not removed, Temps' or not) keeps
@@ -343,6 +371,9 @@ pub fn run_plan(
             }
         }
         let line = match &outcome {
+            StepOutcome::Removed if *step == LeaveStep::AgentService => {
+                format!("Stopped and disabled {step}.")
+            }
             StepOutcome::Removed => format!("Removed {step}."),
             StepOutcome::Absent => format!("No {step} to remove."),
             StepOutcome::NotOurs => format!("Left {step}: Temps did not create it."),
@@ -399,7 +430,10 @@ impl LeaveArgs {
         }
         let steps = leave_plan(
             &data_dir,
-            listing.as_deref(),
+            listing
+                .as_ref()
+                .map(Option::as_deref)
+                .map_err(String::as_str),
             control_plane != ControlPlane::Absent,
         );
         if self.dry_run {
@@ -413,17 +447,37 @@ impl LeaveArgs {
             return Ok(());
         }
         super::agent_service::require_root()?;
-        let report = run_plan(&mut host, &steps, &mut std::io::stdout());
+        let retry = retry_command(&data_dir, &super::agent::agent_data_dir());
+        // No join for this data directory runs meanwhile: it could be
+        // waiting for the answer to a registration whose staged token this
+        // removes. Held until `leave` ends.
+        let join_lock = data_dir.join(super::process_lock::JOIN_LOCK_FILE);
+        let _join_lock = super::process_lock::hold(&join_lock)
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "could not take {} ({error}); nothing was changed",
+                    join_lock.display()
+                )
+            })?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "a `temps join` for {} is running (it holds {}); nothing was changed. Let it \
+                     finish, then run `{retry}` again",
+                    data_dir.display(),
+                    join_lock.display()
+                )
+            })?;
+        let report = run_plan(&mut host, &steps, &retry, &mut std::io::stdout());
         if report.not_attempted > 0 {
             anyhow::bail!(
                 "the temps-agent service could not be stopped, so nothing else was removed; fix \
-                 the cause above and run `sudo temps agent leave` again"
+                 the cause above and run `{retry}` again"
             );
         }
         if report.failed > 0 {
             anyhow::bail!(
-                "{} item(s) could not be removed; see above, fix the cause and run \
-                 `sudo temps agent leave` again",
+                "{} item(s) could not be removed; see above, fix the cause and run `{retry}` \
+                 again",
                 report.failed
             );
         }
@@ -456,6 +510,19 @@ fn leave_data_dir(
         (Some(explicit), _) => Ok(explicit.to_path_buf()),
         (None, Some(unit)) => Ok(unit),
         (None, None) => Ok(default()),
+    }
+}
+
+/// The command that runs `leave` again for `data_dir`: with `--data-dir`
+/// whenever it is not `default`, the directory a bare run would use.
+fn retry_command(data_dir: &Path, default: &Path) -> String {
+    if data_dir == default {
+        "sudo temps agent leave".to_string()
+    } else {
+        format!(
+            "sudo temps agent leave --data-dir {}",
+            super::agent_service::shell_quoted(data_dir)
+        )
     }
 }
 
@@ -606,14 +673,31 @@ enum NetworkLookup {
 }
 
 /// [`NetworkLookup`] from `inspected`, the result of `docker network inspect
-/// -f '{{index .Labels "<label>"}}' <name>`. Only Docker's own "no such
-/// network" answer makes it absent.
+/// -f '{{json .Labels}}' <name>`. Only Docker's own "no such network" answer
+/// makes it absent.
 fn network_lookup(inspected: Result<String, String>) -> NetworkLookup {
     match inspected {
-        // Only the producer's exact label value is Temps' own: a same-named
-        // network labelled otherwise stays, and so do its interfaces.
-        Ok(owner) if temps_network::docker::owns_overlay_label(owner.trim()) => NetworkLookup::Ours,
-        Ok(_) => NetworkLookup::NotOurs,
+        Ok(labels) => {
+            match serde_json::from_str::<Option<std::collections::BTreeMap<String, String>>>(
+                labels.trim(),
+            ) {
+                // Only the producer's exact label value, decoded as stored,
+                // is Temps' own: a same-named network labelled otherwise
+                // stays, and so do its interfaces.
+                Ok(labels) => match labels
+                    .as_ref()
+                    .and_then(|labels| labels.get(OVERLAY_NETWORK_LABEL))
+                {
+                    Some(owner) if temps_network::docker::owns_overlay_label(owner) => {
+                        NetworkLookup::Ours
+                    }
+                    _ => NetworkLookup::NotOurs,
+                },
+                Err(error) => NetworkLookup::Unknown(format!(
+                    "unexpected labels from `docker network inspect`: {error}"
+                )),
+            }
+        }
         Err(reason) => {
             let lower = reason.to_ascii_lowercase();
             if lower.contains("no such network")
@@ -633,8 +717,8 @@ fn interface_missing(reason: &str) -> bool {
 }
 
 impl LeaveHost for SystemHost {
-    fn uninstall_service(&mut self) -> StepOutcome {
-        match super::agent_service::uninstall_quietly() {
+    fn stop_service(&mut self) -> StepOutcome {
+        match super::agent_service::stop_for_leave() {
             Ok(true) => StepOutcome::Removed,
             Ok(false) => StepOutcome::Absent,
             Err(error) => StepOutcome::Failed(error.to_string()),
@@ -678,21 +762,28 @@ impl LeaveHost for SystemHost {
         }
     }
 
-    fn nft_tables(&mut self) -> Option<String> {
-        run("nft", &["list", "tables"], QUICK_TIMEOUT).ok()
+    fn nft_tables(&mut self) -> Result<Option<String>, String> {
+        if !available("nft") {
+            return Ok(None);
+        }
+        run("nft", &["list", "tables"], QUICK_TIMEOUT).map(Some)
     }
 
     fn remove(&mut self, step: &LeaveStep) -> StepOutcome {
         match step {
-            LeaveStep::AgentService => self.uninstall_service(),
+            LeaveStep::AgentService => self.stop_service(),
+            LeaveStep::AgentUnit => match super::agent_service::remove_units_for_leave() {
+                Ok(true) => StepOutcome::Removed,
+                Ok(false) => StepOutcome::Absent,
+                Err(error) => StepOutcome::Failed(error.to_string()),
+            },
             LeaveStep::DockerNetwork(name) => {
                 if !available("docker") {
                     return StepOutcome::Absent;
                 }
-                let label = format!("{{{{index .Labels \"{OVERLAY_NETWORK_LABEL}\"}}}}");
                 let inspected = run(
                     "docker",
-                    &["network", "inspect", "-f", &label, name],
+                    &["network", "inspect", "-f", "{{json .Labels}}", name],
                     QUICK_TIMEOUT,
                 );
                 match network_lookup(inspected) {
@@ -700,7 +791,7 @@ impl LeaveHost for SystemHost {
                     NetworkLookup::NotOurs => StepOutcome::NotOurs,
                     NetworkLookup::Unknown(reason) => StepOutcome::Failed(format!(
                         "could not check whether it is still there: {reason} (start Docker, or \
-                         check that it answers, and run `sudo temps agent leave` again)"
+                         check that it answers)"
                     )),
                     NetworkLookup::Ours => {
                         match run("docker", &["network", "rm", name], SLOW_TIMEOUT) {
@@ -762,6 +853,9 @@ impl LeaveHost for SystemHost {
             }
             LeaveStep::Path(path) => remove_path(path),
             LeaveStep::Shared(_) => StepOutcome::Kept(USED_BY_CONTROL_PLANE.to_string()),
+            LeaveStep::UnlistedNftTables(reason) => {
+                StepOutcome::Failed(format!("`nft list tables` failed: {reason}"))
+            }
         }
     }
 }
@@ -838,6 +932,9 @@ fn remove_path(path: &Path) -> StepOutcome {
 mod tests {
     use super::*;
 
+    /// The retry a run with the default data directory prints.
+    const BARE_RETRY: &str = "sudo temps agent leave";
+
     const NFT_LISTING: &str = "table inet filter\n\
                                table inet temps_mesh\n\
                                table ip temps_internal_proxy\n\
@@ -899,7 +996,7 @@ mod tests {
         )
         .expect("agent.json");
 
-        let steps = leave_plan(dir.path(), Some(NFT_LISTING), false);
+        let steps = leave_plan(dir.path(), Ok(Some(NFT_LISTING)), false);
 
         assert_eq!(steps[0], LeaveStep::AgentService);
         assert_eq!(steps[1], LeaveStep::DockerNetwork("tnet1".to_string()));
@@ -929,8 +1026,11 @@ mod tests {
         assert!(steps.contains(&LeaveStep::Path(dir.path().join("node.key.pem"))));
         assert!(steps.contains(&LeaveStep::Path(dir.path().join("wireguard"))));
         assert_eq!(
-            steps.last(),
-            Some(&LeaveStep::Path(dir.path().join("agent.json")))
+            steps[steps.len() - 2..],
+            [
+                LeaveStep::Path(dir.path().join("agent.json")),
+                LeaveStep::AgentUnit
+            ]
         );
         assert!(!steps.iter().any(|s| matches!(s, LeaveStep::Shared(_))));
     }
@@ -938,7 +1038,7 @@ mod tests {
     #[test]
     fn without_a_recorded_overlay_the_default_names_are_used() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let steps = leave_plan(dir.path(), None, false);
+        let steps = leave_plan(dir.path(), Ok(None), false);
         assert_eq!(steps[1], LeaveStep::DockerNetwork("temps0".to_string()));
         assert_eq!(
             steps[3],
@@ -965,7 +1065,7 @@ mod tests {
             } else {
                 CO_LOCATED_LISTING
             };
-            let steps = leave_plan(dir.path(), Some(listing), detected_by_unit);
+            let steps = leave_plan(dir.path(), Ok(Some(listing)), detected_by_unit);
 
             let shared = |step: LeaveStep| LeaveStep::Shared(Box::new(step));
             assert!(steps.contains(&shared(LeaveStep::Interface("temps-wg0".to_string()))));
@@ -998,7 +1098,7 @@ mod tests {
     }
 
     impl LeaveHost for FakeHost {
-        fn uninstall_service(&mut self) -> StepOutcome {
+        fn stop_service(&mut self) -> StepOutcome {
             self.done.push("service".to_string());
             if self.fail_service {
                 StepOutcome::Failed("unit is not Temps' own".to_string())
@@ -1011,8 +1111,8 @@ mod tests {
         fn running_agent(&mut self) -> Option<String> {
             self.running.clone()
         }
-        fn nft_tables(&mut self) -> Option<String> {
-            None
+        fn nft_tables(&mut self) -> Result<Option<String>, String> {
+            Ok(None)
         }
         fn remove(&mut self, step: &LeaveStep) -> StepOutcome {
             self.done.push(step.to_string());
@@ -1038,14 +1138,14 @@ mod tests {
     #[test]
     fn every_step_is_reported_and_failures_counted() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let steps = leave_plan(dir.path(), Some(NFT_LISTING), false);
+        let steps = leave_plan(dir.path(), Ok(Some(NFT_LISTING)), false);
         let mut host = FakeHost {
             fail_interface: Some("br-temps0".to_string()),
             ..FakeHost::default()
         };
         let mut out = Vec::new();
 
-        let report = run_plan(&mut host, &steps, &mut out);
+        let report = run_plan(&mut host, &steps, BARE_RETRY, &mut out);
 
         assert_eq!(
             report,
@@ -1055,7 +1155,7 @@ mod tests {
             }
         );
         let report = String::from_utf8(out).expect("utf-8");
-        assert!(report.contains("Removed the temps-agent systemd service."));
+        assert!(report.contains("Stopped and disabled the temps-agent systemd service."));
         assert!(report.contains("Removed Docker network 'temps0'."));
         assert!(report
             .contains("Could not remove network interface 'br-temps0': Operation not permitted"));
@@ -1070,14 +1170,14 @@ mod tests {
     fn an_agent_that_cannot_be_stopped_stops_the_plan() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("agent.json"), "{}").expect("agent.json");
-        let steps = leave_plan(dir.path(), Some(NFT_LISTING), false);
+        let steps = leave_plan(dir.path(), Ok(Some(NFT_LISTING)), false);
         let mut host = FakeHost {
             fail_service: true,
             ..FakeHost::default()
         };
         let mut out = Vec::new();
 
-        let report = run_plan(&mut host, &steps, &mut out);
+        let report = run_plan(&mut host, &steps, BARE_RETRY, &mut out);
 
         assert_eq!(report.failed, 1);
         assert_eq!(report.not_attempted, steps.len() - 1);
@@ -1100,7 +1200,7 @@ mod tests {
         for service_absent in [false, true] {
             let dir = tempfile::tempdir().expect("tempdir");
             std::fs::write(dir.path().join("agent.json"), "{}").expect("agent.json");
-            let steps = leave_plan(dir.path(), Some(NFT_LISTING), false);
+            let steps = leave_plan(dir.path(), Ok(Some(NFT_LISTING)), false);
             let mut host = FakeHost {
                 service_absent,
                 running: Some("process 812: /usr/local/bin/temps agent".to_string()),
@@ -1108,7 +1208,7 @@ mod tests {
             };
             let mut out = Vec::new();
 
-            let report = run_plan(&mut host, &steps, &mut out);
+            let report = run_plan(&mut host, &steps, BARE_RETRY, &mut out);
 
             assert_eq!(report.failed, 1);
             assert_eq!(report.not_attempted, steps.len() - 1);
@@ -1132,7 +1232,7 @@ mod tests {
         // stays, and so do the interfaces it is pinned to.
         for (failing, foreign) in [(true, false), (false, true)] {
             let dir = tempfile::tempdir().expect("tempdir");
-            let steps = leave_plan(dir.path(), None, false);
+            let steps = leave_plan(dir.path(), Ok(None), false);
             let mut host = FakeHost {
                 fail_network: failing,
                 foreign_network: foreign,
@@ -1140,7 +1240,7 @@ mod tests {
             };
             let mut out = Vec::new();
 
-            let report = run_plan(&mut host, &steps, &mut out);
+            let report = run_plan(&mut host, &steps, BARE_RETRY, &mut out);
 
             assert_eq!(report.failed, usize::from(failing));
             assert!(!host.done.iter().any(|d| d.contains("vxlan-temps0")));
@@ -1258,19 +1358,24 @@ mod tests {
                 "{unreachable}"
             );
         }
+        let labels = |json: &str| network_lookup(Ok(format!("{json}\n")));
+        assert_eq!(labels("null"), NetworkLookup::NotOurs);
+        assert_eq!(labels(r#"{"other":"x"}"#), NetworkLookup::NotOurs);
         assert_eq!(
-            network_lookup(Ok("<no value>\n".to_string())),
-            NetworkLookup::NotOurs
-        );
-        assert_eq!(
-            network_lookup(Ok("multi-node-overlay\n".to_string())),
+            labels(r#"{"sh.temps.network":"multi-node-overlay"}"#),
             NetworkLookup::Ours
         );
-        // Any other value of the label is not the overlay Temps created.
+        // Any other value of the label is not the overlay Temps created,
+        // trailing whitespace included: the value is compared as stored.
         assert_eq!(
-            network_lookup(Ok("true\n".to_string())),
+            labels(r#"{"sh.temps.network":"true"}"#),
             NetworkLookup::NotOurs
         );
+        assert_eq!(
+            labels(r#"{"sh.temps.network":"multi-node-overlay "}"#),
+            NetworkLookup::NotOurs
+        );
+        assert!(matches!(labels("<no value>"), NetworkLookup::Unknown(_)));
         assert!(interface_missing("Device \"br-temps0\" does not exist."));
         assert!(!interface_missing(
             "RTNETLINK answers: Operation not permitted"
@@ -1301,13 +1406,13 @@ mod tests {
         .expect("agent.json");
         std::fs::write(dir.path().join("node.key.pem"), "key").expect("key");
 
-        let steps = leave_plan(dir.path(), None, false);
+        let steps = leave_plan(dir.path(), Ok(None), false);
         let mut host = FakeHost {
             fail_network: true,
             ..FakeHost::default()
         };
         let mut out = Vec::new();
-        let report = run_plan(&mut host, &steps, &mut out);
+        let report = run_plan(&mut host, &steps, BARE_RETRY, &mut out);
 
         assert_eq!(report.failed, 1);
         assert!(dir.path().join("agent.json").exists(), "kept for the retry");
@@ -1319,15 +1424,106 @@ mod tests {
         );
         assert!(printed.contains("agent.json: something above"), "{printed}");
 
-        let retry = leave_plan(dir.path(), None, false);
+        let retry = leave_plan(dir.path(), Ok(None), false);
         assert_eq!(retry[1], LeaveStep::DockerNetwork("tnet1".to_string()));
         let mut host = FakeHost::default();
-        let report = run_plan(&mut host, &retry, &mut Vec::new());
+        let report = run_plan(&mut host, &retry, BARE_RETRY, &mut Vec::new());
         assert_eq!(report, LeaveReport::default());
         assert!(
             !dir.path().join("agent.json").exists(),
             "removed once all else is"
         );
+    }
+
+    /// A worker installed with `--data-dir`: `leave` read that directory
+    /// from its unit. When a later step fails, every retry it prints names
+    /// the directory (a bare one would look in the default and miss the
+    /// kept `agent.json`), and the unit, which records it, is kept too.
+    #[test]
+    fn a_failed_run_for_a_custom_data_dir_prints_a_retry_that_finds_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("var lib temps");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        std::fs::write(
+            data_dir.join("agent.json"),
+            r#"{"overlay_network_name":"tnet1"}"#,
+        )
+        .expect("agent.json");
+        let default = dir.path().join("root").join(".temps");
+
+        let retry = retry_command(&data_dir, &default);
+        assert_eq!(
+            retry,
+            format!("sudo temps agent leave --data-dir '{}'", data_dir.display())
+        );
+        assert_eq!(retry_command(&default, &default), BARE_RETRY);
+
+        let steps = leave_plan(&data_dir, Ok(None), false);
+        let mut host = FakeHost {
+            fail_interface: Some("temps-wg0".to_string()),
+            ..FakeHost::default()
+        };
+        let mut out = Vec::new();
+        let report = run_plan(&mut host, &steps, &retry, &mut out);
+
+        assert_eq!(report.failed, 1);
+        let printed = String::from_utf8(out).expect("utf-8");
+        assert!(
+            printed.contains(&format!("for the next `{retry}`")),
+            "{printed}"
+        );
+        assert!(
+            printed.contains("Left the temps-agent systemd unit files"),
+            "{printed}"
+        );
+        assert!(
+            !host.done.iter().any(|d| d.contains("unit files")),
+            "the unit is kept: {:?}",
+            host.done
+        );
+        assert!(data_dir.join("agent.json").exists());
+
+        // Once everything else is gone, the unit goes last.
+        let mut host = FakeHost::default();
+        let report = run_plan(&mut host, &steps, &retry, &mut Vec::new());
+        assert_eq!(report, LeaveReport::default());
+        assert_eq!(
+            host.done.last().map(String::as_str),
+            Some("the temps-agent systemd unit files")
+        );
+    }
+
+    /// `nft list tables` failing on a host with nftables is not "no tables":
+    /// the step fails with the reason, and `agent.json` is kept for a retry.
+    #[test]
+    fn a_failed_nft_listing_fails_the_run_and_keeps_the_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("agent.json"), "{}").expect("agent.json");
+        let steps = leave_plan(
+            dir.path(),
+            Err("`nft list tables` did not finish within 30s and was stopped"),
+            false,
+        );
+        assert!(steps.contains(&LeaveStep::UnlistedNftTables(
+            "`nft list tables` did not finish within 30s and was stopped".to_string()
+        )));
+
+        let mut host = FakeHost::default();
+        let mut out = Vec::new();
+        let report = run_plan(&mut host, &steps, BARE_RETRY, &mut out);
+
+        assert_eq!(report.failed, 1);
+        assert!(dir.path().join("agent.json").exists());
+        let printed = String::from_utf8(out).expect("utf-8");
+        assert!(
+            printed
+                .contains("Could not remove the agent's nftables tables: `nft list tables` failed"),
+            "{printed}"
+        );
+        // Without nftables at all there is nothing to fail.
+        assert!(!leave_plan(dir.path(), Ok(None), false)
+            .iter()
+            .any(|step| matches!(step, LeaveStep::UnlistedNftTables(_))));
     }
 
     #[test]

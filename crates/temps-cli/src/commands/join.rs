@@ -154,6 +154,12 @@ pub struct JoinCommand {
     #[arg(skip)]
     plane_match: super::host_preflight::PlaneMatch,
 
+    /// The identity preflight verified for the target control plane
+    /// ([`plane_key`]): a staged agent token is reused only for the same one
+    /// (F-node-9, `join_staged_token`).
+    #[arg(skip)]
+    target_plane: Option<String>,
+
     /// An outbound join sends the saved agent token only to a control plane
     /// that proved it is this node's: one pinned to the cluster CA this
     /// machine trusts, or one that answered the rejoin proof. Set when the
@@ -699,6 +705,21 @@ fn saved_config_for_reenrollment<'a>(
     (saved.node_name == node_name && same_control_plane).then_some(saved)
 }
 
+/// The key a staged agent token is bound to: the control plane's cluster
+/// CA fingerprint, or else its mesh key; `None` when it announced neither.
+fn plane_key(identity: &super::host_preflight::PlaneIdentity) -> Option<String> {
+    identity
+        .ca_fingerprint
+        .as_ref()
+        .map(|ca| format!("ca:{ca}"))
+        .or_else(|| {
+            identity
+                .control_plane_wg_public_key
+                .as_ref()
+                .map(|key| format!("wg:{key}"))
+        })
+}
+
 /// The name a join without `--name` uses:
 ///
 /// 1. `staged`, the name the last join to this control plane registered
@@ -716,7 +737,8 @@ fn default_join_name(
     hostname: Option<String>,
 ) -> String {
     // A staged entry is newer than `agent.json`: every saved join clears
-    // its control plane's entries.
+    // its own entry. A refused or invalid one never gets here
+    // (`latest_staged_name`).
     staged
         .filter(|_| plane != PlaneMatch::Different)
         .or_else(|| {
@@ -1125,6 +1147,16 @@ impl JoinCommand {
         // picked may be replaced by a free one when a dead node holds it.
         let name_was_given = self.name.is_some();
         let given_name = self.name.take();
+        // Refused before anything is staged: a name no node may have would
+        // only be refused by the control plane.
+        if let Some(name) = given_name.as_deref() {
+            if !temps_deployments::services::node_service::is_valid_node_name(name) {
+                anyhow::bail!(
+                    "--name '{name}' is not a valid node name: use at most 63 letters, digits, \
+                     '-', '.' or '_'"
+                );
+            }
+        }
         // Whether the saved node is of this control plane is known after the
         // preflight; a default name follows it.
         self.preflight().await?;
@@ -1133,6 +1165,7 @@ impl JoinCommand {
                 super::join_staged_token::latest_staged_name(
                     &crate::commands::agent::agent_data_dir(),
                     self.target(),
+                    self.target_plane.as_deref(),
                 ),
                 load_saved_agent_config().as_ref(),
                 self.target(),
@@ -1244,6 +1277,11 @@ impl JoinCommand {
         // asked before the join token goes anywhere.
         if let Some(target) = target.as_deref() {
             facts.target_identity = Some(super::host_preflight::fetch_plane_identity(target).await);
+            self.target_plane = facts
+                .target_identity
+                .as_ref()
+                .and_then(|identity| identity.as_ref().ok())
+                .and_then(plane_key);
         }
         // Without `--ingress` a rejoin keeps the saved mode and a new worker
         // starts `off`.
@@ -1378,8 +1416,11 @@ impl JoinCommand {
         // this join cannot write the old enrollment back over the new one.
         super::agent_labels::replace_agent_config(&config_path, &json)?;
         // F-node-9: agent.json holds the registered token now.
-        if let Err(error) = super::join_staged_token::clear_staged_token(&temps_dir, self.target())
-        {
+        if let Err(error) = super::join_staged_token::clear_staged_token(
+            &temps_dir,
+            &config.node_name,
+            self.target(),
+        ) {
             eprintln!(
                 "Warning: could not remove {}: {error}. Remove it by hand.",
                 temps_dir
@@ -1533,19 +1574,26 @@ impl JoinCommand {
         // disk before the request goes out (F-node-9, see
         // `join_staged_token`).
         let data_dir = crate::commands::agent::agent_data_dir();
+        let plane = self.target_plane.as_deref();
         let agent_token =
-            super::join_staged_token::staged_token(&data_dir, node_name, self.target())
+            super::join_staged_token::staged_token(&data_dir, node_name, self.target(), plane)
                 .unwrap_or_else(generate_token);
-        super::join_staged_token::stage_token(&data_dir, node_name, self.target(), &agent_token)
-            .map_err(|error| {
-                anyhow::anyhow!(
-                    "could not write {} before registering node '{node_name}': {error}. Without \
+        super::join_staged_token::stage_token(
+            &data_dir,
+            node_name,
+            self.target(),
+            plane,
+            &agent_token,
+        )
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "could not write {} before registering node '{node_name}': {error}. Without \
                      it a registration whose answer is lost could not be retried",
-                    data_dir
-                        .join(super::join_staged_token::STAGED_TOKEN_FILE)
-                        .display()
-                )
-            })?;
+                data_dir
+                    .join(super::join_staged_token::STAGED_TOKEN_FILE)
+                    .display()
+            )
+        })?;
 
         // Register with the control plane.
         //
@@ -1622,6 +1670,16 @@ impl JoinCommand {
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
+            // The control plane refused this attempt: its token stays staged
+            // (an earlier attempt under this name may have committed), but
+            // the name is not resumed as the next join's default.
+            if status.is_client_error() {
+                if let Err(error) =
+                    super::join_staged_token::mark_refused(&data_dir, node_name, self.target())
+                {
+                    tracing::warn!(%error, node = %node_name, "could not mark the staged join refused");
+                }
+            }
             if let Some(taken) = NameHeldByAnotherNode::from_response(status, &body) {
                 return Err(taken.into());
             }
@@ -3264,6 +3322,26 @@ mod tests {
     /// a node of keeps the node's saved name, such as one the control plane
     /// chose when another node held the hostname; anywhere else it is the
     /// hostname.
+    #[test]
+    fn a_staged_token_is_keyed_by_the_cluster_ca_or_else_the_mesh_key() {
+        use super::super::host_preflight::PlaneIdentity;
+        let identity = |ca: Option<&str>, wg: Option<&str>| PlaneIdentity {
+            ca_fingerprint: ca.map(str::to_string),
+            control_plane_wg_public_key: wg.map(str::to_string),
+            vxlan_vni: None,
+            vxlan_port: None,
+        };
+        assert_eq!(
+            super::plane_key(&identity(Some("aa:bb"), Some("key"))).as_deref(),
+            Some("ca:aa:bb")
+        );
+        assert_eq!(
+            super::plane_key(&identity(None, Some("key"))).as_deref(),
+            Some("wg:key")
+        );
+        assert_eq!(super::plane_key(&identity(None, None)), None);
+    }
+
     #[test]
     fn a_default_name_rejoin_keeps_the_saved_node_name() {
         let mut saved = saved_config();

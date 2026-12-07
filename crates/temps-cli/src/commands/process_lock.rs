@@ -13,7 +13,11 @@
 //!
 //! The lock is the operating system's (`flock`): it goes with the process,
 //! so a crash never leaves a stale one behind. The file keeps the holder's
-//! PID, for messages only.
+//! PID, for messages only. It is opened without following a link, and
+//! written only once it is a regular file this user owns, so a link planted
+//! at its path never makes a root process truncate another file. Nothing
+//! removes it: a lock file unlinked while held would let a second process
+//! lock a new file at the same path.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read, Write};
@@ -32,12 +36,19 @@ pub fn hold(path: &Path) -> std::io::Result<Option<File>> {
     }
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
+    no_follow(&mut options);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(path)?;
+    let mut file = options.open(path).map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!("could not open lock {}: {error}", path.display()),
+        )
+    })?;
+    check_owned_regular_file(&file, path)?;
     match file.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => return Ok(None),
@@ -47,6 +58,43 @@ pub fn hold(path: &Path) -> std::io::Result<Option<File>> {
     file.write_all(std::process::id().to_string().as_bytes())?;
     file.flush()?;
     Ok(Some(file))
+}
+
+/// Refuse to follow a link at the lock's path.
+fn no_follow(options: &mut OpenOptions) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(not(unix))]
+    let _ = options;
+}
+
+/// The opened lock must be a regular file owned by this process's user
+/// before anything is written to it.
+fn check_owned_regular_file(file: &File, path: &Path) -> std::io::Result<()> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::other(format!(
+            "lock {} is not a regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        if metadata.uid() != euid {
+            return Err(std::io::Error::other(format!(
+                "lock {} is owned by uid {}, not by this user (uid {euid})",
+                path.display(),
+                metadata.uid()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// What [`probe`] found at a lock's path.
@@ -64,7 +112,10 @@ pub enum LockState {
 
 /// Whether a process holds the lock at `path`, without keeping it.
 pub fn probe(path: &Path) -> LockState {
-    let mut file = match OpenOptions::new().read(true).open(path) {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    no_follow(&mut options);
+    let mut file = match options.open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return LockState::Missing,
         Err(error) => {
@@ -112,5 +163,26 @@ mod tests {
         drop(held);
         assert_eq!(probe(&path), LockState::Free);
         assert!(hold(&path).expect("hold").is_some());
+    }
+
+    /// A link planted at the lock's path is never followed: the file it
+    /// points to keeps its content, and the lock is refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_lock_path_is_refused_and_its_target_untouched() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "keep me").expect("victim");
+        let path = dir.path().join(AGENT_LOCK_FILE);
+        std::os::unix::fs::symlink(&victim, &path).expect("symlink");
+
+        assert!(hold(&path).is_err());
+        assert!(matches!(probe(&path), LockState::Unknown(_)));
+        assert_eq!(std::fs::read_to_string(&victim).expect("read"), "keep me");
+
+        // Not a regular file: refused too.
+        let fifo_dir = dir.path().join(JOIN_LOCK_FILE);
+        std::fs::create_dir(&fifo_dir).expect("dir");
+        assert!(hold(&fifo_dir).is_err());
     }
 }

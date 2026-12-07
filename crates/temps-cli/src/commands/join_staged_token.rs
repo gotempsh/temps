@@ -26,6 +26,13 @@
 //! [`super::process_lock::JOIN_LOCK_FILE`] from staging to saving, so no
 //! other join for the data directory rewrites the file meanwhile; each write
 //! still goes through its own private temporary file.
+//!
+//! An entry is also bound to the identity preflight verified for that
+//! control plane (its cluster CA, or else its mesh key): a staged token is
+//! reused only for the same identity, so another control plane answering at
+//! the same URL never receives it. An attempt the control plane refused
+//! (a 4xx answer) keeps its token, in case an earlier attempt under that
+//! name did commit, but is no longer resumed as the default name.
 
 use std::io::Write;
 use std::path::Path;
@@ -40,6 +47,19 @@ struct StagedToken {
     node_name: String,
     control_plane_url: String,
     token: String,
+    /// The control plane's verified identity when staged; `None` when it
+    /// could not be told.
+    #[serde(default)]
+    plane: Option<String>,
+    /// The control plane refused this attempt.
+    #[serde(default)]
+    refused: bool,
+}
+
+impl StagedToken {
+    fn is_for(&self, control_plane_url: &str, plane: Option<&str>) -> bool {
+        same_url(&self.control_plane_url, control_plane_url) && self.plane.as_deref() == plane
+    }
 }
 
 /// Where `temps join` registers for `control_plane_url`: the key the staged
@@ -67,23 +87,35 @@ fn staged_entries(dir: &Path) -> Vec<StagedToken> {
 }
 
 /// The token staged in `dir` by an earlier join of `node_name` to
-/// `control_plane_url`, if one is there.
-pub fn staged_token(dir: &Path, node_name: &str, control_plane_url: &str) -> Option<String> {
+/// `control_plane_url` with identity `plane`, if one is there.
+pub fn staged_token(
+    dir: &Path,
+    node_name: &str,
+    control_plane_url: &str,
+    plane: Option<&str>,
+) -> Option<String> {
     staged_entries(dir)
         .into_iter()
-        .find(|entry| {
-            entry.node_name == node_name && same_url(&entry.control_plane_url, control_plane_url)
-        })
+        .find(|entry| entry.node_name == node_name && entry.is_for(control_plane_url, plane))
         .map(|entry| entry.token)
 }
 
-/// The name most recently staged for `control_plane_url`: what the last
-/// join asked that control plane for, whose answer may have been lost.
-pub fn latest_staged_name(dir: &Path, control_plane_url: &str) -> Option<String> {
+/// The name most recently staged for `control_plane_url` with identity
+/// `plane`: what the last join asked that control plane for, whose answer
+/// may have been lost. Never a refused attempt, nor a name no node may have.
+pub fn latest_staged_name(
+    dir: &Path,
+    control_plane_url: &str,
+    plane: Option<&str>,
+) -> Option<String> {
     staged_entries(dir)
         .into_iter()
         .rev()
-        .find(|entry| same_url(&entry.control_plane_url, control_plane_url))
+        .filter(|entry| !entry.refused)
+        .filter(|entry| {
+            temps_deployments::services::node_service::is_valid_node_name(&entry.node_name)
+        })
+        .find(|entry| entry.is_for(control_plane_url, plane))
         .map(|entry| entry.node_name)
 }
 
@@ -95,6 +127,7 @@ pub fn stage_token(
     dir: &Path,
     node_name: &str,
     control_plane_url: &str,
+    plane: Option<&str>,
     token: &str,
 ) -> std::io::Result<()> {
     let mut entries: Vec<StagedToken> = staged_entries(dir)
@@ -107,8 +140,28 @@ pub fn stage_token(
         node_name: node_name.to_string(),
         control_plane_url: control_plane_url.to_string(),
         token: token.to_string(),
+        plane: plane.map(str::to_string),
+        refused: false,
     });
     write_entries(dir, &entries)
+}
+
+/// Mark the attempt staged for `node_name` at `control_plane_url` as refused
+/// by the control plane: its token stays, but it is no longer the default
+/// name of the next join ([`latest_staged_name`]).
+pub fn mark_refused(dir: &Path, node_name: &str, control_plane_url: &str) -> std::io::Result<()> {
+    let mut entries = staged_entries(dir);
+    let mut changed = false;
+    for entry in &mut entries {
+        if entry.node_name == node_name && same_url(&entry.control_plane_url, control_plane_url) {
+            changed |= !entry.refused;
+            entry.refused = true;
+        }
+    }
+    if changed {
+        write_entries(dir, &entries)?;
+    }
+    Ok(())
 }
 
 fn write_entries(dir: &Path, entries: &[StagedToken]) -> std::io::Result<()> {
@@ -142,18 +195,21 @@ fn write_entries(dir: &Path, entries: &[StagedToken]) -> std::io::Result<()> {
     written
 }
 
-/// Remove the entries staged for `control_plane_url` once `agent.json`
-/// holds this machine's registration there; the file goes when nothing is
-/// left. `Ok(false)` when there was none.
-pub fn clear_staged_token(dir: &Path, control_plane_url: &str) -> std::io::Result<bool> {
+/// Remove the entry staged for `node_name` at `control_plane_url` once
+/// `agent.json` holds that registration; another name's unresolved attempt
+/// stays. The file goes when nothing is left. `Ok(false)` when there was
+/// none.
+pub fn clear_staged_token(
+    dir: &Path,
+    node_name: &str,
+    control_plane_url: &str,
+) -> std::io::Result<bool> {
+    let saved = |entry: &StagedToken| {
+        entry.node_name == node_name && same_url(&entry.control_plane_url, control_plane_url)
+    };
     let entries = staged_entries(dir);
-    let had = entries
-        .iter()
-        .any(|entry| same_url(&entry.control_plane_url, control_plane_url));
-    let kept: Vec<StagedToken> = entries
-        .into_iter()
-        .filter(|entry| !same_url(&entry.control_plane_url, control_plane_url))
-        .collect();
+    let had = entries.iter().any(saved);
+    let kept: Vec<StagedToken> = entries.into_iter().filter(|entry| !saved(entry)).collect();
     if !kept.is_empty() {
         write_entries(dir, &kept)?;
         return Ok(had);
@@ -176,22 +232,29 @@ mod tests {
     fn a_retry_reuses_the_token_it_sent_for_the_same_node_and_control_plane() {
         let dir = tempfile::tempdir().expect("tempdir");
         assert_eq!(
-            staged_token(dir.path(), "worker-1", "https://cp.example"),
+            staged_token(dir.path(), "worker-1", "https://cp.example", None),
             None
         );
 
-        stage_token(dir.path(), "worker-1", "https://cp.example/", "token-b").expect("staged");
+        stage_token(
+            dir.path(),
+            "worker-1",
+            "https://cp.example/",
+            None,
+            "token-b",
+        )
+        .expect("staged");
 
         assert_eq!(
-            staged_token(dir.path(), "worker-1", "https://cp.example").as_deref(),
+            staged_token(dir.path(), "worker-1", "https://cp.example", None).as_deref(),
             Some("token-b")
         );
         assert_eq!(
-            staged_token(dir.path(), "worker-2", "https://cp.example"),
+            staged_token(dir.path(), "worker-2", "https://cp.example", None),
             None
         );
         assert_eq!(
-            staged_token(dir.path(), "worker-1", "https://other.example"),
+            staged_token(dir.path(), "worker-1", "https://other.example", None),
             None
         );
     }
@@ -199,7 +262,14 @@ mod tests {
     #[test]
     fn the_staged_token_is_owner_only_and_cleared_once_saved() {
         let dir = tempfile::tempdir().expect("tempdir");
-        stage_token(dir.path(), "worker-1", "https://cp.example", "token-b").expect("staged");
+        stage_token(
+            dir.path(),
+            "worker-1",
+            "https://cp.example",
+            None,
+            "token-b",
+        )
+        .expect("staged");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -210,11 +280,16 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
 
-        assert!(clear_staged_token(dir.path(), "https://cp.example/").expect("cleared"));
-        assert!(!clear_staged_token(dir.path(), "https://cp.example").expect("nothing left"));
+        assert!(
+            clear_staged_token(dir.path(), "worker-1", "https://cp.example/").expect("cleared")
+        );
+        assert!(
+            !clear_staged_token(dir.path(), "worker-1", "https://cp.example")
+                .expect("nothing left")
+        );
         assert!(!dir.path().join(STAGED_TOKEN_FILE).exists());
         assert_eq!(
-            staged_token(dir.path(), "worker-1", "https://cp.example"),
+            staged_token(dir.path(), "worker-1", "https://cp.example", None),
             None
         );
     }
@@ -226,26 +301,26 @@ mod tests {
     fn a_renamed_join_whose_answer_was_lost_is_retried_under_that_name() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cp = "https://cp.example";
-        stage_token(dir.path(), "web-1", cp, "token-a").expect("staged");
-        stage_token(dir.path(), "web-1-2", cp, "token-b").expect("staged");
+        stage_token(dir.path(), "web-1", cp, None, "token-a").expect("staged");
+        stage_token(dir.path(), "web-1-2", cp, None, "token-b").expect("staged");
         // A later attempt under the hostname keeps the renamed entry.
-        stage_token(dir.path(), "web-1", cp, "token-c").expect("staged");
+        stage_token(dir.path(), "web-1", cp, None, "token-c").expect("staged");
         assert_eq!(
-            staged_token(dir.path(), "web-1-2", cp).as_deref(),
+            staged_token(dir.path(), "web-1-2", cp, None).as_deref(),
             Some("token-b")
         );
         assert_eq!(
-            staged_token(dir.path(), "web-1", cp).as_deref(),
+            staged_token(dir.path(), "web-1", cp, None).as_deref(),
             Some("token-c")
         );
 
-        stage_token(dir.path(), "web-1-2", cp, "token-b").expect("staged");
+        stage_token(dir.path(), "web-1-2", cp, None, "token-b").expect("staged");
         assert_eq!(
-            latest_staged_name(dir.path(), cp).as_deref(),
+            latest_staged_name(dir.path(), cp, None).as_deref(),
             Some("web-1-2")
         );
         assert_eq!(
-            latest_staged_name(dir.path(), "https://other.example"),
+            latest_staged_name(dir.path(), "https://other.example", None),
             None
         );
     }
@@ -254,17 +329,24 @@ mod tests {
     #[test]
     fn clearing_keeps_another_control_planes_entry() {
         let dir = tempfile::tempdir().expect("tempdir");
-        stage_token(dir.path(), "web-1", "https://cp.example", "token-a").expect("staged");
-        stage_token(dir.path(), "web-1", "https://other.example", "token-b").expect("staged");
+        stage_token(dir.path(), "web-1", "https://cp.example", None, "token-a").expect("staged");
+        stage_token(
+            dir.path(),
+            "web-1",
+            "https://other.example",
+            None,
+            "token-b",
+        )
+        .expect("staged");
 
-        assert!(clear_staged_token(dir.path(), "https://cp.example").expect("cleared"));
+        assert!(clear_staged_token(dir.path(), "web-1", "https://cp.example").expect("cleared"));
 
         assert_eq!(
-            staged_token(dir.path(), "web-1", "https://cp.example"),
+            staged_token(dir.path(), "web-1", "https://cp.example", None),
             None
         );
         assert_eq!(
-            staged_token(dir.path(), "web-1", "https://other.example").as_deref(),
+            staged_token(dir.path(), "web-1", "https://other.example", None).as_deref(),
             Some("token-b")
         );
     }
@@ -274,21 +356,23 @@ mod tests {
     #[test]
     fn a_control_plane_is_matched_by_its_registration_url() {
         let dir = tempfile::tempdir().expect("tempdir");
-        stage_token(dir.path(), "web-1", "https://cp.example/", "token-a").expect("staged");
+        stage_token(dir.path(), "web-1", "https://cp.example/", None, "token-a").expect("staged");
 
         assert_eq!(
-            staged_token(dir.path(), "web-1", "https://cp.example/api").as_deref(),
+            staged_token(dir.path(), "web-1", "https://cp.example/api", None).as_deref(),
             Some("token-a")
         );
         assert_eq!(
-            latest_staged_name(dir.path(), "https://cp.example/api/").as_deref(),
+            latest_staged_name(dir.path(), "https://cp.example/api/", None).as_deref(),
             Some("web-1")
         );
         assert_eq!(
-            staged_token(dir.path(), "web-1", "https://cp.example/temps"),
+            staged_token(dir.path(), "web-1", "https://cp.example/temps", None),
             None
         );
-        assert!(clear_staged_token(dir.path(), "https://cp.example/api").expect("cleared"));
+        assert!(
+            clear_staged_token(dir.path(), "web-1", "https://cp.example/api").expect("cleared")
+        );
         assert!(!dir.path().join(STAGED_TOKEN_FILE).exists());
     }
 
@@ -297,8 +381,8 @@ mod tests {
     #[test]
     fn each_write_uses_its_own_temporary_file() {
         let dir = tempfile::tempdir().expect("tempdir");
-        stage_token(dir.path(), "web-1", "https://cp.example", "token-a").expect("staged");
-        stage_token(dir.path(), "web-2", "https://cp.example", "token-b").expect("staged");
+        stage_token(dir.path(), "web-1", "https://cp.example", None, "token-a").expect("staged");
+        stage_token(dir.path(), "web-2", "https://cp.example", None, "token-b").expect("staged");
 
         let names: Vec<String> = std::fs::read_dir(dir.path())
             .expect("read_dir")
@@ -308,12 +392,84 @@ mod tests {
         assert_eq!(names, vec![STAGED_TOKEN_FILE.to_string()]);
     }
 
+    /// A staged token goes only to the control plane identity it was staged
+    /// for: another plane answering at the same URL gets none, and neither
+    /// does one whose identity cannot be told now.
+    #[test]
+    fn a_staged_token_is_bound_to_the_verified_control_plane() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cp = "https://cp.example";
+        stage_token(dir.path(), "web-1", cp, Some("ca:aaaa"), "token-a").expect("staged");
+
+        assert_eq!(
+            staged_token(dir.path(), "web-1", cp, Some("ca:aaaa")).as_deref(),
+            Some("token-a")
+        );
+        assert_eq!(staged_token(dir.path(), "web-1", cp, Some("ca:bbbb")), None);
+        assert_eq!(staged_token(dir.path(), "web-1", cp, None), None);
+        assert_eq!(latest_staged_name(dir.path(), cp, Some("ca:bbbb")), None);
+        assert_eq!(
+            latest_staged_name(dir.path(), cp, Some("ca:aaaa")).as_deref(),
+            Some("web-1")
+        );
+    }
+
+    /// Saving one name's registration clears that entry only: another
+    /// name's attempt, whose answer may have been lost, keeps its token.
+    #[test]
+    fn saving_one_name_keeps_another_names_unresolved_attempt() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cp = "https://cp.example";
+        stage_token(dir.path(), "worker-1", cp, None, "token-1").expect("staged");
+        stage_token(dir.path(), "worker-2", cp, None, "token-2").expect("staged");
+
+        assert!(clear_staged_token(dir.path(), "worker-2", cp).expect("cleared"));
+
+        assert_eq!(
+            staged_token(dir.path(), "worker-1", cp, None).as_deref(),
+            Some("token-1")
+        );
+        assert_eq!(staged_token(dir.path(), "worker-2", cp, None), None);
+    }
+
+    /// A refused attempt, or a name no node may have, is never resumed as
+    /// the default name; a refused one keeps its token for an explicit
+    /// retry, and staging the name again makes it resumable.
+    #[test]
+    fn a_refused_or_invalid_name_is_not_the_next_default() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cp = "https://cp.example";
+        stage_token(dir.path(), "worker-1", cp, None, "token-1").expect("staged");
+        stage_token(dir.path(), "bad name", cp, None, "token-x").expect("staged");
+        assert_eq!(
+            latest_staged_name(dir.path(), cp, None).as_deref(),
+            Some("worker-1")
+        );
+
+        stage_token(dir.path(), "worker-2", cp, None, "token-2").expect("staged");
+        mark_refused(dir.path(), "worker-2", cp).expect("marked");
+        assert_eq!(
+            latest_staged_name(dir.path(), cp, None).as_deref(),
+            Some("worker-1")
+        );
+        assert_eq!(
+            staged_token(dir.path(), "worker-2", cp, None).as_deref(),
+            Some("token-2")
+        );
+
+        stage_token(dir.path(), "worker-2", cp, None, "token-2").expect("staged");
+        assert_eq!(
+            latest_staged_name(dir.path(), cp, None).as_deref(),
+            Some("worker-2")
+        );
+    }
+
     #[test]
     fn an_unreadable_staged_file_is_ignored() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join(STAGED_TOKEN_FILE), "not json").expect("write");
         assert_eq!(
-            staged_token(dir.path(), "worker-1", "https://cp.example"),
+            staged_token(dir.path(), "worker-1", "https://cp.example", None),
             None
         );
     }

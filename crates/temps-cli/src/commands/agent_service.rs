@@ -312,26 +312,69 @@ fn warn_about_host(config: &Path) {
 fn uninstall() -> anyhow::Result<()> {
     require_root()?;
     require_systemd()?;
+    // Read before the unit goes: `leave` finds the worker's data directory
+    // in the unit, which will no longer be there.
+    let data_dir = std::fs::read_to_string(UNIT_PATH)
+        .ok()
+        .and_then(|unit| unit_data_dir(&unit));
     if !uninstall_units()? {
         println!("{SERVICE_NAME} is not installed.");
         return Ok(());
     }
     println!("Removed {SERVICE_NAME}.");
     // F-node-7: the units are only part of what joining set up.
-    println!(
-        "The mesh interface, overlay bridge, nftables tables, Docker network and keys that \
-         joining set up are still here; run `sudo temps agent leave` to remove them too."
-    );
+    println!("{}", leave_handoff(data_dir.as_deref()));
     Ok(())
 }
 
-/// Remove the agent's systemd units, for `temps agent leave`: `Ok(false)`
-/// when there is none to remove (not installed, or no systemd).
-pub(super) fn uninstall_quietly() -> anyhow::Result<bool> {
+/// What to run after `agent service uninstall` to remove the rest, naming
+/// the data directory the removed unit used, which `leave` can no longer
+/// read from it.
+fn leave_handoff(data_dir: Option<&Path>) -> String {
+    let command = match data_dir {
+        Some(dir) => format!("sudo temps agent leave --data-dir {}", shell_quoted(dir)),
+        None => "sudo temps agent leave".to_string(),
+    };
+    format!(
+        "The mesh interface, overlay bridge, nftables tables, Docker network and keys that \
+         joining set up are still here; run `{command}` to remove them too."
+    )
+}
+
+/// The agent unit on this machine, checked as Temps' own; `None` when there
+/// is none (not installed, or no systemd).
+fn installed_unit() -> anyhow::Result<Option<&'static Path>> {
     if !cfg!(target_os = "linux") || !Path::new("/run/systemd/system").is_dir() {
+        return Ok(None);
+    }
+    let unit = Path::new(UNIT_PATH);
+    if !unit.exists() {
+        return Ok(None);
+    }
+    refuse_foreign_unit(unit)?;
+    Ok(Some(unit))
+}
+
+/// Stop and disable the agent for `temps agent leave`, keeping its unit
+/// files: the unit records the data directory (`TEMPS_DATA_DIR`), so a
+/// `leave` that fails partway can be run again bare and still find it.
+/// `Ok(false)` when there is no unit.
+pub(super) fn stop_for_leave() -> anyhow::Result<bool> {
+    if installed_unit()?.is_none() {
         return Ok(false);
     }
-    uninstall_units()
+    stop_units()?;
+    Ok(true)
+}
+
+/// Remove the agent's (already stopped) unit files, the last step of
+/// `temps agent leave`. `Ok(false)` when there is no unit.
+pub(super) fn remove_units_for_leave() -> anyhow::Result<bool> {
+    let Some(unit) = installed_unit()? else {
+        return Ok(false);
+    };
+    remove_unit_files(unit)?;
+    Ok(true)
 }
 
 /// Stop and remove the agent's units. `Ok(false)` when the agent unit is not
@@ -342,13 +385,24 @@ fn uninstall_units() -> anyhow::Result<bool> {
         return Ok(false);
     }
     refuse_foreign_unit(unit)?;
-    // Stopping a unit that is not running is not an error worth failing on.
-    // Bounded: a stop that hangs past the unit's own stop timeout is left to
-    // systemd, and `temps agent leave` checks afterwards that the agent is
-    // no longer running.
-    if let Err(error) = systemctl_output(&["disable", "--now", SERVICE_NAME], UNIT_CHANGE_TIMEOUT) {
-        tracing::warn!(%error, "stopping the agent unit did not complete");
-    }
+    stop_units()?;
+    remove_unit_files(unit)?;
+    Ok(true)
+}
+
+/// Stop and disable the agent, its standby resolver, and its redirect.
+fn stop_units() -> anyhow::Result<()> {
+    // Bounded. A stop that did not complete (or timed out) is accepted only
+    // once systemd says the agent is stopped: the standby resolver and the
+    // redirect below are removed only from under a stopped agent, and the
+    // unit stays for a retry otherwise.
+    let stopped = systemctl_output(&["disable", "--now", SERVICE_NAME], UNIT_CHANGE_TIMEOUT);
+    let state = if stopped.is_err() {
+        agent_state()
+    } else {
+        Ok(String::new())
+    };
+    confirm_stopped(stopped.map(drop), state)?;
     // The standby resolver outlives agent restarts on purpose; with the
     // agent removed, it goes too. Not running is not an error; one that
     // keeps running is, before the agent unit goes, so uninstall can run
@@ -369,6 +423,11 @@ fn uninstall_units() -> anyhow::Result<bool> {
             temps_node_agent::internal_redirect::TABLE
         ),
     }
+    Ok(())
+}
+
+/// Remove the agent's unit files and the network policy boot guard's.
+fn remove_unit_files(unit: &Path) -> anyhow::Result<()> {
     std::fs::remove_file(unit)?;
     let guard = Path::new(GUARD_UNIT_PATH);
     if guard.exists() {
@@ -380,7 +439,7 @@ fn uninstall_units() -> anyhow::Result<bool> {
         std::fs::remove_file(guard)?;
     }
     systemctl(&["daemon-reload"])?;
-    Ok(true)
+    Ok(())
 }
 
 /// What removing the internal proxy's redirect did.
@@ -1446,6 +1505,50 @@ pub(super) fn systemctl_output(args: &[&str], timeout: Duration) -> Result<Strin
     }
 }
 
+/// `systemctl is-active` for the agent: its answer whatever the exit code
+/// (`inactive` exits non-zero).
+fn agent_state() -> Result<String, String> {
+    let program = ["/usr/bin/systemctl", "/bin/systemctl"]
+        .into_iter()
+        .find(|candidate| Path::new(candidate).is_file())
+        .ok_or_else(|| "systemctl is not in /usr/bin or /bin".to_string())?;
+    let mut command = Command::new(program);
+    command.args(["is-active", SERVICE_NAME]);
+    match temps_wireguard::vm::output_within(command, None, QUERY_TIMEOUT) {
+        Ok(Some(output)) => Ok(String::from_utf8_lossy(&output.stdout).trim().to_string()),
+        Ok(None) => Err(format!(
+            "`systemctl is-active {SERVICE_NAME}` did not finish within {}s",
+            QUERY_TIMEOUT.as_secs()
+        )),
+        Err(error) => Err(format!("could not run systemctl: {error}")),
+    }
+}
+
+/// Whether the agent may be treated as stopped: `stop` succeeded, or it did
+/// not complete and `state` (`systemctl is-active`, asked then) says the
+/// agent is `inactive` or `failed`. Anything else, an unknown state
+/// included, is an error that leaves everything as it is.
+fn confirm_stopped(stop: Result<(), String>, state: Result<String, String>) -> anyhow::Result<()> {
+    let Err(stop_error) = stop else {
+        return Ok(());
+    };
+    match state {
+        Ok(state) if matches!(state.trim(), "inactive" | "failed") => {
+            tracing::warn!(error = %stop_error, %state, "stopping the agent unit reported an error, but it is stopped");
+            Ok(())
+        }
+        Ok(state) => anyhow::bail!(
+            "{SERVICE_NAME} did not stop ({stop_error}) and systemd reports it {state}; nothing \
+             else was changed. Stop it (`sudo systemctl stop {SERVICE_NAME}`) and try again"
+        ),
+        Err(reason) => anyhow::bail!(
+            "{SERVICE_NAME} did not stop ({stop_error}), and whether it is still running could \
+             not be told ({reason}); nothing else was changed. Stop it (`sudo systemctl stop \
+             {SERVICE_NAME}`) and try again"
+        ),
+    }
+}
+
 /// Stop the standby resolver unit, or fail while it still runs.
 fn stop_standby() -> anyhow::Result<()> {
     let unit = temps_node_agent::dns_standby::STANDBY_UNIT;
@@ -1542,6 +1645,47 @@ pub fn start_agent_hint(mac: bool, mac_worker: bool) -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stop that did not complete is accepted only when systemd says the
+    /// agent is stopped; running, or unknown, stops before anything else.
+    #[test]
+    fn an_unfinished_stop_counts_only_once_the_agent_is_inactive() {
+        let timed_out = || Err("`systemctl disable --now` did not finish within 120s".to_string());
+
+        assert!(confirm_stopped(Ok(()), Err("not asked".to_string())).is_ok());
+        assert!(confirm_stopped(timed_out(), Ok("inactive".to_string())).is_ok());
+        assert!(confirm_stopped(timed_out(), Ok("failed\n".to_string())).is_ok());
+
+        let running = confirm_stopped(timed_out(), Ok("deactivating".to_string()))
+            .expect_err("still stopping");
+        assert!(
+            running.to_string().contains("reports it deactivating"),
+            "{running}"
+        );
+        assert!(
+            running.to_string().contains("nothing else was changed"),
+            "{running}"
+        );
+        let unknown =
+            confirm_stopped(timed_out(), Err("no answer".to_string())).expect_err("unknown");
+        assert!(
+            unknown
+                .to_string()
+                .contains("could not be told (no answer)"),
+            "{unknown}"
+        );
+    }
+
+    /// After `agent service uninstall` the unit is gone, so the `leave` it
+    /// hands off to names the data directory the unit used.
+    #[test]
+    fn the_uninstall_handoff_names_the_units_data_directory() {
+        assert!(leave_handoff(Some(Path::new("/var/lib/temps")))
+            .contains("`sudo temps agent leave --data-dir /var/lib/temps`"));
+        assert!(leave_handoff(Some(Path::new("/srv/my temps")))
+            .contains("`sudo temps agent leave --data-dir '/srv/my temps'`"));
+        assert!(leave_handoff(None).contains("`sudo temps agent leave`"));
+    }
 
     #[cfg(unix)]
     #[test]

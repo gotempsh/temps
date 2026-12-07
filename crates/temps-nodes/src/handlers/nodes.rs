@@ -4123,12 +4123,14 @@ async fn admin_remove_node(
                     NodeError::StillServing { .. } => "refused_still_serving",
                     NodeError::HostsComposeStacks { .. } => "refused_compose_stack_home",
                     NodeError::HostsManagedServices { .. } => "refused_hosts_managed_services",
+                    NodeError::ReachableAgain { .. } => "refused_reachable_again",
                     _ => "failed",
                 };
                 let mut refused_audit = audit_removal(outcome, confirmed_gone, unremoved_count);
                 refused_audit.retired_members = retired_notes.clone();
                 record_audit(&app_state, &refused_audit, node_id).await;
-                return Err(still_serving_problem(&app_state, &node, query.force, error).await);
+                let problem = still_serving_problem(&app_state, &node, query.force, error).await;
+                return Err(with_retired_members(problem, &retired_notes));
             }
         };
         let placement_notes: Vec<String> = removal
@@ -4243,6 +4245,17 @@ fn describe_retired(retired: &[crate::services::hosted_services::RetiredMember])
 /// quorum), 500 when something failed. The node was not removed; members
 /// already retired stay retired and are listed, and removing it again
 /// retries the rest.
+/// `problem` for a removal that failed after cluster members were already
+/// retired: those stay retired, so the answer names them, each with any
+/// manual monitor-drop command, as a successful removal would.
+fn with_retired_members(problem: Problem, retired: &[String]) -> Problem {
+    if retired.is_empty() {
+        problem
+    } else {
+        problem.with_value("retired_members", retired.to_vec())
+    }
+}
+
 fn member_retirement_problem(
     error: &crate::services::hosted_services::MemberRetirementError,
 ) -> Problem {
@@ -4881,6 +4894,14 @@ impl From<NodeError> for Problem {
                     .with_value("node_name", node_name.clone())
                     .with_value("services", services)
             }
+            NodeError::ReachableAgain {
+                node_id,
+                ref node_name,
+            } => problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Node Reachable Again")
+                .with_detail(error.to_string())
+                .with_value("node_id", node_id)
+                .with_value("node_name", node_name.clone()),
             NodeError::StillServing {
                 node_id,
                 ref node_name,
@@ -5306,11 +5327,15 @@ mod tests {
 
     /// F-node-8: removing a gone host retires its cluster members.
     mod lost_node_member_retirement {
-        use super::super::{member_retirement_problem, retire_lost_node_members};
+        use super::super::{
+            member_retirement_problem, retire_lost_node_members, with_retired_members,
+        };
         use crate::handlers::wireguard_mesh::admin_test_support::RecordingLostNodeMembers;
         use crate::services::hosted_services::RetiredMember;
+        use crate::services::node_service::NodeError;
         use crate::services::node_service::ServingContainers;
         use axum::http::StatusCode;
+        use temps_core::problemdetails::Problem;
 
         fn retired(member: &str, monitor_drop_error: Option<&str>) -> RetiredMember {
             RetiredMember {
@@ -5419,6 +5444,35 @@ mod tests {
             assert!(body.contains("was not removed"), "{body}");
             let listed = problem.body.get("retired_members").expect("listed");
             assert!(listed.to_string().contains("orders-node-2"), "{listed}");
+        }
+
+        /// Members retired before the removal itself was refused stay
+        /// retired: the refusal names them, with their manual monitor-drop
+        /// command, and says nothing of retirement when there were none.
+        #[test]
+        fn a_refusal_after_retirement_names_the_members_retired() {
+            let refusal = || {
+                Problem::from(NodeError::ReachableAgain {
+                    node_id: 4,
+                    node_name: "worker-4".to_string(),
+                })
+            };
+            let notes = vec![
+                "postgres 'orders' (id 4) member 'orders-node-2': run `pg_autoctl drop node \
+                 --force` on the monitor"
+                    .to_string(),
+            ];
+
+            let problem = with_retired_members(refusal(), &notes);
+
+            assert_eq!(problem.status_code, StatusCode::CONFLICT);
+            assert_eq!(
+                problem.body.get("retired_members"),
+                Some(&serde_json::json!(notes))
+            );
+            assert!(!with_retired_members(refusal(), &[])
+                .body
+                .contains_key("retired_members"));
         }
     }
 

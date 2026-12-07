@@ -435,6 +435,15 @@ pub enum NodeError {
         services: Vec<NodeServiceReference>,
     },
 
+    /// A removal of a node as gone ([`ServingContainers::RecordLost`]) found
+    /// it heartbeating again under its row lock.
+    #[error(
+        "Node '{node_name}' (id {node_id}) is sending heartbeats again, so it was not removed as \
+         a gone host. Remove it again: a reachable node is removed the normal way, once it runs \
+         nothing"
+    )]
+    ReachableAgain { node_id: i32, node_name: String },
+
     #[error(
         "Node '{node_name}' (id {node_id}) still has {count} container(s) of current or \
          in-progress deployments, or of the deployment a rollout in progress would fall back \
@@ -3131,6 +3140,19 @@ impl NodeService {
                         .join(", "),
                 });
             }
+        }
+        // A removal as gone stops once the node is back, even with nothing
+        // serving from it and no stack data on it (those are refused above):
+        // the row read under this lock is the one that counts (F-node-8: a
+        // heartbeat may have arrived after its last cluster member was
+        // retired).
+        if serving_containers == ServingContainers::RecordLost
+            && !node_is_unreachable(&locked, chrono::Utc::now())
+        {
+            return Err(NodeError::ReachableAgain {
+                node_id,
+                node_name: locked.name,
+            });
         }
         crate::services::compose_placement::release_placements_on_node(&txn, node_id, &released)
             .await?;
@@ -8529,6 +8551,57 @@ mod tests {
                 report.last().map(String::as_str),
                 Some("and 10 more container(s) not listed here")
             );
+        }
+
+        /// Against Postgres (F-node-8): a removal as gone of a node that runs
+        /// nothing stops once the node heartbeats again under its row lock,
+        /// and goes ahead while it stays silent.
+        #[tokio::test]
+        async fn a_removal_as_gone_stops_for_a_node_that_came_back() {
+            let Some(test_db) = migrated_test_db().await else {
+                return;
+            };
+            let db = test_db.connection_arc();
+            let service = NodeService::new(db.clone());
+            let node = service
+                .register(register_req(
+                    "worker-back",
+                    "hash",
+                    "https://10.100.0.5:3100",
+                ))
+                .await
+                .unwrap();
+            let heartbeat = |seconds_ago: i64| {
+                let mut row: nodes::ActiveModel = node.clone().into();
+                row.last_heartbeat = Set(Some(
+                    chrono::Utc::now() - chrono::Duration::seconds(seconds_ago),
+                ));
+                row
+            };
+
+            let back = heartbeat(5).update(db.as_ref()).await.unwrap();
+            let err = service
+                .remove_with(back.id, ServingContainers::RecordLost)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, NodeError::ReachableAgain { node_id, .. } if node_id == back.id),
+                "{err:?}"
+            );
+            assert!(nodes::Entity::find_by_id(back.id)
+                .one(db.as_ref())
+                .await
+                .unwrap()
+                .is_some());
+
+            heartbeat(NODE_HEARTBEAT_STALE_SECS + 30)
+                .update(db.as_ref())
+                .await
+                .unwrap();
+            service
+                .remove_with(back.id, ServingContainers::RecordLost)
+                .await
+                .expect("a silent node is removed as gone");
         }
 
         /// Against Postgres (ADR 057): a node still serving a deployment is

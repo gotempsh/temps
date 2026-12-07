@@ -223,6 +223,11 @@ impl AgentCommand {
                 path.display()
             );
         }
+        // A root agent writes its keys, lock and state in its data
+        // directory: as for `temps join`, only one root controls.
+        super::agent_labels::check_join_target(&agent_data_dir().join("agent.json")).map_err(
+            |error| anyhow::anyhow!("The agent will not start with this data directory: {error}"),
+        )?;
         // F-node-7: held for as long as this agent runs, so `temps agent
         // leave` sees a running agent whatever the binary is called.
         let lock_path = agent_data_dir().join(super::process_lock::AGENT_LOCK_FILE);
