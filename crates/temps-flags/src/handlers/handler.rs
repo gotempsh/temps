@@ -160,6 +160,10 @@ pub const FLAG_EXISTS_PROBLEM_TYPE: &str = "https://temps.sh/probs/feature-flag-
 pub const FLAG_ARCHIVED_PROBLEM_TYPE: &str = "https://temps.sh/probs/feature-flag-archived";
 /// A purge of a flag that has not been archived first.
 pub const FLAG_NOT_ARCHIVED_PROBLEM_TYPE: &str = "https://temps.sh/probs/feature-flag-not-archived";
+/// Problem type of an archive refused because an experiment on the flag is
+/// running; the console offers to open the experiment.
+pub const FLAG_IN_EXPERIMENT_PROBLEM_TYPE: &str =
+    "https://temps.sh/probs/feature-flag-in-running-experiment";
 
 impl From<FlagError> for Problem {
     fn from(error: FlagError) -> Self {
@@ -190,6 +194,14 @@ impl From<FlagError> for Problem {
                 .with_type(FLAG_NOT_ARCHIVED_PROBLEM_TYPE)
                 .with_title("Feature Flag Is Not Archived")
                 .with_detail(error.to_string()),
+
+            FlagError::RunningExperiment { experiment_id, .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_type(FLAG_IN_EXPERIMENT_PROBLEM_TYPE)
+                    .with_title("Feature Flag Runs An Experiment")
+                    .with_detail(error.to_string())
+                    .with_value("experiment_id", experiment_id)
+            }
 
             FlagError::StaleWrite { .. } => problemdetails::new(StatusCode::CONFLICT)
                 .with_title("Feature Flag Changed")
@@ -589,7 +601,7 @@ pub async fn update_flag(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Flag not found"),
-        (status = 409, description = "`purge=true` on a flag that is not archived, or one restored concurrently"),
+        (status = 409, description = "`purge=true` on a flag that is not archived, or one restored concurrently; or an experiment on the flag is running (stop it first; the problem carries `experiment_id`)"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -1262,6 +1274,26 @@ mod tests {
         });
         let body = serde_json::to_value(&live.body).expect("problem body");
         assert_eq!(body["type"], FLAG_EXISTS_PROBLEM_TYPE);
+    }
+
+    #[test]
+    fn archiving_a_flag_under_experiment_is_a_conflict_naming_the_experiment() {
+        let problem = Problem::from(FlagError::RunningExperiment {
+            project_id: 12,
+            key: "checkout".to_string(),
+            experiment_id: 7,
+            experiment_name: "Green button".to_string(),
+        });
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        let body = serde_json::to_value(&problem.body).expect("problem body");
+        assert_eq!(body["type"], FLAG_IN_EXPERIMENT_PROBLEM_TYPE);
+        assert_eq!(body["experiment_id"], 7);
+        assert!(
+            body["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("experiment 7") && d.contains("stop the experiment")),
+            "{body}"
+        );
     }
 
     #[tokio::test]

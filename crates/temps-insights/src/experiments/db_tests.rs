@@ -2202,3 +2202,49 @@ async fn a_cookieless_project_cannot_create_or_start_an_experiment() {
     let after = service.get(project_id, draft.id).await.unwrap();
     assert_eq!(after.status, ExperimentStatus::Draft);
 }
+
+#[tokio::test]
+async fn a_flag_cannot_be_archived_while_its_experiment_runs() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db: Arc<DatabaseConnection> = test_db.connection_arc();
+    let real = Arc::new(FlagService::new(db.clone()));
+    let (project_id, experiment_id, service, _split) =
+        running_experiment(&db, "archive-running", real.clone()).await;
+
+    let error = real
+        .archive(project_id, "checkout-button")
+        .await
+        .expect_err("the experiment is running");
+    assert!(
+        matches!(
+            &error,
+            temps_flags::FlagError::RunningExperiment { experiment_id: id, .. } if *id == experiment_id
+        ),
+        "{error}"
+    );
+    assert!(error.to_string().contains("stop the experiment"), "{error}");
+    let flag = real.get(project_id, "checkout-button").await.unwrap().flag;
+    assert!(flag.archived_at.is_none(), "still live");
+
+    service
+        .end(
+            project_id,
+            experiment_id,
+            StopIntent {
+                outcome: ExperimentStatus::Stopped,
+                reason: Some("Done".into()),
+                serve_control: false,
+                by: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .expect("stop");
+    let archived = real
+        .archive(project_id, "checkout-button")
+        .await
+        .expect("archived once the experiment stopped");
+    assert!(archived.archived_at.is_some());
+}

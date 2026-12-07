@@ -39,6 +39,7 @@ import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { useMutation } from '@tanstack/react-query'
 import { Archive, Loader2, RotateCcw, Shuffle } from 'lucide-react'
+import { Link } from 'react-router'
 import { useState } from 'react'
 import { toast } from 'sonner'
 import { TimeAgo } from '@/components/utils/TimeAgo'
@@ -511,12 +512,28 @@ function FlagDetailBody({
             Archiving stops the flag being served. Apps fall back to the default
             value compiled into their own code.
           </p>
+          {runningExperiment ? (
+            <p className="text-sm">
+              The experiment{' '}
+              <Link
+                className="font-medium underline"
+                to={`/projects/${projectSlug}/analytics/experiments/${runningExperiment.id}`}
+              >
+                {runningExperiment.name}
+              </Link>{' '}
+              runs on this flag. Stop it before archiving the flag.
+            </p>
+          ) : null}
           <Button
             type="button"
             size="sm"
             variant="outline"
             onClick={() => setConfirmArchive(true)}
-            disabled={archive.isPending || Boolean(flag.archived_at)}
+            disabled={
+              archive.isPending ||
+              Boolean(flag.archived_at) ||
+              Boolean(runningExperiment)
+            }
           >
             <Archive className="mr-1.5 h-4 w-4" />
             {flag.archived_at ? 'Already archived' : 'Archive flag'}

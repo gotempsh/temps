@@ -596,15 +596,60 @@ impl FlagService {
             return Ok(existing);
         }
 
-        let mut active: feature_flags::ActiveModel = existing.into();
-        active.archived_at = Set(Some(chrono::Utc::now()));
-
-        let model = active.update(self.db.as_ref()).await?;
+        // One statement, so an experiment that starts concurrently either
+        // is seen here or finds the flag archived when it starts.
+        let now = chrono::Utc::now();
+        let archived = self
+            .db
+            .execute(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "UPDATE feature_flags SET archived_at = $1, updated_at = $1 \
+                 WHERE id = $2 AND archived_at IS NULL AND NOT EXISTS ( \
+                     SELECT 1 FROM experiments x \
+                     WHERE x.flag_id = $2 AND x.status IN ('running', 'stopping'))",
+                [now.into(), existing.id.into()],
+            ))
+            .await?
+            .rows_affected();
+        if archived == 0 {
+            if let Some((experiment_id, experiment_name)) =
+                self.running_experiment(existing.id).await?
+            {
+                return Err(FlagError::RunningExperiment {
+                    project_id,
+                    key: key.to_string(),
+                    experiment_id,
+                    experiment_name,
+                });
+            }
+            // Archived by a concurrent request in the meantime.
+        }
         self.delivery.invalidate_project(project_id);
 
         info!(project_id, flag_key = %key, "Archived feature flag");
 
-        Ok(model)
+        Ok(self.get(project_id, key).await?.flag)
+    }
+
+    /// The running (or stopping) experiment on a flag, if any: `(id, name)`.
+    async fn running_experiment(&self, flag_id: i32) -> Result<Option<(i32, String)>, FlagError> {
+        let row = self
+            .db
+            .query_one(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT id, name FROM experiments \
+                 WHERE flag_id = $1 AND status IN ('running', 'stopping') \
+                 ORDER BY id LIMIT 1",
+                [flag_id.into()],
+            ))
+            .await?;
+        row.map(|r| {
+            Ok((
+                r.try_get::<i32>("", "id")?,
+                r.try_get::<String>("", "name")?,
+            ))
+        })
+        .transpose()
     }
 
     /// Delete an archived flag for good, with its per-environment values
