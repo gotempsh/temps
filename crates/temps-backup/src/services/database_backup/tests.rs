@@ -1606,6 +1606,110 @@ mod with_database {
         );
     }
 
+    /// Retention waits on storage, up to five minutes per dump, so the
+    /// schedule scan runs in its own loop: a delete that storage never
+    /// answers must not keep a due schedule from starting its run.
+    #[tokio::test]
+    async fn a_delete_storage_never_answers_does_not_hold_up_due_schedules() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::AsyncReadExt;
+
+        let Some((_db, service)) = shared_server().await else {
+            return;
+        };
+        // Storage that accepts the delete and never answers. `closed` records
+        // whether the client gave up on it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a silent storage endpoint");
+        let address = listener.local_addr().expect("silent endpoint address");
+        let closed = Arc::new(AtomicBool::new(false));
+        let (accepted_tx, mut accepted_rx) = tokio::sync::mpsc::channel::<()>(4);
+        let silent = {
+            let closed = closed.clone();
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let _ = accepted_tx.try_send(());
+                    let closed = closed.clone();
+                    tokio::spawn(async move {
+                        let mut buffer = [0u8; 4096];
+                        while matches!(stream.read(&mut buffer).await, Ok(read) if read > 0) {}
+                        closed.store(true, Ordering::SeqCst);
+                    });
+                }
+            })
+        };
+        let encrypt = |value: &str| {
+            service
+                .encryption
+                .encrypt_string(value)
+                .expect("encrypt credential")
+        };
+        s3_sources::ActiveModel {
+            id: Set(6),
+            name: Set("silent".to_string()),
+            bucket_name: Set("dumps".to_string()),
+            region: Set("us-east-1".to_string()),
+            endpoint: Set(Some(format!("http://{address}"))),
+            bucket_path: Set(String::new()),
+            access_key_id: Set(encrypt("key")),
+            secret_key: Set(encrypt("secret")),
+            force_path_style: Set(Some(true)),
+            is_default: Set(false),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(service.db.as_ref())
+        .await
+        .expect("insert a source that never answers");
+        let expired = insert_backup(&service, Some(Utc::now() - chrono::Duration::days(1))).await;
+        let mut moved = expired.into_active_model();
+        moved.s3_source_id = Set(Some(6));
+        moved.update(service.db.as_ref()).await.expect("move");
+
+        let watch = async {
+            tokio::time::timeout(std::time::Duration::from_secs(30), accepted_rx.recv())
+                .await
+                .expect("retention sends the delete")
+                .expect("the silent endpoint is listening");
+            // The delete is now in flight. A schedule falls due.
+            let schedule = insert_schedule(&service, vec![2]).await;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+            let advanced = loop {
+                let row = database_backup_schedules::Entity::find_by_id(schedule.id)
+                    .one(service.db.as_ref())
+                    .await
+                    .expect("reload schedule")
+                    .expect("schedule exists");
+                if row.next_run_at > Some(Utc::now()) {
+                    break true;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    break false;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            };
+            advanced
+        };
+        // The scheduler runs until the watch ends; dropping it then ends the
+        // delete still waiting on storage.
+        let advanced = tokio::select! {
+            () = service.run_scheduler_every(
+                CancellationToken::new(),
+                std::time::Duration::from_millis(200),
+            ) => panic!("the scheduler stopped without being cancelled"),
+            advanced = watch => advanced,
+        };
+
+        assert!(advanced, "the due schedule ran while the delete waited");
+        assert!(
+            !closed.load(Ordering::SeqCst),
+            "the delete was still waiting on storage when the schedule ran"
+        );
+        silent.abort();
+    }
+
     #[tokio::test]
     async fn a_dump_another_caller_is_deleting_is_refused() {
         let Some((_db, service)) = shared_server().await else {

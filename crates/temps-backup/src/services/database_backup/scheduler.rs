@@ -126,38 +126,59 @@ impl DatabaseBackupService {
     /// holds up the schedule scan, and a slow delete cannot make a schedule
     /// miss its run.
     pub async fn run_scheduler(&self, cancel: CancellationToken) {
+        self.run_scheduler_every(cancel, TICK_INTERVAL).await;
+    }
+
+    /// [`Self::run_scheduler`] with its tick interval as a parameter, so a
+    /// test can drive it without waiting a minute per tick.
+    pub(crate) async fn run_scheduler_every(
+        &self,
+        cancel: CancellationToken,
+        interval: std::time::Duration,
+    ) {
         tokio::join!(
-            self.every_minute(&cancel, "start due schedules", |service| async move {
-                let report = service.start_due_schedules().await?;
-                if report != TickReport::default() {
-                    info!(
-                        started = report.started,
-                        skipped = report.skipped,
-                        "per-database backup schedules started"
-                    );
+            self.every(
+                &cancel,
+                interval,
+                "start due schedules",
+                |service| async move {
+                    let report = service.start_due_schedules().await?;
+                    if report != TickReport::default() {
+                        info!(
+                            started = report.started,
+                            skipped = report.skipped,
+                            "per-database backup schedules started"
+                        );
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }),
-            self.every_minute(&cancel, "delete expired dumps", |service| async move {
-                let deleted = service.delete_expired().await?;
-                if deleted > 0 {
-                    info!(deleted, "expired per-database backups deleted");
+            ),
+            self.every(
+                &cancel,
+                interval,
+                "delete expired dumps",
+                |service| async move {
+                    let deleted = service.delete_expired().await?;
+                    if deleted > 0 {
+                        info!(deleted, "expired per-database backups deleted");
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }),
+            ),
         );
     }
 
-    async fn every_minute<'a, F, Fut>(
+    async fn every<'a, F, Fut>(
         &'a self,
         cancel: &CancellationToken,
+        period: std::time::Duration,
         what: &'static str,
         step: F,
     ) where
         F: Fn(&'a Self) -> Fut,
         Fut: std::future::Future<Output = Result<()>> + 'a,
     {
-        let mut interval = tokio::time::interval(TICK_INTERVAL);
+        let mut interval = tokio::time::interval(period);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
