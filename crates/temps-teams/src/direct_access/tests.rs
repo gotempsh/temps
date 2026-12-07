@@ -757,13 +757,13 @@ async fn people_list_names_everyone_with_access_and_how() {
     let a = by_id(ana);
     assert_eq!(
         (a.role, a.direct_role),
-        (TeamRole::Owner, Some(TeamRole::Owner))
+        (Some(TeamRole::Owner), Some(TeamRole::Owner))
     );
     assert_eq!(a.user.name, "Ana");
     let b = by_id(bo);
     assert_eq!(
         (b.role, b.direct_role),
-        (TeamRole::Deployer, Some(TeamRole::Deployer))
+        (Some(TeamRole::Deployer), Some(TeamRole::Deployer))
     );
     assert_eq!(b.granted_by.as_ref().map(|u| u.id), Some(ana));
     assert_eq!(
@@ -771,11 +771,11 @@ async fn people_list_names_everyone_with_access_and_how() {
         vec![ProjectPersonTeam {
             team_id: team,
             team_name: "ops".into(),
-            role: TeamRole::Viewer
+            role: Some(TeamRole::Viewer)
         }]
     );
     let c = by_id(cy);
-    assert_eq!((c.role, c.direct_role), (TeamRole::Viewer, None));
+    assert_eq!((c.role, c.direct_role), (Some(TeamRole::Viewer), None));
 
     // Paged, newest access first, with a stable total.
     let first = fx.svc.list_people(project, Some(1), Some(2)).await.unwrap();
@@ -1210,4 +1210,87 @@ async fn a_soft_deleted_person_can_be_removed_but_not_changed() {
         .revoke(&caller(ana), project, bo)
         .await
         .expect("a stale membership can still be removed");
+}
+
+/// A permission plugin that narrows one person's membership: the people list
+/// shows what they can actually do, not the stored role's label, and keeps
+/// the stored direct role for editing.
+#[tokio::test]
+async fn people_list_shows_roles_as_a_permission_plugin_resolves_them() {
+    use temps_core::MembershipPermissionResolver;
+
+    /// Narrows Bo's direct membership to read-only, and Cy's to nothing.
+    struct Narrowing {
+        bo_membership: i32,
+        cy_membership: i32,
+    }
+    #[async_trait::async_trait]
+    impl MembershipPermissionResolver for Narrowing {
+        async fn membership_permissions(
+            &self,
+            team_member_id: i32,
+        ) -> Result<Option<Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(if team_member_id == self.bo_membership {
+                Some(
+                    fixed_role_permissions(TeamRole::Viewer)
+                        .iter()
+                        .map(|p| p.to_string())
+                        .collect(),
+                )
+            } else if team_member_id == self.cy_membership {
+                Some(Vec::new())
+            } else {
+                None
+            })
+        }
+    }
+
+    let Some(fx) = fixture().await else { return };
+    let ana = fx.user("Ana").await;
+    let bo = fx.user("Bo").await;
+    let cy = fx.user("Cy").await;
+    let project = fx.project("app", Some(ana)).await;
+    fx.grant(ana, project, bo, TeamRole::Owner).await.unwrap();
+    fx.grant(ana, project, cy, TeamRole::Deployer)
+        .await
+        .unwrap();
+    let membership_of = |user_id: i32| {
+        let db = fx.db.clone();
+        async move {
+            team_members::Entity::find()
+                .filter(team_members::Column::UserId.eq(user_id))
+                .one(db.as_ref())
+                .await
+                .unwrap()
+                .expect("membership")
+                .id
+        }
+    };
+    fx.checker.set_membership_resolver(Some(Arc::new(Narrowing {
+        bo_membership: membership_of(bo).await,
+        cy_membership: membership_of(cy).await,
+    })));
+
+    let list = fx.svc.list_people(project, None, None).await.unwrap();
+    let person = |id: i32| {
+        list.people
+            .iter()
+            .find(|p| p.user.id == id)
+            .unwrap_or_else(|| panic!("user {id} listed"))
+    };
+    assert_eq!(
+        (person(ana).role, person(ana).direct_role),
+        (Some(TeamRole::Owner), Some(TeamRole::Owner)),
+        "an unnarrowed membership keeps its role"
+    );
+    assert_eq!(
+        (person(bo).role, person(bo).direct_role),
+        (Some(TeamRole::Viewer), Some(TeamRole::Owner)),
+        "shown as what the plugin lets them do; the stored role stays editable"
+    );
+    assert_eq!(
+        (person(cy).role, person(cy).direct_role),
+        (None, Some(TeamRole::Deployer)),
+        "less than any fixed role is no role, not an overstated one"
+    );
 }

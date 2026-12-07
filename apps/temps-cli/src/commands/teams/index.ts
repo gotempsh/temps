@@ -1002,12 +1002,13 @@ async function listPeopleAction(
     [
       { header: 'Name', accessor: (p) => p.user.name },
       { header: 'User ID', accessor: (p) => String(p.user.id), width: 9 },
-      { header: 'Role', key: 'role' },
+      { header: 'Role', accessor: (p) => p.role ?? 'custom' },
       { header: 'Direct', accessor: (p) => p.direct_role ?? '-' },
       { header: 'Shared by', accessor: (p) => p.granted_by?.name ?? '-' },
       {
         header: 'Teams',
-        accessor: (p) => p.teams.map((t) => `${t.team_name} (${t.role})`).join(', ') || '-'
+        accessor: (p) =>
+          p.teams.map((t) => `${t.team_name} (${t.role ?? 'custom'})`).join(', ') || '-'
       }
     ] as TableColumn<ProjectPersonResponse>[],
     { style: 'minimal' }

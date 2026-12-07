@@ -45,7 +45,7 @@ use temps_entities::{
 };
 use utoipa::{IntoParams, ToSchema};
 
-use crate::checker::{permissions_from_grants, TeamProjectAccessChecker};
+use crate::checker::{permissions_from_grants, resolve_member_side, TeamProjectAccessChecker};
 use crate::error::TeamError;
 use crate::role_permissions::fixed_role_permissions;
 use crate::service::{
@@ -126,17 +126,24 @@ pub struct DirectAccessResponse {
 pub struct ProjectPersonTeam {
     pub team_id: i32,
     pub team_name: String,
-    /// The role this team gives them on the project: the lower of their
-    /// role in the team and the team's grant.
-    pub role: TeamRole,
+    /// The role this team gives them on the project: the highest fixed role
+    /// whose permissions they hold through it (their role in the team,
+    /// capped by the team's grant, or what a permission plugin resolves
+    /// their membership to). `None` when a plugin's custom role gives less
+    /// than any fixed role.
+    pub role: Option<TeamRole>,
 }
 
 /// Someone who can reach a project, and how.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct ProjectPersonResponse {
     pub user: ProjectUserSummary,
-    /// The highest role they hold on the project, through any grant.
-    pub role: TeamRole,
+    /// The highest fixed role whose permissions they hold on the project,
+    /// through every grant together, as the access checker resolves them
+    /// (a permission plugin's custom role included). `None` when that is
+    /// less than any fixed role. Their stored direct role, for editing, is
+    /// `direct_role`.
+    pub role: Option<TeamRole>,
     /// Their direct access, changed and removed through
     /// `/projects/{project_id}/access/users/{user_id}`. `None` when they
     /// reach the project only through teams.
@@ -556,12 +563,16 @@ impl ProjectDirectAccessService {
                 .push(membership);
         }
 
+        let resolver = self.checker.membership_resolver();
         let mut people = Vec::with_capacity(page_rows.len());
         for row in &page_rows {
             let Some(user) = users.get(&row.user_id) else {
                 continue;
             };
-            let mut best: Option<TeamRole> = None;
+            // Permissions held through every grant together, resolved as
+            // the checker resolves them, so the role shown is what they can
+            // actually do here.
+            let mut held_all: HashSet<String> = HashSet::new();
             let mut direct_role = None;
             let mut granted_by = None;
             let mut via_teams = Vec::new();
@@ -574,13 +585,28 @@ impl ProjectDirectAccessService {
                 };
                 let member_role =
                     parse_stored_role("team_members", membership.id, &membership.role)?;
-                let effective = lower_role(member_role, *grant_role);
-                best = Some(match best {
-                    Some(current) if rank(current) <= rank(effective) => current,
-                    _ => effective,
-                });
+                let grant_side = fixed_role_permissions(*grant_role);
+                let member_side =
+                    match resolve_member_side(resolver, membership)
+                        .await
+                        .map_err(|e| TeamError::PermissionResolution {
+                            user_id: row.user_id,
+                            project_id,
+                            reason: e.to_string(),
+                        })? {
+                        Some(resolved) => resolved,
+                        None => fixed_role_permissions(member_role),
+                    };
+                let held: HashSet<String> = member_side
+                    .into_iter()
+                    .filter(|p| grant_side.contains(p))
+                    .map(|p| p.to_string())
+                    .collect();
+                let effective = role_from_permissions(&held);
+                held_all.extend(held);
                 if team.project_id == Some(project_id) {
-                    direct_role = Some(effective);
+                    // The stored role, which is what PATCH changes.
+                    direct_role = Some(lower_role(member_role, *grant_role));
                     granted_by = users.get(&membership.added_by).map(Into::into);
                 } else {
                     via_teams.push(ProjectPersonTeam {
@@ -590,10 +616,8 @@ impl ProjectDirectAccessService {
                     });
                 }
             }
-            let Some(role) = best else {
-                continue;
-            };
-            via_teams.sort_by_key(|t| (rank(t.role), t.team_id));
+            let role = role_from_permissions(&held_all);
+            via_teams.sort_by_key(|t| (t.role.map_or(usize::MAX, rank), t.team_id));
             people.push(ProjectPersonResponse {
                 user: user.into(),
                 role,

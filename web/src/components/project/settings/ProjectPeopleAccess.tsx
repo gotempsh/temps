@@ -58,8 +58,13 @@ const shareSchema = z.object({
 })
 type ShareValues = z.infer<typeof shareSchema>
 
+/** A permission plugin's role that grants less than any fixed role. */
+const CUSTOM_ROLE = 'custom'
+
 function teamsLine(person: ProjectPersonResponse): string {
-  return person.teams.map((t) => `${t.team_name} (${t.role})`).join(', ')
+  return person.teams
+    .map((t) => `${t.team_name} (${t.role ?? CUSTOM_ROLE})`)
+    .join(', ')
 }
 
 export function ProjectPeopleAccess({ projectId }: { projectId: number }) {
@@ -319,12 +324,16 @@ export function ProjectPeopleAccess({ projectId }: { projectId: number }) {
                           {person.role !== person.direct_role && (
                             <div className="text-xs text-muted-foreground">
                               Direct role. Effective:{' '}
-                              <span className="capitalize">{person.role}</span>
+                              <span className="capitalize">
+                                {person.role ?? CUSTOM_ROLE}
+                              </span>
                             </div>
                           )}
                         </div>
                       ) : (
-                        <span className="capitalize">{person.role}</span>
+                        <span className="capitalize">
+                          {person.role ?? CUSTOM_ROLE}
+                        </span>
                       ),
                   },
                   {

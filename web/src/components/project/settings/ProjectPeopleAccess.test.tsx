@@ -221,3 +221,19 @@ test('when your own access fails to load, the card says so and offers Retry, kee
   expect(markup).not.toContain('Only owners and admins of this service')
   expect(markup).toContain('Bo')
 })
+
+test('a custom role that grants less than any fixed role is shown as custom', () => {
+  const markup = render(me({ role: 'viewer', can_manage_access: false }), {
+    ...people,
+    people: [
+      {
+        ...people.people[1],
+        role: null,
+        teams: [{ team_id: 4, team_name: 'Operations', role: null }],
+      },
+    ],
+    total: 1,
+  })
+  expect(markup).toContain('>custom<')
+  expect(markup).toContain('Through Operations (custom)')
+})
