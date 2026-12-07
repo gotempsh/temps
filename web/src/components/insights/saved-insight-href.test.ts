@@ -76,12 +76,30 @@ test('a funnel drop-off opens the funnel on its step and window', () => {
 })
 
 test('a breakdown opens its dimension page over its window', () => {
-  expect(href({ kind: 'breakdown', group_by: 'browser', window_days: 7 })).toBe(
+  expect(
+    href({
+      kind: 'breakdown',
+      group_by: 'browser',
+      aggregation_level: 'visitors',
+      window_days: 7,
+    })
+  ).toBe(
     '/projects/shop/analytics/dimensions/browsers?filter=custom&from=2026-11-30T12%3A00%3A00.000Z&to=2026-12-07T12%3A00%3A00.000Z&env=all'
   )
   expect(
-    href({ kind: 'breakdown', group_by: 'browser', environment_id: 3 })
+    href({
+      kind: 'breakdown',
+      group_by: 'browser',
+      aggregation_level: 'visitors',
+      environment_id: 3,
+    })
   ).toContain('&environment=3')
+  // Saved without a level it runs as events; the browser page counts visitors.
+  expect(href({ kind: 'breakdown', group_by: 'browser' })).toBeNull()
+  // The events page counts events.
+  expect(href({ kind: 'breakdown', group_by: 'event_name' })).toContain(
+    '/analytics/dimensions/events?'
+  )
   expect(
     href({ kind: 'breakdown', group_by: 'browser', event_name: 'signup' })
   ).toBeNull()

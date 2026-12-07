@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import type { PropertyColumn } from '@/api/client/types.gen'
+import type { AggregationLevel, PropertyColumn } from '@/api/client/types.gen'
 import { DIMENSIONS, type DimensionKey } from './DimensionList-shared'
 
 /** The breakdown column a dimension page shows; events group by name. */
@@ -11,6 +11,16 @@ export function breakdownColumn(
   const config = DIMENSIONS[dimension]
   if (config.useEventsCount) return 'event_name'
   return config.groupBy ?? null
+}
+
+/**
+ * What a dimension page counts, so its CSV and a saved breakdown count the
+ * same: events on the events page, visitors on every other.
+ */
+export function breakdownAggregation(
+  dimension: DimensionKey
+): AggregationLevel {
+  return DIMENSIONS[dimension].useEventsCount ? 'events' : 'visitors'
 }
 
 /** Whole days a range spans, within the 1 to 90 a saved breakdown keeps. */

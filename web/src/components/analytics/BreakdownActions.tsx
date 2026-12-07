@@ -6,7 +6,11 @@ import type { ProjectResponse } from '@/api/client/types.gen'
 import { ExportCsvButton } from '@/components/insights/ExportCsvButton'
 import { SaveInsightButton } from '@/components/insights/SaveInsightButton'
 import { DIMENSIONS, type DimensionKey } from './DimensionList-shared'
-import { breakdownColumn, breakdownWindowDays } from './breakdown-export'
+import {
+  breakdownAggregation,
+  breakdownColumn,
+  breakdownWindowDays,
+} from './breakdown-export'
 
 /** "Export CSV" and "Save" for a breakdown page's dimension and range. */
 export function BreakdownActions({
@@ -24,6 +28,7 @@ export function BreakdownActions({
 }) {
   const column = breakdownColumn(dimension)
   if (!column) return null
+  const aggregation = breakdownAggregation(dimension)
   return (
     <div className="flex flex-wrap justify-end gap-2">
       <ExportCsvButton
@@ -33,6 +38,7 @@ export function BreakdownActions({
             path: { project_id: project.id },
             query: {
               group_by: column,
+              aggregation_level: aggregation,
               start: startDate?.toISOString(),
               end: endDate?.toISOString(),
               environment_id: environmentId,
@@ -48,6 +54,7 @@ export function BreakdownActions({
         definition={{
           kind: 'breakdown',
           group_by: column,
+          aggregation_level: aggregation,
           environment_id: environmentId ?? null,
           window_days: breakdownWindowDays(startDate, endDate),
         }}

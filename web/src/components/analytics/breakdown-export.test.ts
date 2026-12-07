@@ -3,7 +3,11 @@
 
 import { expect, test } from 'bun:test'
 import { dimensionOfColumn } from '@/components/insights/saved-insight-href'
-import { breakdownColumn, breakdownWindowDays } from './breakdown-export'
+import {
+  breakdownAggregation,
+  breakdownColumn,
+  breakdownWindowDays,
+} from './breakdown-export'
 
 test('each dimension page exports its own column, and opens again from it', () => {
   expect(breakdownColumn('browsers')).toBe('browser')
@@ -20,4 +24,10 @@ test('a saved breakdown keeps 1 to 90 days of the range', () => {
   expect(breakdownWindowDays(new Date('2025-01-01T00:00:00Z'), end)).toBe(90)
   expect(breakdownWindowDays(new Date('2026-12-06T23:00:00Z'), end)).toBe(1)
   expect(breakdownWindowDays(undefined, end)).toBe(30)
+})
+
+test('the events page counts events, every other dimension visitors', () => {
+  expect(breakdownAggregation('events')).toBe('events')
+  expect(breakdownAggregation('browsers')).toBe('visitors')
+  expect(breakdownAggregation('countries')).toBe('visitors')
 })
