@@ -3610,6 +3610,8 @@ mod tests {
                 output.status.success(),
                 "Official SDK scenario {mode} failed (credential-bearing output suppressed)"
             );
+            // Ingest only spools; store what the SDK sent before reading it.
+            ctx.digest().await;
             let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
             if mode.starts_with("replay") {
                 let browser_trace = report["trace_id"].as_str().unwrap();
@@ -3970,6 +3972,8 @@ mod tests {
                 output.status.success(),
                 "synthetic SDK {mode} failed (credential-bearing output suppressed)"
             );
+            // Ingest only spools; store what the SDK sent before reading it.
+            ctx.digest().await;
             let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
             if mode.starts_with("browser") {
                 assert_eq!(summary["deliveries"], serde_json::json!([200]));
