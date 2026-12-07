@@ -579,9 +579,9 @@ impl ExternalServiceManager {
         observed: &[(String, IpAddr)],
         order: &ObservationOrder,
         on_moved: &(dyn Fn(&ServiceAddressDrift) + Send + Sync),
-    ) -> Result<Vec<ServiceAddressDrift>, ExternalServiceError> {
+    ) -> Result<FollowedAddresses, ExternalServiceError> {
         if observed.is_empty() {
-            return Ok(Vec::new());
+            return Ok(FollowedAddresses::default());
         }
         let services = external_services::Entity::find()
             .filter(external_services::Column::NodeId.eq(node_id))
@@ -615,7 +615,7 @@ impl ExternalServiceManager {
             }
         }
         if reported.is_empty() {
-            return Ok(Vec::new());
+            return Ok(FollowedAddresses::default());
         }
 
         let owner_ids: Vec<i64> = reported
@@ -642,7 +642,7 @@ impl ExternalServiceManager {
             }
         }
 
-        let mut moved = Vec::new();
+        let mut followed = FollowedAddresses::default();
         for (service, container_name, stored) in reported {
             let published = published.remove(&i64::from(service.id)).unwrap_or_default();
             match self
@@ -661,19 +661,23 @@ impl ExternalServiceManager {
             {
                 Ok(Some(drift)) => {
                     on_moved(&drift);
-                    moved.push(drift);
+                    followed.moved.push(drift);
                 }
                 Ok(None) => {}
-                Err(error) => warn!(
-                    service_id = service.id,
-                    service_name = %service.name,
-                    node_id,
-                    %error,
-                    "could not follow a managed service's overlay address"
-                ),
+                Err(error) => {
+                    warn!(
+                        service_id = service.id,
+                        service_name = %service.name,
+                        node_id,
+                        %error,
+                        "could not follow a managed service's overlay address; the report is \
+                         followed again when resent"
+                    );
+                    followed.failed.push(service.id);
+                }
             }
         }
-        Ok(moved)
+        Ok(followed)
     }
 
     /// The container name of worker service `service` (the persisted one,
@@ -825,6 +829,15 @@ impl ExternalServiceManager {
     }
 }
 
+/// What following one heartbeat's report did: the services moved (each
+/// already handed to `on_moved`), and those that could not be followed (a
+/// store or a record write failed; logged), which a resend retries.
+#[derive(Debug, Default)]
+pub struct FollowedAddresses {
+    pub moved: Vec<ServiceAddressDrift>,
+    pub failed: Vec<i32>,
+}
+
 /// A worker service's stored overlay address and where it stands, from the
 /// row read.
 struct StoredAddress {
@@ -909,13 +922,22 @@ impl ServiceAddressFollower for StandaloneAddressFollower {
                 tokio::spawn(raise_drift_alarm(alarms, drift.clone()));
             }
         };
-        self.manager
+        let followed = self
+            .manager
             .follow_standalone_service_addresses(node_id, observed, order, &raise)
             .await
             .map_err(|error| ServiceAddressFollowError::List {
                 node_id,
                 reason: error.to_string(),
-            })
+            })?;
+        if !followed.failed.is_empty() {
+            return Err(ServiceAddressFollowError::Incomplete {
+                node_id,
+                failed: followed.failed,
+                moved: followed.moved.len(),
+            });
+        }
+        Ok(followed.moved)
     }
 }
 

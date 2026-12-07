@@ -154,7 +154,8 @@ async fn a_heartbeat_with_nothing_moved_reads_services_and_records_once() {
     let moved = manager
         .follow_standalone_service_addresses(4, &observed, &unstamped(), &|_| {})
         .await
-        .unwrap();
+        .unwrap()
+        .moved;
 
     assert!(moved.is_empty(), "{moved:?}");
     drop(manager);
@@ -167,6 +168,41 @@ async fn a_heartbeat_with_nothing_moved_reads_services_and_records_once() {
         records.contains("service_endpoints") && records.contains("IN"),
         "{records}"
     );
+}
+
+/// A service whose move failed (its store hit a database error) leaves the
+/// report unfollowed: the heartbeat follower answers with an error, so the
+/// queue keeps the report retryable instead of recording it as followed.
+#[tokio::test]
+async fn a_failed_move_leaves_the_report_retryable() {
+    use crate::services::test_support::*;
+    let mut service = encrypted_service_model(
+        11,
+        serde_json::json!({
+            "container_name": "postgres-a",
+            "port": "5432",
+            "compute_ip": "10.0.4.253",
+        }),
+    );
+    service.node_id = Some(4);
+    let db = Arc::new(
+        sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![service]])
+            .append_query_results([Vec::<temps_entities::service_endpoints::Model>::new()])
+            .append_exec_errors([sea_orm::DbErr::Custom(
+                "connection reset while storing".to_string(),
+            )])
+            .into_connection(),
+    );
+    let manager = Arc::new(control_plane_manager_with_db(db));
+    let follower = StandaloneAddressFollower::new(manager, None);
+    let observed = [("postgres-a".to_string(), "10.0.4.254".parse().unwrap())];
+
+    let result = follower
+        .follow_service_addresses(4, &observed, &unstamped())
+        .await;
+
+    assert!(result.is_err(), "{result:?}");
 }
 
 /// A stamped report that confirms a stored address, with nothing later to
@@ -215,7 +251,8 @@ async fn a_resent_confirming_report_writes_nothing() {
     let moved = manager
         .follow_standalone_service_addresses(4, &observed, &resent, &|_| {})
         .await
-        .unwrap();
+        .unwrap()
+        .moved;
 
     assert!(moved.is_empty(), "{moved:?}");
     drop(manager);
@@ -444,7 +481,8 @@ async fn a_heartbeat_ignores_legacy_names_and_skips_services_without_a_record() 
     let moved = manager
         .follow_standalone_service_addresses(node_id, &observed, &unstamped(), &|_| {})
         .await
-        .unwrap();
+        .unwrap()
+        .moved;
     assert!(moved.is_empty(), "nothing published moved: {moved:?}");
     let records = manager
         .dns_registry
@@ -812,7 +850,7 @@ async fn a_move_reports_the_address_its_record_was_written_with() {
         .unwrap();
     held.commit().await.unwrap();
 
-    let moved = follow.await.unwrap().unwrap();
+    let moved = follow.await.unwrap().unwrap().moved;
     assert_eq!(moved.len(), 1, "{moved:?}");
     assert_eq!(moved[0].actual, "10.0.4.251".parse::<IpAddr>().unwrap());
 }
@@ -864,7 +902,8 @@ async fn a_report_older_than_the_stored_address_does_not_move_it_back() {
     let moved = manager
         .follow_standalone_service_addresses(node_id, &observed, &stamp(2), &|_| {})
         .await
-        .unwrap();
+        .unwrap()
+        .moved;
     assert!(moved.is_empty(), "{moved:?}");
     let parameters = manager.get_service_parameters(service.id).await.unwrap();
     assert_eq!(
@@ -892,7 +931,8 @@ async fn a_report_older_than_the_stored_address_does_not_move_it_back() {
     let moved = manager
         .follow_standalone_service_addresses(node_id, &observed, &stamp(4), &|_| {})
         .await
-        .unwrap();
+        .unwrap()
+        .moved;
     assert_eq!(moved.len(), 1, "{moved:?}");
     assert_eq!(moved[0].actual, "10.0.4.252".parse::<IpAddr>().unwrap());
 }
@@ -982,7 +1022,8 @@ async fn a_live_confirmation_outranks_an_older_queued_report() {
     let moved = manager
         .follow_standalone_service_addresses(node_id, &observed, &stamp(2), &|_| {})
         .await
-        .unwrap();
+        .unwrap()
+        .moved;
     assert!(moved.is_empty(), "{moved:?}");
     let parameters = manager.get_service_parameters(service.id).await.unwrap();
     assert_eq!(
@@ -1041,7 +1082,8 @@ async fn a_confirming_report_outranks_an_older_delayed_answer() {
     let moved = manager
         .follow_standalone_service_addresses(node_id, &observed, &stamp(3), &|_| {})
         .await
-        .unwrap();
+        .unwrap()
+        .moved;
     assert!(moved.is_empty(), "{moved:?}");
     let parameters = manager.get_service_parameters(service.id).await.unwrap();
     assert_eq!(stored_observation(&parameters), Some(stamp(3)));
@@ -1074,7 +1116,8 @@ async fn a_confirming_report_outranks_an_older_delayed_answer() {
     let moved = manager
         .follow_standalone_service_addresses(node_id, &observed, &stamp(2), &|_| {})
         .await
-        .unwrap();
+        .unwrap()
+        .moved;
     assert!(moved.is_empty(), "{moved:?}");
     let parameters = manager.get_service_parameters(service.id).await.unwrap();
     assert_eq!(stored_observation(&parameters), Some(stamp(3)));
@@ -1116,7 +1159,8 @@ async fn a_record_repair_records_the_confirming_reports_order() {
     let moved = manager
         .follow_standalone_service_addresses(node_id, &observed, &stamp(3), &|_| {})
         .await
-        .unwrap();
+        .unwrap()
+        .moved;
     assert_eq!(moved.len(), 1, "{moved:?}");
     assert_eq!(moved[0].actual, "10.0.4.254".parse::<IpAddr>().unwrap());
     let parameters = manager.get_service_parameters(service.id).await.unwrap();
@@ -1227,6 +1271,7 @@ async fn an_unstamped_report_does_not_undo_a_later_recreate() {
                 .follow_standalone_service_addresses(node_id, &observed, &order, &|_| {})
                 .await
                 .unwrap()
+                .moved
         }
     };
     let stored = |id: i32| {
@@ -1360,7 +1405,8 @@ async fn addresses_outside_the_nodes_subnet_are_never_stored_or_published() {
     let moved = manager
         .follow_standalone_service_addresses(node_id, &observed, &unstamped(), &|_| {})
         .await
-        .unwrap();
+        .unwrap()
+        .moved;
     assert!(moved.is_empty(), "{moved:?}");
     // A store, conditional (the live lookup's) or not.
     assert_eq!(
@@ -1668,7 +1714,8 @@ async fn a_heartbeat_repairs_records_when_the_agent_api_never_answers() {
     )
     .await
     .expect("following never waits on the silent agent")
-    .unwrap();
+    .unwrap()
+    .moved;
     assert_eq!(moved.len(), 1, "{moved:?}");
     assert_eq!(moved[0].actual, "10.0.4.252".parse::<IpAddr>().unwrap());
     let ips = record_ips().await;
@@ -1693,7 +1740,8 @@ async fn a_heartbeat_repairs_records_when_the_agent_api_never_answers() {
     )
     .await
     .expect("republishing never waits on the silent agent")
-    .unwrap();
+    .unwrap()
+    .moved;
     assert!(moved.is_empty(), "{moved:?}");
     let ips = record_ips().await;
     assert!(
@@ -1775,7 +1823,8 @@ async fn a_heartbeat_moves_a_recreated_worker_services_record_and_address() {
     let moved = manager
         .follow_standalone_service_addresses(node_id, &observed, &unstamped(), &|_| {})
         .await
-        .unwrap();
+        .unwrap()
+        .moved;
     assert_eq!(moved.len(), 1, "{moved:?}");
     assert_eq!(moved[0].service_id, appdb.id);
     assert_eq!(moved[0].recorded.as_deref(), Some("10.0.4.254"));
@@ -1827,7 +1876,8 @@ async fn a_heartbeat_moves_a_recreated_worker_services_record_and_address() {
     let again = manager
         .follow_standalone_service_addresses(node_id, &observed, &unstamped(), &|_| {})
         .await
-        .unwrap();
+        .unwrap()
+        .moved;
     assert!(again.is_empty(), "{again:?}");
 
     // A record whose publish failed after its address was stored is
@@ -1844,7 +1894,8 @@ async fn a_heartbeat_moves_a_recreated_worker_services_record_and_address() {
     let republished = manager
         .follow_standalone_service_addresses(node_id, &observed, &unstamped(), &|_| {})
         .await
-        .unwrap();
+        .unwrap()
+        .moved;
     assert!(republished.is_empty(), "{republished:?}");
     assert_eq!(record_ips(other.id).await, vec!["10.0.4.253".to_string()]);
 }

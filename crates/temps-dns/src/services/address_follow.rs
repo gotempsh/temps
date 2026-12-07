@@ -33,6 +33,18 @@ pub struct ServiceAddressDrift {
 pub enum ServiceAddressFollowError {
     #[error("could not list the standalone services on node {node_id} to follow their addresses: {reason}")]
     List { node_id: i32, reason: String },
+    /// Some services were followed (`moved` of them moved, each already
+    /// alarmed); those in `failed` could not be, and are followed again
+    /// when the report is resent.
+    #[error(
+        "could not follow the overlay address of service(s) {failed:?} on node {node_id} \
+         ({moved} other service(s) moved); the report stays unfollowed so a resend retries them"
+    )]
+    Incomplete {
+        node_id: i32,
+        failed: Vec<i32>,
+        moved: usize,
+    },
 }
 
 /// Follows the standalone services of one node to the overlay addresses its
@@ -40,7 +52,9 @@ pub enum ServiceAddressFollowError {
 /// container). Moves the record and stored address of each service whose
 /// container holds another address than recorded, logs and alarms each
 /// move, and returns them. A service that could not be followed is logged
-/// and the others still go ahead.
+/// and the others still go ahead; the follow then fails
+/// ([`ServiceAddressFollowError::Incomplete`]), so the report is not
+/// recorded as followed and a resend retries it.
 ///
 /// `order` is the [`ObservationStamp`](temps_service_protocol::ObservationStamp) the agent gave the report when it
 /// listed its containers, or, from an agent that does not stamp, when the
