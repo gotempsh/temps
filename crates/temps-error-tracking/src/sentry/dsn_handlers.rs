@@ -2,14 +2,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     routing::{get, post},
     Extension, Json, Router,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use temps_authz::{permission_guard, project_access_guard, project_scope_guard, RequireAuth};
+use temps_authz::{
+    deny_deployment_token, permission_guard, project_access_guard, project_scope_guard, RequireAuth,
+};
 use temps_core::problemdetails::{self, Problem};
 use temps_core::secret_string::SecretString;
 use temps_core::RequestMetadata;
@@ -19,7 +21,9 @@ use utoipa::{OpenApi, ToSchema};
 use crate::handlers::audit::{
     AuditContext, DsnCreatedAudit, DsnForwardingUpdatedAudit, DsnRegeneratedAudit, DsnRevokedAudit,
 };
-use crate::sentry::forwarding::{DsnForwardingError, DsnForwardingService, ForwardingSetting};
+use crate::sentry::forwarding::{
+    DsnForwardingError, DsnForwardingService, ForwardTotals, ForwardingDsn, ForwardingSetting,
+};
 use crate::sentry::{DSNService, ProjectDSN, SentryIngesterError};
 
 #[derive(OpenApi)]
@@ -32,6 +36,7 @@ use crate::sentry::{DSNService, ProjectDSN, SentryIngesterError};
         revoke_dsn,
         get_dsn_forwarding,
         update_dsn_forwarding,
+        list_forwarding_status,
     ),
     components(schemas(
         CreateDSNRequest,
@@ -40,6 +45,9 @@ use crate::sentry::{DSNService, ProjectDSN, SentryIngesterError};
         RegenerateDSNRequest,
         DsnForwardingResponse,
         UpdateDsnForwardingRequest,
+        ForwardingDsnResponse,
+        ForwardingStatusResponse,
+        ForwardTotals,
     )),
     tags(
         (name = "dsn", description = "DSN management endpoints")
@@ -78,6 +86,10 @@ pub fn configure_dsn_routes() -> Router<Arc<DSNAppState>> {
         .route(
             "/projects/{project_id}/dsns/{dsn_id}/forwarding",
             get(get_dsn_forwarding).put(update_dsn_forwarding),
+        )
+        .route(
+            "/error-tracking/forwarding-status",
+            get(list_forwarding_status),
         )
 }
 
@@ -130,6 +142,80 @@ impl From<ForwardingSetting> for DsnForwardingResponse {
     }
 }
 
+/// One DSN that forwards to another tracker, with its project and counts.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ForwardingDsnResponse {
+    pub project_id: i32,
+    pub project_name: String,
+    pub project_slug: String,
+    pub dsn_id: i32,
+    pub dsn_name: String,
+    /// The target's host; `null` when the stored target cannot be read.
+    pub target_host: Option<String>,
+    /// When the counts began: the server's start, or the last time the
+    /// target was set or changed.
+    #[schema(value_type = String, format = DateTime)]
+    pub stats_since: chrono::DateTime<chrono::Utc>,
+    pub forwarded: u64,
+    pub dropped: u64,
+    pub failed: u64,
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub last_success_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub last_error_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_error: Option<String>,
+}
+
+impl From<ForwardingDsn> for ForwardingDsnResponse {
+    fn from(dsn: ForwardingDsn) -> Self {
+        Self {
+            project_id: dsn.project_id,
+            project_name: dsn.project_name,
+            project_slug: dsn.project_slug,
+            dsn_id: dsn.dsn_id,
+            dsn_name: dsn.dsn_name,
+            target_host: dsn.host,
+            stats_since: dsn.status.since,
+            forwarded: dsn.status.forwarded,
+            dropped: dsn.status.dropped,
+            failed: dsn.status.failed,
+            last_success_at: dsn.status.last_success_at,
+            last_error_at: dsn.status.last_error_at,
+            last_error: dsn.status.last_error,
+        }
+    }
+}
+
+/// A page of the DSNs that forward, newest first, with every forwarding
+/// DSN's counts added up.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ForwardingStatusResponse {
+    pub data: Vec<ForwardingDsnResponse>,
+    pub page: u64,
+    pub page_size: u64,
+    pub total_count: u64,
+    pub totals: ForwardTotals,
+}
+
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ForwardingStatusQuery {
+    /// Page number, from 1.
+    #[serde(default = "default_page")]
+    pub page: u64,
+    /// DSNs per page, 1 to 100.
+    #[serde(default = "default_page_size")]
+    pub page_size: u64,
+}
+
+fn default_page() -> u64 {
+    1
+}
+
+fn default_page_size() -> u64 {
+    20
+}
+
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct UpdateDsnForwardingRequest {
     /// The other tracker's DSN (`https://<key>@<host>/<project id>`), on a
@@ -161,6 +247,12 @@ impl From<DsnForwardingError> for Problem {
                     .with_detail(format!(
                         "the stored forward DSN of DSN {dsn_id} cannot be read; set it again"
                     ))
+            }
+            DsnForwardingError::ListDatabase { page, .. } => {
+                error!(page, error = %detail, "listing forwarding DSNs failed");
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Database Error")
+                    .with_detail(format!("listing the forwarding DSNs (page {page}) failed"))
             }
             DsnForwardingError::Database { dsn_id, .. } => {
                 error!(dsn_id, error = %detail, "DSN forwarding database error");
@@ -203,6 +295,41 @@ async fn get_dsn_forwarding(
     project_access_guard!(auth, project_id, state.project_access_checker);
     let setting = state.forwarding.get(project_id, dsn_id).await?;
     Ok(Json(setting.into()))
+}
+
+/// Every DSN that forwards to another tracker, with its counts
+#[utoipa::path(
+    get,
+    path = "/error-tracking/forwarding-status",
+    tag = "dsn",
+    operation_id = "listForwardingStatus",
+    params(ForwardingStatusQuery),
+    responses(
+        (status = 200, description = "A page of forwarding DSNs, newest first, with the totals", body = ForwardingStatusResponse),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "System read permission required"),
+        (status = 500, description = "Internal server error"),
+    ),
+    security(("bearer_auth" = []))
+)]
+async fn list_forwarding_status(
+    RequireAuth(auth): RequireAuth,
+    State(state): State<Arc<DSNAppState>>,
+    Query(query): Query<ForwardingStatusQuery>,
+) -> Result<Json<ForwardingStatusResponse>, Problem> {
+    deny_deployment_token!(auth);
+    permission_guard!(auth, SystemRead);
+    let page = state
+        .forwarding
+        .list_forwarding(query.page, query.page_size)
+        .await?;
+    Ok(Json(ForwardingStatusResponse {
+        data: page.items.into_iter().map(Into::into).collect(),
+        page: page.page,
+        page_size: page.page_size,
+        total_count: page.total,
+        totals: state.forwarding.totals(),
+    }))
 }
 
 /// Keep sending a DSN's envelopes to another Sentry-compatible DSN, or stop
@@ -788,6 +915,29 @@ mod tests {
                 .expect("the router answers");
             assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{method}");
         }
+        let response = configure_dsn_routes()
+            .with_state(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/error-tracking/forwarding-status")
+                    .body(axum::body::Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("the router answers");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let not_admin = list_forwarding_status(
+            user_auth(Role::Reader),
+            State(state.clone()),
+            Query(ForwardingStatusQuery {
+                page: 1,
+                page_size: 20,
+            }),
+        )
+        .await
+        .expect_err("the instance-wide list needs system read");
+        assert_eq!(not_admin.status_code, StatusCode::FORBIDDEN);
+        assert!(not_admin.body.contains_key("title"), "{:?}", not_admin.body);
         let refused = update_dsn_forwarding(
             user_auth(Role::Reader),
             State(state),
@@ -912,8 +1062,38 @@ mod tests {
             Some(i64::from(dsn.id + 1000))
         );
 
+        // The instance-wide list has the forwarding DSN and not the other.
+        state
+            .dsn_service
+            .create_project_dsn(project.id, None, None, None, "https://temps.test")
+            .await
+            .expect("a DSN that does not forward");
+        let list = |page: u64, page_size: u64| {
+            list_forwarding_status(
+                user_auth(Role::Admin),
+                State(state.clone()),
+                Query(ForwardingStatusQuery { page, page_size }),
+            )
+        };
+        let Json(forwarding) = list(1, 20).await.expect("list");
+        assert_eq!(forwarding.total_count, 1);
+        assert_eq!(forwarding.data.len(), 1);
+        let row = &forwarding.data[0];
+        assert_eq!((row.project_id, row.dsn_id), (project.id, dsn.id));
+        assert_eq!(row.project_slug, project.slug);
+        assert_eq!(row.target_host.as_deref(), Some("errors.example.com"));
+        let body = serde_json::to_string(&forwarding).expect("json");
+        assert!(!body.contains(key), "the key is never listed: {body}");
+        let Json(capped) = list(0, 1000).await.expect("clamped");
+        assert_eq!((capped.page, capped.page_size), (1, 100));
+        let Json(past_end) = list(2, 20).await.expect("past the end");
+        assert!(past_end.data.is_empty());
+        assert_eq!(past_end.total_count, 1);
+
         let Json(cleared) = update(None).await.expect("clear");
         assert!(!cleared.enabled);
+        let Json(none) = list(1, 20).await.expect("list");
+        assert_eq!(none.total_count, 0, "a cleared DSN no longer forwards");
 
         let entries = recorder.entries.lock().expect("lock");
         let ops: Vec<&str> = entries.iter().map(|(op, _, _)| op.as_str()).collect();

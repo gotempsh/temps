@@ -31,7 +31,9 @@
 mod settings;
 mod worker;
 
-pub use settings::{DsnForwardingError, DsnForwardingService, ForwardingSetting};
+pub use settings::{
+    DsnForwardingError, DsnForwardingService, ForwardingDsn, ForwardingDsnPage, ForwardingSetting,
+};
 pub use worker::{ForwardTransport, ForwardWorker, ReqwestForwardTransport};
 
 use std::collections::HashMap;

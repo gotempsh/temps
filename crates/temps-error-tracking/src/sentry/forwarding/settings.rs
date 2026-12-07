@@ -37,6 +37,34 @@ pub enum DsnForwardingError {
         #[source]
         source: DbErr,
     },
+    #[error("database error listing forwarding DSNs (page {page}): {source}")]
+    ListDatabase {
+        page: u64,
+        #[source]
+        source: DbErr,
+    },
+}
+
+/// One DSN that forwards, with its project and what forwarding did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardingDsn {
+    pub project_id: i32,
+    pub project_name: String,
+    pub project_slug: String,
+    pub dsn_id: i32,
+    pub dsn_name: String,
+    /// The target's host; `None` when the stored target cannot be read.
+    pub host: Option<String>,
+    pub status: ForwardStatus,
+}
+
+/// A page of forwarding DSNs, newest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardingDsnPage {
+    pub items: Vec<ForwardingDsn>,
+    pub page: u64,
+    pub page_size: u64,
+    pub total: u64,
 }
 
 /// A DSN's forwarding, as shown: the target with its key masked.
@@ -137,6 +165,87 @@ impl DsnForwardingService {
             target: target.as_ref().map(|target| target.masked()),
             status: self.forwarder.status(dsn_id),
         })
+    }
+
+    /// Every DSN of a live project that forwards, newest first: one page,
+    /// `page` from 1 and `page_size` clamped to 1..=100. Only the page's
+    /// targets are decrypted; one that cannot be is listed without a host.
+    pub async fn list_forwarding(
+        &self,
+        page: u64,
+        page_size: u64,
+    ) -> Result<ForwardingDsnPage, DsnForwardingError> {
+        let page = page.max(1);
+        let page_size = page_size.clamp(1, 100);
+        let offset = (page - 1).saturating_mul(page_size);
+        let database = |source| DsnForwardingError::ListDatabase { page, source };
+        const FROM: &str = "FROM project_dsns d JOIN projects p ON p.id = d.project_id \
+             WHERE d.forward_dsn_encrypted IS NOT NULL AND p.deleted_at IS NULL";
+        let total: i64 = self
+            .db
+            .query_one(Statement::from_string(
+                DatabaseBackend::Postgres,
+                format!("SELECT COUNT(*) AS total {FROM}"),
+            ))
+            .await
+            .map_err(database)?
+            .map(|row| row.try_get("", "total"))
+            .transpose()
+            .map_err(database)?
+            .unwrap_or(0);
+        let rows = self
+            .db
+            .query_all(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                format!(
+                    "SELECT d.id, d.name, d.project_id, d.forward_dsn_encrypted, \
+                     p.name AS project_name, p.slug AS project_slug {FROM} \
+                     ORDER BY d.created_at DESC, d.id DESC LIMIT $1 OFFSET $2"
+                ),
+                [(page_size as i64).into(), (offset as i64).into()],
+            ))
+            .await
+            .map_err(database)?;
+        let mut items = Vec::with_capacity(rows.len());
+        for row in rows {
+            let dsn_id: i32 = row.try_get("", "id").map_err(database)?;
+            let encrypted: String = row.try_get("", "forward_dsn_encrypted").map_err(database)?;
+            let host = match self
+                .encryption
+                .decrypt_string(&encrypted)
+                .map_err(|error| error.to_string())
+                .and_then(|dsn| parse_forward_dsn(&dsn).map_err(|error| error.to_string()))
+            {
+                Ok(target) => Some(target.host),
+                Err(error) => {
+                    tracing::warn!(
+                        dsn_id,
+                        "forward target unreadable; listed without a host: {error}"
+                    );
+                    None
+                }
+            };
+            items.push(ForwardingDsn {
+                project_id: row.try_get("", "project_id").map_err(database)?,
+                project_name: row.try_get("", "project_name").map_err(database)?,
+                project_slug: row.try_get("", "project_slug").map_err(database)?,
+                dsn_id,
+                dsn_name: row.try_get("", "name").map_err(database)?,
+                host,
+                status: self.forwarder.status(dsn_id),
+            });
+        }
+        Ok(ForwardingDsnPage {
+            items,
+            page,
+            page_size,
+            total: total.max(0) as u64,
+        })
+    }
+
+    /// Every forwarding DSN's counters added up.
+    pub fn totals(&self) -> super::ForwardTotals {
+        self.forwarder.totals()
     }
 
     /// Forward the DSN's envelopes to `forward_dsn`, or stop with `None`.
