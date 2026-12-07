@@ -124,6 +124,16 @@ impl MigrationTrait for Migration {
                      END
                  $$;
 
+                 -- A release first seen before the first deployment of its
+                 -- commit takes that deployment's time before it is marked
+                 -- as ordered by it: once marked, nothing adopts it again.
+                 UPDATE error_releases f SET (released_at, deployment_id) = (
+                     SELECT d.created_at, d.id FROM deployments d
+                     WHERE d.project_id = f.project_id AND d.commit_sha = f.version
+                     ORDER BY d.created_at, d.id LIMIT 1)
+                 WHERE EXISTS (SELECT 1 FROM deployments d
+                               WHERE d.project_id = f.project_id AND d.commit_sha = f.version);
+
                  UPDATE error_releases SET version = version;"#,
             )
             .await?;

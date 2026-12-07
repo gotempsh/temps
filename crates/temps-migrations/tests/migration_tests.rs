@@ -12330,6 +12330,103 @@ async fn test_error_group_short_ids_backfill_in_first_seen_order_and_keep_counti
 }
 
 #[tokio::test]
+async fn test_error_release_order_backfill_takes_the_deployment_time_of_a_deployed_release(
+) -> anyhow::Result<()> {
+    if external_db_configured() {
+        println!("Skipping error release deployment backfill test: external database configured");
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!(
+                "Skipping error release deployment backfill test: Docker unavailable: {error}"
+            );
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let steps = steps_back_to("m20261209_000003_error_release_order");
+    Migrator::up(&db, Some(Migrator::migrations().len() as u32 - steps)).await?;
+
+    let project: i32 = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "INSERT INTO projects (name, repo_name, repo_owner, directory, main_branch, preset, \
+             created_at, updated_at, slug) \
+             VALUES ('shop', '', '', '.', 'main', 'dockerfile', now(), now(), 'shop') RETURNING id"
+                .to_string(),
+        ))
+        .await?
+        .expect("inserted project")
+        .try_get("", "id")?;
+    db.execute_unprepared(&format!(
+        "INSERT INTO environments (name, slug, subdomain, host, upstreams, created_at, updated_at, project_id) \
+         VALUES ('production', 'production', 'prod-shop', 'prod.example.test', '[]', now(), now(), {project})"
+    ))
+    .await?;
+    // Two deployments of the same commit, 30 and 20 minutes ago; its release
+    // was first seen an hour ago, before either, as when it was named as a fix.
+    for (slug, minutes_ago) in [("deploy-a", 30), ("deploy-b", 20)] {
+        db.execute_unprepared(&format!(
+            "INSERT INTO deployments (project_id, environment_id, created_at, updated_at, ready_at, \
+                                      slug, state, metadata, commit_sha) \
+             SELECT {project}, e.id, now() - interval '{minutes_ago} minutes', now(), now(), \
+                    '{slug}', 'completed', '{{}}'::json, 'abc1234' \
+             FROM environments e WHERE e.project_id = {project}"
+        ))
+        .await?;
+    }
+    db.execute_unprepared(&format!(
+        "INSERT INTO error_releases (project_id, version, released_at, first_seen_at) \
+         VALUES ({project}, 'abc1234', now() - interval '60 minutes', now() - interval '60 minutes')"
+    ))
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    let row = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT r.ordered_by_deployment, r.released_at = d.created_at AS deployment_time, \
+                    r.deployment_id = d.id AS first_deployment \
+             FROM error_releases r \
+             JOIN deployments d ON d.slug = 'deploy-a' \
+             WHERE r.version = 'abc1234'"
+                .to_string(),
+        ))
+        .await?
+        .expect("release exists");
+    assert!(row.try_get::<bool>("", "ordered_by_deployment")?);
+    assert!(
+        row.try_get::<bool>("", "deployment_time")?,
+        "a release ordered by its deployment takes the first deployment's time, \
+         not the time it was first seen"
+    );
+    assert!(row.try_get::<bool>("", "first_deployment")?);
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_error_release_order_backfills_semver_and_compares_releases() -> anyhow::Result<()> {
     if external_db_configured() {
         println!("Skipping error release order migration test: external database configured");
