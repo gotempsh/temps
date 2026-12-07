@@ -89,9 +89,12 @@ pub fn stopped_container(
         || state
             .and_then(|state| state.finished_at.as_deref())
             .is_some_and(finished_at_is_set);
+    // A container running again after a restart has its exit code reset to
+    // 0 by Docker: it describes no run that ended, so it is left out.
     let exit_code = state
         .and_then(|state| state.exit_code)
-        .filter(|code| *code != 0 || ended_a_run);
+        .filter(|code| *code != 0 || ended_a_run)
+        .filter(|_| status != "running");
     Some(StoppedContainer {
         status,
         exit_code,
@@ -267,12 +270,14 @@ mod tests {
 
     #[test]
     fn a_container_running_again_after_a_restart_is_stopped() {
-        let inspect = inspected(ContainerStateStatusEnum::RUNNING, 1, 1);
+        // Docker resets the exit code of a container running again, so the
+        // one it reports names no run that ended.
+        let inspect = inspected(ContainerStateStatusEnum::RUNNING, 0, 1);
         assert_eq!(
             stopped_container(&inspect, Some(0)),
             Some(StoppedContainer {
                 status: "running".to_string(),
-                exit_code: Some(1),
+                exit_code: None,
                 restarts: 1,
             })
         );
@@ -320,7 +325,7 @@ mod tests {
         let restarted = inspected(ContainerStateStatusEnum::RUNNING, 0, 2);
         assert_eq!(
             stopped_container(&restarted, Some(1)).map(|s| s.exit_code),
-            Some(Some(0))
+            Some(None)
         );
         let mut finished = inspected(ContainerStateStatusEnum::STOPPING, 0, 0);
         if let Some(state) = finished.state.as_mut() {
