@@ -18377,7 +18377,10 @@ export const listProjectPeopleInfiniteOptions = (options: Options<ListProjectPeo
  *
  * On a project with no access grants yet (open to everyone), its creator
  * may do this too: the project becomes restricted to the people with
- * access, and the creator is made its owner.
+ * access, and the creator is made its owner. Instance administrators are
+ * not bound by your-own-role or owner rules; when one restricts a project,
+ * its recorded creator is kept as owner unless they are the person being
+ * given a role here, in which case that role is the one they get.
  */
 export const grantDirectAccessMutation = (options?: Partial<Options<GrantDirectAccessData>>): UseMutationOptions<GrantDirectAccessResponse, DefaultError, Options<GrantDirectAccessData>> => {
     const mutationOptions: UseMutationOptions<GrantDirectAccessResponse, DefaultError, Options<GrantDirectAccessData>> = {
@@ -18395,7 +18398,8 @@ export const grantDirectAccessMutation = (options?: Partial<Options<GrantDirectA
 
 /**
  * Take away a person's direct access to a project. Their role may not be
- * above your own, and the project must keep an owner.
+ * above your own, and a restricted project keeps an owner. Instance
+ * administrators are not bound by either rule.
  */
 export const revokeDirectAccessMutation = (options?: Partial<Options<RevokeDirectAccessData>>): UseMutationOptions<RevokeDirectAccessResponse, DefaultError, Options<RevokeDirectAccessData>> => {
     const mutationOptions: UseMutationOptions<RevokeDirectAccessResponse, DefaultError, Options<RevokeDirectAccessData>> = {
@@ -18413,7 +18417,8 @@ export const revokeDirectAccessMutation = (options?: Partial<Options<RevokeDirec
 
 /**
  * Change a person's role on a project. Neither the new role nor the one it
- * replaces may be above your own.
+ * replaces may be above your own, and a restricted project keeps an owner.
+ * Instance administrators are not bound by either rule.
  */
 export const updateDirectAccessMutation = (options?: Partial<Options<UpdateDirectAccessData>>): UseMutationOptions<UpdateDirectAccessResponse, DefaultError, Options<UpdateDirectAccessData>> => {
     const mutationOptions: UseMutationOptions<UpdateDirectAccessResponse, DefaultError, Options<UpdateDirectAccessData>> = {

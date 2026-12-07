@@ -9352,7 +9352,10 @@ export const listProjectPeople = <ThrowOnError extends boolean = false>(options:
  *
  * On a project with no access grants yet (open to everyone), its creator
  * may do this too: the project becomes restricted to the people with
- * access, and the creator is made its owner.
+ * access, and the creator is made its owner. Instance administrators are
+ * not bound by your-own-role or owner rules; when one restricts a project,
+ * its recorded creator is kept as owner unless they are the person being
+ * given a role here, in which case that role is the one they get.
  */
 export const grantDirectAccess = <ThrowOnError extends boolean = false>(options: Options<GrantDirectAccessData, ThrowOnError>): RequestResult<GrantDirectAccessResponses, GrantDirectAccessErrors, ThrowOnError> => (options.client ?? client).post<GrantDirectAccessResponses, GrantDirectAccessErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
@@ -9366,7 +9369,8 @@ export const grantDirectAccess = <ThrowOnError extends boolean = false>(options:
 
 /**
  * Take away a person's direct access to a project. Their role may not be
- * above your own, and the project must keep an owner.
+ * above your own, and a restricted project keeps an owner. Instance
+ * administrators are not bound by either rule.
  */
 export const revokeDirectAccess = <ThrowOnError extends boolean = false>(options: Options<RevokeDirectAccessData, ThrowOnError>): RequestResult<RevokeDirectAccessResponses, RevokeDirectAccessErrors, ThrowOnError> => (options.client ?? client).delete<RevokeDirectAccessResponses, RevokeDirectAccessErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],
@@ -9376,7 +9380,8 @@ export const revokeDirectAccess = <ThrowOnError extends boolean = false>(options
 
 /**
  * Change a person's role on a project. Neither the new role nor the one it
- * replaces may be above your own.
+ * replaces may be above your own, and a restricted project keeps an owner.
+ * Instance administrators are not bound by either rule.
  */
 export const updateDirectAccess = <ThrowOnError extends boolean = false>(options: Options<UpdateDirectAccessData, ThrowOnError>): RequestResult<UpdateDirectAccessResponses, UpdateDirectAccessErrors, ThrowOnError> => (options.client ?? client).patch<UpdateDirectAccessResponses, UpdateDirectAccessErrors, ThrowOnError>({
     security: [{ scheme: 'bearer', type: 'http' }],

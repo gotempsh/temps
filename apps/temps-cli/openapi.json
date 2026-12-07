@@ -158115,7 +158115,7 @@
             "description": "Project not found, or no user matches"
           },
           "409": {
-            "description": "More than one user has that name"
+            "description": "More than one user has that name (or email)"
           }
         },
         "security": [
@@ -158243,7 +158243,7 @@
         ]
       },
       "post": {
-        "description": "On a project with no access grants yet (open to everyone), its creator\nmay do this too: the project becomes restricted to the people with\naccess, and the creator is made its owner.",
+        "description": "On a project with no access grants yet (open to everyone), its creator\nmay do this too: the project becomes restricted to the people with\naccess, and the creator is made its owner. Instance administrators are\nnot bound by your-own-role or owner rules; when one restricts a project,\nits recorded creator is kept as owner unless they are the person being\ngiven a role here, in which case that role is the one they get.",
         "operationId": "grant_direct_access",
         "parameters": [
           {
@@ -158290,7 +158290,7 @@
             "description": "Project or user not found"
           },
           "409": {
-            "description": "The person already has direct access; change it with PATCH"
+            "description": "The person already has direct access (`project-direct-access-exists`; change it with PATCH), or, for anyone but an instance administrator, the grant would restrict the project with no owner (`project-last-owner`, as when a creator gives themselves a role below owner)"
           }
         },
         "security": [
@@ -158341,7 +158341,7 @@
             "description": "Project not found, or the person has no direct access"
           },
           "409": {
-            "description": "The change would leave the project with no owner"
+            "description": "The change would take away the last owner of a restricted project (`project-last-owner`); never for an instance administrator"
           }
         },
         "security": [
@@ -158349,7 +158349,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Take away a person's direct access to a project. Their role may not be\nabove your own, and the project must keep an owner.",
+        "summary": "Take away a person's direct access to a project. Their role may not be\nabove your own, and a restricted project keeps an owner. Instance\nadministrators are not bound by either rule.",
         "tags": [
           "Teams"
         ]
@@ -158407,7 +158407,7 @@
             "description": "Project not found, or the person has no direct access"
           },
           "409": {
-            "description": "The change would leave the project with no owner"
+            "description": "The change would take away the last owner of a restricted project (`project-last-owner`); never for an instance administrator"
           }
         },
         "security": [
@@ -158415,7 +158415,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Change a person's role on a project. Neither the new role nor the one it\nreplaces may be above your own.",
+        "summary": "Change a person's role on a project. Neither the new role nor the one it\nreplaces may be above your own, and a restricted project keeps an owner.\nInstance administrators are not bound by either rule.",
         "tags": [
           "Teams"
         ]
@@ -158453,6 +158453,9 @@
           },
           "404": {
             "description": "Grant not found"
+          },
+          "409": {
+            "description": "Revoking it would take away the project's last owner (`project-last-owner`); never for an instance administrator"
           }
         },
         "security": [
@@ -158564,6 +158567,9 @@
           },
           "404": {
             "description": "Project not found, or the team has no grant on it"
+          },
+          "409": {
+            "description": "The change would take away the project's last owner (`project-last-owner`); never for an instance administrator"
           }
         },
         "security": [
@@ -203387,6 +203393,9 @@
             },
             "description": "Member added"
           },
+          "400": {
+            "description": "The team holds a project's direct access; only an instance administrator changes its members here (others use /projects/{project_id}/access/users)"
+          },
           "403": {
             "description": "Insufficient permissions"
           },
@@ -203434,6 +203443,9 @@
         "responses": {
           "204": {
             "description": "Member removed"
+          },
+          "400": {
+            "description": "The team holds a project's direct access; only an instance administrator changes its members here (others use /projects/{project_id}/access/users)"
           },
           "403": {
             "description": "Insufficient permissions"
@@ -203551,6 +203563,9 @@
               }
             },
             "description": "Updated membership"
+          },
+          "400": {
+            "description": "The team holds a project's direct access; only an instance administrator changes its members here (others use /projects/{project_id}/access/users)"
           },
           "403": {
             "description": "Insufficient permissions"

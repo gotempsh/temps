@@ -82142,7 +82142,7 @@ export type LookupProjectUserErrors = {
      */
     404: unknown;
     /**
-     * More than one user has that name
+     * More than one user has that name (or email)
      */
     409: unknown;
 };
@@ -82258,7 +82258,7 @@ export type GrantDirectAccessErrors = {
      */
     404: unknown;
     /**
-     * The person already has direct access; change it with PATCH
+     * The person already has direct access (`project-direct-access-exists`; change it with PATCH), or, for anyone but an instance administrator, the grant would restrict the project with no owner (`project-last-owner`, as when a creator gives themselves a role below owner)
      */
     409: unknown;
 };
@@ -82296,7 +82296,7 @@ export type RevokeDirectAccessErrors = {
      */
     404: unknown;
     /**
-     * The change would leave the project with no owner
+     * The change would take away the last owner of a restricted project (`project-last-owner`); never for an instance administrator
      */
     409: unknown;
 };
@@ -82334,7 +82334,7 @@ export type UpdateDirectAccessErrors = {
      */
     404: unknown;
     /**
-     * The change would leave the project with no owner
+     * The change would take away the last owner of a restricted project (`project-last-owner`); never for an instance administrator
      */
     409: unknown;
 };
@@ -82367,6 +82367,10 @@ export type RevokeProjectAccessErrors = {
      * Grant not found
      */
     404: unknown;
+    /**
+     * Revoking it would take away the project's last owner (`project-last-owner`); never for an instance administrator
+     */
+    409: unknown;
 };
 
 export type RevokeProjectAccessResponses = {
@@ -82427,6 +82431,10 @@ export type UpdateProjectAccessErrors = {
      * Project not found, or the team has no grant on it
      */
     404: unknown;
+    /**
+     * The change would take away the project's last owner (`project-last-owner`); never for an instance administrator
+     */
+    409: unknown;
 };
 
 export type UpdateProjectAccessResponses = {
@@ -110360,6 +110368,10 @@ export type AddTeamMemberData = {
 
 export type AddTeamMemberErrors = {
     /**
+     * The team holds a project's direct access; only an instance administrator changes its members here (others use /projects/{project_id}/access/users)
+     */
+    400: unknown;
+    /**
      * Insufficient permissions
      */
     403: unknown;
@@ -110393,6 +110405,10 @@ export type RemoveTeamMemberData = {
 };
 
 export type RemoveTeamMemberErrors = {
+    /**
+     * The team holds a project's direct access; only an instance administrator changes its members here (others use /projects/{project_id}/access/users)
+     */
+    400: unknown;
     /**
      * Insufficient permissions
      */
@@ -110461,6 +110477,10 @@ export type UpdateTeamMemberRoleData = {
 };
 
 export type UpdateTeamMemberRoleErrors = {
+    /**
+     * The team holds a project's direct access; only an instance administrator changes its members here (others use /projects/{project_id}/access/users)
+     */
+    400: unknown;
     /**
      * Insufficient permissions
      */
