@@ -437,6 +437,12 @@ impl SandboxProvider for RoutingSandboxProvider {
             .unwrap_or_default()
     }
 
+    fn temps_api_url(&self, config: &super::SandboxCreateConfig) -> Option<String> {
+        self.get(config.backend.unwrap_or(self.default))
+            .ok()
+            .and_then(|provider| provider.temps_api_url(config))
+    }
+
     fn name(&self) -> &str {
         "routing"
     }

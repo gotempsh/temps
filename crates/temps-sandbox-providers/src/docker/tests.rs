@@ -3070,6 +3070,77 @@ fn sandbox_proxy_exposes_only_capability_scoped_mcp_posts() {
 }
 
 #[test]
+fn sandbox_proxy_relays_the_temps_api_only_for_deployment_tokens() {
+    assert_eq!(
+        SANDBOX_TEMPS_API_BASE_URL,
+        "http://temps-sandbox-egress-proxy:3128/.temps/api"
+    );
+    // Dialled directly, never through the proxy's CONNECT path.
+    assert!(SANDBOX_NO_PROXY
+        .split(',')
+        .any(|host| host == SANDBOX_EGRESS_PROXY_ALIAS));
+    let function_start = SANDBOX_EGRESS_PROXY_SCRIPT
+        .find("function tempsApiTarget(request) {")
+        .expect("Temps API relay policy function");
+    let function_end = SANDBOX_EGRESS_PROXY_SCRIPT[function_start..]
+        .find("\n\nfunction gitRelayTarget(request) {")
+        .map(|offset| function_start + offset)
+        .expect("end of Temps API relay policy function");
+    let function = &SANDBOX_EGRESS_PROXY_SCRIPT[function_start..function_end];
+    let script = format!(
+        r#"
+const proxyAuthority = "temps-sandbox-egress-proxy:3128";
+const controlPlane = new URL("http://host.docker.internal:8080/base");
+{function}
+const token = "dt_" + "a1B2c3D4e5".repeat(4);
+const target = (method, url, authorization = `Bearer ${{token}}`, host = proxyAuthority) =>
+  tempsApiTarget({{ method, url, headers: {{ host, authorization }} }});
+const models = target("GET", "/.temps/api/ai/v1/models");
+if (!models || models.href !== "http://host.docker.internal:8080/base/api/ai/v1/models") process.exit(1);
+const chat = target("POST", "/.temps/api/ai/v1/chat/completions?stream=true");
+if (!chat || chat.pathname !== "/base/api/ai/v1/chat/completions" || chat.search !== "?stream=true") process.exit(2);
+const kv = target("DELETE", "/.temps/api/kv/keys/a");
+if (!kv || kv.pathname !== "/base/api/kv/keys/a") process.exit(3);
+const denied = [
+  tempsApiTarget({{ method: "GET", url: "/.temps/api/ai/v1/models", headers: {{ host: proxyAuthority }} }}),
+  target("GET", "/.temps/api/ai/v1/models", ""),
+  target("GET", "/.temps/api/ai/v1/models", "Bearer tk_" + "a".repeat(40)),
+  target("GET", "/.temps/api/ai/v1/models", "Basic " + token),
+  target("GET", "/.temps/api/ai/v1/models", `bearer ${{token}}`),
+  target("GET", "/.temps/api/ai/v1/models", `Bearer ${{token}} extra`),
+  target("GET", "/.temps/api/ai/v1/models", "Bearer dt_short"),
+  target("GET", "/.temps/api/ai/v1/models", `Bearer ${{token}}`, "control-plane.test:8080"),
+  target("GET", "/.temps/api"),
+  target("GET", "/.temps/api/"),
+  target("GET", "/.temps/apix/ai/v1/models"),
+  target("GET", "/.temps/api/../model-relay/x"),
+  target("GET", "/.temps/api/%2e%2e/admin"),
+  target("GET", "/api/ai/v1/models"),
+];
+const allowed = denied.findIndex(Boolean);
+if (allowed !== -1) {{ console.error(`denied case ${{allowed}} was relayed`); process.exit(4); }}
+"#
+    );
+    let output = match std::process::Command::new("node")
+        .args(["-e", &script])
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("skipping executable Temps API relay regression: Node.js is unavailable");
+            return;
+        }
+        Err(error) => panic!("failed to execute Node.js Temps API relay regression: {error}"),
+    };
+    assert!(
+        output.status.success(),
+        "Temps API relay policy regression failed (status {:?}): {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn sandbox_mcp_relay_rejects_urls_outside_the_registered_capability_route() {
     let bridge_id = "0123456789abcdef0123456789abcdef";
     assert_eq!(
@@ -3397,6 +3468,24 @@ fn run_proxy_process_with(
     internal_proxy: &str,
     replacements: &[(&str, &str)],
 ) -> Option<ProxyRun> {
+    run_proxy_process_against(
+        policy,
+        requests,
+        internal_proxy,
+        replacements,
+        "http://127.0.0.1:9",
+    )
+}
+
+/// [`run_proxy_process_with`] with the sidecar's control plane at
+/// `control_plane`.
+fn run_proxy_process_against(
+    policy: &SandboxEgressPolicy,
+    requests: &[&str],
+    internal_proxy: &str,
+    replacements: &[(&str, &str)],
+    control_plane: &str,
+) -> Option<ProxyRun> {
     let listen = "server.listen(3128, \"0.0.0.0\");";
     assert_eq!(SANDBOX_EGRESS_PROXY_SCRIPT.matches(listen).count(), 1);
     let requests_json = serde_json::to_string(requests).expect("requests json");
@@ -3425,7 +3514,7 @@ fn run_proxy_process_with(
     }
     let output = match std::process::Command::new("node")
         .args(["-e", &script])
-        .env("TEMPS_CONTROL_PLANE_URL", "http://127.0.0.1:9")
+        .env("TEMPS_CONTROL_PLANE_URL", control_plane)
         .env("TEMPS_SANDBOX_NAME", "sbx-egress-test")
         .env(
             "TEMPS_SANDBOX_EGRESS_POLICY",
@@ -3504,6 +3593,79 @@ fn fake_internal_proxy() -> (
 
 fn plain_get(url: &str, host: &str) -> String {
     format!("GET {url} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")
+}
+
+/// The sidecar process relays `$TEMPS_API_URL` to the control plane's
+/// `/api` in every egress mode, with the deployment token and without the
+/// caller's cookies, and refuses a request without a deployment token with
+/// a 403 that says what to send.
+#[test]
+fn the_proxy_process_relays_the_temps_api_in_every_mode() {
+    let restricted = SandboxEgressPolicy::restricted(vec![temps_workload::EgressRule::host(
+        "api.example.com",
+        &[443],
+    )])
+    .normalized()
+    .expect("valid policy");
+    let token = format!("dt_{}", "Z9y8X7w6V5".repeat(4));
+    let proxy = format!("{SANDBOX_EGRESS_PROXY_ALIAS}:{SANDBOX_EGRESS_PROXY_PORT}");
+    for (label, policy) in [
+        ("internet", SandboxEgressPolicy::internet()),
+        ("restricted", restricted),
+    ] {
+        let (control_plane, seen) = fake_internal_proxy();
+        let authorized = format!(
+            "GET /.temps/api/ai/v1/models?limit=5 HTTP/1.1\r\nHost: {proxy}\r\n\
+             Authorization: Bearer {token}\r\nCookie: temps_session=stolen\r\n\
+             Connection: close\r\n\r\n"
+        );
+        let anonymous = format!(
+            "GET /.temps/api/ai/v1/models HTTP/1.1\r\nHost: {proxy}\r\n\
+             Cookie: temps_session=stolen\r\nConnection: close\r\n\r\n"
+        );
+        let Some(run) = run_proxy_process_against(
+            &policy,
+            &[authorized.as_str(), anonymous.as_str()],
+            "",
+            &[],
+            &format!("http://{control_plane}/base"),
+        ) else {
+            return;
+        };
+        let relayed = &run.responses[0].1;
+        assert!(relayed.starts_with("HTTP/1.1 200"), "{label}: {relayed}");
+        assert!(relayed.ends_with("ok"), "{label}: {relayed}");
+        let refused = &run.responses[1].1;
+        assert!(refused.starts_with("HTTP/1.1 403"), "{label}: {refused}");
+        assert!(
+            refused.contains("Authorization: Bearer $TEMPS_API_TOKEN"),
+            "{label}: {refused}"
+        );
+
+        let seen = seen.lock().expect("requests").clone();
+        assert_eq!(
+            seen.len(),
+            1,
+            "{label}: only the authorized request: {seen:?}"
+        );
+        let head = seen[0].to_ascii_lowercase();
+        assert!(
+            head.starts_with("get /base/api/ai/v1/models?limit=5 http/1.1\r\n"),
+            "{label}: {head}"
+        );
+        assert!(
+            head.contains(&format!(
+                "authorization: bearer {}",
+                token.to_ascii_lowercase()
+            )),
+            "{label}: {head}"
+        );
+        assert!(!head.contains("cookie"), "{label}: {head}");
+        assert!(
+            head.contains(&format!("host: {control_plane}")),
+            "{label}: {head}"
+        );
+    }
 }
 
 /// ADR 105: in every egress mode, a plain-http request for

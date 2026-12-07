@@ -471,6 +471,10 @@ impl TempsPlugin for DeploymentsPlugin {
             );
             // Register so other plugins (e.g. workspace) can resolve it via the service registry.
             context.register_service(deployment_token_service.clone());
+            // Mints the `TEMPS_API_TOKEN` of project-attached workspace sandboxes.
+            let sandbox_api_tokens: Arc<dyn temps_core::SandboxApiTokenIssuer> =
+                deployment_token_service.clone();
+            context.register_service(sandbox_api_tokens);
 
             // Create DatabaseCronConfigService to manage cron jobs
             let database_cron_service = Arc::new(
