@@ -74,6 +74,7 @@ async fn golden_worker_postgres_service() {
         network: Some(temps_core::NETWORK_NAME.to_string()),
         command: None,
         resource_limits: None,
+        overlay: None,
     };
 
     let response = create_service(State(state), Json(request))

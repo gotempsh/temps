@@ -41,6 +41,7 @@ mod restored_databases;
 mod runtime_limits;
 mod s3_reach;
 mod server_tls;
+mod service_addresses;
 mod stale_member_links;
 mod stats_poll;
 mod wal_health;
@@ -80,6 +81,7 @@ pub use s3_reach::{
     BackupUploadContainer, ContainerS3Endpoint, ManagedS3SourceDefaults, ServiceContainerProbe,
 };
 pub(super) use server_tls::ServiceTlsLocks;
+pub use service_addresses::StandaloneAddressFollower;
 pub use stats_poll::{
     cpu_utilization_percent, ContainerStatsBaseline, CpuLimit, PolledContainerStats,
     CPU_LIMIT_REFRESH,

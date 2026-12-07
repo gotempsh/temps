@@ -1119,6 +1119,7 @@ mod tests {
                 "seeded-secret-1".into(),
             ]),
             resource_limits: None,
+            overlay: None,
         }
     }
 

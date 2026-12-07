@@ -315,6 +315,15 @@ pub enum DnsRegistryError {
         current: i64,
     },
 
+    /// More addresses are named on one host than a create's reservation
+    /// list may carry. A partial list could leave out an address a record
+    /// still names, so none is returned.
+    #[error(
+        "more than {limit} overlay addresses are named by DNS records or cluster members on \
+         node {node_id:?}; the full set of reserved addresses could not be read"
+    )]
+    TooManyNamedAddresses { node_id: Option<i32>, limit: u64 },
+
     #[error("Database error: {0}")]
     Database(#[from] sea_orm::DbErr),
 }
@@ -367,14 +376,16 @@ const OBSERVED: &str = "SELECT name, ip FROM jsonb_array_elements_text($2::jsonb
 /// Member statuses whose records the provisioning path still owns.
 const PROVISIONING: &str = "('pending', 'creating')";
 
-/// `members_seen`: every overlay member of host `$1` with the address its
-/// container holds (`seen_ip`, NULL when it is not running), whether it has
-/// a record, and whether every record of its matches `seen_ip`.
+/// `members_seen`: every overlay member of host `$1`, whether its container
+/// was reported running (`seen`), the address it holds (`seen_ip`, NULL when
+/// it is not running or its address is not trusted), whether it has a
+/// record, and whether every record of its matches `seen_ip`.
 fn members_seen() -> String {
     format!(
         "members_seen AS ( \
          SELECT sm.id, sm.compute_ip, sm.status, sm.port, sm.ordinal, \
                 es.name AS service_name, es.topology, o.ip AS seen_ip, \
+                o.name IS NOT NULL AS seen, \
                 EXISTS (SELECT 1 FROM service_endpoints se \
                         WHERE se.owner_kind = 'service_member' AND se.owner_id = sm.id) \
                   AS has_record, \
@@ -434,207 +445,23 @@ impl DnsRegistry {
         owner_id: i64,
         drafts: &[EndpointDraft],
     ) -> Result<i64, DnsRegistryError> {
-        for d in drafts {
-            d.validate()?;
-            if d.owner_kind != owner_kind || d.owner_id != owner_id {
-                return Err(DnsRegistryError::Validation {
-                    message: format!(
-                        "draft owner ({}, {}) does not match call args ({}, {})",
-                        d.owner_kind.as_str(),
-                        d.owner_id,
-                        owner_kind.as_str(),
-                        owner_id
-                    ),
-                });
-            }
-        }
-        let mut names: Vec<String> = drafts.iter().map(|d| normalize_fqdn(&d.fqdn)).collect();
-        names.sort();
-        names.dedup();
-
-        let txn = self.db.begin().await?;
-        // Lock first (lock order, see `lock_generation`), then skip the
-        // whole write when it would change nothing: publishers re-run on
-        // every route reload and periodic reconcile, and every bump makes
-        // every node's resolver fetch a full snapshot.
-        let current = lock_generation(&txn).await?;
-        if publish_is_unchanged(&txn, owner_kind, owner_id, &names, drafts).await? {
-            txn.commit().await?;
-            debug!(
-                owner_kind = owner_kind.as_str(),
-                owner_id,
-                generation = current,
-                count = drafts.len(),
-                "DNS endpoints unchanged; generation not bumped"
-            );
-            return Ok(current);
-        }
-        let generation = next_generation(&txn).await?;
-
-        if let Some(refusal) = claim_names(&txn, owner_kind, owner_id, &names).await? {
-            txn.rollback().await?;
-            self.record_conflict(&refusal).await;
-            return Err(refusal.into_error());
-        }
-
-        // The publish holds every name it writes, so whatever this owner was
-        // refused before is over, and names it stopped publishing are free.
-        let names_json = serde_json::Value::from(names.clone());
-        txn.execute(Statement::from_sql_and_values(
-            sea_orm::DatabaseBackend::Postgres,
-            "DELETE FROM dns_name_claims WHERE owner_kind = $1 AND owner_id = $2 \
-             AND fqdn NOT IN (SELECT jsonb_array_elements_text($3::jsonb))",
-            [
-                owner_kind.as_str().into(),
-                owner_id.into(),
-                names_json.clone().into(),
-            ],
-        ))
-        .await?;
-        dns_name_conflicts::Entity::delete_many()
-            .filter(dns_name_conflicts::Column::OwnerKind.eq(owner_kind.as_str()))
-            .filter(dns_name_conflicts::Column::OwnerId.eq(owner_id))
-            .exec(&txn)
-            .await?;
-
-        let deleted = service_endpoints::Entity::delete_many()
-            .filter(service_endpoints::Column::OwnerKind.eq(owner_kind.as_str()))
-            .filter(service_endpoints::Column::OwnerId.eq(owner_id))
-            .exec(&txn)
-            .await?;
-        let leftovers = txn
-            .execute(Statement::from_sql_and_values(
-                sea_orm::DatabaseBackend::Postgres,
-                "DELETE FROM service_endpoints se \
-                 WHERE lower(rtrim(se.fqdn, '.')) IN (SELECT jsonb_array_elements_text($1::jsonb)) \
-                 AND NOT EXISTS ( \
-                     SELECT 1 FROM dns_name_conflicts c \
-                     WHERE c.fqdn = lower(rtrim(se.fqdn, '.')) \
-                       AND c.owner_kind = se.owner_kind AND c.owner_id = se.owner_id \
-                 )",
-                [names_json.into()],
-            ))
-            .await?
-            .rows_affected();
-        debug!(
-            owner_kind = owner_kind.as_str(),
-            owner_id,
-            deleted = deleted.rows_affected,
-            leftovers_replaced = leftovers,
-            new_generation = generation,
-            new_records = drafts.len(),
-            "replacing DNS endpoints for owner"
-        );
-
-        for d in drafts {
-            let now = chrono::Utc::now();
-            let am = service_endpoints::ActiveModel {
-                fqdn: Set(d.fqdn.clone()),
-                record_type: Set(d.record_type.as_str().to_string()),
-                target_ip: Set(d.target_ip.clone()),
-                target_port: Set(d.target_port),
-                ttl: Set(d.ttl),
-                owner_kind: Set(d.owner_kind.as_str().to_string()),
-                owner_id: Set(d.owner_id),
-                node_id: Set(d.node_id),
-                generation: Set(generation),
-                created_at: Set(now),
-                updated_at: Set(now),
-                ..Default::default()
-            };
-            // The caller holds this name, so a row still colliding on
-            // (fqdn, record_type, target_ip) belongs to a recorded conflict
-            // owner and gives the same answer. Taking it over keeps the
-            // answer and the publish atomic; it can never move a name to an
-            // owner that does not hold it, because the claim was checked above.
-            service_endpoints::Entity::insert(am)
-                .on_conflict(
-                    sea_orm::sea_query::OnConflict::columns([
-                        service_endpoints::Column::Fqdn,
-                        service_endpoints::Column::RecordType,
-                        service_endpoints::Column::TargetIp,
-                    ])
-                    .update_columns([
-                        service_endpoints::Column::TargetPort,
-                        service_endpoints::Column::Ttl,
-                        service_endpoints::Column::OwnerKind,
-                        service_endpoints::Column::OwnerId,
-                        service_endpoints::Column::NodeId,
-                        service_endpoints::Column::Generation,
-                        service_endpoints::Column::UpdatedAt,
-                    ])
-                    .to_owned(),
-                )
-                .exec(&txn)
-                .await?;
-        }
-
-        txn.commit().await?;
-        info!(
-            owner_kind = owner_kind.as_str(),
-            owner_id,
-            generation,
-            count = drafts.len(),
-            "DNS endpoints replaced"
-        );
-        Ok(generation)
+        replace_endpoints_on(self.db.as_ref(), owner_kind, owner_id, drafts).await
     }
 
-    /// Record a refused publish in `dns_name_conflicts`. Logged at `warn`
-    /// the first time a conflict is seen and at `debug` afterwards, so a
-    /// publisher that retries on every route reload does not flood the log.
-    /// Best effort: the refusal is returned to the caller either way.
-    async fn record_conflict(&self, refusal: &ClaimRefusal) {
-        let result = self
-            .db
-            .as_ref()
-            .query_one(Statement::from_sql_and_values(
-                sea_orm::DatabaseBackend::Postgres,
-                "INSERT INTO dns_name_conflicts \
-                     (fqdn, owner_kind, owner_id, holder_kind, holder_id, first_seen_at, last_seen_at) \
-                 VALUES ($1, $2, $3, $4, $5, now(), now()) \
-                 ON CONFLICT (fqdn, owner_kind, owner_id) DO UPDATE \
-                 SET holder_kind = EXCLUDED.holder_kind, holder_id = EXCLUDED.holder_id, \
-                     last_seen_at = now() \
-                 RETURNING (xmax = 0) AS inserted",
-                [
-                    refusal.fqdn.clone().into(),
-                    refusal.owner_kind.as_str().into(),
-                    refusal.owner_id.into(),
-                    refusal.holder_kind.clone().into(),
-                    refusal.holder_id.into(),
-                ],
-            ))
-            .await;
-        match result {
-            Ok(Some(row)) if row.try_get::<bool>("", "inserted").unwrap_or(false) => {
-                warn!(
-                    fqdn = %refusal.fqdn,
-                    owner_kind = refusal.owner_kind.as_str(),
-                    owner_id = refusal.owner_id,
-                    holder_kind = %refusal.holder_kind,
-                    holder_id = refusal.holder_id,
-                    "internal DNS name conflict: publish refused because another owner holds the name"
-                );
-            }
-            Ok(_) => {
-                debug!(
-                    fqdn = %refusal.fqdn,
-                    owner_kind = refusal.owner_kind.as_str(),
-                    owner_id = refusal.owner_id,
-                    "internal DNS name conflict seen again; publish refused"
-                );
-            }
-            Err(e) => {
-                warn!(
-                    fqdn = %refusal.fqdn,
-                    owner_kind = refusal.owner_kind.as_str(),
-                    owner_id = refusal.owner_id,
-                    error = %e,
-                    "failed to record internal DNS name conflict"
-                );
-            }
-        }
+    /// [`Self::replace_endpoints_for_owner`] inside the caller's transaction
+    /// `txn`, as a savepoint: for a caller that holds a lock in `txn` while
+    /// it publishes, so the publish needs no second pool connection (with
+    /// one connection, it would wait for the caller's forever). Nothing is
+    /// committed here: the caller's commit publishes the records. A refused
+    /// name rolls the savepoint back and records the conflict in `txn`, so
+    /// the caller commits that too.
+    pub async fn replace_endpoints_for_owner_in(
+        txn: &DatabaseTransaction,
+        owner_kind: OwnerKind,
+        owner_id: i64,
+        drafts: &[EndpointDraft],
+    ) -> Result<i64, DnsRegistryError> {
+        replace_endpoints_on(txn, owner_kind, owner_id, drafts).await
     }
 
     /// Every recorded name conflict, oldest first. Read by `temps doctor`
@@ -707,6 +534,16 @@ impl DnsRegistry {
     ///
     /// Bumps the generation iff a record was deleted. Nothing is committed
     /// here; a caller that rolls back keeps the records.
+    /// Take the registry's generation lock in the caller's transaction
+    /// `txn`, without bumping the generation: for a caller that will write
+    /// endpoints in `txn` and must lock another row first. Every DNS writer
+    /// takes this lock before an endpoint row or a `nodes` row (a node's
+    /// removal does, in this order), so taking it first keeps the caller in
+    /// that order.
+    pub async fn lock_generation_in(txn: &DatabaseTransaction) -> Result<(), DnsRegistryError> {
+        lock_generation(txn).await.map(|_| ())
+    }
+
     pub async fn delete_node_endpoints_in(
         txn: &DatabaseTransaction,
         node_id: i32,
@@ -748,6 +585,93 @@ impl DnsRegistry {
             .all(self.db.as_ref())
             .await
             .map_err(DnsRegistryError::Database)
+    }
+
+    /// Every record currently published for the owners `owner_ids` of one
+    /// kind, in a single query: the batch form of [`Self::list_by_owner`]
+    /// for a caller that checks many owners at once (a heartbeat's
+    /// services). Empty without a query when `owner_ids` is.
+    pub async fn list_by_owners(
+        &self,
+        owner_kind: OwnerKind,
+        owner_ids: &[i64],
+    ) -> Result<Vec<service_endpoints::Model>, DnsRegistryError> {
+        if owner_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        service_endpoints::Entity::find()
+            .filter(service_endpoints::Column::OwnerKind.eq(owner_kind.as_str()))
+            .filter(service_endpoints::Column::OwnerId.is_in(owner_ids.iter().copied()))
+            .order_by_desc(service_endpoints::Column::Generation)
+            .all(self.db.as_ref())
+            .await
+            .map_err(DnsRegistryError::Database)
+    }
+
+    /// Most addresses [`Self::addresses_named_on_host`] returns.
+    pub const MAX_NAMED_ADDRESSES: u64 = 4096;
+
+    /// Every IPv4 address an A record or a cluster member on host `node_id`
+    /// (`None`: the control plane) still names, except the records of
+    /// `except` (an owner kind and id). A container given one of these would
+    /// receive the traffic of a record that names it, so a new service
+    /// container on that host is never attached on one. Bounded by
+    /// [`Self::MAX_NAMED_ADDRESSES`].
+    pub async fn addresses_named_on_host(
+        &self,
+        node_id: Option<i32>,
+        except: (OwnerKind, i64),
+    ) -> Result<Vec<std::net::Ipv4Addr>, DnsRegistryError> {
+        self.addresses_named_on_host_within(node_id, except, Self::MAX_NAMED_ADDRESSES)
+            .await
+    }
+
+    /// [`Self::addresses_named_on_host`] with `limit` in place of
+    /// [`Self::MAX_NAMED_ADDRESSES`]: one row more is read, and finding it
+    /// is [`DnsRegistryError::TooManyNamedAddresses`].
+    async fn addresses_named_on_host_within(
+        &self,
+        node_id: Option<i32>,
+        except: (OwnerKind, i64),
+        limit: u64,
+    ) -> Result<Vec<std::net::Ipv4Addr>, DnsRegistryError> {
+        let rows = self
+            .db
+            .query_all(Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT ip FROM ( \
+                     SELECT se.target_ip AS ip FROM service_endpoints se \
+                     WHERE se.node_id IS NOT DISTINCT FROM $1::int \
+                       AND se.record_type = 'A' AND se.target_ip IS NOT NULL \
+                       AND NOT (se.owner_kind = $2 AND se.owner_id = $3) \
+                     UNION \
+                     SELECT sm.compute_ip AS ip FROM service_members sm \
+                     WHERE sm.node_id IS NOT DISTINCT FROM $1::int \
+                       AND sm.compute_ip IS NOT NULL \
+                       AND NOT ($2 = 'service_member' AND sm.id::bigint = $3) \
+                       AND NOT ($2 = 'service_role' AND sm.service_id::bigint = $3) \
+                 ) named ORDER BY ip LIMIT $4",
+                vec![
+                    node_id.into(),
+                    except.0.as_str().into(),
+                    except.1.into(),
+                    i64::try_from(limit.saturating_add(1))
+                        .unwrap_or(i64::MAX)
+                        .into(),
+                ],
+            ))
+            .await?;
+        if rows.len() as u64 > limit {
+            return Err(DnsRegistryError::TooManyNamedAddresses { node_id, limit });
+        }
+        let mut addresses = Vec::with_capacity(rows.len());
+        for row in rows {
+            let ip: String = row.try_get("", "ip")?;
+            if let Ok(address) = ip.trim().parse::<std::net::Ipv4Addr>() {
+                addresses.push(address);
+            }
+        }
+        Ok(addresses)
     }
 
     /// Hourly janitor: delete `service_endpoints` rows whose owner has
@@ -926,13 +850,40 @@ impl DnsRegistry {
         node_id: Option<i32>,
         observed: &[(String, IpAddr)],
     ) -> Result<MemberFollow, DnsRegistryError> {
+        self.follow_member_addresses_with_unverified(node_id, observed, &[])
+            .await
+    }
+
+    /// [`Self::follow_member_addresses`] of a report some of whose
+    /// containers were seen running but with an address the caller does not
+    /// trust (outside the host's overlay subnet). Those `unverified`
+    /// containers are running, so their members' records are not withdrawn,
+    /// but their address is never followed: they are neither moved nor
+    /// republished, and keep the records they have. With no trusted address
+    /// in `observed` nothing changes, as for an empty report.
+    pub async fn follow_member_addresses_with_unverified(
+        &self,
+        node_id: Option<i32>,
+        observed: &[(String, IpAddr)],
+        unverified: &[String],
+    ) -> Result<MemberFollow, DnsRegistryError> {
         if observed.is_empty() {
             return Ok(MemberFollow::default());
         }
-        let names: Vec<String> = observed.iter().map(|(name, _)| name.clone()).collect();
-        let ips: Vec<String> = observed.iter().map(|(_, ip)| ip.to_string()).collect();
+        // An unverified container is observed with no address (a JSON null,
+        // so `o.ip` is NULL): present for the withdrawal, never a move.
+        let names: Vec<String> = observed
+            .iter()
+            .map(|(name, _)| name.clone())
+            .chain(unverified.iter().cloned())
+            .collect();
+        let ips: Vec<serde_json::Value> = observed
+            .iter()
+            .map(|(_, ip)| serde_json::Value::from(ip.to_string()))
+            .chain(unverified.iter().map(|_| serde_json::Value::Null))
+            .collect();
         let names = serde_json::Value::from(names);
-        let ips = serde_json::Value::from(ips);
+        let ips = serde_json::Value::Array(ips);
         let observed_params = || -> Vec<sea_orm::Value> {
             vec![node_id.into(), names.clone().into(), ips.clone().into()]
         };
@@ -946,7 +897,7 @@ impl DnsRegistry {
                     "WITH {} \
                      SELECT count(*) FILTER (WHERE seen_ip IS NOT NULL \
                                                AND seen_ip <> compute_ip) AS drifted, \
-                            count(*) FILTER (WHERE seen_ip IS NULL AND has_record \
+                            count(*) FILTER (WHERE NOT seen AND has_record \
                                                AND status NOT IN {PROVISIONING}) AS absent, \
                             count(*) FILTER (WHERE seen_ip IS NOT NULL AND {REPUBLISH}) \
                               AS unpublished \
@@ -1319,6 +1270,215 @@ impl StaleResolver {
     }
 }
 
+/// The body of [`DnsRegistry::replace_endpoints_for_owner`] on `conn`: its
+/// own transaction on a pool, a savepoint inside a caller's transaction.
+async fn replace_endpoints_on<C: ConnectionTrait + TransactionTrait>(
+    conn: &C,
+    owner_kind: OwnerKind,
+    owner_id: i64,
+    drafts: &[EndpointDraft],
+) -> Result<i64, DnsRegistryError> {
+    for d in drafts {
+        d.validate()?;
+        if d.owner_kind != owner_kind || d.owner_id != owner_id {
+            return Err(DnsRegistryError::Validation {
+                message: format!(
+                    "draft owner ({}, {}) does not match call args ({}, {})",
+                    d.owner_kind.as_str(),
+                    d.owner_id,
+                    owner_kind.as_str(),
+                    owner_id
+                ),
+            });
+        }
+    }
+    let mut names: Vec<String> = drafts.iter().map(|d| normalize_fqdn(&d.fqdn)).collect();
+    names.sort();
+    names.dedup();
+
+    let txn = conn.begin().await?;
+    // Lock first (lock order, see `lock_generation`), then skip the
+    // whole write when it would change nothing: publishers re-run on
+    // every route reload and periodic reconcile, and every bump makes
+    // every node's resolver fetch a full snapshot.
+    let current = lock_generation(&txn).await?;
+    if publish_is_unchanged(&txn, owner_kind, owner_id, &names, drafts).await? {
+        txn.commit().await?;
+        debug!(
+            owner_kind = owner_kind.as_str(),
+            owner_id,
+            generation = current,
+            count = drafts.len(),
+            "DNS endpoints unchanged; generation not bumped"
+        );
+        return Ok(current);
+    }
+    let generation = next_generation(&txn).await?;
+
+    if let Some(refusal) = claim_names(&txn, owner_kind, owner_id, &names).await? {
+        txn.rollback().await?;
+        record_conflict(conn, &refusal).await;
+        return Err(refusal.into_error());
+    }
+
+    // The publish holds every name it writes, so whatever this owner was
+    // refused before is over, and names it stopped publishing are free.
+    let names_json = serde_json::Value::from(names.clone());
+    txn.execute(Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "DELETE FROM dns_name_claims WHERE owner_kind = $1 AND owner_id = $2 \
+         AND fqdn NOT IN (SELECT jsonb_array_elements_text($3::jsonb))",
+        [
+            owner_kind.as_str().into(),
+            owner_id.into(),
+            names_json.clone().into(),
+        ],
+    ))
+    .await?;
+    dns_name_conflicts::Entity::delete_many()
+        .filter(dns_name_conflicts::Column::OwnerKind.eq(owner_kind.as_str()))
+        .filter(dns_name_conflicts::Column::OwnerId.eq(owner_id))
+        .exec(&txn)
+        .await?;
+
+    let deleted = service_endpoints::Entity::delete_many()
+        .filter(service_endpoints::Column::OwnerKind.eq(owner_kind.as_str()))
+        .filter(service_endpoints::Column::OwnerId.eq(owner_id))
+        .exec(&txn)
+        .await?;
+    let leftovers = txn
+        .execute(Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "DELETE FROM service_endpoints se \
+             WHERE lower(rtrim(se.fqdn, '.')) IN (SELECT jsonb_array_elements_text($1::jsonb)) \
+             AND NOT EXISTS ( \
+                 SELECT 1 FROM dns_name_conflicts c \
+                 WHERE c.fqdn = lower(rtrim(se.fqdn, '.')) \
+                   AND c.owner_kind = se.owner_kind AND c.owner_id = se.owner_id \
+             )",
+            [names_json.into()],
+        ))
+        .await?
+        .rows_affected();
+    debug!(
+        owner_kind = owner_kind.as_str(),
+        owner_id,
+        deleted = deleted.rows_affected,
+        leftovers_replaced = leftovers,
+        new_generation = generation,
+        new_records = drafts.len(),
+        "replacing DNS endpoints for owner"
+    );
+
+    for d in drafts {
+        let now = chrono::Utc::now();
+        let am = service_endpoints::ActiveModel {
+            fqdn: Set(d.fqdn.clone()),
+            record_type: Set(d.record_type.as_str().to_string()),
+            target_ip: Set(d.target_ip.clone()),
+            target_port: Set(d.target_port),
+            ttl: Set(d.ttl),
+            owner_kind: Set(d.owner_kind.as_str().to_string()),
+            owner_id: Set(d.owner_id),
+            node_id: Set(d.node_id),
+            generation: Set(generation),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        };
+        // The caller holds this name, so a row still colliding on
+        // (fqdn, record_type, target_ip) belongs to a recorded conflict
+        // owner and gives the same answer. Taking it over keeps the
+        // answer and the publish atomic; it can never move a name to an
+        // owner that does not hold it, because the claim was checked above.
+        service_endpoints::Entity::insert(am)
+            .on_conflict(
+                sea_orm::sea_query::OnConflict::columns([
+                    service_endpoints::Column::Fqdn,
+                    service_endpoints::Column::RecordType,
+                    service_endpoints::Column::TargetIp,
+                ])
+                .update_columns([
+                    service_endpoints::Column::TargetPort,
+                    service_endpoints::Column::Ttl,
+                    service_endpoints::Column::OwnerKind,
+                    service_endpoints::Column::OwnerId,
+                    service_endpoints::Column::NodeId,
+                    service_endpoints::Column::Generation,
+                    service_endpoints::Column::UpdatedAt,
+                ])
+                .to_owned(),
+            )
+            .exec(&txn)
+            .await?;
+    }
+
+    txn.commit().await?;
+    info!(
+        owner_kind = owner_kind.as_str(),
+        owner_id,
+        generation,
+        count = drafts.len(),
+        "DNS endpoints replaced"
+    );
+    Ok(generation)
+}
+
+/// Record a refused publish in `dns_name_conflicts`. Logged at `warn`
+/// the first time a conflict is seen and at `debug` afterwards, so a
+/// publisher that retries on every route reload does not flood the log.
+/// Best effort: the refusal is returned to the caller either way.
+async fn record_conflict<C: ConnectionTrait>(conn: &C, refusal: &ClaimRefusal) {
+    let result = conn
+        .query_one(Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "INSERT INTO dns_name_conflicts \
+                 (fqdn, owner_kind, owner_id, holder_kind, holder_id, first_seen_at, last_seen_at) \
+             VALUES ($1, $2, $3, $4, $5, now(), now()) \
+             ON CONFLICT (fqdn, owner_kind, owner_id) DO UPDATE \
+             SET holder_kind = EXCLUDED.holder_kind, holder_id = EXCLUDED.holder_id, \
+                 last_seen_at = now() \
+             RETURNING (xmax = 0) AS inserted",
+            [
+                refusal.fqdn.clone().into(),
+                refusal.owner_kind.as_str().into(),
+                refusal.owner_id.into(),
+                refusal.holder_kind.clone().into(),
+                refusal.holder_id.into(),
+            ],
+        ))
+        .await;
+    match result {
+        Ok(Some(row)) if row.try_get::<bool>("", "inserted").unwrap_or(false) => {
+            warn!(
+                fqdn = %refusal.fqdn,
+                owner_kind = refusal.owner_kind.as_str(),
+                owner_id = refusal.owner_id,
+                holder_kind = %refusal.holder_kind,
+                holder_id = refusal.holder_id,
+                "internal DNS name conflict: publish refused because another owner holds the name"
+            );
+        }
+        Ok(_) => {
+            debug!(
+                fqdn = %refusal.fqdn,
+                owner_kind = refusal.owner_kind.as_str(),
+                owner_id = refusal.owner_id,
+                "internal DNS name conflict seen again; publish refused"
+            );
+        }
+        Err(e) => {
+            warn!(
+                fqdn = %refusal.fqdn,
+                owner_kind = refusal.owner_kind.as_str(),
+                owner_id = refusal.owner_id,
+                error = %e,
+                "failed to record internal DNS name conflict"
+            );
+        }
+    }
+}
+
 /// Bump the cluster-wide monotonic generation counter and return the new
 /// value. Atomic via `UPDATE ... RETURNING` against the `dns_generation`
 /// singleton row. Concurrent writers serialise on Postgres' row lock, which
@@ -1622,6 +1782,44 @@ const _: fn() -> Option<DBDateTime> = || None;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn named_rows(ips: &[&str]) -> Vec<std::collections::BTreeMap<String, sea_orm::Value>> {
+        ips.iter()
+            .map(|ip| std::collections::BTreeMap::from([("ip".to_string(), (*ip).into())]))
+            .collect()
+    }
+
+    /// A reservation list cut at the limit could leave out an address a
+    /// record still names: one row past it is an error, not a short list.
+    #[tokio::test]
+    async fn more_named_addresses_than_the_limit_is_an_error_not_a_partial_list() {
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([named_rows(&["10.0.0.1", "10.0.0.2", "10.0.0.3"])])
+                .append_query_results([named_rows(&["10.0.0.1", "10.0.0.2"])])
+                .into_connection(),
+        );
+        let registry = DnsRegistry::new(db);
+        let error = registry
+            .addresses_named_on_host_within(Some(4), (OwnerKind::ServiceRole, 7), 2)
+            .await
+            .expect_err("three addresses do not fit in two");
+        assert!(
+            matches!(
+                error,
+                DnsRegistryError::TooManyNamedAddresses {
+                    node_id: Some(4),
+                    limit: 2
+                }
+            ),
+            "{error}"
+        );
+        let within = registry
+            .addresses_named_on_host_within(Some(4), (OwnerKind::ServiceRole, 7), 2)
+            .await
+            .expect("two addresses fit");
+        assert_eq!(within.len(), 2);
+    }
 
     #[test]
     fn record_type_round_trip() {

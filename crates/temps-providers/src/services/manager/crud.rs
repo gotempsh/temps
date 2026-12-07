@@ -787,6 +787,7 @@ impl ExternalServiceManager {
         // its own panel + endpoint; if it stays in this map the React
         // `<dl>` renders the object directly and crashes the page.
         parameters.remove("resources");
+        super::service_addresses::hide_observation(&mut parameters);
         let service_type =
             ServiceType::from_str(&service_info.service_type.to_string()).map_err(|_| {
                 ExternalServiceError::InvalidServiceType {
@@ -1001,6 +1002,9 @@ impl ExternalServiceManager {
         // engines' configurations read them as strings: a number sent here
         // used to be stored as is and break every later read of the service.
         stringify_numeric_ports(&mut update_params);
+        // The address's observation order is never the client's to set; an
+        // older detail response may still carry a stale copy.
+        super::service_addresses::hide_observation(&mut update_params);
         drop_unchanged_fixed_parameters(
             &mut update_params,
             &existing_params,
@@ -1827,6 +1831,7 @@ impl ExternalServiceManager {
         // Get service info
         let service_info = self.get_service_info(service.id).await?;
         let mut parameters = self.get_service_parameters(service.id).await?;
+        super::service_addresses::hide_observation(&mut parameters);
         let service_type = ServiceType::from_str(&service_info.service_type.to_string())?;
 
         // Schema only — resolved statically so a service's detail page still

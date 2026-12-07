@@ -43960,6 +43960,17 @@
               "null"
             ]
           },
+          "overlay_addresses_observed": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ObservationStamp",
+                "description": "When the agent listed `overlay_addresses`, in its own order of\nobservations. A retry of a heartbeat carries the stamp it was first\nsent with. Absent from older agents, whose reports are followed in\narrival order."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "overlay_vxlan_vni": {
             "description": "The VXLAN network ID this node's overlay follows (ADR 062): that of\nthe last peer list it acted on. Absent from older agents, which run\nevery overlay on 42.",
             "format": "int32",
@@ -57896,6 +57907,26 @@
             "type": "integer"
           }
         },
+        "type": "object"
+      },
+      "ObservationStamp": {
+        "description": "When, in the reporting agent process's own order, an overlay address\nwas observed: two stamps of one agent process (`boot`) are ordered by\n`seq`, and a stamp from another process counts as the newer one.",
+        "properties": {
+          "boot": {
+            "description": "The agent process that observed it, chosen at random when it starts.",
+            "type": "string"
+          },
+          "seq": {
+            "description": "The observation's place among that process's observations.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "boot",
+          "seq"
+        ],
         "type": "object"
       },
       "OccupiedRangeReport": {
