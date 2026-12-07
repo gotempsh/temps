@@ -142,12 +142,12 @@ export function describeFirstTouch(first: FirstTouch): string[] {
   return lines
 }
 
-/** Each feature as `name: ready` or `name: reason (set up at path)`. */
+/** Each feature as `name: ready` or `name: reason (set up in the console at path)`. */
 export function describeCapabilities(capabilities: InsightsCapabilities): string[] {
   return capabilities.features.map((f) => {
     if (f.configured) return `${f.feature}: ready`
     const why = f.reason ?? (f.supported_on_backend ? 'not set up' : 'not supported on this backend')
-    return f.setup_path ? `${f.feature}: ${why} (set up at ${f.setup_path})` : `${f.feature}: ${why}`
+    return f.setup_path ? `${f.feature}: ${why} (set up in the console at ${f.setup_path})` : `${f.feature}: ${why}`
   })
 }
 

@@ -19708,7 +19708,9 @@ export const listAnalyticsPersonDeletionsInfiniteOptions = (options: Options<Lis
  * visitors, their events, session replays, error events, request logs
  * (PostgreSQL and ClickHouse), request sessions, web-vitals samples, and
  * sent emails addressed only to their `email` trait. Redacted: shared
- * emails lose their address and their opens and clicks. Anonymised and
+ * emails lose their address and their opens and clicks; error groups
+ * opened by one of their events lose the title and message taken from it,
+ * and the in-app notifications that repeated it are deleted. Anonymised and
  * kept for accounting: revenue records of their `customer_ref` trait keep
  * amount, currency and time without any customer reference or payload; AI
  * usage keeps its cost without their `user:` tag. Returns `202` with a
@@ -26511,7 +26513,7 @@ export const getInsightsCapabilitiesQueryKey = (options: Options<GetInsightsCapa
  * Call this first. For each insight it says whether it works now
  * (`configured`), whether this installation's storage can compute it at all
  * (`supported_on_backend`), and when not, why (`reason`) and where to set it
- * up (`setup_path`). Also reports where events and request logs are stored
+ * up (`setup_path`, a web console route such as `/projects/shop/revenue`). Also reports where events and request logs are stored
  * and whether the project tracks visitors cookieless. Example:
  * `GET /projects/12/insights/capabilities`.
  */

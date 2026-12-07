@@ -36973,7 +36973,7 @@
             "type": "integer"
           },
           "exposures_dropped": {
-            "description": "Exposures this server lost because the recording queue was full or\na batch failed to insert, for every experiment since it started.\nNon-zero means exposure counts are low.",
+            "description": "Exposures this server lost because the recording queue was full, a\nbatch failed to insert, or the exposure was stored without a visitor\n(so it could not be attributed), for every experiment since it\nstarted.\nNon-zero means exposure counts are low.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"
@@ -37873,7 +37873,7 @@
             ]
           },
           "setup_path": {
-            "description": "Where to set it up (API path), when something is missing.",
+            "description": "Where to set it up, when something is missing: a route of the web\nconsole (`/projects/{slug}/...`, `/settings/...`), never an API path.",
             "type": [
               "string",
               "null"
@@ -62526,6 +62526,11 @@
             "format": "int64",
             "type": "integer"
           },
+          "error_groups_redacted": {
+            "description": "Error groups opened by one of the person's events, whose title and\nmessage (taken from that event) were replaced with those of the\ngroup's earliest remaining event, or the bare error type.",
+            "format": "int64",
+            "type": "integer"
+          },
           "events_deleted": {
             "format": "int64",
             "type": "integer"
@@ -62539,6 +62544,11 @@
               "string",
               "null"
             ]
+          },
+          "notifications_deleted": {
+            "description": "In-app notifications of those errors, deleted with the old title.\nCopies already sent by email, Slack or webhook cannot be recalled.",
+            "format": "int64",
+            "type": "integer"
           },
           "performance_metrics_deleted": {
             "description": "Web-vitals samples deleted.",
@@ -62621,6 +62631,8 @@
           "emails_redacted",
           "revenue_events_anonymized",
           "ai_usage_untagged",
+          "error_groups_redacted",
+          "notifications_deleted",
           "attempts",
           "replica_visitors_pending",
           "created_at"
@@ -165981,7 +165993,7 @@
         ]
       },
       "post": {
-        "description": "For a data-subject request, in the background. The person is every\nvisitor carrying the `user_id`; a `visitor_id` that carries a `user_id`\nstands for that whole person, an anonymous one for itself. Deleted: the\nvisitors, their events, session replays, error events, request logs\n(PostgreSQL and ClickHouse), request sessions, web-vitals samples, and\nsent emails addressed only to their `email` trait. Redacted: shared\nemails lose their address and their opens and clicks. Anonymised and\nkept for accounting: revenue records of their `customer_ref` trait keep\namount, currency and time without any customer reference or payload; AI\nusage keeps its cost without their `user:` tag. Returns `202` with a\ndeletion whose counts and status to poll with\n`get_analytics_person_deletion`. Irreversible: an assistant must get a\nperson's confirmation first. Example body: `{\"user_id\": \"u_123\"}`.",
+        "description": "For a data-subject request, in the background. The person is every\nvisitor carrying the `user_id`; a `visitor_id` that carries a `user_id`\nstands for that whole person, an anonymous one for itself. Deleted: the\nvisitors, their events, session replays, error events, request logs\n(PostgreSQL and ClickHouse), request sessions, web-vitals samples, and\nsent emails addressed only to their `email` trait. Redacted: shared\nemails lose their address and their opens and clicks; error groups\nopened by one of their events lose the title and message taken from it,\nand the in-app notifications that repeated it are deleted. Anonymised and\nkept for accounting: revenue records of their `customer_ref` trait keep\namount, currency and time without any customer reference or payload; AI\nusage keeps its cost without their `user:` tag. Returns `202` with a\ndeletion whose counts and status to poll with\n`get_analytics_person_deletion`. Irreversible: an assistant must get a\nperson's confirmation first. Example body: `{\"user_id\": \"u_123\"}`.",
         "operationId": "delete_analytics_person",
         "parameters": [
           {
@@ -188579,7 +188591,7 @@
     },
     "/projects/{project_id}/insights/capabilities": {
       "get": {
-        "description": "Call this first. For each insight it says whether it works now\n(`configured`), whether this installation's storage can compute it at all\n(`supported_on_backend`), and when not, why (`reason`) and where to set it\nup (`setup_path`). Also reports where events and request logs are stored\nand whether the project tracks visitors cookieless. Example:\n`GET /projects/12/insights/capabilities`.",
+        "description": "Call this first. For each insight it says whether it works now\n(`configured`), whether this installation's storage can compute it at all\n(`supported_on_backend`), and when not, why (`reason`) and where to set it\nup (`setup_path`, a web console route such as `/projects/shop/revenue`). Also reports where events and request logs are stored\nand whether the project tracks visitors cookieless. Example:\n`GET /projects/12/insights/capabilities`.",
         "operationId": "get_insights_capabilities",
         "parameters": [
           {

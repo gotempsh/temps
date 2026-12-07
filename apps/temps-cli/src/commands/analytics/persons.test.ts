@@ -141,13 +141,13 @@ describe('describeCapabilities', () => {
             configured: false,
             supported_on_backend: true,
             reason: 'No revenue integration is connected',
-            setup_path: '/projects/3/revenue/integrations',
+            setup_path: '/projects/shop/revenue',
           },
         ],
       }),
     ).toEqual([
       'persons: ready',
-      'person_revenue: No revenue integration is connected (set up at /projects/3/revenue/integrations)',
+      'person_revenue: No revenue integration is connected (set up in the console at /projects/shop/revenue)',
     ])
   })
 })
@@ -173,6 +173,8 @@ describe('describeDeletion', () => {
         emails_redacted: 0,
         revenue_events_anonymized: 0,
         ai_usage_untagged: 0,
+        error_groups_redacted: 0,
+        notifications_deleted: 0,
         replica_visitors_pending: 0,
         last_error: 'replay storage timed out',
         created_at: '2026-11-20T10:00:00Z',

@@ -17623,8 +17623,10 @@ export type ExperimentResultsResponse = {
      */
     exposed_total: number;
     /**
-     * Exposures this server lost because the recording queue was full or
-     * a batch failed to insert, for every experiment since it started.
+     * Exposures this server lost because the recording queue was full, a
+     * batch failed to insert, or the exposure was stored without a visitor
+     * (so it could not be attributed), for every experiment since it
+     * started.
      * Non-zero means exposure counts are low.
      */
     exposures_dropped: number;
@@ -18062,7 +18064,8 @@ export type FeatureCapability = {
      */
     reason?: string | null;
     /**
-     * Where to set it up (API path), when something is missing.
+     * Where to set it up, when something is missing: a route of the web
+     * console (`/projects/{slug}/...`, `/settings/...`), never an API path.
      */
     setup_path?: string | null;
     /**
@@ -29414,9 +29417,20 @@ export type PersonDeletionResponse = {
      */
     emails_redacted: number;
     error_events_deleted: number;
+    /**
+     * Error groups opened by one of the person's events, whose title and
+     * message (taken from that event) were replaced with those of the
+     * group's earliest remaining event, or the bare error type.
+     */
+    error_groups_redacted: number;
     events_deleted: number;
     id: number;
     last_error?: string | null;
+    /**
+     * In-app notifications of those errors, deleted with the old title.
+     * Copies already sent by email, Slack or webhook cannot be recalled.
+     */
+    notifications_deleted: number;
     /**
      * Web-vitals samples deleted.
      */
