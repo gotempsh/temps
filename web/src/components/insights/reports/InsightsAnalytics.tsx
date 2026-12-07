@@ -3,6 +3,7 @@
 
 import { Navigate, Route, Routes } from 'react-router'
 import type { ProjectResponse } from '@/api/client/types.gen'
+import { IncidentImpact } from './IncidentImpact'
 import { WhatChanged } from './WhatChanged'
 
 /** `analytics/insights/*`: the reports that answer one question each. */
@@ -15,6 +16,10 @@ export default function InsightsAnalytics({
     <Routes>
       <Route index element={<Navigate to="what-changed" replace />} />
       <Route path="what-changed" element={<WhatChanged project={project} />} />
+      <Route
+        path="incident-impact"
+        element={<IncidentImpact project={project} />}
+      />
     </Routes>
   )
 }

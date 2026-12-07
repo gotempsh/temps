@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { incidentImpactHref } from '@/components/insights/reports/incident-impact-params'
 import {
   createIncidentMutation,
   getIncidentUpdatesOptions,
@@ -54,6 +55,7 @@ import { formatDistanceToNow } from 'date-fns'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { Megaphone, Pencil, Plus } from 'lucide-react'
 import { useState } from 'react'
+import { Link } from 'react-router'
 import { useForm } from 'react-hook-form'
 import { toast } from 'sonner'
 import {
@@ -530,7 +532,13 @@ function PostUpdateForm({ incident }: { incident: IncidentResponse }) {
 /** Updates shown per page under an incident, newest first. */
 const UPDATES_PER_PAGE = 20
 
-function IncidentRow({ incident }: { incident: IncidentResponse }) {
+function IncidentRow({
+  incident,
+  projectSlug,
+}: {
+  incident: IncidentResponse
+  projectSlug: string | undefined
+}) {
   const queryClient = useQueryClient()
   const [updatesPage, setUpdatesPage] = useState(1)
   const updates = useQuery({
@@ -567,6 +575,14 @@ function IncidentRow({ incident }: { incident: IncidentResponse }) {
         >
           {titleCase(incident.status)}
         </Badge>
+        {projectSlug ? (
+          <Link
+            to={incidentImpactHref(projectSlug, 'uptime_incident', incident.id)}
+            className="text-xs text-primary underline-offset-4 hover:underline"
+          >
+            Impact
+          </Link>
+        ) : null}
         <span className="text-xs text-muted-foreground">
           started{' '}
           {formatDistanceToNow(new Date(incident.started_at), {
@@ -763,7 +779,11 @@ export function StatusPageIncidents({
         <Card>
           <CardContent className="divide-y p-0">
             {items.map((incident) => (
-              <IncidentRow key={incident.id} incident={incident} />
+              <IncidentRow
+                key={incident.id}
+                incident={incident}
+                projectSlug={project?.slug}
+              />
             ))}
           </CardContent>
         </Card>
