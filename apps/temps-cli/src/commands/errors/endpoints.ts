@@ -18,12 +18,14 @@ import {
   getAlertRule,
   getAutofixCapability,
   getAutofixIncident,
+  deleteProguardMapping,
   getDsnForwarding,
   getErrorAutoResolve,
   getErrorEventBySdkId,
   getErrorIngestStatus,
   getErrorIssueTemplate,
   getPerformanceThresholds,
+  getProjectIngestStatus,
   getProjectFeedback,
   getRun,
   hasErrorGroups,
@@ -32,8 +34,10 @@ import {
   listAutofixIncidentEvents,
   listAutofixIncidents,
   listClientOutcomes,
+  listForwardingStatus,
   listGlobalErrorGroups,
   listProjectFeedback,
+  listProguardMappings,
   listTelemetryReleases,
   openAutofixIncident,
   reAnalyze,
@@ -357,6 +361,39 @@ export function registerErrorsEndpoints(program: Command): void {
   endpoint(group, getErrorIngestStatus, {
     name: "ingest-status",
     description: "Show the durable error ingest spool: queued events, bytes and the last digest",
+  })
+
+  endpoint(group, getProjectIngestStatus, {
+    name: "ingest-status project",
+    description: "Show whether this server takes a project's error events, and how often its rate limit refused them",
+    path: { project_id: 'project' },
+  })
+
+  endpoint(group, listForwardingStatus, {
+    name: "forwarding-status",
+    description: "List every DSN that forwards to another tracker, with its counts",
+    query: {
+      page: { kind: 'int', help: "Page number, from 1" },
+      page_size: { kind: 'int', help: "DSNs per page, 1 to 100; default 20" },
+    },
+  })
+
+  endpoint(group, listProguardMappings, {
+    name: "proguard-mappings list",
+    description: "List a project's uploaded ProGuard and R8 mappings, newest first",
+    path: { project_id: 'project' },
+    query: {
+      uuid: { kind: 'string', help: "Only the mapping with this ProGuard UUID" },
+      page: { kind: 'int', help: "Page number, from 1" },
+      page_size: { kind: 'int', help: "Mappings per page, 1 to 100; default 20" },
+    },
+  })
+
+  endpoint(group, deleteProguardMapping, {
+    name: "proguard-mappings delete",
+    description: "Delete an uploaded ProGuard mapping; crashes of that build stay obfuscated until it is uploaded again",
+    path: { project_id: 'project', mapping_id: 'int' },
+    confirm: "This will delete a ProGuard mapping.",
   })
 
   endpoint(group, getErrorEventBySdkId, {

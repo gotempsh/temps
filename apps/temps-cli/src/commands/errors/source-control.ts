@@ -216,6 +216,9 @@ export function reportIssueList(
   if (result.failed_refreshes > 0) {
     out.warning(`${result.failed_refreshes} issue(s) could not be read; they keep their last state`)
   }
+  if (result.opening) {
+    out.warning('An issue is being opened for this group; it is listed once linked')
+  }
 }
 
 async function openAction(options: GroupOptions & { title?: string }): Promise<void> {

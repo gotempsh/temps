@@ -367,6 +367,14 @@ export type ActivityDetails = {
      */
     group_ids?: Array<number>;
     /**
+     * `merged`, `unmerged`, `split`: the short ID (`SLUG-12`) of each of
+     * `group_ids` that still exists, keyed by group ID. Read when listed,
+     * never stored.
+     */
+    group_short_ids?: {
+        [key: string]: string;
+    };
+    /**
      * `status_changed`: resolved in the next release.
      */
     in_next_release?: boolean;
@@ -391,6 +399,14 @@ export type ActivityDetails = {
      * `status_changed`: the release the group was resolved in.
      */
     release?: string | null;
+    /**
+     * `alert_fired`: the rule that fired.
+     */
+    rule_id?: number | null;
+    /**
+     * `alert_fired`: the rule's name when it fired.
+     */
+    rule_name?: string | null;
     /**
      * `resolved_by_commit`: the short ID the message named (`SLUG-12`).
      */
@@ -592,7 +608,7 @@ export type ActivityInProgress = {
 /**
  * What happened to the group.
  */
-export type ActivityKind = 'comment' | 'status_changed' | 'regressed' | 'assigned' | 'merged' | 'unmerged' | 'split' | 'issue_linked' | 'issue_unlinked' | 'resolved_by_commit' | 'auto_resolved';
+export type ActivityKind = 'comment' | 'status_changed' | 'regressed' | 'assigned' | 'merged' | 'unmerged' | 'split' | 'issue_linked' | 'issue_unlinked' | 'resolved_by_commit' | 'auto_resolved' | 'alert_fired';
 
 /**
  * An AI-assisted activity action. Each one is limited to one at a time per
@@ -1823,7 +1839,21 @@ export type AlertRuleResponse = {
     enabled: boolean;
     environment_filter?: number | null;
     error_level_filter?: string | null;
+    /**
+     * Days the rule's fires are kept; `null` for a `new_issue` rule, whose
+     * fires are kept for good.
+     */
+    fire_retention_days?: number | null;
+    /**
+     * How many times the rule fired in the last 24 hours.
+     */
+    fires_24h: number;
     id: number;
+    /**
+     * When the rule last fired; `null` when it never did, or its fires
+     * are older than `fire_retention_days`.
+     */
+    last_fired_at?: string | null;
     /**
      * The rule fires only for a group with at least this many events.
      */
@@ -14682,12 +14712,22 @@ export type DsnForwardingResponse = {
      */
     failed: number;
     /**
-     * Envelopes the target accepted since the server started.
+     * Envelopes the target accepted since `stats_since`.
      */
     forwarded: number;
     last_error?: string | null;
     last_error_at?: string | null;
     last_success_at?: string | null;
+    /**
+     * Whether session replays are forwarded with the rest: false for a
+     * project that tracks visitors without cookies, which keeps no replay.
+     */
+    replay_forwarded: boolean;
+    /**
+     * When the counters below began: the server's start, or the last time
+     * the target was set or changed.
+     */
+    stats_since: string;
     /**
      * The target with its key masked: `https:/***@host/<project id>`.
      */
@@ -16166,12 +16206,22 @@ export type ErrorDashboardStatsResponse = {
 };
 
 export type ErrorEventResponse = {
+    /**
+     * Stored attachments of the event, in a list of a group's events;
+     * `null` on a single event, whose attachments are listed on their own.
+     */
+    attachment_count?: number | null;
     created_at: string;
     /**
      * Full error event data (contains raw Sentry event or custom error data)
      */
     data?: unknown;
     error_group_id: number;
+    /**
+     * The group's short ID (`SLUG-12`), on a single event; `null` in a
+     * list of one group's events, and for a group an older binary inserted.
+     */
+    group_short_id?: string | null;
     id: number;
     /**
      * Source of the error event (e.g., "sentry", "custom", "bugsnag")
@@ -16390,6 +16440,10 @@ export type ErrorIngestStatus = SpoolStatus & {
      * Requests answered 429 for being over their DSN's per-minute limit.
      */
     rate_limited_requests: number;
+    /**
+     * When the counters below began: the server's start.
+     */
+    started_at: string;
     /**
      * Requests answered 429 because too many unknown DSN keys were tried
      * in the last minute.
@@ -18172,7 +18226,8 @@ export type ForwardTotals = {
      */
     dropped: number;
     /**
-     * DSNs that forwarded or tried to since their target was set.
+     * DSNs whose target was set, or that forwarded or tried to, since the
+     * server started.
      */
     dsns: number;
     /**
@@ -18187,6 +18242,44 @@ export type ForwardTotals = {
      * Bytes queued or being sent now.
      */
     inflight_bytes: number;
+};
+
+/**
+ * One DSN that forwards to another tracker, with its project and counts.
+ */
+export type ForwardingDsnResponse = {
+    dropped: number;
+    dsn_id: number;
+    dsn_name: string;
+    failed: number;
+    forwarded: number;
+    last_error?: string | null;
+    last_error_at?: string | null;
+    last_success_at?: string | null;
+    project_id: number;
+    project_name: string;
+    project_slug: string;
+    /**
+     * When the counts began: the server's start, or the last time the
+     * target was set or changed.
+     */
+    stats_since: string;
+    /**
+     * The target's host; `null` when the stored target cannot be read.
+     */
+    target_host?: string | null;
+};
+
+/**
+ * A page of the DSNs that forward, newest first, with every forwarding
+ * DSN's counts added up.
+ */
+export type ForwardingStatusResponse = {
+    data: Array<ForwardingDsnResponse>;
+    page: number;
+    page_size: number;
+    total_count: number;
+    totals: ForwardTotals;
 };
 
 export type FullError = {
@@ -19875,8 +19968,9 @@ export type GroupRepositoryResponse = {
 };
 
 /**
- * A group resolved in the next release (ADR 111, D1.5) or in a given
- * release (by a commit message that names it).
+ * A group resolved in the next release (ADR 111, D1.5), in a given
+ * release (by a commit message that names it), or automatically after a
+ * window without events.
  */
 export type GroupResolutionState = {
     /**
@@ -19888,6 +19982,11 @@ export type GroupResolutionState = {
      * release reopen it.
      */
     after_release_id?: number | null;
+    /**
+     * Resolved automatically after this many hours without an event (the
+     * project's auto-resolve window when it ran). A new event reopens it.
+     */
+    auto_resolved_after_hours?: number | null;
     /**
      * Resolved in the next release.
      */
@@ -21909,6 +22008,11 @@ export type IngestAuth = {
 export type IngestAuthKind = 'analytics_ingest_key' | 'sentry_dsn' | 'api_key';
 
 /**
+ * Why ingest is not taking events normally.
+ */
+export type IngestDegradedReason = 'disk_low' | 'backlog_full' | 'database_unavailable';
+
+/**
  * Which budget a dropped line exceeded.
  */
 export type IngestDropReason = 'lines_per_sec' | 'bytes_per_sec';
@@ -22566,6 +22670,11 @@ export type IssueLinkList = {
      * last state).
      */
     failed_refreshes: number;
+    /**
+     * An issue is being opened for the group (by a rule or a person) and
+     * is not linked yet.
+     */
+    opening: boolean;
 };
 
 /**
@@ -30000,6 +30109,46 @@ export type ProfileResponse = {
     ingress_source: string;
 };
 
+/**
+ * A page of the project's mappings, newest first, with the limits that
+ * apply to them.
+ */
+export type ProguardMappingPageResponse = {
+    data: Array<ProguardMappingResponse>;
+    /**
+     * Largest mapping accepted, in bytes.
+     */
+    max_mapping_bytes: number;
+    /**
+     * Mappings kept per project; uploading another drops the oldest.
+     */
+    max_mappings: number;
+    page: number;
+    page_size: number;
+    total_count: number;
+};
+
+/**
+ * A stored mapping, without its text.
+ */
+export type ProguardMappingResponse = {
+    /**
+     * SHA-1 of the uploaded file.
+     */
+    checksum: string;
+    created_at: string;
+    id: number;
+    /**
+     * The file name the uploader sent; may be empty.
+     */
+    name: string;
+    size_bytes: number;
+    /**
+     * The build's ProGuard UUID, as events name it.
+     */
+    uuid: string;
+};
+
 export type ProjectAccessResponse = {
     created_at: string;
     granted_by: number;
@@ -30383,6 +30532,29 @@ export type ProjectIngestSetup = {
      */
     public_base_url: string;
     signals: Array<IngestSignalSetup>;
+};
+
+/**
+ * Error ingest as one project sees it: whether this server takes its
+ * events, and how often its own rate limit refused them.
+ */
+export type ProjectIngestStatus = {
+    /**
+     * Whether the server takes error events now. False while the disk is
+     * low or the backlog is full; SDKs retry what is refused.
+     */
+    accepting: boolean;
+    /**
+     * When counting began: the server's start.
+     */
+    counted_since: string;
+    last_rate_limited_at?: string | null;
+    /**
+     * Requests of this project refused with 429 for being over its DSN's
+     * per-minute limit, since `counted_since`.
+     */
+    rate_limited_requests: number;
+    reason?: IngestDegradedReason | null;
 };
 
 /**
@@ -63118,6 +63290,46 @@ export type ListGlobalErrorGroupsResponses = {
 };
 
 export type ListGlobalErrorGroupsResponse = ListGlobalErrorGroupsResponses[keyof ListGlobalErrorGroupsResponses];
+
+export type ListForwardingStatusData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Page number, from 1.
+         */
+        page?: number;
+        /**
+         * DSNs per page, 1 to 100.
+         */
+        page_size?: number;
+    };
+    url: '/error-tracking/forwarding-status';
+};
+
+export type ListForwardingStatusErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * System read permission required
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ListForwardingStatusResponses = {
+    /**
+     * A page of forwarding DSNs, newest first, with the totals
+     */
+    200: ForwardingStatusResponse;
+};
+
+export type ListForwardingStatusResponse = ListForwardingStatusResponses[keyof ListForwardingStatusResponses];
 
 export type GetErrorIngestStatusData = {
     body?: never;
@@ -96028,6 +96240,38 @@ export type GetErrorTimeSeriesResponses = {
 
 export type GetErrorTimeSeriesResponse = GetErrorTimeSeriesResponses[keyof GetErrorTimeSeriesResponses];
 
+export type GetProjectIngestStatusData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/error-tracking/ingest-status';
+};
+
+export type GetProjectIngestStatusErrors = {
+    /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Error tracking read permission or project access required
+     */
+    403: unknown;
+};
+
+export type GetProjectIngestStatusResponses = {
+    /**
+     * Whether ingest accepts events, and the project's rate-limit refusals
+     */
+    200: ProjectIngestStatus;
+};
+
+export type GetProjectIngestStatusResponse = GetProjectIngestStatusResponses[keyof GetProjectIngestStatusResponses];
+
 export type GetErrorSourceControlData = {
     body?: never;
     path: {
@@ -100460,6 +100704,103 @@ export type UpdatePerformanceThresholdsResponses = {
 };
 
 export type UpdatePerformanceThresholdsResponse = UpdatePerformanceThresholdsResponses[keyof UpdatePerformanceThresholdsResponses];
+
+export type ListProguardMappingsData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: {
+        /**
+         * Only the mapping with this ProGuard UUID.
+         */
+        uuid?: string;
+        /**
+         * Page number, from 1.
+         */
+        page?: number;
+        /**
+         * Mappings per page, 1 to 100.
+         */
+        page_size?: number;
+    };
+    url: '/projects/{project_id}/proguard-mappings';
+};
+
+export type ListProguardMappingsErrors = {
+    /**
+     * The uuid filter is not a UUID
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ListProguardMappingsResponses = {
+    /**
+     * A page of mappings, without their text
+     */
+    200: ProguardMappingPageResponse;
+};
+
+export type ListProguardMappingsResponse = ListProguardMappingsResponses[keyof ListProguardMappingsResponses];
+
+export type DeleteProguardMappingData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Mapping ID
+         */
+        mapping_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/proguard-mappings/{mapping_id}';
+};
+
+export type DeleteProguardMappingErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * No such mapping in this project
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type DeleteProguardMappingResponses = {
+    /**
+     * Mapping deleted
+     */
+    204: void;
+};
+
+export type DeleteProguardMappingResponse = DeleteProguardMappingResponses[keyof DeleteProguardMappingResponses];
 
 export type ListReleaseHealthData = {
     body?: never;

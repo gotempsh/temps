@@ -158,7 +158,12 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "getErrorIssueTemplate",
     "getPerformanceThresholds",
     "get_error_ingest_status",
+    "get_project_ingest_status",
     "getDsnForwarding",
+    // Every forwarding DSN with its counts; targets are shown by host only.
+    "listForwardingStatus",
+    // Stored ProGuard mappings, without their text.
+    "list_proguard_mappings",
     "getErrorEventBySdkId",
     "list_alert_rules",
     "get_alert_rule",
@@ -1531,6 +1536,9 @@ pub const AI_WRITE_ALLOWLIST: &[&str] = &[
     "re_analyze",
     "create_pr",
     "delete_source_map",
+    // A deleted mapping is uploaded again from the build; stored crashes
+    // are unchanged.
+    "delete_proguard_mapping",
     "delete_release_source_maps",
     "delete_release_source_files",
     "delete_scan",

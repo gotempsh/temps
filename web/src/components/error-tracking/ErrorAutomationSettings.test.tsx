@@ -73,6 +73,8 @@ const forwardingOff: DsnForwardingResponse = {
   last_success_at: null,
   last_error: null,
   last_error_at: null,
+  stats_since: '2026-12-01T00:00:00Z',
+  replay_forwarded: true,
 }
 
 function wrap(children: ReactNode) {

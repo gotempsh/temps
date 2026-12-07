@@ -43,6 +43,8 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 - [`errors feedback`](#errors-feedback)
 - [`errors has-groups`](#errors-has-groups)
 - [`errors ingest-status`](#errors-ingest-status)
+- [`errors forwarding-status`](#errors-forwarding-status)
+- [`errors proguard-mappings`](#errors-proguard-mappings)
 - [`errors event-by-sdk-id`](#errors-event-by-sdk-id)
 - [`errors auto-resolve`](#errors-auto-resolve)
 - [`errors performance-thresholds`](#errors-performance-thresholds)
@@ -92,6 +94,8 @@ Manage error tracking and error groups
 - `feedback` - Feedback commands
 - `has-groups` - Check if project has any error groups
 - `ingest-status` - Show the durable error ingest spool: queued events, bytes and the last digest
+- `forwarding-status` - List every DSN that forwards to another tracker, with its counts
+- `proguard-mappings` - Proguard mappings commands
 - `event-by-sdk-id` - Find an error event by the 32-character ID the SDK returned
 - `auto-resolve` - Auto resolve commands
 - `performance-thresholds` - Performance thresholds commands
@@ -1406,6 +1410,72 @@ Show the durable error ingest spool: queued events, bytes and the last digest
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+**Subcommands:**
+
+- `project` - Show whether this server takes a project's error events, and how often its rate limit refused them
+
+#### `errors ingest-status project`
+
+Show whether this server takes a project's error events, and how often its rate limit refused them
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `errors forwarding-status`
+
+List every DSN that forwards to another tracker, with its counts
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--page <n>` | Page number, from 1 | - | No |
+| `--page-size <n>` | DSNs per page, 1 to 100; default 20 | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `errors proguard-mappings`
+
+Proguard mappings commands
+
+**Subcommands:**
+
+- `list` - List a project's uploaded ProGuard and R8 mappings, newest first
+- `delete` - Delete an uploaded ProGuard mapping; crashes of that build stay obfuscated until it is uploaded again
+
+#### `errors proguard-mappings list`
+
+List a project's uploaded ProGuard and R8 mappings, newest first
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--uuid <value>` | Only the mapping with this ProGuard UUID | - | No |
+| `--page <n>` | Page number, from 1 | - | No |
+| `--page-size <n>` | Mappings per page, 1 to 100; default 20 | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `errors proguard-mappings delete`
+
+Delete an uploaded ProGuard mapping; crashes of that build stay obfuscated until it is uploaded again
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `errors proguard-mappings delete <mapping-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `-y, --yes` | Do not ask for confirmation | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `errors event-by-sdk-id`

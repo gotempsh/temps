@@ -175,6 +175,8 @@ describe('DSN forwarding', () => {
     last_success_at: null,
     last_error: null,
     last_error_at: null,
+    stats_since: '2026-12-01T00:00:00Z',
+    replay_forwarded: true,
   }
 
   test('the status says whether events reach the other tracker', () => {
