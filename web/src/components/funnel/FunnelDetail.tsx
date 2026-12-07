@@ -19,8 +19,14 @@ import { useQuery } from '@tanstack/react-query'
 import { ArrowLeft } from 'lucide-react'
 import * as React from 'react'
 import { DateRange } from 'react-day-picker'
+import { useSearchParams } from 'react-router'
 import { useGoBack } from '@/hooks/useGoBack'
+import { exportFunnelCsv } from '@/api/client/sdk.gen'
+import { ExportCsvButton } from '@/components/insights/ExportCsvButton'
+import { SaveInsightButton } from '@/components/insights/SaveInsightButton'
+import { FunnelDropOffPanel } from './FunnelDropOffPanel'
 import { FunnelVisualization } from './FunnelVisualization'
+import { clampToDays, DROP_OFF_MAX_DAYS } from './funnel-drop-off'
 import {
   FUNNEL_DEFAULT_RANGE_KEY,
   funnelQuickRangeBounds,
@@ -36,6 +42,21 @@ export function FunnelDetail({ project, funnelId }: FunnelDetailProps) {
   const [dateRange, setDateRange] = React.useState<DateRange | undefined>(() =>
     funnelQuickRangeBounds(FUNNEL_DEFAULT_RANGE_KEY)
   )
+
+  const [params, setParams] = useSearchParams()
+  const requestedStep = Number(params.get('step'))
+  const setStep = (step: number | null) =>
+    setParams(
+      (current) => {
+        const next = new URLSearchParams(current)
+        if (step) next.set('step', String(step))
+        else next.delete('step')
+        return next
+      },
+      { replace: true }
+    )
+  // The drop-off and export read at most 90 days.
+  const window = clampToDays(dateRange?.from, dateRange?.to, DROP_OFF_MAX_DAYS)
 
   const {
     data: metrics,
@@ -55,6 +76,13 @@ export function FunnelDetail({ project, funnelId }: FunnelDetailProps) {
     }),
     enabled: !!dateRange?.from && !!dateRange?.to,
   })
+  const stepCount = metrics?.step_conversions.length ?? 0
+  const step =
+    Number.isSafeInteger(requestedStep) &&
+    requestedStep >= 1 &&
+    (stepCount === 0 || requestedStep < stepCount)
+      ? requestedStep
+      : null
 
   return (
     <div className="space-y-6">
@@ -79,6 +107,29 @@ export function FunnelDetail({ project, funnelId }: FunnelDetailProps) {
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <DateRangePicker date={dateRange} onDateChange={setDateRange} />
+          <ExportCsvButton
+            fallbackName={`funnel-${funnelId}.csv`}
+            run={() =>
+              exportFunnelCsv({
+                path: { project_id: project.id, funnel_id: funnelId },
+                query: { start: window.start, end: window.end },
+                parseAs: 'blob',
+                throwOnError: true,
+              })
+            }
+          />
+          {step ? (
+            <SaveInsightButton
+              projectId={project.id}
+              defaultName={`${metrics?.funnel_name ?? 'Funnel'}: drop-off after step ${step}`}
+              definition={{
+                kind: 'funnel_drop_off',
+                funnel_id: funnelId,
+                step,
+                window_days: window.days,
+              }}
+            />
+          ) : null}
         </div>
       </div>
 
@@ -189,10 +240,29 @@ export function FunnelDetail({ project, funnelId }: FunnelDetailProps) {
               stepConversions={metrics.step_conversions}
               conversionRate={metrics.overall_conversion_rate}
               averageCompletionTime={metrics.average_completion_time_seconds}
+              onExplainDropOff={setStep}
             />
           </CardContent>
         </Card>
       )}
+      {step ? (
+        <div className="space-y-2">
+          {window.clamped ? (
+            <p className="text-xs text-muted-foreground">
+              Drop-off and exports read the last {DROP_OFF_MAX_DAYS} days of the
+              range.
+            </p>
+          ) : null}
+          <FunnelDropOffPanel
+            project={project}
+            funnelId={funnelId}
+            step={step}
+            start={window.start}
+            end={window.end}
+            onClose={() => setStep(null)}
+          />
+        </div>
+      ) : null}
     </div>
   )
 }
