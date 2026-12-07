@@ -1,0 +1,104 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import { expect, test } from 'bun:test'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { MemoryRouter } from 'react-router'
+import { listExperimentsOptions } from '@/api/client/@tanstack/react-query.gen'
+import { ExperimentBadge, FlagExperimentSection } from './FlagExperiment'
+import { experiment, flag } from './fixtures.test-data'
+
+function render(c: QueryClient, node: React.ReactNode) {
+  return renderToStaticMarkup(
+    <QueryClientProvider client={c}>
+      <MemoryRouter>{node}</MemoryRouter>
+    </QueryClientProvider>
+  )
+}
+
+function client() {
+  return new QueryClient({
+    defaultOptions: {
+      queries: { retry: false, retryOnMount: false, staleTime: Infinity },
+    },
+  })
+}
+
+const stoppedKey = listExperimentsOptions({
+  path: { project_id: 4 },
+  query: { status: 'stopped', page_size: 100 },
+}).queryKey
+
+test('a running experiment links to its results from the row and the sheet', () => {
+  const c = client()
+  expect(
+    render(c, <ExperimentBadge projectSlug="shop" experiment={experiment()} />)
+  ).toContain('Experiment running')
+  const html = render(
+    c,
+    <FlagExperimentSection
+      projectId={4}
+      projectSlug="shop"
+      flag={flag()}
+      running={experiment()}
+    />
+  )
+  expect(html).toContain('Checkout copy')
+  expect(html).toContain('View results')
+  expect(html).toContain('/projects/shop/analytics/experiments/7')
+})
+
+test('a flag with variants offers to start one, else says what it needs', () => {
+  const c = client()
+  c.setQueryData(stoppedKey, { items: [], page: 1, page_size: 100, total: 0 })
+  expect(
+    render(
+      c,
+      <FlagExperimentSection
+        projectId={4}
+        projectSlug="shop"
+        flag={flag()}
+        running={undefined}
+      />
+    )
+  ).toContain('/projects/shop/analytics/experiments/new?flag=checkout-button')
+  expect(
+    render(
+      c,
+      <FlagExperimentSection
+        projectId={4}
+        projectSlug="shop"
+        flag={flag({ variants: [{ key: 'on', value: true }] })}
+        running={undefined}
+      />
+    )
+  ).toContain('Add two variants to run an experiment.')
+})
+
+test('a stop that replaced the rules is called out', () => {
+  const c = client()
+  c.setQueryData(stoppedKey, {
+    items: [
+      experiment({
+        status: 'stopped',
+        stopped_at: '2026-12-03T10:00:00Z',
+        replaced_rules: [{ environment_id: 1, rules: [] }],
+      }),
+    ],
+    page: 1,
+    page_size: 100,
+    total: 1,
+  })
+  const html = render(
+    c,
+    <FlagExperimentSection
+      projectId={4}
+      projectSlug="shop"
+      flag={flag()}
+      running={undefined}
+    />
+  )
+  expect(html).toContain('replaced this flag’s rules. It now serves control.')
+  expect(html).toContain('View experiment')
+})

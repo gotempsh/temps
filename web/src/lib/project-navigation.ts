@@ -74,6 +74,8 @@ import {
   type LucideIcon,
   Contact,
   Lightbulb,
+  FlaskConical,
+  ShieldAlert,
 } from 'lucide-react'
 
 /** How wide a page may grow; see `PageWidth` in the design system. */
@@ -387,6 +389,11 @@ export const PROJECT_NAV_SECTIONS: ProjectNavSection[] = [
           url: 'analytics/surveys',
         },
       ]),
+      {
+        title: 'Experiments',
+        icon: FlaskConical,
+        url: 'analytics/experiments',
+      },
       { title: 'Revenue', icon: CircleDollarSign, url: 'revenue' },
       // Reports that each answer one question. Becomes a menu as they land.
       {
@@ -406,6 +413,12 @@ export const PROJECT_NAV_SECTIONS: ProjectNavSection[] = [
             title: 'Activity report',
             icon: CalendarRange,
             url: 'analytics/activity',
+          },
+          {
+            title: 'Experiment safety',
+            icon: ShieldAlert,
+            url: 'analytics/settings/experiment-safety',
+            width: 'form',
           },
         ],
         SlidersHorizontal
@@ -657,9 +670,20 @@ const EXTERNAL_PROJECT_PAGES = [
   'settings/telemetry',
 ] as const
 
+/**
+ * Pages under an external page that such a project still lacks: experiments
+ * compare a feature flag's variants, and it has no flags.
+ */
+const EXTERNAL_PROJECT_EXCLUDED = [
+  'analytics/experiments',
+  'analytics/settings/experiment-safety',
+] as const
+
 /** Whether a project-relative URL is a page an external project has. */
 export function isExternalProjectPage(url: string): boolean {
   const route = url.split(/[?#]/)[0]
+  if (EXTERNAL_PROJECT_EXCLUDED.some((page) => matchesPrefix(route, page)))
+    return false
   return EXTERNAL_PROJECT_PAGES.some((page) => matchesPrefix(route, page))
 }
 

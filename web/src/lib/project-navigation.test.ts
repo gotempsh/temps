@@ -77,6 +77,7 @@ describe("a service's views", () => {
       'Visitors',
       'Pages',
       'Funnels',
+      'Experiments',
       'Revenue',
       'Insights',
       'Settings',
