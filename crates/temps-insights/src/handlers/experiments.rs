@@ -184,6 +184,7 @@ pub async fn list_experiments(
         (status = 403, description = "Insufficient permissions (requires flags:write)"),
         (status = 404, description = "Flag, goal or funnel not found in the project"),
         (status = 409, description = "The flag is archived"),
+        (status = 422, description = "The project tracks visitors in cookieless mode, where a returning visitor cannot be kept on the variant they saw"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -409,6 +410,7 @@ pub async fn delete_experiment(
         (status = 403, description = "Insufficient permissions (requires flags:write)"),
         (status = 404, description = "Experiment not found in the project"),
         (status = 409, description = "Not a draft, or the flag already runs an experiment"),
+        (status = 422, description = "The project tracks visitors in cookieless mode, where a returning visitor cannot be kept on the variant they saw"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))

@@ -507,6 +507,10 @@ impl ExperimentService {
         created_by: Option<i32>,
         now: DateTime<Utc>,
     ) -> Result<ExperimentResponse, InsightsError> {
+        // A cookieless visitor lasts one day, so a returning visitor could
+        // not be kept on the variant they saw.
+        crate::common::ensure_persistent_identity(self.db.as_ref(), project_id, "Experiments")
+            .await?;
         let (flag, flag_variants) = self.flag_variants(project_id, &request.flag_key).await?;
         let definition = Definition {
             name: request.name.trim().to_string(),
@@ -655,6 +659,9 @@ impl ExperimentService {
                 ),
             });
         }
+        // The project may have switched to cookieless since the draft.
+        crate::common::ensure_persistent_identity(self.db.as_ref(), project_id, "Experiments")
+            .await?;
         let (flag, flag_variants) = self.flag_variants(project_id, &flag_key).await?;
         let definition = Definition {
             name: model.name.clone(),

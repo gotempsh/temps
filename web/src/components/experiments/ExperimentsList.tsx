@@ -38,6 +38,7 @@ import {
 import { InsightUnavailable } from '@/components/insights/InsightUnavailable'
 import { useInsightsCapabilities } from '@/components/insights/useInsightsCapabilities'
 import { experimentStatus } from '@/components/insights/verdict'
+import { CookielessExperimentsNotice } from './CookielessExperimentsNotice'
 import { EXPERIMENT_STATUSES, endFact, experimentHref } from './experiment-data'
 
 const PAGE_SIZES = [10, 20, 50, 100]
@@ -63,7 +64,7 @@ export function ExperimentsList({ project }: { project: ProjectResponse }) {
     }),
     placeholderData: keepPreviousData,
   })
-  const { capability } = useInsightsCapabilities(project.id)
+  const { capability, cookieless } = useInsightsCapabilities(project.id)
   const experiments = capability('experiments')
   // The capability counts goals and funnels; read both to name the metric.
   const goals = useQuery(
@@ -236,6 +237,9 @@ export function ExperimentsList({ project }: { project: ProjectResponse }) {
           ))}
         </SelectContent>
       </Select>
+      {cookieless && data && (data.total > 0 || status) ? (
+        <CookielessExperimentsNotice projectSlug={project.slug} />
+      ) : null}
       <div className="@container">{body}</div>
       {data && data.total > 0 ? (
         <ResponsivePagination

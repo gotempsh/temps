@@ -68,6 +68,42 @@ pub async fn ensure_project(
     }
 }
 
+/// Refuse `feature` on a project that tracks visitors in cookieless mode,
+/// where a visitor lasts one day and cannot be followed across visits. A
+/// missing (or deleted) project is a 404.
+pub async fn ensure_persistent_identity(
+    db: &sea_orm::DatabaseConnection,
+    project_id: i32,
+    feature: &'static str,
+) -> Result<(), crate::error::InsightsError> {
+    use sea_orm::FromQueryResult;
+    #[derive(Debug, FromQueryResult)]
+    struct ModeRow {
+        identity_mode: String,
+    }
+    let mut b = Binds::default();
+    let sql = format!(
+        "SELECT analytics_identity_mode::text AS identity_mode FROM projects \
+         WHERE id = {} AND NOT is_deleted",
+        b.push(project_id)
+    );
+    let row = ModeRow::find_by_statement(statement(sql, b))
+        .one(db)
+        .await
+        .map_err(crate::error::InsightsError::db(
+            project_id,
+            "read the identity mode",
+        ))?
+        .ok_or(crate::error::InsightsError::ProjectNotFound { project_id })?;
+    if row.identity_mode == "cookieless" {
+        return Err(crate::error::InsightsError::CookielessProject {
+            project_id,
+            feature,
+        });
+    }
+    Ok(())
+}
+
 /// Run a raw PostgreSQL statement built with [`Binds`].
 pub fn statement(sql: impl Into<String>, binds: Binds) -> sea_orm::Statement {
     sea_orm::Statement::from_sql_and_values(sea_orm::DatabaseBackend::Postgres, sql, binds.values)

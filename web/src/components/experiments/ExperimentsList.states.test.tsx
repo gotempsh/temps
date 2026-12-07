@@ -119,3 +119,21 @@ test('a monitoring-only project is told experiments need flags', () => {
   )
   expect(html).toContain('Experiments need feature flags')
 })
+
+test('a cookieless project with experiments is told new ones cannot start', () => {
+  const c = client()
+  c.setQueryData(listKey, {
+    items: [experiment({ status: 'stopped' })],
+    page: 1,
+    page_size: 20,
+    total: 1,
+  })
+  c.setQueryData(capsKey, {
+    ...caps(false),
+    identity_mode: 'cookieless',
+  } as InsightsCapabilities)
+  const html = render(c)
+  expect(html).toContain('Checkout copy')
+  expect(html).toContain('Experiments cannot start in cookieless mode')
+  expect(html).toContain('/projects/shop/analytics/settings#visitor-identity')
+})

@@ -2143,3 +2143,62 @@ async fn a_stop_that_lost_its_claim_changes_nothing_more() {
     // The takeover resumed the stop as the first request started it.
     assert_eq!(after.stop_reason.as_deref(), Some("First"));
 }
+
+#[tokio::test]
+async fn a_cookieless_project_cannot_create_or_start_an_experiment() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db: Arc<DatabaseConnection> = test_db.connection_arc();
+    let real = Arc::new(FlagService::new(db.clone()));
+    let (project_id, running_id, service, _split) =
+        running_experiment(&db, "exp-cookieless", real.clone()).await;
+    let goal = service
+        .get(project_id, running_id)
+        .await
+        .unwrap()
+        .primary_goal_id;
+    let request = || CreateExperimentRequest {
+        name: "Second look".into(),
+        hypothesis: None,
+        flag_key: "checkout-button".into(),
+        control_variant: "control".into(),
+        variants: None,
+        primary_goal_id: goal,
+        primary_funnel_id: None,
+        secondary_goal_ids: None,
+        exposure_sample_rate: None,
+        planned_days: Some(7),
+    };
+    let draft = service
+        .create(project_id, request(), None, Utc::now())
+        .await
+        .expect("a draft while the project keeps visitors");
+    db.execute(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "UPDATE projects SET analytics_identity_mode = 'cookieless' WHERE id = $1",
+        [project_id.into()],
+    ))
+    .await
+    .expect("switch to cookieless");
+
+    let refused = |result: Result<ExperimentResponse, crate::error::InsightsError>| {
+        matches!(
+            result,
+            Err(crate::error::InsightsError::CookielessProject {
+                feature: "Experiments",
+                ..
+            })
+        )
+    };
+    assert!(refused(
+        service
+            .create(project_id, request(), None, Utc::now())
+            .await
+    ));
+    assert!(refused(
+        service.start(project_id, draft.id, Utc::now()).await
+    ));
+    let after = service.get(project_id, draft.id).await.unwrap();
+    assert_eq!(after.status, ExperimentStatus::Draft);
+}

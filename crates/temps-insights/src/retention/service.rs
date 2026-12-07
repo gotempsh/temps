@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, Datelike, Duration, NaiveTime, Utc};
-use sea_orm::{DatabaseConnection, FromQueryResult};
+use sea_orm::DatabaseConnection;
 use temps_analytics_events::services::{
     AnalyticsEvents, AnalyticsScope, EventsError, RetentionSpec, RetentionSplit,
     MAX_RETENTION_COHORTS, MAX_RETENTION_PERIODS, MAX_RETENTION_SPLIT_VISITORS,
@@ -22,7 +22,7 @@ use temps_analytics_events::services::{
 use temps_analytics_events::types::RetentionMatrix;
 
 use super::types::*;
-use crate::common::{statement, Binds, StorageProfile};
+use crate::common::StorageProfile;
 use crate::error::InsightsError;
 
 pub const DEFAULT_COHORTS: u32 = 8;
@@ -38,11 +38,6 @@ pub struct RetentionService {
     db: Arc<DatabaseConnection>,
     events: Arc<dyn AnalyticsEvents>,
     storage: StorageProfile,
-}
-
-#[derive(Debug, FromQueryResult)]
-struct ModeRow {
-    identity_mode: String,
 }
 
 /// Monday 00:00 UTC of the week holding `at`.
@@ -246,24 +241,7 @@ impl RetentionService {
     /// Retention follows a visitor across weeks, which a cookieless
     /// visitor (one day) cannot be.
     async fn ensure_persistent_identity(&self, project_id: i32) -> Result<(), InsightsError> {
-        let mut b = Binds::default();
-        let sql = format!(
-            "SELECT analytics_identity_mode::text AS identity_mode FROM projects \
-             WHERE id = {} AND NOT is_deleted",
-            b.push(project_id)
-        );
-        let row = ModeRow::find_by_statement(statement(sql, b))
-            .one(self.db.as_ref())
-            .await
-            .map_err(InsightsError::db(project_id, "read the identity mode"))?
-            .ok_or(InsightsError::ProjectNotFound { project_id })?;
-        if row.identity_mode == "cookieless" {
-            return Err(InsightsError::CookielessProject {
-                project_id,
-                feature: "Retention",
-            });
-        }
-        Ok(())
+        crate::common::ensure_persistent_identity(self.db.as_ref(), project_id, "Retention").await
     }
 }
 

@@ -34,6 +34,8 @@ import { problemDetail } from './problem-detail'
 import { useExperimentFlags } from './use-experiment-flags'
 import { useInvalidateExperiment } from './use-invalidate-experiment'
 import { experimentHref } from './experiment-data'
+import { CookielessExperimentsNotice } from './CookielessExperimentsNotice'
+import { useInsightsCapabilities } from '@/components/insights/useInsightsCapabilities'
 import {
   experimentDefaults,
   experimentFlags,
@@ -429,6 +431,7 @@ export function ExperimentForm({ project }: { project: ProjectResponse }) {
     }),
     enabled: editing,
   })
+  const { cookieless } = useInsightsCapabilities(project.id)
   const title = editing ? 'Edit experiment' : 'New experiment'
   const error = flags.error ?? experiment.error
   let body
@@ -485,6 +488,9 @@ export function ExperimentForm({ project }: { project: ProjectResponse }) {
   return (
     <div className="w-full min-w-0 space-y-6">
       <PageHeader headingLevel="h2" title={title} />
+      {cookieless ? (
+        <CookielessExperimentsNotice projectSlug={project.slug} />
+      ) : null}
       {body}
     </div>
   )
