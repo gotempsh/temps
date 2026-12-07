@@ -73,7 +73,7 @@ pub const STATUS_DELETING: &str = "deleting";
 /// (its process stopped) and may be taken over, by hand or by retention.
 pub(crate) const DELETION_LEASE_MINUTES: i64 = 60;
 /// The longest a dump's object delete may take; far inside the lease.
-const DELETE_OBJECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+pub(crate) const DELETE_OBJECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 pub const TRIGGER_MANUAL: &str = "manual";
 pub const TRIGGER_SCHEDULED: &str = "scheduled";
 
@@ -355,7 +355,7 @@ impl DatabaseBackupService {
                 return;
             }
         };
-        let refusal = match self.scheduled_refusal(&row).await {
+        let refusal = match self.start_refusal(&row).await {
             Ok(refusal) => refusal,
             Err(failure) => Some(format!(
                 "Not backed up: could not check which projects now share the database: {failure}"
@@ -367,21 +367,23 @@ impl DatabaseBackupService {
                 schedule_id = row.schedule_id,
                 database = %row.database_name,
                 reason = %reason,
-                "refusing a queued scheduled database backup"
+                "refusing a queued database backup"
             );
-            if let Err(error) = database_backups::Entity::update_many()
-                .col_expr(database_backups::Column::Status, Expr::value(STATUS_FAILED))
-                .col_expr(database_backups::Column::ErrorMessage, Expr::value(reason))
-                .col_expr(
-                    database_backups::Column::FinishedAt,
-                    Expr::value(Utc::now()),
-                )
-                .filter(database_backups::Column::Id.eq(backup_id))
-                .filter(database_backups::Column::Status.eq(STATUS_PENDING))
-                .exec(self.db.as_ref())
-                .await
-            {
-                error!(backup_id, error = %error, "could not record a refused database backup");
+            // Retried like any outcome: a row left `pending` would hold its
+            // database's active-backup slot until the next restart.
+            let mut refused = row.clone().into_active_model();
+            refused.status = Set(STATUS_FAILED.to_string());
+            refused.error_message = Set(Some(reason));
+            refused.finished_at = Set(Some(Utc::now()));
+            let still_pending = Condition::all()
+                .add(database_backups::Column::Id.eq(backup_id))
+                .add(database_backups::Column::Status.eq(STATUS_PENDING));
+            if let Err(error) = persist_with_retry(self.db.as_ref(), refused, still_pending).await {
+                error!(
+                    backup_id,
+                    error = %error,
+                    "could not record a refused database backup; startup recovery fails it"
+                );
             }
             return;
         }
@@ -436,11 +438,28 @@ impl DatabaseBackupService {
         }
     }
 
-    /// Why a queued scheduled dump may not start now that it has a slot, if
-    /// so. It may have waited behind other dumps while another project
-    /// linked the database, so the sharing its schedule was authorized for
-    /// is checked again here, as the tick did before queueing it.
-    async fn scheduled_refusal(&self, row: &database_backups::Model) -> Result<Option<String>> {
+    /// Why a queued dump may not start now that it has a slot, if so. It
+    /// may have waited behind other dumps, and in the meantime its project
+    /// may have stopped linking the database, or (for a scheduled dump)
+    /// another project may have started sharing it; both are checked again
+    /// here, as they were when the dump was queued.
+    async fn start_refusal(&self, row: &database_backups::Model) -> Result<Option<String>> {
+        let target = match self
+            .resolve_target(row.project_id, row.service_id, &row.database_name)
+            .await
+        {
+            Ok(target) => target,
+            Err(DatabaseBackupError::DatabaseNotLinked { .. }) => {
+                return Ok(Some(format!(
+                    "Not backed up: project {} no longer uses database '{}' on this server",
+                    row.project_id, row.database_name
+                )));
+            }
+            Err(DatabaseBackupError::Unsupported { reason, .. }) => {
+                return Ok(Some(format!("Not backed up: {reason}")));
+            }
+            Err(failure) => return Err(failure),
+        };
         if row.trigger != TRIGGER_SCHEDULED {
             return Ok(None);
         }
@@ -457,9 +476,10 @@ impl DatabaseBackupService {
                 "Not backed up: its schedule was deleted before the backup started".to_string(),
             ));
         };
-        let sharing = self.projects_sharing_backup(row).await?;
-        let unauthorized =
-            scheduler::unauthorized_sharers(&sharing, &schedule.authorized_project_ids);
+        let unauthorized = scheduler::unauthorized_sharers(
+            &target.shared_with_project_ids,
+            &schedule.authorized_project_ids,
+        );
         Ok((!unauthorized.is_empty())
             .then(|| scheduler::unauthorized_reason(&row.database_name, &unauthorized)))
     }
@@ -602,9 +622,24 @@ impl DatabaseBackupService {
             _ => None,
         };
         if let Some((s3_source_id, key)) = object {
-            if let Err(failure) = self.delete_object(s3_source_id, key).await {
-                self.release_deletion_claim(&claimed, claim).await;
-                return Err(failure);
+            match self.delete_object(s3_source_id, key).await {
+                Ok(()) => {}
+                Err(ObjectDeleteFailure::NotSent(failure)) => {
+                    self.release_deletion_claim(&claimed, claim).await;
+                    return Err(failure);
+                }
+                Err(ObjectDeleteFailure::MaybeSent(failure)) => {
+                    // The object may be gone already: keep the dump
+                    // `deleting` so it is never offered again, and let a
+                    // later delete (retention, once the lease lapses) finish.
+                    warn!(
+                        backup_id = claimed.id,
+                        error = %failure,
+                        "a database dump's delete may or may not have reached storage; it stays \
+                         'deleting' and is retried once its claim lapses"
+                    );
+                    return Err(failure);
+                }
             }
         }
         let deleted = database_backups::Entity::delete_many()
@@ -716,32 +751,43 @@ impl DatabaseBackupService {
 
     /// Delete the dump's object, bounded well inside the claim's lease so a
     /// claim is never taken over while its owner may still delete.
-    async fn delete_object(&self, s3_source_id: i32, key: &str) -> Result<()> {
-        let delete = async {
-            let (source, client) = self.storage(s3_source_id, "delete the dump").await?;
-            client
-                .delete_object()
-                .bucket(&source.bucket_name)
-                .key(key)
-                .send()
-                .await
-                .map_err(|error| DatabaseBackupError::Storage {
-                    s3_source_id,
-                    operation: "delete the dump",
-                    reason: aws_sdk_s3::error::DisplayErrorContext(&error).to_string(),
-                })?;
-            Ok(())
-        };
-        tokio::time::timeout(DELETE_OBJECT_TIMEOUT, delete)
+    async fn delete_object(
+        &self,
+        s3_source_id: i32,
+        key: &str,
+    ) -> std::result::Result<(), ObjectDeleteFailure> {
+        let (source, client) = self
+            .storage(s3_source_id, "delete the dump")
             .await
-            .map_err(|_| DatabaseBackupError::Storage {
-                s3_source_id,
-                operation: "delete the dump",
-                reason: format!(
-                    "no answer within {} seconds",
-                    DELETE_OBJECT_TIMEOUT.as_secs()
-                ),
-            })?
+            .map_err(ObjectDeleteFailure::NotSent)?;
+        let storage_error = |reason: String| DatabaseBackupError::Storage {
+            s3_source_id,
+            operation: "delete the dump",
+            reason,
+        };
+        let sent = client
+            .delete_object()
+            .bucket(&source.bucket_name)
+            .key(key)
+            .send();
+        match tokio::time::timeout(DELETE_OBJECT_TIMEOUT, sent).await {
+            Ok(Ok(_)) => Ok(()),
+            // Storage answered with an error, or the request was never
+            // built: the object is still there.
+            Ok(Err(
+                error @ (aws_sdk_s3::error::SdkError::ServiceError(_)
+                | aws_sdk_s3::error::SdkError::ConstructionFailure(_)),
+            )) => Err(ObjectDeleteFailure::NotSent(storage_error(
+                aws_sdk_s3::error::DisplayErrorContext(&error).to_string(),
+            ))),
+            Ok(Err(error)) => Err(ObjectDeleteFailure::MaybeSent(storage_error(
+                aws_sdk_s3::error::DisplayErrorContext(&error).to_string(),
+            ))),
+            Err(_) => Err(ObjectDeleteFailure::MaybeSent(storage_error(format!(
+                "no answer within {} seconds",
+                DELETE_OBJECT_TIMEOUT.as_secs()
+            )))),
+        }
     }
 
     /// The other projects whose links resolve, now, to the database `backup`
@@ -1465,6 +1511,17 @@ pub(crate) fn databases_of_project(
         }
     }
     databases
+}
+
+/// Why a dump's object delete failed, by whether storage may have deleted
+/// it anyway.
+enum ObjectDeleteFailure {
+    /// The object is certainly still there: the storage could not be
+    /// reached or configured, or it answered with an error.
+    NotSent(DatabaseBackupError),
+    /// The request may have reached storage (a timeout, a dropped
+    /// connection): the object may be gone.
+    MaybeSent(DatabaseBackupError),
 }
 
 /// Attempts [`persist_with_retry`] makes, waiting 1, 2, 4 and 8 seconds

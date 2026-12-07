@@ -1478,6 +1478,134 @@ mod with_database {
             .contains("now also used by projects"));
     }
 
+    async fn pending_manual_dump(
+        service: &DatabaseBackupService,
+        database: &str,
+        status: &str,
+    ) -> database_backups::Model {
+        database_backups::ActiveModel {
+            project_id: Set(1),
+            service_id: Set(10),
+            database_name: Set(database.to_string()),
+            engine: Set("postgres".to_string()),
+            format: Set("pg_custom".to_string()),
+            status: Set(status.to_string()),
+            trigger: Set(TRIGGER_MANUAL.to_string()),
+            s3_source_id: Set(Some(3)),
+            created_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(service.db.as_ref())
+        .await
+        .expect("queue a dump")
+    }
+
+    /// A queued dump whose project stopped using the database while it
+    /// waited is refused, and the refusal is recorded even when the first
+    /// write of it fails (a row left `pending` would hold the database).
+    #[tokio::test]
+    async fn a_queued_dump_of_a_database_its_project_dropped_is_refused_and_recorded() {
+        let Some((_db, service)) = shared_server().await else {
+            return;
+        };
+        let queued = pending_manual_dump(&service, "shop", STATUS_PENDING).await;
+        service
+            .db
+            .execute_unprepared(
+                "DELETE FROM project_services WHERE project_id = 1; \
+                 CREATE SEQUENCE refuse_first_backup_update; \
+                 CREATE FUNCTION refuse_first_backup_update() RETURNS trigger AS $$ \
+                 BEGIN IF nextval('refuse_first_backup_update') = 1 THEN \
+                 RAISE EXCEPTION 'connection reset (test)'; END IF; RETURN NEW; END; \
+                 $$ LANGUAGE plpgsql; \
+                 CREATE TRIGGER refuse_first_backup_update BEFORE UPDATE ON database_backups \
+                 FOR EACH ROW EXECUTE FUNCTION refuse_first_backup_update();",
+            )
+            .await
+            .expect("drop the link and fail the first write");
+
+        service.run_backup(queued.id).await;
+
+        let row = reload(&service, &queued).await;
+        assert_eq!(row.status, STATUS_FAILED, "recorded on the second try");
+        let message = row.error_message.unwrap_or_default();
+        assert!(
+            message.contains("no longer uses database 'shop'"),
+            "{message}"
+        );
+        assert!(row.started_at.is_none(), "the dump never started");
+    }
+
+    /// The outcome write of one dump never touches another running dump.
+    #[tokio::test]
+    async fn a_finished_dump_writes_only_its_own_row() {
+        let Some((_db, service)) = shared_server().await else {
+            return;
+        };
+        let other = pending_manual_dump(&service, "blog", STATUS_RUNNING).await;
+        let queued = pending_manual_dump(&service, "shop", STATUS_PENDING).await;
+
+        // Docker is disabled here, so the dump fails; its outcome is written.
+        service.run_backup(queued.id).await;
+
+        let finished = reload(&service, &queued).await;
+        assert_eq!(finished.status, STATUS_FAILED);
+        assert!(finished.finished_at.is_some());
+        let untouched = reload(&service, &other).await;
+        assert_eq!(untouched.status, STATUS_RUNNING);
+        assert_eq!(untouched.finished_at, None);
+        assert_eq!(untouched.error_message, None);
+    }
+
+    /// A delete whose request may have reached storage keeps the dump
+    /// `deleting`: the object may be gone, so it is never offered again.
+    #[tokio::test]
+    async fn a_delete_that_may_have_reached_storage_keeps_the_dump_deleting() {
+        let Some((_db, service)) = shared_server().await else {
+            return;
+        };
+        let encrypt = |value: &str| {
+            service
+                .encryption
+                .encrypt_string(value)
+                .expect("encrypt credential")
+        };
+        s3_sources::ActiveModel {
+            id: Set(5),
+            name: Set("unanswering".to_string()),
+            bucket_name: Set("dumps".to_string()),
+            region: Set("us-east-1".to_string()),
+            endpoint: Set(Some("http://127.0.0.1:1".to_string())),
+            bucket_path: Set(String::new()),
+            access_key_id: Set(encrypt("key")),
+            secret_key: Set(encrypt("secret")),
+            force_path_style: Set(Some(true)),
+            is_default: Set(false),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(service.db.as_ref())
+        .await
+        .expect("insert a source nothing answers on");
+        let backup = insert_backup(&service, None).await;
+        let mut moved = backup.clone().into_active_model();
+        moved.s3_source_id = Set(Some(5));
+        let backup = moved.update(service.db.as_ref()).await.expect("move");
+
+        service
+            .delete_backup(1, backup.id)
+            .await
+            .expect_err("nothing answers");
+
+        let row = reload(&service, &backup).await;
+        assert_eq!(row.status, STATUS_DELETING);
+        assert!(
+            row.deletion_claimed_at.is_some(),
+            "retried once the claim lapses"
+        );
+    }
+
     #[tokio::test]
     async fn a_dump_another_caller_is_deleting_is_refused() {
         let Some((_db, service)) = shared_server().await else {

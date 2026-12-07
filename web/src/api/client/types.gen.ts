@@ -11840,9 +11840,11 @@ export type DatabaseBackupResponse = {
     /**
      * `pending`, `running`, `completed`, `failed`, or `deleting` while its
      * stored dump is being deleted. A `deleting` dump is never restored or
-     * downloaded. If its delete was interrupted, deleting it again (409 while
-     * the first delete may still be running, for up to an hour) or retention
-     * finishes it once that hour has passed.
+     * downloaded. A delete that did not finish (interrupted, or storage did
+     * not answer) is retried by retention, or by deleting the dump again,
+     * once an hour has passed since it started; until then deleting it
+     * again returns 409. It stays `deleting` while its storage cannot be
+     * reached.
      */
     status: string;
     /**

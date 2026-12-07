@@ -716,29 +716,6 @@ impl BackupService {
             )));
         }
 
-        // A per-database dump records its key, not its bucket: moving the
-        // source to another bucket would send its download, restore and
-        // delete to a bucket that does not hold it, and a delete there
-        // "succeeds" while the dump stays behind untracked.
-        if request
-            .bucket_name
-            .as_deref()
-            .is_some_and(|bucket| bucket != current.bucket_name)
-        {
-            let database_backup_count = temps_entities::database_backups::Entity::find()
-                .filter(temps_entities::database_backups::Column::S3SourceId.eq(id))
-                .count(self.db.as_ref())
-                .await?;
-            if database_backup_count > 0 {
-                return Err(BackupError::Validation(format!(
-                    "Cannot move S3 source '{}' to another bucket: it holds {} per-database \
-                     backup(s) in bucket '{}'; delete them from their projects first, or add \
-                     the new bucket as a new source",
-                    current.name, database_backup_count, current.bucket_name
-                )));
-            }
-        }
-
         // Responses mask stored credentials as `***`, and an edit form sends
         // that value back for a field the operator did not retype. It means
         // "unchanged": storing it would replace a working credential.
@@ -804,6 +781,40 @@ impl BackupService {
                 },
             )
         };
+        // Where the objects are, as opposed to how this instance signs in.
+        let endpoint_changed = endpoint_change.as_ref().is_some_and(|endpoint| {
+            endpoint
+                .as_deref()
+                .filter(|endpoint| !endpoint.trim().is_empty())
+                .map(temps_core::s3_endpoint::endpoint_url)
+                != current.endpoint_url()
+        });
+        let store_changed = differs(&request.bucket_name, &current.bucket_name)
+            || differs(&request.region, &current.region)
+            || endpoint_changed
+            || request
+                .force_path_style
+                .is_some_and(|path_style| current.force_path_style != Some(path_style));
+        // A per-database dump records its key, not its store: moving the
+        // source elsewhere would send the dump's download, restore and
+        // delete to a store that does not hold it, and a delete there
+        // "succeeds" while the dump stays behind untracked. Credential
+        // rotations stay allowed.
+        if store_changed {
+            let database_backup_count = temps_entities::database_backups::Entity::find()
+                .filter(temps_entities::database_backups::Column::S3SourceId.eq(id))
+                .count(self.db.as_ref())
+                .await?;
+            if database_backup_count > 0 {
+                return Err(BackupError::Validation(format!(
+                    "Cannot point S3 source '{}' at another bucket, endpoint, region or \
+                     addressing style: it holds {} per-database backup(s) in bucket '{}'; \
+                     delete them from their projects first, or add the new destination as a \
+                     new source",
+                    current.name, database_backup_count, current.bucket_name
+                )));
+            }
+        }
         let connection_changed = differs(&request.bucket_name, &current.bucket_name)
             || credential_changed(
                 request.access_key_id.as_ref().map(SecretString::expose),

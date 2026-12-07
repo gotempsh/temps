@@ -120,8 +120,43 @@ impl DatabaseBackupService {
         }
     }
 
-    /// Run [`Self::tick`] every minute until `cancel` fires.
+    /// Every minute until `cancel` fires, start the due schedules' dumps
+    /// and, in a loop of its own, delete expired dumps. Retention waits on
+    /// storage (up to [`super::DELETE_OBJECT_TIMEOUT`] per dump), so it never
+    /// holds up the schedule scan, and a slow delete cannot make a schedule
+    /// miss its run.
     pub async fn run_scheduler(&self, cancel: CancellationToken) {
+        tokio::join!(
+            self.every_minute(&cancel, "start due schedules", |service| async move {
+                let report = service.start_due_schedules().await?;
+                if report != TickReport::default() {
+                    info!(
+                        started = report.started,
+                        skipped = report.skipped,
+                        "per-database backup schedules started"
+                    );
+                }
+                Ok(())
+            }),
+            self.every_minute(&cancel, "delete expired dumps", |service| async move {
+                let deleted = service.delete_expired().await?;
+                if deleted > 0 {
+                    info!(deleted, "expired per-database backups deleted");
+                }
+                Ok(())
+            }),
+        );
+    }
+
+    async fn every_minute<'a, F, Fut>(
+        &'a self,
+        cancel: &CancellationToken,
+        what: &'static str,
+        step: F,
+    ) where
+        F: Fn(&'a Self) -> Fut,
+        Fut: std::future::Future<Output = Result<()>> + 'a,
+    {
         let mut interval = tokio::time::interval(TICK_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -129,19 +164,8 @@ impl DatabaseBackupService {
                 _ = cancel.cancelled() => return,
                 _ = interval.tick() => {}
             }
-            match self.tick().await {
-                Ok(report) if report != TickReport::default() => {
-                    info!(
-                        started = report.started,
-                        skipped = report.skipped,
-                        expired_deleted = report.expired_deleted,
-                        "per-database backup scheduler tick"
-                    );
-                }
-                Ok(_) => {}
-                Err(failure) => {
-                    error!(error = %failure, "per-database backup scheduler tick failed");
-                }
+            if let Err(failure) = step(self).await {
+                error!(error = %failure, step = what, "per-database backup scheduler step failed");
             }
         }
     }
