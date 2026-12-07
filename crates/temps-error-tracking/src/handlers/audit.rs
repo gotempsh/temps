@@ -484,6 +484,17 @@ pub struct SourceMapDeletedAudit {
 }
 impl_user_audit_operation!(SourceMapDeletedAudit, "SOURCE_MAP_DELETED");
 
+/// Audit event for deleting a stored ProGuard mapping.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProguardMappingDeletedAudit {
+    pub context: AuditContext,
+    pub project_id: i32,
+    pub mapping_id: i64,
+    /// The build's ProGuard UUID.
+    pub uuid: String,
+}
+impl_user_audit_operation!(ProguardMappingDeletedAudit, "PROGUARD_MAPPING_DELETED");
+
 // ===== DSN credential lifecycle =====
 
 /// Audit event for minting a new DSN (an ingest credential).

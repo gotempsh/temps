@@ -760,6 +760,14 @@ impl TempsPlugin for ErrorTrackingPlugin {
         });
         let source_map_routes = crate::handlers::source_map_handlers::configure_source_map_routes()
             .with_state(source_map_state);
+        let proguard_mapping_routes = crate::handlers::proguard_mapping_handler::routes()
+            .with_state(Arc::new(
+                crate::handlers::proguard_mapping_handler::ProguardMappingState {
+                    source_map_service: source_map_service.clone(),
+                    audit_service: audit_service.clone(),
+                    project_access_checker: project_access_checker.clone(),
+                },
+            ));
 
         let ingest_status_routes = crate::handlers::ingest_status_handler::routes().with_state(
             Arc::new(crate::handlers::ingest_status_handler::IngestStatusState {
@@ -788,7 +796,8 @@ impl TempsPlugin for ErrorTrackingPlugin {
             .merge(ingest_status_routes)
             .merge(alert_rules_routes)
             .merge(dsn_routes)
-            .merge(source_map_routes);
+            .merge(source_map_routes)
+            .merge(proguard_mapping_routes);
 
         Some(PluginRoutes::new(routes))
     }
@@ -906,6 +915,9 @@ impl TempsPlugin for ErrorTrackingPlugin {
         );
         schema.merge(
             <crate::handlers::ingest_status_handler::IngestStatusApiDoc as OpenApiTrait>::openapi(),
+        );
+        schema.merge(
+            <crate::handlers::proguard_mapping_handler::ProguardMappingApiDoc as OpenApiTrait>::openapi(),
         );
 
         // Merge alert rules routes schema

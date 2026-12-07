@@ -16,6 +16,9 @@
 //! worker loads mappings at a time.
 
 pub mod mapping;
+mod stored;
+
+pub use stored::{ProguardMappingError, StoredMapping, StoredMappingPage};
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -41,8 +44,9 @@ const MAX_IMAGES: usize = 8;
 const MAX_FRAMES: usize = 2000;
 /// How long an event waits for the loader before it is stored as it came.
 const LOAD_WAIT: Duration = Duration::from_secs(10);
-/// The console page, relative to the project, that explains the upload.
-pub const SETUP_PATH: &str = "errors/setup";
+/// The console page, relative to the project, that lists mappings and
+/// explains the upload.
+pub const SETUP_PATH: &str = "errors/source-maps";
 
 static PROGUARD_WORKERS: Semaphore = Semaphore::const_new(1);
 
@@ -604,7 +608,7 @@ fn missing_note(missing: &[uuid::Uuid]) -> Value {
     let detail = format!(
         "No ProGuard mapping with UUID {} was uploaded for this project. Upload the build's \
          mapping.txt with `sentry-cli upload-proguard` or the Android Gradle plugin, using a \
-         project deployment token; see the project's error tracking setup page.",
+         project deployment token.",
         missing
             .iter()
             .map(uuid::Uuid::to_string)
