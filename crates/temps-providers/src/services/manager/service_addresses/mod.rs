@@ -126,6 +126,35 @@ pub(super) fn keep_later_observed_address(
     Some(stored_order)
 }
 
+/// Keep in `proposed` the overlay address and order `stored` records when
+/// `proposed` carries a new address outside the overlay subnet of node
+/// `node_id` (a create answered while the subnet was reallocated): every
+/// stored address of a worker service is inside it. Returns the address
+/// refused. Read under the service's row lock, with the node's row shared.
+pub(super) async fn keep_address_inside_node_subnet<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    node_id: i32,
+    stored: &HashMap<String, serde_json::Value>,
+    proposed: &mut HashMap<String, serde_json::Value>,
+) -> Result<Option<String>, sea_orm::DbErr> {
+    let Some(ip) = stored_compute_ip(proposed) else {
+        return Ok(None);
+    };
+    if stored_compute_ip(stored).as_deref() == Some(ip.as_str()) {
+        return Ok(None);
+    }
+    let subnet = node_compute_cidr(conn, node_id).await?;
+    if admitted(subnet.as_deref(), &ip) {
+        return Ok(None);
+    }
+    match stored.get(COMPUTE_IP) {
+        Some(stored_ip) => proposed.insert(COMPUTE_IP.to_string(), stored_ip.clone()),
+        None => proposed.remove(COMPUTE_IP),
+    };
+    record_observation(proposed, stored_observation(stored).as_ref());
+    Ok(Some(ip))
+}
+
 /// [`ObservationOrder`] for a log line.
 pub(super) fn describe(order: &ObservationOrder) -> String {
     match order {

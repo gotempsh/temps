@@ -552,6 +552,25 @@ impl ExternalServiceManager {
                     );
                 }
                 let mut changed = kept.is_some();
+                if let Some(node_id) = current.node_id {
+                    let refused = super::service_addresses::keep_address_inside_node_subnet(
+                        txn,
+                        node_id,
+                        &stored,
+                        &mut parameters,
+                    )
+                    .await?;
+                    if let Some(refused) = refused {
+                        tracing::warn!(
+                            service_id,
+                            node_id,
+                            address = %refused,
+                            "refused to store an overlay address outside the node's overlay \
+                             subnet; the stored address is kept"
+                        );
+                        changed = true;
+                    }
+                }
                 if let Some(auth) = auth {
                     auth.insert_into(&mut parameters);
                     if cluster_auth_version(&stored) >= CLUSTER_INFRA_AUTH_VERSION {
@@ -736,15 +755,29 @@ mod tests {
         stored: serde_json::Value,
         proposed: serde_json::Value,
     ) -> HashMap<String, serde_json::Value> {
-        let row = encrypted_service_model(9, stored);
+        save_over_on(None, stored, proposed).await
+    }
+
+    /// [`save_over`] for a service on `node` (a worker), whose overlay
+    /// subnet is read while the configuration is saved.
+    async fn save_over_on(
+        node: Option<temps_entities::nodes::Model>,
+        stored: serde_json::Value,
+        proposed: serde_json::Value,
+    ) -> HashMap<String, serde_json::Value> {
+        let mut row = encrypted_service_model(9, stored);
+        row.node_id = node.as_ref().map(|node| node.id);
+        let mut mock = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_exec_results([sea_orm::MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 0,
+            }])
+            .append_query_results([vec![row.clone()]]);
+        if let Some(node) = node {
+            mock = mock.append_query_results([vec![node]]);
+        }
         let db = Arc::new(
-            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
-                .append_exec_results([sea_orm::MockExecResult {
-                    last_insert_id: 0,
-                    rows_affected: 0,
-                }])
-                .append_query_results([vec![row.clone()]])
-                .append_query_results([vec![row.clone()]])
+            mock.append_query_results([vec![row.clone()]])
                 .into_connection(),
         );
         let manager = mock_service_manager_with_db(db.clone());
@@ -812,6 +845,33 @@ mod tests {
         .await;
         assert_eq!(written["compute_ip"], "10.0.4.251");
         assert_eq!(written["compute_ip_observed"], "test-agent-boot/3");
+    }
+
+    /// A worker's overlay address outside its node's current subnet (a
+    /// create answered while the subnet was reallocated) is not stored: the
+    /// stored address and its order are kept, the rest is saved.
+    #[tokio::test]
+    async fn a_save_never_stores_an_overlay_address_outside_the_nodes_subnet() {
+        let node = temps_entities::nodes::Model {
+            compute_cidr: Some("10.0.4.0/24".to_string()),
+            ..nodes_test_model(4)
+        };
+        let written = save_over_on(
+            Some(node),
+            serde_json::json!({
+                "compute_ip": "10.0.4.251",
+                "compute_ip_observed": "test-agent-boot/3",
+            }),
+            serde_json::json!({
+                "compute_ip": "10.0.9.5",
+                "compute_ip_observed": "test-agent-boot/4",
+                "port": "5433",
+            }),
+        )
+        .await;
+        assert_eq!(written["compute_ip"], "10.0.4.251");
+        assert_eq!(written["compute_ip_observed"], "test-agent-boot/3");
+        assert_eq!(written["port"], "5433", "the rest is saved");
     }
 
     /// A newer observation (a create answered after what is stored) is
