@@ -35,7 +35,12 @@ import { experimentStatus } from '@/components/insights/verdict'
 import { settingsSectionHref } from '@/lib/project-settings-sections'
 import { ExperimentActions, RetryStopButton } from './ExperimentActions'
 import { ExperimentResults } from './ExperimentResults'
-import { endFact, exposureFact, stopLine } from './experiment-data'
+import {
+  endFact,
+  experimentRefetchMs,
+  exposureFact,
+  stopLine,
+} from './experiment-data'
 
 function ReplacedRules({
   project,
@@ -278,8 +283,7 @@ export function ExperimentDetail({ project }: { project: ProjectResponse }) {
   const experiment = useQuery({
     ...getExperimentOptions({ path }),
     enabled: valid,
-    refetchInterval: (query) =>
-      query.state.data?.status === 'stopping' ? 5_000 : false,
+    refetchInterval: (query) => experimentRefetchMs(query.state.data?.status),
   })
   const status = experiment.data?.status
   const results = useQuery({

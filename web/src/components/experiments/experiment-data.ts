@@ -97,3 +97,16 @@ export function experimentHref(
 ): string {
   return `/projects/${projectSlug}/analytics/experiments/${id}`
 }
+
+/**
+ * How often the experiment page re-reads the experiment: a stop in progress
+ * every 5 s, a running one every minute (the safety check, its planned end
+ * or another user can end it), anything else never.
+ */
+export function experimentRefetchMs(
+  status: ExperimentResponse['status'] | undefined
+): number | false {
+  if (status === 'stopping') return 5_000
+  if (status === 'running') return 60_000
+  return false
+}

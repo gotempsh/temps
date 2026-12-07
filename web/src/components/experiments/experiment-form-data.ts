@@ -122,10 +122,13 @@ export function toCreateRequest(
   }
 }
 
-/** The update request for a draft; the flag cannot change. */
+/**
+ * The update request for a draft; the flag cannot change. A cleared
+ * hypothesis is sent as `""`, which clears it: `null` would keep the old one.
+ */
 export function toUpdateRequest(
   values: ExperimentFormValues
 ): UpdateExperimentRequest {
   const { flag_key: _flag, ...rest } = toCreateRequest(values)
-  return rest
+  return { ...rest, hypothesis: values.hypothesis }
 }

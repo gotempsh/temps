@@ -10,7 +10,12 @@ import {
   toUpdateRequest,
 } from './experiment-form-data'
 import { experiment, flag } from './fixtures.test-data'
-import { endFact, exposureFact, stopLine } from './experiment-data'
+import {
+  endFact,
+  experimentRefetchMs,
+  exposureFact,
+  stopLine,
+} from './experiment-data'
 import { lastReplacing, runningByFlag } from './flag-experiments'
 
 describe('the experiment form', () => {
@@ -53,6 +58,14 @@ describe('the experiment form', () => {
       planned_days: 14,
     })
     expect('flag_key' in toUpdateRequest(parsed)).toBe(false)
+  })
+
+  test('clearing the hypothesis of a draft clears it', () => {
+    const parsed = experimentSchema.parse({
+      ...experimentDefaults(experiment({ hypothesis: 'Bigger wins' })),
+      hypothesis: '',
+    })
+    expect(toUpdateRequest(parsed).hypothesis).toBe('')
   })
 
   test('the form refuses a missing metric, one variant and a stray control', () => {
@@ -141,4 +154,11 @@ describe('experiment facts', () => {
     )
     expect(replaced?.id).toBe(2)
   })
+})
+
+test('a running experiment is re-read every minute, a stop every 5 s', () => {
+  expect(experimentRefetchMs('running')).toBe(60_000)
+  expect(experimentRefetchMs('stopping')).toBe(5_000)
+  expect(experimentRefetchMs('stopped')).toBe(false)
+  expect(experimentRefetchMs(undefined)).toBe(false)
 })
