@@ -194,7 +194,9 @@ export type EventLookup =
 export function parseEventLookup(eventId: string, groupId?: string): EventLookup {
   const trimmed = eventId.trim()
   const hex = trimmed.replace(/-/g, '')
-  if (/^[0-9a-fA-F]{32}$/.test(hex) && !/^\d+$/.test(trimmed)) {
+  // Checked first: an SDK ID can be all decimal digits, and no stored ID is
+  // 32 digits long.
+  if (/^[0-9a-fA-F]{32}$/.test(hex)) {
     return { kind: 'sdk', sdkEventId: hex.toLowerCase() }
   }
   if (!/^\d+$/.test(trimmed)) {

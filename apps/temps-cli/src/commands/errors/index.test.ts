@@ -221,6 +221,12 @@ describe('parseEventLookup', () => {
     expect(() => parseEventLookup('42', 'x')).toThrow('--group-id is required')
   })
 
+  test('an SDK event ID made only of decimal digits is still an SDK ID', () => {
+    const digits = '12345678901234567890123456789012'
+    expect(parseEventLookup(digits)).toEqual({ kind: 'sdk', sdkEventId: digits })
+    expect(parseEventLookup(digits, '7')).toEqual({ kind: 'sdk', sdkEventId: digits })
+  })
+
   test('anything else is refused and says what is expected', () => {
     expect(() => parseEventLookup('abc', '1')).toThrow('32-hex-digit')
     expect(() => parseEventLookup('9f2c4a1b8e7d4c3b', '1')).toThrow('32-hex-digit')
