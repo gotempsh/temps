@@ -283,16 +283,19 @@ pub(crate) fn rechecked(
 /// under its own [`MARK_TIMEOUT`] (F-ha-18): a member dropped without the
 /// record would be put back to `running` when its node returns, so a
 /// record that fails or times out calls the drop off (retried on the next
-/// health check). The drop keeps its own deadline, worked out before the
-/// record, so a slow record never cancels a drop that went through. A drop
-/// that fails after its record leaves a mark on a member the monitor still
-/// lists; the health probe clears it once the monitor vouches for that
-/// member again (see `drop_marks_the_monitor_contradicts`).
+/// health check). The member is checked again only after its record, so a
+/// writer appearing meanwhile still calls the drop off; the record is then
+/// taken back with `unmark`. The drop keeps its own deadline, worked out
+/// before the record, so a slow record never cancels a drop that went
+/// through. A record left behind (a drop that failed, a take-back that did
+/// not finish) is on a member the monitor still lists; the health probe
+/// clears it once the monitor vouches for that member again (see
+/// `drop_marks_the_monitor_contradicts`).
 #[allow(
     clippy::too_many_arguments,
     reason = "the sweep's state, its bounds and the three steps it runs per member"
 )]
-pub(crate) async fn drop_each_rechecked<R, RF, M, MF, D, DF>(
+pub(crate) async fn drop_each_rechecked<R, RF, M, MF, U, UF, D, DF>(
     sweep: &mut LostMemberSweep,
     service_id: i32,
     selected: Vec<LostClusterMember>,
@@ -300,12 +303,15 @@ pub(crate) async fn drop_each_rechecked<R, RF, M, MF, D, DF>(
     budget: std::time::Duration,
     mut recheck: R,
     mut mark: M,
+    mut unmark: U,
     mut drop: D,
 ) where
     R: FnMut(LostClusterMember) -> RF,
     RF: std::future::Future<Output = Result<Option<LostClusterMember>, String>>,
     M: FnMut(LostClusterMember) -> MF,
     MF: std::future::Future<Output = Result<(), ExternalServiceError>>,
+    U: FnMut(LostClusterMember) -> UF,
+    UF: std::future::Future<Output = Result<(), ExternalServiceError>>,
     D: FnMut(LostClusterMember) -> DF,
     DF: std::future::Future<Output = Result<(), ExternalServiceError>>,
 {
@@ -316,35 +322,13 @@ pub(crate) async fn drop_each_rechecked<R, RF, M, MF, D, DF>(
         )
     };
     for lost in selected {
+        // The drop's own time, set before anything else runs for it, so
+        // neither the record nor the re-check can eat into it.
         let Some(attempt) = drop_attempt_within(deadline, tokio::time::Instant::now()) else {
             sweep.failed.push((lost, out_of_time()));
             continue;
         };
-        let checked = match tokio::time::timeout(attempt, recheck(lost.clone())).await {
-            Ok(checked) => checked,
-            Err(_) => Err(out_of_time()),
-        };
-        let lost = match checked {
-            Ok(Some(fresh)) => fresh,
-            Ok(None) => {
-                info!(
-                    service_id,
-                    member_id = lost.member_id,
-                    member = %lost.container_name,
-                    "A cluster member selected as lost recovered or changed before its drop; \
-                     leaving it registered"
-                );
-                continue;
-            }
-            Err(reason) => {
-                sweep.failed.push((lost, reason));
-                continue;
-            }
-        };
-        let Some(attempt) = drop_attempt_within(deadline, tokio::time::Instant::now()) else {
-            sweep.failed.push((lost, out_of_time()));
-            continue;
-        };
+        // 1. Record the drop first: a drop never runs unrecorded.
         let marked = match tokio::time::timeout(MARK_TIMEOUT, mark(lost.clone())).await {
             Ok(marked) => marked.map_err(|error| error.to_string()),
             Err(_) => Err(format!(
@@ -367,6 +351,33 @@ pub(crate) async fn drop_each_rechecked<R, RF, M, MF, D, DF>(
             ));
             continue;
         }
+        // 2. Check it again after the record, right before the drop: a
+        // writer that appeared, or the member's recovery, while the record
+        // was written calls the drop off, and the record is taken back.
+        let checked = match tokio::time::timeout(attempt, recheck(lost.clone())).await {
+            Ok(checked) => checked,
+            Err(_) => Err(out_of_time()),
+        };
+        let lost = match checked {
+            Ok(Some(fresh)) => fresh,
+            Ok(None) => {
+                info!(
+                    service_id,
+                    member_id = lost.member_id,
+                    member = %lost.container_name,
+                    "A cluster member selected as lost recovered or changed before its drop; \
+                     leaving it registered"
+                );
+                take_back(service_id, &lost, &mut unmark).await;
+                continue;
+            }
+            Err(reason) => {
+                take_back(service_id, &lost, &mut unmark).await;
+                sweep.failed.push((lost, reason));
+                continue;
+            }
+        };
+        // 3. The drop, on its own deadline.
         match bounded_drop(attempt, drop(lost.clone())).await {
             Ok(()) => {
                 warn!(
@@ -396,6 +407,34 @@ pub(crate) async fn drop_each_rechecked<R, RF, M, MF, D, DF>(
                 sweep.failed.push((lost, error));
             }
         }
+    }
+}
+
+/// Take back the drop record of `lost`, whose drop was called off after
+/// the record was written. Bounded by [`MARK_TIMEOUT`] and logged, never
+/// failed: a record left behind is cleared once the monitor vouches for
+/// the member again.
+async fn take_back<U, UF>(service_id: i32, lost: &LostClusterMember, unmark: &mut U)
+where
+    U: FnMut(LostClusterMember) -> UF,
+    UF: std::future::Future<Output = Result<(), ExternalServiceError>>,
+{
+    let outcome = match tokio::time::timeout(MARK_TIMEOUT, unmark(lost.clone())).await {
+        Ok(outcome) => outcome.map_err(|error| error.to_string()),
+        Err(_) => Err(format!(
+            "it did not finish within {}s",
+            MARK_TIMEOUT.as_secs()
+        )),
+    };
+    if let Err(reason) = outcome {
+        warn!(
+            service_id,
+            member_id = lost.member_id,
+            member = %lost.container_name,
+            error = %reason,
+            "Could not take back the drop record of a cluster member whose drop was called \
+             off; it is cleared once the monitor vouches for the member again"
+        );
     }
 }
 
@@ -573,6 +612,7 @@ impl ExternalServiceManager {
         service_id: i32,
         member_id: i32,
         member: &str,
+        node_id: i32,
     ) -> Result<(), ExternalServiceError> {
         let now = chrono::Utc::now();
         let recorded = service_members::Entity::update_many()
@@ -594,17 +634,51 @@ impl ExternalServiceManager {
                 service_members::Column::UpdatedAt,
                 sea_orm::sea_query::Expr::value(now),
             )
+            // The same registration the sweep selected: same row, cluster,
+            // node and name. A row removed meanwhile, or replaced under the
+            // same name, is not recorded, and its drop is called off.
             .filter(service_members::Column::Id.eq(member_id))
+            .filter(service_members::Column::ServiceId.eq(service_id))
+            .filter(service_members::Column::NodeId.eq(node_id))
+            .filter(service_members::Column::ContainerName.eq(member))
             .exec(self.db.as_ref())
             .await;
-        recorded
-            .map(|_| ())
-            .map_err(|source| ExternalServiceError::MonitorDropNotRecorded {
+        let recorded = recorded.map_err(|source| ExternalServiceError::MonitorDropNotRecorded {
+            service_id,
+            member_id,
+            member: member.to_string(),
+            source,
+        })?;
+        // No row: the member was removed meanwhile, and its name may already
+        // be reused by a replacement; the drop is called off.
+        if recorded.rows_affected == 0 {
+            return Err(ExternalServiceError::ClusterMemberNotFound {
                 service_id,
                 member_id,
-                member: member.to_string(),
-                source,
-            })
+            });
+        }
+        Ok(())
+    }
+
+    /// Take back the drop record of member `member_id`, written by
+    /// [`Self::record_monitor_drop`] for a drop that was then called off
+    /// (see [`drop_each_rechecked`]). The member is still registered with
+    /// the monitor: only members it lists are selected for a drop.
+    pub(crate) async fn take_back_monitor_drop(
+        &self,
+        service_id: i32,
+        member_id: i32,
+    ) -> Result<(), ExternalServiceError> {
+        service_members::Entity::update_many()
+            .col_expr(
+                service_members::Column::MonitorDroppedAt,
+                sea_orm::sea_query::Expr::value(Option::<chrono::DateTime<chrono::Utc>>::None),
+            )
+            .filter(service_members::Column::Id.eq(member_id))
+            .filter(service_members::Column::ServiceId.eq(service_id))
+            .exec(self.db.as_ref())
+            .await?;
+        Ok(())
     }
 
     /// Drop from the monitor, with `--force`, every data member of running
@@ -668,7 +742,16 @@ impl ExternalServiceManager {
             budget,
             move |lost| async move { self.recheck_lost_member(service, lost).await },
             move |lost| async move {
-                self.record_monitor_drop(service_id, lost.member_id, &lost.container_name)
+                self.record_monitor_drop(
+                    service_id,
+                    lost.member_id,
+                    &lost.container_name,
+                    lost.node_id,
+                )
+                .await
+            },
+            move |lost| async move {
+                self.take_back_monitor_drop(service_id, lost.member_id)
                     .await
             },
             move |lost| async move {
@@ -912,6 +995,7 @@ mod tests {
                 }
             },
             |_| async { Ok(()) },
+            |_| async { Ok(()) },
             |lost: LostClusterMember| {
                 let (recovered, dropped_names) = (recovered.clone(), dropped_names.clone());
                 async move {
@@ -936,6 +1020,7 @@ mod tests {
             tokio::time::Instant::now() + std::time::Duration::from_secs(90),
             std::time::Duration::from_secs(90),
             |_| async { Err("the monitor could not be read again".to_string()) },
+            |_| async { Ok(()) },
             |_| async { Ok(()) },
             |_| async { Ok(()) },
         )
@@ -975,6 +1060,7 @@ mod tests {
                             Ok(())
                         }
                     },
+                    |_| async { Ok(()) },
                     move |_| {
                         let steps = drop_steps.clone();
                         async move {
@@ -1030,6 +1116,7 @@ mod tests {
                     source: sea_orm::DbErr::Custom("connection reset".to_string()),
                 })
             },
+            |_| async { Ok(()) },
             move |_| {
                 let ran = ran.clone();
                 async move {
@@ -1041,6 +1128,67 @@ mod tests {
         .await;
         assert!(sweep.dropped.is_empty() && sweep.failed.len() == 1);
         assert!(!*dropped.lock().unwrap(), "no drop without its record");
+    }
+
+    /// CodeRabbit on #2322: the member is checked again only after its drop
+    /// is recorded, so a writer that appears while the record is written
+    /// still calls the drop off, and the record is taken back.
+    #[tokio::test]
+    async fn a_writer_appearing_while_the_drop_is_recorded_calls_the_drop_off() {
+        use std::sync::{Arc, Mutex};
+        let steps: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+        let writer = Arc::new(Mutex::new(false));
+        let mut sweep = LostMemberSweep::default();
+        let (recheck_steps, mark_steps, unmark_steps, drop_steps) =
+            (steps.clone(), steps.clone(), steps.clone(), steps.clone());
+        let (recheck_writer, mark_writer) = (writer.clone(), writer.clone());
+        drop_each_rechecked(
+            &mut sweep,
+            31,
+            vec![lost(1)],
+            tokio::time::Instant::now() + std::time::Duration::from_secs(90),
+            std::time::Duration::from_secs(90),
+            move |lost| {
+                let (steps, writer) = (recheck_steps.clone(), recheck_writer.clone());
+                async move {
+                    steps.lock().unwrap().push("rechecked");
+                    // The recheck applies `members_to_drop`'s writer rule.
+                    Ok((!*writer.lock().unwrap()).then_some(lost))
+                }
+            },
+            move |_| {
+                let (steps, writer) = (mark_steps.clone(), mark_writer.clone());
+                async move {
+                    steps.lock().unwrap().push("marked");
+                    // The survivor becomes a healthy primary meanwhile.
+                    *writer.lock().unwrap() = true;
+                    Ok(())
+                }
+            },
+            move |_| {
+                let steps = unmark_steps.clone();
+                async move {
+                    steps.lock().unwrap().push("taken back");
+                    Ok(())
+                }
+            },
+            move |_| {
+                let steps = drop_steps.clone();
+                async move {
+                    steps.lock().unwrap().push("dropped");
+                    Ok(())
+                }
+            },
+        )
+        .await;
+        assert!(
+            sweep.dropped.is_empty() && sweep.failed.is_empty(),
+            "{sweep:?}"
+        );
+        assert_eq!(
+            *steps.lock().unwrap(),
+            vec!["marked", "rechecked", "taken back"]
+        );
     }
 
     /// CodeRabbit on #2306: a sweep never outlives its budget, and what it
@@ -1314,6 +1462,10 @@ mod tests {
                     rows_affected: 1,
                 }])
                 .append_exec_errors([sea_orm::DbErr::Custom("connection reset".to_string())])
+                .append_exec_results([MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 0,
+                }])
                 .into_connection(),
         );
         let Some(manager) = crate::services::test_support::mock_manager(db.clone()) else {
@@ -1321,10 +1473,12 @@ mod tests {
             return;
         };
         assert!(manager
-            .record_monitor_drop(31, 7, "postgres-ha-7")
+            .record_monitor_drop(31, 7, "postgres-ha-7", 11)
             .await
             .is_ok());
-        let failed = manager.record_monitor_drop(31, 8, "postgres-ha-8").await;
+        let failed = manager
+            .record_monitor_drop(31, 8, "postgres-ha-8", 11)
+            .await;
         match &failed {
             Err(ExternalServiceError::MonitorDropNotRecorded {
                 service_id: 31,
@@ -1337,6 +1491,21 @@ mod tests {
             }
             other => panic!("a typed error naming the member and its cause: {other:?}"),
         }
+        // CodeRabbit on #2322: no row (removed meanwhile, its name perhaps
+        // reused) is a record that failed, so the drop is called off.
+        let gone = manager
+            .record_monitor_drop(31, 9, "postgres-ha-9", 11)
+            .await;
+        assert!(
+            matches!(
+                gone,
+                Err(ExternalServiceError::ClusterMemberNotFound {
+                    service_id: 31,
+                    member_id: 9
+                })
+            ),
+            "{gone:?}"
+        );
         let message = failed.err().map(|e| e.to_string()).unwrap_or_default();
         assert!(
             message.contains("member 8 ('postgres-ha-8') of cluster service 31")
@@ -1347,7 +1516,7 @@ mod tests {
         let log = std::sync::Arc::try_unwrap(db)
             .expect("manager released the database")
             .into_transaction_log();
-        assert_eq!(log.len(), 2, "{log:?}");
+        assert_eq!(log.len(), 3, "{log:?}");
         let first = log[0].statements()[0].to_string();
         assert!(
             first.starts_with("UPDATE \"service_members\" SET \"monitor_dropped_at\"")

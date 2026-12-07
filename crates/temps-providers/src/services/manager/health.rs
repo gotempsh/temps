@@ -132,11 +132,25 @@ fn monitor_silent(member: &ServiceMemberInfo, rows: &[MonitorRow<'_>]) -> bool {
 }
 
 /// How long after a member's drop was recorded the monitor's word that it
-/// serves overrides the record: past any drop still running
-/// ([`MONITOR_DROP_TIMEOUT`](super::lost_members::MONITOR_DROP_TIMEOUT) and
-/// the forced drop's own kill), so the member it vouches for was never
-/// dropped.
-pub(crate) const DROP_MARK_SETTLED_SECS: i64 = 120;
+/// serves overrides the record: past any drop still running, so the member
+/// it vouches for was never dropped. The sweep stops waiting for a drop
+/// after [`MONITOR_DROP_TIMEOUT`](super::lost_members::MONITOR_DROP_TIMEOUT),
+/// but the command itself may still run: on a remote monitor the agent can
+/// start it as late as its 300s request timeout, and inside the container
+/// it is killed [`FORCED_DROP_RUN_SECS`] + [`FORCED_DROP_KILL_AFTER_SECS`]
+/// after it starts. Ten minutes is well past both (CodeRabbit on #2322).
+///
+/// [`FORCED_DROP_RUN_SECS`]: temps_providers_postgres::cluster_membership::FORCED_DROP_RUN_SECS
+/// [`FORCED_DROP_KILL_AFTER_SECS`]: temps_providers_postgres::cluster_membership::FORCED_DROP_KILL_AFTER_SECS
+pub(crate) const DROP_MARK_SETTLED_SECS: i64 = 10 * 60;
+
+/// The longest a forced drop can still change the monitor after the sweep
+/// sent it: the remote agent's request timeout plus the drop's run and kill
+/// bounds inside the monitor's container.
+const LONGEST_DROP_SECS: u64 = 300
+    + temps_providers_postgres::cluster_membership::FORCED_DROP_RUN_SECS
+    + temps_providers_postgres::cluster_membership::FORCED_DROP_KILL_AFTER_SECS;
+const _: () = assert!(LONGEST_DROP_SECS < DROP_MARK_SETTLED_SECS as u64);
 
 /// Data members whose drop record the monitor contradicts: recorded more
 /// than [`DROP_MARK_SETTLED_SECS`] before `now`, yet the monitor `rows`
@@ -1333,13 +1347,13 @@ mod tests {
             seconds_since_report: 2,
         }];
         let mut member = service_member_info(2, "app-ha-1", "replica", "unreachable");
-        member.monitor_dropped_at = Some(now - chrono::Duration::minutes(5));
+        member.monitor_dropped_at = Some(now - chrono::Duration::minutes(11));
         assert_eq!(
             super::drop_marks_the_monitor_contradicts(std::slice::from_ref(&member), &serving, now),
             vec![2]
         );
         let mut recent = member.clone();
-        recent.monitor_dropped_at = Some(now - chrono::Duration::seconds(30));
+        recent.monitor_dropped_at = Some(now - chrono::Duration::minutes(6));
         assert!(super::drop_marks_the_monitor_contradicts(&[recent], &serving, now).is_empty());
         let silent = [super::MonitorRow {
             name: "app-ha-1",

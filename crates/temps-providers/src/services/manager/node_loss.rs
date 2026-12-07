@@ -1413,6 +1413,7 @@ mod tests {
             .insert(db.as_ref())
             .await
             .expect("insert member being removed");
+        let node_id = node.id;
         let mut back: nodes::ActiveModel = node.into();
         back.status = Set("active".to_string());
         back.failover_at = Set(None);
@@ -1440,16 +1441,37 @@ mod tests {
                 cluster.id,
                 restored_first.id,
                 &restored_first.container_name,
+                node_id,
             )
             .await
             .expect("record the drop");
         manager
-            .record_monitor_drop(cluster.id, removing.id, &removing.container_name)
+            .record_monitor_drop(cluster.id, removing.id, &removing.container_name, node_id)
             .await
             .expect("record the drop");
         let dropped = read(restored_first.id).await;
         assert_eq!(dropped.status, MEMBER_STATUS_UNREACHABLE);
         assert!(dropped.monitor_dropped_at.is_some());
+        // CodeRabbit on #2322: the record names the registration the sweep
+        // selected; on another node (a replacement under the same name), or
+        // for a row that is gone, it is refused and the drop called off.
+        assert!(matches!(
+            manager
+                .record_monitor_drop(
+                    cluster.id,
+                    restored_first.id,
+                    &restored_first.container_name,
+                    node_id + 1000,
+                )
+                .await,
+            Err(crate::services::ExternalServiceError::ClusterMemberNotFound { .. })
+        ));
+        assert!(matches!(
+            manager
+                .record_monitor_drop(cluster.id, restored_first.id + 1000, "orders-ha-9", node_id)
+                .await,
+            Err(crate::services::ExternalServiceError::ClusterMemberNotFound { .. })
+        ));
         let still_removing = read(removing.id).await;
         assert_eq!(
             still_removing.status,
