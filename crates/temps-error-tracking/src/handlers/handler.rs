@@ -296,6 +296,9 @@ pub struct ErrorEventResponse {
     pub source: Option<String>,
     /// Full error event data (contains raw Sentry event or custom error data)
     pub data: Option<serde_json::Value>,
+    /// The group's short ID (`SLUG-12`), on a single event; `null` in a
+    /// list of one group's events, and for a group an older binary inserted.
+    pub group_short_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -383,6 +386,7 @@ impl From<ErrorEventDomain> for ErrorEventResponse {
             created_at: event.created_at.to_rfc3339(),
             source: event.source,
             data: event.data,
+            group_short_id: None,
         }
     }
 }
@@ -1192,8 +1196,15 @@ pub async fn get_error_event(
         .error_tracking_service
         .get_error_event(event_id, group_id, project_id)
         .await?;
+    let group_short_id = state
+        .error_tracking_service
+        .group_short_id(project_id, group_id)
+        .await?;
 
-    Ok(Json(ErrorEventResponse::from(event)))
+    Ok(Json(ErrorEventResponse {
+        group_short_id,
+        ..ErrorEventResponse::from(event)
+    }))
 }
 
 /// Get error statistics for a project

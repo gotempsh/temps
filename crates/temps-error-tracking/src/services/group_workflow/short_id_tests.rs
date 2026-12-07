@@ -522,3 +522,71 @@ async fn a_short_id_search_ranks_its_group_first() {
     assert_eq!(groups[0].id, exact, "the group with that ID comes first");
     assert_eq!(groups[0].short_id, Some(short));
 }
+
+#[tokio::test]
+async fn activity_and_events_name_groups_by_short_id() {
+    let test_db = test_db!("short IDs in activity");
+    let db = test_db.connection_arc();
+    let project = create_project(db.as_ref()).await;
+    let slug = projects::Entity::find_by_id(project)
+        .one(db.as_ref())
+        .await
+        .expect("load project")
+        .expect("project")
+        .slug;
+    let kept = create_group(db.as_ref(), project, GroupSpec::default()).await;
+    let merged = create_group(db.as_ref(), project, GroupSpec::default()).await;
+    let merged_number = group(db.as_ref(), merged)
+        .await
+        .short_id_number
+        .expect("numbered");
+    let service = GroupWorkflowService::new(db.clone());
+    service
+        .record_activity(
+            project,
+            &[kept],
+            ActivityKind::Merged,
+            None,
+            ActivityDetails {
+                group_ids: vec![merged, i32::MAX],
+                fingerprints: Some(2),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("merge entry");
+
+    let page = service
+        .list_activity(project, kept, 1, 20)
+        .await
+        .expect("activity");
+    let details = &page.entries[0].details;
+    assert_eq!(
+        details.group_short_ids.get(&merged),
+        Some(&format_short_id(&slug, merged_number))
+    );
+    assert_eq!(
+        details.group_short_ids.len(),
+        1,
+        "a group that no longer exists has none"
+    );
+    let json = serde_json::to_value(details).expect("json");
+    assert_eq!(
+        json["group_short_ids"][merged.to_string()],
+        format_short_id(&slug, merged_number)
+    );
+
+    let tracking = crate::services::error_tracking_service::ErrorTrackingService::new(db.clone());
+    assert_eq!(
+        tracking
+            .group_short_id(project, merged)
+            .await
+            .expect("short id"),
+        Some(format_short_id(&slug, merged_number))
+    );
+    let other = create_project(db.as_ref()).await;
+    assert!(matches!(
+        tracking.group_short_id(other, merged).await,
+        Err(crate::services::types::ErrorTrackingError::GroupNotInProject { .. })
+    ));
+}

@@ -259,6 +259,8 @@ pub struct IssueSource {
     pub source_root: Option<String>,
     /// The group's page in the console, when the server knows its URL.
     pub console_url: Option<String>,
+    /// `SLUG-12`; `None` only for a group an older binary inserted.
+    pub short_id: Option<String>,
 }
 
 /// The body of an issue opened from a group: what failed, how often, where,
@@ -312,12 +314,18 @@ pub fn issue_body(source: &IssueSource) -> String {
             ));
         }
     }
+    let name = match source.short_id.as_deref() {
+        Some(short_id) => short_id.to_string(),
+        None => format!("Error group {}", source.group_id),
+    };
     match source.console_url.as_deref() {
-        Some(url) => body.push_str(&format!(
-            "\n[Error group {} in Temps]({url})\n",
-            source.group_id
-        )),
-        None => body.push_str(&format!("\nError group {} in Temps.\n", source.group_id)),
+        Some(url) => body.push_str(&format!("\n[{name} in Temps]({url})\n")),
+        None => body.push_str(&format!("\n{name} in Temps.\n")),
+    }
+    if let Some(short_id) = source.short_id.as_deref() {
+        body.push_str(&format!(
+            "\nA commit whose message says `Fixes {short_id}` resolves it in Temps when pushed.\n"
+        ));
     }
     body
 }
@@ -1298,7 +1306,8 @@ impl SourceControlService {
             .query_one(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
                 "SELECT g.title, g.error_type, g.message_template, g.total_count, g.first_seen, \
-                        g.last_seen, e.exception_value, e.data, p.error_source_root \
+                        g.last_seen, g.short_id_number, e.exception_value, e.data, \
+                        p.error_source_root, p.slug \
                  FROM error_groups g \
                  JOIN projects p ON p.id = g.project_id \
                  LEFT JOIN LATERAL (SELECT exception_value, data FROM error_events \
@@ -1315,7 +1324,11 @@ impl SourceControlService {
         let data: Option<serde_json::Value> = group.try_get("", "data")?;
         let message: Option<String> = group.try_get("", "exception_value")?;
         let template: Option<String> = group.try_get("", "message_template")?;
+        let short_id_number: Option<i32> = group.try_get("", "short_id_number")?;
+        let slug: String = group.try_get("", "slug")?;
         Ok(IssueSource {
+            short_id: short_id_number
+                .map(|number| super::group_workflow::short_id::format_short_id(&slug, number)),
             group_id,
             title: group.try_get("", "title")?,
             error_type: group.try_get("", "error_type")?,

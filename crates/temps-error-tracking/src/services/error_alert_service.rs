@@ -502,6 +502,20 @@ pub struct AlertNotification {
     pub last_seen: String,
     /// The rule also opens an issue for the group in the repository.
     pub open_issue: bool,
+    /// The group's number in its project; with the slug it is the short ID.
+    pub short_id_number: Option<i32>,
+}
+
+impl AlertNotification {
+    /// `SLUG-12`, once enrichment has set the project slug.
+    pub fn short_id(&self) -> Option<String> {
+        match (self.project_slug.as_deref(), self.short_id_number) {
+            (Some(slug), Some(number)) => Some(super::group_workflow::short_id::format_short_id(
+                slug, number,
+            )),
+            _ => None,
+        }
+    }
 }
 
 /// Service for evaluating error alert rules and firing notifications
@@ -871,6 +885,7 @@ impl ErrorAlertService {
                     first_seen: group.first_seen.to_rfc3339(),
                     last_seen: group.last_seen.to_rfc3339(),
                     open_issue: rule.open_issue,
+                    short_id_number: group.short_id_number,
                 });
             }
         }
@@ -1580,6 +1595,7 @@ impl ErrorAlertService {
             first_seen: group.first_seen.to_rfc3339(),
             last_seen: group.last_seen.to_rfc3339(),
             open_issue: rule.open_issue,
+            short_id_number: group.short_id_number,
         })
     }
 
@@ -1968,6 +1984,34 @@ mod tests {
 
     /// Retention removes old fires, but not the record that a new_issue
     /// rule fired for a group, which is what keeps it from firing again.
+    #[test]
+    fn a_notification_names_its_group_by_short_id_once_the_slug_is_known() {
+        let mut notification = AlertNotification {
+            rule_name: "Busy".into(),
+            trigger_type: "frequency".into(),
+            group_title: "TypeError".into(),
+            group_id: 4,
+            project_id: 1,
+            environment_id: None,
+            priority: "High".into(),
+            message: "Error count exceeded 10 events in 5 minutes.".into(),
+            project_name: None,
+            project_slug: None,
+            environment_name: None,
+            error_type: "TypeError".into(),
+            total_count: 10,
+            first_seen: String::new(),
+            last_seen: String::new(),
+            open_issue: false,
+            short_id_number: Some(12),
+        };
+        assert_eq!(notification.short_id(), None, "not enriched yet");
+        notification.project_slug = Some("shop".into());
+        assert_eq!(notification.short_id().as_deref(), Some("SHOP-12"));
+        notification.short_id_number = None;
+        assert_eq!(notification.short_id(), None, "a group without a number");
+    }
+
     #[tokio::test]
     async fn a_fire_is_written_into_the_groups_activity_with_its_rule() {
         use crate::services::group_workflow::tests::{create_group, create_project, GroupSpec};

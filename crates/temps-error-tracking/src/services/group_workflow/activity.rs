@@ -140,6 +140,11 @@ pub struct ActivityDetails {
     /// `alert_fired`: the rule's name when it fired.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_name: Option<String>,
+    /// `merged`, `unmerged`, `split`: the short ID (`SLUG-12`) of each of
+    /// `group_ids` that still exists, keyed by group ID. Read when listed,
+    /// never stored.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub group_short_ids: std::collections::BTreeMap<i32, String>,
 }
 
 /// One entry of a group's activity log.
@@ -370,10 +375,58 @@ impl GroupWorkflowService {
                 ],
             ))
             .await?;
+        let mut entries: Vec<ActivityEntry> =
+            rows.iter().map(entry_from_row).collect::<Result<_, _>>()?;
+        self.attach_group_short_ids(project_id, &mut entries)
+            .await?;
         Ok(ActivityPage {
-            entries: rows.iter().map(entry_from_row).collect::<Result<_, _>>()?,
+            entries,
             total: total.max(0) as u64,
         })
+    }
+
+    /// Fill `group_short_ids` on the entries that name other groups, in one
+    /// query for the page.
+    async fn attach_group_short_ids(
+        &self,
+        project_id: i32,
+        entries: &mut [ActivityEntry],
+    ) -> Result<(), ErrorTrackingError> {
+        let mut ids: Vec<i32> = entries
+            .iter()
+            .flat_map(|entry| entry.details.group_ids.iter().copied())
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        let rows = self
+            .db
+            .query_all(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT g.id, g.short_id_number, p.slug FROM error_groups g \
+                 JOIN projects p ON p.id = g.project_id \
+                 WHERE g.project_id = $1 AND g.id = ANY($2) AND g.short_id_number IS NOT NULL",
+                [project_id.into(), ids.into()],
+            ))
+            .await?;
+        let mut short_ids = std::collections::HashMap::with_capacity(rows.len());
+        for row in rows {
+            let id: i32 = row.try_get("", "id")?;
+            let number: i32 = row.try_get("", "short_id_number")?;
+            let slug: String = row.try_get("", "slug")?;
+            short_ids.insert(id, super::short_id::format_short_id(&slug, number));
+        }
+        for entry in entries {
+            entry.details.group_short_ids = entry
+                .details
+                .group_ids
+                .iter()
+                .filter_map(|id| short_ids.get(id).map(|short_id| (*id, short_id.clone())))
+                .collect();
+        }
+        Ok(())
     }
 
     async fn comment_author(

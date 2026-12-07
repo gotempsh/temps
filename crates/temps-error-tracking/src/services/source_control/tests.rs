@@ -88,6 +88,7 @@ fn an_issue_body_has_the_error_its_frames_and_a_link_but_nothing_else() {
         }],
         source_root: None,
         console_url: Some("https://temps.example.test/projects/shop/errors/42".into()),
+        short_id: None,
     };
     let body = issue_body(&source);
     assert!(
@@ -102,6 +103,19 @@ fn an_issue_body_has_the_error_its_frames_and_a_link_but_nothing_else() {
         ),
         "{body}"
     );
+    assert!(!body.contains("Fixes"), "no short ID, no hint: {body}");
+
+    // With a short ID the link names it, and the body says how a commit
+    // resolves the group.
+    let body = issue_body(&IssueSource {
+        short_id: Some("SHOP-12".into()),
+        ..source
+    });
+    assert!(
+        body.contains("[SHOP-12 in Temps](https://temps.example.test/projects/shop/errors/42)"),
+        "{body}"
+    );
+    assert!(body.contains("`Fixes SHOP-12`"), "{body}");
 }
 
 #[test]
@@ -127,6 +141,7 @@ fn an_issue_body_lists_frames_by_repository_path_and_leaves_out_the_rest() {
         ],
         source_root: Some("apps/web".into()),
         console_url: None,
+        short_id: None,
     };
     let body = issue_body(&source);
     assert!(body.contains("`apps/web/src/cart.ts:41`"), "{body}");

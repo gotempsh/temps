@@ -344,6 +344,7 @@ impl TempsPlugin for ErrorTrackingPlugin {
                                     "first_seen": alert.first_seen,
                                     "last_seen": alert.last_seen,
                                     "group_id": alert.group_id,
+                                    "short_id": alert.short_id(),
                                 })),
                             };
                             if let Err(e) = alarm_service.fire_alarm_silent(request).await {
@@ -383,6 +384,9 @@ impl TempsPlugin for ErrorTrackingPlugin {
                         }
                         if let Some(ref env) = alert.environment_name {
                             notification = notification.with_metadata("environment", env.clone());
+                        }
+                        if let Some(short_id) = alert.short_id() {
+                            notification = notification.with_metadata("issue", short_id);
                         }
 
                         // Deep link to the error group detail page. Uses the

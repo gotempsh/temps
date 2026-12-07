@@ -400,6 +400,33 @@ impl ErrorTrackingService {
         }
     }
 
+    /// The group's short ID, `SLUG-12`; `None` for a group an older binary
+    /// inserted. A group of another project is not found.
+    pub async fn group_short_id(
+        &self,
+        project_id: i32,
+        group_id: i32,
+    ) -> Result<Option<String>, ErrorTrackingError> {
+        let row = sea_orm::ConnectionTrait::query_one(
+            self.db.as_ref(),
+            sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT g.short_id_number, p.slug FROM error_groups g \
+                 JOIN projects p ON p.id = g.project_id \
+                 WHERE g.id = $1 AND g.project_id = $2",
+                [group_id.into(), project_id.into()],
+            ),
+        )
+        .await?
+        .ok_or(ErrorTrackingError::GroupNotInProject {
+            project_id,
+            group_id,
+        })?;
+        let number: Option<i32> = row.try_get("", "short_id_number")?;
+        let slug: String = row.try_get("", "slug")?;
+        Ok(number.map(|number| super::group_workflow::short_id::format_short_id(&slug, number)))
+    }
+
     /// Load an error group by ID
     async fn load_group(&self, group_id: i32) -> Option<error_groups::Model> {
         error_groups::Entity::find_by_id(group_id)
