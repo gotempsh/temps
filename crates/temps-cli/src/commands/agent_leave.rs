@@ -507,34 +507,44 @@ impl LeaveArgs {
         // meanwhile, so none saves another overlay name after the plan is
         // made or waits on a registration whose staged token this removes.
         // Held until `leave` ends. A dry run changes nothing and takes none.
-        let (data_dir, _join_lock) = if self.dry_run {
-            (data_dir, None)
+        let (data_dir, data_dir_missing, _join_lock) = if self.dry_run {
+            (data_dir, false, None)
         } else {
             super::agent_service::require_root()?;
             // Root removes what is in this directory: no other user may be
-            // able to swap it, a directory above it, or a link leading to
-            // it. From here on `leave` works on the real directory, every
-            // component of which only root controls.
-            let real = match trusted_data_dir(&data_dir, &SystemPaths)? {
-                Ok(real) => real,
+            // able to swap it, a directory on the way to it, or a link
+            // leading to it. From here on `leave` works on the real
+            // directory, every component of which only root controls.
+            match trusted_data_dir(&data_dir, &SystemPaths)? {
                 Err(why) => anyhow::bail!(
                     "Refusing to clean up {dir} as root: {why}, so another user could swap \
                      files under this root process. Nothing was changed. Make it root's alone \
                      (`sudo chown -R root:root {dir} && sudo chmod -R go-w {dir}`, with no \
-                     directory above it writable by others, and any symbolic link on the way \
-                     root's, in a directory only root can change), then run `{retry}` again.",
+                     directory on the way writable by others, and any symbolic link on the way \
+                     root's), then run `{retry}` again.",
                     dir = data_dir.display()
                 ),
-            };
-            if real != data_dir {
-                println!(
-                    "{} leads to {}: cleaning that up.",
-                    data_dir.display(),
-                    real.display()
-                );
+                Ok(DataDir::Missing(missing)) => {
+                    println!(
+                        "Data directory {} not found ({} does not exist): nothing in it to \
+                         remove.",
+                        data_dir.display(),
+                        missing.display()
+                    );
+                    (data_dir, true, None)
+                }
+                Ok(DataDir::Real(real)) => {
+                    if real != data_dir {
+                        println!(
+                            "{} leads to {}: cleaning that up.",
+                            data_dir.display(),
+                            real.display()
+                        );
+                    }
+                    let lock = hold_join_lock(&real, &retry)?;
+                    (real, false, Some(lock))
+                }
             }
-            let lock = hold_join_lock(&real, &retry)?;
-            (real, Some(lock))
         };
         if let Err(reason) = recorded_overlay(&data_dir) {
             anyhow::bail!(
@@ -552,7 +562,7 @@ impl LeaveArgs {
                  so what the two would share is left."
             );
         }
-        let steps = leave_plan(
+        let mut steps = leave_plan(
             &data_dir,
             listing
                 .as_ref()
@@ -560,6 +570,9 @@ impl LeaveArgs {
                 .map_err(String::as_str),
             control_plane != ControlPlane::Absent,
         );
+        if data_dir_missing {
+            steps = without_data_dir(steps);
+        }
         if self.dry_run {
             println!("`temps agent leave` would, in order:");
             for step in &steps {
@@ -592,13 +605,40 @@ impl LeaveArgs {
     }
 }
 
+/// [`leave_plan`] without the steps in the data directory: it does not
+/// exist, so there is nothing in it to remove.
+fn without_data_dir(steps: Vec<LeaveStep>) -> Vec<LeaveStep> {
+    steps
+        .into_iter()
+        .filter(|step| {
+            !matches!(step, LeaveStep::Path(_))
+                && !matches!(step, LeaveStep::Shared(shared) if matches!(**shared, LeaveStep::Path(_)))
+        })
+        .collect()
+}
+
+/// One entry on the way to the data directory, as `lstat` sees it: never
+/// following a link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PathEntry {
+    Missing,
+    Link {
+        target: PathBuf,
+        owner: u32,
+    },
+    /// A directory, and why it is not root's alone if it is not.
+    Directory {
+        untrusted: Option<String>,
+    },
+    /// Anything else (a file, a socket).
+    Other,
+}
+
 /// What [`trusted_data_dir`] asks of the filesystem, so the rule is
 /// testable with root-owned paths a test cannot create.
 trait PathFacts {
-    /// `path`'s target and owner when it is a symbolic link; `None` when it
-    /// is something else or does not exist.
-    fn link(&self, path: &Path) -> std::io::Result<Option<(PathBuf, u32)>>;
-    fn exists(&self, path: &Path) -> bool;
+    /// `path` as `lstat` sees it.
+    fn entry(&self, path: &Path) -> std::io::Result<PathEntry>;
     fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf>;
     /// Why `dir` (canonical) or a directory above it is not root's alone.
     fn not_root_controlled(&self, dir: &Path) -> anyhow::Result<Option<String>>;
@@ -608,24 +648,34 @@ trait PathFacts {
 struct SystemPaths;
 
 impl PathFacts for SystemPaths {
-    fn link(&self, path: &Path) -> std::io::Result<Option<(PathBuf, u32)>> {
+    fn entry(&self, path: &Path) -> std::io::Result<PathEntry> {
         let metadata = match std::fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(PathEntry::Missing)
+            }
             Err(error) => return Err(error),
         };
-        if !metadata.file_type().is_symlink() {
-            return Ok(None);
-        }
         #[cfg(unix)]
-        let owner = std::os::unix::fs::MetadataExt::uid(&metadata);
+        let (uid, gid, mode) = {
+            use std::os::unix::fs::MetadataExt;
+            (metadata.uid(), metadata.gid(), metadata.mode())
+        };
         #[cfg(not(unix))]
-        let owner = 0;
-        Ok(Some((std::fs::read_link(path)?, owner)))
-    }
-
-    fn exists(&self, path: &Path) -> bool {
-        std::fs::symlink_metadata(path).is_ok()
+        let (uid, gid, mode) = (0, 0, 0o755);
+        let kind = metadata.file_type();
+        Ok(if kind.is_symlink() {
+            PathEntry::Link {
+                target: std::fs::read_link(path)?,
+                owner: uid,
+            }
+        } else if kind.is_dir() {
+            PathEntry::Directory {
+                untrusted: super::agent_service::entry_not_root_controlled(path, uid, gid, mode),
+            }
+        } else {
+            PathEntry::Other
+        })
     }
 
     fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
@@ -637,91 +687,125 @@ impl PathFacts for SystemPaths {
     }
 }
 
-/// How many links [`trusted_data_dir`] follows before it gives up.
+/// How many symbolic links [`trusted_data_dir`] follows in all before it
+/// gives up, as the kernel does (`ELOOP`).
 const MAX_LINKS: usize = 40;
 
+/// What [`trusted_data_dir`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DataDir {
+    /// The real directory, every component of which only root controls.
+    Real(PathBuf),
+    /// The data directory does not exist: this path on the way to it (a
+    /// link's target included) is missing, so there is nothing to clean.
+    Missing(PathBuf),
+}
+
+/// `path`'s components, each as its own path: a trailing separator or a
+/// `.` leaves none.
+fn components_of(path: &Path) -> std::collections::VecDeque<PathBuf> {
+    path.components()
+        .map(|component| PathBuf::from(component.as_os_str()))
+        .collect()
+}
+
 /// The real directory root may clean up for `data_dir`, or why it may not.
-/// A symbolic link on the way (a data directory moved onto a bigger volume)
-/// is fine when it is root's and sits in a directory only root can change,
-/// and so on for every link it leads through. The real directory, or the
-/// nearest one that exists, and every directory above it must be root's
-/// alone too. Whoever could change any of them could swap what `leave`
-/// removes for something else.
+///
+/// The path is walked once, component by component (`Path::components`, so
+/// a trailing separator or `.` never hides a link), never following a link
+/// without checking it: every directory reached must be root's alone, and
+/// every symbolic link root's, in a directory already checked; its target
+/// is walked the same way, for at most [`MAX_LINKS`] links in all. A `..`,
+/// in the path or a link's target, is refused: it would make what was
+/// checked differ from where the path leads. A data directory moved onto a
+/// bigger volume through root's link is fine. Something missing on the way
+/// means there is no data directory to clean. The walk's end is then
+/// canonicalized and checked again with every directory above it, and only
+/// that path is used.
 fn trusted_data_dir(
     data_dir: &Path,
     facts: &dyn PathFacts,
-) -> anyhow::Result<Result<PathBuf, String>> {
+) -> anyhow::Result<Result<DataDir, String>> {
     let absolute = std::path::absolute(data_dir)
         .map_err(|error| anyhow::anyhow!("could not resolve {}: {error}", data_dir.display()))?;
-    let mut existing = absolute.as_path();
-    while !facts.exists(existing) {
-        match existing.parent() {
-            Some(parent) => existing = parent,
-            None => break,
+    // What is left to walk, one component per entry.
+    let mut pending: std::collections::VecDeque<PathBuf> = components_of(&absolute);
+    let mut walked = PathBuf::new();
+    let mut links = 0;
+    let check = |path: &Path| -> anyhow::Result<PathEntry> {
+        facts
+            .entry(path)
+            .map_err(|error| anyhow::anyhow!("could not check {}: {error}", path.display()))
+    };
+    while let Some(item) = pending.pop_front() {
+        let Some(component) = item.components().next() else {
+            continue;
+        };
+        let next = match component {
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                walked = item.clone();
+                walked.clone()
+            }
+            std::path::Component::CurDir => continue,
+            std::path::Component::ParentDir => {
+                return Ok(Err(format!(
+                    "the path to it goes back up with `..` after {}; give the data directory \
+                     without `..`, and make every link on the way point straight at its target",
+                    walked.display()
+                )))
+            }
+            std::path::Component::Normal(name) => walked.join(name),
+        };
+        match check(&next)? {
+            PathEntry::Missing => return Ok(Ok(DataDir::Missing(next))),
+            PathEntry::Other if pending.is_empty() => {
+                return Ok(Err(format!("{} is not a directory", next.display())))
+            }
+            PathEntry::Other => {
+                return Ok(Err(format!(
+                    "{} is on the way to it and is not a directory",
+                    next.display()
+                )))
+            }
+            PathEntry::Directory {
+                untrusted: Some(why),
+            } => return Ok(Err(why)),
+            PathEntry::Directory { untrusted: None } => walked = next,
+            PathEntry::Link { target, owner } => {
+                links += 1;
+                if links > MAX_LINKS {
+                    return Ok(Err(format!(
+                        "the path to it goes through more than {MAX_LINKS} symbolic links"
+                    )));
+                }
+                if owner != 0 {
+                    return Ok(Err(format!(
+                        "{} is a symbolic link owned by uid {owner}, not root",
+                        next.display()
+                    )));
+                }
+                // Its directory, `walked`, was checked when reached. The
+                // walk goes on from the target (from `/` when absolute).
+                for component in components_of(&target).into_iter().rev() {
+                    pending.push_front(component);
+                }
+            }
         }
     }
-    if let Some(why) = untrusted_link(existing, facts, 0)? {
-        return Ok(Err(why));
-    }
     let canonical = facts
-        .canonicalize(existing)
-        .map_err(|error| anyhow::anyhow!("could not resolve {}: {error}", existing.display()))?;
+        .canonicalize(&walked)
+        .map_err(|error| anyhow::anyhow!("could not resolve {}: {error}", walked.display()))?;
+    if canonical != walked {
+        return Ok(Err(format!(
+            "{} changed while it was checked (it now leads to {})",
+            walked.display(),
+            canonical.display()
+        )));
+    }
     if let Some(why) = facts.not_root_controlled(&canonical)? {
         return Ok(Err(why));
     }
-    match absolute.strip_prefix(existing) {
-        Ok(missing) if !missing.as_os_str().is_empty() => Ok(Ok(canonical.join(missing))),
-        _ => Ok(Ok(canonical)),
-    }
-}
-
-/// Why a symbolic link on `path`, or on the way any of them leads, is not
-/// root's alone: owned by another user, or in a directory someone other
-/// than root could change (and so replace the link).
-fn untrusted_link(
-    path: &Path,
-    facts: &dyn PathFacts,
-    followed: usize,
-) -> anyhow::Result<Option<String>> {
-    if followed > MAX_LINKS {
-        return Ok(Some(format!(
-            "{} leads through more than {MAX_LINKS} symbolic links",
-            path.display()
-        )));
-    }
-    for component in path.ancestors() {
-        let Some((target, owner)) = facts
-            .link(component)
-            .map_err(|error| anyhow::anyhow!("could not check {}: {error}", component.display()))?
-        else {
-            continue;
-        };
-        if owner != 0 {
-            return Ok(Some(format!(
-                "{} is a symbolic link owned by uid {owner}, not root",
-                component.display()
-            )));
-        }
-        let parent = component.parent().unwrap_or(Path::new("/"));
-        let real_parent = facts
-            .canonicalize(parent)
-            .map_err(|error| anyhow::anyhow!("could not resolve {}: {error}", parent.display()))?;
-        if let Some(why) = facts.not_root_controlled(&real_parent)? {
-            return Ok(Some(format!(
-                "{why}, and it holds the symbolic link {}",
-                component.display()
-            )));
-        }
-        let target = if target.is_absolute() {
-            target
-        } else {
-            parent.join(target)
-        };
-        if let Some(why) = untrusted_link(&target, facts, followed + 1)? {
-            return Ok(Some(why));
-        }
-    }
-    Ok(None)
+    Ok(Ok(DataDir::Real(canonical)))
 }
 
 /// Take `temps join`'s lock for `data_dir`, refusing while a join holds it.
@@ -1601,13 +1685,16 @@ mod tests {
         }
     }
 
-    /// A filesystem a test describes: symbolic links (target, owner) and
-    /// the directories someone other than root can change. Everything else
-    /// exists and is root's.
+    /// A filesystem a test describes: symbolic links (target, owner), the
+    /// directories someone other than root can change, and what is missing.
+    /// Everything else is a directory root controls. It counts the `lstat`s
+    /// it answers.
     #[derive(Default)]
     struct FakePaths {
         links: std::collections::HashMap<PathBuf, (PathBuf, u32)>,
         user_writable: Vec<PathBuf>,
+        missing: Vec<PathBuf>,
+        lstats: std::cell::Cell<usize>,
     }
 
     impl FakePaths {
@@ -1620,9 +1707,10 @@ mod tests {
             self.user_writable.push(PathBuf::from(dir));
             self
         }
-    }
-
-    impl FakePaths {
+        fn missing(mut self, path: &str) -> Self {
+            self.missing.push(PathBuf::from(path));
+            self
+        }
         /// `path` with every link on it followed and `..` applied.
         fn resolve(&self, path: &Path, hops: usize) -> std::io::Result<PathBuf> {
             if hops > MAX_LINKS {
@@ -1631,17 +1719,17 @@ mod tests {
             let mut resolved = PathBuf::from("/");
             for component in path.components() {
                 match component {
-                    std::path::Component::RootDir | std::path::Component::CurDir => {}
-                    std::path::Component::ParentDir => {
-                        resolved.pop();
-                    }
-                    other => {
-                        resolved.push(other);
+                    std::path::Component::Normal(name) => {
+                        resolved.push(name);
                         if let Some((target, _)) = self.links.get(&resolved) {
                             let parent = resolved.parent().unwrap_or(Path::new("/"));
                             resolved = self.resolve(&parent.join(target), hops + 1)?;
                         }
                     }
+                    std::path::Component::ParentDir => {
+                        resolved.pop();
+                    }
+                    _ => {}
                 }
             }
             Ok(resolved)
@@ -1649,11 +1737,28 @@ mod tests {
     }
 
     impl PathFacts for FakePaths {
-        fn link(&self, path: &Path) -> std::io::Result<Option<(PathBuf, u32)>> {
-            Ok(self.links.get(path).cloned())
-        }
-        fn exists(&self, _path: &Path) -> bool {
-            true
+        fn entry(&self, path: &Path) -> std::io::Result<PathEntry> {
+            self.lstats.set(self.lstats.get() + 1);
+            if self.missing.iter().any(|missing| missing == path) {
+                return Ok(PathEntry::Missing);
+            }
+            if let Some((target, owner)) = self.links.get(path) {
+                // As the kernel does: a trailing separator follows the link.
+                if path.as_os_str().to_string_lossy().ends_with('/') {
+                    return self.entry(&self.resolve(path, 0)?);
+                }
+                return Ok(PathEntry::Link {
+                    target: target.clone(),
+                    owner: *owner,
+                });
+            }
+            Ok(PathEntry::Directory {
+                untrusted: self
+                    .user_writable
+                    .iter()
+                    .any(|dir| dir == path)
+                    .then(|| format!("{} is writable by uid 1000", path.display())),
+            })
         }
         fn canonicalize(&self, path: &Path) -> std::io::Result<PathBuf> {
             self.resolve(path, 0)
@@ -1666,6 +1771,12 @@ mod tests {
         }
     }
 
+    fn refused(path: &str, paths: &FakePaths) -> String {
+        trusted_data_dir(Path::new(path), paths)
+            .expect("checked")
+            .expect_err("refused")
+    }
+
     /// A data directory moved onto a bigger volume through a root-owned
     /// link, to a root-owned target, is accepted, and `leave` works on the
     /// real directory.
@@ -1674,64 +1785,150 @@ mod tests {
         let paths = FakePaths::default().link("/var/lib/temps", "/mnt/data/temps", 0);
         assert_eq!(
             trusted_data_dir(Path::new("/var/lib/temps"), &paths).expect("checked"),
-            Ok(PathBuf::from("/mnt/data/temps"))
+            Ok(DataDir::Real(PathBuf::from("/mnt/data/temps")))
         );
-        // A chain of root's links, one relative, is fine too.
+        // A chain of root's links, one relative, and a trailing separator.
         let chained = FakePaths::default()
             .link("/var/lib/temps", "/mnt/data/temps", 0)
             .link("/mnt/data", "volumes/big", 0);
         assert_eq!(
-            trusted_data_dir(Path::new("/var/lib/temps"), &chained).expect("checked"),
-            Ok(PathBuf::from("/mnt/volumes/big/temps"))
+            trusted_data_dir(Path::new("/var/lib/temps/"), &chained).expect("checked"),
+            Ok(DataDir::Real(PathBuf::from("/mnt/volumes/big/temps")))
         );
     }
 
     /// A link whose target sits under a directory another user can change,
-    /// a link that is not root's, a link in such a directory, or such a link
-    /// further down the chain: each is refused, naming why.
+    /// a link that is not root's, a link in such a directory, such a link
+    /// further down the chain, a user-controlled directory a link's target
+    /// only passes through, or a `..`: each is refused, naming why.
     #[test]
     fn a_link_to_a_target_under_a_user_writable_directory_is_refused() {
-        let cases = [
-            (
-                FakePaths::default()
-                    .link("/var/lib/temps", "/mnt/data/temps", 0)
-                    .user_writable("/mnt/data"),
-                "/mnt/data is writable by uid 1000",
-            ),
-            (
-                FakePaths::default().link("/var/lib/temps", "/mnt/data/temps", 1000),
-                "/var/lib/temps is a symbolic link owned by uid 1000",
-            ),
-            (
-                FakePaths::default()
-                    .link("/home/ops/temps", "/mnt/data/temps", 0)
-                    .user_writable("/home/ops"),
-                "holds the symbolic link /home/ops/temps",
-            ),
-            (
-                FakePaths::default()
-                    .link("/var/lib/temps", "/mnt/data/temps", 0)
-                    .link("/mnt/data", "/home/ops/data", 1000),
-                "/mnt/data is a symbolic link owned by uid 1000",
-            ),
-        ];
-        for (paths, why) in cases {
-            let first = paths
-                .links
-                .keys()
-                .find(|link| link.ends_with("temps"))
-                .cloned()
-                .expect("a data link");
-            let refused = trusted_data_dir(&first, &paths)
-                .expect("checked")
-                .expect_err("refused");
-            assert!(refused.contains(why), "{refused}");
+        let under_user_dir = FakePaths::default()
+            .link("/var/lib/temps", "/mnt/data/temps", 0)
+            .user_writable("/mnt/data");
+        assert!(refused("/var/lib/temps", &under_user_dir)
+            .contains("/mnt/data is writable by uid 1000"));
+
+        let user_link = FakePaths::default().link("/var/lib/temps", "/mnt/data/temps", 1000);
+        assert!(refused("/var/lib/temps", &user_link)
+            .contains("/var/lib/temps is a symbolic link owned by uid 1000"));
+
+        let in_user_dir = FakePaths::default()
+            .link("/home/ops/temps", "/mnt/data/temps", 0)
+            .user_writable("/home/ops");
+        assert!(refused("/home/ops/temps", &in_user_dir).contains("/home/ops is writable"));
+
+        let down_the_chain = FakePaths::default()
+            .link("/var/lib/temps", "/mnt/data/temps", 0)
+            .link("/mnt/data", "/home/ops/data", 1000);
+        assert!(refused("/var/lib/temps", &down_the_chain)
+            .contains("/mnt/data is a symbolic link owned by uid 1000"));
+
+        // Passing through a user's directory, even one `..` leaves again.
+        let through = FakePaths::default()
+            .link("/var/lib/temps", "/srv/ops/hop/../../safe/temps", 0)
+            .user_writable("/srv/ops");
+        assert!(refused("/var/lib/temps", &through).contains("/srv/ops is writable"));
+        let parent = FakePaths::default().link("/var/lib/temps", "/srv/hop/../safe/temps", 0);
+        assert!(refused("/var/lib/temps", &parent).contains("`..`"));
+        assert!(refused("/var/lib/../lib/temps", &FakePaths::default()).contains("`..`"));
+    }
+
+    /// A trailing separator never hides a user's link: the path is walked
+    /// by component, so the link itself is checked, not what it leads to.
+    #[test]
+    fn a_trailing_separator_does_not_hide_a_users_link() {
+        let paths = FakePaths::default().link("/home/ops/data", "/srv/temps", 1000);
+        for path in ["/home/ops/data/", "/home/ops/data/.", "/home/ops/./data"] {
+            assert!(
+                refused(path, &paths)
+                    .contains("/home/ops/data is a symbolic link owned by uid 1000"),
+                "{path}"
+            );
         }
+    }
+
+    /// A data directory that does not exist, behind a trusted link or a
+    /// dangling one, is reported missing: nothing under it is checked any
+    /// further, created or removed.
+    #[test]
+    fn a_missing_data_directory_has_nothing_to_remove() {
+        let alias = FakePaths::default()
+            .link("/root/alias", "/root/safe", 0)
+            .missing("/root/safe/missing");
+        for path in [
+            "/root/alias/missing",
+            "/root/alias/missing/../../../home/ops/data",
+        ] {
+            assert_eq!(
+                trusted_data_dir(Path::new(path), &alias).expect("checked"),
+                Ok(DataDir::Missing(PathBuf::from("/root/safe/missing"))),
+                "{path}"
+            );
+        }
+        let dangling = FakePaths::default()
+            .link("/root/temps-link", "/root/temps-data", 0)
+            .missing("/root/temps-data");
+        assert_eq!(
+            trusted_data_dir(Path::new("/root/temps-link"), &dangling).expect("checked"),
+            Ok(DataDir::Missing(PathBuf::from("/root/temps-data")))
+        );
+
+        // And the plan then keeps nothing in the data directory.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let steps = without_data_dir(leave_plan(dir.path(), Ok(Some(NFT_LISTING)), false));
+        assert!(!steps.iter().any(|step| matches!(step, LeaveStep::Path(_))));
+        assert!(steps.contains(&LeaveStep::AgentService));
+        assert!(steps.contains(&LeaveStep::AgentUnit));
+    }
+
+    /// Past 40 links in all the path is refused, as the kernel would.
+    #[test]
+    fn more_than_forty_links_are_refused() {
+        let chain = |links: usize| {
+            let mut paths = FakePaths::default();
+            for hop in 0..links {
+                let target = if hop + 1 == links {
+                    "/data".to_string()
+                } else {
+                    format!("/l{}", hop + 1)
+                };
+                paths = paths.link(&format!("/l{hop}"), &target, 0);
+            }
+            paths
+        };
+        assert_eq!(
+            trusted_data_dir(Path::new("/l0"), &chain(MAX_LINKS)).expect("checked"),
+            Ok(DataDir::Real(PathBuf::from("/data")))
+        );
+        assert!(refused("/l0", &chain(MAX_LINKS + 1)).contains("more than 40 symbolic links"));
+    }
+
+    /// Links nested in each other's targets are each checked once: the walk
+    /// takes a few `lstat`s per link, not twice as many for each one more.
+    #[test]
+    fn nested_links_are_walked_in_linear_steps() {
+        let depth = 30;
+        let mut paths = FakePaths::default().link("/l0", "/d0", 0);
+        let mut path = String::from("/l0");
+        for hop in 1..depth {
+            paths = paths.link(&format!("/d{}/l{hop}", hop - 1), &format!("/d{hop}"), 0);
+            path.push_str(&format!("/l{hop}"));
+        }
+        assert_eq!(
+            trusted_data_dir(Path::new(&path), &paths).expect("checked"),
+            Ok(DataDir::Real(PathBuf::from(format!("/d{}", depth - 1))))
+        );
+        assert!(
+            paths.lstats.get() <= 4 * depth + 4,
+            "{} lstats for {depth} links",
+            paths.lstats.get()
+        );
     }
 
     /// On this machine: this test's own directory (not root's unless the
     /// test runs as root) and a link in it are refused; a root-owned
-    /// directory, or one missing under it, is accepted.
+    /// directory is accepted, and one missing under it has nothing to clean.
     #[cfg(unix)]
     #[test]
     fn a_data_directory_root_does_not_control_is_refused() {
@@ -1745,21 +1942,18 @@ mod tests {
                 .expect("checked")
                 .expect_err("refused");
             assert!(why.contains("owned by uid"), "{why}");
-            let why = trusted_data_dir(&link, &SystemPaths)
+            assert!(trusted_data_dir(&link, &SystemPaths)
                 .expect("checked")
-                .expect_err("refused");
-            assert!(why.contains("symbolic link"), "{why}");
+                .is_err());
         }
+        let usr = std::fs::canonicalize("/usr").expect("usr");
         assert_eq!(
-            trusted_data_dir(Path::new("/usr"), &SystemPaths).expect("checked"),
-            Ok(std::fs::canonicalize("/usr").expect("usr"))
+            trusted_data_dir(&usr, &SystemPaths).expect("checked"),
+            Ok(DataDir::Real(usr.clone()))
         );
         assert_eq!(
-            trusted_data_dir(Path::new("/usr/temps-leave-test-missing"), &SystemPaths)
-                .expect("checked"),
-            Ok(std::fs::canonicalize("/usr")
-                .expect("usr")
-                .join("temps-leave-test-missing"))
+            trusted_data_dir(&usr.join("temps-leave-test-missing"), &SystemPaths).expect("checked"),
+            Ok(DataDir::Missing(usr.join("temps-leave-test-missing")))
         );
     }
 
