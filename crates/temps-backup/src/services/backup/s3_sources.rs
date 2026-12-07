@@ -1070,8 +1070,9 @@ fn service_reach_report(
     parts.push(format!("{}.", probe.summary));
     match reach {
         temps_providers::ContainerS3Endpoint::Overlay { .. } => parts.push(format!(
-            "The managed store runs on another host, so this service's backups use its \
-             internal name, {service_endpoint}."
+            "This service's backups reach the managed store by its internal name, \
+             {service_endpoint}: a container cannot connect to a worker's address at the \
+             store's published port."
         )),
         temps_providers::ContainerS3Endpoint::OverlayUnavailable { reason } => {
             parts.push(format!("The configured endpoint is used because {reason}"))
@@ -1149,7 +1150,7 @@ fn normalize_request_endpoint(
 /// [`BackupError::S3Unreachable`] that names the endpoint and the cause.
 async fn verify_s3_bucket(
     client: &S3Client,
-    endpoint: Option<&str>,
+    raw_endpoint: Option<&str>,
     region: &str,
     bucket: &str,
     on_missing: crate::services::s3_probe::MissingBucket,
@@ -1157,7 +1158,7 @@ async fn verify_s3_bucket(
     crate::services::s3_probe::check_bucket(client, bucket, on_missing)
         .await
         .map_err(|failure| {
-            let endpoint = crate::services::s3_probe::display_endpoint(endpoint, region);
+            let endpoint = crate::services::s3_probe::display_endpoint(raw_endpoint, region);
             warn!(
                 endpoint = %endpoint,
                 bucket = %bucket,
@@ -1169,9 +1170,35 @@ async fn verify_s3_bucket(
                 endpoint,
                 bucket: bucket.to_string(),
                 kind: failure.kind,
-                cause: failure.cause,
+                cause: explain_internal_endpoint(raw_endpoint, failure.cause),
             }
         })
+}
+
+/// `cause`, with a note when `endpoint` names an address in Temps' internal
+/// zone (`<service>.temps.local`). Such a name resolves inside containers on
+/// the overlay network, which is why backups use it, but not on the control
+/// plane, which checks a source from where it runs: the check fails there
+/// whatever state the store is in. The note says how to get that name used
+/// without typing it. Pure.
+pub(crate) fn explain_internal_endpoint(endpoint: Option<&str>, cause: String) -> String {
+    let zone = temps_core::internal_access::INTERNAL_ZONE;
+    let Some((host, _port)) =
+        endpoint.and_then(temps_providers::externalsvc::tcp_probe::endpoint_host_port)
+    else {
+        return cause;
+    };
+    let name = host.trim_end_matches('.').to_ascii_lowercase();
+    if name != zone && !name.ends_with(&format!(".{zone}")) {
+        return cause;
+    }
+    format!(
+        "{cause}. '{host}' is a Temps internal name: it resolves only inside containers on the \
+         overlay network, not on the control plane, which checks the source. For a \
+         Temps-managed object store, create the source with the store as its backing service \
+         and no endpoint: the control plane then uses the store's own address, and database \
+         containers on every node are given its internal name automatically"
+    )
 }
 
 #[cfg(test)]
