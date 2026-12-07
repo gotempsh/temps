@@ -813,6 +813,39 @@ fn rejoin_proof_for(
     )
 }
 
+/// The identity an outbound join's registration over the mesh stages its
+/// token under. A token staged for one control plane identity (`plane`,
+/// from preflight) is sent only to that one: the CA the enrollment answer
+/// announces (`ca_fingerprint`, which the registration pins) must be that
+/// CA, or for a mesh-key identity the answer's mesh key must be that key.
+/// A join preflight could not identify binds to the pinned CA, so no token
+/// staged without an identity is sent.
+fn outbound_registration_plane(
+    plane: Option<&str>,
+    ca_fingerprint: &str,
+    control_plane_wg_public_key: &str,
+) -> Result<String, String> {
+    let ca_fingerprint = ca_fingerprint.trim();
+    match plane {
+        None => Ok(format!("ca:{ca_fingerprint}")),
+        Some(plane) => {
+            let matches = match (plane.strip_prefix("ca:"), plane.strip_prefix("wg:")) {
+                (Some(ca), _) => ca.trim().eq_ignore_ascii_case(ca_fingerprint),
+                (None, Some(key)) => key == control_plane_wg_public_key,
+                (None, None) => false,
+            };
+            if matches {
+                Ok(plane.to_string())
+            } else {
+                Err(format!(
+                    "The control plane announced cluster CA {ca_fingerprint} at enrollment, but \
+                     preflight identified it as {plane}"
+                ))
+            }
+        }
+    }
+}
+
 /// Why an outbound enrollment request to `enroll_url` got no answer.
 fn enroll_request_error(enroll_url: &str, error: reqwest::Error) -> anyhow::Error {
     if super::control_plane_tls::refused_certificate_hint(&error).is_some() {
@@ -2044,13 +2077,6 @@ impl JoinCommand {
         .await
     }
 
-    /// Outbound only (ADR 055): no `--private-address`, `--relay-url` or
-    /// `--pair`. This machine sends its WireGuard public key to the control
-    /// plane over HTTPS with the join token, brings the mesh up with the
-    /// control plane as its only peer, dials the control plane's endpoint
-    /// (keepalives hold the NAT mapping open), and registers over the mesh
-    /// under the mesh address the control plane reserved for it. It needs no
-    /// address and no inbound port of its own.
     /// The rejoin proof an outbound enrollment sends (ADR 060), and the
     /// staged token it proves with, if any. When this machine is already a
     /// node of this control plane it proves so and is updated in place
@@ -2095,7 +2121,7 @@ impl JoinCommand {
         body: &str,
     ) -> anyhow::Error {
         let retry_hint = if proved_with_staged && rejoin_not_proven(status, body) {
-            if let Err(error) = super::join_staged_token::mark_refused(
+            if let Err(error) = super::join_staged_token::mark_unproven(
                 &crate::commands::agent::agent_data_dir(),
                 node_name,
                 self.staging_key(),
@@ -2114,6 +2140,13 @@ impl JoinCommand {
         )
     }
 
+    /// Outbound only (ADR 055): no `--private-address`, `--relay-url` or
+    /// `--pair`. This machine sends its WireGuard public key to the control
+    /// plane over HTTPS with the join token, brings the mesh up with the
+    /// control plane as its only peer, dials the control plane's endpoint
+    /// (keepalives hold the NAT mapping open), and registers over the mesh
+    /// under the mesh address the control plane reserved for it. It needs no
+    /// address and no inbound port of its own.
     async fn join_outbound(
         &mut self,
         node_name: &str,
@@ -2228,6 +2261,24 @@ impl JoinCommand {
             }
             println!("Cluster CA fingerprint verified.");
         }
+        // The registration over the mesh pins this answer's CA and may send
+        // a token staged for the identity preflight saw: refused here if the
+        // two differ, before anything is set up.
+        self.target_plane = Some(
+            outbound_registration_plane(
+                self.target_plane.as_deref(),
+                &answer.ca_fingerprint,
+                &answer.control_plane_public_key,
+            )
+            .map_err(|reason| {
+                anyhow::anyhow!(
+                    "{reason}. Another control plane may be answering at {target}; nothing was \
+                     set up on this machine and no agent token was sent. Check the address, \
+                     then run `temps join` again.",
+                    target = self.target()
+                )
+            })?,
+        );
         // Only a control plane holding this node's agent token hash can
         // answer the proof: then it is the one this node belongs to. A bare
         // `rejoined_node_id` proves nothing, so it changes nothing.
@@ -2773,6 +2824,26 @@ mod tests {
         direct_control_plane_client, outbound_enroll_client, problem_detail, JoinCommand, JoinMode,
         NameHeldByAnotherNode,
     };
+
+    /// A staged token goes only to the control plane it was staged for:
+    /// the CA an outbound enrollment pins must be the identity preflight
+    /// bound it to; a join with no identity binds to the pinned CA.
+    #[test]
+    fn an_outbound_registration_is_bound_to_the_staged_plane() {
+        use super::outbound_registration_plane as plane;
+        assert_eq!(
+            plane(Some("ca:ABCD"), "abcd", "key-1").as_deref(),
+            Ok("ca:ABCD")
+        );
+        assert!(plane(Some("ca:abcd"), "ef01", "key-1").is_err());
+        assert_eq!(
+            plane(Some("wg:key-1"), "abcd", "key-1").as_deref(),
+            Ok("wg:key-1")
+        );
+        assert!(plane(Some("wg:key-1"), "abcd", "key-2").is_err());
+        assert!(plane(Some("other"), "abcd", "key-1").is_err());
+        assert_eq!(plane(None, " abcd ", "key-1").as_deref(), Ok("ca:abcd"));
+    }
 
     /// A rate-limited or timed-out registration was never looked at: its
     /// name stays the next join's default. A real refusal is marked.
@@ -3721,7 +3792,7 @@ mod tests {
             reqwest::StatusCode::CONFLICT,
             r#"{"title":"Node Identity Conflict","status":409}"#
         ));
-        super::super::join_staged_token::mark_refused(dir.path(), "worker-1", public, None)
+        super::super::join_staged_token::mark_unproven(dir.path(), "worker-1", public, None)
             .expect("marked");
         assert_eq!(
             super::super::join_staged_token::resumable_staged_token(

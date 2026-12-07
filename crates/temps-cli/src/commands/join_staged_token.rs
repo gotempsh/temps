@@ -32,7 +32,9 @@
 //! reused only for the same identity, so another control plane answering at
 //! the same URL never receives it. An attempt the control plane refused
 //! (a 4xx answer) keeps its token, in case an earlier attempt under that
-//! name did commit, but is no longer resumed as the default name.
+//! name did commit: it is no longer resumed as the default name, but still
+//! proves a rejoin. Only a proof the control plane rejected (`409 WireGuard
+//! Key In Use`: that token never committed) drops it from the proof.
 
 use std::io::Write;
 use std::path::Path;
@@ -51,9 +53,13 @@ struct StagedToken {
     /// could not be told.
     #[serde(default)]
     plane: Option<String>,
-    /// The control plane refused this attempt.
+    /// The control plane refused this attempt: not the next default name.
     #[serde(default)]
     refused: bool,
+    /// The control plane rejected a rejoin proof made with this token: it
+    /// never committed, so it no longer proves a rejoin.
+    #[serde(default)]
+    unproven: bool,
 }
 
 impl StagedToken {
@@ -100,9 +106,10 @@ pub fn staged_token(
         .map(|entry| entry.token)
 }
 
-/// [`staged_token`] when the control plane has not refused that attempt:
-/// the token it may hold now, so an outbound join proves it is that node
-/// with it (ADR 060's rejoin proof).
+/// [`staged_token`] unless the control plane rejected a proof made with it
+/// ([`mark_unproven`]): the token it may hold now, so an outbound join
+/// proves it is that node with it (ADR 060's rejoin proof). A refused
+/// registration keeps it: an earlier attempt may have committed it.
 pub fn resumable_staged_token(
     dir: &Path,
     node_name: &str,
@@ -112,7 +119,9 @@ pub fn resumable_staged_token(
     staged_entries(dir)
         .into_iter()
         .find(|entry| {
-            !entry.refused && entry.node_name == node_name && entry.is_for(control_plane_url, plane)
+            !entry.unproven
+                && entry.node_name == node_name
+                && entry.is_for(control_plane_url, plane)
         })
         .map(|entry| entry.token)
 }
@@ -157,6 +166,7 @@ pub fn stage_token(
         token: token.to_string(),
         plane: plane.map(str::to_string),
         refused: false,
+        unproven: false,
     });
     write_entries(dir, &entries)
 }
@@ -170,12 +180,35 @@ pub fn mark_refused(
     control_plane_url: &str,
     plane: Option<&str>,
 ) -> std::io::Result<()> {
+    mark(dir, node_name, control_plane_url, plane, false)
+}
+
+/// [`mark_refused`], and the control plane rejected a rejoin proof made
+/// with its token: that token never committed, so the next join proves
+/// with the saved one ([`resumable_staged_token`]).
+pub fn mark_unproven(
+    dir: &Path,
+    node_name: &str,
+    control_plane_url: &str,
+    plane: Option<&str>,
+) -> std::io::Result<()> {
+    mark(dir, node_name, control_plane_url, plane, true)
+}
+
+fn mark(
+    dir: &Path,
+    node_name: &str,
+    control_plane_url: &str,
+    plane: Option<&str>,
+    unproven: bool,
+) -> std::io::Result<()> {
     let mut entries = staged_entries(dir);
     let mut changed = false;
     for entry in &mut entries {
         if entry.node_name == node_name && entry.is_for(control_plane_url, plane) {
-            changed |= !entry.refused;
+            changed |= !entry.refused || (unproven && !entry.unproven);
             entry.refused = true;
+            entry.unproven |= unproven;
         }
     }
     if changed {
@@ -436,6 +469,35 @@ mod tests {
         assert_eq!(
             latest_staged_name(dir.path(), cp, Some("ca:aaaa")).as_deref(),
             Some("web-1")
+        );
+    }
+
+    /// A refused registration (a 4xx such as an exhausted enrollment
+    /// token) only stops its name being the next default: the control plane
+    /// may still hold its token from an earlier attempt, so it stays the
+    /// rejoin proof. Only a proof the control plane rejected drops it.
+    #[test]
+    fn a_refused_registration_keeps_its_token_for_the_rejoin_proof() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cp = "https://cp.example";
+        stage_token(dir.path(), "web-1-2", cp, None, "token-t").expect("staged");
+
+        mark_refused(dir.path(), "web-1-2", cp, None).expect("marked");
+        assert_eq!(latest_staged_name(dir.path(), cp, None), None);
+        assert_eq!(
+            resumable_staged_token(dir.path(), "web-1-2", cp, None).as_deref(),
+            Some("token-t")
+        );
+
+        mark_unproven(dir.path(), "web-1-2", cp, None).expect("marked");
+        assert_eq!(
+            resumable_staged_token(dir.path(), "web-1-2", cp, None),
+            None
+        );
+        // Still the token a new registration under that name reuses.
+        assert_eq!(
+            staged_token(dir.path(), "web-1-2", cp, None).as_deref(),
+            Some("token-t")
         );
     }
 

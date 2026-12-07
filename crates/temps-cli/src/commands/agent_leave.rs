@@ -23,8 +23,8 @@
 //! plane's own tables (`*_cp`) are never touched.
 //!
 //! The agent is stopped and disabled first: if it cannot be, nothing else is
-//! removed, so a running agent never loses its network. `agent.json` and
-//! then the agent's unit files go last, and only once everything before them
+//! removed, so a running agent never loses its network. The agent's unit
+//! files and then `agent.json` go last, and only once everything before them
 //! was removed, so a run that stopped partway can be repeated and still
 //! finds the data directory (in the unit) and the overlay name (in
 //! `agent.json`) the worker used. Every retry it prints names that data
@@ -74,7 +74,11 @@ const AGENT_TABLES: &[&str] = &[
 /// nftables tables a control plane on the same machine creates too: the
 /// mesh lockdown, the metadata egress block, and workload network policy
 /// (`temps_netpol`, `temps_netpol_<suffix>`).
-const SHARED_TABLES: &[&str] = &["temps_mesh", "temps_metadata"];
+const SHARED_TABLES: &[&str] = &[MESH_LOCKDOWN_TABLE, "temps_metadata"];
+
+/// The mesh lockdown: mesh peers reach only the ports Temps opens. It stays
+/// as long as the mesh interface does.
+const MESH_LOCKDOWN_TABLE: &str = "temps_mesh";
 
 /// What a control plane on the same machine is detected by.
 const CONTROL_PLANE_TABLE: &str = temps_node_agent::internal_redirect::CONTROL_PLANE_TABLE;
@@ -100,8 +104,8 @@ pub enum LeaveStep {
     /// kept until
     /// [`LeaveStep::AgentUnit`].
     AgentService,
-    /// The agent's unit files, removed last: the unit records the data
-    /// directory a retry needs.
+    /// The agent's unit files, removed once everything but `agent.json` is
+    /// gone: the unit records the data directory a retry needs.
     AgentUnit,
     /// The worker's standby DNS resolver (`temps-dns-standby`), stopped
     /// once no agent runs: a root agent started by hand starts it without
@@ -285,7 +289,7 @@ pub fn lists_control_plane_table(listing: &str) -> bool {
 
 /// Everything to do, in order: the agent first so nothing puts things back,
 /// the Docker network before the bridge it is pinned to, the files after,
-/// and `agent.json` last. With a control plane on this machine
+/// then the unit files, and `agent.json` last. With a control plane on this machine
 /// (`control_plane_here`, or its table in `nft_listing`), what it shares is
 /// left.
 pub fn leave_plan(
@@ -348,8 +352,8 @@ pub fn leave_plan(
             .iter()
             .map(|dir| shared(LeaveStep::Path(data_dir.join(dir)))),
     );
-    steps.push(LeaveStep::Path(data_dir.join(AGENT_CONFIG)));
     steps.push(LeaveStep::AgentUnit);
+    steps.push(LeaveStep::Path(data_dir.join(AGENT_CONFIG)));
     steps
 }
 
@@ -372,6 +376,9 @@ pub fn run_plan(
 ) -> LeaveReport {
     let mut report = LeaveReport::default();
     let mut networks_left: Vec<&str> = Vec::new();
+    // The mesh interface stays: so does the table keeping its peers off
+    // this host's other ports.
+    let mut mesh_left = false;
     for (index, step) in steps.iter().enumerate() {
         let outcome = match step {
             LeaveStep::AgentService => {
@@ -403,6 +410,14 @@ pub fn run_plan(
                     networks_left.join("', '")
                 ))
             }
+            LeaveStep::NftTable { family, name } if name == MESH_LOCKDOWN_TABLE && mesh_left => {
+                StepOutcome::Kept(format!(
+                    "it keeps mesh peers off this host's other ports (SSH included) while \
+                     {MESH} stays; remove it with `sudo nft delete table {family} {name}` once \
+                     {MESH} is gone",
+                    MESH = temps_wireguard::mesh::MESH_INTERFACE
+                ))
+            }
             LeaveStep::OverlayInterface { network, .. }
                 if networks_left.contains(&network.as_str()) =>
             {
@@ -421,6 +436,11 @@ pub fn run_plan(
             )),
             other => host.remove(other),
         };
+        if matches!(step, LeaveStep::Interface(name) if name == temps_wireguard::mesh::MESH_INTERFACE)
+            && !matches!(outcome, StepOutcome::Removed | StepOutcome::Absent)
+        {
+            mesh_left = true;
+        }
         // A network that is still there (not removed, Temps' or not) keeps
         // the interfaces it is pinned to.
         if let LeaveStep::DockerNetwork(network) = step {
@@ -1212,8 +1232,8 @@ mod tests {
         assert_eq!(
             steps[steps.len() - 2..],
             [
-                LeaveStep::Path(dir.path().join("agent.json")),
-                LeaveStep::AgentUnit
+                LeaveStep::AgentUnit,
+                LeaveStep::Path(dir.path().join("agent.json"))
             ]
         );
         assert!(!steps.iter().any(|s| matches!(s, LeaveStep::Shared(_))));
@@ -1284,6 +1304,8 @@ mod tests {
         /// The standby resolver is not confirmed stopped (still
         /// `deactivating` after its stop timed out).
         standby_running: bool,
+        /// Removing the agent's unit files fails.
+        fail_unit: bool,
     }
 
     impl LeaveHost for FakeHost {
@@ -1319,6 +1341,9 @@ mod tests {
                     name: interface, ..
                 } if self.fail_interface.as_deref() == Some(interface) => {
                     StepOutcome::Failed("Operation not permitted".to_string())
+                }
+                LeaveStep::AgentUnit if self.fail_unit => {
+                    StepOutcome::Failed("systemctl daemon-reload failed".to_string())
                 }
                 LeaveStep::StandbyResolver if self.standby_running => StepOutcome::Failed(
                     "temps-dns-standby.service did not stop (it is deactivating)".to_string(),
@@ -1416,6 +1441,50 @@ mod tests {
                 "{printed}"
             );
         }
+    }
+
+    /// A mesh interface that could not be removed keeps the lockdown table
+    /// that keeps mesh peers off this host's other ports.
+    #[test]
+    fn a_mesh_interface_that_stays_keeps_its_lockdown() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let steps = leave_plan(dir.path(), Ok(Some(NFT_LISTING)), false);
+        let mut host = FakeHost {
+            fail_interface: Some("temps-wg0".to_string()),
+            ..FakeHost::default()
+        };
+        let mut out = Vec::new();
+
+        run_plan(&mut host, &steps, BARE_RETRY, &mut out);
+
+        assert!(!host.done.iter().any(|d| d.contains("temps_mesh")));
+        let printed = String::from_utf8(out).expect("utf-8");
+        assert!(
+            printed.contains("Left nftables table inet temps_mesh: it keeps mesh peers"),
+            "{printed}"
+        );
+    }
+
+    /// Unit files that could not be removed keep `agent.json`: a retry
+    /// still finds this worker's overlay name in it.
+    #[test]
+    fn a_unit_that_could_not_be_removed_keeps_the_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("agent.json"),
+            r#"{"overlay_network_name":"tnet1"}"#,
+        )
+        .expect("config");
+        let steps = leave_plan(dir.path(), Ok(None), false);
+        let mut host = FakeHost {
+            fail_unit: true,
+            ..FakeHost::default()
+        };
+
+        let report = run_plan(&mut host, &steps, BARE_RETRY, &mut Vec::new());
+
+        assert_eq!(report.failed, 1);
+        assert!(dir.path().join("agent.json").exists());
     }
 
     /// A standby resolver not confirmed stopped keeps its files: its
@@ -1593,7 +1662,7 @@ mod tests {
         // stays, and so do the interfaces it is pinned to.
         for (failing, foreign) in [(true, false), (false, true)] {
             let dir = tempfile::tempdir().expect("tempdir");
-            let steps = leave_plan(dir.path(), Ok(None), false);
+            let steps = leave_plan(dir.path(), Ok(Some(NFT_LISTING)), false);
             let mut host = FakeHost {
                 fail_network: failing,
                 foreign_network: foreign,
@@ -1607,6 +1676,10 @@ mod tests {
             assert!(!host.done.iter().any(|d| d.contains("vxlan-temps0")));
             assert!(!host.done.iter().any(|d| d.contains("br-temps0")));
             assert!(!host.done.iter().any(|d| d.contains("temps-wg0")));
+            // The mesh lockdown stays with the mesh: without it, mesh peers
+            // reach this host's other ports (SSH).
+            assert!(!host.done.iter().any(|d| d.contains("temps_mesh")));
+            assert!(host.done.iter().any(|d| d.contains("temps_internal_proxy")));
             assert!(host.done.iter().any(|d| d.contains("temps-dns-standby")));
             let printed = String::from_utf8(out).expect("utf-8");
             assert!(
@@ -1852,14 +1925,13 @@ mod tests {
         );
         assert!(data_dir.join("agent.json").exists());
 
-        // Once everything else is gone, the unit goes last.
+        // Once everything else is gone, the unit goes, then `agent.json`.
         let mut host = FakeHost::default();
         let report = run_plan(&mut host, &steps, &retry, &mut Vec::new());
         assert_eq!(report, LeaveReport::default());
-        assert_eq!(
-            host.done.last().map(String::as_str),
-            Some("the temps-agent systemd unit files")
-        );
+        let last_two = &host.done[host.done.len() - 2..];
+        assert_eq!(last_two[0], "the temps-agent systemd unit files");
+        assert!(last_two[1].ends_with("agent.json"), "{last_two:?}");
     }
 
     /// A table listed in the plan but gone by its step (stopping the agent
