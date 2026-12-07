@@ -430,8 +430,12 @@ export function proxyLogMaxRangeDays(projectScoped: boolean): number {
 
 const HOUR_MS = 3_600_000
 const DAY_MS = 24 * HOUR_MS
-/** `OPEN_END_SKEW_TOLERANCE` on the server. */
-const OPEN_END_SLACK_MS = 5 * 60_000
+/**
+ * One minute under `OPEN_END_SKEW_TOLERANCE` (five) on the server, which
+ * measures an open window later, from its own clock: a window this page
+ * admits at the edge must still fit when the server reads it.
+ */
+const OPEN_END_SLACK_MS = 4 * 60_000
 
 function validDate(value: string | null | undefined): string | undefined {
   return value && Number.isFinite(Date.parse(value)) ? value : undefined
@@ -503,9 +507,11 @@ export function proxyLogWindow(
   const from = Date.parse(window.start)
   const to = window.end === null ? now : Date.parse(window.end)
   // The server's rules (`temps_core::time_window`): a start after the end is
-  // refused, and the width may exceed the cap by five minutes when the end is
+  // refused, and the width may exceed the cap by a few minutes when the end is
   // open (the clock moves between page and server) but not at all when fixed.
-  if (!Number.isFinite(from) || !Number.isFinite(to) || from > to) {
+  // A window with no width is refused here too: it holds no requests, and the
+  // time picker would not show it, falling back to its default range.
+  if (!Number.isFinite(from) || !Number.isFinite(to) || from >= to) {
     return { ...window, problem: 'invalid' }
   }
   const slack = window.end === null ? OPEN_END_SLACK_MS : 0

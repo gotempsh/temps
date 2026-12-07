@@ -233,6 +233,13 @@ describe('proxyLogWindow', () => {
     expect(read({ time_range: 'custom:soon/later' }).problem).toBe('invalid')
   })
 
+  test('a window with no width is reported, as the time picker refuses it', () => {
+    expect(read({ time_range: `custom:${to}/${to}` }).problem).toBe('invalid')
+    expect(
+      read({ time_range: 'custom', start_date: to, end_date: to }).problem
+    ).toBe('invalid')
+  })
+
   test('an unreadable old-style bound is reported, not treated as missing', () => {
     expect(
       read({ time_range: 'custom', start_date: 'soon', end_date: to }).problem
@@ -246,7 +253,7 @@ describe('proxyLogWindow', () => {
     ).toBe('invalid')
   })
 
-  test('like the server, an open end gets five minutes of slack and a fixed end none', () => {
+  test("an open end gets slack just under the server's five minutes, a fixed end none", () => {
     const minutesPastSevenDays = (minutes: number) =>
       new Date(now - 7 * 86_400_000 - minutes * 60_000).toISOString()
     // A start-only bookmark read two minutes late still loads.
@@ -254,6 +261,17 @@ describe('proxyLogWindow', () => {
       read({ start_date: minutesPastSevenDays(2) }).problem
     ).toBeUndefined()
     expect(read({ start_date: minutesPastSevenDays(6) }).problem).toBe(
+      'too-long'
+    )
+    // Headroom under the server's five minutes: it measures later, from its
+    // own clock, so a window at its exact edge would be refused there.
+    expect(
+      read({ start_date: minutesPastSevenDays(4) }).problem
+    ).toBeUndefined()
+    expect(read({ start_date: minutesPastSevenDays(4.5) }).problem).toBe(
+      'too-long'
+    )
+    expect(read({ start_date: minutesPastSevenDays(5) }).problem).toBe(
       'too-long'
     )
     const end = new Date(now).toISOString()
