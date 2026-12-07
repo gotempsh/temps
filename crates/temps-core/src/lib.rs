@@ -95,6 +95,7 @@ pub mod revision;
 pub mod runtime;
 pub mod s3_endpoint;
 pub mod same_origin;
+pub mod sandbox_api_token;
 pub mod sandbox_preview_relay;
 pub mod sandbox_runtime;
 pub mod secret_string;
@@ -225,6 +226,9 @@ pub use runtime::{
     initialize_process_runtime_context, ExecutionEnvironment, ExecutionEnvironmentSource,
     RuntimeConfigurationError, RuntimeContext, ServiceEndpoint, ServiceEndpointResolver,
     ServiceEndpointScheme, EXECUTION_ENVIRONMENT_VARIABLE, LEGACY_DEPLOYMENT_MODE_VARIABLE,
+};
+pub use sandbox_api_token::{
+    IssuedSandboxApiToken, SandboxApiTokenError, SandboxApiTokenIssuer, SandboxApiTokenScope,
 };
 pub use sandbox_runtime::{
     sandbox_host_name, SandboxRuntimeCredentialsError, SandboxRuntimeCredentialsProvider,

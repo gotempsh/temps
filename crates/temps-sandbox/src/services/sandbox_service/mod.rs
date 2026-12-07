@@ -66,6 +66,7 @@ mod reconcile;
 mod records;
 mod retention;
 mod source_import;
+mod temps_api;
 
 pub use access::{AccessibleSandbox, SandboxAccess, SandboxAction, SandboxCaller};
 use agent_run::{ensure_not_agent_run, run_status_is_terminal};
@@ -235,6 +236,12 @@ pub struct CreateSandboxRequest {
     /// Project to derive the repo from when `source` is absent, and to
     /// attribute the sandbox to. `None` → unattached sandbox.
     pub project_id: Option<i32>,
+    /// The deployment-token permissions (as stored: `"*"`,
+    /// `"ai_gateway:execute"`, ...) of the `TEMPS_API_TOKEN` a workspace
+    /// attached to `project_id` gets. Set by the HTTP create handler to what
+    /// the caller could grant a token directly; empty (internal callers, or
+    /// a caller that may not create deployment tokens) mints none.
+    pub temps_api_token_permissions: Vec<String>,
     /// Pre-resolved snapshot artifact (ADR-037). When `Some`, the sandbox
     /// is created via `provider.create_from_snapshot` instead of
     /// `provider.create`. Mutually exclusive with `image`; validated in the
@@ -510,6 +517,10 @@ pub struct SandboxService {
     /// Who may reach which project, when a plugin restricts that. Set once,
     /// after every plugin has registered its services.
     project_access: Arc<std::sync::OnceLock<Arc<dyn temps_core::ProjectAccessChecker>>>,
+    /// Mints the `TEMPS_API_TOKEN` of a workspace attached to a project. Set
+    /// once, after every plugin has registered its services; while unset a
+    /// workspace is created without one and its timeline says why.
+    api_tokens: Arc<std::sync::OnceLock<Arc<dyn temps_core::SandboxApiTokenIssuer>>>,
     /// Records changes made to a workspace by a project member who did not
     /// create it. Set once, after every plugin has registered its services.
     audit: Arc<std::sync::OnceLock<Arc<dyn temps_core::AuditLogger>>>,
@@ -647,6 +658,7 @@ impl SandboxService {
             control_plane_runs_no_workloads: false,
             egress_observer: Arc::new(std::sync::OnceLock::new()),
             project_access: Arc::new(std::sync::OnceLock::new()),
+            api_tokens: Arc::new(std::sync::OnceLock::new()),
             audit: Arc::new(std::sync::OnceLock::new()),
             shared_change_audits: Arc::default(),
         }

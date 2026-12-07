@@ -12504,6 +12504,129 @@ async fn test_orphaned_service_containers_migration_up_down_up() -> anyhow::Resu
     Ok(())
 }
 
+/// A deployment token can belong to a sandbox: marking the sandbox
+/// destroyed revokes its tokens and no other, deleting it removes them,
+/// and `down` drops the column and the trigger.
+#[tokio::test]
+async fn test_deployment_tokens_follow_their_sandbox_and_reverse() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261206_000004_link_deployment_tokens_to_sandboxes";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping sandbox deployment token migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    Migrator::up(&db, None).await?;
+    assert!(column_exists(&db, "deployment_tokens", "sandbox_id").await?);
+
+    db.execute_unprepared(
+        "INSERT INTO projects (id,name,repo_name,repo_owner,directory,main_branch,preset,slug,\
+         created_at,updated_at) VALUES (9601,'Token test','repo','owner','/','main','nodejs',\
+         'token-test',now(),now());
+         INSERT INTO sandboxes (id,public_id,name,project_id,status) VALUES \
+         (9601,'sbx_token_one','one',9601,'running'),(9602,'sbx_token_two','two',9601,'running');
+         INSERT INTO deployment_tokens (id,project_id,name,token_hash,token_prefix,permissions,\
+         is_active,sandbox_id,created_at,updated_at) VALUES \
+         (9601,9601,'Workspace one','h1','dt_one','[\"*\"]',true,9601,now(),now()),\
+         (9602,9601,'Workspace two','h2','dt_two','[\"*\"]',true,9602,now(),now()),\
+         (9603,9601,'Deploy','h3','dt_dep','[\"*\"]',true,NULL,now(),now());",
+    )
+    .await?;
+
+    db.execute_unprepared("UPDATE sandboxes SET status = 'paused' WHERE id = 9601")
+        .await?;
+    assert_eq!(active_unexpired_tokens(&db).await?, vec![9601, 9602, 9603]);
+    db.execute_unprepared("UPDATE sandboxes SET status = 'destroyed' WHERE id = 9601")
+        .await?;
+    assert_eq!(
+        active_unexpired_tokens(&db).await?,
+        vec![9602, 9603],
+        "only the destroyed sandbox's token is revoked"
+    );
+    db.execute_unprepared("DELETE FROM sandboxes WHERE id = 9602")
+        .await?;
+    let remaining = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS count FROM deployment_tokens WHERE id = 9602",
+        ))
+        .await?
+        .expect("count row");
+    assert_eq!(remaining.try_get::<i64>("", "count")?, 0);
+
+    // A workspace still running when the migration is rolled back.
+    db.execute_unprepared(
+        "INSERT INTO sandboxes (id,public_id,name,project_id,status) \
+         VALUES (9604,'sbx_token_four','four',9601,'running');
+         INSERT INTO deployment_tokens (id,project_id,name,token_hash,token_prefix,permissions,\
+         is_active,sandbox_id,created_at,updated_at) VALUES \
+         (9604,9601,'Workspace four','h4','dt_four','[\"*\"]',true,9604,now(),now());",
+    )
+    .await?;
+    assert_eq!(active_unexpired_tokens(&db).await?, vec![9603, 9604]);
+
+    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    assert!(!column_exists(&db, "deployment_tokens", "sandbox_id").await?);
+    assert_eq!(
+        active_unexpired_tokens(&db).await?,
+        vec![9603],
+        "a live workspace's token is revoked before it loses its owner; a deployment's is kept"
+    );
+    db.execute_unprepared(
+        "INSERT INTO sandboxes (id,public_id,name,project_id,status) \
+         VALUES (9603,'sbx_token_three','three',9601,'running');
+         UPDATE sandboxes SET status = 'destroyed' WHERE id = 9603;",
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!("no trigger is left behind: {error}"))?;
+    assert_eq!(active_unexpired_tokens(&db).await?, vec![9603]);
+
+    Migrator::up(&db, None).await?;
+    assert!(column_exists(&db, "deployment_tokens", "sandbox_id").await?);
+    Ok(())
+}
+
+/// The ids of the deployment tokens neither revoked nor expired.
+async fn active_unexpired_tokens(db: &DatabaseConnection) -> anyhow::Result<Vec<i32>> {
+    let rows = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT id FROM deployment_tokens WHERE is_active AND expires_at IS NULL ORDER BY id",
+        ))
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|row| row.try_get::<i32>("", "id"))
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
 /// F-ha-18: `service_members.monitor_dropped_at` is added nullable, so a
 /// member existing at the upgrade reads as never dropped, and `down`
 /// removes it.
