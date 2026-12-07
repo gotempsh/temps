@@ -128,6 +128,10 @@ pub struct RemoteServiceCreateResponse {
     /// servers' responses still parse). See ADR-011.
     #[serde(default)]
     pub compute_ip: Option<String>,
+    /// When the agent read `compute_ip`, in its own order of observations.
+    /// `None` from agents that predate it.
+    #[serde(default)]
+    pub observed: Option<temps_service_protocol::ObservationStamp>,
 }
 
 /// Status of a service on a remote node.
@@ -141,6 +145,14 @@ pub struct RemoteServiceStatus {
     /// `None` from agents that predate it.
     #[serde(default)]
     pub state: Option<String>,
+    /// The address the container holds on the workload overlay while it
+    /// runs. `None` from agents that predate it.
+    #[serde(default)]
+    pub compute_ip: Option<String>,
+    /// When the agent read `compute_ip`, in its own order of observations.
+    /// `None` from agents that predate it.
+    #[serde(default)]
+    pub observed: Option<temps_service_protocol::ObservationStamp>,
 }
 
 /// Request body for `exec_in_service`. Mirrors `temps_node_agent::ServiceExecRequest`
@@ -187,6 +199,10 @@ pub struct ServiceWorkloadCreateRequest {
     /// confirmed recreate) instead of creating a new one.
     #[serde(default)]
     pub replace_existing: bool,
+    /// How the agent picks the container's overlay address (see
+    /// [`temps_service_protocol::OverlayAddressHint`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay: Option<temps_service_protocol::OverlayAddressHint>,
 }
 
 impl std::fmt::Debug for ServiceWorkloadCreateRequest {
@@ -197,6 +213,7 @@ impl std::fmt::Debug for ServiceWorkloadCreateRequest {
             .field("secrets", &self.secrets.keys().collect::<Vec<_>>())
             .field("network", &self.network)
             .field("replace_existing", &self.replace_existing)
+            .field("overlay", &self.overlay)
             .finish()
     }
 }
@@ -1561,6 +1578,7 @@ mod tests {
             network: None,
             command: None,
             resource_limits: None,
+            overlay: None,
         }
     }
 
@@ -1687,6 +1705,7 @@ mod tests {
                 secrets: Default::default(),
                 network: None,
                 replace_existing: false,
+                overlay: None,
             })
             .await;
 
@@ -1849,6 +1868,7 @@ mod tests {
             network: Some("temps".to_string()),
             command: None,
             resource_limits: None,
+            overlay: None,
         };
 
         let json = serde_json::to_string(&params).unwrap();

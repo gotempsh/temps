@@ -179,6 +179,7 @@ async fn enforce_mode_sends_the_same_create_request_from_both_paths() {
             secrets: process.secret_values(),
             network: Some(temps_core::NETWORK_NAME.to_string()),
             replace_existing: false,
+            overlay: None,
         })),
     )
     .await
@@ -222,6 +223,7 @@ async fn enforce_mode_sends_the_same_create_request_from_both_paths() {
             "seeded-enforce-2".into(),
         ]),
         resource_limits: None,
+        overlay: None,
     };
     let identity = DatabaseIdentity {
         service_id: 41,
@@ -241,6 +243,7 @@ async fn enforce_mode_sends_the_same_create_request_from_both_paths() {
             secrets: process.secret_values(),
             network: params.network.clone(),
             replace_existing: false,
+            overlay: None,
         })),
     )
     .await;
@@ -429,6 +432,7 @@ async fn shadow_pass_reports_the_drift_of_each_creation_path() {
             "seeded-shadow-wk-1".into(),
         ]),
         resource_limits: None,
+        overlay: None,
     };
     let response = create_service(State(agent.clone()), Json(legacy))
         .await
@@ -453,6 +457,7 @@ async fn shadow_pass_reports_the_drift_of_each_creation_path() {
             "seeded-shadow-ok-1".into(),
         ]),
         resource_limits: None,
+        overlay: None,
     };
     let process = DatabaseProcess::from_remote_params(DatabaseEngine::Redis, &params);
     let plan = DatabaseWorkloadPlan::admit(
@@ -474,6 +479,7 @@ async fn shadow_pass_reports_the_drift_of_each_creation_path() {
             secrets: process.secret_values(),
             network: None,
             replace_existing: false,
+            overlay: None,
         })),
     )
     .await
@@ -742,6 +748,7 @@ fn worker_params(engine: DatabaseEngine, name: &str) -> RemoteServiceCreateParam
         network: Some(temps_core::NETWORK_NAME.to_string()),
         command,
         resource_limits: None,
+        overlay: None,
     }
 }
 
@@ -765,6 +772,7 @@ async fn worker_legacy_body(params: &RemoteServiceCreateParams) -> Value {
         network: params.network.clone(),
         command: params.command.clone(),
         resource_limits: None,
+        overlay: None,
     };
     let _ = create_service(
         State(agent_state(fake.docker(), "127.0.0.1")),
@@ -933,6 +941,7 @@ async fn enforce_mode_sends_the_same_create_request_from_both_paths_for_every_en
                 secrets: process.secret_values(),
                 network: Some(temps_core::NETWORK_NAME.to_string()),
                 replace_existing: false,
+                overlay: None,
             })),
         )
         .await

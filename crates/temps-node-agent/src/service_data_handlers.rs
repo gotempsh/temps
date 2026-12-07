@@ -571,7 +571,7 @@ fn overlay_hook(docker: &bollard::Docker) -> RecreateHook {
         let docker = overlay_docker.clone();
         Box::pin(async move {
             if let Err(error) =
-                crate::service_handlers::attach_to_overlay_if_present(&docker, &id).await
+                crate::service_handlers::attach_to_overlay_if_present(&docker, &id, None).await
             {
                 tracing::warn!(
                     container = %id,

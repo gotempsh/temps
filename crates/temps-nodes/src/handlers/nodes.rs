@@ -39,6 +39,7 @@ use crate::services::node_service::{
     node_address_host, HeartbeatRequest, NodeContainerRecord, NodeError, NodePlacementReference,
     NodeService, RegisterNodeRequest, RegistrationContext, ServingContainers,
 };
+pub use crate::services::standalone_address_queue::StandaloneAddressQueue;
 use crate::services::CONTROL_PLANE_NODE_ID;
 use temps_config::AppSettings;
 use temps_core::problemdetails::{self, Problem};
@@ -77,6 +78,11 @@ pub struct NodeAppState {
     /// control plane. `None` when metrics collection is not wired up; the
     /// heartbeat itself is unaffected.
     pub metrics_store: Option<Arc<dyn temps_metrics::MetricsStore>>,
+    /// Moves the record and stored address of a standalone managed service
+    /// whose container a heartbeat reports on another overlay address, and
+    /// alarms, in the background. `None` when the providers plugin is not
+    /// loaded in this process; cluster members are still followed.
+    pub service_address_follower: Option<Arc<StandaloneAddressQueue>>,
 }
 
 /// Fixed-window rate limiter for the public node-registration endpoint
@@ -373,6 +379,12 @@ pub struct HeartbeatApiRequest {
     /// when the set changes. Absent from older agents.
     #[serde(default)]
     pub overlay_addresses: Option<Vec<OverlayAddressReport>>,
+    /// When the agent listed `overlay_addresses`, in its own order of
+    /// observations. A retry of a heartbeat carries the stamp it was first
+    /// sent with. Absent from older agents, whose reports are followed in
+    /// arrival order.
+    #[serde(default)]
+    pub overlay_addresses_observed: Option<temps_service_protocol::ObservationStamp>,
     /// The VXLAN network ID this node's overlay follows (ADR 062): that of
     /// the last peer list it acted on. Absent from older agents, which run
     /// every overlay on 42.
@@ -968,6 +980,7 @@ pub struct ClusterDnsStatusResponse {
         crate::services::cluster_network::NetworkIdChange,
         OccupiedRangeReport,
         OverlayAddressReport,
+        temps_service_protocol::ObservationStamp,
         OverlayHeartbeat,
         crate::handlers::node_pairings::CreateNodePairingRequest,
         crate::handlers::node_pairings::CreateNodePairingResponse,
@@ -2733,13 +2746,28 @@ async fn node_heartbeat(
     // addresses; move the records that still name the old ones. A failure is
     // logged, not returned: the agent resends the addresses periodically.
     if let Some(addresses) = request.overlay_addresses {
-        let observed = addresses
+        let observed: Vec<(String, String)> = addresses
             .into_iter()
             .map(|a| (a.container_name, a.ip))
             .collect();
+        // Standalone services keep their address in their parameters, not
+        // in a member row: the providers plugin follows those.
+        // Only addresses inside the node's own overlay subnet, and followed
+        // in the background: the acknowledgement does not wait for it, and
+        // its deadline cannot cut a move short between record and alarm.
+        if let Some(queue) = app_state.service_address_follower.as_ref() {
+            let parsed = crate::services::node_service::addresses_within_compute_cidr(
+                node_id,
+                changes.compute_cidr.as_deref(),
+                crate::services::node_service::parse_observed_addresses(&observed),
+            );
+            // Even empty: it replaces a report still waiting, so an older
+            // one never runs after it.
+            queue.submit(node_id, parsed, request.overlay_addresses_observed.clone());
+        }
         if let Err(error) = app_state
             .node_service
-            .follow_member_addresses(node_id, observed)
+            .follow_member_addresses(node_id, changes.compute_cidr.as_deref(), observed)
             .await
         {
             warn!(node_id, %error, "could not follow the node's container overlay addresses");
@@ -5077,6 +5105,7 @@ mod join_telemetry_tests {
 
 #[cfg(test)]
 mod tests {
+
     #[test]
     fn a_reported_network_id_outside_24_bits_is_dropped() {
         assert_eq!(super::reported_vxlan_vni(1, None), None);
@@ -6249,6 +6278,7 @@ mod tests {
             alarm_service: None,
             audit_service,
             metrics_store: None,
+            service_address_follower: None,
         });
         // The production router is served with connect info; tests use `oneshot`
         // (no peer address), so inject a mock so the `ConnectInfo` extractor

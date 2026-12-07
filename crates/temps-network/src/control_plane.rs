@@ -936,10 +936,18 @@ pub async fn mesh_doctor_expectations(
     // Every member, including those reached through the hub, which are not
     // direct WireGuard peers.
     let probe_targets = mesh_probe_targets(&nodes, overlay);
+    // A node the cluster marked offline is reported as such, not as a
+    // firewall or hub problem on this host.
+    let offline_keys: std::collections::HashSet<&str> = nodes
+        .iter()
+        .filter(|node| is_offline(node))
+        .filter_map(|node| node.mesh_wg_public_key.as_deref())
+        .collect();
     let peers = crate::mesh::peers(db, None)
         .await?
         .into_iter()
         .map(|named| ExpectedPeer {
+            offline: offline_keys.contains(named.peer.public_key.as_str()),
             name: named.name,
             public_key: named.peer.public_key,
             endpoint: named.peer.endpoint,
@@ -969,6 +977,12 @@ pub async fn mesh_doctor_expectations(
     }))
 }
 
+/// Whether the control plane has marked `node` offline (its heartbeats
+/// stopped).
+fn is_offline(node: &temps_entities::nodes::Model) -> bool {
+    node.status == "offline"
+}
+
 /// Every node on the mesh, with where the control plane calls its agent API
 /// over the mesh and the first address of its overlay subnet (its bridge).
 fn mesh_probe_targets(
@@ -989,6 +1003,7 @@ fn mesh_probe_targets(
                 address,
                 overlay_gateway,
                 agent_api,
+                offline: is_offline(node),
             })
         })
         .collect();
@@ -1067,6 +1082,46 @@ mod tests {
             Some(None)
         );
         assert_eq!(mesh_probe_target("not-an-ip", "", None, true), None);
+    }
+
+    fn mesh_node(name: &str, status: &str, mesh_address: &str) -> temps_entities::nodes::Model {
+        serde_json::from_value(serde_json::json!({
+            "id": 7,
+            "name": name,
+            "token_hash": "unused",
+            "address": "https://192.0.2.20:3100",
+            "private_address": "192.0.2.20",
+            "role": "worker",
+            "status": status,
+            "labels": {},
+            "capacity": {},
+            "mesh_wg_address": mesh_address,
+            "mesh_wg_public_key": "key",
+            "dns_resolver_consecutive_failures": 0,
+            "public_ingress_enabled": false,
+            "public_ingress_unsupported_reasons": [],
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+        }))
+        .expect("node fixture matches the entity")
+    }
+
+    /// A node the cluster marked offline is a probe target the doctor
+    /// reports as offline instead of probing it and blaming the firewall.
+    #[test]
+    fn an_offline_node_is_a_probe_target_marked_offline() {
+        let targets = mesh_probe_targets(
+            &[
+                mesh_node("worker-up", "active", "10.201.0.2"),
+                mesh_node("worker-down", "offline", "10.201.0.3"),
+            ],
+            true,
+        );
+        let offline: Vec<(&str, bool)> = targets
+            .iter()
+            .map(|target| (target.name.as_str(), target.offline))
+            .collect();
+        assert_eq!(offline, vec![("worker-down", true), ("worker-up", false)]);
     }
 
     /// The peer list failed to load on tick one and loads unchanged on tick
