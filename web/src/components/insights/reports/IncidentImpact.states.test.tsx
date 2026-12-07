@@ -92,11 +92,33 @@ test('a resolved incident shows each metric against its usual value', () => {
   expect(html).toContain('Checkout API down')
   expect(html).toContain('Resolved')
   expect(html).toContain('1 h 35 min')
-  expect(html).toContain('the same hours of the previous 2 weeks')
+  expect(html).toContain('2 earlier weeks')
+  expect(html).toContain('role="img"')
   expect(html).toContain('usually 205')
   expect(html).toContain('≈ 125 fewer than usual')
   expect(html).toContain('Below every one of the last 2 weeks.')
   expect(html).toContain('Revenue during the incident')
+})
+
+test('a metric with no earlier weeks draws no bars to compare', () => {
+  const c = client()
+  c.setQueryData(
+    key,
+    response({
+      metrics: [
+        metric({
+          baseline: [],
+          baseline_mean: null,
+          verdict: 'not_enough_data',
+          verdict_reason:
+            'Only 0 earlier week(s) at the same weekday and hour to compare with; 2 are needed',
+        }),
+      ],
+    })
+  )
+  const html = render(c)
+  expect(html).toContain('Only 0 earlier week(s)')
+  expect(html).not.toContain('role="img"')
 })
 
 test('an ongoing incident says so', () => {

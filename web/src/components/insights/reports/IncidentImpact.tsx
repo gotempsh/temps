@@ -69,26 +69,28 @@ function MetricCard({ metric }: { metric: IncidentMetric }) {
             <p className="text-sm font-medium">{shortfall}</p>
           ) : null}
         </div>
-        <div
-          className="flex h-12 items-end gap-1"
-          role="img"
-          aria-label={bars
-            .map((b) => `${b.label}: ${fmtIncidentValue(metric, b.value)}`)
-            .join(', ')}
-        >
-          {bars.map((bar, index) => (
-            <div
-              key={bar.label}
-              title={`${bar.label}: ${fmtIncidentValue(metric, bar.value)}`}
-              className={
-                index === 0
-                  ? 'flex-1 rounded-sm bg-primary'
-                  : 'flex-1 rounded-sm bg-muted-foreground/30'
-              }
-              style={{ height: `${Math.max(4, (bar.value / top) * 100)}%` }}
-            />
-          ))}
-        </div>
+        {metric.baseline.length > 0 ? (
+          <div
+            className="flex h-12 items-end gap-1"
+            role="img"
+            aria-label={bars
+              .map((b) => `${b.label}: ${fmtIncidentValue(metric, b.value)}`)
+              .join(', ')}
+          >
+            {bars.map((bar, index) => (
+              <div
+                key={bar.label}
+                title={`${bar.label}: ${fmtIncidentValue(metric, bar.value)}`}
+                className={
+                  index === 0
+                    ? 'max-w-10 flex-1 rounded-sm bg-primary'
+                    : 'max-w-10 flex-1 rounded-sm bg-muted-foreground/30'
+                }
+                style={{ height: `${Math.max(4, (bar.value / top) * 100)}%` }}
+              />
+            ))}
+          </div>
+        ) : null}
         <p className="text-xs text-muted-foreground">{metric.verdict_reason}</p>
       </CardContent>
     </Card>
@@ -124,7 +126,7 @@ export function IncidentImpactView({
           label: 'Compared with',
           value: (
             <span className="inline-flex items-center gap-1">
-              the same hours of the previous {data.baseline_weeks} weeks
+              {data.baseline_weeks} earlier weeks
               <HelpPopover label="How the baseline is built">
                 {data.method}
               </HelpPopover>
