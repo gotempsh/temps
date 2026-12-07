@@ -63830,8 +63830,15 @@
             ]
           },
           "role": {
-            "$ref": "#/components/schemas/TeamRole",
-            "description": "The highest role they hold on the project, through any grant."
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TeamRole",
+                "description": "The highest fixed role whose permissions they hold on the project,\nthrough every grant together, as the access checker resolves them\n(a permission plugin's custom role included). `None` when that is\nless than any fixed role. Their stored direct role, for editing, is\n`direct_role`."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "since": {
             "description": "When they first had access.",
@@ -63852,7 +63859,6 @@
         },
         "required": [
           "user",
-          "role",
           "teams",
           "since"
         ],
@@ -63862,8 +63868,15 @@
         "description": "A team through which someone reaches a project.",
         "properties": {
           "role": {
-            "$ref": "#/components/schemas/TeamRole",
-            "description": "The role this team gives them on the project: the lower of their\nrole in the team and the team's grant."
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TeamRole",
+                "description": "The role this team gives them on the project: the highest fixed role\nwhose permissions they hold through it (their role in the team,\ncapped by the team's grant, or what a permission plugin resolves\ntheir membership to). `None` when a plugin's custom role gives less\nthan any fixed role."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "team_id": {
             "format": "int32",
@@ -63875,8 +63888,7 @@
         },
         "required": [
           "team_id",
-          "team_name",
-          "role"
+          "team_name"
         ],
         "type": "object"
       },

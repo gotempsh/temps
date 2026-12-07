@@ -30816,10 +30816,7 @@ export type ProjectPeopleResponse = {
 export type ProjectPersonResponse = {
     direct_role?: TeamRole | null;
     granted_by?: ProjectUserSummary | null;
-    /**
-     * The highest role they hold on the project, through any grant.
-     */
-    role: TeamRole;
+    role?: TeamRole | null;
     /**
      * When they first had access.
      */
@@ -30835,11 +30832,7 @@ export type ProjectPersonResponse = {
  * A team through which someone reaches a project.
  */
 export type ProjectPersonTeam = {
-    /**
-     * The role this team gives them on the project: the lower of their
-     * role in the team and the team's grant.
-     */
-    role: TeamRole;
+    role?: TeamRole | null;
     team_id: number;
     team_name: string;
 };
