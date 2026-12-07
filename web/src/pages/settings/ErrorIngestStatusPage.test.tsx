@@ -100,13 +100,13 @@ const json = (body: unknown, code = 200) =>
     headers: { 'content-type': 'application/json' },
   })
 
-function renderPage() {
+function renderPage(
+  queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+) {
   return render(
-    <QueryClientProvider
-      client={
-        new QueryClient({ defaultOptions: { queries: { retry: false } } })
-      }
-    >
+    <QueryClientProvider client={queryClient}>
       <MemoryRouter>
         <BreadcrumbProvider>
           <ErrorIngestStatusPage />
@@ -189,6 +189,48 @@ describe('Error ingest status', () => {
         /40 forwarded · 2 failed · 0 dropped since the server started/
       )
     ).toBeTruthy()
+  })
+
+  test('a failed forwarding refresh keeps the rows and says they are stale', async () => {
+    let failing = false
+    serve(
+      () => json(status()),
+      () =>
+        failing
+          ? json({ title: 'Database unavailable' }, 500)
+          : json({
+              ...emptyForwarding,
+              total_count: 1,
+              totals: { ...emptyForwarding.totals, dsns: 1, forwarded: 3 },
+              data: [
+                {
+                  dsn_id: 9,
+                  dsn_name: 'Production',
+                  project_id: 3,
+                  project_name: 'Shop',
+                  project_slug: 'shop',
+                  target_host: 'errors.example.test',
+                  forwarded: 3,
+                  failed: 0,
+                  dropped: 0,
+                  stats_since: '2026-12-06T08:00:00Z',
+                },
+              ],
+            })
+    )
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const view = renderPage(queryClient)
+    expect(await view.findByRole('link', { name: /Shop/ })).toBeTruthy()
+    failing = true
+    // Only the forwarding list: the settings read never answers here.
+    await queryClient.refetchQueries({
+      predicate: (query) =>
+        JSON.stringify(query.queryKey).includes('listForwardingStatus'),
+    })
+    expect(await view.findByText(/Forwarding status unavailable/)).toBeTruthy()
+    expect(view.getByRole('link', { name: /Shop/ })).toBeTruthy()
   })
 
   test('a refused read says access denied, with nothing to retry', async () => {

@@ -62,20 +62,34 @@ export function ForwardingStatusTable({
       </div>
     )
   }
+  // A failed refresh keeps the last rows on screen and says they are stale.
+  const stale = list.isError && (
+    <ReadFailure
+      resource="Forwarding status"
+      error={list.error}
+      cached
+      onRetry={() => void list.refetch()}
+      retrying={list.isFetching}
+    />
+  )
   const { totals } = list.data
   if (list.data.total_count === 0) {
     return (
-      <EmptyState
-        size="compact"
-        icon={Forward}
-        title="No DSN forwards to another tracker"
-        description="Turn it on per service under Errors, Settings, Automation."
-      />
+      <div className="space-y-3">
+        {stale}
+        <EmptyState
+          size="compact"
+          icon={Forward}
+          title="No DSN forwards to another tracker"
+          description="Turn it on per service under Errors, Settings, Automation."
+        />
+      </div>
     )
   }
   const totalPages = Math.max(1, Math.ceil(list.data.total_count / PAGE_SIZE))
   return (
     <div className="space-y-3">
+      {stale}
       <p className="text-sm tabular-nums">
         {totals.forwarded.toLocaleString()} forwarded ·{' '}
         {totals.failed.toLocaleString()} failed ·{' '}

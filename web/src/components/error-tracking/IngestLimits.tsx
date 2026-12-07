@@ -147,7 +147,11 @@ export function IngestLimitsEditor({
       onSubmit={handleSubmit(onSubmit)}
       className="space-y-4 text-foreground"
     >
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+      {/* Locked while saving, so an edit made then is not lost to the reset. */}
+      <fieldset
+        disabled={update.isPending}
+        className="grid grid-cols-1 gap-4 md:grid-cols-2"
+      >
         {FIELDS.map((field) => (
           <Field
             key={field.name}
@@ -165,7 +169,7 @@ export function IngestLimitsEditor({
             )}
           </Field>
         ))}
-      </div>
+      </fieldset>
       <SaveRow
         dirty={isDirty}
         saving={update.isPending}

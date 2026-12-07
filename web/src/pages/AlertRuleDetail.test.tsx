@@ -49,13 +49,13 @@ const fire = (id: number): AlertRuleFireResponse => ({
   notification_sent: id % 2 === 0,
 })
 
-function renderRule() {
+function renderRule(
+  queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+) {
   return render(
-    <QueryClientProvider
-      client={
-        new QueryClient({ defaultOptions: { queries: { retry: false } } })
-      }
-    >
+    <QueryClientProvider client={queryClient}>
       <MemoryRouter initialEntries={['/projects/shop/errors/alert-rules/4']}>
         <Routes>
           <Route
@@ -93,6 +93,31 @@ describe('AlertRuleDetail', () => {
     expect(
       view.getByRole('link', { name: 'Edit rule' }).getAttribute('href')
     ).toBe('/projects/shop/errors/alert-rules/4/edit')
+  })
+
+  test('a failed refresh keeps the fires and says they are stale', async () => {
+    let failing = false
+    mockApi({
+      [`GET ${RULE}`]: () => jsonResponse(rule()),
+      [`GET ${FIRES}`]: () =>
+        failing
+          ? jsonResponse({ title: 'Database unavailable' }, 500)
+          : jsonResponse({
+              data: [fire(1)],
+              page: 1,
+              page_size: 20,
+              total_count: 1,
+            }),
+    })
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const view = renderRule(queryClient)
+    expect(await view.findByRole('link', { name: 'TypeError 1' })).toBeTruthy()
+    failing = true
+    await queryClient.refetchQueries()
+    expect(await view.findByText(/stale/)).toBeTruthy()
+    expect(view.getByRole('link', { name: 'TypeError 1' })).toBeTruthy()
   })
 
   test('a rule that never fired says when it would, and how long fires are kept', async () => {

@@ -24,3 +24,19 @@ export function shortIdCommand(
     project: project.name,
   }
 }
+
+/** The palette row value of an issue command. */
+export function issueCommandValue(command: { url: string }): string {
+  return `issue-${command.url}`
+}
+
+/**
+ * The row Enter opens: the issue command when a short ID matched, since it
+ * is listed first, otherwise the first of the other results.
+ */
+export function firstPaletteValue(
+  issueCommand: { url: string } | null,
+  firstOtherValue: string | undefined
+): string | undefined {
+  return issueCommand ? issueCommandValue(issueCommand) : firstOtherValue
+}

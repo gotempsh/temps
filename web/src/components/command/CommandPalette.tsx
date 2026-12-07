@@ -55,7 +55,11 @@ import { resolvePluginIcon } from '@/lib/pluginIcons'
 import { TERMS, groupHref } from '@/lib/terminology'
 import { groupSectionDestinations } from '@/lib/console-scope'
 import { ALERTS_URL } from '@/lib/server-navigation'
-import { shortIdCommand } from '@/lib/command-short-id'
+import {
+  firstPaletteValue,
+  issueCommandValue,
+  shortIdCommand,
+} from '@/lib/command-short-id'
 import { isSettingsSidebarRoute } from '@/components/dashboard/primary-navigation'
 import { openOperationsTray } from '@/components/operations/operations-tray-store'
 import { CLUSTER_DNS_URL, WORKER_NODES_URL } from '@/lib/worker-nodes'
@@ -1996,10 +2000,13 @@ export function CommandPalette() {
   // Enter target) on a stale row. Driving `value` ourselves keeps the two in
   // sync on every keystroke.
   const firstResultValue = search
-    ? (visibleResults[0]?.key ??
-      (visibleLocalMatches[0]
-        ? `local-${visibleLocalMatches[0].item.id}`
-        : undefined))
+    ? firstPaletteValue(
+        issueCommand,
+        visibleResults[0]?.key ??
+          (visibleLocalMatches[0]
+            ? `local-${visibleLocalMatches[0].item.id}`
+            : undefined)
+      )
     : undefined
   useEffect(() => {
     // cmdk is the external widget being synchronised here: its highlight has
@@ -2192,7 +2199,7 @@ export function CommandPalette() {
           {issueCommand && (
             <CommandGroup heading="Issue">
               <CommandItem
-                value={`issue-${issueCommand.url}`}
+                value={issueCommandValue(issueCommand)}
                 onSelect={() => runCommand(() => navigate(issueCommand.url))}
                 className="flex items-center gap-2"
               >

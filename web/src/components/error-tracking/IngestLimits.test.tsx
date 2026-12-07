@@ -34,7 +34,7 @@ const json = (body: unknown, code = 200) =>
   })
 
 /** Answers the settings read and records each save's body. */
-function serveSettings() {
+function serveSettings(holdSave?: Promise<void>) {
   const saved: Array<Record<string, unknown>> = []
   const requested: string[] = []
   client.setConfig({
@@ -45,6 +45,7 @@ function serveSettings() {
         requested.push(`${request.method} ${new URL(request.url).pathname}`)
         if (request.method === 'PUT') {
           saved.push(await request.json())
+          await holdSave
           return json({ message: 'saved', revision: 'r2' })
         }
         return json({
@@ -86,6 +87,27 @@ describe('ingest limits', () => {
       spool_max_bytes: 512 * MiB,
     })
     expect(saved[0]?.expected_revision).toBe('r1')
+  })
+
+  test('fields are locked while a save is in flight', async () => {
+    let release = () => {}
+    const { saved } = serveSettings(
+      new Promise<void>((resolve) => {
+        release = resolve
+      })
+    )
+    const view = render(withQueries(<IngestLimitsEditor limits={limits} />))
+    const backlog = view.getByLabelText(
+      'Backlog size (MiB)'
+    ) as HTMLInputElement
+    fireEvent.change(backlog, { target: { value: '512' } })
+    fireEvent.click(view.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(saved.length).toBe(1))
+    const fields = backlog.closest('fieldset') as HTMLFieldSetElement
+    expect(fields.contains(view.getByLabelText('Concurrent writes'))).toBe(true)
+    await waitFor(() => expect(fields.disabled).toBe(true))
+    release()
+    await waitFor(() => expect(fields.disabled).toBe(false))
   })
 
   test('an out-of-range value is refused next to its field, not sent', async () => {

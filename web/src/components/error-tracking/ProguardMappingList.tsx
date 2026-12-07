@@ -93,19 +93,33 @@ export function ProguardMappingList({
       </div>
     )
   }
+  // A failed refresh keeps the last rows on screen and says they are stale.
+  const stale = list.isError && (
+    <ReadFailure
+      resource="ProGuard mappings"
+      error={list.error}
+      cached
+      onRetry={() => void list.refetch()}
+      retrying={list.isFetching}
+    />
+  )
   if (list.data.total_count === 0) {
     return (
-      <EmptyState
-        size="compact"
-        icon={FileCode2}
-        title="No mappings uploaded yet"
-        description="Android and JVM crashes show obfuscated names until one is uploaded."
-      />
+      <div className="space-y-3">
+        {stale}
+        <EmptyState
+          size="compact"
+          icon={FileCode2}
+          title="No mappings uploaded yet"
+          description="Android and JVM crashes show obfuscated names until one is uploaded."
+        />
+      </div>
     )
   }
   const totalPages = Math.max(1, Math.ceil(list.data.total_count / PAGE_SIZE))
   return (
     <div className="space-y-3">
+      {stale}
       <div className="@container">
         <Table>
           <TableHeader>

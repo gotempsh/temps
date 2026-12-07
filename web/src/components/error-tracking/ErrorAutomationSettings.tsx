@@ -17,6 +17,7 @@ import {
   getPerformanceThresholdsOptions,
   getPerformanceThresholdsQueryKey,
   listDsnsOptions,
+  listForwardingStatusQueryKey,
   updateDsnForwardingMutation,
   updateErrorAutoResolveMutation,
   updateErrorIssueTemplateMutation,
@@ -45,6 +46,7 @@ import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
 import { cn } from '@/lib/utils'
 import { TimeAgo } from '../utils/TimeAgo'
 import { readFailureServerDetail } from '@/lib/read-failure'
+import { queryKeyPrefix } from '@/lib/refresh'
 import {
   autoResolveBody,
   autoResolveFormSchema,
@@ -264,10 +266,11 @@ export function IssueTemplateForm({
     onSuccess: (next) => {
       reset(issueTemplateFormValues(next))
       toast.success('Issue template saved')
-      queryClient.setQueryData(
-        getErrorIssueTemplateQueryKey({ path: { project_id: projectId } }),
-        next
-      )
+      const key = getErrorIssueTemplateQueryKey({
+        path: { project_id: projectId },
+      })
+      queryClient.setQueryData(key, next)
+      void queryClient.invalidateQueries({ queryKey: key })
     },
   })
   return (
@@ -376,10 +379,11 @@ export function ThresholdsForm({
     onSuccess: (next) => {
       reset(values(next))
       toast.success('N+1 thresholds saved')
-      queryClient.setQueryData(
-        getPerformanceThresholdsQueryKey({ path: { project_id: projectId } }),
-        next
-      )
+      const key = getPerformanceThresholdsQueryKey({
+        path: { project_id: projectId },
+      })
+      queryClient.setQueryData(key, next)
+      void queryClient.invalidateQueries({ queryKey: key })
     },
   })
   const isDefault =
@@ -506,6 +510,11 @@ export function DsnForwardingRow({
           : `${dsn.name} stopped forwarding`
       )
       queryClient.setQueryData(key, next)
+      void queryClient.invalidateQueries({ queryKey: key })
+      // The server-wide forwarding list on the ingest status page.
+      void queryClient.invalidateQueries({
+        queryKey: queryKeyPrefix(listForwardingStatusQueryKey),
+      })
     },
   })
   const [confirmStop, setConfirmStop] = useState(false)

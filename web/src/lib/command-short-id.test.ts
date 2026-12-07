@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from 'bun:test'
-import { shortIdCommand } from './command-short-id'
+import { firstPaletteValue, shortIdCommand } from './command-short-id'
 
 const projects = [
   { slug: 'shop', name: 'Shop' },
@@ -25,5 +25,18 @@ describe('shortIdCommand', () => {
     expect(shortIdCommand('BLOG-4', projects)).toBeNull()
     expect(shortIdCommand('checkout errors', projects)).toBeNull()
     expect(shortIdCommand('', projects)).toBeNull()
+  })
+})
+
+describe('first palette row', () => {
+  test('Enter opens the issue when a short ID matched, ahead of other results', () => {
+    const issue = { url: '/projects/shop/errors/SHOP-12' }
+    expect(firstPaletteValue(issue, 'nav-/projects/shop')).toBe(
+      'issue-/projects/shop/errors/SHOP-12'
+    )
+    expect(firstPaletteValue(null, 'nav-/projects/shop')).toBe(
+      'nav-/projects/shop'
+    )
+    expect(firstPaletteValue(null, undefined)).toBeUndefined()
   })
 })

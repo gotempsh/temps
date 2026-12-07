@@ -95,7 +95,11 @@ export function AlertRuleDetail({
   }
   if (!rule.data) {
     return (
-      <div className="space-y-4" role="status" aria-label="Loading the alert rule">
+      <div
+        className="space-y-4"
+        role="status"
+        aria-label="Loading the alert rule"
+      >
         <Skeleton className="h-8 w-64" />
         <Skeleton className="h-20 w-full" />
         <FireRowsSkeleton />
@@ -204,20 +208,34 @@ export function Fires({
     )
   }
   if (isPending || !fires) return <FireRowsSkeleton />
+  // A failed refresh keeps the last rows on screen and says they are stale.
+  const stale = Boolean(error) && (
+    <ReadFailure
+      resource="Fires"
+      error={error}
+      cached
+      onRetry={onRetry}
+      retrying={retrying}
+    />
+  )
   if (fires.total_count === 0) {
     const kept = retentionLine(rule.fire_retention_days)
     return (
-      <EmptyState
-        size="compact"
-        icon={BellOff}
-        title="This rule has not fired yet"
-        description={`${triggerSummary(rule)}${kept ? ` ${kept}` : ''}`}
-      />
+      <div className="space-y-3">
+        {stale}
+        <EmptyState
+          size="compact"
+          icon={BellOff}
+          title="This rule has not fired yet"
+          description={`${triggerSummary(rule)}${kept ? ` ${kept}` : ''}`}
+        />
+      </div>
     )
   }
   const totalPages = Math.max(1, Math.ceil(fires.total_count / PAGE_SIZE))
   return (
     <div className="space-y-3">
+      {stale}
       <div className="@container">
         <Table>
           <TableHeader>

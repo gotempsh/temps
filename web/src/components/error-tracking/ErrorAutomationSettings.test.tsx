@@ -166,11 +166,14 @@ test('N+1 thresholds outside the server range are refused before saving', async 
 
 test('a DSN can forward to another tracker, and shows when it fails', async () => {
   let saved: unknown = null
+  // The server answers reads with what was last saved.
+  let stored: DsnForwardingResponse = forwardingOff
   mockApi(
     routes({
+      [`GET ${FORWARDING}`]: () => jsonResponse(stored),
       [`PUT ${FORWARDING}`]: async (r) => {
         saved = await r.json()
-        return jsonResponse({
+        stored = {
           ...forwardingOff,
           enabled: true,
           target: 'https://***@errors.example.test/42',
@@ -178,7 +181,8 @@ test('a DSN can forward to another tracker, and shows when it fails', async () =
           failed: 2,
           last_error: 'HTTP 403',
           last_error_at: '2026-12-06T10:00:00Z',
-        })
+        }
+        return jsonResponse(stored)
       },
     })
   )
@@ -316,4 +320,40 @@ test('a saved auto-resolve stays on while the setting is read again', async () =
       .getByRole('switch', { name: 'Resolve quiet issues automatically' })
       .getAttribute('aria-checked')
   ).toBe('true')
+})
+
+test('a saved template, thresholds or forwarding target is read again from the server', async () => {
+  const api = mockApi(
+    routes({
+      [`PUT ${TEMPLATE}`]: () => jsonResponse(template),
+      [`PUT ${THRESHOLDS}`]: () => jsonResponse(thresholds),
+      [`PUT ${FORWARDING}`]: () => jsonResponse(forwardingOn),
+    })
+  )
+  const reads = (path: string) =>
+    api.calls.filter((c) => c.method === 'GET' && c.path === path).length
+  const view = render(wrap(<ErrorAutomationSettings projectId={3} />))
+
+  const labels = await view.findByLabelText(/^Labels/)
+  const templateReads = reads(TEMPLATE)
+  fireEvent.change(labels, { target: { value: 'bug' } })
+  fireEvent.submit(labels.closest('form') as HTMLFormElement)
+  await waitFor(() => expect(reads(TEMPLATE)).toBeGreaterThan(templateReads))
+
+  const repeats = await view.findByLabelText(/^Repeated queries/)
+  const thresholdReads = reads(THRESHOLDS)
+  fireEvent.change(repeats, { target: { value: '7' } })
+  fireEvent.submit(repeats.closest('form') as HTMLFormElement)
+  await waitFor(() => expect(reads(THRESHOLDS)).toBeGreaterThan(thresholdReads))
+
+  await view.findByText('Not forwarding')
+  const target = view.getByLabelText('DSN to forward Production events to')
+  const forwardingReads = reads(FORWARDING)
+  fireEvent.change(target, {
+    target: { value: 'https://key@errors.example.test/1' },
+  })
+  fireEvent.click(view.getByRole('button', { name: 'Forward' }))
+  await waitFor(() =>
+    expect(reads(FORWARDING)).toBeGreaterThan(forwardingReads)
+  )
 })

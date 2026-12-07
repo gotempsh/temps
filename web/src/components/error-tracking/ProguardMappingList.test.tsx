@@ -34,18 +34,17 @@ const page = (data: ProguardMappingResponse[]) => ({
   max_mapping_bytes: 52_428_800,
 })
 
-function renderList(canDelete: boolean) {
+function renderList(
+  canDelete: boolean,
+  queryClient = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false },
+      mutations: { retry: false },
+    },
+  })
+) {
   return render(
-    <QueryClientProvider
-      client={
-        new QueryClient({
-          defaultOptions: {
-            queries: { retry: false },
-            mutations: { retry: false },
-          },
-        })
-      }
-    >
+    <QueryClientProvider client={queryClient}>
       <MemoryRouter>
         <ProguardMappingList
           projectId={3}
@@ -117,5 +116,24 @@ describe('ProguardMappingList', () => {
     const view = renderList(true)
     expect(await view.findByText('ProGuard mappings unavailable')).toBeTruthy()
     expect(view.queryByText('No mappings uploaded yet')).toBeNull()
+  })
+
+  test('a failed refresh keeps the rows and says they are stale', async () => {
+    let failing = false
+    mockApi({
+      [`GET ${LIST}`]: () =>
+        failing
+          ? jsonResponse({ title: 'Database unavailable' }, 500)
+          : jsonResponse(page([mapping])),
+    })
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const view = renderList(true, queryClient)
+    expect(await view.findByText(UUID)).toBeTruthy()
+    failing = true
+    await queryClient.refetchQueries()
+    expect(await view.findByText(/stale/)).toBeTruthy()
+    expect(view.getByText(UUID)).toBeTruthy()
   })
 })
