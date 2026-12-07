@@ -18,8 +18,8 @@ use utoipa::OpenApi;
 
 use super::InsightsAppState;
 use crate::funnels::{
-    DropOffErrorGroup, DropOffLatency, DropOffQuery, DropOffReplays, DropOffResponse,
-    ShareDifference, UnavailableSection,
+    DropOffErrorGroup, DropOffLatency, DropOffQuery, DropOffReplay, DropOffReplays,
+    DropOffResponse, ShareDifference, UnavailableSection,
 };
 
 #[derive(OpenApi)]
@@ -30,6 +30,7 @@ use crate::funnels::{
         DropOffErrorGroup,
         DropOffLatency,
         DropOffReplays,
+        DropOffReplay,
         ShareDifference,
         UnavailableSection,
     ))
@@ -49,8 +50,8 @@ pub fn routes() -> Router<Arc<InsightsAppState>> {
 /// next step and those that did not (the most recent 2,000 of each, in a
 /// window of at most 90 days), and compares them: the error groups they
 /// hit, the latency of their requests, their browsers and devices, and the
-/// replays recorded meanwhile (ids only). `findings` lists the largest
-/// differences in plain sentences. Example:
+/// replays recorded meanwhile, with the record and visitor ids a replay
+/// page takes. `findings` lists the largest differences in plain sentences. Example:
 /// `GET /projects/12/insights/funnels/3/drop-off?step=2`.
 #[utoipa::path(
     tag = "Insights",

@@ -7,7 +7,9 @@
 use std::sync::Arc;
 
 use chrono::{Duration, Utc};
-use sea_orm::{ActiveModelTrait, DatabaseConnection, Set};
+use sea_orm::{
+    ActiveModelTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, Set, Statement,
+};
 use temps_analytics_funnels::services::{CreateFunnelRequest, CreateFunnelStep, FunnelService};
 use temps_entities::{error_events, error_groups, events};
 
@@ -101,6 +103,7 @@ async fn sessions_that_dropped_are_compared_with_those_that_continued() {
 
     // Two sessions pay on Firefox; two stop at the cart on Safari and hit
     // the error there.
+    let mut dropped_visitor = None;
     for (index, (browser, pays)) in [
         ("Firefox", true),
         ("Firefox", true),
@@ -145,6 +148,7 @@ async fn sessions_that_dropped_are_compared_with_those_that_continued() {
             )
             .await;
         } else {
+            dropped_visitor = Some(visitor);
             error_events::ActiveModel {
                 error_group_id: Set(group.id),
                 project_id: Set(project_id),
@@ -161,6 +165,23 @@ async fn sessions_that_dropped_are_compared_with_those_that_continued() {
             .expect("error event");
         }
     }
+
+    // The last dropped session was recorded, starting just before its
+    // first event.
+    let dropped_visitor = dropped_visitor.expect("a session dropped");
+    let replay = db
+        .query_one(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO session_replay_sessions (session_replay_id, visitor_id, project_id, created_at, \
+                                                  url, duration, is_active) \
+             VALUES ('rec-cart-1', $1, $2, now() - interval '31 minutes', '/checkout', 60000, false) \
+             RETURNING id",
+            vec![dropped_visitor.into(), project_id.into()],
+        ))
+        .await
+        .expect("insert replay")
+        .expect("row");
+    let replay_id: i32 = replay.try_get("", "id").expect("id");
 
     let service = DropOffService::new(db.clone(), funnels, StorageProfile::postgres_only());
     let query = |step| DropOffQuery {
@@ -193,6 +214,18 @@ async fn sessions_that_dropped_are_compared_with_those_that_continued() {
     assert_eq!(error.error_group_id, group.id);
     assert_eq!((error.continued_sessions, error.dropped_sessions), (0, 2));
     assert_eq!(error.dropped_share, 1.0);
+
+    // A replay names the record and visitor its console page takes.
+    assert!(response.replays.continued.is_empty());
+    let recorded = &response.replays.dropped[0];
+    assert_eq!(
+        (
+            recorded.id,
+            recorded.visitor_id,
+            recorded.session_replay_id.as_str()
+        ),
+        (replay_id, dropped_visitor, "rec-cart-1")
+    );
 
     let safari = response
         .browsers

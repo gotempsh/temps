@@ -78,6 +78,8 @@ struct ShareRow {
 #[derive(Debug, FromQueryResult)]
 struct ReplayRow {
     continued: bool,
+    id: i32,
+    visitor_id: i32,
     session_replay_id: String,
 }
 
@@ -373,8 +375,8 @@ impl DropOffService {
         let p = b.push(project_id);
         let per_side = b.push(MAX_REPLAYS_PER_SIDE);
         let sql = format!(
-            "{prefix} SELECT continued, session_replay_id FROM ( \
-               SELECT sp.continued, r.session_replay_id, \
+            "{prefix} SELECT continued, id, visitor_id, session_replay_id FROM ( \
+               SELECT sp.continued, r.id, r.visitor_id, r.session_replay_id, \
                  ROW_NUMBER() OVER (PARTITION BY sp.continued ORDER BY r.created_at DESC, r.id DESC) AS rank \
                FROM spans sp \
                JOIN session_replay_sessions r ON r.project_id = {p} AND r.visitor_id = sp.visitor_id \
@@ -387,9 +389,14 @@ impl DropOffService {
             .await
             .map_err(InsightsError::db(project_id, "find replays"))?;
         let (continued, dropped): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| r.continued);
+        let replay = |r: ReplayRow| DropOffReplay {
+            id: r.id,
+            visitor_id: r.visitor_id,
+            session_replay_id: r.session_replay_id,
+        };
         Ok(DropOffReplays {
-            continued: continued.into_iter().map(|r| r.session_replay_id).collect(),
-            dropped: dropped.into_iter().map(|r| r.session_replay_id).collect(),
+            continued: continued.into_iter().map(replay).collect(),
+            dropped: dropped.into_iter().map(replay).collect(),
         })
     }
 }

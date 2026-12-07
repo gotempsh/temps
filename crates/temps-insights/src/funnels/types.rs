@@ -58,11 +58,22 @@ pub struct DropOffLatency {
     pub dropped_p95_ms: Option<f64>,
 }
 
-/// Replays recorded during sampled sessions, ids only, most recent first.
+/// Replays recorded during sampled sessions, most recent first.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct DropOffReplays {
-    pub continued: Vec<String>,
-    pub dropped: Vec<String>,
+    pub continued: Vec<DropOffReplay>,
+    pub dropped: Vec<DropOffReplay>,
+}
+
+/// One replay of a compared session, with the ids its console page takes.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct DropOffReplay {
+    /// The replay record's id.
+    pub id: i32,
+    /// The visitor whose session it recorded.
+    pub visitor_id: i32,
+    /// The recorder's own session id.
+    pub session_replay_id: String,
 }
 
 /// A part of the comparison that could not be computed, and why.
