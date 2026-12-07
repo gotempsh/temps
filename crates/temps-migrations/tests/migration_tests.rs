@@ -12534,7 +12534,9 @@ async fn test_service_member_monitor_dropped_at_migration_up_down_up() -> anyhow
     db.execute_unprepared("UPDATE service_members SET monitor_dropped_at = now()")
         .await?;
 
-    Migrator::down(&db, Some(steps_back_to(target))).await?;
+    // Only migrations up to the target are applied, so one step back is
+    // exactly the target, whatever was registered after it.
+    Migrator::down(&db, Some(1)).await?;
     assert!(!column_exists(&db, "service_members", "monitor_dropped_at").await?);
     Migrator::up(&db, Some(1)).await?;
     assert!(column_exists(&db, "service_members", "monitor_dropped_at").await?);
