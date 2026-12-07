@@ -379,6 +379,12 @@ pub struct ClusterMemberHealth {
     /// `replay_lag` from `pg_stat_replication`, in milliseconds. `None`
     /// for the primary or when no streaming row exists yet.
     pub replay_lag_ms: Option<i64>,
+    /// `pgautofailover.node.reportedlsn`, as a byte position: the WAL
+    /// position the node's keeper last reported (the primary's current
+    /// position, a standby's received one). `None` when the monitor did
+    /// not give one. Not part of the response.
+    #[serde(skip)]
+    pub reported_lsn: Option<i64>,
 }
 
 /// Health report for a cluster — what the UI needs to render the

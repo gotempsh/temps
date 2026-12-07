@@ -52,17 +52,18 @@ pub use manager::{
     MEMBER_REMOVING_STATUS, MEMBER_RESTART_BASE_DELAY, MEMBER_RESTART_CLAIM_STATUS,
     MEMBER_RESTART_MAX_DELAY, MEMBER_RESTART_STABLE_AFTER,
 };
+pub use manager::{
+    decision_still_holds, unwritable_primary_verdict, FormationState, UnwritablePrimaryEpisodes,
+    UnwritablePrimaryFailover, UnwritablePrimaryFailoverAudit, UnwritablePrimaryFailoverError,
+    UnwritablePrimaryVerdict, UNWRITABLE_PRIMARY_FAILOVER_AFTER,
+    UNWRITABLE_PRIMARY_FAILOVER_TIMEOUT, UNWRITABLE_PRIMARY_RETRY_AFTER,
+};
 #[cfg(all(test, feature = "docker-tests"))]
-pub(crate) use manager::{monitor_node_row, request_promotion, MONITOR_NODES_QUERY};
+pub(crate) use manager::{monitor_report_from_rows, request_promotion, MONITOR_NODES_QUERY};
 pub use manager::{routes_to, OverlayRestoreNetwork};
 pub use manager::{
     service_overrides, HealthcheckApplied, HealthcheckCapability, ServiceHealthcheck,
     ServiceHealthcheckUpdate,
-};
-pub use manager::{
-    unwritable_primary_verdict, UnwritablePrimaryEpisodes, UnwritablePrimaryFailover,
-    UnwritablePrimaryFailoverAudit, UnwritablePrimaryVerdict, UNWRITABLE_PRIMARY_FAILOVER_AFTER,
-    UNWRITABLE_PRIMARY_FAILOVER_TIMEOUT, UNWRITABLE_PRIMARY_RETRY_AFTER,
 };
 pub use manager::{ArchiveTargetTestError, ArchiveTargetTestOutcome};
 pub use manager::{

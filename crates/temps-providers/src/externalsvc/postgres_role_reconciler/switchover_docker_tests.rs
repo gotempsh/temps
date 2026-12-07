@@ -961,13 +961,8 @@ async fn monitor_report(cluster: &TestCluster) -> crate::services::ClusterHealth
         .query(crate::services::MONITOR_NODES_QUERY, &[])
         .await
         .expect("read the monitor's nodes");
-    let mut report = crate::services::ClusterHealthReport::unreadable(0, String::new());
-    report.monitor_error = None;
+    let mut report = crate::services::monitor_report_from_rows(&rows);
     report.configured_standbys = rows.len().saturating_sub(1);
-    report.members = rows
-        .iter()
-        .map(|row| crate::services::monitor_node_row(row).1)
-        .collect();
     report
 }
 
@@ -1077,6 +1072,14 @@ async fn a_primary_that_takes_no_writes_while_its_keeper_reports_is_failed_over_
             report.members,
             fx.state(&monitor).await
         );
+
+        // ---- Right before asking, the decision still holds ----
+        crate::services::decision_still_holds(
+            &fail_over,
+            &crate::services::FormationState::of(&report),
+            &monitor_report(&cluster).await,
+        )
+        .expect("nothing changed since the decision");
 
         // ---- Temps' request, to the monitor; it returns at once ----
         let client = temps_providers_postgres::query::connect_with_self_signed_tls(

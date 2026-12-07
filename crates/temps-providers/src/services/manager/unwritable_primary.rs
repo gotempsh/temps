@@ -31,7 +31,7 @@ use crate::services::cluster_state::{
     unwritable_primary,
 };
 use crate::services::*;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect, TransactionTrait};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -140,7 +140,25 @@ pub fn unwritable_primary_verdict(report: &ClusterHealthReport) -> UnwritablePri
             moving.nodename, moving.reported_state, moving.goal_state
         ));
     }
-    let standby = report
+    // F-ha-21: only a primary that last reported `primary` waited for its
+    // synchronous standby before acknowledging a commit. One in
+    // `wait_primary` (or `single`) acknowledged writes the standby may not
+    // have, which a failover would lose.
+    if primary.reported_state != "primary" {
+        return hold(format!(
+            "it last reported {}, not primary: it may have acknowledged writes without a \
+             synchronous standby, which a failover would lose",
+            primary.reported_state
+        ));
+    }
+    let Some(primary_lsn) = primary.reported_lsn else {
+        return hold(
+            "the monitor gives no WAL position for it, so a standby cannot be shown to have \
+             every write it acknowledged"
+                .to_string(),
+        );
+    };
+    let candidates: Vec<&ClusterMemberHealth> = report
         .members
         .iter()
         .filter(|m| {
@@ -152,6 +170,19 @@ pub fn unwritable_primary_verdict(report: &ClusterHealthReport) -> UnwritablePri
                 && m.candidate_priority > 0
                 && m.replication_quorum
         })
+        .collect();
+    if candidates.is_empty() {
+        return hold(
+            "no standby is a healthy, promotable secondary in the replication quorum, so a \
+             failover could lose committed writes"
+                .to_string(),
+        );
+    }
+    // The standby must have reached the last WAL position the primary
+    // reported: past it, the primary cannot have acknowledged anything.
+    let standby = candidates
+        .iter()
+        .filter(|m| m.reported_lsn.is_some_and(|lsn| lsn >= primary_lsn))
         .max_by(|a, b| {
             a.candidate_priority
                 .cmp(&b.candidate_priority)
@@ -162,18 +193,91 @@ pub fn unwritable_primary_verdict(report: &ClusterHealthReport) -> UnwritablePri
             primary: primary.nodename.clone(),
             standby: standby.nodename.clone(),
         },
-        None => hold(
-            "no standby is a healthy, promotable secondary in the replication quorum, so a \
-             failover could lose committed writes"
-                .to_string(),
-        ),
+        None => hold(format!(
+            "no standby has reached the primary's last reported WAL position {} ({}), so a \
+             failover could lose committed writes",
+            lsn_text(primary_lsn),
+            candidates
+                .iter()
+                .map(|m| format!(
+                    "{} at {}",
+                    m.nodename,
+                    m.reported_lsn
+                        .map_or_else(|| "unknown".to_string(), lsn_text)
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
     }
+}
+
+/// A WAL byte position as PostgreSQL writes an LSN (`3/0A000060`).
+fn lsn_text(lsn: i64) -> String {
+    format!("{:X}/{:08X}", lsn >> 32, lsn & 0xFFFF_FFFF)
+}
+
+/// Every member's reported and goal state, in a stable order: what must
+/// not change between deciding on a failover and asking for it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FormationState(Vec<(String, String, String)>);
+
+impl FormationState {
+    pub fn of(report: &ClusterHealthReport) -> Self {
+        let mut states: Vec<(String, String, String)> = report
+            .members
+            .iter()
+            .map(|m| {
+                (
+                    m.nodename.clone(),
+                    m.reported_state.clone(),
+                    m.goal_state.clone(),
+                )
+            })
+            .collect();
+        states.sort();
+        Self(states)
+    }
+}
+
+impl std::fmt::Display for FormationState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let states: Vec<String> = self
+            .0
+            .iter()
+            .map(|(name, reported, goal)| format!("{name}={reported}→{goal}"))
+            .collect();
+        f.write_str(&states.join(", "))
+    }
+}
+
+/// Whether the failover decided on (`decided`, over `formation`) still
+/// holds on `now`, the monitor read right before asking for it. `Err` says
+/// what changed: the request is then not made.
+pub fn decision_still_holds(
+    decided: &UnwritablePrimaryVerdict,
+    formation: &FormationState,
+    now: &ClusterHealthReport,
+) -> Result<(), String> {
+    let current = FormationState::of(now);
+    if &current != formation {
+        return Err(format!(
+            "the formation changed since the decision (was {formation}, now {current})"
+        ));
+    }
+    let verdict = unwritable_primary_verdict(now);
+    if &verdict != decided {
+        return Err(format!(
+            "the verdict changed since the decision (was {decided:?}, now {verdict:?})"
+        ));
+    }
+    Ok(())
 }
 
 /// One stretch of a cluster's primary taking no writes.
 #[derive(Debug, Clone)]
 struct Episode {
     primary: String,
+    formation: FormationState,
     since: Instant,
     asked_at: Option<Instant>,
 }
@@ -195,15 +299,17 @@ impl UnwritablePrimaryEpisodes {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Record a check of `service_id`'s cluster at `now` and say whether to
-    /// ask for a failover now: only for a
-    /// [`UnwritablePrimaryVerdict::FailOver`] whose primary has taken no
-    /// writes for [`UNWRITABLE_PRIMARY_FAILOVER_AFTER`], and at most once
-    /// per [`UNWRITABLE_PRIMARY_RETRY_AFTER`]. A `true` counts as asked.
+    /// Record a check of `service_id`'s cluster at `now`, whose members
+    /// were in `formation`, and say whether to ask for a failover now: only
+    /// for a [`UnwritablePrimaryVerdict::FailOver`] whose primary has taken
+    /// no writes, with no member changing state, for
+    /// [`UNWRITABLE_PRIMARY_FAILOVER_AFTER`], and at most once per
+    /// [`UNWRITABLE_PRIMARY_RETRY_AFTER`]. A `true` counts as asked.
     pub fn should_ask(
         &self,
         service_id: i32,
         verdict: &UnwritablePrimaryVerdict,
+        formation: &FormationState,
         now: Instant,
     ) -> bool {
         let mut episodes = self.lock();
@@ -211,17 +317,17 @@ impl UnwritablePrimaryEpisodes {
             episodes.remove(&service_id);
             return false;
         };
-        let episode = episodes.entry(service_id).or_insert_with(|| Episode {
+        let fresh = || Episode {
             primary: primary.to_string(),
+            formation: formation.clone(),
             since: now,
             asked_at: None,
-        });
-        if episode.primary != primary {
-            *episode = Episode {
-                primary: primary.to_string(),
-                since: now,
-                asked_at: None,
-            };
+        };
+        let episode = episodes.entry(service_id).or_insert_with(fresh);
+        // Another primary, or any member changing state, starts over: the
+        // bound is of one unchanged formation.
+        if episode.primary != primary || &episode.formation != formation {
+            *episode = fresh();
         }
         if !matches!(verdict, UnwritablePrimaryVerdict::FailOver { .. })
             || now.saturating_duration_since(episode.since) < UNWRITABLE_PRIMARY_FAILOVER_AFTER
@@ -262,17 +368,60 @@ impl UnwritablePrimaryEpisodes {
     }
 }
 
+/// Why a failover Temps meant to ask for was not asked, or not accepted.
+#[derive(Debug, thiserror::Error)]
+pub enum UnwritablePrimaryFailoverError {
+    #[error("cannot reach the monitor of cluster service {service_id}: {reason}")]
+    MonitorUnreachable { service_id: i32, reason: String },
+    /// Nothing was asked: the cluster no longer qualifies. Not a failure.
+    #[error(
+        "cluster service {service_id} no longer qualifies for a failover from {primary} to \
+         {standby}: {reason}"
+    )]
+    NotEligible {
+        service_id: i32,
+        primary: String,
+        standby: String,
+        reason: String,
+    },
+    #[error(
+        "the monitor of cluster service {service_id} rejected promoting {standby} away from \
+         {primary}: {reason}"
+    )]
+    PromotionRejected {
+        service_id: i32,
+        primary: String,
+        standby: String,
+        reason: String,
+    },
+    #[error(
+        "the monitor of cluster service {service_id} did not answer the request to promote \
+         {standby} within {timeout_secs}s"
+    )]
+    TimedOut {
+        service_id: i32,
+        standby: String,
+        timeout_secs: u64,
+    },
+    #[error("database error while failing over cluster service {service_id}: {source}")]
+    Database {
+        service_id: i32,
+        #[source]
+        source: sea_orm::DbErr,
+    },
+}
+
 /// A failover Temps asked the monitor for, and how the request went.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct UnwritablePrimaryFailover {
     pub primary: String,
     pub standby: String,
     pub member_id: i32,
     /// How long the primary had taken no writes when Temps asked.
     pub unwritable_for: Duration,
-    /// `Err` with why the request failed; the next one is made after
+    /// Why the request failed; the next one is made after
     /// [`UNWRITABLE_PRIMARY_RETRY_AFTER`].
-    pub outcome: Result<(), String>,
+    pub outcome: Result<(), UnwritablePrimaryFailoverError>,
 }
 
 /// Audit record of a failover Temps asked for on its own. The actor is the
@@ -305,7 +454,7 @@ impl UnwritablePrimaryFailoverAudit {
             } else {
                 "failed"
             },
-            error: failover.outcome.clone().err(),
+            error: failover.outcome.as_ref().err().map(ToString::to_string),
         }
     }
 }
@@ -345,7 +494,52 @@ fn data_member_listed_as<'a>(
         .or_else(|| data().find(|m| format!("node-{}", m.ordinal) == nodename))
 }
 
+/// Whether cluster `service`, as read under its row lock, may still be
+/// failed over: it is a running Postgres cluster. Any other status is a
+/// lifecycle action (Stop, Start, Retry, a member restart, an upgrade) or
+/// its end, which Temps does not race.
+pub(crate) fn lifecycle_allows_failover(service: &external_services::Model) -> Result<(), String> {
+    if service.topology != "cluster" || service.service_type != "postgres" {
+        return Err(format!(
+            "it is a {} {}, not a Postgres cluster",
+            service.topology, service.service_type
+        ));
+    }
+    if service.status != "running" {
+        return Err(format!(
+            "its status is now '{}', not running",
+            service.status
+        ));
+    }
+    Ok(())
+}
+
 impl ExternalServiceManager {
+    /// Lock cluster `service_id`'s row, as every lifecycle action does
+    /// before changing its status, and return the transaction holding the
+    /// lock while it is still a running Postgres cluster
+    /// ([`lifecycle_allows_failover`]); `Ok(Err(reason))` when it is not.
+    /// A Stop that begins meanwhile waits for the lock to be released.
+    pub(crate) async fn hold_running_cluster(
+        &self,
+        service_id: i32,
+    ) -> Result<Result<sea_orm::DatabaseTransaction, String>, UnwritablePrimaryFailoverError> {
+        let database = |source: sea_orm::DbErr| UnwritablePrimaryFailoverError::Database {
+            service_id,
+            source,
+        };
+        let lock = self.db.begin().await.map_err(database)?;
+        let Some(service) = external_services::Entity::find_by_id(service_id)
+            .lock_exclusive()
+            .one(&lock)
+            .await
+            .map_err(database)?
+        else {
+            return Ok(Err("the service was deleted".to_string()));
+        };
+        Ok(lifecycle_allows_failover(&service).map(|()| lock))
+    }
+
     /// Check running Postgres cluster `service` for a primary that takes no
     /// writes (F-ha-20) and, once `episodes` says it is time, ask the
     /// monitor to fail over to the in-sync standby. Returns the request
@@ -355,17 +549,15 @@ impl ExternalServiceManager {
         service: &external_services::Model,
         episodes: &UnwritablePrimaryEpisodes,
     ) -> Option<UnwritablePrimaryFailover> {
-        if service.topology != "cluster"
-            || service.service_type != "postgres"
-            || service.status != "running"
-        {
+        if lifecycle_allows_failover(service).is_err() {
             episodes.clear(service.id);
             return None;
         }
         let report = self.cluster_health(service).await;
         let verdict = unwritable_primary_verdict(&report);
+        let formation = FormationState::of(&report);
         let now = Instant::now();
-        if !episodes.should_ask(service.id, &verdict, now) {
+        if !episodes.should_ask(service.id, &verdict, &formation, now) {
             if let UnwritablePrimaryVerdict::Hold { primary, reason } = &verdict {
                 warn!(
                     service_id = service.id,
@@ -376,6 +568,7 @@ impl ExternalServiceManager {
             }
             return None;
         }
+        let decided = verdict.clone();
         let UnwritablePrimaryVerdict::FailOver { primary, standby } = verdict else {
             return None;
         };
@@ -418,34 +611,43 @@ impl ExternalServiceManager {
         );
         let outcome = match tokio::time::timeout(
             UNWRITABLE_PRIMARY_FAILOVER_TIMEOUT,
-            self.request_promotion_from_monitor(service, &members, &standby),
+            self.request_promotion_from_monitor(service.id, &members, &decided, &formation),
         )
         .await
         {
-            Ok(Ok(())) => {
+            Ok(outcome) => outcome,
+            Err(_) => Err(UnwritablePrimaryFailoverError::TimedOut {
+                service_id: service.id,
+                standby: standby.clone(),
+                timeout_secs: UNWRITABLE_PRIMARY_FAILOVER_TIMEOUT.as_secs(),
+            }),
+        };
+        match &outcome {
+            Ok(()) => info!(
+                service_id = service.id,
+                primary = %primary,
+                standby = %standby,
+                "The monitor accepted the failover away from the unwritable primary"
+            ),
+            Err(error @ UnwritablePrimaryFailoverError::NotEligible { .. }) => {
                 info!(
                     service_id = service.id,
                     primary = %primary,
                     standby = %standby,
-                    "The monitor accepted the failover away from the unwritable primary"
+                    reason = %error,
+                    "Not asking for the failover away from the unwritable primary: the cluster \
+                     changed right before"
                 );
-                Ok(())
+                return None;
             }
-            Ok(Err(error)) => Err(error),
-            Err(_) => Err(format!(
-                "the monitor did not answer the failover request within {}s",
-                UNWRITABLE_PRIMARY_FAILOVER_TIMEOUT.as_secs()
-            )),
-        };
-        if let Err(error) = &outcome {
-            warn!(
+            Err(error) => warn!(
                 service_id = service.id,
                 primary = %primary,
                 standby = %standby,
                 error = %error,
                 retry_secs = UNWRITABLE_PRIMARY_RETRY_AFTER.as_secs(),
                 "Failover away from the unwritable primary failed; asking again later"
-            );
+            ),
         }
         Some(UnwritablePrimaryFailover {
             primary,
@@ -456,46 +658,101 @@ impl ExternalServiceManager {
         })
     }
 
-    /// Connect to the monitor of cluster `service` (one of `members`), as
-    /// [`Self::cluster_health`] reads it, and [`request_promotion`] of
-    /// `standby`. `Err` says what failed.
+    /// Ask the monitor of cluster `service_id` (one of `members`) for the
+    /// `decided` failover over `formation`. Connects to the monitor as
+    /// [`Self::cluster_health`] reads it, then, holding the service row's
+    /// lock (the one every lifecycle action takes before changing its
+    /// status, so a Stop cannot begin in between), checks the cluster is
+    /// still running, reads the monitor's nodes again, and asks only if the
+    /// decision [still holds](decision_still_holds). The lock is released
+    /// when this returns, or rolled back if it is dropped on timeout.
     async fn request_promotion_from_monitor(
         &self,
-        service: &external_services::Model,
+        service_id: i32,
         members: &[service_members::Model],
-        standby: &str,
-    ) -> Result<(), String> {
+        decided: &UnwritablePrimaryVerdict,
+        formation: &FormationState,
+    ) -> Result<(), UnwritablePrimaryFailoverError> {
+        let not_eligible = |reason: String| {
+            let (primary, standby) = match decided {
+                UnwritablePrimaryVerdict::FailOver { primary, standby } => {
+                    (primary.clone(), standby.clone())
+                }
+                other => (
+                    other.primary().unwrap_or_default().to_string(),
+                    String::new(),
+                ),
+            };
+            UnwritablePrimaryFailoverError::NotEligible {
+                service_id,
+                primary,
+                standby,
+                reason,
+            }
+        };
+        let UnwritablePrimaryVerdict::FailOver { primary, standby } = decided else {
+            return Err(not_eligible(format!(
+                "no failover was decided ({decided:?})"
+            )));
+        };
+        let unreachable = |reason: String| UnwritablePrimaryFailoverError::MonitorUnreachable {
+            service_id,
+            reason,
+        };
+        let database = |source: sea_orm::DbErr| UnwritablePrimaryFailoverError::Database {
+            service_id,
+            source,
+        };
         let monitor = members
             .iter()
             .find(|m| is_role_monitor(&m.role))
-            .ok_or_else(|| format!("cluster service {} has no monitor member", service.id))?;
+            .ok_or_else(|| unreachable("the cluster has no monitor member".to_string()))?;
         let host = control_plane_member_dial_host(
             self.db.as_ref(),
             monitor.node_id,
             &monitor.container_name,
         )
         .await
-        .map_err(|reason| format!("cannot reach the monitor: {reason}"))?;
+        .map_err(unreachable)?;
         let port = monitor.port.unwrap_or(5432);
-        let conn_str = self.monitor_conn_string(service.id, &host, port).await;
+        let conn_str = self.monitor_conn_string(service_id, &host, port).await;
         let client = temps_providers_postgres::query::connect_with_self_signed_tls(&conn_str)
             .await
             .map_err(|e| {
-                format!(
-                    "monitor connect to {host}:{port} failed: {}",
+                unreachable(format!(
+                    "connecting to {host}:{port} failed: {}",
                     super::health::format_pg_error(&e)
-                )
+                ))
             })?;
+
+        let lock = self
+            .hold_running_cluster(service_id)
+            .await?
+            .map_err(not_eligible)?;
+        let rows = client
+            .query(super::health::MONITOR_NODES_QUERY, &[])
+            .await
+            .map_err(|e| {
+                unreachable(format!(
+                    "reading its nodes again failed: {}",
+                    super::health::format_pg_error(&e)
+                ))
+            })?;
+        let now = super::health::monitor_report_from_rows(&rows);
+        decision_still_holds(decided, formation, &now).map_err(not_eligible)?;
+        let rejected = |reason: String| UnwritablePrimaryFailoverError::PromotionRejected {
+            service_id,
+            primary: primary.clone(),
+            standby: standby.clone(),
+            reason,
+        };
         match request_promotion(&client, standby).await {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(format!(
-                "the monitor had nothing to do: {standby} is already the primary"
-            )),
-            Err(e) => Err(format!(
-                "the monitor refused to promote {standby}: {}",
-                super::health::format_pg_error(&e)
-            )),
+            Ok(true) => {}
+            Ok(false) => return Err(rejected(format!("{standby} is already the primary"))),
+            Err(e) => return Err(rejected(super::health::format_pg_error(&e))),
         }
+        lock.commit().await.map_err(database)?;
+        Ok(())
     }
 }
 

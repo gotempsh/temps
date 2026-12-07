@@ -202,7 +202,8 @@ pub(crate) const MONITOR_NODES_QUERY: &str =
             EXTRACT(EPOCH FROM (now() - reporttime))::int8 AS sec_since_report, \
             candidatepriority::int4, \
             replicationquorum::bool, \
-            nodeid::int8 \
+            nodeid::int8, \
+            (reportedlsn - '0/0'::pg_lsn)::int8 AS reported_lsn \
      FROM pgautofailover.node";
 
 /// A [`MONITOR_NODES_QUERY`] row: the node's monitor `nodeid` and its
@@ -222,8 +223,18 @@ pub(crate) fn monitor_node_row(row: &tokio_postgres::Row) -> (i64, ClusterMember
             replication_quorum: row.get(8),
             sync_state: None,
             replay_lag_ms: None,
+            reported_lsn: row.try_get(10).ok().flatten(),
         },
     )
+}
+
+/// A report of the monitor's nodes from the [`MONITOR_NODES_QUERY`] rows
+/// `rows`, without replication state or Temps' own member records.
+pub(crate) fn monitor_report_from_rows(rows: &[tokio_postgres::Row]) -> ClusterHealthReport {
+    let mut report = ClusterHealthReport::unreadable(0, String::new());
+    report.monitor_error = None;
+    report.members = rows.iter().map(|row| monitor_node_row(row).1).collect();
+    report
 }
 
 impl ExternalServiceManager {

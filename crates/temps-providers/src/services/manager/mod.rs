@@ -44,7 +44,7 @@ mod stale_member_links;
 mod stats_poll;
 mod unwritable_primary;
 #[cfg(all(test, feature = "docker-tests"))]
-pub(crate) use health::{monitor_node_row, MONITOR_NODES_QUERY};
+pub(crate) use health::{monitor_report_from_rows, MONITOR_NODES_QUERY};
 #[cfg(all(test, feature = "docker-tests"))]
 pub(crate) use unwritable_primary::request_promotion;
 mod wal_health;
@@ -85,8 +85,9 @@ pub use stats_poll::{
     CPU_LIMIT_REFRESH,
 };
 pub use unwritable_primary::{
-    unwritable_primary_verdict, UnwritablePrimaryEpisodes, UnwritablePrimaryFailover,
-    UnwritablePrimaryFailoverAudit, UnwritablePrimaryVerdict, UNWRITABLE_PRIMARY_FAILOVER_AFTER,
+    decision_still_holds, unwritable_primary_verdict, FormationState, UnwritablePrimaryEpisodes,
+    UnwritablePrimaryFailover, UnwritablePrimaryFailoverAudit, UnwritablePrimaryFailoverError,
+    UnwritablePrimaryVerdict, UNWRITABLE_PRIMARY_FAILOVER_AFTER,
     UNWRITABLE_PRIMARY_FAILOVER_TIMEOUT, UNWRITABLE_PRIMARY_RETRY_AFTER,
 };
 pub(crate) use wal_health::record_wal_outcome;

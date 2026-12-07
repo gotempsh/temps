@@ -68,6 +68,7 @@ pub(super) fn cluster_member_health(nodename: &str, reported_state: &str) -> Clu
         replication_quorum: true,
         sync_state: None,
         replay_lag_ms: None,
+        reported_lsn: Some(0x0300_0000),
     }
 }
 

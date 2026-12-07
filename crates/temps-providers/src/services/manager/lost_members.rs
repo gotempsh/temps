@@ -575,6 +575,7 @@ mod tests {
             replication_quorum: true,
             sync_state: None,
             replay_lag_ms: None,
+            reported_lsn: None,
         }
     }
 

@@ -18,6 +18,10 @@ fn stuck_primary_report() -> ClusterHealthReport {
     ])
 }
 
+fn formation() -> FormationState {
+    FormationState::of(&stuck_primary_report())
+}
+
 fn fail_over() -> UnwritablePrimaryVerdict {
     UnwritablePrimaryVerdict::FailOver {
         primary: "app-ha-1".to_string(),
@@ -152,30 +156,35 @@ fn a_failover_is_asked_once_the_primary_stays_unwritable() {
     let t0 = Instant::now();
     let at = |secs: u64| t0 + Duration::from_secs(secs);
 
-    assert!(!episodes.should_ask(7, &fail_over(), t0));
-    assert!(!episodes.should_ask(7, &fail_over(), at(30)));
-    assert!(episodes.should_ask(7, &fail_over(), at(60)));
+    assert!(!episodes.should_ask(7, &fail_over(), &formation(), t0));
+    assert!(!episodes.should_ask(7, &fail_over(), &formation(), at(30)));
+    assert!(episodes.should_ask(7, &fail_over(), &formation(), at(60)));
     assert_eq!(
         episodes.unwritable_for(7, at(60)),
         Some(Duration::from_secs(60))
     );
-    assert!(!episodes.should_ask(7, &fail_over(), at(90)));
-    assert!(!episodes.should_ask(7, &fail_over(), at(60 + 299)));
-    assert!(episodes.should_ask(7, &fail_over(), at(60 + 300)));
+    assert!(!episodes.should_ask(7, &fail_over(), &formation(), at(90)));
+    assert!(!episodes.should_ask(7, &fail_over(), &formation(), at(60 + 299)));
+    assert!(episodes.should_ask(7, &fail_over(), &formation(), at(60 + 300)));
 
     // Writing again ends the episode.
-    assert!(!episodes.should_ask(7, &UnwritablePrimaryVerdict::Writable, at(400)));
+    assert!(!episodes.should_ask(
+        7,
+        &UnwritablePrimaryVerdict::Writable,
+        &formation(),
+        at(400)
+    ));
     assert!(episodes.is_empty());
-    assert!(!episodes.should_ask(7, &fail_over(), at(401)));
-    assert!(episodes.should_ask(7, &fail_over(), at(461)));
+    assert!(!episodes.should_ask(7, &fail_over(), &formation(), at(401)));
+    assert!(episodes.should_ask(7, &fail_over(), &formation(), at(461)));
 
     // Another stuck primary is another episode.
     let other = UnwritablePrimaryVerdict::FailOver {
         primary: "app-ha-2".to_string(),
         standby: "app-ha-1".to_string(),
     };
-    assert!(!episodes.should_ask(7, &other, at(462)));
-    assert!(episodes.should_ask(7, &other, at(522)));
+    assert!(!episodes.should_ask(7, &other, &formation(), at(462)));
+    assert!(episodes.should_ask(7, &other, &formation(), at(522)));
 }
 
 /// A hold is not asked on, but the time counts: once a standby is ready,
@@ -188,11 +197,11 @@ fn time_on_hold_counts_towards_the_bound() {
         primary: "app-ha-1".to_string(),
         reason: "the monitor is already moving app-ha-2".to_string(),
     };
-    assert!(!episodes.should_ask(7, &hold, t0));
-    assert!(!episodes.should_ask(7, &hold, t0 + Duration::from_secs(90)));
-    assert!(episodes.should_ask(7, &fail_over(), t0 + Duration::from_secs(95)));
+    assert!(!episodes.should_ask(7, &hold, &formation(), t0));
+    assert!(!episodes.should_ask(7, &hold, &formation(), t0 + Duration::from_secs(90)));
+    assert!(episodes.should_ask(7, &fail_over(), &formation(), t0 + Duration::from_secs(95)));
 
-    episodes.should_ask(8, &hold, t0);
+    episodes.should_ask(8, &hold, &formation(), t0);
     episodes.retain(&HashSet::from([8]));
     assert_eq!(episodes.len(), 1);
     episodes.clear(8);
@@ -261,9 +270,226 @@ fn the_failover_is_audited_as_the_servers_own_action() {
     assert!(json.contains("\"unwritable_for_secs\":64"), "{json}");
     assert!(!json.contains("\"error\""), "{json}");
 
-    failover.outcome = Err("pg_autoctl perform promotion failed (exit 1)".to_string());
+    failover.outcome = Err(UnwritablePrimaryFailoverError::PromotionRejected {
+        service_id: 7,
+        primary: "app-ha-1".to_string(),
+        standby: "app-ha-2".to_string(),
+        reason: "cannot fail over: group 0 has no stable primary".to_string(),
+    });
     let json = AuditOperation::serialize(&UnwritablePrimaryFailoverAudit::new(&service, &failover))
         .expect("serialize");
     assert!(json.contains("\"outcome\":\"failed\""), "{json}");
-    assert!(json.contains("perform promotion failed"), "{json}");
+    assert!(
+        json.contains(
+            "the monitor of cluster service 7 rejected promoting app-ha-2 away from app-ha-1"
+        ),
+        "{json}"
+    );
+}
+
+/// F-ha-21: a primary in `wait_primary` acknowledged writes without a
+/// synchronous standby, which a failover would lose: no request.
+#[test]
+fn a_primary_without_a_synchronous_standby_is_not_failed_over() {
+    for state in ["wait_primary", "single"] {
+        let mut report = stuck_primary_report();
+        report.members[0].reported_state = state.to_string();
+        report.members[0].goal_state = state.to_string();
+        let verdict = unwritable_primary_verdict(&report);
+        assert!(
+            matches!(&verdict, UnwritablePrimaryVerdict::Hold { reason, .. }
+                if reason.contains(&format!("last reported {state}, not primary"))),
+            "{state}: {verdict:?}"
+        );
+    }
+}
+
+/// F-ha-21: a standby behind the primary's last reported WAL position may
+/// miss acknowledged writes, and a position the monitor does not give
+/// cannot be shown to be caught up: no request.
+#[test]
+fn a_lagging_or_unknown_standby_position_means_no_request() {
+    let mut lagging = stuck_primary_report();
+    lagging.members[0].reported_lsn = Some(0x0300_0100);
+    lagging.members[1].reported_lsn = Some(0x0300_00F8);
+    let verdict = unwritable_primary_verdict(&lagging);
+    assert!(
+        matches!(&verdict, UnwritablePrimaryVerdict::Hold { reason, .. }
+            if reason.contains("0/03000100") && reason.contains("app-ha-2 at 0/030000F8")),
+        "{verdict:?}"
+    );
+
+    let mut unknown_standby = stuck_primary_report();
+    unknown_standby.members[1].reported_lsn = None;
+    assert!(matches!(
+        unwritable_primary_verdict(&unknown_standby),
+        UnwritablePrimaryVerdict::Hold { .. }
+    ));
+
+    let mut unknown_primary = stuck_primary_report();
+    unknown_primary.members[0].reported_lsn = None;
+    let verdict = unwritable_primary_verdict(&unknown_primary);
+    assert!(
+        matches!(&verdict, UnwritablePrimaryVerdict::Hold { reason, .. }
+            if reason.contains("no WAL position")),
+        "{verdict:?}"
+    );
+
+    // A standby past the primary's position is fine; one caught up is
+    // chosen over a preferred one that lags.
+    let mut ahead = stuck_primary_report();
+    ahead.members[1].reported_lsn = Some(0x0300_0100);
+    assert_eq!(unwritable_primary_verdict(&ahead), fail_over());
+    let mut preferred = cluster_member_health("app-ha-3", "secondary");
+    preferred.candidate_priority = 150;
+    preferred.reported_lsn = Some(0x0200_0000);
+    ahead.members.push(preferred);
+    assert_eq!(unwritable_primary_verdict(&ahead), fail_over());
+}
+
+/// Right before asking, the monitor is read again: any member changing
+/// state, or the verdict changing (a standby falling behind), skips it.
+#[test]
+fn the_request_is_skipped_when_the_cluster_changed_since_the_decision() {
+    let decided = fail_over();
+    let formation = formation();
+    assert_eq!(
+        decision_still_holds(&decided, &formation, &stuck_primary_report()),
+        Ok(())
+    );
+
+    let mut moved = stuck_primary_report();
+    moved.members[1].goal_state = "prepare_promotion".to_string();
+    let changed = decision_still_holds(&decided, &formation, &moved).unwrap_err();
+    assert!(changed.contains("formation changed"), "{changed}");
+    assert!(
+        changed.contains("app-ha-2=secondary→prepare_promotion"),
+        "{changed}"
+    );
+
+    let mut behind = stuck_primary_report();
+    behind.members[0].reported_lsn = Some(0x0400_0000);
+    let changed = decision_still_holds(&decided, &formation, &behind).unwrap_err();
+    assert!(changed.contains("verdict changed"), "{changed}");
+}
+
+/// The 60s bound is of one unchanged formation: a member changing state
+/// starts it over.
+#[test]
+fn a_formation_change_restarts_the_bound() {
+    let episodes = UnwritablePrimaryEpisodes::default();
+    let t0 = Instant::now();
+    assert!(!episodes.should_ask(7, &fail_over(), &formation(), t0));
+    let mut moved = stuck_primary_report();
+    moved.members[1].reported_state = "catchingup".to_string();
+    moved.members[1].goal_state = "catchingup".to_string();
+    let hold = unwritable_primary_verdict(&moved);
+    assert!(!episodes.should_ask(
+        7,
+        &hold,
+        &FormationState::of(&moved),
+        t0 + Duration::from_secs(30)
+    ));
+    assert!(!episodes.should_ask(7, &fail_over(), &formation(), t0 + Duration::from_secs(70)));
+    assert!(episodes.should_ask(7, &fail_over(), &formation(), t0 + Duration::from_secs(130)));
+}
+
+/// Greptile on #2323: the request is made only while the cluster, read
+/// under its row lock, is still a running Postgres cluster. A Stop, Start,
+/// Retry, member restart or upgrade under way, or a finished Stop, skips it.
+#[test]
+fn only_a_running_postgres_cluster_may_be_failed_over() {
+    let mut service = encrypted_service_model(7, serde_json::json!({}));
+    service.topology = "cluster".to_string();
+    service.service_type = "postgres".to_string();
+    service.status = "running".to_string();
+    assert_eq!(lifecycle_allows_failover(&service), Ok(()));
+    for status in [
+        "stopping",
+        "stopped",
+        "starting",
+        "restarting",
+        "upgrading",
+        "failed",
+    ] {
+        service.status = status.to_string();
+        let reason = lifecycle_allows_failover(&service).unwrap_err();
+        assert!(
+            reason.contains(&format!("'{status}'")),
+            "{status}: {reason}"
+        );
+    }
+    service.status = "running".to_string();
+    service.topology = "standalone".to_string();
+    assert!(lifecycle_allows_failover(&service).is_err());
+}
+
+/// Every failure names the cluster and the members involved.
+#[test]
+fn failover_errors_name_the_cluster_and_members() {
+    let not_eligible = UnwritablePrimaryFailoverError::NotEligible {
+        service_id: 7,
+        primary: "app-ha-1".to_string(),
+        standby: "app-ha-2".to_string(),
+        reason: "its status is now 'stopping', not running".to_string(),
+    };
+    assert_eq!(
+        not_eligible.to_string(),
+        "cluster service 7 no longer qualifies for a failover from app-ha-1 to app-ha-2: its \
+         status is now 'stopping', not running"
+    );
+    let timed_out = UnwritablePrimaryFailoverError::TimedOut {
+        service_id: 7,
+        standby: "app-ha-2".to_string(),
+        timeout_secs: 30,
+    };
+    assert!(timed_out.to_string().contains("service 7"));
+    assert!(timed_out.to_string().contains("app-ha-2"));
+}
+
+/// Greptile on #2323: the cluster is checked under the row lock lifecycle
+/// actions take (`FOR UPDATE`), so a Stop that began first is seen, and
+/// one that begins later waits until the request is made.
+#[tokio::test]
+async fn the_request_holds_the_lifecycle_row_lock_and_skips_a_stopping_cluster() {
+    use sea_orm::{DatabaseBackend, MockDatabase};
+    use std::sync::Arc;
+
+    let mut stopping = encrypted_service_model(7, serde_json::json!({}));
+    stopping.topology = "cluster".to_string();
+    stopping.service_type = "postgres".to_string();
+    stopping.status = "stopping".to_string();
+    let mut running = stopping.clone();
+    running.status = "running".to_string();
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![stopping], vec![running]])
+            .into_connection(),
+    );
+    let Some(manager) = crate::services::test_support::mock_manager(db.clone()) else {
+        eprintln!("Docker not available, skipping");
+        return;
+    };
+
+    let skipped = manager
+        .hold_running_cluster(7)
+        .await
+        .expect("no database error");
+    assert_eq!(
+        skipped.err().as_deref(),
+        Some("its status is now 'stopping', not running")
+    );
+    let held = manager
+        .hold_running_cluster(7)
+        .await
+        .expect("no database error");
+    assert!(held.is_ok(), "a running cluster is held");
+    drop(held);
+    drop(manager);
+
+    let log = format!(
+        "{:?}",
+        Arc::try_unwrap(db).ok().map(|db| db.into_transaction_log())
+    );
+    assert!(log.contains("FOR UPDATE"), "{log}");
 }
