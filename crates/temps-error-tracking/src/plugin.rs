@@ -756,7 +756,7 @@ impl TempsPlugin for ErrorTrackingPlugin {
         let source_map_state = Arc::new(crate::handlers::source_map_handlers::SourceMapAppState {
             source_map_service: source_map_service.clone(),
             audit_service: audit_service.clone(),
-            project_access_checker,
+            project_access_checker: project_access_checker.clone(),
         });
         let source_map_routes = crate::handlers::source_map_handlers::configure_source_map_routes()
             .with_state(source_map_state);
@@ -777,6 +777,10 @@ impl TempsPlugin for ErrorTrackingPlugin {
                     .clone(),
                 forwarder: context
                     .require_service::<crate::sentry::forwarding::EnvelopeForwarder>(),
+                started_at: context
+                    .require_service::<crate::sentry::forwarding::EnvelopeForwarder>()
+                    .started_at(),
+                project_access_checker,
             }),
         );
 

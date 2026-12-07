@@ -70,6 +70,37 @@ struct RateLimitRefusals {
     project: AtomicU64,
     /// Refused because the global unresolved-credential budget was spent.
     unknown_key: AtomicU64,
+    /// Each refused project's count and last refusal. Written only when a
+    /// request is refused, so never on the admitted path; one entry per
+    /// project, like the buckets.
+    by_project: std::sync::Mutex<HashMap<i32, ProjectRateLimited>>,
+}
+
+/// How often one project was refused for being over its per-minute limit,
+/// since the server started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProjectRateLimited {
+    pub refused_requests: u64,
+    pub last_refused_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl RateLimitRefusals {
+    fn refused_over_limit(&self, project_id: i32) {
+        self.project.fetch_add(1, Ordering::Relaxed);
+        let now = chrono::Utc::now();
+        if let Ok(mut by_project) = self.by_project.lock() {
+            by_project
+                .entry(project_id)
+                .and_modify(|entry| {
+                    entry.refused_requests += 1;
+                    entry.last_refused_at = now;
+                })
+                .or_insert(ProjectRateLimited {
+                    refused_requests: 1,
+                    last_refused_at: now,
+                });
+        }
+    }
 }
 
 impl Default for IngestRateLimiter {
@@ -90,6 +121,16 @@ impl IngestRateLimiter {
     /// since the server started.
     pub fn refused_over_project_limit(&self) -> u64 {
         self.refusals.project.load(Ordering::Relaxed)
+    }
+
+    /// How often `project_id` was refused for being over its limit since the
+    /// server started; `None` when it never was.
+    pub fn project_refusals(&self, project_id: i32) -> Option<ProjectRateLimited> {
+        self.refusals
+            .by_project
+            .lock()
+            .ok()
+            .and_then(|by_project| by_project.get(&project_id).copied())
     }
 
     /// Requests refused because the unresolved-credential budget was spent,
@@ -116,7 +157,7 @@ impl IngestRateLimiter {
         timestamps.retain(|t| *t > window_start);
 
         if timestamps.len() >= limit {
-            self.refusals.project.fetch_add(1, Ordering::Relaxed);
+            self.refusals.refused_over_limit(project_id);
             return false;
         }
 
@@ -153,7 +194,7 @@ impl IngestRateLimiter {
         timestamps.retain(|t| *t > window_start);
 
         if timestamps.len() >= limit {
-            self.refusals.project.fetch_add(1, Ordering::Relaxed);
+            self.refusals.refused_over_limit(project_id);
             return Admission::Denied;
         }
 
@@ -253,6 +294,24 @@ mod tests {
         assert!(limiter.unresolved_budget_exhausted().await);
         assert_eq!(limiter.refused_unknown_key_budget(), 1);
         assert_eq!(limiter.refused_over_project_limit(), 2);
+    }
+
+    #[tokio::test]
+    async fn each_project_keeps_its_own_refusals() {
+        let limiter = IngestRateLimiter::new();
+        let before = chrono::Utc::now();
+        assert!(limiter.check(7, Some(1)).await);
+        assert_eq!(limiter.project_refusals(7), None, "admitted is not refused");
+        assert!(!limiter.check(7, Some(1)).await);
+        assert_eq!(limiter.check_reserving(7, Some(1)).await, Admission::Denied);
+        let refused = limiter.project_refusals(7).expect("refused");
+        assert_eq!(refused.refused_requests, 2);
+        assert!(refused.last_refused_at >= before);
+        assert_eq!(
+            limiter.project_refusals(8),
+            None,
+            "another project is clean"
+        );
     }
 
     #[tokio::test]

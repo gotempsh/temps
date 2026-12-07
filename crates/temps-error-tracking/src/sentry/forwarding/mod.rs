@@ -479,6 +479,11 @@ impl EnvelopeForwarder {
             .unwrap_or_else(|| ForwardStatus::empty(self.started_at))
     }
 
+    /// When this forwarder began counting: the server's start.
+    pub fn started_at(&self) -> DateTime<Utc> {
+        self.started_at
+    }
+
     /// Bytes queued or being sent.
     pub fn inflight_bytes(&self) -> usize {
         self.inflight.load(Ordering::Acquire)
