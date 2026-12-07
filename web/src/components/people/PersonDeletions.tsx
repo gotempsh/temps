@@ -8,6 +8,7 @@ import {
   Callout,
   DataTable,
   Detail,
+  HelpPopover,
   PageHeader,
   PageState,
   RecordLink,
@@ -190,6 +191,23 @@ export function DeletionRecord({ record }: { record: PersonDeletionResponse }) {
               ? fmtDateTime(record.retry_after)
               : '—',
         },
+        ...(record.replica_sweep_after
+          ? [
+              {
+                label: 'Final sweep',
+                value: (
+                  <span className="inline-flex items-center gap-1">
+                    {fmtDateTime(record.replica_sweep_after)}
+                    <HelpPopover label="Why a final sweep">
+                      The proxy may still write request logs under the
+                      person&apos;s ids until its id cache expires, so
+                      ClickHouse is cleared of them once more after that.
+                    </HelpPopover>
+                  </span>
+                ),
+              },
+            ]
+          : []),
       ]}
       main={
         <div className="space-y-4">

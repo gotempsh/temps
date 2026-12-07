@@ -95,3 +95,15 @@ test('a failing step says when it retries, a failed one how often it tried', () 
   )
   expect(failed).toContain('Failed after 5 attempts.')
 })
+
+test('a final sweep still to run shows when it runs', () => {
+  const html = renderToStaticMarkup(
+    <DeletionRecord
+      record={record({ replica_sweep_after: '2026-12-01T11:05:09Z' })}
+    />
+  )
+  expect(html).toContain('Final sweep')
+  expect(
+    renderToStaticMarkup(<DeletionRecord record={record()} />)
+  ).not.toContain('Final sweep')
+})
