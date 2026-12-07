@@ -355,13 +355,19 @@ fn the_request_is_skipped_when_the_cluster_changed_since_the_decision() {
     let decided = fail_over();
     let formation = formation();
     assert_eq!(
-        decision_still_holds(&decided, &formation, &stuck_primary_report()),
+        decision_still_holds(
+            &decided,
+            &formation,
+            &stuck_primary_report(),
+            &|_: &str| Ok(())
+        ),
         Ok(())
     );
 
     let mut moved = stuck_primary_report();
     moved.members[1].goal_state = "prepare_promotion".to_string();
-    let changed = decision_still_holds(&decided, &formation, &moved).unwrap_err();
+    let changed =
+        decision_still_holds(&decided, &formation, &moved, &|_: &str| Ok(())).unwrap_err();
     assert!(changed.contains("formation changed"), "{changed}");
     assert!(
         changed.contains("app-ha-2=secondary→prepare_promotion"),
@@ -370,7 +376,8 @@ fn the_request_is_skipped_when_the_cluster_changed_since_the_decision() {
 
     let mut behind = stuck_primary_report();
     behind.members[0].reported_lsn = Some(0x0400_0000);
-    let changed = decision_still_holds(&decided, &formation, &behind).unwrap_err();
+    let changed =
+        decision_still_holds(&decided, &formation, &behind, &|_: &str| Ok(())).unwrap_err();
     assert!(changed.contains("verdict changed"), "{changed}");
 }
 
@@ -508,7 +515,7 @@ async fn a_stopping_cluster_is_seen_under_the_lifecycle_row_lock() {
     };
     let ran = std::sync::atomic::AtomicBool::new(false);
     let result = manager
-        .with_running_cluster_held(7, not_eligible, || async {
+        .with_running_cluster_held(7, None, not_eligible, || async {
             ran.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         })
@@ -535,7 +542,7 @@ async fn a_stalled_monitor_releases_the_row_lock_within_the_bound() {
     };
     let started = tokio::time::Instant::now();
     let result: Result<(), _> = manager
-        .with_running_cluster_held(7, not_eligible, std::future::pending)
+        .with_running_cluster_held(7, None, not_eligible, std::future::pending)
         .await;
     assert!(
         matches!(
@@ -561,7 +568,7 @@ async fn a_request_made_in_time_commits_and_releases_the_lock() {
         return;
     };
     let value = manager
-        .with_running_cluster_held(7, not_eligible, || async { Ok(42) })
+        .with_running_cluster_held(7, None, not_eligible, || async { Ok(42) })
         .await
         .expect("held and run");
     assert_eq!(value, 42);
@@ -773,10 +780,13 @@ fn a_stale_standby_is_not_offered_and_a_held_failover_says_why() {
     report.members[0].goal_state = "wait_primary".to_string();
     let detail = report.protection().detail;
     assert!(
-        detail.contains("Temps is not asking the monitor to fail over on its own")
-            && detail.contains("app-ha-2 can take over"),
+        detail.contains("Temps is not asking the monitor to fail over: ")
+            && detail.contains("Do not promote a standby by hand"),
         "{detail}"
     );
+    // CodeRabbit on #2323: a held failover never comes with advice to
+    // promote, as the hold may be what keeps acknowledged writes.
+    assert!(!detail.contains("promote it"), "{detail}");
 
     // A healthy primary with only a stale standby is not protected either.
     let mut healthy = health_report(vec![
@@ -808,4 +818,351 @@ fn a_failover_without_a_writer_is_not_protected() {
         "{}",
         protection.detail
     );
+}
+
+/// Greptile on #2323: everything read while the row lock is held goes
+/// through the lock's own transaction. On a pool of one connection
+/// (`TEMPS_DB_MAX_CONNECTIONS=1`) a read through the pool would wait for
+/// the connection the lock holds, and the failover would never be asked.
+/// The standby's member row is read under the lock, so a removal is seen.
+#[tokio::test]
+async fn the_standby_is_checked_under_the_lock_on_a_one_connection_pool() {
+    use sea_orm::{ActiveModelTrait, Set};
+    let database = match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(database) => database,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker runtime unavailable, skipping");
+            return;
+        }
+        Err(error) => panic!("could not create the test database: {error}"),
+    };
+    let mut options = sea_orm::ConnectOptions::new(database.database_url.clone());
+    options
+        .max_connections(1)
+        .min_connections(1)
+        .acquire_timeout(Duration::from_secs(3));
+    let db = std::sync::Arc::new(
+        sea_orm::Database::connect(options)
+            .await
+            .expect("a one-connection pool"),
+    );
+    let Some(manager) = crate::services::test_support::mock_manager(db.clone()) else {
+        println!("Docker not available, skipping");
+        return;
+    };
+    let now = chrono::Utc::now();
+    let service = external_services::ActiveModel {
+        name: Set("orders-db".to_string()),
+        service_type: Set("postgres".to_string()),
+        status: Set("running".to_string()),
+        topology: Set("cluster".to_string()),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .expect("service");
+    let standby = service_members::ActiveModel {
+        service_id: Set(service.id),
+        role: Set("replica".to_string()),
+        container_name: Set("app-ha-2".to_string()),
+        status: Set("running".to_string()),
+        ordinal: Set(2),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .expect("standby member");
+
+    let held = tokio::time::timeout(
+        Duration::from_secs(20),
+        manager.with_running_cluster_held(service.id, Some(standby.id), not_eligible, || async {
+            Ok(())
+        }),
+    )
+    .await
+    .expect("the lock's own reads never wait for the pool");
+    assert!(held.is_ok(), "{held:?}");
+
+    let mut removing: service_members::ActiveModel = standby.clone().into();
+    removing.status = Set(crate::services::MEMBER_REMOVING_STATUS.to_string());
+    removing.update(db.as_ref()).await.expect("mark removing");
+    let ran = std::sync::atomic::AtomicBool::new(false);
+    let held = tokio::time::timeout(
+        Duration::from_secs(20),
+        manager.with_running_cluster_held(service.id, Some(standby.id), not_eligible, || async {
+            ran.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }),
+    )
+    .await
+    .expect("the lock's own reads never wait for the pool");
+    assert!(
+        matches!(&held, Err(UnwritablePrimaryFailoverError::NotEligible { reason, .. })
+            if reason.contains("'removing'")),
+        "{held:?}"
+    );
+    assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+/// CodeRabbit on #2323: a request that sends nothing (the row lock timed
+/// out, the members could not be read, the standby is unknown) starts no
+/// cooldown; while one is on its way no second one is asked; and the
+/// cooldown counts from when a promotion was sent, not from when the
+/// request queued.
+#[test]
+fn the_cooldown_counts_only_from_a_promotion_sent() {
+    let episodes = UnwritablePrimaryEpisodes::default();
+    let start = Instant::now();
+    let at = |secs| start + Duration::from_secs(secs);
+    assert!(!episodes.should_ask(7, &fail_over(), &formation(), start));
+
+    let generation = episodes
+        .ask_in_episode(7, &fail_over(), &formation(), at(60))
+        .expect("due");
+    assert_eq!(
+        episodes.ask_in_episode(7, &fail_over(), &formation(), at(61)),
+        None,
+        "one request at a time"
+    );
+    // Nothing was sent: the reservation ends with the request.
+    drop(RequestReservation::new(&episodes, 7, generation));
+    let generation = episodes
+        .ask_in_episode(7, &fail_over(), &formation(), at(62))
+        .expect("asked again at once");
+
+    // Queued four minutes, then sent.
+    {
+        let _reservation = RequestReservation::new(&episodes, 7, generation);
+        assert!(episodes.dispatch(7, generation, at(300)));
+    }
+    assert!(!episodes.should_ask(7, &fail_over(), &formation(), at(400)));
+    assert!(!episodes.should_ask(7, &fail_over(), &formation(), at(599)));
+    assert!(episodes.should_ask(7, &fail_over(), &formation(), at(600)));
+}
+
+/// CodeRabbit on #2323: under the lock, right before sending, the request
+/// is sent only in the episode it was asked in, and a primary found
+/// writable again ends that episode, so a relapse waits the full 60s.
+#[test]
+fn a_promotion_is_sent_only_in_its_own_due_episode() {
+    let episodes = UnwritablePrimaryEpisodes::default();
+    let start = Instant::now()
+        .checked_sub(Duration::from_secs(120))
+        .expect("a monotonic clock running for two minutes");
+    assert!(!episodes.should_ask(7, &fail_over(), &formation(), start));
+    let generation = episodes
+        .ask_in_episode(
+            7,
+            &fail_over(),
+            &formation(),
+            start + Duration::from_secs(60),
+        )
+        .expect("due");
+    let report = stuck_primary_report();
+    assert_eq!(
+        send_only_while_due(
+            &episodes,
+            7,
+            generation,
+            &fail_over(),
+            &formation(),
+            &report,
+            &|_: &str| Ok(())
+        ),
+        Ok(())
+    );
+
+    // The episode ended and a new one began while the request waited.
+    episodes.clear(7);
+    assert!(!episodes.should_ask(7, &fail_over(), &formation(), start));
+    let refused = send_only_while_due(
+        &episodes,
+        7,
+        generation,
+        &fail_over(),
+        &formation(),
+        &report,
+        &|_: &str| Ok(()),
+    )
+    .expect_err("another episode");
+    assert!(refused.contains("episode ended"), "{refused}");
+
+    // The primary takes writes again: its episode ends.
+    let current = episodes
+        .ask_in_episode(
+            7,
+            &fail_over(),
+            &formation(),
+            start + Duration::from_secs(60),
+        )
+        .expect("due");
+    let writable = health_report(vec![
+        cluster_member_health("app-ha-1", "primary"),
+        cluster_member_health("app-ha-2", "secondary"),
+    ]);
+    assert!(send_only_while_due(
+        &episodes,
+        7,
+        current,
+        &fail_over(),
+        &formation(),
+        &writable,
+        &|_: &str| Ok(())
+    )
+    .is_err());
+    assert_eq!(episodes.unwritable_for(7, Instant::now()), None);
+}
+
+/// CodeRabbit on #2323: once the step succeeded (the monitor accepted the
+/// promotion), a commit of the lock's transaction that fails does not
+/// turn it into a failure: the transaction wrote nothing.
+#[tokio::test]
+async fn a_failed_commit_after_the_step_succeeded_keeps_its_result() {
+    use sea_orm::{ActiveModelTrait, ConnectionTrait, Set};
+    let database = match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(database) => database,
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker runtime unavailable, skipping");
+            return;
+        }
+        Err(error) => panic!("could not create the test database: {error}"),
+    };
+    let mut options = sea_orm::ConnectOptions::new(database.database_url.clone());
+    options.max_connections(1).min_connections(1);
+    let db = std::sync::Arc::new(
+        sea_orm::Database::connect(options)
+            .await
+            .expect("a one-connection pool"),
+    );
+    let Some(manager) = crate::services::test_support::mock_manager(db.clone()) else {
+        println!("Docker not available, skipping");
+        return;
+    };
+    let now = chrono::Utc::now();
+    let service = external_services::ActiveModel {
+        name: Set("orders-db".to_string()),
+        service_type: Set("postgres".to_string()),
+        status: Set("running".to_string()),
+        topology: Set("cluster".to_string()),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .expect("service");
+    // The pool's only connection: the one the lock's transaction uses.
+    let pid: i32 = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT pg_backend_pid()",
+        ))
+        .await
+        .expect("read the backend pid")
+        .and_then(|row| row.try_get_by_index(0).ok())
+        .expect("a pid");
+    let other = database.connection_arc();
+    let held = manager
+        .with_running_cluster_held(service.id, None, not_eligible, || async {
+            other
+                .execute_unprepared(&format!("SELECT pg_terminate_backend({pid})"))
+                .await
+                .expect("end the lock's connection");
+            Ok(42)
+        })
+        .await;
+    assert!(matches!(held, Ok(42)), "{held:?}");
+}
+
+/// Two quorum standbys behind a primary that last reported `lsn`.
+fn two_standby_report(behind_priority: i32, ahead_lsn: i64) -> ClusterHealthReport {
+    let mut report = stuck_primary_report();
+    report.members[1].candidate_priority = behind_priority;
+    let mut ahead = cluster_member_health("app-ha-3", "secondary");
+    ahead.candidate_priority = 50;
+    ahead.reported_lsn = Some(ahead_lsn);
+    report.members.push(ahead);
+    report
+}
+
+/// CodeRabbit on #2326: with two quorum standbys (`ANY 1`) a commit can be
+/// acknowledged by one of them alone after the primary's last report. A
+/// standby that only reached the primary's reported position is behind
+/// that one, and is never promoted, whatever its priority: the most
+/// advanced standby is, and priority only breaks a tie.
+#[test]
+fn a_standby_behind_another_quorum_standby_is_never_promoted() {
+    let primary_lsn = 0x0300_0000;
+    // app-ha-2 (priority 100) is at the primary's reported position;
+    // app-ha-3 (priority 50) received a commit past it.
+    let report = two_standby_report(100, primary_lsn + 0x100);
+    assert_eq!(
+        unwritable_primary_verdict(&report),
+        UnwritablePrimaryVerdict::FailOver {
+            primary: "app-ha-1".to_string(),
+            standby: "app-ha-3".to_string(),
+        }
+    );
+
+    // At the same position, priority decides.
+    let tied = two_standby_report(100, primary_lsn);
+    assert_eq!(unwritable_primary_verdict(&tied), fail_over());
+
+    // The most advanced standby cannot be promoted: hold, never fall back
+    // to the one behind it.
+    let mut unpromotable = two_standby_report(100, primary_lsn + 0x100);
+    unpromotable.members[2].candidate_priority = 0;
+    let UnwritablePrimaryVerdict::Hold { reason, .. } = unwritable_primary_verdict(&unpromotable)
+    else {
+        panic!("a failover could lose a commit only app-ha-3 acknowledged");
+    };
+    assert!(reason.contains("0/03000100"), "{reason}");
+}
+
+/// CodeRabbit on #2326: when the preferred standby is one Temps may not
+/// promote (not running), the next eligible one at the most advanced
+/// position is chosen, and the check under the lock applies the same rule.
+#[test]
+fn the_next_eligible_standby_is_chosen_when_the_preferred_is_not_running() {
+    let report = two_standby_report(100, 0x0300_0000);
+    let mut stopped = crate::services::test_support::cluster_member(2, "replica", "stopped");
+    stopped.container_name = "app-ha-2".to_string();
+    let mut running = crate::services::test_support::cluster_member(3, "replica", "running");
+    running.container_name = "app-ha-3".to_string();
+    let members = vec![stopped, running];
+    let promotable = temps_allows_promoting(&members);
+    let chosen = unwritable_primary_verdict_among(&report, &promotable);
+    let to_third = UnwritablePrimaryVerdict::FailOver {
+        primary: "app-ha-1".to_string(),
+        standby: "app-ha-3".to_string(),
+    };
+    assert_eq!(chosen, to_third);
+    assert_eq!(
+        decision_still_holds(&chosen, &FormationState::of(&report), &report, &promotable),
+        Ok(())
+    );
+
+    // The console's verdict skips a standby Temps lists as down, too.
+    let mut console = report.clone();
+    console.down_members.push(DownDataMember {
+        container_name: "app-ha-2".to_string(),
+        provisioning_failed: false,
+        lost: false,
+        unregistered: false,
+        ordinal: 2,
+    });
+    assert_eq!(unwritable_primary_verdict(&console), to_third);
+
+    // No eligible standby at that position: hold, and say why.
+    let none = |_: &str| Err("not running".to_string());
+    let UnwritablePrimaryVerdict::Hold { reason, .. } =
+        unwritable_primary_verdict_among(&report, &none)
+    else {
+        panic!("nothing to promote");
+    };
+    assert!(reason.contains("can be promoted: not running"), "{reason}");
 }

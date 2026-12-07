@@ -948,8 +948,14 @@ async fn the_last_member_is_promoted_once_lost_members_are_force_dropped() {
 }
 
 /// The monitor's view of `cluster`, read with the query and parsing
-/// `ExternalServiceManager::cluster_health` uses.
+/// `ExternalServiceManager::cluster_health` uses, within 30s.
 async fn monitor_report(cluster: &TestCluster) -> crate::services::ClusterHealthReport {
+    tokio::time::timeout(Duration::from_secs(30), read_monitor_report(cluster))
+        .await
+        .expect("the monitor answers within 30s")
+}
+
+async fn read_monitor_report(cluster: &TestCluster) -> crate::services::ClusterHealthReport {
     let conn_str = crate::externalsvc::postgres_cluster::monitor_connection_string(
         "127.0.0.1",
         i32::from(cluster.monitor_port),
@@ -967,16 +973,20 @@ async fn monitor_report(cluster: &TestCluster) -> crate::services::ClusterHealth
     report
 }
 
+/// The app's connection to the member listening on `port`, every
+/// statement bounded server-side so a stalled member fails the test
+/// instead of hanging it.
+fn app_conn_string(port: u16) -> String {
+    format!(
+        "host=127.0.0.1 port={port} user=appuser password={APP_PASSWORD} dbname=appdb \
+         connect_timeout=3 options='-c statement_timeout=10000'"
+    )
+}
+
 /// Write a row on the member listening on `port`, as the app's user.
 async fn write_on(port: u16, label: &str) -> Result<(), tokio_postgres::Error> {
-    let (client, connection) = tokio_postgres::connect(
-        &format!(
-            "host=127.0.0.1 port={port} user=appuser password={APP_PASSWORD} \
-             dbname=appdb connect_timeout=3"
-        ),
-        tokio_postgres::NoTls,
-    )
-    .await?;
+    let (client, connection) =
+        tokio_postgres::connect(&app_conn_string(port), tokio_postgres::NoTls).await?;
     let driver = tokio::spawn(connection);
     let written = client
         .batch_execute(&format!(
@@ -1018,7 +1028,16 @@ async fn a_primary_that_takes_no_writes_while_its_keeper_reports_is_failed_over_
             .await;
         fx.wait_for(&monitor, &n2, "secondary", Duration::from_secs(240))
             .await;
-        write_on(ports[1], "before").await.expect("n1 takes writes");
+        // The app's user and database are created once the primary is up,
+        // after the monitor already reports it `primary`: wait for them.
+        let started = Instant::now();
+        while let Err(error) = write_on(ports[1], "before").await {
+            assert!(
+                started.elapsed() < Duration::from_secs(60),
+                "n1 did not take the app's writes within 60s: {error}"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
         assert_eq!(
             unwritable_primary_verdict(&monitor_report(&cluster).await),
             UnwritablePrimaryVerdict::Writable
@@ -1079,6 +1098,7 @@ async fn a_primary_that_takes_no_writes_while_its_keeper_reports_is_failed_over_
             &fail_over,
             &crate::services::FormationState::of(&report),
             &monitor_report(&cluster).await,
+            &|_: &str| Ok(()),
         )
         .expect("nothing changed since the decision");
 
@@ -1146,8 +1166,31 @@ async fn a_primary_that_takes_no_writes_while_its_keeper_reports_is_failed_over_
             vec![n2.as_str()],
             "exactly one writer"
         );
-        let refused = write_on(ports[1], "old primary").await;
-        assert!(refused.is_err(), "the demoted primary must not take writes");
+        let refused = write_on(ports[1], "old primary")
+            .await
+            .expect_err("the demoted primary must not take writes");
+        assert_eq!(
+            refused.code(),
+            Some(&SqlState::READ_ONLY_SQL_TRANSACTION),
+            "the demoted primary answers as a read-only standby: {refused}"
+        );
+        let (old, connection) =
+            tokio_postgres::connect(&app_conn_string(ports[1]), tokio_postgres::NoTls)
+                .await
+                .expect("the demoted primary accepts connections");
+        let driver = tokio::spawn(connection);
+        let before: i64 = old
+            .query_one("SELECT count(*) FROM writes WHERE label = 'before'", &[])
+            .await
+            .expect("the demoted primary answers reads")
+            .get(0);
+        // At least once: a retried first write may have landed twice.
+        assert!(
+            before >= 1,
+            "the row written before the failover survived it"
+        );
+        drop(old);
+        let _ = driver.await;
     })
     .catch_unwind()
     .await;
