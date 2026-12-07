@@ -61,6 +61,24 @@ fn primary_exception(data: &CreateErrorEventData) -> Option<&super::types::Excep
     }
 }
 
+/// Whether a Sentry event is a captured message: no exception, so the mapper
+/// stands a `Message` in for one.
+fn captured_message(data: &CreateErrorEventData) -> bool {
+    if data.source.as_deref() != Some("sentry") {
+        return false;
+    }
+    let sent_exception = data.raw_sentry_event.as_ref().is_some_and(|raw| {
+        raw.get("exception")
+            .and_then(|v| {
+                v.as_array()
+                    .or_else(|| v.get("values").and_then(|v| v.as_array()))
+            })
+            .is_some_and(|values| !values.is_empty())
+    });
+    !sent_exception
+        && primary_exception(data).is_some_and(|exception| exception.exception_type == "Message")
+}
+
 fn sdk_fingerprint(data: &CreateErrorEventData) -> Option<Vec<&str>> {
     if data.source.as_deref() != Some("sentry") {
         return None;
@@ -412,6 +430,15 @@ impl ErrorIngestionService {
                 existing = self
                     .find_group_by_fingerprint_on(&tx, previous, error_data.project_id)
                     .await?;
+                if let Some(group_id) = existing {
+                    if self.message_with_stack(error_data)
+                        && !self
+                            .legacy_group_holds_message(&tx, group_id, error_data)
+                            .await?
+                    {
+                        existing = None;
+                    }
+                }
             }
         }
         let mut created = false;
@@ -580,15 +607,72 @@ impl ErrorIngestionService {
         error_data: &CreateErrorEventData,
     ) -> (String, Option<String>) {
         let current = self.fingerprint_with(error_data, NormalizerVersion::CURRENT);
-        let previous = self.fingerprint_with(error_data, NormalizerVersion::V1);
+        // A captured message with a stack used to be keyed by its stack
+        // alone; its existing issue keeps it when that issue holds the same
+        // message (`legacy_group_holds_message`).
+        let previous = if self.message_with_stack(error_data) {
+            self.fingerprint_keyed(error_data, NormalizerVersion::CURRENT, false)
+        } else {
+            self.fingerprint_with(error_data, NormalizerVersion::V1)
+        };
         let previous = (previous != current).then_some(previous);
         (current, previous)
+    }
+
+    /// Whether this is a captured message (no exception) that carries a
+    /// stack, such as the calling thread's stack the Python SDK attaches.
+    /// Its previous key is the stack-only key every message from the same
+    /// function shared, so a match through it must be checked.
+    pub(super) fn message_with_stack(&self, error_data: &CreateErrorEventData) -> bool {
+        captured_message(error_data)
+            && primary_exception(error_data)
+                .is_some_and(|exception| self.sentry_signature(&exception.stack_trace) != "unknown")
+    }
+
+    /// Whether `group_id`, found through a message event's old stack-only
+    /// key, is the issue of this same message. Different messages from one
+    /// function were merged under that key; only the issue whose message
+    /// normalizes like this one keeps receiving it.
+    pub(super) async fn legacy_group_holds_message<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        group_id: i32,
+        error_data: &CreateErrorEventData,
+    ) -> Result<bool, ErrorTrackingError> {
+        let row = db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT message_template FROM error_groups WHERE id = $1 AND project_id = $2",
+                [group_id.into(), error_data.project_id.into()],
+            ))
+            .await?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        let held: Option<String> = row.try_get("", "message_template")?;
+        let (exception_type, message) = group_type_and_message(error_data);
+        let message = message.unwrap_or(exception_type);
+        Ok(held.is_some_and(|held| {
+            normalize_message(&held, NormalizerVersion::CURRENT)
+                == normalize_message(&message, NormalizerVersion::CURRENT)
+        }))
     }
 
     fn fingerprint_with(
         &self,
         error_data: &CreateErrorEventData,
         normalizer: NormalizerVersion,
+    ) -> String {
+        self.fingerprint_keyed(error_data, normalizer, true)
+    }
+
+    /// The fingerprint. A captured message is keyed by its normalized text
+    /// and its stack, unless `message_keyed` is false (the key it had before).
+    fn fingerprint_keyed(
+        &self,
+        error_data: &CreateErrorEventData,
+        normalizer: NormalizerVersion,
+        message_keyed: bool,
     ) -> String {
         // Use first exception for fingerprint, or fall back to legacy fields
         let (exception_type, exception_value, stack_trace) =
@@ -607,47 +691,7 @@ impl ErrorIngestionService {
             };
 
         let signature = if error_data.source.as_deref() == Some("sentry") {
-            let frames = stack_trace.as_ref().and_then(|v| {
-                v.as_array()
-                    .or_else(|| v.get("frames").and_then(|v| v.as_array()))
-            });
-            match frames {
-                Some(frames) => {
-                    let app_only = frames
-                        .iter()
-                        .any(|v| v.get("in_app").and_then(|v| v.as_bool()) == Some(true));
-                    let signature = frames
-                        .iter()
-                        .rev()
-                        .filter(|v| {
-                            !app_only || v.get("in_app").and_then(|v| v.as_bool()) == Some(true)
-                        })
-                        .filter_map(|frame| {
-                            let filename = frame
-                                .get("filename")
-                                .or_else(|| frame.get("abs_path"))
-                                .and_then(|v| v.as_str());
-                            let function = frame.get("function").and_then(|v| v.as_str());
-                            if filename.is_none() && function.is_none() {
-                                return None;
-                            }
-                            Some(format!(
-                                "{}:{}",
-                                self.normalize_filename(filename.unwrap_or("unknown")),
-                                function.unwrap_or("anonymous")
-                            ))
-                        })
-                        .take(3)
-                        .collect::<Vec<_>>()
-                        .join("|");
-                    if signature.is_empty() {
-                        "unknown".into()
-                    } else {
-                        signature
-                    }
-                }
-                None => "unknown".into(),
-            }
+            self.sentry_signature(stack_trace)
         } else {
             self.extract_stack_signature(stack_trace, 3)
         };
@@ -657,7 +701,12 @@ impl ErrorIngestionService {
             .and_then(|v| v.pointer("/logentry/message"))
             .and_then(|v| v.as_str())
             .unwrap_or(&exception_value);
-        let components = if error_data.source.as_deref() == Some("sentry") && signature != "unknown"
+        // An exception with a stack is keyed by its stack; a captured
+        // message by its text too, or every message one function sends
+        // would be one issue.
+        let components = if error_data.source.as_deref() == Some("sentry")
+            && signature != "unknown"
+            && !(message_keyed && captured_message(error_data))
         {
             vec![exception_type, signature]
         } else {
@@ -689,6 +738,48 @@ impl ErrorIngestionService {
                 }
                 hex::encode(hasher.finalize())
             }
+        }
+    }
+
+    /// The top three frames of a Sentry stack, in-app frames only when it
+    /// has any, as `file:function`, or "unknown" with no usable frame.
+    fn sentry_signature(&self, stack_trace: &Option<serde_json::Value>) -> String {
+        let frames = stack_trace.as_ref().and_then(|v| {
+            v.as_array()
+                .or_else(|| v.get("frames").and_then(|v| v.as_array()))
+        });
+        let Some(frames) = frames else {
+            return "unknown".into();
+        };
+        let app_only = frames
+            .iter()
+            .any(|v| v.get("in_app").and_then(|v| v.as_bool()) == Some(true));
+        let signature = frames
+            .iter()
+            .rev()
+            .filter(|v| !app_only || v.get("in_app").and_then(|v| v.as_bool()) == Some(true))
+            .filter_map(|frame| {
+                let filename = frame
+                    .get("filename")
+                    .or_else(|| frame.get("abs_path"))
+                    .and_then(|v| v.as_str());
+                let function = frame.get("function").and_then(|v| v.as_str());
+                if filename.is_none() && function.is_none() {
+                    return None;
+                }
+                Some(format!(
+                    "{}:{}",
+                    self.normalize_filename(filename.unwrap_or("unknown")),
+                    function.unwrap_or("anonymous")
+                ))
+            })
+            .take(3)
+            .collect::<Vec<_>>()
+            .join("|");
+        if signature.is_empty() {
+            "unknown".into()
+        } else {
+            signature
         }
     }
 
@@ -2272,6 +2363,75 @@ mod sdk_grouping_tests {
     use super::*;
     use serde_json::json;
 
+    /// A message captured the way sentry-python 3.x sends it: the text in
+    /// `logentry` and the calling thread's stack attached.
+    pub(crate) fn captured_message(project_id: i32, text: &str) -> CreateErrorEventData {
+        // Each message its own SDK event ID, as an SDK sends them.
+        let event_id = hex::encode(&Sha256::digest(text.as_bytes())[..16]);
+        let raw = json!({
+            "event_id": event_id,
+            "level": "warning",
+            "logentry": {"message": text, "formatted": text, "params": []},
+            "threads": {"values": [{"id": 1, "current": true, "stacktrace": {"frames": [
+                {"filename": "worker.py", "function": "<module>", "in_app": true},
+                {"filename": "worker.py", "function": "sync_inventory", "in_app": true}
+            ]}}]}
+        });
+        let event = <relay_event_schema::protocol::Event as relay_protocol::FromValue>::from_value(
+            raw.clone().into(),
+        );
+        crate::sentry::mapper::convert_sentry_event_to_error_data(
+            &event, raw, project_id, None, None,
+        )
+        .expect("mapped")
+    }
+
+    #[test]
+    fn messages_sent_from_one_function_with_its_stack_are_keyed_by_their_text() {
+        let service =
+            ErrorIngestionService::new(Arc::new(sea_orm::DatabaseConnection::Disconnected));
+        let timeout = captured_message(1, "Inventory sync timed out after 3021 ms");
+        assert!(
+            timeout.exceptions[0].stack_trace.is_some(),
+            "the thread stack is attached"
+        );
+        let heartbeat = captured_message(1, "Scanner 3c:22:fb:10:aa:01 missed its heartbeat");
+        assert_ne!(
+            service.generate_fingerprint(&timeout),
+            service.generate_fingerprint(&heartbeat),
+            "two messages from one function are two issues"
+        );
+        assert_eq!(
+            service.generate_fingerprint(&timeout),
+            service
+                .generate_fingerprint(&captured_message(1, "Inventory sync timed out after 87 ms")),
+            "the same message with another number is one issue"
+        );
+        // The key they shared before is the previous key, so an existing
+        // issue can keep its own message.
+        let (_, previous) = service.generate_fingerprint_versions(&timeout);
+        let (_, heartbeat_previous) = service.generate_fingerprint_versions(&heartbeat);
+        assert!(previous.is_some());
+        assert_eq!(previous, heartbeat_previous);
+        assert!(service.message_with_stack(&timeout));
+
+        // An exception with a stack is still keyed by its stack alone.
+        let exception = |value: &str| {
+            let mut data = timeout.clone();
+            data.exceptions[0].exception_type = "TimeoutError".into();
+            data.exceptions[0].exception_value = Some(value.into());
+            data.raw_sentry_event = Some(json!({"exception": {"values": [
+                {"type": "TimeoutError", "value": value}
+            ]}}));
+            data
+        };
+        assert!(!service.message_with_stack(&exception("a")));
+        assert_eq!(
+            service.generate_fingerprint(&exception("Inventory sync timed out")),
+            service.generate_fingerprint(&exception("Scanner missed its heartbeat"))
+        );
+    }
+
     #[test]
     fn a_spooled_event_keeps_its_receive_time_within_the_dedup_window() {
         let now = Utc::now();
@@ -2499,5 +2659,64 @@ mod sdk_grouping_tests {
             .await
             .expect("another error");
         assert_ne!(unrelated, group_id);
+    }
+
+    /// Messages one function sent with its stack were all one issue, keyed
+    /// by the stack. After the upgrade that issue keeps its own message,
+    /// and any other message opens its own issue.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_old_message_issue_keeps_its_message_and_other_messages_leave_it() {
+        let test_db = temps_test_utils::setup_test_db().await;
+        let db = test_db.connection_arc();
+        let service = ErrorIngestionService::new(db.clone());
+        let project_id = crate::services::group_workflow::tests::create_project(db.as_ref()).await;
+
+        // As the previous binary stored it: only the stack-only key.
+        let first = captured_message(project_id, "Inventory sync timed out after 3021 ms");
+        let stack_key = service.fingerprint_keyed(&first, NormalizerVersion::CURRENT, false);
+        let old_issue = service
+            .process_with_fingerprint(first.clone(), stack_key, None)
+            .await
+            .expect("ingest with the stack-only key")
+            .group_id;
+
+        let same = service
+            .process_error_event(captured_message(
+                project_id,
+                "Inventory sync timed out after 87 ms",
+            ))
+            .await
+            .expect("the same message");
+        assert_eq!(same, old_issue, "the issue does not fork");
+
+        let other = service
+            .process_error_event(captured_message(
+                project_id,
+                "Scanner 3c:22:fb:10:aa:01 missed its heartbeat",
+            ))
+            .await
+            .expect("another message");
+        assert_ne!(other, old_issue, "another message is its own issue");
+
+        // In a batch too.
+        let prepared = |data: CreateErrorEventData| {
+            let (fingerprint, previous_fingerprint) = service.generate_fingerprint_versions(&data);
+            super::batch::PreparedEvent {
+                data,
+                fingerprint,
+                previous_fingerprint,
+            }
+        };
+        let payment = captured_message(project_id, "Payment provider answered slowly");
+        let timeout = captured_message(project_id, "Inventory sync timed out after 12 ms");
+        let results = service
+            .process_batch(vec![prepared(payment), prepared(timeout)])
+            .await
+            .expect("a batch");
+        let group = |index: usize| results[index].as_ref().expect("stored").group_id;
+        assert_ne!(group(0), old_issue);
+        assert_ne!(group(0), other);
+        assert_eq!(group(1), old_issue);
     }
 }

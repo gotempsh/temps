@@ -1434,12 +1434,22 @@ impl AttachmentService {
         let probe = format!("{BLOB_PREFIX}probe/none");
         match tokio::time::timeout(PROBE_TIMEOUT, store.get(project_id, &probe, 1)).await {
             Ok(Ok(_)) | Ok(Err(PayloadBlobError::NotFound { .. })) => (true, None),
-            Ok(Err(error)) => (
-                false,
-                Some(format!(
-                    "Blob storage is not answering, so attachments sent by SDKs are dropped: {error}"
-                )),
-            ),
+            Ok(Err(error)) => {
+                // The store's own error names internal services; the log
+                // keeps it, the page says what to do.
+                tracing::warn!(
+                    project_id,
+                    "Blob storage probe for error attachments failed: {}",
+                    error
+                );
+                (
+                    false,
+                    Some(
+                        "Blob storage is not set up or not running, so attachments sent by SDKs are dropped. Enable Blob storage to keep them."
+                            .into(),
+                    ),
+                )
+            }
             Err(_) => (
                 false,
                 Some(format!(

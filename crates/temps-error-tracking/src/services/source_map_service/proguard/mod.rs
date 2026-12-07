@@ -746,8 +746,13 @@ fn deobfuscated_frame(
             .unwrap_or_default();
         if !originals.is_empty() {
             let mut out = Vec::with_capacity(originals.len());
-            for original in originals.into_iter().rev() {
+            for (position, original) in originals.into_iter().rev().enumerate() {
                 let mut copy = base.clone();
+                // The first is the method the code runs in; R8 inlined each
+                // later call into it, so it has no frame of its own at runtime.
+                if position > 0 {
+                    copy.insert("inlined".into(), Value::Bool(true));
+                }
                 copy.insert("module".into(), Value::String(original.class));
                 copy.insert("function".into(), Value::String(original.method));
                 match original.line {

@@ -578,12 +578,16 @@ impl ErrorIngestionService {
         for position in to_store {
             let event = &events[pending[*position]];
             let project_id = event.data.project_id;
+            // A captured message's previous key is shared by every message
+            // its function sent; the per-event path checks the issue holds
+            // this message before reusing it.
             let group = found
                 .get(&(project_id, event.fingerprint.clone()))
                 .or_else(|| {
                     event
                         .previous_fingerprint
                         .as_ref()
+                        .filter(|_| !self.message_with_stack(&event.data))
                         .and_then(|previous| found.get(&(project_id, previous.clone())))
                 });
             // The first event to name a new fingerprint decides its group,

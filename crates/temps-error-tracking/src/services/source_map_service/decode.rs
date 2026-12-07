@@ -66,6 +66,15 @@ pub fn decode_source_map(bytes: &[u8]) -> Result<SourceMap, SourceMapDecodeError
     }
 }
 
+/// The token a generated position maps to, only when it is on that line.
+/// `lookup_token` falls back to the nearest token before the position, so a
+/// frame past the end of the map would otherwise take the map's last token
+/// and be "symbolicated" to an unrelated source line.
+pub fn token_on_line(map: &SourceMap, line: u32, column: u32) -> Option<sourcemap::Token<'_>> {
+    map.lookup_token(line, column)
+        .filter(|token| token.get_dst_line() == line)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,6 +123,18 @@ mod tests {
             .expect("a token in the second section");
         assert_eq!(second.get_source(), Some("src/cart.ts"));
         assert_eq!(second.get_name(), Some("total"));
+    }
+
+    #[test]
+    fn a_frame_past_the_maps_lines_maps_to_nothing() {
+        let map = decode_source_map(REGULAR.as_bytes()).expect("regular map");
+        assert!(
+            map.lookup_token(40, 2).is_some(),
+            "the plain lookup falls back to the last token"
+        );
+        assert!(token_on_line(&map, 40, 2).is_none());
+        let token = token_on_line(&map, 0, 9).expect("a token on line 1");
+        assert_eq!(token.get_name(), Some("add"));
     }
 
     #[test]

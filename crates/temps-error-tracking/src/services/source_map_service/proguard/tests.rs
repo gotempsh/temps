@@ -107,6 +107,10 @@ fn an_obfuscated_android_stack_is_deobfuscated_with_inlined_frames() {
     assert_eq!(frames[2]["function"], "total");
     assert_eq!(frames[2]["lineno"], 41);
     assert_eq!(frames[2]["filename"], "Cart.kt");
+    // Cart.total was inlined into onCreate; onCreate is a real frame.
+    assert_eq!(frames[2]["inlined"], true);
+    assert!(frames[1].get("inlined").is_none());
+    assert!(frames[0].get("inlined").is_none());
 
     let thread = &event["threads"]["values"][0]["stacktrace"]["frames"][0];
     assert_eq!(thread["function"], "submit");

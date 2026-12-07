@@ -19,6 +19,7 @@ pub(crate) struct MemoryStore {
     pub(crate) failing_deletes: AtomicBool,
     pub(crate) failing_delete_prefixes: Mutex<std::collections::BTreeSet<String>>,
     pub(crate) lost_put_answers: AtomicBool,
+    pub(crate) failing_gets: AtomicBool,
 }
 
 impl MemoryStore {
@@ -61,6 +62,15 @@ impl PayloadBlobStore for MemoryStore {
         key: &str,
         _max_bytes: usize,
     ) -> Result<Bytes, PayloadBlobError> {
+        if self.failing_gets.load(Ordering::SeqCst) {
+            // What a blob service that is switched off answers.
+            return Err(PayloadBlobError::Operation {
+                project_id,
+                operation: "get",
+                key: key.to_string(),
+                reason: "synthetic object store service not initialized".into(),
+            });
+        }
         self.objects
             .lock()
             .expect("store lock")
@@ -1177,6 +1187,20 @@ mod storage {
         f.store.failing_deletes.store(false, Ordering::SeqCst);
         let configured = f.service.usage(f.project_id).await.expect("usage");
         assert!(configured.configured && configured.setup_path.is_none());
+
+        // Storage switched off: say it is not set up, link to it, and keep
+        // the internal error out of the page.
+        f.store.failing_gets.store(true, Ordering::SeqCst);
+        let off = f.service.usage(f.project_id).await.expect("usage");
+        f.store.failing_gets.store(false, Ordering::SeqCst);
+        assert!(!off.configured);
+        assert_eq!(off.setup_path.as_deref(), Some(SETUP_PATH));
+        let reason = off.reason.expect("a reason");
+        assert!(
+            reason.starts_with("Blob storage is not set up or not running"),
+            "{reason}"
+        );
+        assert!(!reason.contains("not initialized"), "{reason}");
     }
 }
 

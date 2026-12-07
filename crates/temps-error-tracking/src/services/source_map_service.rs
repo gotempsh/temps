@@ -884,7 +884,7 @@ impl SourceMapService {
                 // but Sentry uses 1-indexed lines and 0-indexed columns
                 let line = if lineno > 0 { lineno - 1 } else { 0 };
 
-                if let Some(token) = sm.lookup_token(line, colno) {
+                if let Some(token) = decode::token_on_line(&sm, line, colno) {
                     let file = token.get_source().unwrap_or(original_filename).to_string();
                     let resolved_line = token.get_src_line() + 1; // Back to 1-indexed
                     let resolved_col = token.get_src_col();
@@ -1572,6 +1572,37 @@ fn generate_lookup_paths(filename: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{native_suffix_candidates, MAX_NATIVE_SUFFIX_ATTEMPTS};
+
+    /// A frame on a line the map has no mapping for is left as it is, not
+    /// moved to the map's last token.
+    #[test]
+    fn a_frame_past_the_end_of_its_map_is_left_unchanged() {
+        let service = super::SourceMapService::new(std::sync::Arc::new(
+            sea_orm::DatabaseConnection::Disconnected,
+        ));
+        let map = temps_entities::source_maps::Model {
+            id: 1,
+            project_id: 1,
+            release: "1.0.0".into(),
+            file_path: "~/bundle.js".into(),
+            source_map_data: br#"{"version":3,"file":"bundle.js","sources":["src/math.ts"],"names":["add"],"mappings":"AAAO,SAASA"}"#.to_vec(),
+            dist: None,
+            size_bytes: 0,
+            checksum: None,
+            debug_id: None,
+            artifact_bundle: None,
+            artifact_bundle_count: None,
+            created_at: chrono::Utc::now(),
+        };
+        assert!(matches!(
+            service.apply_source_map(&map, "bundle.js", 1, 9),
+            super::FrameLookup::Resolved(_)
+        ));
+        assert!(matches!(
+            service.apply_source_map(&map, "bundle.js", 41, 2),
+            super::FrameLookup::NotFound
+        ));
+    }
 
     /// Ordinary frames are unaffected: every suffix from the full path down to
     /// the bare basename is tried, most specific first.
