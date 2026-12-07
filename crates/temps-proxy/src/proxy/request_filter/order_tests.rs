@@ -3184,3 +3184,52 @@ async fn an_application_cannot_name_the_source_of_its_response() {
         }
     }
 }
+
+/// What the proxy does to one response header for a client that accepts gzip,
+/// in Pingora's order: `adjust_upstream_modules`, then the compression ctx.
+async fn compress_for_gzip_client(content_length: &str) -> pingora_http::ResponseHeader {
+    let fixture = fixture();
+    let (mut client, server) = tokio::io::duplex(4096);
+    client
+        .write_all(
+            format!("GET / HTTP/1.1\r\nHost: {HOST}\r\nAccept-Encoding: gzip\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut session = Session::new_h1(Box::new(server) as pingora_core::protocols::Stream);
+    assert!(session.read_request().await.unwrap());
+    let request = session.req_header().clone();
+    session.upstream_compression.adjust_level(6);
+    session.upstream_compression.request_filter(&request);
+    let mut ctx = fixture.lb.new_ctx();
+
+    let mut response = pingora_http::ResponseHeader::build(200, None).unwrap();
+    response
+        .insert_header("Content-Type", "application/json")
+        .unwrap();
+    response
+        .insert_header("Content-Length", content_length)
+        .unwrap();
+    fixture
+        .lb
+        .adjust_upstream_modules(&mut session, &response, false, &mut ctx)
+        .await
+        .unwrap();
+    session
+        .upstream_compression
+        .response_header_filter(&mut response, false);
+    response
+}
+
+#[tokio::test]
+async fn a_small_response_reaches_the_client_uncompressed() {
+    let response = compress_for_gzip_client("512").await;
+    assert!(response.headers.get("content-encoding").is_none());
+    assert_eq!(response.headers.get("content-length").unwrap(), "512");
+}
+
+#[tokio::test]
+async fn a_response_of_1_kb_or_more_is_still_compressed() {
+    let response = compress_for_gzip_client("2338").await;
+    assert_eq!(response.headers.get("content-encoding").unwrap(), "gzip");
+}

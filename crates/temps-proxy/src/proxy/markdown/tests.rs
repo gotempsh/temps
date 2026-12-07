@@ -924,6 +924,32 @@ mod markdown_pipeline_tests {
     }
 
     #[test]
+    fn small_pass_through_response_is_sent_uncompressed() {
+        use pingora_core::protocols::http::HttpTask;
+
+        // Compression is off for a Markdown request; restoring it must follow
+        // the same rule as every other response and leave a small body alone.
+        let mut compression = ResponseCompressionCtx::new(0, false, false);
+        let mut upstream_req = RequestHeader::build("GET", b"/api/data", None).unwrap();
+        request_identity_encoding_for_markdown(&mut upstream_req);
+        compression.request_filter(&upstream_req);
+
+        let body = vec![b'a'; 300];
+        let mut resp = make_response(200, Some("application/json"));
+        resp.insert_header("Content-Length", "300").unwrap();
+        restore_client_compression(&mut compression, "gzip, br", &mut resp, false);
+
+        assert!(resp.headers.get("content-encoding").is_none());
+        assert_eq!(resp.headers.get("content-length").unwrap(), "300");
+        let mut task = HttpTask::Body(Some(Bytes::copy_from_slice(&body)), true);
+        compression.response_filter(&mut task);
+        let HttpTask::Body(Some(sent), _) = task else {
+            panic!("the body task was replaced");
+        };
+        assert_eq!(&sent[..], &body[..]);
+    }
+
+    #[test]
     fn pass_through_response_without_a_body_is_never_compressed() {
         for (is_head, status) in [(true, 200), (false, 204), (false, 304)] {
             let (resp, sent) = pass_through_in_pingora_order(is_head, status, b"");

@@ -391,6 +391,10 @@ pub(super) fn restore_client_compression(
         warn!("Failed to restore Accept-Encoding for compression: {}", e);
         return;
     }
+    // Same rule as every other response: a small body goes out uncompressed.
+    if super::compression::below_compression_threshold(upstream_response) {
+        return;
+    }
     compression.adjust_level(RESPONSE_COMPRESSION_LEVEL);
     compression.request_filter(&req);
     compression.response_header_filter(upstream_response, no_body);

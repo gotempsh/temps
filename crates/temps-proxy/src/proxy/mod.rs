@@ -76,6 +76,7 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 mod acme;
+mod compression;
 mod edge_rules;
 mod markdown;
 mod outlier;
@@ -4077,6 +4078,25 @@ impl ProxyHttp for LoadBalancer {
             self.run_request_stages(session, ctx).await?,
             request_filter::Flow::Answered
         ))
+    }
+
+    /// Runs before Pingora's response compression sees the header: the only
+    /// point where compression can still be turned off for this response.
+    async fn adjust_upstream_modules(
+        &self,
+        session: &mut PingoraSession,
+        upstream_response: &ResponseHeader,
+        _end_of_stream: bool,
+        _ctx: &mut Self::CTX,
+    ) -> Result<()>
+    where
+        Self::CTX: Send + Sync,
+    {
+        compression::skip_compression_for_small_body(
+            &mut session.upstream_compression,
+            upstream_response,
+        );
+        Ok(())
     }
 
     async fn upstream_response_filter(
