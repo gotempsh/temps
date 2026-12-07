@@ -24,7 +24,6 @@ export default function ProxyLogs() {
     <PageContainer innerClassName="space-y-6">
       <PageHeader
         title="Proxy logs"
-        description="Advanced proxy request logs with comprehensive filtering and sorting"
         actions={
           <RefreshButton
             queryKeys={[getProxyLogsQueryKey()]}
