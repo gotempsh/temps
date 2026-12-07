@@ -135,7 +135,9 @@ function SavedInsights({
           <div className="min-w-0">
             {href ? (
               <RecordLink to={href}>
-                <span className="[overflow-wrap:anywhere]">{insight.name}</span>
+                <span className="[overflow-wrap:anywhere] [word-break:normal]">
+                  {insight.name}
+                </span>
               </RecordLink>
             ) : (
               <span

@@ -162,7 +162,7 @@ export function WhatChanged({
             <div className="min-w-0">
               {href ? (
                 <RecordLink to={href}>
-                  <span className="[overflow-wrap:anywhere]">
+                  <span className="[overflow-wrap:anywhere] [word-break:normal]">
                     {cause.title}
                   </span>
                 </RecordLink>

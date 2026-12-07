@@ -65,7 +65,7 @@ function columns(
           <RecordLink
             to={`/projects/${projectSlug}/deployments/${d.deployment_id}`}
           >
-            <span className="line-clamp-1 [overflow-wrap:anywhere]">
+            <span className="line-clamp-1 [overflow-wrap:anywhere] [word-break:normal]">
               {d.commit_message || `Deployment #${d.deployment_id}`}
             </span>
           </RecordLink>

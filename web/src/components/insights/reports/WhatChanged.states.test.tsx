@@ -89,6 +89,13 @@ test('the headline and a ranked cause with its link', () => {
   expect(html).toContain('Save')
 })
 
+test('a linked cause title wraps between words, not inside them', () => {
+  const c = client()
+  c.setQueryData(key, response())
+  // RecordLink breaks anywhere (it is built for IDs); a title must not.
+  expect(render(c)).toMatch(/\[word-break:normal\][^>]*>Deployment of main</)
+})
+
 test('nothing found says what was checked', () => {
   const c = client()
   c.setQueryData(key, response({ causes: [] }))
