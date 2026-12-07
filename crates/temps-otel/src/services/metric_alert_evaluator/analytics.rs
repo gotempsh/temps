@@ -15,8 +15,8 @@
 use chrono::{DateTime, Duration, Utc};
 use serde_json::json;
 use temps_core::analytics_series::{
-    AnalyticsSeriesKind, ANALYTICS_ALERT_MAX_WINDOW_SECS, ANALYTICS_ALERT_MIN_WINDOW_SECS,
-    ANALYTICS_BASELINE_MAX_BUCKETS,
+    AnalyticsSeriesKind, AnalyticsSeriesScope, ANALYTICS_ALERT_MAX_WINDOW_SECS,
+    ANALYTICS_ALERT_MIN_WINDOW_SECS, ANALYTICS_BASELINE_MAX_BUCKETS,
 };
 use tracing::{debug, error, warn};
 
@@ -118,7 +118,14 @@ impl MetricAlertEvaluator {
         let window_secs = analytics_window_secs(rule.window_secs);
         let window_start = now - Duration::seconds(window_secs);
         let value = match source
-            .value(rule.project_id, series, goal_id, window_start, now)
+            .value(
+                AnalyticsSeriesScope::project(rule.project_id)
+                    .with_environment(rule.environment_id),
+                series,
+                goal_id,
+                window_start,
+                now,
+            )
             .await
         {
             Ok(value) => value,
@@ -242,7 +249,8 @@ impl MetricAlertEvaluator {
         let span = baseline_span(window_secs, params.baseline_lookback_days);
         let values = match source
             .buckets(
-                rule.project_id,
+                AnalyticsSeriesScope::project(rule.project_id)
+                    .with_environment(rule.environment_id),
                 series,
                 goal_id,
                 now - span,
@@ -343,6 +351,69 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
+    }
+
+    /// Records the scope of every read.
+    #[derive(Default)]
+    struct RecordingSeries {
+        value_scopes: std::sync::Mutex<Vec<AnalyticsSeriesScope>>,
+        bucket_scopes: std::sync::Mutex<Vec<AnalyticsSeriesScope>>,
+    }
+
+    #[async_trait::async_trait]
+    impl temps_core::analytics_series::AnalyticsSeriesSource for RecordingSeries {
+        async fn value(
+            &self,
+            scope: AnalyticsSeriesScope,
+            _series: AnalyticsSeriesKind,
+            _goal_id: Option<i32>,
+            _start: DateTime<Utc>,
+            _end: DateTime<Utc>,
+        ) -> Result<f64, temps_core::analytics_series::AnalyticsSeriesError> {
+            self.value_scopes.lock().unwrap().push(scope);
+            Ok(10.0)
+        }
+
+        async fn buckets(
+            &self,
+            scope: AnalyticsSeriesScope,
+            _series: AnalyticsSeriesKind,
+            _goal_id: Option<i32>,
+            _start: DateTime<Utc>,
+            _end: DateTime<Utc>,
+            _bucket_secs: i64,
+        ) -> Result<Vec<(DateTime<Utc>, f64)>, temps_core::analytics_series::AnalyticsSeriesError>
+        {
+            self.bucket_scopes.lock().unwrap().push(scope);
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn an_environment_scoped_rule_counts_only_its_environment() {
+        let evaluator = super::super::tests::offline_evaluator();
+        let source = std::sync::Arc::new(RecordingSeries::default());
+        evaluator.set_analytics_series(source.clone());
+        let rule = AlertRule {
+            environment_id: Some(42),
+            detection_kind: "anomaly".to_string(),
+            detection_config: json!({"kind": "anomaly"}),
+            ..analytics_rule()
+        };
+        let scope = AnalyticsSeriesScope {
+            project_id: rule.project_id,
+            environment_id: Some(42),
+        };
+        evaluator
+            .evaluate_analytics_rule(rule, AnalyticsSeriesKind::Visitors, None)
+            .await
+            .expect("evaluated");
+        assert_eq!(*source.value_scopes.lock().unwrap(), vec![scope]);
+        assert_eq!(
+            *source.bucket_scopes.lock().unwrap(),
+            vec![scope],
+            "the baseline is scoped like the scored window"
+        );
     }
 
     #[test]

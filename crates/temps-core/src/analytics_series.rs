@@ -72,13 +72,39 @@ pub enum AnalyticsSeriesError {
     },
 }
 
+/// Whose traffic a series counts: a whole project, or one of its
+/// environments, as an environment-scoped rule expects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnalyticsSeriesScope {
+    pub project_id: i32,
+    pub environment_id: Option<i32>,
+}
+
+impl AnalyticsSeriesScope {
+    /// Every environment of the project.
+    pub fn project(project_id: i32) -> Self {
+        Self {
+            project_id,
+            environment_id: None,
+        }
+    }
+
+    /// Only `environment_id`'s traffic when given, else the whole project.
+    pub fn with_environment(self, environment_id: Option<i32>) -> Self {
+        Self {
+            environment_id,
+            ..self
+        }
+    }
+}
+
 /// Counts an analytics series over bounded windows.
 #[async_trait]
 pub trait AnalyticsSeriesSource: Send + Sync {
-    /// The series' value over `[start, end)`.
+    /// The series' value over `[start, end)`, counting `scope`'s traffic.
     async fn value(
         &self,
-        project_id: i32,
+        scope: AnalyticsSeriesScope,
         series: AnalyticsSeriesKind,
         goal_id: Option<i32>,
         start: DateTime<Utc>,
@@ -89,9 +115,10 @@ pub trait AnalyticsSeriesSource: Send + Sync {
     /// first, buckets aligned to the epoch. Empty buckets are returned as
     /// zero so a baseline sees quiet hours. At most
     /// [`ANALYTICS_BASELINE_MAX_BUCKETS`] buckets: a longer span is refused.
+    /// Counts `scope`'s traffic, as [`AnalyticsSeriesSource::value`] does.
     async fn buckets(
         &self,
-        project_id: i32,
+        scope: AnalyticsSeriesScope,
         series: AnalyticsSeriesKind,
         goal_id: Option<i32>,
         start: DateTime<Utc>,

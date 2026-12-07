@@ -11,7 +11,9 @@ use chrono::{DateTime, Duration, DurationRound, Utc};
 use sea_orm::{ActiveModelTrait, DatabaseConnection, Set};
 use temps_analytics_events::services::AnalyticsEventsService;
 use temps_analytics_funnels::goals::{AnalyticsGoalInput, AnalyticsGoalKind, AnalyticsGoalService};
-use temps_core::analytics_series::{AnalyticsSeriesKind, AnalyticsSeriesSource};
+use temps_core::analytics_series::{
+    AnalyticsSeriesKind, AnalyticsSeriesScope, AnalyticsSeriesSource,
+};
 use temps_entities::deployments;
 
 use super::series::AnalyticsSeriesProvider;
@@ -239,6 +241,38 @@ async fn the_alert_series_counts_visitors_and_conversions_per_window() {
         }
     }
 
+    // A staging environment of the same project: one visitor who signs up.
+    let staging = temps_entities::environments::ActiveModel {
+        project_id: Set(project_id),
+        name: Set("staging".to_string()),
+        slug: Set("alert-series-staging".to_string()),
+        subdomain: Set("alert-series-staging.temps.localhost".to_string()),
+        host: Set("localhost".to_string()),
+        upstreams: Set(Default::default()),
+        created_at: Set(Utc::now()),
+        updated_at: Set(Utc::now()),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .expect("staging")
+    .id;
+    let tester = create_visitor(db.as_ref(), project_id, staging, "tester", None, None, 1).await;
+    for (kind, name) in [("page_view", None), ("custom", Some("signup"))] {
+        create_event(
+            db.as_ref(),
+            project_id,
+            staging,
+            tester,
+            kind,
+            name,
+            "/",
+            "Firefox",
+            1,
+        )
+        .await;
+    }
+
     let series = AnalyticsSeriesProvider::new(
         db.clone(),
         goals,
@@ -246,14 +280,49 @@ async fn the_alert_series_counts_visitors_and_conversions_per_window() {
     );
     let now = Utc::now();
     let start = now - Duration::hours(3);
+    // The whole project counts both environments; each environment only its own.
+    for (environment, visitors, conversions) in [
+        (None, 4.0, 3.0),
+        (Some(environment_id), 3.0, 2.0),
+        (Some(staging), 1.0, 1.0),
+    ] {
+        let counted = series
+            .value(
+                AnalyticsSeriesScope::project(project_id).with_environment(environment),
+                AnalyticsSeriesKind::Visitors,
+                None,
+                start,
+                now,
+            )
+            .await
+            .expect("visitors");
+        assert_eq!(counted, visitors, "visitors in {environment:?}");
+        let counted = series
+            .value(
+                AnalyticsSeriesScope::project(project_id).with_environment(environment),
+                AnalyticsSeriesKind::Conversions,
+                Some(goal.id),
+                start,
+                now,
+            )
+            .await
+            .expect("conversions");
+        assert_eq!(counted, conversions, "conversions in {environment:?}");
+    }
     let visitors = series
-        .value(project_id, AnalyticsSeriesKind::Visitors, None, start, now)
+        .value(
+            AnalyticsSeriesScope::project(project_id).with_environment(Some(environment_id)),
+            AnalyticsSeriesKind::Visitors,
+            None,
+            start,
+            now,
+        )
         .await
         .expect("visitors");
     assert_eq!(visitors, 3.0);
     let conversions = series
         .value(
-            project_id,
+            AnalyticsSeriesScope::project(project_id).with_environment(Some(environment_id)),
             AnalyticsSeriesKind::Conversions,
             Some(goal.id),
             start,
@@ -266,7 +335,7 @@ async fn the_alert_series_counts_visitors_and_conversions_per_window() {
     // A goal of another project is not found, never counted.
     let error = series
         .value(
-            project_id + 1,
+            AnalyticsSeriesScope::project(project_id + 1).with_environment(Some(environment_id)),
             AnalyticsSeriesKind::Conversions,
             Some(goal.id),
             start,
@@ -280,7 +349,7 @@ async fn the_alert_series_counts_visitors_and_conversions_per_window() {
     let end = now.duration_trunc(Duration::days(1)).expect("trunc") + Duration::days(1);
     let buckets = series
         .buckets(
-            project_id,
+            AnalyticsSeriesScope::project(project_id).with_environment(Some(environment_id)),
             AnalyticsSeriesKind::Conversions,
             Some(goal.id),
             end - Duration::days(10),
@@ -293,7 +362,7 @@ async fn the_alert_series_counts_visitors_and_conversions_per_window() {
     assert_eq!(buckets.iter().map(|(_, v)| *v).sum::<f64>(), 2.0);
     let visitor_buckets = series
         .buckets(
-            project_id,
+            AnalyticsSeriesScope::project(project_id).with_environment(Some(environment_id)),
             AnalyticsSeriesKind::Visitors,
             None,
             end - Duration::days(10),

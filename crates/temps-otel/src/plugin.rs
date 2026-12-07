@@ -2675,7 +2675,7 @@ mod tests {
     impl temps_core::analytics_series::AnalyticsSeriesSource for NoSeries {
         async fn value(
             &self,
-            _project_id: i32,
+            _scope: temps_core::analytics_series::AnalyticsSeriesScope,
             _series: temps_core::analytics_series::AnalyticsSeriesKind,
             _goal_id: Option<i32>,
             _start: chrono::DateTime<chrono::Utc>,
@@ -2686,7 +2686,7 @@ mod tests {
 
         async fn buckets(
             &self,
-            _project_id: i32,
+            _scope: temps_core::analytics_series::AnalyticsSeriesScope,
             _series: temps_core::analytics_series::AnalyticsSeriesKind,
             _goal_id: Option<i32>,
             _start: chrono::DateTime<chrono::Utc>,

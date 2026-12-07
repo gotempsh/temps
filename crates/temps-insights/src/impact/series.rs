@@ -22,7 +22,7 @@ use temps_analytics_funnels::goals::{
     goal_match_sql, AnalyticsGoal, AnalyticsGoalService, CONVERSION_TRAFFIC,
 };
 use temps_core::analytics_series::{
-    AnalyticsSeriesError, AnalyticsSeriesKind, AnalyticsSeriesSource,
+    AnalyticsSeriesError, AnalyticsSeriesKind, AnalyticsSeriesScope, AnalyticsSeriesSource,
     ANALYTICS_BASELINE_MAX_BUCKETS,
 };
 
@@ -111,9 +111,11 @@ impl AnalyticsSeriesProvider {
         }
     }
 
-    /// `FROM events e WHERE <conversion of goal in window>` with its binds.
+    /// `FROM events e WHERE <conversion of goal in window>` with its binds,
+    /// limited to one environment when given.
     fn conversion_scope(
         project_id: i32,
+        environment_id: Option<i32>,
         goal: &AnalyticsGoal,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
@@ -122,6 +124,10 @@ impl AnalyticsSeriesProvider {
         let p = binds.push(project_id);
         let s = binds.push(start);
         let e = binds.push(end);
+        let environment = match environment_id {
+            Some(id) => format!(" AND e.environment_id = {}", binds.push(id)),
+            None => String::new(),
+        };
         let matched =
             goal_match_sql(goal, binds.next_index()).ok_or(AnalyticsSeriesError::Unavailable {
                 reason: format!(
@@ -131,7 +137,7 @@ impl AnalyticsSeriesProvider {
             })?;
         binds.extend(matched.values);
         Ok(format!(
-            "FROM events e WHERE e.project_id = {p} AND e.timestamp >= {s} AND e.timestamp < {e} \
+            "FROM events e WHERE e.project_id = {p}{environment} AND e.timestamp >= {s} AND e.timestamp < {e} \
                AND e.visitor_id IS NOT NULL AND {CONVERSION_TRAFFIC} AND ({})",
             matched.condition
         ))
@@ -142,7 +148,10 @@ impl AnalyticsSeriesProvider {
 impl AnalyticsSeriesSource for AnalyticsSeriesProvider {
     async fn value(
         &self,
-        project_id: i32,
+        AnalyticsSeriesScope {
+            project_id,
+            environment_id,
+        }: AnalyticsSeriesScope,
         series: AnalyticsSeriesKind,
         goal_id: Option<i32>,
         start: DateTime<Utc>,
@@ -154,7 +163,7 @@ impl AnalyticsSeriesSource for AnalyticsSeriesProvider {
                     .events
                     .query_unique_counts(UniqueCountsSpec {
                         range: TimeRange { start, end },
-                        scope: AnalyticsScope::project(project_id),
+                        scope: AnalyticsScope::project(project_id).with_environment(environment_id),
                         metric: "visitors".into(),
                     })
                     .await
@@ -168,7 +177,8 @@ impl AnalyticsSeriesSource for AnalyticsSeriesProvider {
             AnalyticsSeriesKind::Conversions => {
                 let goal = self.goal(project_id, goal_id).await?;
                 let mut b = Binds::default();
-                let scope = Self::conversion_scope(project_id, &goal, start, end, &mut b)?;
+                let scope =
+                    Self::conversion_scope(project_id, environment_id, &goal, start, end, &mut b)?;
                 let sql = format!("SELECT COUNT(DISTINCT e.visitor_id)::bigint AS count {scope}");
                 let row = CountRow::find_by_statement(statement(sql, b))
                     .one(self.db.as_ref())
@@ -181,7 +191,10 @@ impl AnalyticsSeriesSource for AnalyticsSeriesProvider {
 
     async fn buckets(
         &self,
-        project_id: i32,
+        AnalyticsSeriesScope {
+            project_id,
+            environment_id,
+        }: AnalyticsSeriesScope,
         series: AnalyticsSeriesKind,
         goal_id: Option<i32>,
         start: DateTime<Utc>,
@@ -205,7 +218,7 @@ impl AnalyticsSeriesSource for AnalyticsSeriesProvider {
                 .events
                 .query_visitor_buckets(VisitorBucketsSpec {
                     range: TimeRange { start, end },
-                    scope: AnalyticsScope::project(project_id),
+                    scope: AnalyticsScope::project(project_id).with_environment(environment_id),
                     bucket_secs,
                 })
                 .await
@@ -220,7 +233,8 @@ impl AnalyticsSeriesSource for AnalyticsSeriesProvider {
             AnalyticsSeriesKind::Conversions => {
                 let goal = self.goal(project_id, goal_id).await?;
                 let mut b = Binds::default();
-                let scope = Self::conversion_scope(project_id, &goal, start, end, &mut b)?;
+                let scope =
+                    Self::conversion_scope(project_id, environment_id, &goal, start, end, &mut b)?;
                 let secs = b.push(bucket_secs);
                 // Bucket in a subquery, multiply back outside it.
                 let sql = format!(
