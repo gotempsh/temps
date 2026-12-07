@@ -701,17 +701,29 @@ mod database {
         let db = test_db.connection_arc();
         let project = project(db.as_ref()).await;
         let maps = SourceMapService::new(db.clone());
+        let mut stored = Vec::new();
         for _ in 0..MAX_MAPPINGS_PER_PROJECT + 2 {
+            let uuid = uuid::Uuid::new_v4();
             maps.store_proguard_mapping(
                 project,
-                Some(uuid::Uuid::new_v4()),
+                Some(uuid),
                 "mapping.txt",
                 MAPPING.as_bytes().to_vec(),
             )
             .await
             .expect("store")
             .expect("a mapping");
+            stored.push(uuid);
         }
+        // The two oldest were pruned, and this server stops using them too.
+        for pruned in &stored[..2] {
+            maps.proguard.mappings.run_pending_tasks().await;
+            assert!(
+                !maps.proguard.mappings.contains_key(&(project, *pruned)),
+                "pruned mapping {pruned} is still cached"
+            );
+        }
+        assert!(maps.proguard.mappings.contains_key(&(project, stored[2])));
         // The same UUID again replaces its row.
         let derived = maps
             .store_proguard_mapping(project, None, "mapping.txt", MAPPING.as_bytes().to_vec())

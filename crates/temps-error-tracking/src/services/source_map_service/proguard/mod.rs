@@ -268,15 +268,25 @@ impl SourceMapService {
             .await?
             .ok_or_else(|| invalid(project_id, "the mapping row was not written"))?;
         let id: i64 = row.try_get("", "id")?;
-        tx.execute(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "DELETE FROM proguard_mappings WHERE project_id = $1 AND id NOT IN \
-             (SELECT id FROM proguard_mappings WHERE project_id = $1 \
-              ORDER BY created_at DESC, id DESC LIMIT $2)",
-            [project_id.into(), MAX_MAPPINGS_PER_PROJECT.into()],
-        ))
-        .await?;
+        let pruned = tx
+            .query_all(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "DELETE FROM proguard_mappings WHERE project_id = $1 AND id NOT IN \
+                 (SELECT id FROM proguard_mappings WHERE project_id = $1 \
+                  ORDER BY created_at DESC, id DESC LIMIT $2) \
+                 RETURNING uuid",
+                [project_id.into(), MAX_MAPPINGS_PER_PROJECT.into()],
+            ))
+            .await?
+            .into_iter()
+            .map(|row| row.try_get::<uuid::Uuid>("", "uuid"))
+            .collect::<Result<Vec<_>, _>>()?;
         tx.commit().await?;
+        // Mappings pruned past the cap stop deobfuscating here too, not only
+        // on a server that never cached them.
+        for removed in pruned {
+            self.proguard.forget(project_id, removed).await;
+        }
         self.proguard.changed();
         self.proguard.missing.invalidate(&(project_id, uuid)).await;
         self.proguard
