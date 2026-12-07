@@ -284,6 +284,9 @@ async fn a_switchover_the_monitor_races_loses_no_acknowledged_write() {
         let mut primary = n1.clone();
         let mut standby = n2.clone();
         for round in 1..=3 {
+            // Only this round's monitor reads show whether its race left the
+            // old primary stuck: round 3's primary was round 1's too.
+            host.seen.lock().unwrap().clear();
             // Let writes land on the current primary first.
             tokio::time::sleep(Duration::from_secs(3)).await;
             // Wait for the cluster to be protected: the previous old
@@ -509,7 +512,11 @@ async fn a_member_stuck_in_a_demotion_takes_no_write_once_the_reconciler_fences_
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
 
-        // A writer that records when each write was acknowledged.
+        // A writer that records, for each acknowledged write, when it
+        // started the attempt: a write acknowledged after the fence may
+        // still have committed before it, but one started after the fence
+        // (on a new connection) must never be acknowledged by the old
+        // primary.
         let stop = Arc::new(AtomicBool::new(false));
         let acks: Arc<std::sync::Mutex<Vec<(Instant, String)>>> = Arc::default();
         let writer = {
@@ -523,6 +530,7 @@ async fn a_member_stuck_in_a_demotion_takes_no_write_once_the_reconciler_fences_
                 let mut seq: i64 = 0;
                 while !stop.load(Ordering::Relaxed) {
                     seq += 1;
+                    let attempt_started = Instant::now();
                     if let Ok((client, connection)) =
                         tokio_postgres::connect(&url, tokio_postgres::NoTls).await
                     {
@@ -535,7 +543,7 @@ async fn a_member_stuck_in_a_demotion_takes_no_write_once_the_reconciler_fences_
                             )
                             .await
                         {
-                            acks.lock().unwrap().push((Instant::now(), row.get(0)));
+                            acks.lock().unwrap().push((attempt_started, row.get(0)));
                         }
                         drop(client);
                         let _ = driver.await;
@@ -568,7 +576,14 @@ async fn a_member_stuck_in_a_demotion_takes_no_write_once_the_reconciler_fences_
         let deadline = Instant::now() + Duration::from_secs(150);
         loop {
             if let Ok(nodes) = host.monitor_nodes().await {
-                super::super::guard_writes(&fence, 7, &nodes, &memory).await;
+                super::super::guard_writes(
+                    &fence,
+                    7,
+                    &nodes,
+                    &memory,
+                    super::super::MemberFence::switchover_epoch(&fence, 7),
+                )
+                .await;
                 if nodes
                     .iter()
                     .any(|n| n.nodename == n2 && crate::externalsvc::postgres_switchover::settled_writable(n))
@@ -591,6 +606,7 @@ async fn a_member_stuck_in_a_demotion_takes_no_write_once_the_reconciler_fences_
         writer.await.expect("the writer ran");
 
         let n1_port = member_ports[0].to_string();
+        // Attempts started after the fence took effect.
         let after_fence: Vec<Duration> = acks
             .lock()
             .unwrap()
@@ -600,7 +616,7 @@ async fn a_member_stuck_in_a_demotion_takes_no_write_once_the_reconciler_fences_
             .collect();
         assert!(
             after_fence.is_empty(),
-            "the fenced old primary acknowledged {} writes after the fence: {after_fence:?}",
+            "the fenced old primary acknowledged {} writes started after the fence: {after_fence:?}",
             after_fence.len()
         );
         assert!(

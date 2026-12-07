@@ -126,12 +126,16 @@ pub struct GuardMemory {
     confirmed_writable: Option<(String, u64, Instant)>,
 }
 
-/// One pass of the guard over the monitor's `nodes`.
+/// One pass of the guard over the monitor's `nodes`. `epoch` is the
+/// cluster's switchover state read *before* `nodes` were: a switchover that
+/// began after the monitor was read then changes it, and the restore,
+/// which checks it again under the cluster's switchover lock, does nothing.
 pub async fn guard_writes(
     fence: &dyn MemberFence,
     service_id: i32,
     nodes: &[MonitorNode],
     memory: &std::sync::Mutex<GuardMemory>,
+    epoch: SwitchoverEpoch,
 ) {
     let lock = || {
         memory
@@ -195,7 +199,6 @@ pub async fn guard_writes(
     fence.still_fenced(service_id, &stuck_names);
 
     // ---- lift a fence left on the settled writable primary ----
-    let epoch = fence.switchover_epoch(service_id);
     if epoch.active {
         return;
     }
@@ -285,6 +288,8 @@ mod tests {
         fence_fails: bool,
         restore: Option<RestoreOutcome>,
         still: Mutex<Vec<String>>,
+        /// The epoch each restore was asked to check.
+        seen: Mutex<Vec<SwitchoverEpoch>>,
     }
 
     impl Recorder {
@@ -327,7 +332,7 @@ mod tests {
             node: &MonitorNode,
             seen: SwitchoverEpoch,
         ) -> Result<Option<RestoreOutcome>, MemberScriptError> {
-            assert_eq!(seen, self.switchover_epoch(7), "the epoch the guard read");
+            self.seen.lock().unwrap().push(seen);
             self.calls
                 .lock()
                 .unwrap()
@@ -374,12 +379,12 @@ mod tests {
             node("new", "stop_replication", "stop_replication"),
         ];
         let memory = Mutex::new(GuardMemory::default());
-        guard_writes(&fence, 7, &nodes, &memory).await;
+        guard_writes(&fence, 7, &nodes, &memory, fence.switchover_epoch(7)).await;
         assert_eq!(fence.calls(), ["fence:old"]);
         assert_eq!(*fence.still.lock().unwrap(), ["old"]);
 
         // The next tick does not fence it again before the interval.
-        guard_writes(&fence, 7, &nodes, &memory).await;
+        guard_writes(&fence, 7, &nodes, &memory, fence.switchover_epoch(7)).await;
         assert_eq!(fence.calls(), ["fence:old"]);
     }
 
@@ -391,8 +396,8 @@ mod tests {
         };
         let nodes = [node("old", "primary", "draining")];
         let memory = Mutex::new(GuardMemory::default());
-        guard_writes(&fence, 7, &nodes, &memory).await;
-        guard_writes(&fence, 7, &nodes, &memory).await;
+        guard_writes(&fence, 7, &nodes, &memory, fence.switchover_epoch(7)).await;
+        guard_writes(&fence, 7, &nodes, &memory, fence.switchover_epoch(7)).await;
         assert_eq!(fence.calls(), ["fence:old", "fence:old"]);
     }
 
@@ -408,11 +413,62 @@ mod tests {
             7,
             &[node("old", "wait_primary", "demoted")],
             &memory,
+            fence.switchover_epoch(7),
         )
         .await;
-        guard_writes(&fence, 7, &[node("old", "demoted", "catchingup")], &memory).await;
+        guard_writes(
+            &fence,
+            7,
+            &[node("old", "demoted", "catchingup")],
+            &memory,
+            fence.switchover_epoch(7),
+        )
+        .await;
         assert!(fence.still.lock().unwrap().is_empty());
         assert!(memory.lock().unwrap().fenced_at.is_empty());
+    }
+
+    /// The guard checks the switchover state it was given, read before the
+    /// monitor, not one read later: a switchover that began after the
+    /// monitor read (and may already have stopped, so is no longer active)
+    /// must make the restore refuse, which it can only if the restore is
+    /// asked about the earlier state.
+    #[tokio::test]
+    async fn the_restore_is_checked_against_the_state_read_before_the_monitor() {
+        let fence = Recorder {
+            restore: Some(RestoreOutcome::AlreadyWritable),
+            begun: 1,
+            ..Default::default()
+        };
+        let memory = Mutex::new(GuardMemory::default());
+        let before_the_monitor = SwitchoverEpoch {
+            active: false,
+            begun: 0,
+            read_at_ms: 5,
+        };
+        guard_writes(
+            &fence,
+            7,
+            &[node("a", "primary", "primary")],
+            &memory,
+            before_the_monitor,
+        )
+        .await;
+        assert_eq!(*fence.seen.lock().unwrap(), [before_the_monitor]);
+
+        // A switchover running when the monitor was read: no restore at all.
+        guard_writes(
+            &fence,
+            7,
+            &[node("b", "primary", "primary")],
+            &memory,
+            SwitchoverEpoch {
+                active: true,
+                ..before_the_monitor
+            },
+        )
+        .await;
+        assert_eq!(fence.calls(), ["restore:a"]);
     }
 
     /// A confirmation expires: a command that ran in the member after the
@@ -426,12 +482,12 @@ mod tests {
         };
         let memory = Mutex::new(GuardMemory::default());
         let one = [node("a", "primary", "primary")];
-        guard_writes(&fence, 7, &one, &memory).await;
+        guard_writes(&fence, 7, &one, &memory, fence.switchover_epoch(7)).await;
         tokio::time::advance(CONFIRMATION_TTL - Duration::from_secs(1)).await;
-        guard_writes(&fence, 7, &one, &memory).await;
+        guard_writes(&fence, 7, &one, &memory, fence.switchover_epoch(7)).await;
         assert_eq!(fence.calls(), ["restore:a"]);
         tokio::time::advance(Duration::from_secs(2)).await;
-        guard_writes(&fence, 7, &one, &memory).await;
+        guard_writes(&fence, 7, &one, &memory, fence.switchover_epoch(7)).await;
         assert_eq!(fence.calls(), ["restore:a", "restore:a"]);
     }
 
@@ -447,8 +503,8 @@ mod tests {
             };
             let memory = Mutex::new(GuardMemory::default());
             let one = [node("a", "primary", "primary")];
-            guard_writes(&fence, 7, &one, &memory).await;
-            guard_writes(&fence, 7, &one, &memory).await;
+            guard_writes(&fence, 7, &one, &memory, fence.switchover_epoch(7)).await;
+            guard_writes(&fence, 7, &one, &memory, fence.switchover_epoch(7)).await;
             assert_eq!(fence.calls(), ["restore:a", "restore:a"], "{outcome:?}");
         }
     }
@@ -463,14 +519,14 @@ mod tests {
         };
         let memory = Mutex::new(GuardMemory::default());
         let one = [node("a", "single", "single")];
-        guard_writes(&fence, 7, &one, &memory).await;
-        guard_writes(&fence, 7, &one, &memory).await;
+        guard_writes(&fence, 7, &one, &memory, fence.switchover_epoch(7)).await;
+        guard_writes(&fence, 7, &one, &memory, fence.switchover_epoch(7)).await;
         assert_eq!(fence.calls(), ["restore:a"]);
         let other = [
             node("a", "secondary", "secondary"),
             node("b", "primary", "primary"),
         ];
-        guard_writes(&fence, 7, &other, &memory).await;
+        guard_writes(&fence, 7, &other, &memory, fence.switchover_epoch(7)).await;
         assert_eq!(fence.calls(), ["restore:a", "restore:b"]);
     }
 
@@ -479,8 +535,8 @@ mod tests {
         let fence = Recorder::default();
         let memory = Mutex::new(GuardMemory::default());
         let one = [node("a", "primary", "primary")];
-        guard_writes(&fence, 7, &one, &memory).await;
-        guard_writes(&fence, 7, &one, &memory).await;
+        guard_writes(&fence, 7, &one, &memory, fence.switchover_epoch(7)).await;
+        guard_writes(&fence, 7, &one, &memory, fence.switchover_epoch(7)).await;
         assert_eq!(fence.calls(), ["restore:a", "restore:a"]);
     }
 
@@ -494,7 +550,14 @@ mod tests {
             ..Default::default()
         };
         let memory = Mutex::new(GuardMemory::default());
-        guard_writes(&fence, 7, &[node("a", "primary", "primary")], &memory).await;
+        guard_writes(
+            &fence,
+            7,
+            &[node("a", "primary", "primary")],
+            &memory,
+            fence.switchover_epoch(7),
+        )
+        .await;
         assert!(fence.calls().is_empty());
     }
 
@@ -509,19 +572,19 @@ mod tests {
             restore: Some(RestoreOutcome::AlreadyWritable),
             ..Default::default()
         };
-        guard_writes(&idle, 7, &one, &memory).await;
+        guard_writes(&idle, 7, &one, &memory, idle.switchover_epoch(7)).await;
         let running = Recorder {
             active: true,
             begun: 1,
             ..Default::default()
         };
-        guard_writes(&running, 7, &one, &memory).await;
+        guard_writes(&running, 7, &one, &memory, running.switchover_epoch(7)).await;
         let after = Recorder {
             begun: 1,
             restore: Some(RestoreOutcome::Restored),
             ..Default::default()
         };
-        guard_writes(&after, 7, &one, &memory).await;
+        guard_writes(&after, 7, &one, &memory, after.switchover_epoch(7)).await;
         assert_eq!(after.calls(), ["restore:a"]);
     }
 
@@ -540,13 +603,13 @@ mod tests {
             node("new", "wait_primary", "wait_primary"),
         ];
         let started = tokio::time::Instant::now();
-        guard_writes(&fence, 7, &stuck, &memory).await;
+        guard_writes(&fence, 7, &stuck, &memory, fence.switchover_epoch(7)).await;
         assert!(
             started.elapsed() <= GUARD_COMMAND_TIMEOUT * 2,
             "{:?}",
             started.elapsed()
         );
-        guard_writes(&fence, 7, &stuck, &memory).await;
+        guard_writes(&fence, 7, &stuck, &memory, fence.switchover_epoch(7)).await;
         assert_eq!(
             fence.calls(),
             ["fence:old", "restore:new", "fence:old", "restore:new"],
@@ -566,15 +629,16 @@ mod tests {
             restore: Some(RestoreOutcome::Restored),
             ..Default::default()
         };
-        guard_writes(&fence, 7, &settled, &memory).await;
+        guard_writes(&fence, 7, &settled, &memory, fence.switchover_epoch(7)).await;
         guard_writes(
             &fence,
             7,
             &[node("a", "primary", "demote_timeout")],
             &memory,
+            fence.switchover_epoch(7),
         )
         .await;
-        guard_writes(&fence, 7, &settled, &memory).await;
+        guard_writes(&fence, 7, &settled, &memory, fence.switchover_epoch(7)).await;
         assert_eq!(fence.calls(), ["restore:a", "fence:a", "restore:a"]);
     }
 
@@ -589,8 +653,8 @@ mod tests {
             restore: Some(RestoreOutcome::AlreadyWritable),
             ..Default::default()
         };
-        guard_writes(&idle, 7, &one, &memory).await;
-        guard_writes(&idle, 7, &one, &memory).await;
+        guard_writes(&idle, 7, &one, &memory, idle.switchover_epoch(7)).await;
+        guard_writes(&idle, 7, &one, &memory, idle.switchover_epoch(7)).await;
         assert_eq!(idle.calls(), ["restore:a"], "confirmed once");
 
         let after = Recorder {
@@ -598,8 +662,8 @@ mod tests {
             restore: Some(RestoreOutcome::Restored),
             ..Default::default()
         };
-        guard_writes(&after, 7, &one, &memory).await;
-        guard_writes(&after, 7, &one, &memory).await;
+        guard_writes(&after, 7, &one, &memory, after.switchover_epoch(7)).await;
+        guard_writes(&after, 7, &one, &memory, after.switchover_epoch(7)).await;
         assert_eq!(after.calls(), ["restore:a"]);
     }
 
@@ -612,8 +676,15 @@ mod tests {
         let memory = Mutex::new(GuardMemory::default());
         let mut unhealthy = node("a", "primary", "primary");
         unhealthy.health = 0;
-        guard_writes(&fence, 7, &[unhealthy], &memory).await;
-        guard_writes(&fence, 7, &[node("a", "primary", "draining")], &memory).await;
+        guard_writes(&fence, 7, &[unhealthy], &memory, fence.switchover_epoch(7)).await;
+        guard_writes(
+            &fence,
+            7,
+            &[node("a", "primary", "draining")],
+            &memory,
+            fence.switchover_epoch(7),
+        )
+        .await;
         assert_eq!(
             fence.calls(),
             ["fence:a"],

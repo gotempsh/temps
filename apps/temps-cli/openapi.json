@@ -84692,6 +84692,7 @@
           "refused",
           "failed",
           "abandoned",
+          "abandoned_read_only",
           "stalled"
         ],
         "type": "string"
@@ -128550,7 +128551,7 @@
                 }
               }
             },
-            "description": "The monitor is promoting the member; the old primary is read-only until it is demoted"
+            "description": "The promotion was requested, not yet confirmed: the old primary is read-only, and `detail` says whether the monitor's answer was lost. Follow the outcome in the cluster health report's `switchover`"
           },
           "400": {
             "description": "Validation failed (monitor, already primary, not running, etc.)"
@@ -128573,7 +128574,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Promote a replica to primary: a planned switchover that keeps every\nacknowledged write. Refused unless the failover monitor shows the primary\nreplicating synchronously and the member a healthy, caught-up standby.\nThe primary is then made read-only, the member waits until it has flushed\nthe primary's last write, and the monitor is asked to promote it. Answers\nonce the monitor took the promotion (within seconds, never a minute); the\nrest shows in the cluster health report's `switchover`.",
+        "summary": "Promote a replica to primary: a planned switchover that keeps every\nacknowledged write. Refused unless the failover monitor shows the primary\nreplicating synchronously and the member a healthy, caught-up standby.\nThe primary is then made read-only, the member waits until it has flushed\nthe primary's last write, and the monitor is asked to promote it. Answers\nonce the promotion was requested (within seconds, never a minute): if the\nmonitor's answer was lost, `detail` says so. The switchover runs on if\nthe client disconnects; its outcome shows in the cluster health report's\n`switchover`.",
         "tags": [
           "External Services"
         ]

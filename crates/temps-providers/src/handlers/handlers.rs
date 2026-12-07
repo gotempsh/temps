@@ -2943,14 +2943,16 @@ async fn remove_cluster_member(
 /// replicating synchronously and the member a healthy, caught-up standby.
 /// The primary is then made read-only, the member waits until it has flushed
 /// the primary's last write, and the monitor is asked to promote it. Answers
-/// once the monitor took the promotion (within seconds, never a minute); the
-/// rest shows in the cluster health report's `switchover`.
+/// once the promotion was requested (within seconds, never a minute): if the
+/// monitor's answer was lost, `detail` says so. The switchover runs on if
+/// the client disconnects; its outcome shows in the cluster health report's
+/// `switchover`.
 #[utoipa::path(
     post,
     path = "/external-services/{id}/members/{member_id}/promote",
     tag = "External Services",
     responses(
-        (status = 202, description = "The monitor is promoting the member; the old primary is read-only until it is demoted", body = SwitchoverStatus),
+        (status = 202, description = "The promotion was requested, not yet confirmed: the old primary is read-only, and `detail` says whether the monitor's answer was lost. Follow the outcome in the cluster health report's `switchover`", body = SwitchoverStatus),
         (status = 400, description = "Validation failed (monitor, already primary, not running, etc.)"),
         (status = 403, description = "Insufficient permissions or deployment-token caller"),
         (status = 404, description = "Service or member not found"),

@@ -40697,7 +40697,7 @@ export type SuspectCommitsView = {
 /**
  * Where a switchover stands, as the console and the API show it.
  */
-export type SwitchoverPhase = 'preflight' | 'fence' | 'catch_up' | 'promote' | 'waiting_for_promotion' | 'completed' | 'refused' | 'failed' | 'abandoned' | 'stalled';
+export type SwitchoverPhase = 'preflight' | 'fence' | 'catch_up' | 'promote' | 'waiting_for_promotion' | 'completed' | 'refused' | 'failed' | 'abandoned' | 'abandoned_read_only' | 'stalled';
 
 /**
  * The last switchover of a cluster.
@@ -64881,7 +64881,7 @@ export type PromoteClusterMemberErrors = {
 
 export type PromoteClusterMemberResponses = {
     /**
-     * The monitor is promoting the member; the old primary is read-only until it is demoted
+     * The promotion was requested, not yet confirmed: the old primary is read-only, and `detail` says whether the monitor's answer was lost. Follow the outcome in the cluster health report's `switchover`
      */
     202: SwitchoverStatus;
 };

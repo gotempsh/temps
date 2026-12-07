@@ -631,6 +631,9 @@ pub async fn reconcile_once(
             service_id,
             reason: e.to_string(),
         })?;
+    // Before the monitor read: the write guard's restore must refuse if a
+    // switchover began after it (see `guard_writes`).
+    let switchover_epoch = fence.switchover_epoch(service_id);
     let monitor_nodes =
         match query_monitor(service_id, &monitor_host, monitor_port, auth.as_ref()).await {
             Ok(rows) => rows,
@@ -673,7 +676,7 @@ pub async fn reconcile_once(
     // fence also stops its open sessions and the apps that reach it
     // directly (F-ha-21). Every command it runs is bounded
     // (`GUARD_COMMAND_TIMEOUT`).
-    guard_writes(fence, service_id, &monitor_nodes, guard).await;
+    guard_writes(fence, service_id, &monitor_nodes, guard, switchover_epoch).await;
 
     // ---- 3. Compute desired records + apply ----
     let drafts = drafts_for_snapshot(service_id, service_name, &monitor_nodes, &ip_by_hostname);
