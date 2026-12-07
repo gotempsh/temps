@@ -36827,6 +36827,14 @@
       },
       "ExperimentResponse": {
         "properties": {
+          "breach_notified_at": {
+            "description": "When a safety breach was notified while automatic stop was off.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "control_variant": {
             "type": "string"
           },
@@ -36909,6 +36917,14 @@
             "description": "Where the results are.",
             "type": "string"
           },
+          "safety_checked_at": {
+            "description": "When the safety check last looked at it (every five minutes while\nit runs).",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "secondary_goal_ids": {
             "items": {
               "format": "int32",
@@ -36932,10 +36948,29 @@
               "null"
             ]
           },
+          "stop_source": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ExperimentStopSource",
+                "description": "What ended it, once it is stopping, stopped or completed."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "stopped_at": {
             "format": "date-time",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "stopped_by": {
+            "description": "The user who stopped it, when `stop_source` is `user`.",
+            "format": "int32",
+            "type": [
+              "integer",
               "null"
             ]
           },
@@ -37093,6 +37128,15 @@
           "stopping",
           "stopped",
           "completed"
+        ],
+        "type": "string"
+      },
+      "ExperimentStopSource": {
+        "description": "What ended an experiment.",
+        "enum": [
+          "user",
+          "safety_check",
+          "planned_end"
         ],
         "type": "string"
       },
@@ -62586,6 +62630,11 @@
             "format": "int64",
             "type": "integer"
           },
+          "alarms_deleted": {
+            "description": "Error alarms of those groups (Monitoring → Alarms), deleted with the\nold title.",
+            "format": "int64",
+            "type": "integer"
+          },
           "attempts": {
             "format": "int32",
             "type": "integer"
@@ -62722,6 +62771,7 @@
           "ai_usage_untagged",
           "error_groups_redacted",
           "notifications_deleted",
+          "alarms_deleted",
           "attempts",
           "replica_visitors_pending",
           "created_at"
@@ -94204,8 +94254,9 @@
             ]
           },
           "min_exposed_per_variant": {
-            "description": "10 or more.",
+            "description": "100 or more.",
             "format": "int32",
+            "minimum": 100,
             "type": [
               "integer",
               "null"

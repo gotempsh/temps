@@ -17586,6 +17586,10 @@ export type ExperimentListResponse = {
 };
 
 export type ExperimentResponse = {
+    /**
+     * When a safety breach was notified while automatic stop was off.
+     */
+    breach_notified_at?: string | null;
     control_variant: string;
     created_at: string;
     ends_at?: string | null;
@@ -17614,11 +17618,21 @@ export type ExperimentResponse = {
      * Where the results are.
      */
     results_path: string;
+    /**
+     * When the safety check last looked at it (every five minutes while
+     * it runs).
+     */
+    safety_checked_at?: string | null;
     secondary_goal_ids: Array<number>;
     started_at?: string | null;
     status: ExperimentStatus;
     stop_reason?: string | null;
+    stop_source?: ExperimentStopSource | null;
     stopped_at?: string | null;
+    /**
+     * The user who stopped it, when `stop_source` is `user`.
+     */
+    stopped_by?: number | null;
     updated_at: string;
     variants: Array<string>;
 };
@@ -17681,6 +17695,11 @@ export type ExperimentSafetySettings = {
  * Where an experiment is in its life.
  */
 export type ExperimentStatus = 'draft' | 'running' | 'stopping' | 'stopped' | 'completed';
+
+/**
+ * What ended an experiment.
+ */
+export type ExperimentStopSource = 'user' | 'safety_check' | 'planned_end';
 
 export type ExpirationRule = {
     field: ResponseField;
@@ -29460,6 +29479,11 @@ export type PersonDeletionResponse = {
      * and cost stay.
      */
     ai_usage_untagged: number;
+    /**
+     * Error alarms of those groups (Monitoring → Alarms), deleted with the
+     * old title.
+     */
+    alarms_deleted: number;
     attempts: number;
     completed_at?: string | null;
     created_at: string;
@@ -45049,7 +45073,7 @@ export type UpdateExperimentSafetySettingsRequest = {
      */
     max_p95_latency_increase?: number | null;
     /**
-     * 10 or more.
+     * 100 or more.
      */
     min_exposed_per_variant?: number | null;
 };
