@@ -363,8 +363,9 @@ impl SourceMapService {
     }
 
     /// Deobfuscate the event's Java frames and exception types with the
-    /// mappings its `debug_meta` names. When none of them was uploaded,
-    /// say so on the frames that would have been mapped. True when an
+    /// mappings its `debug_meta` names. When any of them was not uploaded,
+    /// the frames none of the present mappings changed say which are
+    /// missing, so a later upload can finish them. True when an
     /// exception's type or module changed.
     pub(super) async fn symbolicate_proguard(&self, project_id: i32, event: &mut Value) -> bool {
         let uuids = proguard_uuids(event);
@@ -379,32 +380,40 @@ impl SourceMapService {
                 None => missing.push(uuid),
             }
         }
-        if mappings.is_empty() {
+        if !missing.is_empty() {
+            // Mapping a frame drops its note, so only the frames left
+            // obfuscated keep it.
             mark_missing(event, &missing);
+        }
+        if mappings.is_empty() {
             return false;
         }
         deobfuscate_event(event, &mappings)
     }
 
-    /// Deobfuscate a stored crash whose mapping was uploaded after it
-    /// arrived: its frames still say the mapping is missing. A crash
-    /// stored deobfuscated carries no such note and is left alone, so
-    /// nothing is mapped twice. True when it was deobfuscated now.
+    /// Deobfuscate the frames of a stored crash whose mapping was uploaded
+    /// after it arrived: those frames still name the mapping as missing.
+    /// Only noted frames are touched, so a frame mapped before is never
+    /// mapped twice, and only the mappings uploaded since are taken out of
+    /// a note: a frame still waiting for another mapping keeps saying so.
+    /// True when anything changed.
     pub(super) async fn refresh_stored_proguard(&self, project_id: i32, event: &mut Value) -> bool {
-        if !says_mapping_missing(event) {
+        let noted = noted_uuids(event);
+        if noted.is_empty() {
             return false;
         }
-        let mut mappings = Vec::new();
-        for uuid in proguard_uuids(event) {
+        let mut present = Vec::new();
+        for uuid in noted {
             if let Some(mapping) = self.proguard_mapping(project_id, uuid).await {
-                mappings.push(mapping);
+                present.push((uuid, mapping));
             }
         }
-        if mappings.is_empty() {
+        if present.is_empty() {
             return false;
         }
-        clear_missing(event);
-        deobfuscate_event(event, &mappings);
+        refresh_noted_frames(event, &present);
+        let mappings: Vec<_> = present.into_iter().map(|(_, mapping)| mapping).collect();
+        deobfuscate_types(event, &mappings);
         true
     }
 }
@@ -419,23 +428,84 @@ fn is_missing_note(frame: &Value) -> bool {
         == Some(MISSING_MAPPING)
 }
 
-/// Whether a frame of the event says its mapping is missing.
-fn says_mapping_missing(event: &mut Value) -> bool {
-    stacks(event)
-        .iter()
-        .any(|frames| frames.iter().any(is_missing_note))
+/// The mapping UUIDs a frame's note says are missing. The note names them
+/// as `proguard:<uuid>, proguard:<uuid>` in `source_map`.
+fn note_uuids(frame: &Value) -> Vec<uuid::Uuid> {
+    if !is_missing_note(frame) {
+        return Vec::new();
+    }
+    frame
+        .pointer("/symbolication_error/source_map")
+        .and_then(Value::as_str)
+        .map(|names| {
+            names
+                .split(',')
+                .filter_map(|name| name.trim().strip_prefix("proguard:"))
+                .filter_map(parse_uuid)
+                .take(MAX_IMAGES)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
-/// Drop the missing-mapping notes [`mark_missing`] left.
-fn clear_missing(event: &mut Value) {
+/// Every mapping UUID a note of the event says is missing, once each.
+fn noted_uuids(event: &mut Value) -> Vec<uuid::Uuid> {
+    let mut uuids = Vec::new();
     for frames in stacks(event) {
-        for frame in frames.iter_mut() {
-            if is_missing_note(frame) {
-                if let Some(object) = frame.as_object_mut() {
-                    object.remove("symbolication_error");
+        for frame in frames.iter() {
+            for uuid in note_uuids(frame) {
+                if !uuids.contains(&uuid) && uuids.len() < MAX_IMAGES {
+                    uuids.push(uuid);
                 }
             }
         }
+    }
+    uuids
+}
+
+/// Map each noted frame with the mappings of its note that are present
+/// now. A frame a mapping changed loses its note; one none of them changed
+/// keeps a note naming only the mappings still missing, or none when all
+/// of them are present (the frame was never obfuscated).
+fn refresh_noted_frames(event: &mut Value, present: &[(uuid::Uuid, Arc<ProguardMapping>)]) {
+    for frames in stacks(event) {
+        let mut out: Vec<Value> = Vec::with_capacity(frames.len());
+        for mut frame in frames.drain(..) {
+            if out.len() >= MAX_FRAMES {
+                break;
+            }
+            let uuids = note_uuids(&frame);
+            let mappings: Vec<Arc<ProguardMapping>> = present
+                .iter()
+                .filter(|(uuid, _)| uuids.contains(uuid))
+                .map(|(_, mapping)| mapping.clone())
+                .collect();
+            if mappings.is_empty() {
+                out.push(frame);
+                continue;
+            }
+            if let Some(originals) = frame
+                .as_object()
+                .and_then(|object| deobfuscated_frame(object, &mappings))
+            {
+                out.extend(originals);
+                continue;
+            }
+            let still_missing: Vec<uuid::Uuid> = uuids
+                .into_iter()
+                .filter(|uuid| !present.iter().any(|(present, _)| present == uuid))
+                .collect();
+            if let Some(object) = frame.as_object_mut() {
+                if still_missing.is_empty() {
+                    object.remove("symbolication_error");
+                } else {
+                    object.insert("symbolication_error".into(), missing_note(&still_missing));
+                }
+            }
+            out.push(frame);
+        }
+        out.truncate(MAX_FRAMES);
+        *frames = out;
     }
 }
 
@@ -506,6 +576,26 @@ fn is_platform(module: &str) -> bool {
 /// Flag the frames a mapping would have changed: no mapping with these
 /// UUIDs was uploaded.
 pub fn mark_missing(event: &mut Value, missing: &[uuid::Uuid]) {
+    let note = missing_note(missing);
+    for frames in stacks(event) {
+        for frame in frames.iter_mut() {
+            let Some(object) = frame.as_object_mut() else {
+                continue;
+            };
+            let obfuscatable = object
+                .get("module")
+                .and_then(Value::as_str)
+                .is_some_and(|module| !is_platform(module));
+            if obfuscatable {
+                object.insert("symbolication_error".into(), note.clone());
+            }
+        }
+    }
+}
+
+/// The note a frame carries while the mappings with these UUIDs are
+/// missing.
+fn missing_note(missing: &[uuid::Uuid]) -> Value {
     let names = missing
         .iter()
         .map(|uuid| format!("proguard:{uuid}"))
@@ -521,28 +611,12 @@ pub fn mark_missing(event: &mut Value, missing: &[uuid::Uuid]) {
             .collect::<Vec<_>>()
             .join(", ")
     );
-    for frames in stacks(event) {
-        for frame in frames.iter_mut() {
-            let Some(object) = frame.as_object_mut() else {
-                continue;
-            };
-            let obfuscatable = object
-                .get("module")
-                .and_then(Value::as_str)
-                .is_some_and(|module| !is_platform(module));
-            if obfuscatable {
-                object.insert(
-                    "symbolication_error".into(),
-                    serde_json::json!({
-                        "reason": MISSING_MAPPING,
-                        "source_map": names,
-                        "detail": detail,
-                        "setup_path": SETUP_PATH,
-                    }),
-                );
-            }
-        }
-    }
+    serde_json::json!({
+        "reason": MISSING_MAPPING,
+        "source_map": names,
+        "detail": detail,
+        "setup_path": SETUP_PATH,
+    })
 }
 
 /// Replace each obfuscated frame with the frames it stands for, outermost
@@ -553,62 +627,73 @@ fn deobfuscate_frames(frames: &mut Vec<Value>, mappings: &[Arc<ProguardMapping>]
         if out.len() >= MAX_FRAMES {
             break;
         }
-        let Some(object) = frame.as_object() else {
-            out.push(frame);
-            continue;
-        };
-        let (Some(module), function) = (
-            object.get("module").and_then(Value::as_str),
-            object.get("function").and_then(Value::as_str),
-        ) else {
-            out.push(frame);
-            continue;
-        };
-        let line = object
-            .get("lineno")
-            .and_then(Value::as_u64)
-            .and_then(|line| u32::try_from(line).ok());
-        let mut replaced = false;
-        for mapping in mappings {
-            let originals = function
-                .map(|function| mapping.deobfuscate_frame(module, function, line))
-                .unwrap_or_default();
-            if !originals.is_empty() {
-                for original in originals.into_iter().rev() {
-                    let mut copy = object.clone();
-                    copy.insert("module".into(), Value::String(original.class));
-                    copy.insert("function".into(), Value::String(original.method));
-                    match original.line {
-                        Some(line) => {
-                            copy.insert("lineno".into(), Value::from(line));
-                        }
-                        None => {
-                            copy.remove("lineno");
-                        }
-                    }
-                    if let Some(file) = original.file {
-                        copy.insert("filename".into(), Value::String(file.clone()));
-                        copy.insert("abs_path".into(), Value::String(file));
-                    }
-                    out.push(Value::Object(copy));
-                }
-                replaced = true;
-                break;
-            }
-            if let Some(class) = mapping.original_class(module) {
-                let mut copy = object.clone();
-                copy.insert("module".into(), Value::String(class.to_string()));
-                out.push(Value::Object(copy));
-                replaced = true;
-                break;
-            }
-        }
-        if !replaced {
-            out.push(frame);
+        match frame
+            .as_object()
+            .and_then(|object| deobfuscated_frame(object, mappings))
+        {
+            Some(originals) => out.extend(originals),
+            None => out.push(frame),
         }
     }
     out.truncate(MAX_FRAMES);
     *frames = out;
+}
+
+/// The frames an obfuscated frame stands for, outermost first, by the
+/// first mapping that knows it; `None` when none does. They carry no
+/// missing-mapping note: a mapping was found for them.
+fn deobfuscated_frame(
+    object: &serde_json::Map<String, Value>,
+    mappings: &[Arc<ProguardMapping>],
+) -> Option<Vec<Value>> {
+    let module = object.get("module").and_then(Value::as_str)?;
+    let function = object.get("function").and_then(Value::as_str);
+    let line = object
+        .get("lineno")
+        .and_then(Value::as_u64)
+        .and_then(|line| u32::try_from(line).ok());
+    let mut base = object.clone();
+    if base
+        .get("symbolication_error")
+        .and_then(|note| note.get("reason"))
+        .and_then(Value::as_str)
+        == Some(MISSING_MAPPING)
+    {
+        base.remove("symbolication_error");
+    }
+    for mapping in mappings {
+        let originals = function
+            .map(|function| mapping.deobfuscate_frame(module, function, line))
+            .unwrap_or_default();
+        if !originals.is_empty() {
+            let mut out = Vec::with_capacity(originals.len());
+            for original in originals.into_iter().rev() {
+                let mut copy = base.clone();
+                copy.insert("module".into(), Value::String(original.class));
+                copy.insert("function".into(), Value::String(original.method));
+                match original.line {
+                    Some(line) => {
+                        copy.insert("lineno".into(), Value::from(line));
+                    }
+                    None => {
+                        copy.remove("lineno");
+                    }
+                }
+                if let Some(file) = original.file {
+                    copy.insert("filename".into(), Value::String(file.clone()));
+                    copy.insert("abs_path".into(), Value::String(file));
+                }
+                out.push(Value::Object(copy));
+            }
+            return Some(out);
+        }
+        if let Some(class) = mapping.original_class(module) {
+            let mut copy = base;
+            copy.insert("module".into(), Value::String(class.to_string()));
+            return Some(vec![Value::Object(copy)]);
+        }
+    }
+    None
 }
 
 /// Deobfuscate every stack and exception type of the event. True when an
@@ -617,6 +702,12 @@ pub fn deobfuscate_event(event: &mut Value, mappings: &[Arc<ProguardMapping>]) -
     for frames in stacks(event) {
         deobfuscate_frames(frames, mappings);
     }
+    deobfuscate_types(event, mappings)
+}
+
+/// Replace each exception's obfuscated type and module. True when one
+/// changed.
+fn deobfuscate_types(event: &mut Value, mappings: &[Arc<ProguardMapping>]) -> bool {
     let mut types_changed = false;
     if let Some(values) = event
         .get_mut("exception")

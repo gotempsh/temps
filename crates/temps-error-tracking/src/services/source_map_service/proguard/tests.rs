@@ -39,6 +39,49 @@ fn mapping() -> Arc<ProguardMapping> {
     Arc::new(ProguardMapping::parse(MAPPING.to_string()).expect("mapping"))
 }
 
+/// The UUID of a second build artifact, such as a feature module's
+/// mapping.
+const FEATURE_UUID: &str = "8e0f2a4c-6b1d-4f39-a2c5-7d9e1b3f5a60";
+
+/// A feature module's mapping.
+const FEATURE_MAPPING: &str = "\
+# compiler: R8
+com.example.wishlist.WishlistFragment -> b.a:
+# {\"id\":\"sourceFile\",\"fileName\":\"WishlistFragment.kt\"}
+    1:2:void add(long):30:31 -> a
+";
+
+/// A mapping of neither build.
+const UNRELATED_UUID: &str = "1d2c3b4a-5f6e-4d7c-8b9a-0f1e2d3c4b5a";
+const UNRELATED_MAPPING: &str = "\
+# compiler: R8
+com.example.other.Unrelated -> z.z:
+    1:1:void run():10:10 -> a
+";
+
+/// A crash through the app and a feature module, built with two mappings.
+fn two_mapping_event() -> Value {
+    json!({
+        "platform": "java",
+        "exception": {"values": [{
+            "type": "c",
+            "module": "a",
+            "value": "Card declined",
+            "stacktrace": {"frames": [
+                {"module": "android.app.Activity", "function": "performCreate",
+                 "filename": "Activity.java", "lineno": 8000},
+                {"module": "b.a", "function": "a", "filename": "SourceFile", "lineno": 1},
+                {"module": "a.a", "function": "onCreate", "filename": "SourceFile",
+                 "lineno": 5, "in_app": true}
+            ]}
+        }]},
+        "debug_meta": {"images": [
+            {"type": "proguard", "uuid": BUILD_UUID},
+            {"type": "proguard", "uuid": FEATURE_UUID}
+        ]}
+    })
+}
+
 #[test]
 fn an_obfuscated_android_stack_is_deobfuscated_with_inlined_frames() {
     let mut event = obfuscated_event();
@@ -105,6 +148,36 @@ fn a_missing_mapping_is_said_on_the_frames_it_would_have_mapped() {
         .is_some_and(|detail| detail.contains(BUILD_UUID) && detail.contains("upload-proguard")));
     // The frame itself is left as it came.
     assert_eq!(frames[1]["function"], "onCreate");
+}
+
+/// A note names every mapping it waits for; one of them arriving takes
+/// only that one out, and the frame keeps waiting for the other.
+#[test]
+fn a_note_waiting_for_two_mappings_keeps_the_one_still_missing() {
+    let build = parse_uuid(BUILD_UUID).expect("uuid");
+    let feature = parse_uuid(FEATURE_UUID).expect("uuid");
+    let mut event = json!({"stacktrace": {"frames": [
+        {"module": "b.a", "function": "a", "lineno": 1}
+    ]}});
+    mark_missing(&mut event, &[build, feature]);
+    assert_eq!(noted_uuids(&mut event), vec![build, feature]);
+
+    // The app's mapping arrives; it does not know the frame.
+    refresh_noted_frames(&mut event, &[(build, mapping())]);
+    let frame = &event["stacktrace"]["frames"][0];
+    assert_eq!(frame["module"], "b.a");
+    assert_eq!(
+        frame["symbolication_error"]["source_map"],
+        format!("proguard:{FEATURE_UUID}")
+    );
+
+    let feature_mapping =
+        Arc::new(ProguardMapping::parse(FEATURE_MAPPING.to_string()).expect("mapping"));
+    refresh_noted_frames(&mut event, &[(feature, feature_mapping)]);
+    let frame = &event["stacktrace"]["frames"][0];
+    assert_eq!(frame["module"], "com.example.wishlist.WishlistFragment");
+    assert_eq!(frame["function"], "add");
+    assert!(frame.get("symbolication_error").is_none());
 }
 
 #[test]
@@ -388,6 +461,146 @@ mod database {
             assert_eq!(exception["type"], "PaymentFailed");
             assert_eq!(exception["module"], "com.example.shop");
         }
+    }
+
+    /// The frames of an event naming two mappings, with only the app's
+    /// uploaded, by module and note.
+    fn frames_of(
+        event: &crate::services::types::ErrorEventDomain,
+    ) -> Vec<(String, Option<String>)> {
+        event.data.as_ref().expect("data")["sentry"]["exception"]["values"][0]["stacktrace"]
+            ["frames"]
+            .as_array()
+            .expect("frames")
+            .iter()
+            .map(|frame| {
+                (
+                    frame["module"].as_str().expect("module").to_string(),
+                    frame
+                        .pointer("/symbolication_error/source_map")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                )
+            })
+            .collect()
+    }
+
+    /// A crash naming two mappings, with only the app's uploaded: the app's
+    /// frames are mapped and the feature module's frame says its mapping is
+    /// missing. An unrelated upload leaves that note; uploading the feature
+    /// module's mapping finishes the stack and clears it, and the frames
+    /// mapped before are left as they were.
+    #[tokio::test]
+    async fn a_partly_mapped_crash_is_finished_when_its_missing_mapping_arrives() {
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Skipping ProGuard partial mapping test: {error}");
+                return;
+            }
+            Err(error) => panic!("ProGuard partial mapping test setup failed: {error}"),
+        };
+        let db = test_db.connection_arc();
+        let project = project(db.as_ref()).await;
+        let maps = Arc::new(SourceMapService::new(db.clone()));
+        let tracking = ErrorTrackingService::new(db.clone());
+        tracking.set_source_map_service(maps.clone());
+        maps.store_proguard_mapping(
+            project,
+            Some(parse_uuid(BUILD_UUID).expect("uuid")),
+            "mapping.txt",
+            MAPPING.as_bytes().to_vec(),
+        )
+        .await
+        .expect("store")
+        .expect("a mapping");
+
+        let raw = two_mapping_event();
+        let stack = raw["exception"]["values"][0]["stacktrace"].clone();
+        let crash = CreateErrorEventData {
+            project_id: project,
+            source: Some("sentry".into()),
+            raw_sentry_event: Some(raw),
+            exception_type: Some("c".into()),
+            exception_value: Some("Card declined".into()),
+            stack_trace: Some(stack.clone()),
+            exceptions: vec![ExceptionData {
+                exception_type: "c".into(),
+                exception_value: Some("Card declined".into()),
+                stack_trace: Some(stack),
+                mechanism: None,
+                module: Some("a".into()),
+                thread_id: None,
+            }],
+            ..Default::default()
+        };
+        let group = tracking.process_error_event(crash).await.expect("ingest");
+        let (events, _) = tracking
+            .crud
+            .list_error_events(group, project, None, None)
+            .await
+            .expect("events");
+        let event_id = events[0].id;
+        let missing_feature = Some(format!("proguard:{FEATURE_UUID}"));
+        let partly = vec![
+            ("android.app.Activity".to_string(), None),
+            ("b.a".to_string(), missing_feature.clone()),
+            ("com.example.shop.CheckoutActivity".to_string(), None),
+            ("com.example.shop.Cart".to_string(), None),
+        ];
+        let read = tracking
+            .get_error_event(event_id, group, project)
+            .await
+            .expect("read");
+        assert_eq!(frames_of(&read), partly);
+        assert_eq!(read.exception_type, "PaymentFailed");
+
+        // Another build's mapping is no answer for this crash.
+        maps.store_proguard_mapping(
+            project,
+            Some(parse_uuid(UNRELATED_UUID).expect("uuid")),
+            "mapping.txt",
+            UNRELATED_MAPPING.as_bytes().to_vec(),
+        )
+        .await
+        .expect("store")
+        .expect("a mapping");
+        let read = tracking
+            .get_error_event(event_id, group, project)
+            .await
+            .expect("read");
+        assert_eq!(frames_of(&read), partly);
+
+        maps.store_proguard_mapping(
+            project,
+            Some(parse_uuid(FEATURE_UUID).expect("uuid")),
+            "mapping.txt",
+            FEATURE_MAPPING.as_bytes().to_vec(),
+        )
+        .await
+        .expect("store")
+        .expect("a mapping");
+        let read = tracking
+            .get_error_event(event_id, group, project)
+            .await
+            .expect("read");
+        assert_eq!(
+            frames_of(&read),
+            vec![
+                ("android.app.Activity".to_string(), None),
+                ("com.example.wishlist.WishlistFragment".to_string(), None),
+                ("com.example.shop.CheckoutActivity".to_string(), None),
+                ("com.example.shop.Cart".to_string(), None),
+            ]
+        );
+        let stack = read.stack_trace.as_ref().expect("stack");
+        let frames = stack.as_array().expect("frames");
+        assert_eq!(frames[1]["function"], "add");
+        assert_eq!(frames[1]["lineno"], 30);
+        assert!(frames
+            .iter()
+            .all(|frame| frame.get("symbolication_error").is_none()));
     }
 
     #[tokio::test]
