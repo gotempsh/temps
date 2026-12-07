@@ -55,6 +55,23 @@ pub const AGENT_HOST_KEY: &str = "host";
 /// The `os` a Mac worker reports under [`AGENT_HOST_KEY`].
 pub const HOST_OS_MACOS: &str = "macos";
 
+/// Whether `address` is inside `compute_cidr`, the overlay subnet the
+/// control plane allocated a node. The one rule every write of a worker
+/// container's overlay address (a stored address, a DNS record) is checked
+/// against: a container on that node can only hold an address there, so
+/// anything else came from a stale or untrusted report. A node with no
+/// subnet allocated (or an unreadable one) admits nothing.
+pub fn in_node_overlay_subnet(compute_cidr: Option<&str>, address: IpAddr) -> bool {
+    let Some(subnet) = compute_cidr.and_then(|cidr| cidr.trim().parse::<ipnet::Ipv4Net>().ok())
+    else {
+        return false;
+    };
+    match address {
+        IpAddr::V4(address) => subnet.contains(&address),
+        IpAddr::V6(_) => false,
+    }
+}
+
 /// Whether a node's heartbeat `capacity` says it is a Mac worker.
 pub fn capacity_is_mac_worker(capacity: &serde_json::Value) -> bool {
     capacity
@@ -253,6 +270,19 @@ pub fn url_host(host: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_addresses_inside_the_nodes_allocated_subnet_are_admitted() {
+        let cidr = Some("10.0.4.0/24");
+        assert!(in_node_overlay_subnet(cidr, "10.0.4.12".parse().unwrap()));
+        assert!(!in_node_overlay_subnet(cidr, "10.0.5.12".parse().unwrap()));
+        assert!(!in_node_overlay_subnet(cidr, "fd00::4".parse().unwrap()));
+        assert!(!in_node_overlay_subnet(None, "10.0.4.12".parse().unwrap()));
+        assert!(!in_node_overlay_subnet(
+            Some("not a cidr"),
+            "10.0.4.12".parse().unwrap()
+        ));
+    }
+
     use super::*;
 
     #[test]

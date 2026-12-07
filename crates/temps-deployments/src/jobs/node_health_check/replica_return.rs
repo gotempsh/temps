@@ -10,7 +10,7 @@ use super::{
     group_by_deployment, FailedOverReplica, NodeError, NodeService, MAX_REPLICA_RESTORES_PER_TICK,
     REPLICA_RESTORE_RETRY_SECS,
 };
-use crate::services::{DeploymentError, ReturnedReplica};
+use crate::services::{CapacityRestore, DeploymentError, ReturnedReplica};
 use crate::DeploymentService;
 
 /// What one restore pass did.
@@ -20,8 +20,8 @@ pub struct ReplicaReturnSummary {
     pub reinstated: usize,
     /// Replicas whose container was gone or changed, removed from the node.
     pub dropped: usize,
-    /// Deployments a recovery redeploy from their image was queued for, to
-    /// replace dropped replicas.
+    /// Deployments a recovery redeploy was queued for, to replace dropped
+    /// replicas: from their image, or a rebuild when they have none.
     pub redeployed: usize,
 }
 
@@ -43,12 +43,12 @@ pub(super) trait ReturnTargets: Send + Sync {
         environment_id: i32,
         deployment_id: i32,
     ) -> Result<(), DeploymentError>;
-    async fn redeploy_image(
+    async fn restore_capacity(
         &self,
         project_id: i32,
         environment_id: i32,
         deployment_id: i32,
-    ) -> Result<bool, DeploymentError>;
+    ) -> Result<CapacityRestore, DeploymentError>;
     async fn mark_recovery_queued(&self, container_row_ids: &[i32]) -> Result<u64, NodeError>;
     async fn settle(&self, container_row_ids: &[i32]) -> Result<u64, NodeError>;
     async fn defer(&self, container_row_ids: &[i32]) -> Result<u64, NodeError>;
@@ -93,14 +93,14 @@ impl ReturnTargets for LiveReturnTargets<'_> {
             .await
     }
 
-    async fn redeploy_image(
+    async fn restore_capacity(
         &self,
         project_id: i32,
         environment_id: i32,
         deployment_id: i32,
-    ) -> Result<bool, DeploymentError> {
+    ) -> Result<CapacityRestore, DeploymentError> {
         self.deployment_service
-            .redeploy_image_for_failover(project_id, environment_id, deployment_id)
+            .restore_failover_capacity(project_id, environment_id, deployment_id)
             .await
     }
 
@@ -132,12 +132,12 @@ impl ReturnTargets for LiveReturnTargets<'_> {
 /// its node ([`DeploymentService::bring_back_failed_over_replica`]): one that
 /// still runs the serving deployment goes back into routing as it is, with no
 /// deploy and no other replica touched. Only a replica that is gone or
-/// changed is removed from the node and replaced, and only from the
-/// deployment's recorded image: a recovery redeploy fenced like every
-/// failover recovery, retried [`REPLICA_RESTORE_RETRY_SECS`] later if the
-/// deployment is still served then. A deployment built from source is not
-/// rebuilt for it, which would replace every replica on every node; it keeps
-/// serving from the replicas it has, and the gap is logged for the operator.
+/// changed is removed from the node and replaced: a recovery redeploy fenced
+/// like every failover recovery, from the deployment's recorded image, or a
+/// rebuild of its source when it has none, retried
+/// [`REPLICA_RESTORE_RETRY_SECS`] later if the deployment is still served
+/// then. Only a deployment with nothing to rebuild from keeps serving from
+/// the replicas it has, with the gap logged for the operator.
 ///
 /// A node whose replica could not be inspected is skipped for the rest of
 /// the pass and retried on the next tick, so an unreachable node costs one
@@ -253,15 +253,20 @@ pub(super) async fn restore_with(
         }
 
         match targets
-            .redeploy_image(
+            .restore_capacity(
                 deployment.project_id,
                 deployment.environment_id,
                 deployment.deployment_id,
             )
             .await
         {
-            Ok(true) => {
+            Ok(restore @ (CapacityRestore::FromImage | CapacityRestore::Rebuilt)) => {
                 summary.redeployed += 1;
+                let from = if restore == CapacityRestore::FromImage {
+                    "the deployment's image"
+                } else {
+                    "a rebuild of the deployment's source"
+                };
                 tracing::info!(
                     project_id = deployment.project_id,
                     environment_id = deployment.environment_id,
@@ -269,7 +274,8 @@ pub(super) async fn restore_with(
                     node_id = deployment.node_id,
                     replicas = dropped.len(),
                     "Node recovered without some of its replicas: queued a recovery redeploy \
-                     from the deployment's image to replace them"
+                     from {} to replace them",
+                    from
                 );
                 if let Err(e) = targets.mark_recovery_queued(&dropped).await {
                     tracing::error!(
@@ -280,19 +286,19 @@ pub(super) async fn restore_with(
                     );
                 }
             }
-            Ok(false) => {
+            Ok(CapacityRestore::Impossible { reason }) => {
                 tracing::error!(
                     project_id = deployment.project_id,
                     environment_id = deployment.environment_id,
                     deployment_id = deployment.deployment_id,
                     node_id = deployment.node_id,
                     replicas = dropped.len(),
-                    "Node recovered without {} replica(s) of deployment {}, which was built from \
-                     source. They are not rebuilt automatically: that would replace every \
-                     replica on every node. The environment keeps serving from its other \
-                     replicas; redeploy it to restore the replica count",
+                    "Node recovered without {} replica(s) of deployment {}, and they cannot be \
+                     re-created automatically: {}. The environment keeps serving from its other \
+                     replicas; deploy it again to restore the replica count",
                     dropped.len(),
-                    deployment.deployment_id
+                    deployment.deployment_id,
+                    reason
                 );
                 if let Err(e) = targets.settle(&dropped).await {
                     tracing::error!(
@@ -358,7 +364,7 @@ mod tests {
     struct FakeTargets {
         replicas: Vec<FailedOverReplica>,
         outcome: fn(i32) -> Result<ReturnedReplica, DeploymentError>,
-        image: bool,
+        restore: CapacityRestore,
         recorded: Mutex<Recorded>,
     }
 
@@ -371,9 +377,23 @@ mod tests {
             Self {
                 replicas,
                 outcome,
-                image,
+                restore: if image {
+                    CapacityRestore::FromImage
+                } else {
+                    CapacityRestore::Impossible {
+                        reason: "it records no Git repository, image reference or uploaded \
+                                 source bundle"
+                            .to_string(),
+                    }
+                },
                 recorded: Mutex::default(),
             }
+        }
+
+        /// The deployment has no recorded image but can be rebuilt.
+        fn rebuilt_from_source(mut self) -> Self {
+            self.restore = CapacityRestore::Rebuilt;
+            self
         }
 
         fn recorded(&self) -> std::sync::MutexGuard<'_, Recorded> {
@@ -420,16 +440,16 @@ mod tests {
             Ok(())
         }
 
-        async fn redeploy_image(
+        async fn restore_capacity(
             &self,
             _project_id: i32,
             _environment_id: i32,
             deployment_id: i32,
-        ) -> Result<bool, DeploymentError> {
-            if self.image {
+        ) -> Result<CapacityRestore, DeploymentError> {
+            if !matches!(self.restore, CapacityRestore::Impossible { .. }) {
                 self.recorded().redeploys.push(deployment_id);
             }
-            Ok(self.image)
+            Ok(self.restore.clone())
         }
 
         async fn mark_recovery_queued(&self, rows: &[i32]) -> Result<u64, NodeError> {
@@ -509,8 +529,38 @@ mod tests {
         assert_eq!(recorded.reloads, vec![(9, 12)]);
     }
 
+    /// The reported failure: a worker rebooted, its replicas of an app built
+    /// from source were gone, and they were dropped and never replaced. A
+    /// deployment with no recorded image is rebuilt to replace them.
     #[tokio::test]
-    async fn a_deployment_built_from_source_is_never_rebuilt_for_a_missing_replica() {
+    async fn a_missing_replica_of_a_source_built_deployment_is_rebuilt() {
+        let targets = FakeTargets::new(
+            vec![replica(1, 3, 12, 12), replica(2, 3, 12, 12)],
+            |_| Ok(ReturnedReplica::Dropped),
+            false,
+        )
+        .rebuilt_from_source();
+        let summary = restore_with(&targets, chrono::Utc::now()).await;
+        assert_eq!(
+            summary,
+            ReplicaReturnSummary {
+                reinstated: 0,
+                dropped: 2,
+                redeployed: 1
+            }
+        );
+        let recorded = targets.recorded();
+        assert_eq!(
+            recorded.redeploys,
+            vec![12],
+            "one rebuild for the deployment"
+        );
+        assert_eq!(recorded.queued, vec![vec![1, 2]]);
+        assert!(recorded.settled.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_deployment_with_nothing_to_rebuild_from_is_settled_as_it_is() {
         let targets = FakeTargets::new(
             vec![replica(1, 3, 12, 12)],
             |_| Ok(ReturnedReplica::Dropped),

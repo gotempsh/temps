@@ -41,6 +41,7 @@ pub mod network_policy;
 pub mod network_sync;
 pub mod node_removed;
 pub mod node_runtime;
+pub mod observation;
 mod output_buffer;
 pub mod overlay_addresses;
 mod overlay_driver;
@@ -662,6 +663,11 @@ pub struct ServiceCreateRequest {
     /// thanks to `#[serde(default)]`.
     #[serde(default)]
     pub resource_limits: Option<ServiceResourceLimits>,
+    /// How the container's overlay address is picked: the address the
+    /// service's records name now, and the addresses other records on this
+    /// node still name. Absent from older control planes.
+    #[serde(default)]
+    pub overlay: Option<temps_service_protocol::OverlayAddressHint>,
 }
 
 /// Subset of bollard `HostConfig` fields exposed for runtime caps. Mirrors
@@ -708,6 +714,10 @@ pub struct ServiceCreateResponse {
     /// and the DNS registry's A record (ADR-011).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compute_ip: Option<String>,
+    /// When this agent read `compute_ip`, in its own order of observations;
+    /// with it whenever `compute_ip` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed: Option<temps_service_protocol::ObservationStamp>,
 }
 
 /// Request to execute a command inside a service container (for backups, etc.).
@@ -801,6 +811,14 @@ pub struct ServiceStatus {
     /// read this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
+    /// The address the container holds on the workload overlay, while it
+    /// runs there. The control plane keeps the service's record on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_ip: Option<String>,
+    /// When this agent read `compute_ip`, in its own order of observations;
+    /// with it whenever `compute_ip` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed: Option<temps_service_protocol::ObservationStamp>,
 }
 
 // ---------------------------------------------------------------------------
@@ -899,6 +917,7 @@ mod tests {
             network: Some("temps".to_string()),
             command: None,
             resource_limits: None,
+            overlay: None,
         };
 
         let json = serde_json::to_string(&req).unwrap();
@@ -947,6 +966,8 @@ mod tests {
             running: false,
             health: None,
             state: None,
+            compute_ip: None,
+            observed: None,
         };
         assert!(!status.running);
         assert!(status.container_id.is_none());

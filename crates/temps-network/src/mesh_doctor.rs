@@ -72,6 +72,9 @@ pub struct ProbeTarget {
     /// Where this host calls its agent API over the mesh (only the control
     /// plane does): `None` when it does not.
     pub agent_api: Option<SocketAddr>,
+    /// The cluster has marked the member offline: its paths are not probed,
+    /// since nothing on this host would make them answer.
+    pub offline: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +87,10 @@ pub struct ExpectedPeer {
     /// When the peer is the mesh hub: the members this host reaches through
     /// it.
     pub relayed: Vec<Ipv4Addr>,
+    /// The cluster has marked the peer offline (only the control plane
+    /// knows): a down tunnel to it is reported as the peer being offline,
+    /// not as a firewall or hub problem on this host.
+    pub offline: bool,
 }
 
 /// Whether something else holds the mesh port.
@@ -306,6 +313,14 @@ async fn probe_paths(
         let live = carrier.map(|peer| is_live(state, peer, now));
         async move {
             let outcome = match (live, carrier) {
+                _ if target.offline => ProbeOutcome::NotRun(format!(
+                    "{} is offline; its paths are checked again once its agent reports",
+                    target.name
+                )),
+                (Some(false), Some(peer)) if peer.offline => ProbeOutcome::NotRun(format!(
+                    "{} is offline, so the tunnel to it is down",
+                    peer.name
+                )),
                 (None, _) | (_, None) => ProbeOutcome::NotRun(format!(
                     "{} is not among this host's mesh peers, directly or through the hub",
                     target.name
@@ -891,6 +906,19 @@ fn peer_check(
         Some(age) if age < LIVE_HANDSHAKE => {
             MeshCheck::new(label, Pass, format!("handshake {} ago{via}", describe(age)))
         }
+        // A node that is down: nothing on this host (firewall, endpoint,
+        // hub) brings its tunnel back, so no fix is suggested.
+        _ if peer.offline => MeshCheck::new(
+            label,
+            Info,
+            format!(
+                "peer offline: the cluster has marked {} offline{}, so its tunnel is down \
+                 until its agent reports again",
+                peer.name,
+                age.map(|age| format!(" (last handshake {} ago)", describe(age)))
+                    .unwrap_or_default()
+            ),
+        ),
         Some(age) => MeshCheck::new(
             label,
             Warn,
@@ -965,6 +993,7 @@ mod tests {
                 endpoint: None,
                 address: "10.201.0.1".parse().unwrap(),
                 relayed: Vec::new(),
+                offline: false,
             }],
             lockdown: MeshLockdown {
                 vxlan_port: 4789,
@@ -978,6 +1007,7 @@ mod tests {
                 address: "10.201.0.1".parse().unwrap(),
                 overlay_gateway: Some("172.20.0.1".parse().unwrap()),
                 agent_api: None,
+                offline: false,
             }],
         }
     }
@@ -1078,6 +1108,53 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("allow UDP 51999 inbound on control-plane"));
+    }
+
+    /// The reported failure: with a worker powered off, the doctor on the
+    /// control plane told the operator to open firewall ports and pick a
+    /// hub for links to it. A peer the cluster marked offline is reported
+    /// as such, with no fix, and its paths are not probed.
+    #[tokio::test]
+    async fn an_offline_peer_is_reported_offline_not_as_a_firewall_or_hub_problem() {
+        let now = SystemTime::now();
+        let mut expected = expected();
+        expected.peers[0].offline = true;
+        expected.probe_targets[0].offline = true;
+        let mut observed = healthy(now);
+        let state = match &mut observed.interface {
+            Ok(Some(state)) => {
+                state.peers[0].last_handshake = Some(now - Duration::from_secs(600));
+                state.clone()
+            }
+            _ => unreachable!("the fixture has an interface"),
+        };
+        observed.paths = probe_paths(&expected, &state, now).await;
+        assert!(
+            observed
+                .paths
+                .iter()
+                .all(|probe| matches!(&probe.outcome, ProbeOutcome::NotRun(why) if why.contains("offline"))),
+            "{:?}",
+            observed.paths
+        );
+        let checks = diagnose(&expected, &observed, now);
+        let peer = status_of(&checks, "Peer control-plane");
+        assert_eq!(peer.status, CheckStatus::Info);
+        assert!(peer.detail.starts_with("peer offline"), "{}", peer.detail);
+        assert!(peer.detail.contains("10m ago"), "{}", peer.detail);
+        assert_eq!(peer.fix, None);
+        assert!(
+            !checks.iter().any(|check| check.status == CheckStatus::Fail),
+            "{checks:?}"
+        );
+
+        // Back with a live handshake, it passes whatever its row says.
+        let observed = healthy(now);
+        let checks = diagnose(&expected, &observed, now);
+        assert_eq!(
+            status_of(&checks, "Peer control-plane").status,
+            CheckStatus::Pass
+        );
     }
 
     #[test]
@@ -1231,12 +1308,14 @@ mod tests {
             endpoint: None,
             address: "10.201.0.5".parse().unwrap(),
             relayed: Vec::new(),
+            offline: false,
         }];
         expected.probe_targets = vec![ProbeTarget {
             name: "worker-2".into(),
             address: "10.201.0.5".parse().unwrap(),
             overlay_gateway: None,
             agent_api: Some("10.201.0.5:3100".parse().unwrap()),
+            offline: false,
         }];
         let paths = paths_to_probe(&expected);
         assert_eq!(paths.len(), 1);
