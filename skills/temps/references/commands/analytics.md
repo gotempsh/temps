@@ -641,6 +641,7 @@ A/B tests on a flag's variants: results and safety checks that can stop them
 - `update` - Change a draft experiment
 - `start` - Start a draft: raise the flag's exposure rate and record variants
 - `stop` - Stop a running experiment and restore the flag's exposure rate
+- `run-again` - Copy a stopped or completed experiment into a new draft to run it again
 - `delete` - Delete an experiment that is not running, with its exposures
 - `results` - Which variant is winning, and is any of them unsafe
 - `safety` - Show the project's experiment safety settings
@@ -745,6 +746,19 @@ Stop a running experiment and restore the flag's exposure rate
 | `--reason <text>` | Why it is stopped (kept and audit-logged) | - | Yes |
 | `--serve-control` | Also replace the flag's rules so it serves the control everywhere | - | No |
 | `-y, --yes` | Skip confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `analytics experiments run-again`
+
+Copy a stopped or completed experiment into a new draft to run it again
+
+**Usage:** `analytics experiments run-again <experiment-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
 | `--json` | Output in JSON format | - | No |
 
 #### `analytics experiments delete`
