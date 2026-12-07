@@ -746,7 +746,7 @@ pub async fn worker_route_policy(
     db: &DatabaseConnection,
     custom_request_policy: bool,
 ) -> Result<WorkerRoutePolicy, (&'static str, sea_orm::DbErr)> {
-    use sea_orm::{ColumnTrait, PaginatorTrait, QueryFilter};
+    use sea_orm::PaginatorTrait;
     use temps_entities::{ip_access_control, settings};
     let app_settings = settings::Entity::find()
         .one(db)
@@ -762,9 +762,7 @@ pub async fn worker_route_policy(
         .await
         .map_err(|source| ("inspect per-project request policies", source))?;
     let registered_worker_addresses: std::collections::HashSet<std::net::IpAddr> =
-        nodes::Entity::find()
-            .filter(nodes::Column::Role.eq("worker"))
-            .filter(nodes::Column::Status.eq("active"))
+        public_backend_workers()
             .all(db)
             .await
             .map_err(|source| ("load registered worker backend addresses", source))?
@@ -1722,13 +1720,42 @@ pub async fn authenticate_node(
             format!("Invalid authentication token for node {}", node_id),
         ));
     }
-    if node.status != "active" {
+    if !node_may_sync(&node.status) {
         return Err((
             StatusCode::UNAUTHORIZED,
-            format!("Node {} is not active", node_id),
+            format!(
+                "Node {} is {}; only an active, draining or drained node syncs routes and \
+                 network policy",
+                node_id, node.status
+            ),
         ));
     }
     Ok(node)
+}
+
+/// Statuses of the workers whose addresses public backends may be on. A
+/// draining worker still runs the containers being moved off it, and it keeps
+/// syncing routes ([`node_may_sync`]): a route to one of those containers must
+/// stay in its snapshot until the move finishes, or traffic to it breaks
+/// mid-drain. A drained worker runs no workloads any more.
+const PUBLIC_BACKEND_WORKER_STATUSES: [&str; 2] = ["active", "draining"];
+
+/// The workers whose addresses public backends may be on.
+fn public_backend_workers() -> sea_orm::Select<nodes::Entity> {
+    use sea_orm::{ColumnTrait, QueryFilter};
+    nodes::Entity::find()
+        .filter(nodes::Column::Role.eq("worker"))
+        .filter(nodes::Column::Status.is_in(PUBLIC_BACKEND_WORKER_STATUSES))
+}
+
+/// Whether a node in `status` may pull routes and network policy and report
+/// what it applied. A draining node still runs the containers being moved off
+/// it, and a drained one is still a member of the mesh until it is removed:
+/// both keep their routes and policy current, or traffic to what is still
+/// there breaks mid-drain. A pending node has not joined yet and an offline
+/// one is not heard from (its next heartbeat makes it active again).
+fn node_may_sync(status: &str) -> bool {
+    matches!(status, "active" | "draining" | "drained")
 }
 
 fn extract_bearer_token(headers: &HeaderMap) -> Result<String, (StatusCode, String)> {
@@ -2699,6 +2726,81 @@ pub(crate) mod tests {
         )
         .expect("sign test certificate")
         .cert_pem
+    }
+
+    fn sync_headers(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            format!("Bearer {token}").parse().expect("header value"),
+        );
+        headers
+    }
+
+    /// A route to a container still on a draining worker stays in the
+    /// worker snapshots; a drained worker runs nothing, so it is not a
+    /// public backend.
+    #[test]
+    fn a_draining_worker_stays_a_public_backend_until_drained() {
+        use sea_orm::QueryTrait;
+        let sql = public_backend_workers()
+            .build(DatabaseBackend::Postgres)
+            .to_string();
+        assert!(sql.contains("'active'"), "{sql}");
+        assert!(sql.contains("'draining'"), "{sql}");
+        assert!(!sql.contains("'drained'"), "{sql}");
+        assert!(sql.contains("'worker'"), "{sql}");
+    }
+
+    /// F-node-6: a draining or drained node keeps syncing routes and policy;
+    /// one that has not joined, or is offline, does not.
+    #[tokio::test]
+    async fn a_draining_or_drained_node_keeps_syncing_routes_and_policy() {
+        for (status, allowed) in [
+            ("active", true),
+            ("draining", true),
+            ("drained", true),
+            ("pending", false),
+            ("offline", false),
+        ] {
+            let mut node = test_node(false);
+            node.token_hash = sha256_hex("node-token");
+            node.status = status.to_string();
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![node]])
+                .into_connection();
+
+            let result = authenticate_node(&db, &sync_headers("node-token"), 7).await;
+
+            match result {
+                Ok(_) => assert!(allowed, "{status} must be refused"),
+                Err((code, message)) => {
+                    assert!(!allowed, "{status} must sync: {message}");
+                    assert_eq!(code, StatusCode::UNAUTHORIZED);
+                    assert!(message.contains(status), "{message}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wrong_token_is_refused_whatever_the_status() {
+        let mut node = test_node(false);
+        node.token_hash = sha256_hex("node-token");
+        node.status = "draining".to_string();
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![node]])
+            .into_connection();
+
+        let (code, message) = authenticate_node(&db, &sync_headers("other-token"), 7)
+            .await
+            .expect_err("a wrong token is refused");
+
+        assert_eq!(code, StatusCode::UNAUTHORIZED);
+        assert!(
+            message.contains("Invalid authentication token"),
+            "{message}"
+        );
     }
 
     #[tokio::test]

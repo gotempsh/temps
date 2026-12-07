@@ -194,6 +194,7 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
         | E::ProjectNotFound { .. }
         | E::EnvironmentNotFound { .. }
         | E::DatabaseError { .. }
+        | E::MonitorDropNotRecorded { .. }
         | E::ArchiveSourceDesynced { .. }
         | E::ParameterValidationFailed { .. }
         | E::ClusterDnsUnavailable { .. }
@@ -266,6 +267,7 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         | E::ProjectNotFound { .. }
         | E::EnvironmentNotFound { .. }
         | E::DatabaseError { .. }
+        | E::MonitorDropNotRecorded { .. }
         | E::ArchiveSourceDesynced { .. }
         | E::ParameterValidationFailed { .. }
         | E::DataSafetyRefusal { .. }
@@ -380,6 +382,7 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         | E::ProjectNotFound { .. }
         | E::EnvironmentNotFound { .. }
         | E::DatabaseError { .. }
+        | E::MonitorDropNotRecorded { .. }
         | E::ArchiveSourceDesynced { .. }
         | E::ParameterValidationFailed { .. }
         | E::DataSafetyRefusal { .. }
@@ -1186,7 +1189,9 @@ fn service_create_failure_code(
         | E::ClusterMemberLimitExceeded { .. } => OperationFailureCode::InvalidConfiguration,
         E::DuplicateServiceType { .. } => OperationFailureCode::Conflict,
         E::ProjectNotFound { .. } | E::EnvironmentNotFound { .. } => OperationFailureCode::NotFound,
-        E::DatabaseError { .. } => OperationFailureCode::Database,
+        E::DatabaseError { .. } | E::MonitorDropNotRecorded { .. } => {
+            OperationFailureCode::Database
+        }
         other => OperationFailureCode::classify(&other.to_string()),
     }
 }

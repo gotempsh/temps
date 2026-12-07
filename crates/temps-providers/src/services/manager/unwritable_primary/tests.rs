@@ -225,6 +225,7 @@ fn the_standby_is_found_under_its_container_or_legacy_name() {
         config: None,
         provisioning_step: None,
         provisioning_error: None,
+        monitor_dropped_at: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };

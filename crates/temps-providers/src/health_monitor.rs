@@ -1541,7 +1541,9 @@ impl ExternalServiceHealthMonitor {
     }
 
     /// Drop the members of cluster `service` lost with their node from its
-    /// monitor, so the remaining members can elect a primary (F-ha-11). The
+    /// monitor, so the remaining members can elect a primary (F-ha-11); not
+    /// while a member is a writable primary, as a lost member left
+    /// registered rejoins when its node returns (F-ha-18). The
     /// node failover already raised the alarm naming them (F-ha-12). Returns
     /// the drops that failed, for the check's verdict. Bounded by
     /// [`LOST_MEMBER_SWEEP_TIMEOUT`]: a stuck sweep never holds up the

@@ -59,7 +59,10 @@ pub use manager::{
     UNWRITABLE_PRIMARY_FAILOVER_TIMEOUT, UNWRITABLE_PRIMARY_RETRY_AFTER,
 };
 #[cfg(all(test, feature = "docker-tests"))]
-pub(crate) use manager::{monitor_report_from_rows, request_promotion, MONITOR_NODES_QUERY};
+pub(crate) use manager::{
+    members_to_drop, monitor_has_live_writer, monitor_report_from_rows, request_promotion,
+    MONITOR_NODES_QUERY,
+};
 pub use manager::{routes_to, OverlayRestoreNetwork};
 pub use manager::{
     service_overrides, HealthcheckApplied, HealthcheckCapability, ServiceHealthcheck,
@@ -80,6 +83,7 @@ pub use manager::{
     ServiceLinkedDatabases, MAX_INVENTORY_ENTRIES,
 };
 pub use manager::{LostClusterMember, LostMemberSweep};
+pub use manager::{LostMemberRetirementStopped, RetiredClusterMember};
 pub use manager::{MemberAddressError, CONTROL_PLANE_MEMBER_FOLLOW_INTERVAL};
 pub use manager::{WalHealthReading, WalHealthUnchecked, WalProbeOutcome};
 #[cfg(test)]

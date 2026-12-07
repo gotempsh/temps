@@ -163,6 +163,22 @@ pub enum ExternalServiceError {
     #[error("Database error: {reason}")]
     DatabaseError { reason: String },
 
+    /// The lost-member sweep could not record on a member's row that it is
+    /// about to force-drop that member from the cluster's pg_auto_failover
+    /// monitor (`service_members.monitor_dropped_at`), so the drop is called
+    /// off and retried on the next health check (F-ha-18).
+    #[error(
+        "Could not record that member {member_id} ('{member}') of cluster service {service_id} \
+         is being dropped from its pg_auto_failover monitor, so the drop was not run: {source}"
+    )]
+    MonitorDropNotRecorded {
+        service_id: i32,
+        member_id: i32,
+        member: String,
+        #[source]
+        source: sea_orm::DbErr,
+    },
+
     /// `repoint_continuous_archive_source` physically repoints the
     /// container's `archive_command` before persisting the new pin -- if the
     /// persist step then fails (after retrying), the live WAL destination
@@ -681,6 +697,7 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
         | E::ProjectNotFound { .. }
         | E::EnvironmentNotFound { .. }
         | E::DatabaseError { .. }
+        | E::MonitorDropNotRecorded { .. }
         | E::ArchiveSourceDesynced { .. }
         | E::ParameterValidationFailed { .. }
         | E::DataSafetyRefusal { .. }
