@@ -167,6 +167,16 @@ fn recorded_before(stored: Option<&str>, published: &[String], actual: IpAddr) -
     }
 }
 
+/// The address the service's DNS record named before it moved to `actual`:
+/// the first published one naming another address; `None` when no record
+/// did (none existed, or every record already named `actual`).
+fn published_before(published: &[String], actual: IpAddr) -> Option<String> {
+    published
+        .iter()
+        .find(|ip| ip.trim().parse::<IpAddr>().ok() != Some(actual))
+        .cloned()
+}
+
 fn stored_compute_ip(parameters: &HashMap<String, serde_json::Value>) -> Option<String> {
     parameters
         .get(COMPUTE_IP)
@@ -813,6 +823,7 @@ impl ExternalServiceManager {
             node_id,
             container_name,
             recorded: recorded_before(stored.as_deref(), published, actual),
+            published_before: published_before(published, actual),
             actual,
         };
         warn!(
@@ -867,7 +878,24 @@ impl StandaloneAddressFollower {
     }
 
     fn alarm_for(drift: &ServiceAddressDrift) -> FireAlarmRequest {
-        let recorded = drift.recorded.as_deref().unwrap_or("no address");
+        let held = format!(
+            "The container '{}' of service '{}' on node {} holds {} on the workload overlay",
+            drift.container_name, drift.service_name, drift.node_id, drift.actual
+        );
+        let message = match drift.published_before.as_deref() {
+            Some(before) => format!(
+                "{held}, but its record named {before}. Until the record was moved, \
+                 connections to the service's internal name reached whatever held {before}. \
+                 The record now names {}.",
+                drift.actual
+            ),
+            None => format!(
+                "{held}, but its stored address was {}. No internal DNS record named another \
+                 address; the stored address and record now name {}.",
+                drift.recorded.as_deref().unwrap_or("not set"),
+                drift.actual
+            ),
+        };
         FireAlarmRequest {
             project_id: None,
             environment_id: None,
@@ -880,24 +908,13 @@ impl StandaloneAddressFollower {
                 "Service '{}' changed overlay address on node {}",
                 drift.service_name, drift.node_id
             ),
-            message: format!(
-                "The container '{}' of service '{}' on node {} holds {} on the workload \
-                 overlay, but its record named {}. Until the record was moved, connections to \
-                 the service's internal name reached whatever held {}. The record now names \
-                 {}.",
-                drift.container_name,
-                drift.service_name,
-                drift.node_id,
-                drift.actual,
-                recorded,
-                recorded,
-                drift.actual
-            ),
+            message,
             metadata: Some(serde_json::json!({
                 "node_id": drift.node_id,
                 "service_name": drift.service_name,
                 "container_name": drift.container_name,
                 "recorded": drift.recorded,
+                "published_before": drift.published_before,
                 "actual": drift.actual.to_string(),
             })),
         }

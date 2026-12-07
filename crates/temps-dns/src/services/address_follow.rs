@@ -25,6 +25,10 @@ pub struct ServiceAddressDrift {
     pub container_name: String,
     /// What the service's parameters and records named before.
     pub recorded: Option<String>,
+    /// What its internal DNS record named before it was moved: where its
+    /// name sent connections. `None` when no record named another address
+    /// (none existed, or the record already named `actual`).
+    pub published_before: Option<String>,
     /// What its container holds.
     pub actual: IpAddr,
 }

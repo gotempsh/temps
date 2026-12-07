@@ -394,6 +394,7 @@ fn the_alarm_names_the_service_node_and_both_addresses() {
         node_id: 3,
         container_name: "postgres-appdb".into(),
         recorded: Some("10.0.4.7".into()),
+        published_before: Some("10.0.4.7".into()),
         actual: "10.0.4.9".parse().unwrap(),
     };
     let alarm = StandaloneAddressFollower::alarm_for(&drift);
@@ -402,6 +403,57 @@ fn the_alarm_names_the_service_node_and_both_addresses() {
     assert!(alarm.title.contains("appdb") && alarm.title.contains("node 3"));
     assert!(alarm.message.contains("10.0.4.7") && alarm.message.contains("10.0.4.9"));
     assert_eq!(alarm.metadata.unwrap()["node_id"], 3);
+}
+
+/// The alarm says where the service's DNS record sent connections, not the
+/// address stored before: a failed publish left the record on .250 while
+/// .252 was stored, and the heartbeat moved both to .254. With no record
+/// naming another address, it claims none.
+#[test]
+fn the_alarm_names_the_address_the_record_named() {
+    let drift = |published_before: Option<&str>| ServiceAddressDrift {
+        service_id: 12,
+        service_name: "appdb".into(),
+        node_id: 3,
+        container_name: "postgres-appdb".into(),
+        recorded: Some("10.0.4.252".into()),
+        published_before: published_before.map(str::to_string),
+        actual: "10.0.4.254".parse().unwrap(),
+    };
+    let alarm = StandaloneAddressFollower::alarm_for(&drift(Some("10.0.4.250")));
+    assert!(
+        alarm.message.contains("record named 10.0.4.250")
+            && alarm.message.contains("whatever held 10.0.4.250"),
+        "{}",
+        alarm.message
+    );
+    assert!(
+        !alarm.message.contains("whatever held 10.0.4.252"),
+        "{}",
+        alarm.message
+    );
+    assert_eq!(alarm.metadata.unwrap()["published_before"], "10.0.4.250");
+
+    let alarm = StandaloneAddressFollower::alarm_for(&drift(None));
+    assert!(
+        !alarm.message.contains("whatever held"),
+        "{}",
+        alarm.message
+    );
+    assert!(alarm.message.contains("10.0.4.254"), "{}", alarm.message);
+}
+
+/// The record's previous address is the first published one naming
+/// another address, and none when every record names the held one.
+#[test]
+fn the_address_the_record_named_is_one_it_published() {
+    let actual: IpAddr = "10.0.4.254".parse().unwrap();
+    assert_eq!(
+        published_before(&["10.0.4.250".to_string()], actual).as_deref(),
+        Some("10.0.4.250")
+    );
+    assert_eq!(published_before(&["10.0.4.254".to_string()], actual), None);
+    assert_eq!(published_before(&[], actual), None);
 }
 
 /// The follower leaves a service whose container runs under the legacy
