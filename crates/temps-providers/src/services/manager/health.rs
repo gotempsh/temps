@@ -128,7 +128,7 @@ fn with_lost_members(
     }
 }
 
-fn format_pg_error<E: std::error::Error>(err: &E) -> String {
+pub(super) fn format_pg_error<E: std::error::Error>(err: &E) -> String {
     let mut out = err.to_string();
     let mut cause: Option<&dyn std::error::Error> = err.source();
     while let Some(c) = cause {
@@ -190,6 +190,40 @@ fn compute_uptime_percent(entries: &[HealthCheckEntry], window_hours: i64) -> Op
     } else {
         Some((operational as f64 / total as f64) * 100.0)
     }
+}
+
+/// The monitor's row for each registered data node, read by
+/// [`ExternalServiceManager::cluster_health`]; parse a row with
+/// [`monitor_node_row`].
+pub(crate) const MONITOR_NODES_QUERY: &str =
+    "SELECT nodename::text, nodehost::text, nodeport::int4, \
+            reportedstate::text, goalstate::text, \
+            health::int4, \
+            EXTRACT(EPOCH FROM (now() - reporttime))::int8 AS sec_since_report, \
+            candidatepriority::int4, \
+            replicationquorum::bool, \
+            nodeid::int8 \
+     FROM pgautofailover.node";
+
+/// A [`MONITOR_NODES_QUERY`] row: the node's monitor `nodeid` and its
+/// member health, before replication state is joined in.
+pub(crate) fn monitor_node_row(row: &tokio_postgres::Row) -> (i64, ClusterMemberHealth) {
+    (
+        row.get(9),
+        ClusterMemberHealth {
+            nodename: row.get(0),
+            nodehost: row.get(1),
+            nodeport: row.get(2),
+            reported_state: row.get(3),
+            goal_state: row.get(4),
+            health: row.get(5),
+            seconds_since_report: row.get(6),
+            candidate_priority: row.get(7),
+            replication_quorum: row.get(8),
+            sync_state: None,
+            replay_lag_ms: None,
+        },
+    )
 }
 
 impl ExternalServiceManager {
@@ -577,7 +611,12 @@ impl ExternalServiceManager {
     /// SECURITY: keeps `sslmode=require`: the self-signed connector may skip
     /// certificate authentication, but it must never downgrade this socket
     /// to cleartext. `autoctl_node` authenticates with SCRAM.
-    async fn monitor_conn_string(&self, service_id: i32, host: &str, port: i32) -> String {
+    pub(super) async fn monitor_conn_string(
+        &self,
+        service_id: i32,
+        host: &str,
+        port: i32,
+    ) -> String {
         let monitor_auth = match crate::externalsvc::postgres_cluster::load_cluster_auth_secrets(
             self.db.as_ref(),
             self.encryption_service.as_ref(),
@@ -689,17 +728,7 @@ impl ExternalServiceManager {
 
         let nodes_rows = match tokio::time::timeout(
             PROBE_TIMEOUT,
-            monitor_client.query(
-                "SELECT nodename::text, nodehost::text, nodeport::int4, \
-                        reportedstate::text, goalstate::text, \
-                        health::int4, \
-                        EXTRACT(EPOCH FROM (now() - reporttime))::int8 AS sec_since_report, \
-                        candidatepriority::int4, \
-                        replicationquorum::bool, \
-                        nodeid::int8 \
-                 FROM pgautofailover.node",
-                &[],
-            ),
+            monitor_client.query(MONITOR_NODES_QUERY, &[]),
         )
         .await
         {
@@ -732,46 +761,22 @@ impl ExternalServiceManager {
         // (nodeid, nodename, nodehost) — keys for the pg_stat_replication join.
         let mut replication_keys: Vec<(i64, String, String)> = Vec::new();
         for row in &nodes_rows {
-            let nodename: String = row.get(0);
-            let nodehost: String = row.get(1);
-            let nodeport: i32 = row.get(2);
-            let reported_state: String = row.get(3);
-            let goal_state: String = row.get(4);
-            let health: i32 = row.get(5);
-            let seconds_since_report: i64 = row.get(6);
-            let candidate_priority: i32 = row.get(7);
-            let replication_quorum: bool = row.get(8);
-            let node_id: i64 = row.get(9);
-            replication_keys.push((node_id, nodename.clone(), nodehost.clone()));
+            let (node_id, member) = monitor_node_row(row);
+            replication_keys.push((node_id, member.nodename.clone(), member.nodehost.clone()));
 
             // Only treat a node as primary for the pg_stat_replication
             // join if pg_auto_failover *currently* believes it's primary
             // AND the node is healthy. A stale ghost-primary
             // (`reportedstate='primary'` but `health<=0`) would otherwise
             // route us to a dead host and the panel would lose sync data.
-            if live_state_is_writable_primary(Some(&reported_state))
-                && health == 1
-                && seconds_since_report < 30
+            if live_state_is_writable_primary(Some(&member.reported_state))
+                && member.health == 1
+                && member.seconds_since_report < 30
             {
-                primary_member_name = Some(nodename.clone());
+                primary_member_name = Some(member.nodename.clone());
             }
 
-            by_name.insert(
-                nodename.clone(),
-                ClusterMemberHealth {
-                    nodename,
-                    nodehost,
-                    nodeport,
-                    reported_state,
-                    goal_state,
-                    health,
-                    seconds_since_report,
-                    candidate_priority,
-                    replication_quorum,
-                    sync_state: None,
-                    replay_lag_ms: None,
-                },
-            );
+            by_name.insert(member.nodename.clone(), member);
         }
 
         // ---- replication state from the primary, best-effort ----

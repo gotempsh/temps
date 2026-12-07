@@ -41,9 +41,48 @@ pub(super) fn healthy_writable_primary_nodename(health: &ClusterHealthReport) ->
     Some(&candidate.nodename)
 }
 
+/// The primary the monitor still lists as the writer while it takes no
+/// writes (F-ha-20): every member in a writable state either fails the
+/// monitor's health check or has stopped reporting, so no member serves
+/// writes. With several such rows, the one that reported last.
+///
+/// A full disk is the usual cause: PostgreSQL crashes and sticks in
+/// recovery, refusing connections, while its keeper keeps reporting
+/// `primary`. pg_auto_failover then fails over only once the keeper
+/// stops reporting, which may be never. A check not run yet (`health` -1)
+/// is not a failing one; a monitor that could not be read says nothing.
+pub(crate) fn unwritable_primary(health: &ClusterHealthReport) -> Option<&ClusterMemberHealth> {
+    if health.monitor_error.is_some() {
+        return None;
+    }
+    let writers: Vec<&ClusterMemberHealth> = health
+        .members
+        .iter()
+        .filter(|m| live_state_is_writable_primary(Some(&m.reported_state)))
+        .collect();
+    if writers.iter().any(|m| monitor_hears(m)) {
+        return None;
+    }
+    writers.into_iter().min_by_key(|m| m.seconds_since_report)
+}
+
+/// Whether the monitor still hears this member: its health check is not
+/// failing (`-1`, not checked yet, is not failing) and its keeper reported
+/// within [`STALE_MONITOR_REPORT_SECS`].
+pub(crate) fn monitor_hears(member: &ClusterMemberHealth) -> bool {
+    member.health != 0 && keeper_reports(member)
+}
+
+/// Whether this member's keeper reported within
+/// [`STALE_MONITOR_REPORT_SECS`], whatever the monitor's health check of
+/// its PostgreSQL says.
+pub(crate) fn keeper_reports(member: &ClusterMemberHealth) -> bool {
+    member.seconds_since_report < STALE_MONITOR_REPORT_SECS
+}
+
 /// Seconds without a report after which the monitor's row for a node is
 /// stale: what it last reported no longer says what the node is now.
-const STALE_MONITOR_REPORT_SECS: i64 = 30;
+pub(crate) const STALE_MONITOR_REPORT_SECS: i64 = 30;
 
 /// The monitor heard from this node recently and its health check passes.
 pub(crate) fn monitor_row_is_fresh(member: &ClusterMemberHealth) -> bool {

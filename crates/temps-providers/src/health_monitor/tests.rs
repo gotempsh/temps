@@ -424,6 +424,45 @@ fn provisioning_and_stopped_services_are_not_checks() {
     }
 }
 
+/// F-ha-20: only a running Postgres cluster found down is checked for a
+/// primary that takes no writes; anything else ends such an episode.
+#[test]
+fn only_a_running_postgres_cluster_found_down_is_checked_for_an_unwritable_primary() {
+    let mut cluster = running_service();
+    cluster.topology = "cluster".to_string();
+    assert!(checks_for_unwritable_primary(
+        &cluster,
+        HealthProbeStatus::Down
+    ));
+    assert!(!checks_for_unwritable_primary(
+        &cluster,
+        HealthProbeStatus::Degraded
+    ));
+    assert!(!checks_for_unwritable_primary(
+        &cluster,
+        HealthProbeStatus::Operational
+    ));
+
+    let mut stopped = cluster.clone();
+    stopped.status = "stopped".to_string();
+    assert!(!checks_for_unwritable_primary(
+        &stopped,
+        HealthProbeStatus::Down
+    ));
+
+    let mut redis = cluster.clone();
+    redis.service_type = "redis".to_string();
+    assert!(!checks_for_unwritable_primary(
+        &redis,
+        HealthProbeStatus::Down
+    ));
+
+    assert!(!checks_for_unwritable_primary(
+        &running_service(),
+        HealthProbeStatus::Down
+    ));
+}
+
 fn member_watch_with(down: bool) -> ClusterMemberWatchReport {
     use crate::services::{DownMember, MemberRestartOutcome};
     ClusterMemberWatchReport {
@@ -918,6 +957,7 @@ fn monitor_over(db: Arc<sea_orm::DatabaseConnection>) -> ExternalServiceHealthMo
         ExternalServiceHealthConfig::default(),
         docker,
         encryption,
+        Arc::new(temps_core::NoopAuditLogger),
     )
 }
 

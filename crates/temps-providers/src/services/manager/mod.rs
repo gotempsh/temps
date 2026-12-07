@@ -42,6 +42,11 @@ mod s3_reach;
 mod server_tls;
 mod stale_member_links;
 mod stats_poll;
+mod unwritable_primary;
+#[cfg(all(test, feature = "docker-tests"))]
+pub(crate) use health::{monitor_node_row, MONITOR_NODES_QUERY};
+#[cfg(all(test, feature = "docker-tests"))]
+pub(crate) use unwritable_primary::request_promotion;
 mod wal_health;
 
 pub use archive_target::{ArchiveTargetTestError, ArchiveTargetTestOutcome};
@@ -78,6 +83,11 @@ pub(super) use server_tls::ServiceTlsLocks;
 pub use stats_poll::{
     cpu_utilization_percent, ContainerStatsBaseline, CpuLimit, PolledContainerStats,
     CPU_LIMIT_REFRESH,
+};
+pub use unwritable_primary::{
+    unwritable_primary_verdict, UnwritablePrimaryEpisodes, UnwritablePrimaryFailover,
+    UnwritablePrimaryFailoverAudit, UnwritablePrimaryVerdict, UNWRITABLE_PRIMARY_FAILOVER_AFTER,
+    UNWRITABLE_PRIMARY_FAILOVER_TIMEOUT, UNWRITABLE_PRIMARY_RETRY_AFTER,
 };
 pub(crate) use wal_health::record_wal_outcome;
 pub use wal_health::{WalHealthReading, WalHealthUnchecked, WalProbeOutcome};
