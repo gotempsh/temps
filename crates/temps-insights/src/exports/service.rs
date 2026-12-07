@@ -465,7 +465,65 @@ fn write_truncation(out: &mut String, max_rows: u64, last: Option<(DateTime<Utc>
     write_row(out, &cells);
 }
 
+/// Property keys the browser SDK adds to every page view and page leave:
+/// the full referring URL, the page's full URL (query string included) and
+/// the user agent. The export carries the referrer's host and the path in
+/// their own columns instead (ADR-126 D10).
+const SDK_CONTEXT_KEYS: [&str; 7] = [
+    "userAgent",
+    "user_agent",
+    "referrer",
+    "referer",
+    "url",
+    "href",
+    "current_url",
+];
+
+/// Whether a property value is a full URL, which may carry a query string
+/// with tokens or personal data.
+fn is_full_url(value: &str) -> bool {
+    let value = value.trim_start();
+    let lower = value.get(..8).unwrap_or(value).to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+/// Remove full URLs from a property value, at any depth.
+fn without_urls(value: serde_json::Value) -> Option<serde_json::Value> {
+    use serde_json::Value;
+    match value {
+        Value::String(text) if is_full_url(&text) => None,
+        Value::Object(map) => Some(Value::Object(
+            map.into_iter()
+                .filter_map(|(k, v)| without_urls(v).map(|v| (k, v)))
+                .collect(),
+        )),
+        Value::Array(items) => Some(Value::Array(
+            items.into_iter().filter_map(without_urls).collect(),
+        )),
+        other => Some(other),
+    }
+}
+
+/// The `properties` cell of an exported event: the app's own properties,
+/// without what ADR-126 D10 keeps out of an export. The SDK's context keys
+/// (user agent, referrer, page URL) are dropped, and so is any value that is
+/// a full URL, since a query string can carry tokens or personal data.
+/// Properties that are not JSON are left out whole: they cannot be checked.
+pub fn exportable_properties(raw: &str) -> Option<String> {
+    let serde_json::Value::Object(mut map) = serde_json::from_str(raw).ok()? else {
+        return None;
+    };
+    for key in SDK_CONTEXT_KEYS {
+        map.remove(key);
+    }
+    match without_urls(serde_json::Value::Object(map))? {
+        serde_json::Value::Object(map) if map.is_empty() => None,
+        value => Some(value.to_string()),
+    }
+}
+
 pub fn write_event(out: &mut String, e: &ExportEvent) {
+    let properties = e.properties.as_deref().and_then(exportable_properties);
     write_row(
         out,
         &[
@@ -488,7 +546,7 @@ pub fn write_event(out: &mut String, e: &ExportEvent) {
             e.device_type.as_deref().into(),
             e.country.as_deref().into(),
             e.language.as_deref().into(),
-            e.properties.as_deref().into(),
+            properties.as_deref().into(),
         ],
     );
 }
@@ -584,5 +642,73 @@ mod tests {
             out,
             "7,2026-12-06T12:00:00.250Z,2,s-1,,custom,\"'=cmd|' /C calc'!A0\",/pricing,\"Plans, prices\",,direct,,,,Firefox,,,,,\"{\"\"plan\"\":\"\"pro\"\"}\"\r\n"
         );
+    }
+
+    #[test]
+    fn the_sdk_page_context_is_not_exported() {
+        // What the browser SDK records on a page view and a page leave.
+        let page_view = r#"{"referrer":"https://search.example/?q=private+query","userAgent":"Mozilla/5.0 (X11; Linux x86_64)","timestamp":"2026-12-06T12:00:00Z"}"#;
+        assert_eq!(
+            exportable_properties(page_view).as_deref(),
+            Some(r#"{"timestamp":"2026-12-06T12:00:00Z"}"#)
+        );
+        let page_leave = r#"{"time_on_page_ms":5400,"url":"https://shop.example/account?token=abc","referrer":""}"#;
+        assert_eq!(
+            exportable_properties(page_leave).as_deref(),
+            Some(r#"{"time_on_page_ms":5400}"#)
+        );
+    }
+
+    #[test]
+    fn full_urls_are_removed_at_any_depth_and_the_rest_is_kept() {
+        let raw = r#"{"plan":"pro","next":"HTTPS://shop.example/checkout?email=a@b.c","items":[{"sku":"A1","link":"http://x.example/a"}],"path":"/pricing"}"#;
+        let kept: serde_json::Value =
+            serde_json::from_str(&exportable_properties(raw).unwrap()).unwrap();
+        assert_eq!(
+            kept,
+            serde_json::json!({"items": [{"sku": "A1"}], "path": "/pricing", "plan": "pro"})
+        );
+    }
+
+    #[test]
+    fn nothing_left_or_unreadable_properties_export_an_empty_cell() {
+        assert_eq!(exportable_properties(r#"{"userAgent":"curl/8"}"#), None);
+        assert_eq!(exportable_properties("not json"), None);
+        assert_eq!(exportable_properties(r#"["https://x.example"]"#), None);
+    }
+
+    #[test]
+    fn an_event_row_leaves_the_user_agent_and_referrer_out() {
+        let event = ExportEvent {
+            id: 8,
+            timestamp: DateTime::parse_from_rfc3339("2026-12-06T12:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            environment_id: None,
+            session_id: None,
+            visitor_id: Some(3),
+            event_type: "page_view".into(),
+            event_name: Some("page_view".into()),
+            pathname: "/".into(),
+            page_title: None,
+            referrer_hostname: Some("search.example".into()),
+            channel: None,
+            utm_source: None,
+            utm_medium: None,
+            utm_campaign: None,
+            browser: None,
+            operating_system: None,
+            device_type: None,
+            country: None,
+            language: None,
+            properties: Some(
+                r#"{"referrer":"https://search.example/?q=x","userAgent":"Mozilla/5.0"}"#.into(),
+            ),
+        };
+        let mut out = String::new();
+        write_event(&mut out, &event);
+        assert!(!out.contains("Mozilla"), "{out}");
+        assert!(!out.contains("?q=x"), "{out}");
+        assert!(out.ends_with(",\r\n"), "{out}");
     }
 }
