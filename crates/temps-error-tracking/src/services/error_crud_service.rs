@@ -809,6 +809,7 @@ impl ErrorCRUDService {
         IgnoreConditions::check_for_status(ignore.as_ref(), status, Utc::now())?;
         resolution.check_for_status(status)?;
 
+        resolution.prepare(self.db.as_ref(), project_id).await?;
         let tx = self.db.begin().await?;
         let (after_release, fix_release) = resolution.targets(&tx, project_id).await?;
         let write = StatusWrite::new(status, ignore.unwrap_or_default())

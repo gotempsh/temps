@@ -169,6 +169,7 @@ impl GroupWorkflowService {
         let target = action.target_status();
         IgnoreConditions::check_for_status(ignore.as_ref(), target, Utc::now())?;
         resolution.check_for_status(target)?;
+        resolution.prepare(self.db.as_ref(), project_id).await?;
         let tx = self.db.begin().await?;
         let (after_release, fix_release) = resolution.targets(&tx, project_id).await?;
         let write = StatusWrite::new(target, ignore.unwrap_or_default())

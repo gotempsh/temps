@@ -418,6 +418,45 @@ async fn a_release_named_before_it_shipped_is_ordered_by_its_deployment() {
 }
 
 #[tokio::test]
+async fn the_current_release_is_the_last_deployed_even_when_it_was_named_before_it_shipped() {
+    let test_db = test_db!("current release named before deployed");
+    let db = test_db.connection_arc();
+    let project = create_project(db.as_ref()).await;
+    let ingestion = ErrorIngestionService::new(db.clone());
+    let named = ingestion
+        .process_error_event(event(project, None))
+        .await
+        .expect("ingest");
+    // The upcoming commit is named as a fix before it ships...
+    resolve(
+        &db,
+        project,
+        named,
+        ReleaseResolution::InRelease("bbb222".into()),
+    )
+    .await
+    .expect("resolve in the upcoming commit");
+    // ...then another commit is deployed, and the named one after it.
+    create_deployment(db.as_ref(), project, "aaa111", -60).await;
+    create_deployment(db.as_ref(), project, "bbb222", -120).await;
+
+    let mut other = event(project, None);
+    other.exception_type = Some("RangeError".to_string());
+    let id = ingestion
+        .process_error_event(other)
+        .await
+        .expect("ingest another issue");
+    let outcome = resolve(&db, project, id, ReleaseResolution::CurrentRelease)
+        .await
+        .expect("resolve in the current release");
+    assert_eq!(
+        outcome.resolved_in_release.as_deref(),
+        Some("bbb222"),
+        "the commit deployed last is current, not the one deployed before it"
+    );
+}
+
+#[tokio::test]
 async fn registering_a_known_release_takes_no_lock_on_its_row() {
     let test_db = test_db!("release registration lock");
     let db = test_db.connection_arc();

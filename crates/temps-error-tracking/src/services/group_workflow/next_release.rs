@@ -171,6 +171,41 @@ pub(crate) async fn adopt_deployment_order<C: ConnectionTrait>(
     Ok(())
 }
 
+/// Give the project's releases that recent ready deployments carried, and that
+/// are not ordered by a deployment yet, the time of the first deployment of
+/// their commit. A release named in "resolve in release B" before B shipped
+/// keeps the time it was named until then, so a deployment made between the
+/// naming and B's own would otherwise rank newer than B and be taken as the
+/// current release.
+///
+/// Runs on its own, committed before the resolve's transaction begins: that
+/// transaction reads releases before it locks groups, while ingest locks a
+/// group before it updates releases ([`adopt_deployment_order`]). This
+/// statement holds release rows only for itself and never waits on a group,
+/// so the two cannot deadlock. Only rows not yet ordered are touched, so once
+/// they are it matches nothing and locks nothing.
+pub(crate) async fn adopt_recent_deployment_order<C: ConnectionTrait>(
+    db: &C,
+    project_id: i32,
+) -> Result<(), ErrorTrackingError> {
+    db.execute(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE error_releases f SET (released_at, deployment_id, ordered_by_deployment) = ( \
+             SELECT d.created_at, d.id, TRUE FROM deployments d \
+             WHERE d.project_id = f.project_id AND d.commit_sha = f.version \
+             ORDER BY d.created_at, d.id LIMIT 1) \
+         WHERE f.project_id = $1 AND NOT f.ordered_by_deployment \
+           AND f.version IN ( \
+               SELECT commit_sha FROM deployments \
+               WHERE project_id = $1 AND commit_sha IS NOT NULL AND commit_sha <> '' \
+                 AND ready_at IS NOT NULL \
+               ORDER BY created_at DESC, id DESC LIMIT $2)",
+        [project_id.into(), DEPLOYMENTS_SYNCED_ON_RESOLVE.into()],
+    ))
+    .await?;
+    Ok(())
+}
+
 /// The newest release of a project, after registering the commit SHAs of its
 /// recent deployments that became ready. A group resolved in the next release
 /// stays resolved for events from this release and older ones.
@@ -292,6 +327,23 @@ impl ReleaseResolution {
             )));
         }
         Ok(())
+    }
+
+    /// Order the releases recent deployments carried by their deployment,
+    /// before the resolve's transaction reads the current release. Call it on
+    /// the connection, not in that transaction; see
+    /// [`adopt_recent_deployment_order`].
+    pub(crate) async fn prepare<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        project_id: i32,
+    ) -> Result<(), ErrorTrackingError> {
+        match self {
+            Self::NextRelease | Self::CurrentRelease => {
+                adopt_recent_deployment_order(db, project_id).await
+            }
+            Self::Plain | Self::InRelease(_) => Ok(()),
+        }
     }
 
     /// The release a group is resolved after (next release) and the
