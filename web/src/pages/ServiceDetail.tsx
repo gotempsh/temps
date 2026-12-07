@@ -14,6 +14,8 @@ import {
   memberRemovalBreaksQuorum,
 } from '@/lib/cluster-member-status'
 import { serviceRefreshQueryKeys } from '@/lib/service-refresh-keys'
+import { announceMutationFailure } from '@/lib/mutation-error-toast'
+import type { ProblemDetails } from '@/api/client'
 import { serviceDeletionPlan } from '@/lib/lost-service-deletion'
 import { ROUTE_FAILURE_IGNORE_REFUSAL } from '@/lib/route-query-failures'
 import { formatParameterValue } from '@/components/storage/edit-service-payload'
@@ -633,9 +635,12 @@ export function ServiceDetail() {
       const delays = [1500, 3500, 6500, 10000]
       delays.forEach((ms) => setTimeout(ping, ms))
     },
-    // The app-wide handler toasts the refusal; the cluster panel shows it
-    // too, with what state the primary was left in.
-    onError: () => {
+    // A per-mutation onError replaces the app-wide default one, so announce
+    // the refusal here (a permission or network error records no switchover
+    // status). The cluster panel shows a recorded one too, with what state
+    // the primary was left in.
+    onError: (error, _variables, _onMutateResult, context) => {
+      announceMutationFailure(error as unknown as ProblemDetails, context)
       queryClient.invalidateQueries({
         queryKey: getClusterHealthQueryKey({ path: { id: parseInt(id!) } }),
       })
