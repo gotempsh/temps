@@ -969,63 +969,32 @@ impl PostgresService {
         // `restore_command` sources the read-only credential file. `archive_command`
         // and `archive_mode` are explicitly disabled so the restored cluster does
         // not push anything back into S3 during recovery — see the walg-restore.env
-        // comment block above for why.
-        let prepare_cmd_str = format!(
-            concat!(
-                "touch {restore_temp}/recovery.signal && ",
-                // Overwrite (not append) so whatever archive_command /
-                // primary_conninfo / recovery_target settings the source baked
-                // into its postgresql.auto.conf are wiped. Our restore is the
-                // sole author of this file going forward.
-                "cat > {restore_temp}/postgresql.auto.conf <<'EOF_TEMPS_RESTORE'\n",
-                "# Written by Temps restore. Overwrites any source-side settings.\n",
-                "restore_command = '{restore_command}'\n",
-                "{recovery_target_line}\n",
-                "recovery_target_action = 'promote'\n",
-                "archive_mode = 'off'\n",
-                "archive_command = '/bin/true'\n",
-                "EOF_TEMPS_RESTORE\n",
-                // pg_wal may exist in the fetched base backup (WAL-G sometimes
-                // includes the start-of-backup segment). Ensure it exists as
-                // an empty dir at minimum so PG can start; wal-fetch will
-                // populate segments as recovery requests them.
-                "mkdir -p {restore_temp}/pg_wal"
-            ),
-            restore_temp = restore_temp,
-            restore_command = restore_command,
-            recovery_target_line = recovery_target_line,
+        // comment block above for why. A cluster member's backup also loses the
+        // member's own settings, which would stop it starting as this service
+        // (see `standalone_restore`).
+        let prepare_script = super::standalone_restore::restore_preparation_script(
+            restore_temp,
+            &restore_command,
+            &recovery_target_line,
         );
-        let prepare_cmd = vec!["sh", "-c", &prepare_cmd_str];
-
-        let exec = self
-            .docker
-            .create_exec(
-                &container_name,
-                CreateExecOptions {
-                    cmd: Some(prepare_cmd),
-                    attach_stdout: Some(false),
-                    attach_stderr: Some(false),
-                    user: Some("postgres"),
-                    ..Default::default()
-                },
+        crate::externalsvc::exec_util::run_exec_as(
+            &self.docker,
+            &container_name,
+            vec!["sh".to_string(), "-c".to_string(), prepare_script],
+            None,
+            std::time::Duration::from_secs(120),
+            Some("postgres"),
+        )
+        .await
+        .map_err(|error| {
+            EngineError::failed(
+                &self.name,
+                format!(
+                    "could not prepare the backup fetched into {restore_temp} in container \
+                     '{container_name}' to start as this service: {error}"
+                ),
             )
-            .await?;
-        self.docker
-            .start_exec(
-                &exec.id,
-                Some(StartExecOptions {
-                    detach: true,
-                    ..Default::default()
-                }),
-            )
-            .await?;
-        loop {
-            let inspect = self.docker.inspect_exec(&exec.id).await?;
-            if inspect.running == Some(false) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        }
+        })?;
 
         // Last safe point. Everything so far lives in `restore_temp`; the
         // next step stops the live server. A cancellation recorded before

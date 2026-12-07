@@ -18,6 +18,7 @@ mod restore_swap;
 mod restored_login;
 pub mod sandbox;
 mod service_impl;
+mod standalone_restore;
 mod walg;
 
 pub use config::*;
