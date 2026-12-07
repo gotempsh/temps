@@ -1782,6 +1782,41 @@ export type AlarmSummaryResponse = {
     warning: number;
 };
 
+/**
+ * A page of a rule's fires, newest first.
+ */
+export type AlertRuleFirePageResponse = {
+    data: Array<AlertRuleFireResponse>;
+    page: number;
+    page_size: number;
+    total_count: number;
+};
+
+/**
+ * One time the rule fired, with the error group it fired for.
+ */
+export type AlertRuleFireResponse = {
+    /**
+     * ISO 8601, UTC.
+     */
+    fired_at: string;
+    group_id: number;
+    /**
+     * The group's short ID, `SLUG-12`.
+     */
+    group_short_id?: string | null;
+    /**
+     * `unresolved`, `resolved` or `ignored`, now.
+     */
+    group_status: string;
+    group_title: string;
+    id: number;
+    /**
+     * Whether the rule's notification was sent for this fire.
+     */
+    notification_sent: boolean;
+};
+
 export type AlertRuleResponse = {
     cooldown_minutes: number;
     created_at: string;
@@ -16330,6 +16365,32 @@ export type ErrorIngestSettings = {
 };
 
 /**
+ * Error ingest since the server started: the spool's state and counters,
+ * the requests refused before reaching it, and forwarding.
+ */
+export type ErrorIngestStatus = SpoolStatus & {
+    forwarding: ForwardTotals;
+    /**
+     * Bytes requests being parsed may hold together.
+     */
+    parse_budget_bytes: number;
+    /**
+     * Requests answered 503 because the memory for parsing request bodies
+     * was spent by requests already being parsed. The SDK retries them.
+     */
+    parse_budget_refused_requests: number;
+    /**
+     * Requests answered 429 for being over their DSN's per-minute limit.
+     */
+    rate_limited_requests: number;
+    /**
+     * Requests answered 429 because too many unknown DSN keys were tried
+     * in the last minute.
+     */
+    unknown_key_refused_requests: number;
+};
+
+/**
  * The template every issue opened from the project's errors follows, and
  * its limits.
  */
@@ -18088,6 +18149,37 @@ export type ForkRequest = {
      * omitted.
      */
     repository_owner?: string | null;
+};
+
+/**
+ * Forwarding across every DSN of the instance, since the server started
+ * (a DSN's counters start over when its target changes).
+ */
+export type ForwardTotals = {
+    /**
+     * Bytes the queue may hold before envelopes are dropped.
+     */
+    budget_bytes: number;
+    /**
+     * Envelopes not forwarded because the queue or byte budget was full.
+     */
+    dropped: number;
+    /**
+     * DSNs that forwarded or tried to since their target was set.
+     */
+    dsns: number;
+    /**
+     * Sends that failed or that the target refused.
+     */
+    failed: number;
+    /**
+     * Envelopes the targets accepted.
+     */
+    forwarded: number;
+    /**
+     * Bytes queued or being sent now.
+     */
+    inflight_bytes: number;
 };
 
 export type FullError = {
@@ -62983,9 +63075,9 @@ export type GetErrorIngestStatusErrors = {
 
 export type GetErrorIngestStatusResponses = {
     /**
-     * Spool state and counters
+     * Spool state, refusals and forwarding counters
      */
-    200: SpoolStatus;
+    200: ErrorIngestStatus;
 };
 
 export type GetErrorIngestStatusResponse = GetErrorIngestStatusResponses[keyof GetErrorIngestStatusResponses];
@@ -93614,7 +93706,7 @@ export type CreateAlertRuleData = {
 
 export type CreateAlertRuleErrors = {
     /**
-     * Invalid field (the problem names it), including an environment_filter that is not one of the project's environments
+     * Invalid field (the problem names it), including an environment_filter that is not one of the project's environments, or open_issue while the project has no repository issues can be opened in (type `alert-rule-repository-missing`, with the `setup_path` that connects one)
      */
     400: unknown;
     /**
@@ -93730,7 +93822,7 @@ export type UpdateAlertRuleData = {
 
 export type UpdateAlertRuleErrors = {
     /**
-     * Invalid field (the problem names it), including an environment_filter that is not one of the project's environments
+     * Invalid field (the problem names it), including an environment_filter that is not one of the project's environments, or turning on open_issue while the project has no repository issues can be opened in (type `alert-rule-repository-missing`, with the `setup_path` that connects one)
      */
     400: unknown;
     /**
@@ -93755,6 +93847,59 @@ export type UpdateAlertRuleResponses = {
 };
 
 export type UpdateAlertRuleResponse = UpdateAlertRuleResponses[keyof UpdateAlertRuleResponses];
+
+export type ListAlertRuleFiresData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Alert rule ID
+         */
+        rule_id: number;
+    };
+    query?: {
+        /**
+         * Page number, from 1.
+         */
+        page?: number;
+        /**
+         * Fires per page, 1 to 100.
+         */
+        page_size?: number;
+    };
+    url: '/projects/{project_id}/error-alert-rules/{rule_id}/fires';
+};
+
+export type ListAlertRuleFiresErrors = {
+    /**
+     * Not authenticated
+     */
+    401: unknown;
+    /**
+     * Missing error_tracking:read or project access
+     */
+    403: unknown;
+    /**
+     * Alert rule not found in the project
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ListAlertRuleFiresResponses = {
+    /**
+     * A page of the rule's fires
+     */
+    200: AlertRuleFirePageResponse;
+};
+
+export type ListAlertRuleFiresResponse = ListAlertRuleFiresResponses[keyof ListAlertRuleFiresResponses];
 
 export type SetErrorAttachmentQuotaData = {
     body: SetAttachmentQuotaRequest;

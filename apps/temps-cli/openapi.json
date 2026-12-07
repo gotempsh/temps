@@ -4166,6 +4166,84 @@
         ],
         "type": "object"
       },
+      "AlertRuleFirePageResponse": {
+        "description": "A page of a rule's fires, newest first.",
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/AlertRuleFireResponse"
+            },
+            "type": "array"
+          },
+          "page": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "data",
+          "page",
+          "page_size",
+          "total_count"
+        ],
+        "type": "object"
+      },
+      "AlertRuleFireResponse": {
+        "description": "One time the rule fired, with the error group it fired for.",
+        "properties": {
+          "fired_at": {
+            "description": "ISO 8601, UTC.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "group_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "group_short_id": {
+            "description": "The group's short ID, `SLUG-12`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "group_status": {
+            "description": "`unresolved`, `resolved` or `ignored`, now.",
+            "type": "string"
+          },
+          "group_title": {
+            "type": "string"
+          },
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "notification_sent": {
+            "description": "Whether the rule's notification was sent for this fire.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "fired_at",
+          "notification_sent",
+          "group_id",
+          "group_title",
+          "group_status"
+        ],
+        "type": "object"
+      },
       "AlertRuleResponse": {
         "properties": {
           "cooldown_minutes": {
@@ -34159,6 +34237,53 @@
         },
         "type": "object"
       },
+      "ErrorIngestStatus": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/SpoolStatus"
+          },
+          {
+            "properties": {
+              "forwarding": {
+                "$ref": "#/components/schemas/ForwardTotals"
+              },
+              "parse_budget_bytes": {
+                "description": "Bytes requests being parsed may hold together.",
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "parse_budget_refused_requests": {
+                "description": "Requests answered 503 because the memory for parsing request bodies\nwas spent by requests already being parsed. The SDK retries them.",
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "rate_limited_requests": {
+                "description": "Requests answered 429 for being over their DSN's per-minute limit.",
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "unknown_key_refused_requests": {
+                "description": "Requests answered 429 because too many unknown DSN keys were tried\nin the last minute.",
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "rate_limited_requests",
+              "unknown_key_refused_requests",
+              "parse_budget_refused_requests",
+              "parse_budget_bytes",
+              "forwarding"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "Error ingest since the server started: the spool's state and counters,\nthe requests refused before reaching it, and forwarding."
+      },
       "ErrorIssueTemplateResponse": {
         "description": "The template every issue opened from the project's errors follows, and\nits limits.",
         "properties": {
@@ -38018,6 +38143,56 @@
         "required": [
           "git_provider_connection_id",
           "repository_name"
+        ],
+        "type": "object"
+      },
+      "ForwardTotals": {
+        "description": "Forwarding across every DSN of the instance, since the server started\n(a DSN's counters start over when its target changes).",
+        "properties": {
+          "budget_bytes": {
+            "description": "Bytes the queue may hold before envelopes are dropped.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dropped": {
+            "description": "Envelopes not forwarded because the queue or byte budget was full.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dsns": {
+            "description": "DSNs that forwarded or tried to since their target was set.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "failed": {
+            "description": "Sends that failed or that the target refused.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "forwarded": {
+            "description": "Envelopes the targets accepted.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "inflight_bytes": {
+            "description": "Bytes queued or being sent now.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "dsns",
+          "forwarded",
+          "dropped",
+          "failed",
+          "inflight_bytes",
+          "budget_bytes"
         ],
         "type": "object"
       },
@@ -127012,11 +127187,11 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SpoolStatus"
+                  "$ref": "#/components/schemas/ErrorIngestStatus"
                 }
               }
             },
-            "description": "Spool state and counters"
+            "description": "Spool state, refusals and forwarding counters"
           },
           "401": {
             "description": "Not authenticated"
@@ -127030,7 +127205,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "State and counters of the error ingest spool since the server started",
+        "summary": "State and counters of error ingest since the server started",
         "tags": [
           "ingestion-health"
         ],
@@ -176955,7 +177130,7 @@
             "description": "Alert rule created"
           },
           "400": {
-            "description": "Invalid field (the problem names it), including an environment_filter that is not one of the project's environments"
+            "description": "Invalid field (the problem names it), including an environment_filter that is not one of the project's environments, or open_issue while the project has no repository issues can be opened in (type `alert-rule-repository-missing`, with the `setup_path` that connects one)"
           },
           "404": {
             "description": "Project not found"
@@ -177110,7 +177285,7 @@
             "description": "Alert rule updated"
           },
           "400": {
-            "description": "Invalid field (the problem names it), including an environment_filter that is not one of the project's environments"
+            "description": "Invalid field (the problem names it), including an environment_filter that is not one of the project's environments, or turning on open_issue while the project has no repository issues can be opened in (type `alert-rule-repository-missing`, with the `setup_path` that connects one)"
           },
           "404": {
             "description": "Project not found, or the rule is not one of the project's"
@@ -177123,6 +177298,90 @@
           }
         },
         "summary": "Update an existing alert rule",
+        "tags": [
+          "error-alert-rules"
+        ],
+        "x-maturity": "beta"
+      }
+    },
+    "/projects/{project_id}/error-alert-rules/{rule_id}/fires": {
+      "get": {
+        "description": "Each fire names the error group it fired for and whether its\nnotification was sent. Fires older than the alert retention period are\ncleaned up, except a `new_issue` rule's.",
+        "operationId": "list_alert_rule_fires",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Alert rule ID",
+            "in": "path",
+            "name": "rule_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Page number, from 1.",
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Fires per page, 1 to 100.",
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertRuleFirePageResponse"
+                }
+              }
+            },
+            "description": "A page of the rule's fires"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing error_tracking:read or project access"
+          },
+          "404": {
+            "description": "Alert rule not found in the project"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "List the times an alert rule fired, newest first",
         "tags": [
           "error-alert-rules"
         ],
