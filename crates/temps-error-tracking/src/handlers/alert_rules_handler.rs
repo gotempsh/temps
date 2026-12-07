@@ -1371,4 +1371,49 @@ mod tests {
         assert_eq!(entries[0].2["trigger_type"], "new_issue");
         assert_eq!(entries[1].2["enabled"], false);
     }
+
+    /// Every route of this module: 401 without a credential, 403 (Problem
+    /// Details) without error-tracking permission, for a reader on a write,
+    /// and for a key scoped to another project.
+    #[tokio::test]
+    async fn the_fires_route_refuses_the_wrong_credential_with_problem_details() {
+        use crate::handlers::guard_matrix::{
+            expect_each, no_error_tracking_key, other_project_key, Call,
+        };
+        use axum::http::StatusCode;
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        let state = crate::handlers::group_workflow_handler::tests::app_state(
+            &db,
+            Arc::new(
+                crate::handlers::group_workflow_handler::tests::RecordingAuditLogger::default(),
+            ),
+        );
+        let router = configure_alert_rules_routes().with_state(state);
+        let read = || {
+            vec![Call::new(
+                "GET",
+                "/projects/1/error-alert-rules/4/fires",
+                r#"{}"#,
+            )]
+        };
+        let write = Vec::<Call>::new;
+        let all = || [read(), write()].concat();
+        expect_each(&router, &all(), None, StatusCode::UNAUTHORIZED).await;
+        expect_each(
+            &router,
+            &all(),
+            Some(&no_error_tracking_key()),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        expect_each(
+            &router,
+            &all(),
+            Some(&other_project_key(2)),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    }
 }

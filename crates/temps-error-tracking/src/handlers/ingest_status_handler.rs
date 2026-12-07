@@ -457,4 +457,63 @@ mod tests {
             .as_str()
             .is_some_and(|at| at.ends_with('Z')));
     }
+
+    /// Every route of this module: 401 without a credential, 403 (Problem
+    /// Details) without error-tracking permission, for a reader on a write,
+    /// and for a key scoped to another project.
+    #[tokio::test]
+    async fn the_project_status_refuses_the_wrong_credential_with_problem_details() {
+        use crate::handlers::guard_matrix::{
+            expect_each, no_error_tracking_key, other_project_key, Call,
+        };
+        use axum::http::StatusCode;
+        let (state, _dir) = state();
+        let router = routes().with_state(state);
+        let read = || {
+            vec![Call::new(
+                "GET",
+                "/projects/1/error-tracking/ingest-status",
+                r#"{}"#,
+            )]
+        };
+        let write = Vec::<Call>::new;
+        let all = || [read(), write()].concat();
+        expect_each(&router, &all(), None, StatusCode::UNAUTHORIZED).await;
+        expect_each(
+            &router,
+            &all(),
+            Some(&no_error_tracking_key()),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        expect_each(
+            &router,
+            &all(),
+            Some(&other_project_key(2)),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    }
+
+    /// The server-wide status: 401 without a credential, 403 (Problem
+    /// Details) for a reader without system read, and for a key scoped to one
+    /// project even when it holds system read: a scoped key reaches only its
+    /// project's paths.
+    #[tokio::test]
+    async fn the_server_status_refuses_the_wrong_credential_with_problem_details() {
+        use crate::handlers::guard_matrix::{expect_each, other_project_key, reader, Call};
+        use axum::http::StatusCode;
+        let (state, _dir) = state();
+        let router = routes().with_state(state);
+        let calls = || vec![Call::new("GET", "/error-tracking/ingest-status", "{}")];
+        expect_each(&router, &calls(), None, StatusCode::UNAUTHORIZED).await;
+        expect_each(&router, &calls(), Some(&reader()), StatusCode::FORBIDDEN).await;
+        expect_each(
+            &router,
+            &calls(),
+            Some(&other_project_key(2)),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    }
 }

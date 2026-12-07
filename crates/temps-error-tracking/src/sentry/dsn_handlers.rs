@@ -1342,4 +1342,63 @@ mod tests {
         .expect_err("an ApiReader must not be able to create a DSN");
         assert_eq!(err.status_code, StatusCode::FORBIDDEN);
     }
+
+    /// Every route of this module: 401 without a credential, 403 (Problem
+    /// Details) without error-tracking permission, for a reader on a write,
+    /// and for a key scoped to another project.
+    #[tokio::test]
+    async fn every_project_forwarding_route_refuses_the_wrong_credential_with_problem_details() {
+        use crate::handlers::guard_matrix::{
+            expect_each, no_error_tracking_key, other_project_key, reader, Call,
+        };
+        use axum::http::StatusCode;
+        let router = configure_dsn_routes().with_state(test_state());
+        let read = || vec![Call::new("GET", "/projects/1/dsns/3/forwarding", r#"{}"#)];
+        let write = || {
+            vec![Call::new(
+                "PUT",
+                "/projects/1/dsns/3/forwarding",
+                r#"{"forward_dsn":null}"#,
+            )]
+        };
+        let all = || [read(), write()].concat();
+        expect_each(&router, &all(), None, StatusCode::UNAUTHORIZED).await;
+        expect_each(
+            &router,
+            &all(),
+            Some(&no_error_tracking_key()),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        // A reader may read, not change.
+        expect_each(&router, &write(), Some(&reader()), StatusCode::FORBIDDEN).await;
+        expect_each(
+            &router,
+            &all(),
+            Some(&other_project_key(2)),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    }
+
+    /// The server-wide status: 401 without a credential, 403 (Problem
+    /// Details) for a reader without system read, and for a key scoped to one
+    /// project even when it holds system read: a scoped key reaches only its
+    /// project's paths.
+    #[tokio::test]
+    async fn the_forwarding_status_refuses_the_wrong_credential_with_problem_details() {
+        use crate::handlers::guard_matrix::{expect_each, other_project_key, reader, Call};
+        use axum::http::StatusCode;
+        let router = configure_dsn_routes().with_state(test_state());
+        let calls = || vec![Call::new("GET", "/error-tracking/forwarding-status", "{}")];
+        expect_each(&router, &calls(), None, StatusCode::UNAUTHORIZED).await;
+        expect_each(&router, &calls(), Some(&reader()), StatusCode::FORBIDDEN).await;
+        expect_each(
+            &router,
+            &calls(),
+            Some(&other_project_key(2)),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    }
 }

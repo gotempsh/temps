@@ -123,6 +123,29 @@ async fn audit_stored(
     }
 }
 
+/// An upload refused: answered as RFC 7807 Problem Details, whose `detail`
+/// says why (the status and reason the shared `sentry-cli` checks produce).
+#[derive(Debug)]
+pub(super) struct UploadProblem {
+    status: StatusCode,
+    detail: String,
+}
+
+impl From<(StatusCode, String)> for UploadProblem {
+    fn from((status, detail): (StatusCode, String)) -> Self {
+        Self { status, detail }
+    }
+}
+
+impl axum::response::IntoResponse for UploadProblem {
+    fn into_response(self) -> axum::response::Response {
+        temps_core::problemdetails::new(self.status)
+            .with_title(self.status.canonical_reason().unwrap_or("Upload refused"))
+            .with_detail(self.detail)
+            .into_response()
+    }
+}
+
 /// Assemble ProGuard mappings from uploaded chunks
 ///
 /// Each file is answered by its checksum: `not_found` with the chunks to
@@ -148,7 +171,7 @@ pub(super) async fn assemble_debug_files(
     headers: HeaderMap,
     Extension(metadata): Extension<RequestMetadata>,
     Json(request): Json<BTreeMap<String, DifAssembleFile>>,
-) -> Result<Json<BTreeMap<String, DifAssembly>>, (StatusCode, String)> {
+) -> Result<Json<BTreeMap<String, DifAssembly>>, UploadProblem> {
     let principal = artifact_principal(&headers, &state).await?;
     resolve_project_slug(
         &project_slug,
@@ -160,7 +183,8 @@ pub(super) async fn assemble_debug_files(
         return Err((
             StatusCode::BAD_REQUEST,
             format!("Name 1 to {MAX_ASSEMBLE_FILES} files per request"),
-        ));
+        )
+            .into());
     }
     let _permit = ARTIFACT_WORKERS.try_acquire().map_err(|_| {
         (
@@ -261,7 +285,7 @@ pub(super) async fn upload_debug_file_archive(
     headers: HeaderMap,
     Extension(metadata): Extension<RequestMetadata>,
     mut multipart: Multipart,
-) -> Result<Json<Vec<DifInfo>>, (StatusCode, String)> {
+) -> Result<Json<Vec<DifInfo>>, UploadProblem> {
     let principal = artifact_principal(&headers, &state).await?;
     resolve_project_slug(
         &project_slug,
@@ -296,8 +320,9 @@ pub(super) async fn upload_debug_file_archive(
             if bytes.len() + part.len() > MAX_SOURCE_MAP_BYTES {
                 return Err((
                     StatusCode::PAYLOAD_TOO_LARGE,
-                    "The archive exceeds 50 MiB".into(),
-                ));
+                    "The archive exceeds 50 MiB".to_string(),
+                )
+                    .into());
             }
             bytes.extend_from_slice(&part);
         }
@@ -381,7 +406,8 @@ mod tests {
 
     /// Through the router with a real deployment token: the archive upload
     /// stores and audits, `difs/assemble` asks for missing chunks, and
-    /// another project's slug is refused.
+    /// another project's slug, a token without the build permission and a
+    /// malformed request are refused as Problem Details on both routes.
     #[tokio::test]
     async fn a_deployment_token_uploads_mappings_to_its_own_project_only() {
         use sea_orm::{ActiveModelTrait, Set};
@@ -430,6 +456,20 @@ mod tests {
         .insert(db.as_ref())
         .await
         .expect("token");
+        // A token of the same project without the build permission.
+        let limited = "dt_synthetic_analytics_only_token";
+        temps_entities::deployment_tokens::ActiveModel {
+            project_id: Set(shop.id),
+            name: Set("Synthetic analytics".into()),
+            token_hash: Set(hex::encode(Sha256::digest(limited.as_bytes()))),
+            token_prefix: Set(limited.chars().take(8).collect()),
+            permissions: Set(Some(serde_json::json!(["analytics_read"]))),
+            is_active: Set(true),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("limited token");
         let recorder = Arc::new(
             crate::handlers::group_workflow_handler::tests::RecordingAuditLogger::default(),
         );
@@ -439,7 +479,7 @@ mod tests {
             ),
             audit_service: recorder.clone(),
         });
-        let send = |uri: String, content_type: String, body: Vec<u8>| {
+        let send_as = |token: &'static str, uri: String, content_type: String, body: Vec<u8>| {
             let state = state.clone();
             async move {
                 let response = routes()
@@ -457,11 +497,40 @@ mod tests {
                     .await
                     .expect("the router answers");
                 let status = response.status();
+                let content_type = response
+                    .headers()
+                    .get("content-type")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string();
                 let body = axum::body::to_bytes(response.into_body(), usize::MAX)
                     .await
                     .expect("body");
+                (status, content_type, body)
+            }
+        };
+        let send = |uri: String, content_type: String, body: Vec<u8>| {
+            let reply = send_as(token, uri, content_type, body);
+            async move {
+                let (status, _, body) = reply.await;
                 (status, body)
             }
+        };
+        // A refusal is Problem Details whose detail says why.
+        let problem = |status: StatusCode, content_type: &str, body: &[u8], what: &str| {
+            assert!(
+                content_type.starts_with("application/problem+json"),
+                "{what}: {content_type}"
+            );
+            let problem: serde_json::Value = serde_json::from_slice(body).expect("json");
+            assert!(problem["title"].is_string(), "{what}: {problem}");
+            assert!(problem["detail"].is_string(), "{what}: {problem}");
+            assert_eq!(
+                status,
+                problem["status"]
+                    .as_u64()
+                    .map_or(status.as_u16(), |s| s as u16)
+            );
         };
 
         let uuid = "5b3c1f0e-8d2a-4e61-9c7b-2a4f6e8d0c13";
@@ -542,13 +611,53 @@ mod tests {
         assert_eq!(answer[&checksum]["state"], "not_found");
         assert_eq!(answer[&checksum]["missingChunks"][0], checksum);
 
-        let (status, _) = send(
+        // Another project's slug, on both routes.
+        let (status, content_type, body) = send_as(
+            token,
             format!("/0/projects/acme/{}/files/difs/assemble/", other.slug),
             "application/json".into(),
             serde_json::to_vec(&request).expect("json"),
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "another project's slug");
+        problem(status, &content_type, &body, "assemble, another project");
+        let (status, content_type, body) = send_as(
+            token,
+            format!("/0/projects/acme/{}/files/dsyms/", other.slug),
+            format!("multipart/form-data; boundary={boundary}"),
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "another project's slug");
+        problem(status, &content_type, &body, "dsyms, another project");
+
+        // A token without the build permission, on both routes.
+        for (uri, content_type) in [
+            (
+                format!("/0/projects/acme/{}/files/difs/assemble/", shop.slug),
+                "application/json".to_string(),
+            ),
+            (
+                format!("/0/projects/acme/{}/files/dsyms/", shop.slug),
+                format!("multipart/form-data; boundary={boundary}"),
+            ),
+        ] {
+            let (status, reply_type, body) =
+                send_as(limited, uri.clone(), content_type, b"{}".to_vec()).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri} with a limited token");
+            problem(status, &reply_type, &body, &uri);
+        }
+
+        // A malformed request is a 400 Problem that says what is wrong.
+        let (status, content_type, body) = send_as(
+            token,
+            format!("/0/projects/acme/{}/files/difs/assemble/", shop.slug),
+            "application/json".into(),
+            b"{}".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        problem(status, &content_type, &body, "an empty assemble request");
 
         let entries = recorder.entries.lock().expect("lock");
         assert_eq!(entries.len(), 1, "only stored mappings are audited");
@@ -578,6 +687,10 @@ mod tests {
                 "/0/projects/acme/shop/files/difs/assemble/",
                 Some("Bearer 0123456789abcdef0123456789abcdef"),
             ),
+            (
+                "/0/projects/acme/shop/files/dsyms/",
+                Some("Bearer 0123456789abcdef0123456789abcdef"),
+            ),
         ] {
             let mut request = axum::http::Request::builder()
                 .method("POST")
@@ -604,6 +717,21 @@ mod tests {
                 StatusCode::UNAUTHORIZED,
                 "{uri} with {auth:?}"
             );
+            let content_type = response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            assert!(
+                content_type.starts_with("application/problem+json"),
+                "{uri} with {auth:?}: {content_type}"
+            );
+            let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .expect("body");
+            let problem: serde_json::Value = serde_json::from_slice(&body).expect("json");
+            assert!(problem["detail"].is_string(), "{problem}");
         }
     }
 }

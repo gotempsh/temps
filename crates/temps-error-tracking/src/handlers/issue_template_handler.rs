@@ -332,4 +332,57 @@ mod tests {
         assert_eq!(entries[0].1["labels"][1], "from-temps");
         assert_eq!(entries[0].1["has_body_footer"], true);
     }
+
+    /// Every route of this module: 401 without a credential, 403 (Problem
+    /// Details) without error-tracking permission, for a reader on a write,
+    /// and for a key scoped to another project.
+    #[tokio::test]
+    async fn every_route_refuses_the_wrong_credential_with_problem_details() {
+        use crate::handlers::guard_matrix::{
+            expect_each, no_error_tracking_key, other_project_key, reader, Call,
+        };
+        use axum::http::StatusCode;
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+        );
+        let state = crate::handlers::group_workflow_handler::tests::app_state(
+            &db,
+            Arc::new(
+                crate::handlers::group_workflow_handler::tests::RecordingAuditLogger::default(),
+            ),
+        );
+        let router = routes().with_state(state);
+        let read = || {
+            vec![Call::new(
+                "GET",
+                "/projects/1/error-issue-template",
+                r#"{}"#,
+            )]
+        };
+        let write = || {
+            vec![Call::new(
+                "PUT",
+                "/projects/1/error-issue-template",
+                r#"{"labels":["bug"]}"#,
+            )]
+        };
+        let all = || [read(), write()].concat();
+        expect_each(&router, &all(), None, StatusCode::UNAUTHORIZED).await;
+        expect_each(
+            &router,
+            &all(),
+            Some(&no_error_tracking_key()),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        // A reader may read, not change.
+        expect_each(&router, &write(), Some(&reader()), StatusCode::FORBIDDEN).await;
+        expect_each(
+            &router,
+            &all(),
+            Some(&other_project_key(2)),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    }
 }

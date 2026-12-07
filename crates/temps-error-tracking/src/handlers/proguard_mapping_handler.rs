@@ -419,4 +419,49 @@ mod tests {
             "a miss is not audited"
         );
     }
+
+    /// Every route of this module: 401 without a credential, 403 (Problem
+    /// Details) without error-tracking permission, for a reader on a write,
+    /// and for a key scoped to another project.
+    #[tokio::test]
+    async fn every_route_refuses_the_wrong_credential_with_problem_details() {
+        use crate::handlers::guard_matrix::{
+            expect_each, no_error_tracking_key, other_project_key, reader, Call,
+        };
+        use axum::http::StatusCode;
+        let state = Arc::new(ProguardMappingState {
+            source_map_service: Arc::new(SourceMapService::new(Arc::new(
+                sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+            ))),
+            audit_service: Arc::new(RecordingAuditLogger::default()),
+            project_access_checker: None,
+        });
+        let router = routes().with_state(state);
+        let read = || vec![Call::new("GET", "/projects/1/proguard-mappings", r#"{}"#)];
+        let write = || {
+            vec![Call::new(
+                "DELETE",
+                "/projects/1/proguard-mappings/2",
+                r#"{}"#,
+            )]
+        };
+        let all = || [read(), write()].concat();
+        expect_each(&router, &all(), None, StatusCode::UNAUTHORIZED).await;
+        expect_each(
+            &router,
+            &all(),
+            Some(&no_error_tracking_key()),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        // A reader may read, not change.
+        expect_each(&router, &write(), Some(&reader()), StatusCode::FORBIDDEN).await;
+        expect_each(
+            &router,
+            &all(),
+            Some(&other_project_key(2)),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    }
 }

@@ -12,6 +12,8 @@ pub mod auto_resolve_handler;
 /// Find an event by the ID an SDK returned.
 pub mod event_lookup_handler;
 pub mod group_workflow_handler;
+#[cfg(test)]
+pub(crate) mod guard_matrix;
 pub mod handler;
 pub mod inbound_filter_handler;
 /// State of the durable error ingest spool.
