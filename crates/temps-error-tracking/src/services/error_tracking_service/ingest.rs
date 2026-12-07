@@ -63,10 +63,11 @@ fn later_in_batch<'a>(
                 return LaterInBatch::default();
             };
             let after = seen.entry(outcome.group_id).or_default();
-            let this = *after;
+            let this = after.clone();
             after.events += 1;
             if facts.has_visitor {
                 after.visitor_events += 1;
+                after.visitor_event_ids.extend(outcome.event_id);
             }
             this
         })
@@ -495,6 +496,55 @@ mod tests {
                 .process_error_events_batch(vec![with(2, ana), with(3, bo)])
                 .await
                 .expect("batch");
+            assert_eq!(fires(db.as_ref(), rule_id).await, 1);
+        }
+
+        /// A fatal event from one user, then an info event from a second,
+        /// arrive in one batch: when the fatal one arrived the group had one
+        /// user, and the info one is below the level, so a "fatal, two
+        /// users" rule does not fire. A later fatal event finds both users.
+        #[tokio::test]
+        async fn a_user_count_counts_only_the_users_seen_up_to_the_event() {
+            let Some(test_db) = database("batched user count").await else {
+                return;
+            };
+            let db = test_db.connection_arc();
+            let project = create_project(db.as_ref()).await;
+            let rule_id = rule(
+                &db,
+                project,
+                "user_count",
+                serde_json::json!({ "count": 2 }),
+                0,
+                RuleActions {
+                    min_level: Some("fatal".into()),
+                    ..RuleActions::default()
+                },
+            )
+            .await;
+            let tracking = ErrorTrackingService::new(db.clone());
+            tracking
+                .process_error_event_with_receipt(event(project, 1, "error"))
+                .await
+                .expect("group");
+            let (ana, bo) = (
+                visitor(db.as_ref(), project, "ana").await,
+                visitor(db.as_ref(), project, "bo").await,
+            );
+            let with = |n, level, visitor_id| CreateErrorEventData {
+                visitor_id: Some(visitor_id),
+                ..event(project, n, level)
+            };
+            tracking
+                .process_error_events_batch(vec![with(2, "fatal", ana), with(3, "info", bo)])
+                .await
+                .expect("batch");
+            assert_eq!(fires(db.as_ref(), rule_id).await, 0);
+
+            tracking
+                .process_error_events_batch(vec![with(4, "fatal", ana)])
+                .await
+                .expect("second batch");
             assert_eq!(fires(db.as_ref(), rule_id).await, 1);
         }
 

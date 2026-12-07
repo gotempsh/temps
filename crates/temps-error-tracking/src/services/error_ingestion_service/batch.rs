@@ -228,6 +228,7 @@ impl ErrorIngestionService {
                         previous_status: String::new(),
                         current_status: String::new(),
                         inserted: false,
+                        event_id: None,
                         owner: None,
                     }),
                     // The first occurrence failed: this one is tried alone.
@@ -457,7 +458,7 @@ impl ErrorIngestionService {
             .values()
             .map(|(group_id, status)| (*group_id, status.clone()))
             .collect();
-        for (index, group_id, at) in &rows {
+        for ((index, group_id, at), event_id) in rows.iter().zip(&event_ids) {
             let status = status_now.get(group_id).cloned().unwrap_or_default();
             if status == "unresolved" {
                 let entry = open.entry(*group_id).or_insert((0, *at, *at));
@@ -466,7 +467,7 @@ impl ErrorIngestionService {
                 entry.2 = entry.2.max(*at);
                 placed.push((
                     *index,
-                    Placed::Done(Ok(stored_in(*group_id, &status, &status))),
+                    Placed::Done(Ok(stored_in(*group_id, *event_id, &status, &status))),
                 ));
             } else {
                 let after =
@@ -474,7 +475,7 @@ impl ErrorIngestionService {
                         .await?;
                 placed.push((
                     *index,
-                    Placed::Done(Ok(stored_in(*group_id, &status, &after))),
+                    Placed::Done(Ok(stored_in(*group_id, *event_id, &status, &after))),
                 ));
                 status_now.insert(*group_id, after);
             }
@@ -712,13 +713,19 @@ async fn next_event_ids<C: ConnectionTrait>(
     Ok(ids)
 }
 
-fn stored_in(group_id: i32, previous_status: &str, current_status: &str) -> IngestedError {
+fn stored_in(
+    group_id: i32,
+    event_id: i64,
+    previous_status: &str,
+    current_status: &str,
+) -> IngestedError {
     IngestedError {
         group_id,
         created: false,
         previous_status: previous_status.to_string(),
         current_status: current_status.to_string(),
         inserted: true,
+        event_id: Some(event_id),
         owner: None,
     }
 }
@@ -738,6 +745,7 @@ fn duplicate_of(
         previous_status: String::new(),
         current_status: String::new(),
         inserted: false,
+        event_id: None,
         owner: None,
     })
 }

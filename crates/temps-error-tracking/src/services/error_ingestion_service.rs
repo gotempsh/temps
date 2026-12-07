@@ -197,6 +197,8 @@ pub(in crate::services) struct IngestedError {
     /// whose conditions are not met yet stays `ignored` (ADR 111, D1.3).
     pub current_status: String,
     pub inserted: bool,
+    /// The stored event's row ID, when this call inserted it.
+    pub event_id: Option<i64>,
     /// The ownership rule that matched the event creating the group.
     pub owner: Option<super::source_control::ownership::OwnershipMatch>,
 }
@@ -383,6 +385,7 @@ impl ErrorIngestionService {
                     previous_status: String::new(),
                     current_status: String::new(),
                     inserted: false,
+                    event_id: None,
                     owner: None,
                 });
             }
@@ -478,6 +481,7 @@ impl ErrorIngestionService {
             previous_status,
             current_status,
             inserted: true,
+            event_id: Some(event_id),
             owner,
         })
     }

@@ -459,17 +459,21 @@ pub struct StatusChangeConfig {
 /// batch. The group row and the event table already count them; an
 /// evaluation subtracts them, so each event sees the group as it was when
 /// that event arrived, as it would have one event at a time.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct LaterInBatch {
     /// Later events of the group.
     pub events: i64,
     /// Later events of the group that carry a visitor.
     pub visitor_events: i64,
+    /// Row IDs of the later events that carry a visitor, left out of a
+    /// count of distinct users: a user only a later event brings is not one
+    /// yet. Bounded by the batch size.
+    pub visitor_event_ids: Vec<i64>,
 }
 
 impl LaterInBatch {
     /// The group as it was when the evaluated event arrived.
-    fn group_as_of(self, group: &error_groups::Model) -> error_groups::Model {
+    fn group_as_of(&self, group: &error_groups::Model) -> error_groups::Model {
         let mut group = group.clone();
         let later = i32::try_from(self.events).unwrap_or(i32::MAX);
         group.total_count = group.total_count.saturating_sub(later).max(1);
@@ -681,12 +685,14 @@ impl ErrorAlertService {
                     pre_ingestion_status == "resolved" || pre_ingestion_status == "ignored"
                 }
                 AlertTriggerType::Frequency => {
-                    self.check_frequency_trigger(rule, group, later).await
+                    self.check_frequency_trigger(rule, group, &later).await
                 }
                 AlertTriggerType::NewUser if has_user_context => {
-                    self.check_new_user_trigger(group, later).await
+                    self.check_new_user_trigger(group, &later).await
                 }
-                AlertTriggerType::UserCount => self.check_user_count_trigger(rule, group).await,
+                AlertTriggerType::UserCount => {
+                    self.check_user_count_trigger(rule, group, &later).await
+                }
                 _ => false,
             };
 
@@ -1543,7 +1549,7 @@ impl ErrorAlertService {
         &self,
         rule: &error_alert_rules::Model,
         group: &error_groups::Model,
-        later: LaterInBatch,
+        later: &LaterInBatch,
     ) -> bool {
         let config: FrequencyConfig = match serde_json::from_value(rule.trigger_config.clone()) {
             Ok(c) => c,
@@ -1573,7 +1579,7 @@ impl ErrorAlertService {
     async fn check_new_user_trigger(
         &self,
         group: &error_groups::Model,
-        later: LaterInBatch,
+        later: &LaterInBatch,
     ) -> bool {
         // Check if this is the first event with user context in this group
         // by counting events that have visitor_id set
@@ -1588,10 +1594,14 @@ impl ErrorAlertService {
         user_event_count as i64 - later.visitor_events == 1
     }
 
+    /// The group's distinct users, as of the evaluated event, reach the
+    /// rule's count. Users only later events of the same batch bring are
+    /// left out, as one event at a time would have.
     async fn check_user_count_trigger(
         &self,
         rule: &error_alert_rules::Model,
         group: &error_groups::Model,
+        later: &LaterInBatch,
     ) -> bool {
         let config: UserCountConfig = match serde_json::from_value(rule.trigger_config.clone()) {
             Ok(c) => c,
@@ -1606,8 +1616,9 @@ impl ErrorAlertService {
         let result: Option<CountResult> =
             sea_orm::FromQueryResult::find_by_statement(sea_orm::Statement::from_sql_and_values(
                 sea_orm::DatabaseBackend::Postgres,
-                "SELECT COUNT(DISTINCT visitor_id) as count FROM error_events WHERE error_group_id = $1 AND visitor_id IS NOT NULL",
-                vec![group.id.into()],
+                "SELECT COUNT(DISTINCT visitor_id) as count FROM error_events \
+                 WHERE error_group_id = $1 AND visitor_id IS NOT NULL AND id <> ALL($2::bigint[])",
+                vec![group.id.into(), later.visitor_event_ids.clone().into()],
             ))
             .one(self.db.as_ref())
             .await
