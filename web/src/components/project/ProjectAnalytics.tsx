@@ -131,6 +131,7 @@ import {
 import { useInvalidateGroups } from '@/components/project-groups/useProjectGroups'
 import VisitorAnalytics from '@/components/visitors/VisitorAnalytics'
 import PeopleAnalytics from '@/components/people/PeopleAnalytics'
+import InsightsAnalytics from '@/components/insights/reports/InsightsAnalytics'
 import { Input } from '@/components/ui/input'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
@@ -1152,6 +1153,10 @@ export function ProjectAnalytics({ project }: ProjectAnalyticsProps) {
         element={<VisitorAnalytics project={project} />}
       />
       <Route path="people/*" element={<PeopleAnalytics project={project} />} />
+      <Route
+        path="insights/*"
+        element={<InsightsAnalytics project={project} />}
+      />
       <Route path="pages" element={<PagesTab project={project} />} />
       <Route
         path="events/:eventName"

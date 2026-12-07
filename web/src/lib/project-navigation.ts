@@ -73,6 +73,7 @@ import {
   Workflow,
   type LucideIcon,
   Contact,
+  Lightbulb,
 } from 'lucide-react'
 
 /** How wide a page may grow; see `PageWidth` in the design system. */
@@ -387,6 +388,12 @@ export const PROJECT_NAV_SECTIONS: ProjectNavSection[] = [
         },
       ]),
       { title: 'Revenue', icon: CircleDollarSign, url: 'revenue' },
+      // Reports that each answer one question. Becomes a menu as they land.
+      {
+        title: 'Insights',
+        icon: Lightbulb,
+        url: 'analytics/insights/what-changed',
+      },
       tabOf(
         'Settings',
         [

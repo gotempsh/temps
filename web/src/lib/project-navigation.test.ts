@@ -78,6 +78,7 @@ describe("a service's views", () => {
       'Pages',
       'Funnels',
       'Revenue',
+      'Insights',
       'Settings',
     ])
     expect(tabsOf('deployments')).toEqual([
@@ -85,8 +86,12 @@ describe("a service's views", () => {
       'Environments',
       'Build',
     ])
+    // Analytics holds the reports a product team reads daily (experiments,
+    // insights) beside its traffic pages; past six, the strip overflows into
+    // "More" on narrow screens rather than nesting them a click deeper.
+    const MAX_TABS: Record<string, number> = { analytics: 8 }
     for (const section of PROJECT_NAV_SECTIONS) {
-      expect(section.tabs.length).toBeLessThanOrEqual(6)
+      expect(section.tabs.length).toBeLessThanOrEqual(MAX_TABS[section.id] ?? 6)
       for (const tab of section.tabs) {
         if (!tab.views) continue
         // A tab that holds pages opens on the first of them.
