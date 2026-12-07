@@ -26281,7 +26281,8 @@ export type ObservabilityRetentionSettings = {
 
 /**
  * When, in the reporting agent process's own order, an overlay address
- * was observed. See the [module documentation](self).
+ * was observed: two stamps of one agent process (`boot`) are ordered by
+ * `seq`, and a stamp from another process counts as the newer one.
  */
 export type ObservationStamp = {
     /**

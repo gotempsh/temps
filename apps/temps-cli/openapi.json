@@ -55837,7 +55837,7 @@
         "type": "object"
       },
       "ObservationStamp": {
-        "description": "When, in the reporting agent process's own order, an overlay address\nwas observed. See the [module documentation](self).",
+        "description": "When, in the reporting agent process's own order, an overlay address\nwas observed: two stamps of one agent process (`boot`) are ordered by\n`seq`, and a stamp from another process counts as the newer one.",
         "properties": {
           "boot": {
             "description": "The agent process that observed it, chosen at random when it starts.",

@@ -32,7 +32,10 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 /// When, in the reporting agent process's own order, an overlay address
-/// was observed. See the [module documentation](self).
+/// was observed: two stamps of one agent process (`boot`) are ordered by
+/// `seq`, and a stamp from another process counts as the newer one.
+// Plain prose only: this comment is the schema description in the OpenAPI
+// spec and the generated clients, where a rustdoc link does not resolve.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 pub struct ObservationStamp {
     /// The agent process that observed it, chosen at random when it starts.
