@@ -28,6 +28,9 @@
 //! brotli 0.9 MB per response, and both cost about 25% more CPU than gzip 6;
 //! zstd 3 already holds 0.9 MB.
 
+use std::borrow::Cow;
+use std::sync::LazyLock;
+
 use pingora_core::protocols::http::compression::{Algorithm, ResponseCompressionCtx};
 use pingora_http::{RequestHeader, ResponseHeader};
 
@@ -116,16 +119,80 @@ pub(super) fn client_encodings(accept_encoding: Option<&[u8]>) -> ClientEncoding
     }
 }
 
+/// The client's `Accept-Encoding`, every field of it: a client may send the
+/// header more than once, and a `q=0` in a later field still counts. Borrowed
+/// when there is one field, as there nearly always is; joined into one value
+/// otherwise.
+pub(super) fn accept_encoding(request: &RequestHeader) -> Option<Cow<'_, [u8]>> {
+    let mut fields = request.headers.get_all("accept-encoding").iter();
+    let first = fields.next()?;
+    let Some(second) = fields.next() else {
+        return Some(Cow::Borrowed(first.as_bytes()));
+    };
+    let mut joined = first.as_bytes().to_vec();
+    for field in std::iter::once(second).chain(fields) {
+        joined.extend_from_slice(b", ");
+        joined.extend_from_slice(field.as_bytes());
+    }
+    Some(Cow::Owned(joined))
+}
+
+/// Every [`ClientEncodings::Preferred`] value.
+const PREFERRED: [&str; 7] = [
+    "zstd",
+    "br",
+    "gzip",
+    "zstd, br",
+    "zstd, gzip",
+    "br, gzip",
+    "zstd, br, gzip",
+];
+
+/// A request header carrying each [`PREFERRED`] value, built once: Pingora
+/// reads the encodings a compression ctx may use from a request header, and
+/// building one per response would allocate on every compressed response.
+static PREFERRED_REQUESTS: LazyLock<Vec<(&'static str, RequestHeader)>> = LazyLock::new(|| {
+    PREFERRED
+        .iter()
+        .filter_map(|preferred| {
+            let mut request = RequestHeader::build("GET", b"/", None).ok()?;
+            request.insert_header("Accept-Encoding", *preferred).ok()?;
+            Some((*preferred, request))
+        })
+        .collect()
+});
+
 /// A compression ctx with the proxy's levels that will choose the first of
 /// `preferred` (a [`ClientEncodings::Preferred`] value).
 pub(super) fn client_compression_ctx(preferred: &'static str) -> Option<ResponseCompressionCtx> {
+    let (_, request) = PREFERRED_REQUESTS
+        .iter()
+        .find(|(value, _)| *value == preferred)?;
     let mut compression = ResponseCompressionCtx::new(GZIP_LEVEL, false, false);
     compression.adjust_algorithm_level(Algorithm::Brotli, BROTLI_LEVEL);
     compression.adjust_algorithm_level(Algorithm::Zstd, ZSTD_LEVEL);
-    let mut request = RequestHeader::build("GET", b"/", None).ok()?;
-    request.insert_header("Accept-Encoding", preferred).ok()?;
-    compression.request_filter(&request);
+    compression.request_filter(request);
     Some(compression)
+}
+
+/// Mark a response whose encoding depended on the client's `Accept-Encoding`
+/// (RFC 9110 §12.5.5), so a shared cache does not hand one client's
+/// representation to another. Pingora marks the responses it compresses; this
+/// is for a small body the proxy sent uncompressed although the client
+/// accepts an encoding, which a client that refuses `identity` would have
+/// received compressed. Left alone when `Vary` already covers it.
+pub(super) fn vary_on_accept_encoding(response: &mut ResponseHeader) {
+    let covered = response.headers.get_all("vary").iter().any(|value| {
+        value.to_str().is_ok_and(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .any(|field| field == "*" || field.eq_ignore_ascii_case("accept-encoding"))
+        })
+    });
+    if !covered {
+        let _ = response.append_header("Vary", "Accept-Encoding");
+    }
 }
 
 /// Give a final response the encoding the proxy prefers among those the
@@ -237,17 +304,23 @@ pub(super) fn send_small_body_uncompressed(
 /// Informational (`1xx`) headers are skipped; the final header decides.
 /// Decompression is untouched, so a client that cannot read an encoded
 /// upstream body still gets it decoded.
+///
+/// Returns whether it turned compression off, so the response varies with
+/// `Accept-Encoding` ([`vary_on_accept_encoding`]).
 pub(super) fn skip_compression_for_small_body(
     compression: &mut ResponseCompressionCtx,
     response: &ResponseHeader,
     send_uncompressed: bool,
-) {
-    if response.status.is_informational() || !compression.is_header_phase() {
-        return;
+) -> bool {
+    if response.status.is_informational()
+        || !compression.is_header_phase()
+        || !compression.is_enabled()
+        || !send_uncompressed
+    {
+        return false;
     }
-    if send_uncompressed {
-        compression.adjust_level(0);
-    }
+    compression.adjust_level(0);
+    true
 }
 
 #[cfg(test)]
@@ -264,6 +337,93 @@ mod tests {
             response.insert_header("Content-Length", length).unwrap();
         }
         response
+    }
+
+    fn request_with(fields: &[&str]) -> RequestHeader {
+        let mut request = RequestHeader::build("GET", b"/", None).unwrap();
+        for field in fields {
+            request.append_header("Accept-Encoding", *field).unwrap();
+        }
+        request
+    }
+
+    #[test]
+    fn accept_encoding_reads_every_field_and_borrows_a_single_one() {
+        assert_eq!(accept_encoding(&request_with(&[])), None);
+        let one = request_with(&["gzip, br"]);
+        let value = accept_encoding(&one).unwrap();
+        assert!(matches!(value, Cow::Borrowed(_)));
+        assert_eq!(&*value, b"gzip, br");
+        let two = request_with(&["gzip", "identity;q=0", "br"]);
+        assert_eq!(&*accept_encoding(&two).unwrap(), b"gzip, identity;q=0, br");
+    }
+
+    #[test]
+    fn every_preferred_encoding_has_a_prebuilt_request() {
+        let tokens = ["zstd", "br", "gzip"];
+        for mask in 1u8..8 {
+            let value: Vec<&str> = (0..3)
+                .filter(|bit| mask & (1 << bit) != 0)
+                .map(|bit| tokens[bit])
+                .collect();
+            let ClientEncodings::Preferred(preferred) =
+                client_encodings(Some(value.join(", ").as_bytes()))
+            else {
+                panic!("{value:?}");
+            };
+            assert!(
+                client_compression_ctx(preferred).is_some(),
+                "{preferred} has no prebuilt request"
+            );
+        }
+        assert_eq!(PREFERRED_REQUESTS.len(), PREFERRED.len());
+    }
+
+    #[test]
+    fn vary_is_added_once_and_only_when_not_already_covered() {
+        let vary = |existing: &[&str]| {
+            let mut response = response(Some("300"));
+            for value in existing {
+                response.append_header("Vary", *value).unwrap();
+            }
+            vary_on_accept_encoding(&mut response);
+            response
+                .headers
+                .get_all("vary")
+                .iter()
+                .map(|v| v.to_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(vary(&[]), ["Accept-Encoding"]);
+        assert_eq!(vary(&["Origin"]), ["Origin", "Accept-Encoding"]);
+        assert_eq!(
+            vary(&["Origin, accept-encoding"]),
+            ["Origin, accept-encoding"]
+        );
+        assert_eq!(vary(&["*"]), ["*"]);
+    }
+
+    #[test]
+    fn skipping_reports_whether_it_turned_compression_off() {
+        let mut compression = gzip_ctx();
+        assert!(!skip_compression_for_small_body(
+            &mut compression,
+            &response(Some("300")),
+            false
+        ));
+        assert!(compression.is_enabled());
+        assert!(skip_compression_for_small_body(
+            &mut compression,
+            &response(Some("300")),
+            true
+        ));
+        assert!(!compression.is_enabled());
+        // Already off: nothing changed, nothing to mark.
+        assert!(!skip_compression_for_small_body(
+            &mut compression,
+            &response(Some("300")),
+            true
+        ));
     }
 
     /// A compression ctx as the proxy builds it for a client that accepts gzip.

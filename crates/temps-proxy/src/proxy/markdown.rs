@@ -389,6 +389,11 @@ pub(super) fn restore_client_compression(
         upstream_response,
         Some(accept_encoding.as_bytes()),
     ) {
+        if super::compression::client_encodings(Some(accept_encoding.as_bytes()))
+            != super::compression::ClientEncodings::NoneUsable
+        {
+            super::compression::vary_on_accept_encoding(upstream_response);
+        }
         return;
     }
     let super::compression::ClientEncodings::Preferred(preferred) =
