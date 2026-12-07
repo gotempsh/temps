@@ -429,3 +429,14 @@ test('Back to an entry with the same search puts its text back at once', async (
   await pause(250)
   expect(view.search().get('path')).toBe('/a')
 })
+
+test('Back while a chip editor waits drops its value instead of writing it over the restored view', async () => {
+  const view = mount(['/', '/?status_code=200'])
+  fireEvent.click(view.getByRole('button', { name: 'Edit Status code filter' }))
+  const box = await view.findByRole('textbox', { name: 'Status code' })
+  fireEvent.change(box, { target: { value: '404' } })
+  fireEvent.click(view.getByRole('button', { name: 'History back' }))
+  await waitFor(() => expect(view.search().has('status_code')).toBe(false))
+  await pause(400)
+  expect(view.search().toString()).toBe('')
+})

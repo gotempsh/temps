@@ -1,8 +1,15 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react'
 import { ChevronLeft, ChevronRight, ListFilter, Search, X } from 'lucide-react'
+import { useLocation, useNavigationType } from 'react-router'
 import {
   Button,
   Input,
@@ -143,6 +150,14 @@ export function FilterBar<Fields extends readonly FilterField[]>({
   const pendingEdit = usePendingEditSlot()
   const finishEdit = pendingEdit.flush
   const dropEdit = pendingEdit.cancel
+  // Back and Forward abandon a typed value: the page shows the entry being
+  // restored. A layout effect, so the value is dropped before the editor the
+  // restored URL no longer has unmounts and would apply it.
+  const { key: locationKey } = useLocation()
+  const navigationType = useNavigationType()
+  useLayoutEffect(() => {
+    if (navigationType === 'POP') dropEdit()
+  }, [locationKey, navigationType, dropEdit])
 
   const openEditor = (id: string) => onOpenField?.(id as Fields[number]['id'])
   const set = (id: string, value: AnyFilterValue | undefined) =>
