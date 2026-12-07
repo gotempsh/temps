@@ -515,7 +515,7 @@ async fn a_stopping_cluster_is_seen_under_the_lifecycle_row_lock() {
     };
     let ran = std::sync::atomic::AtomicBool::new(false);
     let result = manager
-        .with_running_cluster_held(7, None, not_eligible, || async {
+        .with_running_cluster_held(7, None, not_eligible, |_| async {
             ran.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         })
@@ -542,7 +542,7 @@ async fn a_stalled_monitor_releases_the_row_lock_within_the_bound() {
     };
     let started = tokio::time::Instant::now();
     let result: Result<(), _> = manager
-        .with_running_cluster_held(7, None, not_eligible, std::future::pending)
+        .with_running_cluster_held(7, None, not_eligible, |_| std::future::pending())
         .await;
     assert!(
         matches!(
@@ -568,7 +568,7 @@ async fn a_request_made_in_time_commits_and_releases_the_lock() {
         return;
     };
     let value = manager
-        .with_running_cluster_held(7, None, not_eligible, || async { Ok(42) })
+        .with_running_cluster_held(7, None, not_eligible, |_| async { Ok(42) })
         .await
         .expect("held and run");
     assert_eq!(value, 42);
@@ -879,7 +879,7 @@ async fn the_standby_is_checked_under_the_lock_on_a_one_connection_pool() {
 
     let held = tokio::time::timeout(
         Duration::from_secs(20),
-        manager.with_running_cluster_held(service.id, Some(standby.id), not_eligible, || async {
+        manager.with_running_cluster_held(service.id, Some(standby.id), not_eligible, |_| async {
             Ok(())
         }),
     )
@@ -893,7 +893,7 @@ async fn the_standby_is_checked_under_the_lock_on_a_one_connection_pool() {
     let ran = std::sync::atomic::AtomicBool::new(false);
     let held = tokio::time::timeout(
         Duration::from_secs(20),
-        manager.with_running_cluster_held(service.id, Some(standby.id), not_eligible, || async {
+        manager.with_running_cluster_held(service.id, Some(standby.id), not_eligible, |_| async {
             ran.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }),
@@ -906,6 +906,58 @@ async fn the_standby_is_checked_under_the_lock_on_a_one_connection_pool() {
         "{held:?}"
     );
     assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+
+    // CodeRabbit on #2326: the step ranks the standbys on their rows as
+    // read under the lock, not as they were when the failover was decided.
+    let mut running: service_members::ActiveModel = standby.clone().into();
+    running.status = Set("running".to_string());
+    running.update(db.as_ref()).await.expect("mark running");
+    let other = service_members::ActiveModel {
+        service_id: Set(service.id),
+        role: Set("replica".to_string()),
+        container_name: Set("app-ha-3".to_string()),
+        status: Set("running".to_string()),
+        ordinal: Set(3),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .expect("second standby");
+    let decided_on = service_members::Entity::find()
+        .filter(service_members::Column::ServiceId.eq(service.id))
+        .all(db.as_ref())
+        .await
+        .expect("members before the lock");
+    assert!(temps_allows_promoting(&decided_on)("app-ha-3").is_ok());
+    let mut removing: service_members::ActiveModel = other.into();
+    removing.status = Set(crate::services::MEMBER_REMOVING_STATUS.to_string());
+    removing.update(db.as_ref()).await.expect("mark removing");
+    let held = tokio::time::timeout(
+        Duration::from_secs(20),
+        manager.with_running_cluster_held(
+            service.id,
+            Some(standby.id),
+            not_eligible,
+            |locked| async move {
+                Ok((
+                    temps_allows_promoting(&locked)("app-ha-2"),
+                    temps_allows_promoting(&locked)("app-ha-3"),
+                ))
+            },
+        ),
+    )
+    .await
+    .expect("the lock's own reads never wait for the pool");
+    let (chosen, other) = held.expect("the lock is held");
+    assert_eq!(chosen, Ok(()));
+    assert!(
+        other
+            .as_ref()
+            .is_err_and(|reason| reason.contains("'removing'")),
+        "{other:?}"
+    );
 }
 
 /// CodeRabbit on #2323: a request that sends nothing (the row lock timed
@@ -978,7 +1030,8 @@ fn a_promotion_is_sent_only_in_its_own_due_episode() {
 
     // The episode ended and a new one began while the request waited.
     episodes.clear(7);
-    assert!(!episodes.should_ask(7, &fail_over(), &formation(), start));
+    let restart = Instant::now();
+    assert!(!episodes.should_ask(7, &fail_over(), &formation(), restart));
     let refused = send_only_while_due(
         &episodes,
         7,
@@ -997,7 +1050,7 @@ fn a_promotion_is_sent_only_in_its_own_due_episode() {
             7,
             &fail_over(),
             &formation(),
-            start + Duration::from_secs(60),
+            restart + Duration::from_secs(60),
         )
         .expect("due");
     let writable = health_report(vec![
@@ -1067,7 +1120,7 @@ async fn a_failed_commit_after_the_step_succeeded_keeps_its_result() {
         .expect("a pid");
     let other = database.connection_arc();
     let held = manager
-        .with_running_cluster_held(service.id, None, not_eligible, || async {
+        .with_running_cluster_held(service.id, None, not_eligible, |_| async {
             other
                 .execute_unprepared(&format!("SELECT pg_terminate_backend({pid})"))
                 .await
@@ -1165,4 +1218,156 @@ fn the_next_eligible_standby_is_chosen_when_the_preferred_is_not_running() {
         panic!("nothing to promote");
     };
     assert!(reason.contains("can be promoted: not running"), "{reason}");
+}
+
+/// CodeRabbit on #2323: the console's verdict applies the automatic
+/// request's rule from Temps' records, so it never names a standby Temps
+/// would refuse, such as one being removed while the monitor still
+/// reports it a healthy standby.
+#[test]
+fn the_console_never_names_a_standby_temps_would_refuse() {
+    let mut report = two_standby_report(100, 0x0300_0000);
+    let recorded = |name: &str, ordinal: i32, status: &str| RecordedDataMember {
+        container_name: name.to_string(),
+        ordinal,
+        status: status.to_string(),
+    };
+    report.data_members = vec![
+        recorded("app-ha-1", 1, "running"),
+        recorded("app-ha-2", 2, crate::services::MEMBER_REMOVING_STATUS),
+        recorded("app-ha-3", 3, "running"),
+    ];
+    assert_eq!(
+        unwritable_primary_verdict(&report),
+        UnwritablePrimaryVerdict::FailOver {
+            primary: "app-ha-1".to_string(),
+            standby: "app-ha-3".to_string(),
+        }
+    );
+    report.data_members[2].status = "stopped".to_string();
+    let UnwritablePrimaryVerdict::Hold { reason, .. } = unwritable_primary_verdict(&report) else {
+        panic!("no standby Temps may promote");
+    };
+    assert!(
+        reason.contains("'removing'") && reason.contains("'stopped'"),
+        "{reason}"
+    );
+}
+
+/// CodeRabbit on #2323: a formation change seen by a check that stops
+/// before deciding (its roster read failed) still restarts the bound, so
+/// a formation that changes and comes back waits a full 60s.
+#[test]
+fn a_formation_change_is_recorded_before_anything_can_fail() {
+    let episodes = UnwritablePrimaryEpisodes::default();
+    let start = Instant::now();
+    let at = |secs| start + Duration::from_secs(secs);
+    assert!(!episodes.should_ask(7, &fail_over(), &formation(), start));
+    let mut moving = stuck_primary_report();
+    moving.members[1].goal_state = "catchingup".to_string();
+    // At 55s the check sees a member change state, then stops.
+    episodes.observe(7, "app-ha-1", &FormationState::of(&moving), at(55));
+    // At 65s the formation is back, a change again: the bound runs from
+    // 65s, not from the start.
+    assert!(!episodes.should_ask(7, &fail_over(), &formation(), at(65)));
+    assert!(!episodes.should_ask(7, &fail_over(), &formation(), at(124)));
+    assert!(episodes.should_ask(7, &fail_over(), &formation(), at(125)));
+}
+
+/// CodeRabbit on #2323: the primary and one quorum standby report the
+/// same position while another quorum standby reports none. That one may
+/// hold a commit only it acknowledged, so no standby can be shown to be
+/// the most advanced: hold, and name the standby, whatever its health.
+#[test]
+fn a_quorum_standby_with_no_position_holds_the_failover() {
+    let mut report = two_standby_report(100, 0x0300_0000);
+    report.members[2].reported_lsn = None;
+    let verdict = unwritable_primary_verdict(&report);
+    assert!(
+        matches!(&verdict, UnwritablePrimaryVerdict::Hold { reason, .. }
+            if reason.contains("no WAL position for quorum standby app-ha-3")),
+        "{verdict:?}"
+    );
+
+    // An unhealthy quorum standby can still have acknowledged a commit.
+    report.members[2].health = 0;
+    assert!(matches!(
+        unwritable_primary_verdict(&report),
+        UnwritablePrimaryVerdict::Hold { .. }
+    ));
+
+    // A standby outside the quorum acknowledges nothing: its position does
+    // not matter.
+    report.members[2].replication_quorum = false;
+    assert_eq!(unwritable_primary_verdict(&report), fail_over());
+}
+
+/// CodeRabbit on #2323: a check that read the cluster before the current
+/// episode began (it stalled while a later check saw the formation change)
+/// never starts an episode back in time, so the bound still runs from the
+/// latest change.
+#[test]
+fn a_stale_check_never_moves_an_episode_back_in_time() {
+    let episodes = UnwritablePrimaryEpisodes::default();
+    let start = Instant::now();
+    let at = |secs| start + Duration::from_secs(secs);
+    assert!(!episodes.should_ask(7, &fail_over(), &formation(), start));
+    let mut moving = stuck_primary_report();
+    moving.members[1].goal_state = "catchingup".to_string();
+    let moving = FormationState::of(&moving);
+    // At 70s a check sees a member change state.
+    episodes.observe(7, "app-ha-1", &moving, at(70));
+    // A check that read the cluster at 50s finishes only now: it neither
+    // asks nor replaces the episode begun at 70s.
+    episodes.observe(7, "app-ha-1", &formation(), at(50));
+    assert!(!episodes.should_ask(7, &fail_over(), &formation(), at(50)));
+    assert_eq!(
+        episodes.unwritable_for(7, at(75)),
+        Some(Duration::from_secs(5))
+    );
+    // The formation comes back at 111s: a change, whose bound runs from
+    // there.
+    assert!(!episodes.should_ask(7, &fail_over(), &formation(), at(111)));
+    assert!(!episodes.should_ask(7, &fail_over(), &formation(), at(170)));
+    assert!(episodes.should_ask(7, &fail_over(), &formation(), at(171)));
+}
+
+/// CodeRabbit on #2326: a check that read the primary unwritable, then
+/// waited on the member query while a later check found it writing again,
+/// starts nothing when it resumes. A relapse waits the full 60s from when
+/// it is seen, not from the stale read.
+#[test]
+fn a_check_older_than_a_recovery_starts_no_episode() {
+    let episodes = UnwritablePrimaryEpisodes::default();
+    let start = Instant::now()
+        .checked_sub(Duration::from_secs(120))
+        .expect("a monotonic clock running for two minutes");
+    assert!(!episodes.should_ask(7, &fail_over(), &formation(), start));
+    // A check reads the primary unwritable at 10s, records it, and waits.
+    let stale = start + Duration::from_secs(10);
+    episodes.observe(7, "app-ha-1", &formation(), stale);
+    // A later check finds the primary writing again.
+    episodes.clear(7);
+    // The waiting check resumes: it neither asks nor starts an episode.
+    assert_eq!(
+        episodes.ask_in_episode(7, &fail_over(), &formation(), stale),
+        None
+    );
+    episodes.observe(7, "app-ha-1", &formation(), stale);
+    assert_eq!(episodes.unwritable_for(7, Instant::now()), None);
+    // The primary fails again: the bound runs from then.
+    let relapse = Instant::now();
+    assert!(!episodes.should_ask(7, &fail_over(), &formation(), relapse));
+    assert!(!episodes.should_ask(
+        7,
+        &fail_over(),
+        &formation(),
+        relapse + Duration::from_secs(59)
+    ));
+    assert!(episodes.should_ask(
+        7,
+        &fail_over(),
+        &formation(),
+        relapse + Duration::from_secs(60)
+    ));
 }

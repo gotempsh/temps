@@ -412,6 +412,42 @@ pub struct ClusterHealthReport {
     /// sentence; not part of the response.
     #[serde(skip)]
     pub down_members: Vec<DownDataMember>,
+    /// Every data member Temps records for this cluster, with its recorded
+    /// status: who Temps may promote ([`RecordedDataMember::allows_promotion`]).
+    /// Empty when the report was not built from Temps' records. Not part of
+    /// the response.
+    #[serde(skip)]
+    pub data_members: Vec<RecordedDataMember>,
+}
+
+/// A data member as Temps records it, for deciding whether it may be
+/// promoted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedDataMember {
+    pub container_name: String,
+    pub ordinal: i32,
+    pub status: String,
+}
+
+impl RecordedDataMember {
+    /// Whether the monitor row named `nodename` is this member's: under its
+    /// container name, or `node-<ordinal>` for older clusters.
+    pub fn is_listed_as(&self, nodename: &str) -> bool {
+        self.container_name == nodename || format!("node-{}", self.ordinal) == nodename
+    }
+
+    /// Temps promotes only a standby it records as `running`: one being
+    /// removed, failed, stopped or in any other lifecycle state is not,
+    /// even while the monitor still reports it a healthy standby.
+    pub fn allows_promotion(&self) -> Result<(), String> {
+        if self.status != "running" {
+            return Err(format!(
+                "standby member {} is '{}', not running",
+                self.container_name, self.status
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// A data member of a cluster that is not running.
@@ -477,6 +513,7 @@ impl ClusterHealthReport {
         Self {
             configured_standbys: 0,
             down_members: Vec::new(),
+            data_members: Vec::new(),
             checked_at: chrono::Utc::now(),
             monitor_response_ms,
             members: vec![],
