@@ -3,7 +3,7 @@ SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 SPDX-License-Identifier: MIT OR Apache-2.0
 -->
 
-# ADR-127: Engine-neutral HA role endpoints
+# ADR-128: Engine-neutral HA role endpoints
 
 **Status:** Proposed
 **Date:** 2026-12-07
@@ -13,8 +13,8 @@ reconciler becomes one implementation of an engine-neutral reporter; the
 "same machinery for Redis Sentinel and Mongo ReplicaSet" consequence gets the
 interface it was missing)
 
-Related: [ADR-126](./126-one-address-resolver-for-managed-services.md) (the resolver hands out
-role endpoints), [ADR-128](./128-ha-connection-modes-and-direct-member-access.md) (which engines
+Related: [ADR-127](./127-one-address-resolver-for-managed-services.md) (the resolver hands out
+role endpoints), [ADR-129](./129-ha-connection-modes-and-direct-member-access.md) (which engines
 use them, fencing), [ADR-055](./055-workload-plane-and-runtime-drivers.md) §9 (network policy closes
 the control plane's endpoints).
 
@@ -66,7 +66,7 @@ HA layer above it is not:
 6. **Two primaries resolve to one.** When the monitor shows two primaries
    (mid-failover), `writable_primary` and the DNS drafts both pick the lowest
    node id (`drafts_pick_lowest_nodeid_when_two_primaries_visible`). After
-   F-ha-21 (ADR-128) that is the wrong default: either one may be the member
+   F-ha-21 (ADR-129) that is the wrong default: either one may be the member
    that is demoting.
 
 ## Decision
@@ -78,7 +78,7 @@ HA layer above it is not:
 pub trait RoleReporter: Send + Sync {
     /// The roles this engine's clusters have.
     fn roles(&self) -> &'static [Role];                // Primary, Replica
-    /// How apps connect to each role (ADR-128).
+    /// How apps connect to each role (ADR-129).
     fn connection_mode(&self, config: &ServiceConfig) -> ConnectionMode;
     /// One observation, from the engine's own authority. Reads only.
     async fn observe(&self, cluster: &ClusterTopology) -> Result<RoleSnapshot, RoleObservationError>;
@@ -97,7 +97,7 @@ pub struct ObservedMember {
     pub role: ObservedRole,             // Primary | Replica | Promoting | Demoting | Unknown
     pub healthy: bool,
     pub accepts_writes: Option<bool>,   // None: the authority does not say
-    pub fenced: bool,                   // ADR-128's fence is on this member
+    pub fenced: bool,                   // ADR-129's fence is on this member
     pub lag_bytes: Option<u64>,
     pub reported_at: Option<DateTime<Utc>>,
 }
@@ -105,13 +105,13 @@ pub struct ObservedMember {
 
 The trait lives in `temps-providers-core`, beside `ExternalService`. An engine
 implements it to become a cluster engine; `supports_cluster()` becomes "has a
-`RoleReporter`" and ADR-128 adds the conditions it must pass first.
+`RoleReporter`" and ADR-129 adds the conditions it must pass first.
 
 The first implementation, `PgAutoFailoverRoles`, is the monitor query, the
 `MonitorNode` mapping and `sync_member_roles` moved out of
 `postgres_role_reconciler.rs` unchanged. A reporter **reads and never
 decides**, as ADR-011 §7 required of the monitor: promotion stays the engine's
-(or the switchover driver's, ADR-128).
+(or the switchover driver's, ADR-129).
 
 ### D2. One engine-neutral reconciler derives targets
 
@@ -155,7 +155,7 @@ outage leaves the last state serving, as ADR-011 §7 requires.
   );
   ```
 
-  Written when an engine with a proxy-mode role (ADR-128) creates a cluster,
+  Written when an engine with a proxy-mode role (ADR-129) creates a cluster,
   removed with the service, audit-logged with the service's create/delete.
 - **Target (soft, in memory):** which member the endpoint forwards to. It is
   only ever set from a fresh observation, exactly as today. Persisting it would
@@ -252,7 +252,7 @@ stays in-process, and the console says that a restart closes connections.
 - **Add `RedisSentinelReconciler`, `MongoReplicaSetReconciler` beside the Postgres
   one.** Three copies of the derivation (what counts as the primary, what to do
   with two, when to withdraw) would drift the way the address rules did
-  (ADR-126).
+  (ADR-127).
 - **Persist targets too.** A restarted control plane would serve a target from
   before its restart that nothing has confirmed; workers already keep their
   last target while the control plane catches up (`pending`).
@@ -267,7 +267,7 @@ stays in-process, and the console says that a restart closes connections.
 - **Give role endpoints a time-to-live, so a node that stops hearing from the
   control plane drops its targets.** A control-plane outage would become a
   database outage on every node. Safety against a stale target comes from the
-  engine's own demotion and ADR-128's fence instead.
+  engine's own demotion and ADR-129's fence instead.
 
 ## Consequences
 
@@ -308,6 +308,6 @@ stays in-process, and the console says that a restart closes connections.
    nothing.
 6. **Forwarder unit.** Move the forwarder out of the agent behind the control
    socket; keep the in-process path where no service manager exists.
-7. **A second engine** (ADR-128's Redis Sentinel in proxy mode) proves the
+7. **A second engine** (ADR-129's Redis Sentinel in proxy mode) proves the
    boundary: its PR must not change a file under `crates/temps-network` or
    `crates/temps-node-agent`.

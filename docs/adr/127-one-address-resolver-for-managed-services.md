@@ -3,7 +3,7 @@ SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 SPDX-License-Identifier: MIT OR Apache-2.0
 -->
 
-# ADR-126: One address resolver for managed services
+# ADR-127: One address resolver for managed services
 
 **Status:** Proposed
 **Date:** 2026-12-07
@@ -17,8 +17,8 @@ Related: [ADR-011](./011-internal-dns-ha-databases.md) (the `*.temps.local` name
 [ADR-059](./059-configurable-overlay-network-name.md) and
 [ADR-062](./062-one-host-several-clusters-overlays.md) (the overlay is not always `temps0`),
 [ADR-115](./115-the-control-plane-serves-private-addresses.md) (the control plane is node `0`),
-[ADR-127](./127-engine-neutral-ha-role-endpoints.md) (role endpoints),
-[ADR-128](./128-ha-connection-modes-and-direct-member-access.md) (connection modes, who may reach a member).
+[ADR-128](./128-engine-neutral-ha-role-endpoints.md) (role endpoints),
+[ADR-129](./129-ha-connection-modes-and-direct-member-access.md) (connection modes, who may reach a member).
 
 ## Context
 
@@ -91,7 +91,7 @@ resolver.resolve(ReachRequest {
 `resolve_many` takes the same request for several services and answers them
 with one read (D5). `role` and `purpose` matter only for clusters; for a
 standalone service every role is the service itself. Which purposes may ask for
-`Member(_)` is decided in ADR-128; the resolver enforces it.
+`Member(_)` is decided in ADR-129; the resolver enforces it.
 
 The decision itself is a pure function, `reach::decide(&ReachFacts,
 &ReachRequest) -> Reach`, in `temps-providers-core` (every engine crate and
@@ -146,8 +146,8 @@ applies wins:
 | 3 | `NodeHost { n }`, `S = n` | `127.0.0.1:<published port>` | `Loopback` |
 | 4 | `NodeHost { n }`, `S` another worker | `<data address of S>:<published port>` | `NodeDataAddress` |
 | 5 | `NodeHost { n }`, `S = 0` | the address the member is published on beyond loopback, if any; otherwise unreachable (`NotPublishedBeyondLoopback`) | `NodeDataAddress` |
-| 6 | `Container`, proxy-mode role (ADR-128) | `temps-node.internal:<role endpoint port>` when the caller's node serves that endpoint; otherwise unreachable (`EndpointNotServed { node_id }`) | `NodeEndpoint` |
-| 7 | `Container`, client-discovery role (ADR-128) | the seeds: member names `<svc>-<n>.<svc>.temps.local:<internal port>` | `OverlayName` |
+| 6 | `Container`, proxy-mode role (ADR-129) | `temps-node.internal:<role endpoint port>` when the caller's node serves that endpoint; otherwise unreachable (`EndpointNotServed { node_id }`) | `NodeEndpoint` |
+| 7 | `Container`, client-discovery role (ADR-129) | the seeds: member names `<svc>-<n>.<svc>.temps.local:<internal port>` | `OverlayName` |
 | 8 | `Container`, any node, the service's record is published and cluster DNS is on | `<svc>.temps.local` (or `<role>.<svc>.temps.local`) `:<internal port>`, plus `OverlayAttachment` if not attached | `OverlayName` |
 | 9 | `Container`, `S` = caller's node, no record (single-node installs) | `<container name>:<internal port>` on the shared app network | `ContainerName` |
 | 10 | anything else | unreachable, with the reason and the fix | - |
@@ -166,7 +166,7 @@ a security boundary that stays (`s3_reach.rs`).
 Every name and port comes from the existing sources of truth: `service_dns`
 for names, `overlay_name::current()` for the overlay (ADR-059/062), the
 published records in `service_endpoints`, `nodes.data_address`, and the role
-endpoint allocations of ADR-127. The resolver invents no address.
+endpoint allocations of ADR-128. The resolver invents no address.
 
 ### D4. The returned shape
 
@@ -174,7 +174,7 @@ endpoint allocations of ADR-127. The resolver invents no address.
 pub enum Reach {
     /// One address to connect to.
     Address(ServiceAddress),
-    /// Seeds for a driver that discovers the topology itself (ADR-128).
+    /// Seeds for a driver that discovers the topology itself (ADR-129).
     Seeds { seeds: Vec<ServiceAddress>, discovery: DiscoveryHint },
     /// No address works from there.
     Unreachable(Unreachable),
@@ -240,7 +240,7 @@ strings.
 - **One read per request.** `resolve_many` reads the facts for all requested
   services in one query: `external_services` joined with `nodes`,
   `service_members` and the `service_endpoints` rows owned by those services
-  and members; `network_config` once; role endpoint state from ADR-127's
+  and members; `network_config` once; role endpoint state from ADR-128's
   in-memory table. No per-service or per-member query (no N+1).
 - **No cache.** Facts change on failover, and a cached answer is how a stale
   address survives. Memory is O(services in the request), freed when it
@@ -315,7 +315,7 @@ Each step ships alone and leaves every caller working.
       `resolve` with `Purpose::Backup`; the cluster-topology store gets an
       answer instead of `Configured`);
    2. restores (`OverlayRestoreNetwork` satisfies `OverlayAttachment`);
-   3. the data browser (`Purpose::Interactive`, ADR-128);
+   3. the data browser (`Purpose::Interactive`, ADR-129);
    4. HTTP crons (drops `DeploymentMode::get_effective_host_port`);
    5. apps: variables are rendered from `resolve_many` through
       `EngineAddressing::render`. The string rewrite remains only for

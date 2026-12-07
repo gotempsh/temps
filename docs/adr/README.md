@@ -32,7 +32,7 @@ the number of the ADR they belong to; they do not take a number of their own.
 | [008](./008-pty-agent.md) | In-Sandbox PTY Agent Replaces `docker exec` + `dtach` | Proposed |  |
 | [009](./009-sandbox-api-versioning.md) | Sandbox API Versioning Policy | Accepted |  |
 | [010](./010-provider-boundary-traits.md) | Provider Boundary Traits | Accepted |  |
-| [011](./011-internal-dns-ha-databases.md) | Internal DNS for HA Database Resolution | Accepted | superseded in part by [128](./128-ha-connection-modes-and-direct-member-access.md); amended by [097](./097-internal-dns-canary-corrections.md); amended by [127](./127-engine-neutral-ha-role-endpoints.md) |
+| [011](./011-internal-dns-ha-databases.md) | Internal DNS for HA Database Resolution | Accepted | superseded in part by [129](./129-ha-connection-modes-and-direct-member-access.md); amended by [097](./097-internal-dns-canary-corrections.md); amended by [128](./128-engine-neutral-ha-role-endpoints.md) |
 | [012](./012-clickhouse-analytics-backend.md) | ClickHouse as an external analytics backend | Accepted |  |
 | [013](./013-sandbox-egress-credential-proxy.md) | Sandbox Egress Credential Proxy | Proposed |  |
 | [014](./014-unified-backup-architecture.md) | Unified Backup Execution Architecture | Proposed |  |
@@ -93,7 +93,7 @@ the number of the ADR they belong to; they do not take a number of their own.
 | [072](./072-multi-node-log-aggregation.md) | Multi-node container log aggregation and shipping | Accepted | superseded in part by [078](./078-global-logs-indexed-store.md) |
 | [073](./073-api-as-llm-tools.md) | REST API as read-only LLM tools (generic invocation, permission-gated) | Proposed |  |
 | [074](./074-sandbox-snapshots.md) | Sandbox Snapshots | Accepted |  |
-| [075](./075-runtime-context-capabilities-and-service-resolution.md) | Runtime Context, Capabilities, and Service Resolution | Accepted | amended by [126](./126-one-address-resolver-for-managed-services.md) |
+| [075](./075-runtime-context-capabilities-and-service-resolution.md) | Runtime Context, Capabilities, and Service Resolution | Accepted | amended by [127](./127-one-address-resolver-for-managed-services.md) |
 | [076](./076-analytics-ingest-keys.md) | Key-Based Analytics Ingest for Apps Not Deployed by Temps | Proposed |  |
 | [077](./077-discovered-route-tls-certificate-handling.md) | TLS certificate handling for Traefik-discovered routes | Proposed |  |
 | [078](./078-global-logs-indexed-store.md) | Global Logs — an indexed log store, not a chunk scan | Proposed | supersedes in part [072](./072-multi-node-log-aggregation.md); superseded in part by [046](./046-global-logs-object-store.md) |
@@ -144,9 +144,9 @@ the number of the ADR they belong to; they do not take a number of their own.
 | [123](./123-mac-worker-edge-runs-in-the-vm.md) | A Mac worker's edge runs in the Docker app's VM | Proposed | amends [090](./090-macos-workers.md) |
 | [124](./124-worker-labels-need-approval.md) | A worker asks for labels, an operator approves them | Accepted | amends [091](./091-change-worker-labels-after-join.md) |
 | [125](./125-plugins-read-any-api-data-by-permission-and-project.md) | Plugins read any API data, by permission and by project | Proposed | amends [120](./120-plugin-tiers-permissions-builds-and-controls.md) |
-| [126](./126-one-address-resolver-for-managed-services.md) | One address resolver for managed services | Proposed | amends [075](./075-runtime-context-capabilities-and-service-resolution.md) |
-| [127](./127-engine-neutral-ha-role-endpoints.md) | Engine-neutral HA role endpoints | Proposed | amends [011](./011-internal-dns-ha-databases.md) |
-| [128](./128-ha-connection-modes-and-direct-member-access.md) | HA connection modes, and who may reach a member directly | Proposed | supersedes in part [011](./011-internal-dns-ha-databases.md) |
+| [127](./127-one-address-resolver-for-managed-services.md) | One address resolver for managed services | Proposed | amends [075](./075-runtime-context-capabilities-and-service-resolution.md) |
+| [128](./128-engine-neutral-ha-role-endpoints.md) | Engine-neutral HA role endpoints | Proposed | amends [011](./011-internal-dns-ha-databases.md) |
+| [129](./129-ha-connection-modes-and-direct-member-access.md) | HA connection modes, and who may reach a member directly | Proposed | supersedes in part [011](./011-internal-dns-ha-databases.md) |
 
 ## Supporting documents
 

@@ -3,7 +3,7 @@ SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 SPDX-License-Identifier: MIT OR Apache-2.0
 -->
 
-# ADR-128: HA connection modes, and who may reach a member directly
+# ADR-129: HA connection modes, and who may reach a member directly
 
 **Status:** Proposed
 **Date:** 2026-12-07
@@ -12,8 +12,8 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 line" with `<svc>.temps.local?target_session_attrs=read-write`; apps instead
 get what their engine's connection mode gives them)
 
-Related: [ADR-126](./126-one-address-resolver-for-managed-services.md) (the resolver enforces the
-member-access rule), [ADR-127](./127-engine-neutral-ha-role-endpoints.md) (role reporters and
+Related: [ADR-127](./127-one-address-resolver-for-managed-services.md) (the resolver enforces the
+member-access rule), [ADR-128](./128-engine-neutral-ha-role-endpoints.md) (role reporters and
 endpoints).
 
 ## Context
@@ -96,7 +96,7 @@ demoting, except where #2326 added it.
 
 ### D1. Three connection modes; an engine declares one per role
 
-`RoleReporter::connection_mode(config)` (ADR-127) returns, per role:
+`RoleReporter::connection_mode(config)` (ADR-128) returns, per role:
 
 | Mode | Apps get | Who moves the traffic | Engines |
 |---|---|---|---|
@@ -113,7 +113,7 @@ apps, audit-logged; never an environment variable.
 **`Proxy`:**
 - a `RoleReporter` that reports writability (`accepts_writes`) for the primary;
 - a role endpoint allocation per proxied role and the endpoint served on every
-  node that runs a linked app (ADR-127);
+  node that runs a linked app (ADR-128);
 - a write fence (D4), because moving the endpoint's target does not by itself
   stop a demoting member from taking writes on connections opened elsewhere;
 - the endpoint closes connections to a previous target when the target changes
@@ -134,10 +134,10 @@ apps, audit-logged; never an environment variable.
 
 **`AnyMember`:**
 - members advertise tier-2 names to each other, as for discovery;
-- the VIP holds only healthy members (ADR-127's reconciler, with the engine's
+- the VIP holds only healthy members (ADR-128's reconciler, with the engine's
   reporter returning no roles).
 
-The engine declares its mode; the resolver (ADR-126 rows 6–8) turns it into
+The engine declares its mode; the resolver (ADR-127 rows 6–8) turns it into
 the answer. No engine builds its own app URL from member addresses.
 
 ### D3. Apps never write to a member they were given by address
@@ -196,7 +196,7 @@ pub trait WriteFence: Send + Sync {
   without a fence record on the old primary is refused (as #2326's switchover
   does).
 - **What the reporter sees:** a fenced member is `fenced: true` in its
-  `RoleSnapshot` (ADR-127) and is never a primary target.
+  `RoleSnapshot` (ADR-128) and is never a primary target.
 
 ### D5. Internal callers that may reach a member directly
 
@@ -218,7 +218,7 @@ and purpose in the error, which is how a new caller finds this table.
 
 ### D6. A cluster engine must pass the lost-write test
 
-`supports_cluster()` (ADR-127: "has a `RoleReporter`") is `true` for an engine
+`supports_cluster()` (ADR-128: "has a `RoleReporter`") is `true` for an engine
 only when its Docker conformance suite passes:
 
 - a writer opens a **new connection per write** through exactly what an app
@@ -233,7 +233,7 @@ only when its Docker conformance suite passes:
 
 ### D7. Load and memory
 
-- Nothing here is on a request path. Proxy mode adds no hop beyond ADR-127's
+- Nothing here is on a request path. Proxy mode adds no hop beyond ADR-128's
   forwarder; discovery and any-member modes add none at all (the driver talks
   to members directly over the overlay).
 - The fence runs only during switchovers and when the reporter sees a stuck
@@ -261,7 +261,7 @@ only when its Docker conformance suite passes:
   MongoDB `rs.initiate` and Garage's `rpc_public_addr` are what that produces:
   correct on one host, wrong on two.
 - **A time-to-live on role endpoint targets, so nodes fail closed when cut off
-  from the control plane.** Rejected in ADR-127: it turns a control-plane outage
+  from the control plane.** Rejected in ADR-128: it turns a control-plane outage
   into a database outage. In a partition the last guarantee is the engine's own
   (synchronous replication, self-demotion) plus the fence.
 
@@ -296,7 +296,7 @@ only when its Docker conformance suite passes:
    into per-node eligibility with a visible reason. New deployments get the
    endpoint-only variables. The console lists deployments still holding member
    addresses, with "Redeploy to follow switchovers safely".
-5. **Purposes in the resolver** (ADR-126 step 3): every direct caller declares
+5. **Purposes in the resolver** (ADR-127 step 3): every direct caller declares
    one; `Purpose::App` with a member is refused. The data browser moves to
    `Interactive`.
 6. **MongoDB advertises its member name** in `rs.initiate` (single-member sets
@@ -304,5 +304,5 @@ only when its Docker conformance suite passes:
    the app runs. Then a multi-member replica set, in `ClientDiscovery`, behind
    D6.
 7. **Redis Sentinel**, `Proxy` by default and `ClientDiscovery` per service,
-   behind D6; it is also the engine that proves ADR-127's boundary.
+   behind D6; it is also the engine that proves ADR-128's boundary.
 8. **Garage** across nodes in `AnyMember`, advertising member names, behind D6.
