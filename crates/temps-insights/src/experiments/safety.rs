@@ -514,7 +514,10 @@ impl SafetyChecker {
     ) -> Result<(), InsightsError> {
         let (project_id, experiment_id) = (model.project_id, model.id);
         let thresholds = self.service.thresholds(project_id).await?;
-        let exposed = self.service.exposed_by_variant(project_id, model).await?;
+        let exposed = self
+            .service
+            .exposed_by_variant(project_id, model, now)
+            .await?;
         let (checks, _) = self
             .service
             .safety(project_id, model, &exposed, &thresholds, now)

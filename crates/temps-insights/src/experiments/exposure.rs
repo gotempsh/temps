@@ -204,7 +204,9 @@ impl FlagExposureSink for ExposureRecorder {
 }
 
 /// Insert a batch, keeping each visitor's earliest exposure. Rows for an
-/// experiment no longer running or a visitor since deleted are skipped.
+/// experiment no longer running, a visitor since deleted, or a time at or
+/// after the experiment's planned end (which the safety checker may reach a
+/// few minutes late) are skipped.
 /// Exposures land only for experiments that are running, and each locks
 /// its experiment row (`FOR SHARE`) while it inserts: a start that fails and
 /// returns its experiment to a draft either waits for this insert and then
@@ -227,6 +229,7 @@ pub async fn write_batch(db: &DatabaseConnection, batch: &[ExposureRow]) -> Resu
                  FROM unnest({ids}::int[], {visitors}::int[], {variants}::text[], {at}::timestamptz[]) \
                       AS u(experiment_id, visitor_id, variant, exposed_at) \
                  JOIN experiments x ON x.id = u.experiment_id AND x.status = 'running' \
+                      AND (x.ends_at IS NULL OR u.exposed_at < x.ends_at) \
                  JOIN visitor v ON v.id = u.visitor_id AND v.project_id = x.project_id \
                  ORDER BY u.exposed_at \
                  FOR SHARE OF x \

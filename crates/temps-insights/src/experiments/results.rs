@@ -332,17 +332,22 @@ impl ExperimentService {
             .unwrap_or_default())
     }
 
-    /// Exposed visitors per variant, every variant listed.
+    /// Exposed visitors per variant, every variant listed: those exposed
+    /// before the end of the window the results read, the same cut the
+    /// conversions take.
     pub async fn exposed_by_variant(
         &self,
         project_id: i32,
         model: &experiments::Model,
+        now: DateTime<Utc>,
     ) -> Result<HashMap<String, i64>, InsightsError> {
+        let (_, end) = Self::window(model, now);
         let mut b = Binds::default();
         let sql = format!(
             "SELECT variant, COUNT(*) AS count FROM experiment_exposures \
-             WHERE experiment_id = {} GROUP BY variant",
-            b.push(model.id)
+             WHERE experiment_id = {} AND exposed_at < {} GROUP BY variant",
+            b.push(model.id),
+            b.push(end)
         );
         let rows = VariantCount::find_by_statement(statement(sql, b))
             .all(self.db.as_ref())
@@ -633,7 +638,7 @@ impl ExperimentService {
             response.findings = findings(&response);
             return Ok(response);
         };
-        let exposed = self.exposed_by_variant(project_id, &model).await?;
+        let exposed = self.exposed_by_variant(project_id, &model, now).await?;
         response.exposed_total = exposed.values().sum();
 
         let all_goals =
