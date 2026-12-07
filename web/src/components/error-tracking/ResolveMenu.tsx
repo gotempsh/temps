@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { useState } from 'react'
+import { Link } from 'react-router'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useForm } from 'react-hook-form'
 import { Field } from '@temps-sdk/ds'
@@ -47,6 +48,12 @@ interface ResolveMenuProps {
   compactLabel?: boolean
   /** The group's short ID: offers copying a "Fixes SHOP-12" line. */
   shortId?: string | null
+  /**
+   * Where a repository is connected, when none is: pushed commits cannot
+   * resolve the issue then, so the menu says so and links there instead of
+   * offering the line.
+   */
+  repositorySetupHref?: string | null
 }
 
 function MenuOption({
@@ -148,6 +155,7 @@ export function ResolveMenu({
   disabled,
   compactLabel,
   shortId,
+  repositorySetupHref,
 }: ResolveMenuProps) {
   const [releaseOpen, setReleaseOpen] = useState(false)
   return (
@@ -201,7 +209,21 @@ export function ResolveMenu({
             detail="Name the version or commit that has the fix"
             onSelect={() => setReleaseOpen(true)}
           />
-          {shortId && (
+          {shortId && repositorySetupHref && (
+            <DropdownMenuItem asChild className="items-start">
+              <Link to={repositorySetupHref}>
+                <GitCommitHorizontal className="mr-2 mt-0.5 h-4 w-4 shrink-0" />
+                <span className="flex flex-col">
+                  <span>Connect a repository</span>
+                  <span className="text-xs text-muted-foreground">
+                    No repository is connected, so a pushed &lsquo;
+                    {fixesLine(shortId)}&rsquo; cannot resolve the issue.
+                  </span>
+                </span>
+              </Link>
+            </DropdownMenuItem>
+          )}
+          {shortId && !repositorySetupHref && (
             // Stays open on select, so the copy shows its check mark.
             <DropdownMenuItem
               asChild

@@ -13,6 +13,14 @@ export const EVENT_LEVELS = [
 ] as const
 export type EventLevel = (typeof EVENT_LEVELS)[number]
 
+/**
+ * The minimum-level option's label: "error or worse", but "fatal only",
+ * since nothing is worse than fatal.
+ */
+export function levelThresholdLabel(level: string): string {
+  return level === 'fatal' ? 'fatal only' : `${level} or worse`
+}
+
 /** Highest minimum event count the server accepts. */
 export const MAX_MIN_EVENT_COUNT = 1_000_000
 
@@ -70,6 +78,6 @@ export function ruleFilterBadges(rule: {
   if (rule.min_event_count != null) {
     badges.push(`≥ ${rule.min_event_count.toLocaleString('en-US')} events`)
   }
-  if (rule.min_level) badges.push(`${rule.min_level} or worse`)
+  if (rule.min_level) badges.push(levelThresholdLabel(rule.min_level))
   return badges
 }

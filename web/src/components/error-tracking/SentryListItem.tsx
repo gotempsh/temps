@@ -4,7 +4,11 @@
 import { Badge } from '@/components/ui/badge'
 import { cn } from '@/lib/utils'
 import { sentryTimestampToMillis } from '@/lib/sentry-timestamp'
-import { sentryExceptions, sentryPairs } from '@/lib/sentry-utils'
+import {
+  sentryEventTitle,
+  sentryExceptions,
+  sentryPairs,
+} from '@/lib/sentry-utils'
 import { SentryEvent } from '@/types/sentry'
 import { format } from 'date-fns'
 import { Clock, Code, Globe, Layers, Monitor, Paperclip } from 'lucide-react'
@@ -49,7 +53,7 @@ export function SentryListItem({
   return (
     <div
       className={cn(
-        'border rounded-lg p-4 hover:bg-accent/50 transition-colors',
+        'min-w-0 border rounded-lg p-4 hover:bg-accent/50 transition-colors',
         onClick && 'cursor-pointer',
         className
       )}
@@ -57,9 +61,9 @@ export function SentryListItem({
     >
       <div className="space-y-3">
         {/* Header Row: Time, Level, Exception */}
-        <div className="flex items-start justify-between gap-3">
-          <div className="flex-1 min-w-0">
-            <div className="flex items-center gap-2 mb-1">
+        <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-1">
+          <div className="min-w-0 flex-1 basis-56">
+            <div className="mb-1 flex flex-wrap items-center gap-x-2 gap-y-1">
               <Clock className="h-3.5 w-3.5 text-muted-foreground flex-shrink-0" />
               <span className="text-sm font-medium">
                 {timestampMs !== null
@@ -73,9 +77,7 @@ export function SentryListItem({
               )}
             </div>
             <p className="text-sm text-muted-foreground font-mono truncate">
-              {mainException?.value ||
-                sentryData.logentry?.formatted ||
-                'Event'}
+              {sentryEventTitle(event, mainException)}
             </p>
           </div>
           <div className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
@@ -143,7 +145,7 @@ export function SentryListItem({
 
           {/* Transaction */}
           {sentryData.transaction && (
-            <div className="flex items-center gap-1.5 col-span-2">
+            <div className="flex min-w-0 items-center gap-1.5 sm:col-span-2">
               <Layers className="h-3 w-3 text-muted-foreground" />
               <span className="text-muted-foreground">Transaction:</span>
               <span className="font-medium font-mono text-xs truncate">
@@ -171,7 +173,7 @@ export function SentryListItem({
 
         {/* Request Info */}
         {sentryData.request && (
-          <div className="flex items-center gap-2 text-xs">
+          <div className="flex min-w-0 items-center gap-2 text-xs">
             <Badge variant="outline" className="font-mono">
               {sentryData.request.method}
             </Badge>

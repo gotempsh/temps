@@ -4,6 +4,7 @@
 import { afterEach, expect, mock, spyOn, test } from 'bun:test'
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 import { toast } from 'sonner'
+import { MemoryRouter } from 'react-router'
 import { installBrowserWindow } from '@/test/dom'
 import { ResolveMenu } from './ResolveMenu'
 
@@ -62,4 +63,26 @@ test('without a short ID there is nothing to copy', async () => {
   )
   await view.findByText('Resolve now')
   expect(view.queryByText('Resolve with a commit')).toBeNull()
+})
+
+test('without a connected repository it links the setup instead of promising a resolve on push', async () => {
+  const view = render(
+    <MemoryRouter>
+      <ResolveMenu
+        onResolve={() => undefined}
+        shortId="SHOP-12"
+        repositorySetupHref="/projects/shop/settings/git"
+      />
+    </MemoryRouter>
+  )
+  fireEvent.pointerDown(
+    view.getByRole('button', { name: 'More ways to close the group' }),
+    { button: 0, ctrlKey: false }
+  )
+  const item = await view.findByRole('menuitem', {
+    name: /Connect a repository/,
+  })
+  expect(item.getAttribute('href')).toBe('/projects/shop/settings/git')
+  expect(item.textContent).toContain('cannot resolve the issue')
+  expect(view.queryByRole('menuitem', { name: /Copy 'Fixes/ })).toBeNull()
 })

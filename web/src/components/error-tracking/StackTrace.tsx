@@ -19,6 +19,7 @@ import { codeLanguageForFile } from '@/lib/code-language'
  *   - post_context: string[] (lines after context_line, optional)
  *   - in_app: boolean (whether this is application code)
  *   - symbolicated: boolean (whether this frame was resolved via source maps)
+ *   - inlined: boolean (R8 inlined this call into the frame before it)
  *   - original_filename: string (minified filename before symbolication)
  */
 
@@ -45,6 +46,8 @@ interface StackFrame {
   post_context?: string[]
   in_app?: boolean
   symbolicated?: boolean
+  /** R8 inlined this call into the frame before it: no frame at runtime. */
+  inlined?: boolean
   original_filename?: string
   original_lineno?: number
   original_colno?: number
@@ -374,6 +377,14 @@ export function StackTrace({
                       className="h-3 w-3 text-green-500"
                       aria-label="Symbolicated via source map"
                     />
+                  )}
+                  {frame.inlined && (
+                    <span
+                      className="text-[10px] font-sans text-muted-foreground bg-muted px-1.5 py-0.5 rounded"
+                      title="Inlined by R8 into the frame above"
+                    >
+                      inlined
+                    </span>
                   )}
                   {isInApp && (
                     <span className="text-[10px] font-sans text-muted-foreground bg-muted px-1.5 py-0.5 rounded">

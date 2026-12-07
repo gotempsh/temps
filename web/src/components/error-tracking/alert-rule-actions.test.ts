@@ -7,8 +7,15 @@ import {
   parseMinEventCount,
   ruleActionsFromRule,
   ruleActionsSchema,
+  levelThresholdLabel,
   ruleFilterBadges,
 } from './alert-rule-actions'
+
+test('the most severe level reads "fatal only", not "fatal or worse"', () => {
+  expect(levelThresholdLabel('fatal')).toBe('fatal only')
+  expect(levelThresholdLabel('error')).toBe('error or worse')
+  expect(ruleFilterBadges({ min_level: 'fatal' })).toEqual(['fatal only'])
+})
 
 describe('ruleActionsSchema', () => {
   test('no actions is valid', () => {

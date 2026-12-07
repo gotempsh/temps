@@ -44,6 +44,7 @@ import { useLocation, useNavigate, useParams } from 'react-router'
 import {
   ANY_LEVEL,
   EVENT_LEVELS,
+  levelThresholdLabel,
   MAX_MIN_EVENT_COUNT,
   NO_RULE_ACTIONS,
   parseMinEventCount,
@@ -608,7 +609,7 @@ export function AlertRuleForm({ projectId, projectName }: AlertRuleFormProps) {
                             value={level}
                             className="capitalize"
                           >
-                            {level} or worse
+                            {levelThresholdLabel(level)}
                           </SelectItem>
                         ))}
                       </SelectContent>

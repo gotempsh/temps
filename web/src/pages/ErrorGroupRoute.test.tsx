@@ -35,6 +35,10 @@ function renderAt(url: string) {
             element={<ErrorGroupRoute project={project} />}
           />
           <Route path="/projects/shop/errors/12" element={<Landed />} />
+          <Route
+            path="/projects/shop/errors/12/event/77"
+            element={<Landed />}
+          />
         </Routes>
       </MemoryRouter>
     </QueryClientProvider>
@@ -86,5 +90,42 @@ describe('errors/<short ID>', () => {
     const view = renderAt('/projects/shop/errors/SHOP-12')
     expect(await view.findByText('Issue SHOP-12 unavailable')).toBeTruthy()
     expect(view.queryByText('No issue SHOP-12 in this service')).toBeNull()
+  })
+})
+
+describe('errors/<SDK event ID>', () => {
+  const EVENT_ID = '0123456789abcdef0123456789abcdef'
+  const LOOKUP = `/projects/3/errors/events/by-sentry-id/${EVENT_ID}`
+
+  test('opens the event in its issue', async () => {
+    mockApi({
+      [`GET ${LOOKUP}`]: () =>
+        jsonResponse({ event: { id: 77 }, group: { id: 12 } }),
+    })
+    const view = renderAt(
+      '/projects/shop/errors/01234567-89ab-cdef-0123-456789abcdef'
+    )
+    expect(
+      await view.findByText('landed /projects/shop/errors/12/event/77')
+    ).toBeTruthy()
+  })
+
+  test('an unknown event ID says so', async () => {
+    mockApi({
+      [`GET ${LOOKUP}`]: () =>
+        jsonResponse({ title: 'Not Found', status: 404 }, 404),
+    })
+    const view = renderAt(`/projects/shop/errors/${EVENT_ID}`)
+    expect(
+      await view.findByText(`No event ${EVENT_ID} in this project`)
+    ).toBeTruthy()
+  })
+
+  test('a failed lookup is not "no such event"', async () => {
+    mockApi({
+      [`GET ${LOOKUP}`]: () => jsonResponse({ title: 'Internal' }, 500),
+    })
+    const view = renderAt(`/projects/shop/errors/${EVENT_ID}`)
+    expect(await view.findByText(`Event ${EVENT_ID} unavailable`)).toBeTruthy()
   })
 })

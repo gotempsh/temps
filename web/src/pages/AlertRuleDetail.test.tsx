@@ -47,6 +47,10 @@ const fire = (id: number): AlertRuleFireResponse => ({
   group_status: 'unresolved',
   fired_at: '2026-12-06T10:00:00Z',
   notification_sent: id % 2 === 0,
+  notification_error:
+    id % 2 === 0
+      ? null
+      : 'No notification provider is configured for error alerts',
 })
 
 function renderRule(
@@ -92,6 +96,12 @@ describe('AlertRuleDetail', () => {
     expect(view.getByText('SHOP-101')).toBeTruthy()
     expect(view.getAllByText('Sent').length).toBeGreaterThan(0)
     expect(view.getAllByText('Not sent').length).toBeGreaterThan(0)
+    // A fire that was not sent says why.
+    expect(
+      view.getAllByText(
+        'No notification provider is configured for error alerts'
+      ).length
+    ).toBeGreaterThan(0)
     expect(view.getByText('Enabled')).toBeTruthy()
     expect(
       view.getByRole('link', { name: 'Edit rule' }).getAttribute('href')

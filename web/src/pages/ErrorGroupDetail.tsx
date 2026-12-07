@@ -12,6 +12,7 @@ import {
   listErrorEventsOptions,
   listErrorEventsQueryKey,
 } from '@/api/client/@tanstack/react-query.gen'
+import { offersCrashFix } from '@/components/autofix/autofix-incident'
 import { AutofixIncidentCard } from '@/components/autofix/AutofixIncidentCard'
 import { SentryEventDetail } from '@/components/error-tracking/SentryEventDetail'
 import { SentryListItem } from '@/components/error-tracking/SentryListItem'
@@ -427,6 +428,11 @@ export function ErrorGroupDetail({ project }: { project: ProjectResponse }) {
                   }
                   disabled={statusMutation.isPending}
                   shortId={errorGroup.short_id}
+                  repositorySetupHref={
+                    project.git_provider_connection_id == null
+                      ? `/projects/${project.slug}/settings/git`
+                      : null
+                  }
                 />
               )}
               {(errorGroup as any).status !== 'resolved' && (
@@ -512,14 +518,20 @@ export function ErrorGroupDetail({ project }: { project: ProjectResponse }) {
         </div>
       </div>
 
-      {/* Autofix (ADR-054) — always rendered. When autofix cannot run the
-          card says why and links to the setting that fixes it. */}
-      <div className="mb-6">
-        <AutofixIncidentCard
-          projectId={project.id}
-          errorGroupId={parseInt(errorGroupId!)}
-        />
-      </div>
+      {/* Autofix (ADR-054), on crashes. When autofix cannot run the card
+          says why and links to the setting that fixes it. A warning or a
+          performance issue is no crash to fix. */}
+      {offersCrashFix({
+        issueType: errorGroup.issue_type,
+        level: sentryEvent?.sentry?.level,
+      }) && (
+        <div className="mb-6">
+          <AutofixIncidentCard
+            projectId={project.id}
+            errorGroupId={parseInt(errorGroupId!)}
+          />
+        </div>
+      )}
 
       {evidence && errorGroup && (
         <div className="mb-6">
@@ -640,44 +652,45 @@ export function ErrorGroupDetail({ project }: { project: ProjectResponse }) {
 
         {/* Events Tab */}
         <TabsContent value="events" className="mt-6">
-          <ScrollArea className="h-[calc(100vh-300px)]">
-            <div className="space-y-3">
-              {errorEvents?.data?.map((event) => {
-                const eventSentry = extractSentryEvent(event.data)
-                return eventSentry ? (
-                  <SentryListItem
-                    key={event.id}
-                    event={eventSentry}
-                    attachmentCount={event.attachment_count ?? 0}
-                    onClick={() =>
-                      navigate(
-                        `/projects/${project.slug}/errors/${errorGroupId}/event/${event.id}`
-                      )
-                    }
-                  />
-                ) : (
-                  <Card
-                    key={event.id}
-                    className="cursor-pointer hover:bg-accent/50 transition-colors"
-                    onClick={() =>
-                      navigate(
-                        `/projects/${project.slug}/errors/${errorGroupId}/event/${event.id}`
-                      )
-                    }
-                  >
-                    <CardContent className="p-4">
-                      <div className="text-sm text-muted-foreground">
-                        {format(new Date(event.timestamp), 'PPpp')}
-                      </div>
-                      <div className="text-xs text-muted-foreground mt-1">
-                        Event ID: {event.id}
-                      </div>
-                    </CardContent>
-                  </Card>
-                )
-              })}
-            </div>
-          </ScrollArea>
+          {/* The list scrolls with the page: a fixed-height Radix viewport
+              lays its content out as a table that grows to the widest line,
+              which clips the cards on a phone. */}
+          <div className="min-w-0 space-y-3" data-testid="error-group-events">
+            {errorEvents?.data?.map((event) => {
+              const eventSentry = extractSentryEvent(event.data)
+              return eventSentry ? (
+                <SentryListItem
+                  key={event.id}
+                  event={eventSentry}
+                  attachmentCount={event.attachment_count ?? 0}
+                  onClick={() =>
+                    navigate(
+                      `/projects/${project.slug}/errors/${errorGroupId}/event/${event.id}`
+                    )
+                  }
+                />
+              ) : (
+                <Card
+                  key={event.id}
+                  className="cursor-pointer hover:bg-accent/50 transition-colors"
+                  onClick={() =>
+                    navigate(
+                      `/projects/${project.slug}/errors/${errorGroupId}/event/${event.id}`
+                    )
+                  }
+                >
+                  <CardContent className="p-4">
+                    <div className="text-sm text-muted-foreground">
+                      {format(new Date(event.timestamp), 'PPpp')}
+                    </div>
+                    <div className="text-xs text-muted-foreground mt-1">
+                      Event ID: {event.id}
+                    </div>
+                  </CardContent>
+                </Card>
+              )
+            })}
+          </div>
         </TabsContent>
 
         {/* Activity Tab: comments and history */}

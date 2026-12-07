@@ -2,7 +2,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, expect, test } from 'bun:test'
-import { cleanup, render, waitFor, within } from '@testing-library/react'
+import {
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ContextType } from 'react'
 import { MemoryRouter, Route, Routes } from 'react-router'
@@ -268,4 +274,43 @@ test('a group the sweep resolved says so, and the latest event shows its attachm
   ).toBeTruthy()
   expect(await view.findByText('app.log')).toBeTruthy()
   expect(view.getAllByText('EXAMPLE-205').length).toBeGreaterThan(0)
+})
+
+test('the events list scrolls with the page, so its cards fit a phone', async () => {
+  mockApi({
+    'GET /projects/7/error-groups/206': () =>
+      jsonResponse({
+        id: 206,
+        short_id: 'EXAMPLE-206',
+        title: 'Narrow screen',
+        status: 'unresolved',
+        total_count: 1,
+        first_seen: '2026-10-20T10:00:00Z',
+        last_seen: '2026-10-21T10:00:00Z',
+        assigned_to: null,
+      }),
+    'GET /projects/7/error-groups/206/events': () =>
+      jsonResponse({
+        data: [
+          {
+            id: 901,
+            error_group_id: 206,
+            timestamp: '2026-10-21T10:00:00Z',
+            data: {},
+            attachment_count: 0,
+          },
+        ],
+        total: 1,
+        page: 1,
+        page_size: 20,
+      }),
+  })
+  const view = renderGroup(206)
+  const tab = await view.findByRole('tab', { name: /Events/ })
+  fireEvent.mouseDown(tab, { button: 0 })
+  const card = await view.findByText('Event ID: 901')
+  expect(view.getByTestId('error-group-events').contains(card)).toBe(true)
+  // A Radix viewport lays its content out as a table as wide as its widest
+  // line, which cut the cards off at 390px.
+  expect(card.closest('[data-radix-scroll-area-viewport]')).toBeNull()
 })

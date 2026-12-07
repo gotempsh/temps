@@ -123,6 +123,16 @@ test('Android setup reads the DSN from BuildConfig and links mapping upload', ()
   expect(
     view.getByRole('link', { name: 'Upload mappings' }).getAttribute('href')
   ).toBe('/projects/my-app/errors/source-maps#proguard-mappings')
+  // An Android app sends no source maps, CSP or NEL reports.
+  expect(view.queryByRole('link', { name: 'Upload source maps' })).toBeNull()
+  expect(view.queryByText('Browser policy and network reports')).toBeNull()
+})
+
+test('a browser app is shown CSP and network reports', () => {
+  const view = renderSetup()
+  fireEvent.click(view.getByText('React'))
+  fireEvent.click(view.getByRole('button', { name: 'Continue' }))
+  expect(view.getByText('Browser policy and network reports')).toBeTruthy()
 })
 
 test('the Android snippet defines the BuildConfig field it reads, as code', () => {

@@ -162,7 +162,12 @@ function ruleFacts(rule: AlertRuleResponse) {
     { label: 'Opens issue', value: rule.open_issue ? 'Yes' : 'No' },
     {
       label: 'Last fired',
-      value: <LastFired rule={rule} />,
+      // Wraps instead of being cut off on a narrow screen.
+      value: (
+        <span className="block whitespace-normal">
+          <LastFired rule={rule} />
+        </span>
+      ),
     },
   ]
 }
@@ -279,14 +284,20 @@ export function Fires({
                     </Link>
                   </div>
                   <div className="mt-1 @xl:hidden">
-                    <NotificationStatus sent={fire.notification_sent} />
+                    <NotificationStatus
+                      sent={fire.notification_sent}
+                      reason={fire.notification_error}
+                    />
                   </div>
                 </TableCell>
                 <TableCell className="whitespace-nowrap text-sm text-muted-foreground">
                   <TimeAgo date={fire.fired_at} />
                 </TableCell>
                 <TableCell className="hidden @xl:table-cell">
-                  <NotificationStatus sent={fire.notification_sent} />
+                  <NotificationStatus
+                    sent={fire.notification_sent}
+                    reason={fire.notification_error}
+                  />
                 </TableCell>
               </TableRow>
             ))}
@@ -305,12 +316,26 @@ export function Fires({
   )
 }
 
-function NotificationStatus({ sent }: { sent: boolean }) {
+/** Whether the fire's notification was sent, and why not when it was not. */
+export function NotificationStatus({
+  sent,
+  reason,
+}: {
+  sent: boolean
+  reason?: string | null
+}) {
   return (
-    <Status
-      variant="dot"
-      tone={sent ? 'ok' : 'idle'}
-      label={sent ? 'Sent' : 'Not sent'}
-    />
+    <div className="space-y-0.5">
+      <Status
+        variant="dot"
+        tone={sent ? 'ok' : 'idle'}
+        label={sent ? 'Sent' : 'Not sent'}
+      />
+      {!sent && reason && (
+        <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
+          {reason}
+        </p>
+      )}
+    </div>
   )
 }

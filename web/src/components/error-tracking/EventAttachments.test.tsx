@@ -75,10 +75,27 @@ describe('AttachmentItems', () => {
         setup_path: '/storage',
       }),
     })
+    expect(html).toContain('Files sent with this event are not kept.')
     expect(html).toContain('No blob storage is set up')
-    expect(html).toContain('addAttachment')
     expect(html).toContain('href="/storage"')
-    expect(html).toContain('Enable Blob storage')
+    expect(html).toContain('Set up Blob storage')
+    expect(html).not.toContain('role="alert"')
+  })
+
+  test('a file dropped over quota is not reported as no file sent', () => {
+    const full = render({
+      items: [],
+      usage: usage({ used_bytes: 268_435_456, dropped_over_quota: 3 }),
+    })
+    expect(full).toContain(
+      'The attachment quota is full, so files sent with it are dropped over quota.'
+    )
+    expect(full).not.toContain('No files were sent')
+    const almost = render({
+      items: [],
+      usage: usage({ used_bytes: 250_000_000, dropped_over_quota: 1 }),
+    })
+    expect(almost).toContain('dropped over quota')
   })
 
   test('shows images inline and offers every file as a download', () => {

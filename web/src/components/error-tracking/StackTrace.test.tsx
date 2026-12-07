@@ -88,3 +88,19 @@ test('a missing mapping names its UUID, copyable, and links to the upload', () =
     `/projects/shop/errors/source-maps?mapping=${UUID}&from=7#proguard-mappings`
   )
 })
+
+test('a frame R8 inlined says so', () => {
+  const view = render(
+    <MemoryRouter>
+      <StackTrace
+        frames={[
+          { function: 'onCreate', filename: 'CheckoutActivity.kt' },
+          { function: 'total', filename: 'Cart.kt', inlined: true },
+        ]}
+      />
+    </MemoryRouter>
+  )
+  const marks = view.getAllByTitle('Inlined by R8 into the frame above')
+  expect(marks).toHaveLength(1)
+  expect(marks[0].textContent).toBe('inlined')
+})

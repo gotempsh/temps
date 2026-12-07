@@ -14,7 +14,11 @@ import {
 import { Label } from '@/components/ui/label'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Switch } from '@/components/ui/switch'
-import { sentryExceptions, sentryPairs } from '@/lib/sentry-utils'
+import {
+  sentryEventTitle,
+  sentryExceptions,
+  sentryPairs,
+} from '@/lib/sentry-utils'
 import { sentryTimestampToMillis } from '@/lib/sentry-timestamp'
 import { cn } from '@/lib/utils'
 import { SentryEvent, SentryException } from '@/types/sentry'
@@ -133,9 +137,7 @@ export function SentryEventDetail({
               {sentryData.level}
             </Badge>
             <h2 className="text-2xl font-semibold">
-              {mainException?.value ||
-                sentryData.logentry?.formatted ||
-                'Event'}
+              {sentryEventTitle(event, mainException)}
             </h2>
           </div>
           <div className="flex items-center gap-4 text-sm text-muted-foreground">
@@ -198,6 +200,8 @@ export function SentryEventDetail({
                         variant="ghost"
                         size="sm"
                         className="shrink-0"
+                        aria-label="Copy exception"
+                        title="Copy exception"
                         onClick={() =>
                           copyToClipboard(
                             `${exception.type || 'Error'}: ${exception.value}`,
@@ -453,6 +457,8 @@ export function SentryEventDetail({
                           <Button
                             variant="ghost"
                             size="sm"
+                            aria-label="Copy stack trace"
+                            title="Copy stack trace"
                             onClick={() =>
                               copyToClipboard(
                                 JSON.stringify(stackFrames, null, 2),
