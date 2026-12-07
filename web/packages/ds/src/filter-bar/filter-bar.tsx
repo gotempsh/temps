@@ -158,6 +158,16 @@ export function FilterBar<Fields extends readonly FilterField[]>({
   useLayoutEffect(() => {
     if (navigationType === 'POP') dropEdit()
   }, [locationKey, navigationType, dropEdit])
+  // An open editor's draft starts from the restored value too: each Back or
+  // Forward remounts it. Counted while rendering, so the editor never shows
+  // the abandoned draft; the bar's own writes (push, replace) keep it mounted.
+  const [history, setHistory] = useState({ key: locationKey, restores: 0 })
+  if (history.key !== locationKey) {
+    setHistory({
+      key: locationKey,
+      restores: history.restores + (navigationType === 'POP' ? 1 : 0),
+    })
+  }
 
   const openEditor = (id: string) => onOpenField?.(id as Fields[number]['id'])
   const set = (id: string, value: AnyFilterValue | undefined) =>
@@ -199,7 +209,7 @@ export function FilterBar<Fields extends readonly FilterField[]>({
         ) : null}
         <PendingEditContext.Provider value={pendingEdit}>
           <FieldEditor
-            key={id}
+            key={`${id}:${history.restores}`}
             field={field}
             value={values[id] as AnyFilterValue | undefined}
             onChange={(value) => set(id, value)}

@@ -440,3 +440,18 @@ test('Back while a chip editor waits drops its value instead of writing it over 
   await pause(400)
   expect(view.search().toString()).toBe('')
 })
+
+test('Back to an entry with the same value puts the open editor back to it', async () => {
+  const view = mount(['/?status_code=200', '/?status_code=200&method=GET'])
+  fireEvent.click(view.getByRole('button', { name: 'Edit Status code filter' }))
+  const box = await view.findByRole('textbox', { name: 'Status code' })
+  fireEvent.change(box, { target: { value: '404' } })
+  fireEvent.click(view.getByRole('button', { name: 'History back' }))
+  await waitFor(() => expect(view.search().has('method')).toBe(false))
+  const restored = (await view.findByRole('textbox', {
+    name: 'Status code',
+  })) as HTMLInputElement
+  expect(restored.value).toBe('200')
+  await pause(400)
+  expect(view.search().get('status_code')).toBe('200')
+})
