@@ -14,11 +14,14 @@ export type ClusterMemberHealth = ClusterMemberHealthResponse
 
 /** How the panel presents the cluster's failover protection. */
 export interface ProtectionPresentation {
-  tone: 'protected' | 'not-protected' | 'unknown'
+  tone: 'protected' | 'not-protected' | 'no-writes' | 'unknown'
   title: string
   /** The server's detail without the title it already starts with. */
   body: string
 }
+
+/** How the server's detail opens when the primary takes no writes. */
+const NOT_ACCEPTING_WRITES = 'Not accepting writes'
 
 function withoutPrefix(detail: string, title: string): string {
   if (!detail.startsWith(`${title}: `)) return detail
@@ -42,6 +45,15 @@ export function describeProtection(
         body: protection.detail,
       }
     case 'not_protected': {
+      // F-ha-20: a primary that takes no writes is an outage, not a
+      // missing standby, whatever standby stands ready.
+      if (protection.detail.startsWith(NOT_ACCEPTING_WRITES)) {
+        return {
+          tone: 'no-writes',
+          title: NOT_ACCEPTING_WRITES,
+          body: withoutPrefix(protection.detail, NOT_ACCEPTING_WRITES),
+        }
+      }
       const title = protection.detail.startsWith('Not yet protected')
         ? 'Not yet protected'
         : 'Not protected'

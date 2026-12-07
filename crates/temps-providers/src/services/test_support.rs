@@ -70,6 +70,7 @@ pub(super) fn cluster_member_health(nodename: &str, reported_state: &str) -> Clu
         replication_quorum: true,
         sync_state: None,
         replay_lag_ms: None,
+        reported_lsn: Some(0x0300_0000),
     }
 }
 
@@ -77,6 +78,7 @@ pub(super) fn health_report(members: Vec<ClusterMemberHealth>) -> ClusterHealthR
     ClusterHealthReport {
         configured_standbys: 0,
         down_members: Vec::new(),
+        data_members: Vec::new(),
         checked_at: chrono::Utc::now(),
         monitor_response_ms: 5,
         monitor_error: None,
