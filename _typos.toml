@@ -57,6 +57,14 @@ caf = "caf"
 # (crates/temps-workload-netpol/src/binding.rs). typos "corrects" the `nd`
 # prefix to "and", which produces a ruleset nft refuses to load.
 nd = "nd"
+# "Re-fence": fence a PostgreSQL member again (`REFENCE_INTERVAL`,
+# `refence_every`). typos "corrects" it to "reference", which renames the
+# constant and breaks every use of it.
+refence = "refence"
+REFENCE = "REFENCE"
+# A deliberately misspelled `.temps.yaml` key in the unknown-key suggestion
+# test (`helth` must suggest `health`); correcting it removes the case.
+helth = "helth"
 
 [default.extend-identifiers]
 # W3C traceparent spec example span-id used in test fixtures
