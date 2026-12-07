@@ -1224,22 +1224,29 @@ fn a_path_that_is_gone_is_reported_absent_and_a_directory_is_removed() {
 /// as missing.
 #[test]
 fn a_join_writing_before_the_lock_is_not_taken_for_a_missing_directory() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let created = dir.path().join("temps");
-    std::fs::create_dir(&created).expect("dir");
-    let prepared = |missing: &Path| Prepared {
-        real: created.clone(),
-        missing: Some(missing.to_path_buf()),
+    // One directory per case: nothing here reacquires a lock it let go,
+    // which a child process another test spawns could briefly still hold
+    // (it shares open files from fork until exec).
+    let created = |dir: &tempfile::TempDir| {
+        let created = dir.path().join("temps");
+        std::fs::create_dir(&created).expect("dir");
+        Prepared {
+            real: created.clone(),
+            missing: Some(created),
+        }
     };
 
-    let quiet = lock_data_dir(prepared(&created), BARE_RETRY, |_| {}).expect("locked");
-    assert_eq!(quiet.missing.as_deref(), Some(created.as_path()));
-    drop(quiet);
+    let quiet_dir = tempfile::tempdir().expect("tempdir");
+    let quiet = lock_data_dir(created(&quiet_dir), BARE_RETRY, |_| {}).expect("locked");
+    assert_eq!(quiet.missing.as_deref(), Some(quiet.real.as_path()));
 
-    let joined = lock_data_dir(prepared(&created), BARE_RETRY, |dir| {
+    let joined_dir = tempfile::tempdir().expect("tempdir");
+    let prepared = created(&joined_dir);
+    let real = prepared.real.clone();
+    let joined = lock_data_dir(prepared, BARE_RETRY, |dir| {
         std::fs::write(dir.join("agent.json"), r#"{"node_name":"w1"}"#).expect("join wrote");
     })
     .expect("locked");
     assert_eq!(joined.missing, None);
-    assert_eq!(joined.real, created);
+    assert_eq!(joined.real, real);
 }
