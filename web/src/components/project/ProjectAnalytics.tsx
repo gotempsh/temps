@@ -130,6 +130,7 @@ import {
 } from '@/components/project/setup/SetupWizardShell'
 import { useInvalidateGroups } from '@/components/project-groups/useProjectGroups'
 import VisitorAnalytics from '@/components/visitors/VisitorAnalytics'
+import PeopleAnalytics from '@/components/people/PeopleAnalytics'
 import { Input } from '@/components/ui/input'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
@@ -1150,6 +1151,7 @@ export function ProjectAnalytics({ project }: ProjectAnalyticsProps) {
         path="visitors/*"
         element={<VisitorAnalytics project={project} />}
       />
+      <Route path="people/*" element={<PeopleAnalytics project={project} />} />
       <Route path="pages" element={<PagesTab project={project} />} />
       <Route
         path="events/:eventName"

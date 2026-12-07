@@ -72,6 +72,7 @@ import {
   Variable,
   Workflow,
   type LucideIcon,
+  Contact,
 } from 'lucide-react'
 
 /** How wide a page may grow; see `PageWidth` in the design system. */
@@ -355,6 +356,7 @@ export const PROJECT_NAV_SECTIONS: ProjectNavSection[] = [
       { title: 'Overview', icon: BarChart3, url: 'analytics' },
       tabOf('Visitors', [
         { title: 'Visitors', icon: Users, url: 'analytics/visitors' },
+        { title: 'People', icon: Contact, url: 'analytics/people' },
         { title: 'Live', icon: Radio, url: 'analytics/live-visitors' },
         { title: 'Globe', icon: Earth, url: 'analytics/live' },
         { title: 'Journey', icon: Route, url: 'analytics/journey' },

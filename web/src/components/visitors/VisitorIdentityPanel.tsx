@@ -69,12 +69,20 @@ export function VisitorIdentityPanel({
                 Identified {format(new Date(visitor.identified_at), 'PPp')}
               </p>
             )}
-            <Link
-              to={sameUserHref(project.slug, visitor.user_id)}
-              className="text-sm text-primary underline-offset-4 hover:underline"
-            >
-              Same user on other devices
-            </Link>
+            <div className="flex flex-wrap gap-x-4 gap-y-1">
+              <Link
+                to={`/projects/${project.slug}/analytics/people/person?user_id=${encodeURIComponent(visitor.user_id)}`}
+                className="text-sm text-primary underline-offset-4 hover:underline"
+              >
+                View person
+              </Link>
+              <Link
+                to={sameUserHref(project.slug, visitor.user_id)}
+                className="text-sm text-primary underline-offset-4 hover:underline"
+              >
+                Same user on other devices
+              </Link>
+            </div>
           </>
         ) : (
           <p className="text-muted-foreground">
