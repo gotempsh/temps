@@ -96,7 +96,7 @@ pub use containers::{
 pub use domains::ComposePublicUrlContext;
 pub use error::DeploymentError;
 pub use failover_recovery::RecoveryPlacement;
-pub use failover_return::ReturnedReplica;
+pub use failover_return::{CapacityRestore, ReturnedReplica};
 pub use queries::RepoReference;
 pub use redeploy::{RedeploySource, MAX_REDEPLOY_PLAN_BATCH};
 pub use route_confirm::ROUTE_REMOVAL_CONFIRM_TIMEOUT;

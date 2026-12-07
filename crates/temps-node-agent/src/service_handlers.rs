@@ -223,6 +223,11 @@ async fn ensure_service_network<'a>(
 
 mod absent_removal;
 use absent_removal::{container_already_absent, remove_absent_service_volumes};
+mod overlay_address;
+pub(crate) use overlay_address::attach_to_overlay_if_present;
+use overlay_address::{created_as_managed_service, extract_overlay_ip};
+mod started_container;
+use started_container::{assigned_host_port, started_container_id, started_host_port};
 
 fn error_response(status: StatusCode, message: String) -> impl IntoResponse {
     (
@@ -557,7 +562,9 @@ async fn run_service_create(
             // a routable cross-node IP and can be reached by name from any
             // worker. Skipped silently if the overlay isn't bootstrapped on
             // this host yet (single-host mode).
-            if let Err(e) = attach_to_overlay_if_present(docker, &response.id).await {
+            if let Err(e) =
+                attach_to_overlay_if_present(docker, &response.id, request.overlay.as_ref()).await
+            {
                 tracing::warn!(
                     container = %container_name,
                     error = %e,
@@ -566,7 +573,12 @@ async fn run_service_create(
             }
 
             // Start the container
-            if let Err(e) = start_with_overlay_repin(docker, &container_name).await {
+            let reserved: std::collections::HashSet<std::net::Ipv4Addr> = request
+                .overlay
+                .as_ref()
+                .map(|hint| hint.reserved.iter().copied().collect())
+                .unwrap_or_default();
+            if let Err(e) = start_with_overlay_repin(docker, &container_name, &reserved).await {
                 tracing::error!(
                     container = %container_name,
                     "Failed to start service container: {}",
@@ -607,26 +619,31 @@ async fn run_service_create(
             // We always inspect now because the overlay IP is independent of the
             // auto-assign port path.
             let mut compute_ip: Option<String> = None;
-            match docker
-                .inspect_container(&container_name, None::<InspectContainerOptions>)
-                .await
+            // Stamped as read ([`crate::observation::observe_fallible`]).
+            let inspect = || {
+                crate::observation::observe_fallible(
+                    &container_name,
+                    docker.inspect_container(&container_name, None::<InspectContainerOptions>),
+                )
+            };
+            // A port left to Docker is assigned at start: without a fixed
+            // one, read once more, under the same bound, if the first read
+            // did not see it.
+            let auto_only = has_auto_assign && first_host_port == 0;
+            let (mut inspected, mut stamp) = inspect().await;
+            if auto_only
+                && inspected
+                    .as_ref()
+                    .ok()
+                    .and_then(assigned_host_port)
+                    .is_none()
             {
+                (inspected, stamp) = inspect().await;
+            }
+            match inspected {
                 Ok(info) => {
-                    if has_auto_assign && first_host_port == 0 {
-                        if let Some(network_settings) = &info.network_settings {
-                            if let Some(ports) = &network_settings.ports {
-                                'find: for bindings in ports.values().flatten() {
-                                    for binding in bindings {
-                                        if let Some(hp) = &binding.host_port {
-                                            if let Ok(port) = hp.parse::<u16>() {
-                                                first_host_port = port;
-                                                break 'find;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    if auto_only {
+                        first_host_port = assigned_host_port(&info).unwrap_or(0);
                     }
                     compute_ip = extract_overlay_ip(&info);
                 }
@@ -649,6 +666,16 @@ async fn run_service_create(
                 .await;
             }
 
+            if auto_only && first_host_port == 0 {
+                let message = format!(
+                    "container {container_name} ({}) of service {} was started, but the host \
+                     port Docker assigned to it could not be read",
+                    response.id, request.name
+                );
+                tracing::error!(container = %container_name, "{}", message);
+                return error_response(StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
+            }
+
             tracing::info!(
                 container = %container_name,
                 container_id = %response.id,
@@ -657,11 +684,16 @@ async fn run_service_create(
                 "Service container created and started"
             );
 
+            if let Some(ip) = &compute_ip {
+                crate::observation::answered(&container_name, ip);
+            }
+            let observed = compute_ip.as_ref().and(stamp);
             ok_response(ServiceCreateResponse {
                 container_id: response.id,
                 container_name,
                 host_port: first_host_port,
                 compute_ip,
+                observed,
             })
             .into_response()
         }
@@ -1025,9 +1057,15 @@ pub async fn create_service_workload(
     }
 
     let node = node_attachment(&state, request.network.clone());
-    let attach_overlay: temps_service_protocol::AfterCreate<'_> = Box::new(|id: String| {
+    let overlay_hint = request.overlay.clone();
+    // The ID of the container the create started, kept in case the inspect
+    // after it fails or times out.
+    let created_id = std::sync::Arc::new(std::sync::OnceLock::new());
+    let created = std::sync::Arc::clone(&created_id);
+    let attach_overlay: temps_service_protocol::AfterCreate<'_> = Box::new(move |id: String| {
+        let _ = created.set(id.clone());
         Box::pin(async move {
-            if let Err(e) = attach_to_overlay_if_present(docker, &id).await {
+            if let Err(e) = attach_to_overlay_if_present(docker, &id, overlay_hint.as_ref()).await {
                 tracing::warn!(
                     container = %id,
                     error = %e,
@@ -1065,29 +1103,36 @@ pub async fn create_service_workload(
         );
     }
 
-    let mut host_port = plan.host_port().unwrap_or(0);
-    let mut compute_ip = None;
-    let mut container_id = String::new();
-    match docker
-        .inspect_container(&container_name, None::<InspectContainerOptions>)
-        .await
+    // Stamped as read ([`crate::observation::observe_fallible`]).
+    let inspect = || {
+        crate::observation::observe_fallible(
+            &container_name,
+            docker.inspect_container(&container_name, None::<InspectContainerOptions>),
+        )
+    };
+    let (mut inspected, mut stamp) = inspect().await;
+    if plan.host_port().is_none()
+        && inspected
+            .as_ref()
+            .ok()
+            .and_then(assigned_host_port)
+            .is_none()
     {
+        // Docker assigns the host port at start: read once more, under the
+        // same bound, before answering without one.
+        tracing::warn!(
+            container = %container_name,
+            "The host port Docker assigned was not read after start; reading the container again"
+        );
+        (inspected, stamp) = inspect().await;
+    }
+    let mut compute_ip = None;
+    let mut inspected_id = None;
+    let mut assigned = None;
+    match inspected {
         Ok(info) => {
-            container_id = info.id.clone().unwrap_or_default();
-            if host_port == 0 {
-                host_port = info
-                    .network_settings
-                    .as_ref()
-                    .and_then(|n| n.ports.as_ref())
-                    .and_then(|ports| {
-                        ports
-                            .values()
-                            .flatten()
-                            .flatten()
-                            .find_map(|b| b.host_port.as_deref()?.parse::<u16>().ok())
-                    })
-                    .unwrap_or(0);
-            }
+            inspected_id = info.id.clone();
+            assigned = assigned_host_port(&info);
             compute_ip = extract_overlay_ip(&info);
         }
         Err(e) => tracing::warn!(
@@ -1096,6 +1141,26 @@ pub async fn create_service_workload(
             e
         ),
     }
+    // The container was started: its ID is the one the inspect read, else
+    // the one its create returned. Never a success without one.
+    let Some(container_id) = started_container_id(inspected_id, created_id.get().cloned()) else {
+        let message = format!(
+            "container {container_name} was started from its workload spec, but its ID could \
+             not be read"
+        );
+        tracing::error!(container = %container_name, "{}", message);
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
+    };
+    // Nor without the host port it answers on: never port 0.
+    let Some(host_port) = started_host_port(plan.host_port(), assigned) else {
+        let message = format!(
+            "container {container_name} ({container_id}) of service {} was started, but the \
+             host port Docker assigned to it could not be read",
+            request.service_name
+        );
+        tracing::error!(container = %container_name, container_id = %container_id, "{}", message);
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
+    };
     tracing::info!(
         container = %container_name,
         container_id = %container_id,
@@ -1104,11 +1169,16 @@ pub async fn create_service_workload(
         workload_mode = "enforce",
         "Database container created from its workload spec and started"
     );
+    if let Some(ip) = &compute_ip {
+        crate::observation::answered(&container_name, ip);
+    }
+    let observed = compute_ip.as_ref().and(stamp);
     ok_response(ServiceCreateResponse {
         container_id,
         container_name,
         host_port,
         compute_ip,
+        observed,
     })
     .into_response()
 }
@@ -1261,7 +1331,9 @@ pub async fn start_service(
         }
     };
 
-    match start_with_overlay_repin(docker, &name).await {
+    // A plain start carries no hint: nothing beyond the running and
+    // pinned addresses is known to avoid.
+    match start_with_overlay_repin(docker, &name, &std::collections::HashSet::new()).await {
         Ok(()) => {
             tracing::info!(service = %name, "Service container started");
             ok_response("started".to_string()).into_response()
@@ -1441,10 +1513,23 @@ pub async fn service_status(
         }
     };
 
-    match docker
-        .inspect_container(&name, None::<InspectContainerOptions>)
-        .await
+    // Stamped as it is read, in the order of every other read of this
+    // container ([`crate::observation::observe_container`]): a status call
+    // still waiting for Docker is not stamped after one that read later.
+    let (inspected, stamp) = match crate::observation::observe_container(
+        &name,
+        docker.inspect_container(&name, None::<InspectContainerOptions>),
+    )
+    .await
     {
+        Ok(read) => read,
+        Err(timed_out) => {
+            tracing::warn!(container = %name, error = %timed_out, "status read timed out");
+            return error_response(StatusCode::GATEWAY_TIMEOUT, timed_out.to_string())
+                .into_response();
+        }
+    };
+    match inspected {
         Ok(info) => {
             let state_info = info.state.as_ref();
             let running = state_info.and_then(|s| s.running).unwrap_or(false);
@@ -1459,12 +1544,27 @@ pub async fn service_status(
                 .filter(|s| *s != bollard::models::ContainerStateStatusEnum::EMPTY)
                 .map(|s| s.to_string());
 
+            // The control plane stores this address as the service's and
+            // publishes its record on it: only for a container this agent
+            // created as that managed service, never one that merely
+            // answers to the name.
+            let compute_ip = if running && created_as_managed_service(&info, &name) {
+                extract_overlay_ip(&info)
+            } else {
+                None
+            };
+            if let Some(ip) = &compute_ip {
+                crate::observation::answered(&name, ip);
+            }
+            let observed = compute_ip.as_ref().map(|_| stamp);
             ok_response(ServiceStatus {
                 container_name: name,
                 container_id,
                 running,
                 health,
                 state: lifecycle,
+                compute_ip,
+                observed,
             })
             .into_response()
         }
@@ -1477,6 +1577,8 @@ pub async fn service_status(
                     running: false,
                     health: None,
                     state: None,
+                    compute_ip: None,
+                    observed: None,
                 })
                 .into_response()
             } else {
@@ -2221,6 +2323,8 @@ pub async fn list_services(State(state): State<Arc<AgentState>>) -> impl IntoRes
                         running,
                         health: c.status.clone(),
                         state: c.state.as_ref().map(|s| s.to_string()),
+                        compute_ip: None,
+                        observed: None,
                     }
                 })
                 .collect();
@@ -2899,70 +3003,15 @@ fn build_s3_restore_env(request: &ServiceRestoreRequest) -> HashMap<String, Stri
     env
 }
 
-/// Attach a container to the multi-host overlay network (ADR-011) if the
-/// overlay exists on this host. Best-effort: returns `Ok(())` when the
-/// overlay isn't bootstrapped yet (single-host mode) or when the
-/// container is already attached.
-///
-/// The agent calls this between `create_container` and `start_container`
-/// for service members so they come up dual-attached to both the legacy
-/// `temps-app-network` (so existing single-host code paths keep working)
-/// AND `temps-overlay` (so cross-node DNS records can be written and
-/// apps anywhere on the overlay can reach the container by FQDN VIP).
-///
-/// The overlay address is fixed (`IPAMConfig.IPv4Address`), so a restart or
-/// a reboot gives the container its own address back rather than whichever
-/// one Docker hands out first, which another container may have had.
-pub(crate) async fn attach_to_overlay_if_present(
-    docker: &bollard::Docker,
-    container_id: &str,
-) -> std::result::Result<(), temps_network::NetworkError> {
-    let overlay_name = temps_network::overlay_name::current().docker_network;
-
-    // Cheap existence probe — if the overlay isn't here, skip silently.
-    let networks = docker
-        .list_networks(None::<bollard::query_parameters::ListNetworksOptions>)
-        .await
-        .map_err(|error| temps_network::NetworkError::Docker {
-            op: "list_networks",
-            network: overlay_name.clone(),
-            reason: error.to_string(),
-        })?;
-    let exists = networks
-        .iter()
-        .any(|n| n.name.as_deref() == Some(overlay_name.as_str()));
-    if !exists {
-        tracing::debug!(
-            container = %container_id,
-            overlay = %overlay_name,
-            "overlay network not present on this host; skipping attach (single-host mode)"
-        );
-        return Ok(());
-    }
-
-    let address = temps_network::static_address::connect_with_stable_address(
-        docker,
-        &overlay_name,
-        container_id,
-        None,
-    )
-    .await?;
-    tracing::info!(
-        container = %container_id,
-        overlay = %overlay_name,
-        address = ?address,
-        "service container is on the overlay"
-    );
-    Ok(())
-}
-
 /// Start a service container. Docker does not reserve a stopped
 /// container's fixed overlay address, so another container may have been
 /// given it meanwhile and the start fails; the container then gets a free
-/// address and is started once more.
+/// address, never one of `reserved` (addresses a DNS record still names,
+/// from the create's hint), and is started once more.
 pub(crate) async fn start_with_overlay_repin(
     docker: &bollard::Docker,
     name: &str,
+    reserved: &std::collections::HashSet<std::net::Ipv4Addr>,
 ) -> std::result::Result<(), bollard::errors::Error> {
     let Err(error) = docker
         .start_container(name, None::<StartContainerOptions>)
@@ -2971,7 +3020,14 @@ pub(crate) async fn start_with_overlay_repin(
         return Ok(());
     };
     let overlay_name = temps_network::overlay_name::current().docker_network;
-    match temps_network::static_address::repin_if_taken(docker, &overlay_name, name).await {
+    match temps_network::static_address::repin_if_taken_avoiding(
+        docker,
+        &overlay_name,
+        name,
+        reserved,
+    )
+    .await
+    {
         Ok(Some(moved)) => {
             tracing::warn!(
                 service = %name,
@@ -3059,26 +3115,6 @@ pub(crate) async fn install_overlay_peer_routes_after_start(
         .map_err(|e| e.to_string())
 }
 
-/// Pull the container's IP on the multi-host overlay (`temps-overlay`) out
-/// of a `docker inspect` result. Returns `None` when the container isn't
-/// attached to the overlay (single-host clusters), or when the inspect
-/// payload doesn't carry network settings yet (rare, transient post-start).
-///
-/// We deliberately don't hard-code the network name — the agent's overlay
-/// is whatever `temps_network::overlay_name::current()` names (`temps0`
-/// unless the control plane chose another, ADR 059).
-fn extract_overlay_ip(info: &bollard::models::ContainerInspectResponse) -> Option<String> {
-    let overlay_name = temps_network::overlay_name::current().docker_network;
-    let networks = info.network_settings.as_ref()?.networks.as_ref()?;
-    let entry = networks.get(&overlay_name)?;
-    let ip = entry.ip_address.as_deref()?.trim();
-    if ip.is_empty() {
-        None
-    } else {
-        Some(ip.to_string())
-    }
-}
-
 #[cfg(test)]
 mod overlay_ip_tests {
     use super::*;
@@ -3144,6 +3180,56 @@ mod overlay_ip_tests {
     fn returns_none_when_network_settings_missing() {
         let info = ContainerInspectResponse::default();
         assert!(extract_overlay_ip(&info).is_none());
+    }
+
+    /// Only a container created as that managed service is vouched for: an
+    /// unlabelled one, a deployment replica (whose `sh.temps.service` names
+    /// its compose service) or one labelled for another name is not.
+    #[test]
+    fn only_a_container_created_as_the_service_is_vouched_for() {
+        let with_labels = |labels: &[(&str, &str)]| ContainerInspectResponse {
+            config: Some(bollard::models::ContainerConfig {
+                labels: Some(
+                    labels
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect(),
+                ),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let service = [
+            ("sh.temps.managed", "true"),
+            ("sh.temps.service", "true"),
+            ("sh.temps.service.type", "postgres"),
+            ("sh.temps.service.name", "postgres-orders"),
+        ];
+        assert!(created_as_managed_service(
+            &with_labels(&service),
+            "postgres-orders"
+        ));
+        assert!(!created_as_managed_service(
+            &with_labels(&service),
+            "orders"
+        ));
+        assert!(!created_as_managed_service(
+            &ContainerInspectResponse::default(),
+            "postgres-orders"
+        ));
+        assert!(!created_as_managed_service(
+            &with_labels(&[]),
+            "postgres-orders"
+        ));
+        let replica = [
+            ("sh.temps.managed", "true"),
+            ("sh.temps.service", "web"),
+            ("sh.temps.service.name", "postgres-orders"),
+        ];
+        assert!(!created_as_managed_service(
+            &with_labels(&replica),
+            "postgres-orders"
+        ));
     }
 
     #[test]
@@ -3452,6 +3538,7 @@ mod injected_engine_tests {
             secrets: Default::default(),
             network: None,
             replace_existing: false,
+            overlay: None,
         }
     }
 
@@ -4137,6 +4224,7 @@ mod failed_create_cleanup_tests {
             network: None,
             command: None,
             resource_limits: None,
+            overlay: None,
         }
     }
 

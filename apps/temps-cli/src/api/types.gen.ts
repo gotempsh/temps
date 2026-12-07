@@ -20451,6 +20451,7 @@ export type HeartbeatApiRequest = {
      * when the set changes. Absent from older agents.
      */
     overlay_addresses?: Array<OverlayAddressReport> | null;
+    overlay_addresses_observed?: ObservationStamp | null;
     /**
      * The VXLAN network ID this node's overlay follows (ADR 062): that of
      * the last peer list it acted on. Absent from older agents, which run
@@ -26661,6 +26662,22 @@ export type ObservabilityRetentionSettings = {
      * Retain proxy request logs for this many days.
      */
     proxy_logs_days?: number;
+};
+
+/**
+ * When, in the reporting agent process's own order, an overlay address
+ * was observed: two stamps of one agent process (`boot`) are ordered by
+ * `seq`, and a stamp from another process counts as the newer one.
+ */
+export type ObservationStamp = {
+    /**
+     * The agent process that observed it, chosen at random when it starts.
+     */
+    boot: string;
+    /**
+     * The observation's place among that process's observations.
+     */
+    seq: number;
 };
 
 /**

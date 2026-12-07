@@ -516,6 +516,7 @@ mod tests {
                 "seeded-secret-1".into(),
             ]),
             resource_limits: None,
+            overlay: None,
         };
         let process = DatabaseProcess::from_remote_params(DatabaseEngine::Redis, &params);
         DatabaseWorkloadPlan::admit(
