@@ -121,7 +121,7 @@ async fn a_cluster_members_backup_starts_as_a_standalone_service() {
     start_standalone(&mut h, &image, &before, &config, &pgdata).await;
     let deadline = Instant::now() + Duration::from_secs(90);
     let crash = loop {
-        if let Some(error) = stopped_container_error(&h.docker, &before, 0).await {
+        if let Some(error) = stopped_container_error(&h.docker, &before, Some(0)).await {
             break error.to_string();
         }
         assert!(
@@ -167,7 +167,7 @@ async fn a_cluster_members_backup_starts_as_a_standalone_service() {
         if code == 0 && out.trim() == "f" {
             break;
         }
-        if let Some(error) = stopped_container_error(&h.docker, &after, 0).await {
+        if let Some(error) = stopped_container_error(&h.docker, &after, Some(0)).await {
             panic!("the prepared backup did not start: {error}");
         }
         assert!(
@@ -200,8 +200,170 @@ async fn a_cluster_members_backup_starts_as_a_standalone_service() {
     assert_eq!(code, 0, "member files left: {out}");
     assert_eq!(
         restart_count(&h.docker, &after).await,
-        0,
+        Some(0),
         "{after} restarted"
+    );
+}
+
+/// A source primary running with `max_connections = 200`, restored into a
+/// service configured with the default (100). Recovery as a hot standby
+/// refuses fewer connections than the primary had, and the container's
+/// `-c max_connections` wins over every file, so the restore reads the
+/// source's value from its `pg_control` and starts the server with it.
+#[tokio::test]
+async fn a_source_with_more_connections_than_the_service_still_recovers() {
+    let Some(mut h) = Harness::new().await else {
+        return;
+    };
+    let Some(image) = default_docker_image() else {
+        panic!("no default standalone image");
+    };
+    if !ensure_image(&h, &image).await {
+        return;
+    }
+    let prefix = format!(
+        "restore-conns-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    );
+    let pgdata = PostgresService::get_pgdata_path(&image).unwrap();
+
+    // The source: a standalone server with 200 connections and a base
+    // backup of it on its volume.
+    let source = format!("{prefix}-source");
+    h.volumes.push(source.clone());
+    h.containers.push(source.clone());
+    h.docker
+        .create_container(
+            Some(CreateContainerOptionsBuilder::new().name(&source).build()),
+            ContainerCreateBody {
+                image: Some(image.clone()),
+                cmd: Some(
+                    ["postgres", "-c", "max_connections=200"]
+                        .map(String::from)
+                        .to_vec(),
+                ),
+                env: Some(vec![
+                    "POSTGRES_PASSWORD=restore-conns-test".to_string(),
+                    format!("PGDATA={pgdata}"),
+                ]),
+                host_config: Some(HostConfig {
+                    binds: Some(vec![format!("{source}:/var/lib/postgresql")]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    h.docker
+        .start_container(&source, None::<StartContainerOptions>)
+        .await
+        .unwrap();
+    h.wait_for(
+        "source accepting connections",
+        Duration::from_secs(120),
+        &source,
+        "pg_isready -q -h 127.0.0.1 -U postgres",
+    )
+    .await;
+    let (code, out) = h
+        .sh(
+            &source,
+            &format!(
+                "set -e; rm -rf {BASE_BACKUP}; \
+                 gosu postgres pg_basebackup -D {BASE_BACKUP} -X stream -c fast; \
+                 chmod -R a+rX {BASE_BACKUP}"
+            ),
+        )
+        .await;
+    assert_eq!(code, 0, "base backup of the source: {out}");
+
+    let recovery = "recovery_target = 'immediate'";
+    let configured: PostgresConfig = serde_json::from_value::<PostgresInputConfig>(
+        serde_json::json!({ "docker_image": image, "password": "restore-conns-test" }),
+    )
+    .unwrap()
+    .into();
+    assert_eq!(configured.max_connections, 100);
+    let query = |sql: &str| format!("psql -X -At -h 127.0.0.1 -U postgres -c \"{sql}\"");
+    let env_password = |name: &str| format!("export PGPASSWORD=restore-conns-test; {}", name);
+
+    // The preparation reads 200 from the backup's `pg_control`.
+    let restored = format!("{prefix}-restored");
+    let out = copy_backup_into_standalone_volume(
+        &mut h,
+        &image,
+        &source,
+        &restored,
+        &pgdata,
+        &restore_preparation_script(&pgdata, "/bin/false", recovery),
+    )
+    .await;
+    assert_eq!(source_max_connections(&out), Some(200), "{out}");
+    let mut start = configured.clone();
+    start.max_connections =
+        max_connections_for_recovery(configured.max_connections, source_max_connections(&out));
+    start_standalone(&mut h, &image, &restored, &start, &pgdata).await;
+    let begun = Instant::now();
+    loop {
+        let (code, out) = h
+            .sh(
+                &restored,
+                &env_password(&query("SELECT pg_is_in_recovery()")),
+            )
+            .await;
+        if code == 0 && out.trim() == "f" {
+            break;
+        }
+        if let Some(error) = stopped_container_error(&h.docker, &restored, Some(0)).await {
+            panic!("the restored server did not start: {error}");
+        }
+        assert!(
+            begun.elapsed() < Duration::from_secs(120),
+            "{restored} never finished recovery; last answer: {out}; logs: {}",
+            logs(&h, &restored).await
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    let (code, out) = h
+        .sh(&restored, &env_password(&query("SHOW max_connections")))
+        .await;
+    assert_eq!((code, out.trim()), (0, "200"));
+
+    // Control: the service's own 100, as the restore started it before.
+    let lower = format!("{prefix}-lower");
+    copy_backup_into_standalone_volume(
+        &mut h,
+        &image,
+        &source,
+        &lower,
+        &pgdata,
+        &restore_preparation_script(&pgdata, "/bin/false", recovery),
+    )
+    .await;
+    start_standalone(&mut h, &image, &lower, &configured, &pgdata).await;
+    let begun = Instant::now();
+    let refused = loop {
+        let text = logs(&h, &lower).await;
+        if text.contains("insufficient parameter settings") {
+            break text;
+        }
+        let (code, out) = h
+            .sh(&lower, &env_password(&query("SELECT pg_is_in_recovery()")))
+            .await;
+        assert!(
+            !(code == 0 && out.trim() == "f"),
+            "{lower} recovered with fewer connections than the source: {text}"
+        );
+        assert!(
+            begun.elapsed() < Duration::from_secs(60),
+            "{lower} neither recovered nor said why: {text}"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    };
+    assert!(
+        refused.contains("max_connections = 100 is a lower setting than on the primary server"),
+        "{refused}"
     );
 }
 
@@ -236,7 +398,8 @@ async fn ensure_image(h: &Harness, image: &str) -> bool {
 }
 
 /// Copy the member's base backup into a new volume `name` at `pgdata`, as
-/// the restore swaps it in, then run `prepare` on it as `postgres`.
+/// the restore swaps it in, then run `prepare` on it as `postgres`: its
+/// output.
 async fn copy_backup_into_standalone_volume(
     h: &mut Harness,
     image: &str,
@@ -244,7 +407,7 @@ async fn copy_backup_into_standalone_volume(
     name: &str,
     pgdata: &str,
     prepare: &str,
-) {
+) -> String {
     h.volumes.push(name.to_string());
     let helper = format!("{name}-copy");
     let script = format!(
@@ -275,6 +438,7 @@ async fn copy_backup_into_standalone_volume(
     )
     .await;
     assert_eq!(code, 0, "prepare {name}: {out}");
+    out
 }
 
 /// Start `name` as a standalone service's container is: its command and

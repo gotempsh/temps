@@ -36,9 +36,16 @@ const AUTO_FAILOVER_INCLUDE: &str =
 
 /// Settings whose value during recovery must be at least the source
 /// primary's, or a hot standby replaying its WAL pauses or stops. Taken from
-/// the member's files when their includes are turned off.
-const RECOVERY_MINIMUM_SETTINGS: &str =
-    "max_wal_senders|max_worker_processes|max_prepared_transactions|max_locks_per_transaction";
+/// the member's files when their includes are turned off. `max_connections`
+/// is among them, but the container's command line sets it and wins over
+/// any file: the restore starts the container with at least the source's
+/// value instead ([`source_max_connections`]).
+const RECOVERY_MINIMUM_SETTINGS: &str = "max_connections|max_wal_senders|max_worker_processes|\
+                                         max_prepared_transactions|max_locks_per_transaction";
+
+/// Prefixes the line [`restore_preparation_script`] prints with the source
+/// primary's `max_connections`, as its `pg_control` records it.
+const SOURCE_MAX_CONNECTIONS_MARKER: &str = "TEMPS_SOURCE_MAX_CONNECTIONS=";
 
 /// Marks the include lines this preparation turned off.
 pub(super) const DISABLED_INCLUDE_MARKER: &str =
@@ -48,17 +55,50 @@ pub(super) const DISABLED_INCLUDE_MARKER: &str =
 /// the base backup fetched into `restore_temp` to start as this standalone
 /// service: recovery with `restore_command` up to `recovery_target_line`,
 /// then promotion, and nothing of a cluster member it came from
-/// (see the module docs). Exits non-zero on the first failing step.
+/// (see the module docs). Exits non-zero on the first failing step. Prints
+/// the source's `max_connections` for [`source_max_connections`].
 pub(super) fn restore_preparation_script(
     restore_temp: &str,
     restore_command: &str,
     recovery_target_line: &str,
 ) -> String {
     format!(
-        "{}{}",
+        "{}{}{}",
         recovery_settings_script(restore_temp, restore_command, recovery_target_line),
-        standalone_conversion_script()
+        standalone_conversion_script(),
+        source_max_connections_script()
     )
+}
+
+/// Prints the `max_connections` the source primary ran with, from the
+/// backup's `pg_control`: recovery compares the server's value with that
+/// one, whichever file (or default) the source took it from. Nothing when
+/// `pg_controldata` is not there.
+fn source_max_connections_script() -> String {
+    format!(
+        r#"if command -v pg_controldata >/dev/null 2>&1; then
+  pg_controldata "$D" | awk -F: '/^max_connections setting/ {{ gsub(/[[:space:]]/, "", $2); print "{SOURCE_MAX_CONNECTIONS_MARKER}" $2 }}'
+fi
+"#
+    )
+}
+
+/// The source primary's `max_connections`, from the output of
+/// [`restore_preparation_script`]; `None` when it printed none.
+pub(super) fn source_max_connections(preparation_output: &str) -> Option<u32> {
+    preparation_output.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix(SOURCE_MAX_CONNECTIONS_MARKER)
+            .and_then(|value| value.trim().parse().ok())
+    })
+}
+
+/// The `max_connections` to start the restored server with: the service's
+/// own, raised to the source's when that is higher. Recovery as a hot
+/// standby refuses a lower value than the primary had, and the container's
+/// `-c max_connections` wins over every configuration file.
+pub(super) fn max_connections_for_recovery(configured: u32, source: Option<u32>) -> u32 {
+    source.map_or(configured, |source| configured.max(source))
 }
 
 /// The part of [`restore_preparation_script`] that sets up recovery, and
@@ -369,6 +409,39 @@ mod tests {
         assert_eq!(setting(&settings, "ssl"), None);
         assert!(dir.path().join("recovery.signal").exists());
         assert!(dir.path().join("pg_wal").is_dir());
+    }
+
+    #[test]
+    fn a_members_max_connections_is_carried_with_the_other_minimums() {
+        let dir = tempfile::tempdir().unwrap();
+        write_member_backup(dir.path());
+        let failover = dir.path().join("postgresql-auto-failover.conf");
+        let mut text = std::fs::read_to_string(&failover).unwrap();
+        text.push_str("max_connections = 200\n");
+        std::fs::write(&failover, text).unwrap();
+        prepare(dir.path());
+        let settings = effective_settings(dir.path());
+        assert_eq!(setting(&settings, "max_connections"), Some("200"));
+    }
+
+    #[test]
+    fn the_source_max_connections_is_read_from_the_preparation_output() {
+        let output = "some notice\nTEMPS_SOURCE_MAX_CONNECTIONS=200\n";
+        assert_eq!(source_max_connections(output), Some(200));
+        assert_eq!(
+            source_max_connections("TEMPS_SOURCE_MAX_CONNECTIONS=\n"),
+            None
+        );
+        assert_eq!(source_max_connections("nothing here"), None);
+    }
+
+    /// A source with 200 connections against a service configured for 100:
+    /// the restored server starts with 200, or recovery would refuse it.
+    #[test]
+    fn the_restored_server_starts_with_at_least_the_sources_max_connections() {
+        assert_eq!(max_connections_for_recovery(100, Some(200)), 200);
+        assert_eq!(max_connections_for_recovery(300, Some(200)), 300);
+        assert_eq!(max_connections_for_recovery(100, None), 100);
     }
 
     #[test]

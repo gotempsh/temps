@@ -977,7 +977,7 @@ impl PostgresService {
             &restore_command,
             &recovery_target_line,
         );
-        crate::externalsvc::exec_util::run_exec_as(
+        let prepared = crate::externalsvc::exec_util::run_exec_as(
             &self.docker,
             &container_name,
             vec!["sh".to_string(), "-c".to_string(), prepare_script],
@@ -995,6 +995,25 @@ impl PostgresService {
                 ),
             )
         })?;
+        // Recovery refuses a server with fewer connections than the source
+        // primary had, and the container's command line sets the value: the
+        // restored server starts with at least the source's.
+        let source_max_connections =
+            super::standalone_restore::source_max_connections(&prepared.output);
+        let mut start_config = postgres_config.clone();
+        start_config.max_connections = super::standalone_restore::max_connections_for_recovery(
+            postgres_config.max_connections,
+            source_max_connections,
+        );
+        if start_config.max_connections != postgres_config.max_connections {
+            info!(
+                container = %container_name,
+                configured = postgres_config.max_connections,
+                source = start_config.max_connections,
+                "Starting the restored server with the source's max_connections, which is higher \
+                 than the service's"
+            );
+        }
 
         // Last safe point. Everything so far lives in `restore_temp`; the
         // next step stops the live server. A cancellation recorded before
@@ -1074,7 +1093,7 @@ impl PostgresService {
                 .start_restored(
                     &container_name,
                     &swap_recreate,
-                    &postgres_config,
+                    &start_config,
                     restored_login,
                 )
                 .await

@@ -1177,8 +1177,8 @@ pub enum RestoreNetworkError {
     /// routes, so every probe in it failed: what failed is the container,
     /// not the network ([`restore_container_state`]).
     #[error(
-        "container '{container}' is not running ({}), so the restore stopped waiting for it; \
-         its last log lines:\n{last_logs}",
+        "container '{container}' stopped or restarted ({}), so the restore stopped waiting for \
+         it; its last log lines:\n{last_logs}",
         restore_container_state::describe_stopped(.status, .exit_code, .restarts)
     )]
     ContainerNotRunning {

@@ -37,25 +37,32 @@ pub struct StoppedContainer {
     pub status: String,
     /// Exit code of its last run, when it has ended one.
     pub exit_code: Option<i64>,
-    /// Restarts since `restarts_before` was read.
+    /// Restarts since `restarts_before` was read; `0` when that baseline
+    /// was unknown.
     pub restarts: i64,
 }
 
 /// `Some` when `inspect` shows a container that is not serving: it exited,
 /// is dead or being removed, is restarting, or has restarted since its
 /// restart count was `restarts_before`. A container that is running and has
-/// not restarted, or was created and not started yet, is `None`.
+/// not restarted, or was created and not started yet, is `None`. With no
+/// baseline (`None`: it could not be read), only the current status counts:
+/// restarts from before the wait never look like new ones.
 pub fn stopped_container(
     inspect: &ContainerInspectResponse,
-    restarts_before: i64,
+    restarts_before: Option<i64>,
 ) -> Option<StoppedContainer> {
     let state = inspect.state.as_ref();
     let status = state.and_then(|state| state.status);
-    let restarts = inspect
-        .restart_count
-        .unwrap_or(0)
-        .saturating_sub(restarts_before)
-        .max(0);
+    let restarts = restarts_before
+        .map(|before| {
+            inspect
+                .restart_count
+                .unwrap_or(0)
+                .saturating_sub(before)
+                .max(0)
+        })
+        .unwrap_or(0);
     let stopped = matches!(
         status,
         Some(
@@ -73,10 +80,18 @@ pub fn stopped_container(
         .filter(|status| *status != ContainerStateStatusEnum::EMPTY)
         .map(|status| status.to_string())
         .unwrap_or_else(|| "unknown".to_string());
+    // Docker reports 0 for a container that never ended a run; a zero is
+    // kept only when a run did end: the status says so, it restarted, or it
+    // has a finish time.
+    let ended_a_run = matches!(status.as_str(), "exited" | "dead" | "restarting")
+        || restarts > 0
+        || inspect.restart_count.unwrap_or(0) > 0
+        || state
+            .and_then(|state| state.finished_at.as_deref())
+            .is_some_and(finished_at_is_set);
     let exit_code = state
         .and_then(|state| state.exit_code)
-        // Docker reports 0 for a container that never ended a run.
-        .filter(|code| *code != 0 || status == "exited");
+        .filter(|code| *code != 0 || ended_a_run);
     Some(StoppedContainer {
         status,
         exit_code,
@@ -84,9 +99,15 @@ pub fn stopped_container(
     })
 }
 
-/// `status`, exit code and restarts, as a restore's error reads them:
-/// `restarting, last exit code 1, restarted 3 times since the restore
-/// started it`.
+/// Docker's `FinishedAt` of a container that never finished a run is its
+/// zero time, `0001-01-01T00:00:00Z`.
+fn finished_at_is_set(finished_at: &str) -> bool {
+    !finished_at.is_empty() && !finished_at.starts_with("0001-01-01")
+}
+
+/// `status`, exit code and restarts, as an error reads them:
+/// `restarting, last exit code 1, restarted 3 times while Temps waited for
+/// it`.
 pub fn describe_stopped(status: &str, exit_code: &Option<i64>, restarts: &i64) -> String {
     let mut text = status.to_string();
     if let Some(code) = exit_code {
@@ -94,22 +115,19 @@ pub fn describe_stopped(status: &str, exit_code: &Option<i64>, restarts: &i64) -
     }
     match restarts {
         0 => {}
-        1 => text.push_str(", restarted once since the restore started it"),
-        n => text.push_str(&format!(
-            ", restarted {n} times since the restore started it"
-        )),
+        1 => text.push_str(", restarted once while Temps waited for it"),
+        n => text.push_str(&format!(", restarted {n} times while Temps waited for it")),
     }
     text
 }
 
 /// The restart count of `container` now, the baseline
-/// [`stopped_container_error`] compares against. `0` when it cannot be
-/// read: a container that has restarted then still shows as one.
-pub async fn restart_count(docker: &Docker, container: &str) -> i64 {
-    match inspect(docker, container).await {
-        Some(inspect) => inspect.restart_count.unwrap_or(0),
-        None => 0,
-    }
+/// [`stopped_container_error`] compares against; `None` when it cannot be
+/// read.
+pub async fn restart_count(docker: &Docker, container: &str) -> Option<i64> {
+    inspect(docker, container)
+        .await
+        .map(|inspect| inspect.restart_count.unwrap_or(0))
 }
 
 /// [`RestoreNetworkError::ContainerNotRunning`] for `container` when it is
@@ -119,11 +137,9 @@ pub async fn restart_count(docker: &Docker, container: &str) -> i64 {
 pub async fn stopped_container_error(
     docker: &Docker,
     container: &str,
-    restarts_before: i64,
+    restarts_before: Option<i64>,
 ) -> Option<RestoreNetworkError> {
-    let inspect = inspect(docker, container).await?;
-    let stopped = stopped_container(&inspect, restarts_before)?;
-    let last_logs = last_log_lines(docker, container).await;
+    let (stopped, last_logs) = stopped_container_report(docker, container, restarts_before).await?;
     Some(RestoreNetworkError::ContainerNotRunning {
         container: container.to_string(),
         status: stopped.status,
@@ -131,6 +147,19 @@ pub async fn stopped_container_error(
         restarts: stopped.restarts,
         last_logs,
     })
+}
+
+/// What [`stopped_container`] found for `container`, and its last log
+/// lines; `None` when it is serving or its state cannot be read. For a
+/// caller outside a restore (waiting for a container's health, say).
+pub async fn stopped_container_report(
+    docker: &Docker,
+    container: &str,
+    restarts_before: Option<i64>,
+) -> Option<(StoppedContainer, String)> {
+    let inspect = inspect(docker, container).await?;
+    let stopped = stopped_container(&inspect, restarts_before)?;
+    Some((stopped, last_log_lines(docker, container).await))
 }
 
 async fn inspect(docker: &Docker, container: &str) -> Option<ContainerInspectResponse> {
@@ -218,16 +247,16 @@ mod tests {
     #[test]
     fn a_running_container_that_never_restarted_is_not_stopped() {
         let inspect = inspected(ContainerStateStatusEnum::RUNNING, 0, 2);
-        assert_eq!(stopped_container(&inspect, 2), None);
+        assert_eq!(stopped_container(&inspect, Some(2)), None);
         let created = inspected(ContainerStateStatusEnum::CREATED, 0, 0);
-        assert_eq!(stopped_container(&created, 0), None);
+        assert_eq!(stopped_container(&created, Some(0)), None);
     }
 
     #[test]
     fn a_crash_looping_container_is_stopped_with_its_exit_code_and_restarts() {
         let inspect = inspected(ContainerStateStatusEnum::RESTARTING, 1, 5);
         assert_eq!(
-            stopped_container(&inspect, 2),
+            stopped_container(&inspect, Some(2)),
             Some(StoppedContainer {
                 status: "restarting".to_string(),
                 exit_code: Some(1),
@@ -240,7 +269,7 @@ mod tests {
     fn a_container_running_again_after_a_restart_is_stopped() {
         let inspect = inspected(ContainerStateStatusEnum::RUNNING, 1, 1);
         assert_eq!(
-            stopped_container(&inspect, 0),
+            stopped_container(&inspect, Some(0)),
             Some(StoppedContainer {
                 status: "running".to_string(),
                 exit_code: Some(1),
@@ -253,7 +282,7 @@ mod tests {
     fn an_exited_container_keeps_even_a_zero_exit_code() {
         let inspect = inspected(ContainerStateStatusEnum::EXITED, 0, 0);
         assert_eq!(
-            stopped_container(&inspect, 0),
+            stopped_container(&inspect, Some(0)),
             Some(StoppedContainer {
                 status: "exited".to_string(),
                 exit_code: Some(0),
@@ -262,15 +291,64 @@ mod tests {
         );
     }
 
+    /// A baseline that could not be read is not zero: a healthy container
+    /// with restarts from before the wait is not a new crash.
+    #[test]
+    fn without_a_baseline_only_the_current_status_counts() {
+        let healthy = inspected(ContainerStateStatusEnum::RUNNING, 0, 4);
+        assert_eq!(stopped_container(&healthy, None), None);
+        let looping = inspected(ContainerStateStatusEnum::RESTARTING, 1, 4);
+        assert_eq!(
+            stopped_container(&looping, None),
+            Some(StoppedContainer {
+                status: "restarting".to_string(),
+                exit_code: Some(1),
+                restarts: 0,
+            })
+        );
+    }
+
+    /// A zero exit code is kept when a run ended, and left out when Docker
+    /// reports its default for a container that never ended one.
+    #[test]
+    fn a_zero_exit_code_is_kept_only_when_a_run_ended() {
+        let restarting = inspected(ContainerStateStatusEnum::RESTARTING, 0, 1);
+        assert_eq!(
+            stopped_container(&restarting, Some(1)).map(|s| s.exit_code),
+            Some(Some(0))
+        );
+        let restarted = inspected(ContainerStateStatusEnum::RUNNING, 0, 2);
+        assert_eq!(
+            stopped_container(&restarted, Some(1)).map(|s| s.exit_code),
+            Some(Some(0))
+        );
+        let mut finished = inspected(ContainerStateStatusEnum::STOPPING, 0, 0);
+        if let Some(state) = finished.state.as_mut() {
+            state.finished_at = Some("2026-12-06T10:00:00.5Z".to_string());
+        }
+        assert_eq!(
+            stopped_container(&finished, Some(0)).map(|s| s.exit_code),
+            Some(Some(0))
+        );
+        let mut never_ran = inspected(ContainerStateStatusEnum::STOPPING, 0, 0);
+        if let Some(state) = never_ran.state.as_mut() {
+            state.finished_at = Some("0001-01-01T00:00:00Z".to_string());
+        }
+        assert_eq!(
+            stopped_container(&never_ran, Some(0)).map(|s| s.exit_code),
+            Some(None)
+        );
+    }
+
     #[test]
     fn the_description_names_the_state_exit_code_and_restarts() {
         assert_eq!(
             describe_stopped("restarting", &Some(1), &3),
-            "restarting, last exit code 1, restarted 3 times since the restore started it"
+            "restarting, last exit code 1, restarted 3 times while Temps waited for it"
         );
         assert_eq!(
             describe_stopped("running", &None, &1),
-            "running, restarted once since the restore started it"
+            "running, restarted once while Temps waited for it"
         );
         assert_eq!(
             describe_stopped("exited", &Some(2), &0),
@@ -294,7 +372,8 @@ mod tests {
         };
         let text = error.to_string();
         assert!(text.contains("postgres-orders-copy"), "{text}");
-        assert!(text.contains("is not running"), "{text}");
+        assert!(text.contains("stopped or restarted (restarting"), "{text}");
+        assert!(!text.contains("not running"), "{text}");
         assert!(text.contains("last exit code 1"), "{text}");
         assert!(text.contains("restarted 4 times"), "{text}");
         assert!(
