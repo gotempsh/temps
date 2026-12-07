@@ -5,6 +5,18 @@ import type { CandidateCause } from '@/api/client/types.gen'
 import { settingsSectionPath } from '@/lib/project-settings-sections'
 
 /**
+ * Request logs for a route cause, whose id is `<METHOD> <path>`: the method
+ * and the path are separate filters there.
+ */
+function routeLogsHref(project: string, id: string): string {
+  const match = /^([A-Z]+) (\S.*)$/.exec(id)
+  const params = new URLSearchParams(
+    match ? { method: match[1], path: match[2] } : { path: id }
+  )
+  return `${project}/request-logs?${params.toString()}`
+}
+
+/**
  * The console page of a likely cause, built from its kind and id (never from
  * `api_path`, which is an API route). `null` when the cause has no page.
  */
@@ -28,7 +40,7 @@ export function causeHref(
     case 'channel_shift':
       return `${project}/analytics/segments/channel/${encodeURIComponent(cause.id)}`
     case 'route_shift':
-      return `${project}/request-logs?path=${encodeURIComponent(cause.id)}`
+      return routeLogsHref(project, cause.id)
     case 'uptime_incident':
       return `${project}/status-pages`
   }

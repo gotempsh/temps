@@ -23,6 +23,9 @@ test('each cause links to its console page, never to the API', () => {
   expect(at('channel_shift', 'Paid search')).toBe(
     '/projects/shop/analytics/segments/channel/Paid%20search'
   )
+  expect(at('route_shift', 'GET /api/cart')).toBe(
+    '/projects/shop/request-logs?method=GET&path=%2Fapi%2Fcart'
+  )
   expect(at('route_shift', '/api/cart')).toBe(
     '/projects/shop/request-logs?path=%2Fapi%2Fcart'
   )
