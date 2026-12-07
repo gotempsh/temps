@@ -619,7 +619,12 @@ export function ProjectDetail() {
                   />
                   <Route
                     path="errors/automation"
-                    element={<ErrorAutomationSettings projectId={project.id} />}
+                    element={
+                      <ErrorAutomationSettings
+                        projectId={project.id}
+                        projectSlug={project.slug}
+                      />
+                    }
                   />
                   <Route
                     path="errors/:errorGroupId"
@@ -1138,7 +1143,12 @@ export function ProjectDetail() {
                 />
                 <Route
                   path="errors/automation"
-                  element={<ErrorAutomationSettings projectId={project.id} />}
+                  element={
+                    <ErrorAutomationSettings
+                      projectId={project.id}
+                      projectSlug={project.slug}
+                    />
+                  }
                 />
                 <Route
                   path="errors/:errorGroupId"

@@ -175,3 +175,25 @@ export function describeForwarding(f: DsnForwardingResponse): {
   }
   return { tone: 'pending', text: `Forwarding to ${host}, nothing sent yet` }
 }
+
+/** "1,204 forwarded · 3 failed · 0 dropped", always shown while forwarding. */
+export function forwardingCounts(
+  f: Pick<DsnForwardingResponse, 'forwarded' | 'failed' | 'dropped'>
+): string {
+  const n = (value: number) => value.toLocaleString('en-US')
+  return `${n(f.forwarded)} forwarded · ${n(f.failed)} failed · ${n(f.dropped)} dropped`
+}
+
+/** The time part of the last error line, "14:02" today or a date before. */
+export function errorTime(at: string, now: Date): string {
+  const when = new Date(at)
+  const sameDay = when.toDateString() === now.toDateString()
+  return sameDay
+    ? when.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    : when.toLocaleString([], {
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      })
+}

@@ -11,6 +11,8 @@ import {
   autoResolveBody,
   autoResolveFormSchema,
   describeForwarding,
+  errorTime,
+  forwardingCounts,
   formatQuietPeriod,
   forwardingFormSchema,
   issueTemplateBody,
@@ -208,5 +210,19 @@ describe('DSN forwarding', () => {
         last_error_at: '2026-12-06T11:00:00Z',
       }).tone
     ).toBe('ok')
+  })
+})
+
+describe('forwarding facts', () => {
+  test('counts read as one line', () => {
+    expect(forwardingCounts({ forwarded: 1204, failed: 3, dropped: 0 })).toBe(
+      '1,204 forwarded · 3 failed · 0 dropped'
+    )
+  })
+
+  test('an error today shows its time, an older one its date', () => {
+    const now = new Date('2026-12-07T15:00:00')
+    expect(errorTime('2026-12-07T14:02:00', now)).toMatch(/14:02|2:02/)
+    expect(errorTime('2026-12-01T14:02:00', now)).toMatch(/Dec|12/)
   })
 })

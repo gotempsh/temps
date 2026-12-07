@@ -198,3 +198,82 @@ test('a DSN can forward to another tracker, and shows when it fails', async () =
   expect(view.getByText('https://***@errors.example.test/42')).toBeTruthy()
   expect(view.getByRole('button', { name: 'Stop' })).toBeTruthy()
 })
+
+const forwardingOn: DsnForwardingResponse = {
+  ...forwardingOff,
+  enabled: true,
+  target: 'https://***@errors.example.test/42',
+  target_host: 'errors.example.test',
+  forwarded: 1204,
+  last_success_at: '2026-12-06T10:00:00Z',
+  stats_since: '2026-12-05T08:00:00Z',
+}
+
+test('a forwarding DSN always shows its counts, even with no failure', async () => {
+  mockApi(routes({ [`GET ${FORWARDING}`]: () => jsonResponse(forwardingOn) }))
+  const view = render(wrap(<ErrorAutomationSettings projectId={3} />))
+  expect(
+    await view.findByText(/1,204 forwarded · 0 failed · 0 dropped/)
+  ).toBeTruthy()
+  expect(view.getByText(/Counted since/)).toBeTruthy()
+  expect(view.queryByText(/Session replays are not forwarded/)).toBeNull()
+})
+
+test('typing a new target says the counts start again', async () => {
+  mockApi(routes({ [`GET ${FORWARDING}`]: () => jsonResponse(forwardingOn) }))
+  const view = render(wrap(<ErrorAutomationSettings projectId={3} />))
+  await view.findByText(/1,204 forwarded/)
+  expect(
+    view.queryByText('Replacing the target starts these counts again.')
+  ).toBeNull()
+  fireEvent.change(view.getByLabelText('DSN to forward Production events to'), {
+    target: { value: 'https://def456@other.example.test/7' },
+  })
+  expect(
+    await view.findByText('Replacing the target starts these counts again.')
+  ).toBeTruthy()
+})
+
+test('Stop sends nothing until it is confirmed', async () => {
+  let saved: unknown = null
+  mockApi(
+    routes({
+      [`GET ${FORWARDING}`]: () => jsonResponse(forwardingOn),
+      [`PUT ${FORWARDING}`]: async (r) => {
+        saved = await r.json()
+        return jsonResponse(forwardingOff)
+      },
+    })
+  )
+  const view = render(wrap(<ErrorAutomationSettings projectId={3} />))
+  await view.findByText(/1,204 forwarded/)
+  fireEvent.click(view.getByRole('button', { name: 'Stop' }))
+  expect(await view.findByText('Stop forwarding?')).toBeTruthy()
+  expect(
+    view.getByText(
+      'Events stop reaching errors.example.test. To resume, paste the DSN again.'
+    )
+  ).toBeTruthy()
+  expect(saved).toBeNull()
+  const dialog = view.getByRole('alertdialog')
+  const confirm = [...dialog.querySelectorAll('button')].find(
+    (button) => button.textContent === 'Stop'
+  )
+  fireEvent.click(confirm!)
+  await waitFor(() => expect(saved).toEqual({ forward_dsn: null }))
+})
+
+test('a cookieless service says its replays are not forwarded', async () => {
+  mockApi(
+    routes({
+      [`GET ${FORWARDING}`]: () =>
+        jsonResponse({ ...forwardingOn, replay_forwarded: false }),
+    })
+  )
+  const view = render(wrap(<ErrorAutomationSettings projectId={3} />))
+  expect(
+    await view.findByText(
+      'Session replays are not forwarded: this service tracks visitors without cookies.'
+    )
+  ).toBeTruthy()
+})

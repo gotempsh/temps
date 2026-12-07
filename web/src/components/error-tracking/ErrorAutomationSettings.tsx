@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
+import { Link } from 'react-router'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { Controller, useForm, useWatch } from 'react-hook-form'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -23,6 +24,7 @@ import {
 } from '@/api/client/@tanstack/react-query.gen'
 import type {
   AutoResolveResponse,
+  DsnForwardingResponse,
   ErrorIssueTemplateResponse,
   PerformanceThresholdsResponse,
   ProjectDsnResponse,
@@ -32,18 +34,24 @@ import { PageHeader } from '@/components/layout/PageContainer'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { useDebounce } from '@/hooks/useDebounce'
+import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
+import { cn } from '@/lib/utils'
+import { TimeAgo } from '../utils/TimeAgo'
 import { readFailureServerDetail } from '@/lib/read-failure'
 import {
   autoResolveBody,
   autoResolveFormSchema,
   describeForwarding,
+  errorTime,
   formatQuietPeriod,
+  forwardingCounts,
   forwardingFormSchema,
   issueTemplateBody,
   issueTemplateFormSchema,
@@ -491,10 +499,15 @@ export function DsnForwardingRow({
       queryClient.setQueryData(key, next)
     },
   })
-  const status = forwarding.data ? describeForwarding(forwarding.data) : null
-  const failures = forwarding.data
-    ? forwarding.data.failed + forwarding.data.dropped
-    : 0
+  const [confirmStop, setConfirmStop] = useState(false)
+  const admin = useIsInstanceAdmin()
+  const data = forwarding.data
+  const status = data ? describeForwarding(data) : null
+  const stop = () =>
+    save.mutate({
+      path: { project_id: projectId, dsn_id: dsn.id },
+      body: { forward_dsn: null },
+    })
   return (
     <div className="space-y-2 border-t pt-4 first:border-t-0 first:pt-0">
       <div className="flex flex-wrap items-center gap-2">
@@ -508,18 +521,19 @@ export function DsnForwardingRow({
             {status.text}
           </Badge>
         )}
-        {forwarding.data?.target && (
+        {data?.target && (
           <code className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
-            {forwarding.data.target}
+            {data.target}
           </code>
         )}
       </div>
-      {failures > 0 && forwarding.data && (
-        <p className="text-xs text-amber-700 dark:text-amber-400">
-          Since the server started: {forwarding.data.failed.toLocaleString()}{' '}
-          failed, {forwarding.data.dropped.toLocaleString()} dropped while the
-          queue was full.
-        </p>
+      {data?.enabled && (
+        <ForwardingFacts
+          forwarding={data}
+          failing={status?.tone === 'error'}
+          readAt={forwarding.dataUpdatedAt}
+          admin={admin}
+        />
       )}
       {forwarding.isError && (
         <LoadFailure
@@ -552,6 +566,11 @@ export function DsnForwardingRow({
               {errors.forward_dsn.message}
             </p>
           )}
+          {data?.enabled && isDirty && (
+            <p className="text-xs text-muted-foreground">
+              Replacing the target starts these counts again.
+            </p>
+          )}
           {save.isError && (
             <p className="text-xs text-destructive">
               {readFailureServerDetail(save.error) ??
@@ -560,30 +579,101 @@ export function DsnForwardingRow({
           )}
         </div>
         <Button type="submit" size="sm" disabled={!isDirty || save.isPending}>
-          {forwarding.data?.enabled ? 'Replace' : 'Forward'}
+          {data?.enabled ? 'Replace' : 'Forward'}
         </Button>
-        {forwarding.data?.enabled && (
+        {data?.enabled && (
           <Button
             type="button"
             size="sm"
             variant="outline"
             disabled={save.isPending}
-            onClick={() =>
-              save.mutate({
-                path: { project_id: projectId, dsn_id: dsn.id },
-                body: { forward_dsn: null },
-              })
-            }
+            onClick={() => setConfirmStop(true)}
           >
             Stop
           </Button>
         )}
       </form>
+      <ConfirmDialog
+        open={confirmStop}
+        onOpenChange={setConfirmStop}
+        title="Stop forwarding?"
+        description={`Events stop reaching ${data?.target_host ?? 'the other tracker'}. To resume, paste the DSN again.`}
+        confirmLabel="Stop"
+        onConfirm={() => {
+          setConfirmStop(false)
+          stop()
+        }}
+      />
     </div>
   )
 }
 
-function DsnForwardingList({ projectId }: { projectId: number }) {
+/**
+ * What a forwarding DSN has done since its counts began: always the counts,
+ * then the last error, and whether replays go too.
+ */
+export function ForwardingFacts({
+  forwarding,
+  failing,
+  readAt,
+  admin,
+}: {
+  forwarding: DsnForwardingResponse
+  failing: boolean
+  /** When the status was read, for "today" in the error time. */
+  readAt: number
+  admin: boolean
+}) {
+  return (
+    <div className="space-y-1 text-xs">
+      <p className="tabular-nums">
+        {forwardingCounts(forwarding)}
+        {forwarding.last_success_at && (
+          <>
+            {' · last sent '}
+            <TimeAgo date={forwarding.last_success_at} />
+          </>
+        )}
+      </p>
+      <p className="text-muted-foreground">
+        Counted since {new Date(forwarding.stats_since).toLocaleString()}
+        {admin && (
+          <>
+            {' · '}
+            <Link className="underline" to="/settings/error-ingest">
+              Server status
+            </Link>
+          </>
+        )}
+      </p>
+      {forwarding.last_error && forwarding.last_error_at && (
+        <p
+          className={cn(
+            '[overflow-wrap:anywhere]',
+            failing ? 'text-destructive' : 'text-muted-foreground'
+          )}
+        >
+          Last error {errorTime(forwarding.last_error_at, new Date(readAt))}:{' '}
+          {forwarding.last_error}
+        </p>
+      )}
+      {!forwarding.replay_forwarded && (
+        <p className="text-muted-foreground">
+          Session replays are not forwarded: this service tracks visitors
+          without cookies.
+        </p>
+      )}
+    </div>
+  )
+}
+
+function DsnForwardingList({
+  projectId,
+  projectSlug,
+}: {
+  projectId: number
+  projectSlug: string | undefined
+}) {
   const dsns = useQuery(listDsnsOptions({ path: { project_id: projectId } }))
   if (dsns.isPending) return <FormSkeleton />
   if (dsns.isError) {
@@ -599,7 +689,13 @@ function DsnForwardingList({ projectId }: { projectId: number }) {
   if (active.length === 0) {
     return (
       <p className="text-sm text-muted-foreground">
-        No DSN yet. Create one in Setup, then forward its events here.
+        No DSN yet. Create one in Setup, then forward its events here.{' '}
+        <Link
+          className="underline"
+          to={`/projects/${projectSlug}/errors/setup`}
+        >
+          Open setup
+        </Link>
       </p>
     )
   }
@@ -616,7 +712,13 @@ function DsnForwardingList({ projectId }: { projectId: number }) {
  * Settings that act on issues without anyone clicking: auto-resolve, issues
  * opened by alert rules, N+1 detection and forwarding to another tracker.
  */
-export function ErrorAutomationSettings({ projectId }: { projectId: number }) {
+export function ErrorAutomationSettings({
+  projectId,
+  projectSlug,
+}: {
+  projectId: number
+  projectSlug?: string
+}) {
   const path = { project_id: projectId }
   const autoResolve = useQuery(getErrorAutoResolveOptions({ path }))
   const template = useQuery(getErrorIssueTemplateOptions({ path }))
@@ -624,7 +726,7 @@ export function ErrorAutomationSettings({ projectId }: { projectId: number }) {
   return (
     <div className="space-y-4">
       <PageHeader title="Automation" />
-      <Card>
+      <Card id="setting-error-auto-resolve">
         <CardHeader>
           <CardTitle className="text-base">Auto-resolve</CardTitle>
         </CardHeader>
@@ -646,7 +748,7 @@ export function ErrorAutomationSettings({ projectId }: { projectId: number }) {
           )}
         </CardContent>
       </Card>
-      <Card>
+      <Card id="setting-error-issue-template">
         <CardHeader>
           <CardTitle className="text-base">Issue template</CardTitle>
         </CardHeader>
@@ -668,7 +770,7 @@ export function ErrorAutomationSettings({ projectId }: { projectId: number }) {
           )}
         </CardContent>
       </Card>
-      <Card>
+      <Card id="setting-error-n-plus-one">
         <CardHeader>
           <CardTitle className="text-base">N+1 queries</CardTitle>
         </CardHeader>
@@ -690,15 +792,14 @@ export function ErrorAutomationSettings({ projectId }: { projectId: number }) {
           )}
         </CardContent>
       </Card>
-      <Card>
+      <Card id="setting-error-forwarding">
         <CardHeader>
-          <CardTitle className="text-base">Keep sending to Sentry</CardTitle>
-          <p className="text-sm text-muted-foreground">
-            Forward a DSN&apos;s events to another tracker while you try Temps.
-          </p>
+          <CardTitle className="text-base">
+            Forward to another tracker
+          </CardTitle>
         </CardHeader>
         <CardContent>
-          <DsnForwardingList projectId={projectId} />
+          <DsnForwardingList projectId={projectId} projectSlug={projectSlug} />
         </CardContent>
       </Card>
     </div>

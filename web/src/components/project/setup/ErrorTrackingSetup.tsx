@@ -33,7 +33,7 @@ import {
   Terminal,
 } from 'lucide-react'
 import { ReactNode, useEffect, useMemo, useState } from 'react'
-import { useNavigate } from 'react-router'
+import { Link, useNavigate } from 'react-router'
 
 interface ErrorTrackingSetupProps {
   project: ProjectResponse
@@ -992,6 +992,16 @@ ${platform.buildSnippet(platform.dsnExpression)}
                   showCopy
                 />
               </div>
+
+              <p className="text-sm text-muted-foreground">
+                Already using another tracker?{' '}
+                <Link
+                  className="font-medium text-foreground underline"
+                  to={`/projects/${project.slug}/errors/automation#setting-error-forwarding`}
+                >
+                  Forward events
+                </Link>
+              </p>
 
               <Callout tone="info" title="Browser policy and network reports">
                 <div className="space-y-3">
