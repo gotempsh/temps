@@ -413,6 +413,12 @@ pub struct PersonDeletionResponse {
     /// Visitors already deleted from PostgreSQL whose ClickHouse replica
     /// copies are still to be purged. A completed job always has 0.
     pub replica_visitors_pending: i32,
+    /// When the final ClickHouse sweep runs: the proxy can write request
+    /// logs under a deleted visitor's id for up to an hour after the
+    /// purge, so the job purges the same ids once more then. `null` when
+    /// it ran, or when there is no ClickHouse replica to sweep.
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub replica_sweep_after: Option<DateTime<Utc>>,
     #[schema(value_type = String, format = DateTime)]
     pub created_at: DateTime<Utc>,
     #[schema(value_type = Option<String>, format = DateTime)]

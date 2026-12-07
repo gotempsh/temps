@@ -73,9 +73,11 @@ const WRITE_RETRY_BASE_DELAY: Duration = Duration::from_millis(50);
 /// Ceiling for one backoff step.
 const WRITE_RETRY_MAX_DELAY: Duration = Duration::from_secs(1);
 
-/// TTL for the UUID → i32 id cache. Entries that haven't been accessed for
-/// this duration are evicted; the next flush will re-populate from the DB.
-const CACHE_TTL: Duration = Duration::from_secs(3600); // 1 hour
+/// TTL for the UUID → i32 id cache: an entry is evicted this long after it
+/// was inserted, and the next flush re-populates it from the DB. A person
+/// deletion re-purges ClickHouse after it, so this must stay the shared
+/// constant.
+const CACHE_TTL: Duration = temps_core::PROXY_ID_CACHE_TTL;
 
 // ── TrackingBatchHandle ──────────────────────────────────────────────────────
 

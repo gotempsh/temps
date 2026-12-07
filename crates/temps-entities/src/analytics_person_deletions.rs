@@ -65,6 +65,15 @@ pub struct Model {
     /// logs are not purged yet: a log linked only through its session is
     /// found by these ids once the sessions are deleted.
     pub replica_sessions_pending: Vec<i32>,
+    /// Visitors already purged from ClickHouse, purged once more at
+    /// `replica_sweep_after`: the proxy may still write request logs under
+    /// their ids while its id cache holds them.
+    pub replica_sweep_visitors: Vec<i32>,
+    /// Request sessions purged from ClickHouse, swept again likewise.
+    pub replica_sweep_sessions: Vec<i32>,
+    /// When the final ClickHouse sweep is due; `None` once it ran, or when
+    /// there is nothing to sweep.
+    pub replica_sweep_after: Option<DBDateTime>,
     pub requested_by: Option<i32>,
     pub created_at: DBDateTime,
     pub started_at: Option<DBDateTime>,

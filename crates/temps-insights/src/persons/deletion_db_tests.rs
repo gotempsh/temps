@@ -17,6 +17,118 @@ use super::types::PersonDeletionStatus;
 use crate::error::InsightsError;
 
 /// A replica that fails its first `failures` purges, then records each one.
+async fn make_sweep_due(db: &DatabaseConnection, deletion_id: i32) {
+    db.execute(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE analytics_person_deletions SET replica_sweep_after = now() - interval '1 second' \
+         WHERE id = $1",
+        [deletion_id.into()],
+    ))
+    .await
+    .expect("make the sweep due");
+}
+
+#[tokio::test]
+async fn the_replica_is_swept_again_once_the_proxy_cache_has_expired() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let (project_id, env) = create_project(&db, "deletion-sweep").await;
+    let laptop = create_visitor(&db, project_id, env, "laptop", Some("u-1"), None, 3).await;
+    let replica = FlakyReplica::new(0);
+    let deletions = PersonDeletionService::with_replica(
+        db.clone(),
+        Some(replica.clone() as Arc<dyn ReplicaPurge>),
+    );
+    let queued = deletions
+        .request(project_id, &PersonKey::User("u-1".into()), None)
+        .await
+        .expect("request");
+    assert!(
+        deletions
+            .run_pass()
+            .await
+            .expect("pass")
+            .expect("claimed")
+            .completed
+    );
+    assert_eq!(replica.purged(), vec![laptop]);
+
+    // Completed, with the final sweep scheduled after the proxy's id cache.
+    let done = deletions.get(project_id, queued.id).await.expect("status");
+    assert_eq!(done.status, PersonDeletionStatus::Completed);
+    let due = done.replica_sweep_after.expect("a sweep is scheduled");
+    let completed = done.completed_at.expect("completed");
+    let delay = chrono::Duration::from_std(super::deletion::REPLICA_SWEEP_DELAY).unwrap();
+    assert!(
+        due >= completed + delay - chrono::Duration::seconds(5),
+        "{due} vs {completed}"
+    );
+    assert!(
+        !deletions.run_sweep_once().await.expect("sweep"),
+        "not due yet"
+    );
+
+    // Due: a failing sweep keeps its ids and is retried later.
+    make_sweep_due(&db, queued.id).await;
+    replica.failures.store(1, Ordering::SeqCst);
+    assert!(deletions.run_sweep_once().await.expect("sweep"));
+    let retried = deletions.get(project_id, queued.id).await.expect("status");
+    assert!(retried.replica_sweep_after.expect("retry scheduled") > chrono::Utc::now());
+    assert_eq!(
+        replica.purged(),
+        vec![laptop],
+        "the failed sweep purged nothing"
+    );
+
+    // The retry purges the same visitor again, then the sweep is done.
+    make_sweep_due(&db, queued.id).await;
+    assert!(deletions.run_sweep_once().await.expect("sweep"));
+    assert_eq!(replica.purged(), vec![laptop, laptop]);
+    let swept = deletions.get(project_id, queued.id).await.expect("status");
+    assert_eq!(swept.replica_sweep_after, None);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COALESCE(SUM(cardinality(replica_sweep_visitors)), 0)::bigint AS n \
+             FROM analytics_person_deletions WHERE project_id = $1",
+            project_id
+        )
+        .await,
+        0
+    );
+    assert!(
+        !deletions.run_sweep_once().await.expect("sweep"),
+        "nothing left"
+    );
+}
+
+#[tokio::test]
+async fn a_deletion_without_a_replica_schedules_no_sweep() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let (project_id, env) = create_project(&db, "deletion-no-sweep").await;
+    create_visitor(&db, project_id, env, "laptop", Some("u-1"), None, 3).await;
+    let deletions = PersonDeletionService::with_replica(db.clone(), None);
+    let queued = deletions
+        .request(project_id, &PersonKey::User("u-1".into()), None)
+        .await
+        .expect("request");
+    assert!(
+        deletions
+            .run_pass()
+            .await
+            .expect("pass")
+            .expect("claimed")
+            .completed
+    );
+    let done = deletions.get(project_id, queued.id).await.expect("status");
+    assert_eq!(done.replica_sweep_after, None);
+}
+
 struct FlakyReplica {
     failures: AtomicUsize,
     purged: Mutex<Vec<i32>>,

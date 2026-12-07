@@ -24,6 +24,10 @@
 //! The ClickHouse purge runs after the commit, outside the delivery fence,
 //! so a slow replica never blocks event delivery for every project. A purge
 //! that fails stays recorded on the job and runs first on the next pass.
+//! The proxy resolves a visitor's id from its cookie through a cache, so for
+//! up to [`temps_core::PROXY_ID_CACHE_TTL`] it can still write request logs
+//! under a deleted id: the job keeps every id it purged and, once that cache
+//! can no longer hold them, purges them once more ([`REPLICA_SWEEP_DELAY`]).
 //!
 //! A batch that hits TimescaleDB's decompression limit on compressed chunks
 //! is halved and retried; a single visitor over the limit is retried with the
@@ -67,6 +71,13 @@ const BACKOFF_MAX_SECS: i64 = 3_600;
 /// Same bound the visitor retention job uses for compressed chunks.
 const DECOMPRESSION_LIMIT: i64 = 500_000;
 const POLL_INTERVAL: StdDuration = StdDuration::from_secs(10);
+/// How long after a job completes its final ClickHouse sweep runs: the
+/// proxy's id cache lifetime plus room for its last buffered batch and
+/// write retries to land.
+pub const REPLICA_SWEEP_DELAY: StdDuration =
+    StdDuration::from_secs(temps_core::PROXY_ID_CACHE_TTL.as_secs() + 300);
+/// A sweep that failed is tried again after this long.
+const SWEEP_RETRY_SECS: i64 = 600;
 const CLICKHOUSE_TIMEOUT: StdDuration = StdDuration::from_secs(120);
 
 pub fn sha256_hex(text: &str) -> String {
@@ -235,6 +246,7 @@ struct JobRow {
     last_error: Option<String>,
     retry_after: Option<DateTime<Utc>>,
     replica_pending: Vec<i32>,
+    replica_sweep_after: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
     started_at: Option<DateTime<Utc>>,
     completed_at: Option<DateTime<Utc>>,
@@ -245,7 +257,7 @@ const JOB_COLUMNS: &str = "id, project_id, subject_kind, user_id_sha256, visitor
      request_logs_deleted, sessions_deleted, performance_metrics_deleted, emails_deleted, \
      emails_redacted, revenue_events_anonymized, ai_usage_untagged, error_groups_redacted, \
      notifications_deleted, alarms_deleted, attempts, last_error, retry_after, \
-     replica_pending, created_at, started_at, completed_at";
+     replica_pending, replica_sweep_after, created_at, started_at, completed_at";
 
 impl JobRow {
     fn into_response(self) -> PersonDeletionResponse {
@@ -274,11 +286,21 @@ impl JobRow {
             last_error: self.last_error,
             retry_after: self.retry_after,
             replica_visitors_pending: self.replica_pending.len() as i32,
+            replica_sweep_after: self.replica_sweep_after,
             created_at: self.created_at,
             started_at: self.started_at,
             completed_at: self.completed_at,
         }
     }
+}
+
+#[derive(Debug, FromQueryResult)]
+struct SweepRow {
+    id: i32,
+    project_id: i32,
+    replica_sweep_visitors: Vec<i32>,
+    replica_sweep_sessions: Vec<i32>,
+    replica_sweep_after: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -991,8 +1013,12 @@ impl PersonDeletionService {
         let sql = match &outcome {
             Ok(()) => format!(
                 "UPDATE analytics_person_deletions SET status = 'completed', lease_until = NULL, \
-                     retry_after = NULL, last_error = NULL, completed_at = now(), updated_at = now() \
+                     retry_after = NULL, last_error = NULL, completed_at = now(), updated_at = now(), \
+                     replica_sweep_after = CASE \
+                         WHEN cardinality(replica_sweep_visitors) + cardinality(replica_sweep_sessions) > 0 \
+                         THEN now() + make_interval(secs => {}) END \
                  WHERE id = {id} AND {}",
+                b.push(REPLICA_SWEEP_DELAY.as_secs() as f64),
                 held_by(&mut b, &job)
             ),
             Err(e) => {
@@ -1062,6 +1088,93 @@ impl PersonDeletionService {
             batch_halvings: stats.batch_halvings,
             limit_lifts: stats.limit_lifts,
         }))
+    }
+
+    /// Run at most one due ClickHouse sweep. Returns whether one was found.
+    ///
+    /// Claimed by pushing `replica_sweep_after` past a lease, so two workers
+    /// never sweep the same job; cleared only by the claim that ran it. A
+    /// failed sweep keeps its ids and is tried again after
+    /// [`SWEEP_RETRY_SECS`].
+    pub async fn run_sweep_once(&self) -> Result<bool, InsightsError> {
+        let sql = format!(
+            "UPDATE analytics_person_deletions \
+             SET replica_sweep_after = now() + interval '{LEASE_SECS} seconds', updated_at = now() \
+             WHERE id = ( \
+                 SELECT id FROM analytics_person_deletions \
+                 WHERE status = 'completed' AND replica_sweep_after <= now() \
+                 ORDER BY replica_sweep_after LIMIT 1 FOR UPDATE SKIP LOCKED \
+             ) RETURNING id, project_id, replica_sweep_visitors, replica_sweep_sessions, \
+                 replica_sweep_after"
+        );
+        let Some(sweep) = SweepRow::find_by_statement(statement(sql, Binds::default()))
+            .one(self.db.as_ref())
+            .await
+            .map_err(InsightsError::db(0, "claim a person deletion sweep"))?
+        else {
+            return Ok(false);
+        };
+        let swept = match &self.replica {
+            Some(replica) => self.sweep(replica.as_ref(), &sweep).await,
+            // The replica was turned off since: nothing left to sweep.
+            None => Ok(()),
+        };
+        let mut b = Binds::default();
+        let sql = match &swept {
+            Ok(()) => format!(
+                "UPDATE analytics_person_deletions SET replica_sweep_visitors = '{{}}', \
+                     replica_sweep_sessions = '{{}}', replica_sweep_after = NULL, updated_at = now() \
+                 WHERE id = {} AND replica_sweep_after = {}",
+                b.push(sweep.id),
+                b.push(sweep.replica_sweep_after),
+            ),
+            Err(_) => format!(
+                "UPDATE analytics_person_deletions \
+                 SET replica_sweep_after = now() + make_interval(secs => {}), updated_at = now() \
+                 WHERE id = {} AND replica_sweep_after = {}",
+                b.push(SWEEP_RETRY_SECS as f64),
+                b.push(sweep.id),
+                b.push(sweep.replica_sweep_after),
+            ),
+        };
+        self.db
+            .execute(statement(sql, b))
+            .await
+            .map_err(InsightsError::db(
+                sweep.project_id,
+                format!("record the final sweep of person deletion {}", sweep.id),
+            ))?;
+        match swept {
+            Ok(()) => info!(
+                project_id = sweep.project_id,
+                deletion_id = sweep.id,
+                visitors = sweep.replica_sweep_visitors.len(),
+                sessions = sweep.replica_sweep_sessions.len(),
+                "Person deletion's final ClickHouse sweep ran"
+            ),
+            Err(e) => warn!(
+                project_id = sweep.project_id,
+                deletion_id = sweep.id,
+                retry_in_secs = SWEEP_RETRY_SECS,
+                error = %e,
+                "Person deletion's final ClickHouse sweep failed; it will be retried"
+            ),
+        }
+        Ok(true)
+    }
+
+    async fn sweep(
+        &self,
+        replica: &dyn ReplicaPurge,
+        sweep: &SweepRow,
+    ) -> Result<(), InsightsError> {
+        for chunk in sweep.replica_sweep_sessions.chunks(PURGE_VISITORS) {
+            replica.purge_sessions(sweep.project_id, chunk).await?;
+        }
+        for chunk in sweep.replica_sweep_visitors.chunks(PURGE_VISITORS) {
+            replica.purge_visitors(sweep.project_id, chunk).await?;
+        }
+        Ok(())
     }
 
     /// Every visitor the job covers now: the stored ids still present, plus
@@ -1311,12 +1424,14 @@ impl PersonDeletionService {
             let sql = format!(
                 "UPDATE analytics_person_deletions \
                  SET replica_sessions_pending = \
-                         ARRAY(SELECT v FROM unnest(replica_sessions_pending) AS v WHERE v <> ALL({}::int4[])), \
+                         ARRAY(SELECT v FROM unnest(replica_sessions_pending) AS v WHERE v <> ALL({chunk}::int4[])), \
+                     replica_sweep_sessions = \
+                         ARRAY(SELECT DISTINCT v FROM unnest(replica_sweep_sessions || {chunk}::int4[]) AS v), \
                      lease_until = now() + interval '{LEASE_SECS} seconds', updated_at = now() \
                  WHERE id = {} AND {}",
-                b.push(chunk.to_vec()),
                 b.push(job.id),
-                held_by(&mut b, job)
+                held_by(&mut b, job),
+                chunk = b.push(chunk.to_vec()),
             );
             let recorded = self
                 .db
@@ -1339,12 +1454,14 @@ impl PersonDeletionService {
             let mut b = Binds::default();
             let sql = format!(
                 "UPDATE analytics_person_deletions \
-                 SET replica_pending = ARRAY(SELECT v FROM unnest(replica_pending) AS v WHERE v <> ALL({}::int4[])), \
+                 SET replica_pending = ARRAY(SELECT v FROM unnest(replica_pending) AS v WHERE v <> ALL({chunk}::int4[])), \
+                     replica_sweep_visitors = \
+                         ARRAY(SELECT DISTINCT v FROM unnest(replica_sweep_visitors || {chunk}::int4[]) AS v), \
                      lease_until = now() + interval '{LEASE_SECS} seconds', updated_at = now() \
                  WHERE id = {} AND {}",
-                b.push(chunk.to_vec()),
                 b.push(job.id),
-                held_by(&mut b, job)
+                held_by(&mut b, job),
+                chunk = b.push(chunk.to_vec()),
             );
             let recorded = self
                 .db
@@ -1405,6 +1522,17 @@ pub fn spawn_deletion_worker(service: Arc<PersonDeletionService>) {
                     }
                 }
             }
+            // Then the final ClickHouse sweeps that are due.
+            loop {
+                match service.run_sweep_once().await {
+                    Ok(true) => continue,
+                    Ok(false) => break,
+                    Err(e) => {
+                        error!(error = %e, "Person deletion worker could not run a sweep");
+                        break;
+                    }
+                }
+            }
         }
     });
 }
@@ -1445,6 +1573,10 @@ mod tests {
                 Option::<DateTime<Utc>>::None.into(),
             ),
             ("replica_pending".to_string(), Vec::<i32>::new().into()),
+            (
+                "replica_sweep_after".to_string(),
+                Option::<DateTime<Utc>>::None.into(),
+            ),
             ("created_at".to_string(), now.into()),
             (
                 "started_at".to_string(),
