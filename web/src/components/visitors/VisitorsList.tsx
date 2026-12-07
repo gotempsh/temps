@@ -115,9 +115,15 @@ export function VisitorsList({
   const filters = useFilterState(visitorFilters, { dropParams: ['filters'] })
   const activityOnly = !filters.values.activity
   const hasFilters = filters.activeCount > 0
-  // A range other than the default can hide older visitors: an empty list
-  // then says so, rather than "No visitors yet".
-  const narrowedRange = timeRange !== '30d'
+  // A range other than the default: an empty list then names it, rather than
+  // "No visitors yet". "Last 30 days" is offered only when it widens the range;
+  // past 30 days it would narrow it.
+  const otherRange = timeRange !== '30d'
+  const resolvedRange = resolveTimeRange(timeRange, initialNow)
+  const shorterRange =
+    otherRange &&
+    Date.parse(resolvedRange.to) - Date.parse(resolvedRange.from) <
+      30 * 86_400_000
   const { visibleKeys, changeColumns, resetColumns } = useTableColumns({
     options: VISITOR_COLUMNS,
     defaults: DEFAULT_VISITOR_COLUMNS,
@@ -375,15 +381,17 @@ export function VisitorsList({
             title={
               hasFilters
                 ? 'No matching visitors'
-                : narrowedRange
+                : otherRange
                   ? `No visitors in ${rangePhrase(timeRange)}`
                   : 'No visitors yet'
             }
             description={
               hasFilters
                 ? `Nothing in ${rangePhrase(timeRange)} matches ${filters.summaryWith(optionSources)}.`
-                : narrowedRange
-                  ? 'Try a longer time range.'
+                : otherRange
+                  ? shorterRange
+                    ? 'Try a longer time range.'
+                    : 'Try another time range.'
                   : 'Visitors with recorded activity will appear here.'
             }
             action={
@@ -391,7 +399,7 @@ export function VisitorsList({
                 <Button variant="outline" onClick={filters.clear}>
                   Clear filters
                 </Button>
-              ) : narrowedRange ? (
+              ) : shorterRange ? (
                 <Button
                   variant="outline"
                   onClick={() =>

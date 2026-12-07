@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { ChevronLeft, ChevronRight, ListFilter, Search, X } from 'lucide-react'
 import {
   Button,
@@ -21,7 +21,7 @@ import { sameValue } from './codec'
 import { FieldEditor } from './editors/field-editor'
 import {
   PendingEditContext,
-  type PendingEdit,
+  usePendingEditSlot,
 } from './editors/use-debounced-commit'
 import { FilterChip } from './filter-chip'
 import { FilterFieldList } from './filter-menu'
@@ -140,12 +140,9 @@ export function FilterBar<Fields extends readonly FilterField[]>({
   // The open editor's typed-but-unapplied value. Dismissing the editor applies
   // it; removing or clearing the filter drops it, so a late write cannot bring
   // a removed filter back.
-  const pendingEdit = useRef<PendingEdit | null>(null)
-  const registerEdit = useCallback((edit: PendingEdit | null) => {
-    pendingEdit.current = edit
-  }, [])
-  const finishEdit = () => pendingEdit.current?.flush()
-  const dropEdit = () => pendingEdit.current?.cancel()
+  const pendingEdit = usePendingEditSlot()
+  const finishEdit = pendingEdit.flush
+  const dropEdit = pendingEdit.cancel
 
   const openEditor = (id: string) => onOpenField?.(id as Fields[number]['id'])
   const set = (id: string, value: AnyFilterValue | undefined) =>
@@ -185,7 +182,7 @@ export function FilterBar<Fields extends readonly FilterField[]>({
             {field.label}
           </p>
         ) : null}
-        <PendingEditContext.Provider value={registerEdit}>
+        <PendingEditContext.Provider value={pendingEdit}>
           <FieldEditor
             key={id}
             field={field}

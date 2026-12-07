@@ -155,20 +155,27 @@ export function useFilterState<Fields extends readonly FilterField[]>(
   )
   useEffect(() => () => clearTimeout(timer.current), [])
 
-  // Back or Forward during the pause restores another state of the page; the
-  // abandoned text must not be written over it.
-  const { key } = useLocation()
-  const navigationType = useNavigationType()
-  useEffect(() => {
-    if (navigationType !== 'POP') return
-    clearTimeout(timer.current)
-    pending.current = null
-  }, [key, navigationType])
-
   const [searchText, setSearchText, resetSearchText] = useUrlBoundText(
     urlSearch,
     commitSearch
   )
+
+  // Back or Forward during the pause restores another state of the page; the
+  // abandoned text must not be written over it, and the box shows the restored
+  // text at once (two entries can share a search, so the URL may not change).
+  const { key } = useLocation()
+  const navigationType = useNavigationType()
+  const restored = useRef(urlSearch)
+  useEffect(() => {
+    restored.current = urlSearch
+  })
+  useEffect(() => {
+    if (navigationType !== 'POP') return
+    const abandoned = pending.current !== null
+    clearTimeout(timer.current)
+    pending.current = null
+    if (abandoned) resetSearchText(restored.current)
+  }, [key, navigationType, resetSearchText])
   /** Clears every filter, preset and the search text; never the time range. */
   const clear = useCallback(() => {
     clearTimeout(timer.current)

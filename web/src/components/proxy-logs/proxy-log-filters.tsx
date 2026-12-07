@@ -464,10 +464,22 @@ export function proxyLogWindow(
   scoped: boolean
 ): ProxyLogWindow {
   const range = params.get('time_range')
-  const start = validDate(params.get('start_date'))
-  const end = validDate(params.get('end_date'))
-  const legacy = range === 'custom' || (!range && (start || end))
+  const rawStart = params.get('start_date')
+  const rawEnd = params.get('end_date')
+  const start = validDate(rawStart)
+  const end = validDate(rawEnd)
+  const legacy = range === 'custom' || (!range && (rawStart || rawEnd))
   let window: ProxyLogWindow
+  // A bound the link carries but that cannot be read is an error to show, not
+  // a missing bound to fill in with a default.
+  if (legacy && ((rawStart && !start) || (rawEnd && !end))) {
+    return {
+      range: `custom:${rawStart ?? ''}/${rawEnd ?? ''}`,
+      start: rawStart ?? '',
+      end: rawEnd,
+      problem: 'invalid',
+    }
+  }
   if (legacy && (start || end)) {
     const from =
       start ?? new Date(Date.parse(end as string) - HOUR_MS).toISOString()

@@ -347,6 +347,24 @@ test('empty filtered results clear every filter but keep the time range and unre
   view.dispose()
 })
 
+test('an empty range wider than 30 days does not offer the narrower default as a longer one', async () => {
+  const view = mount({
+    initial: `${base}?time_range=90d`,
+    read: () =>
+      jsonResponse({
+        ...result,
+        visitors: [],
+        filtered_count: 0,
+        total_count: 0,
+      }),
+  })
+  await view.findByText('No visitors in the last 90 days')
+  expect(view.getByText('Try another time range.')).toBeDefined()
+  expect(view.queryByText('Try a longer time range.')).toBeNull()
+  expect(view.queryByRole('button', { name: 'Last 30 days' })).toBeNull()
+  view.dispose()
+})
+
 test('out-of-range pagination is clamped and invalid page sizes are bounded', async () => {
   const view = mount({ initial: `${base}?page=999&limit=-4` })
   await view.findByRole('table', { name: 'Visitors' })

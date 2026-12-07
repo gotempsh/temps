@@ -162,10 +162,13 @@ function currentWindow(params: URLSearchParams, scoped: boolean) {
 function WindowProblem({
   problem,
   maxDays,
+  scoped,
   onFix,
 }: {
   problem: 'invalid' | 'too-long'
   maxDays: number
+  /** A service is chosen: the limit is the longest there is, not a missing service. */
+  scoped: boolean
   onFix: (range: string) => void
 }) {
   return problem === 'too-long' ? (
@@ -173,8 +176,16 @@ function WindowProblem({
       size="compact"
       variant="empty"
       icon={CalendarClock}
-      title={`Ranges over ${maxDays} days need a service`}
-      description={`Without a service, proxy logs cover at most ${maxDays} days. Choose a service, or a shorter range.`}
+      title={
+        scoped
+          ? `Proxy logs cover at most ${maxDays} days`
+          : `Ranges over ${maxDays} days need a service`
+      }
+      description={
+        scoped
+          ? 'Choose a shorter range.'
+          : `Without a service, proxy logs cover at most ${maxDays} days. Choose a service, or a shorter range.`
+      }
       action={
         <Button variant="outline" onClick={() => onFix(`${maxDays}d`)}>
           Last {maxDays} days
@@ -548,6 +559,7 @@ export function ProxyLogsDataTable({
           <WindowProblem
             problem={timeWindow.problem}
             maxDays={proxyLogMaxRangeDays(scoped)}
+            scoped={scoped}
             onFix={(range) => changeTimeRange(range)}
           />
         ) : isLoading ? (

@@ -10,6 +10,7 @@ import {
   waitFor,
   within,
 } from '@testing-library/react'
+import { useState } from 'react'
 import { MemoryRouter, useLocation, useNavigate } from 'react-router'
 import { installBrowserWindow } from '../../../../src/test/dom'
 import { FilterBar } from './filter-bar'
@@ -367,4 +368,64 @@ test('Clear all empties the search box at once, even before its text was written
   await waitFor(() => expect(box.value).toBe(''))
   await pause(400)
   expect(view.search().toString()).toBe('time_range=7d')
+})
+
+test('crossing the phone breakpoint applies what an open editor holds', async () => {
+  const width = window.innerWidth
+  try {
+    const view = mount('/?status_code=200')
+    fireEvent.click(
+      view.getByRole('button', { name: 'Edit Status code filter' })
+    )
+    const box = await view.findByRole('textbox', { name: 'Status code' })
+    fireEvent.change(box, { target: { value: '404' } })
+    act(() => happyDOM()?.setViewport({ width: 390 }))
+    await waitFor(() => expect(view.search().get('status_code')).toBe('404'))
+  } finally {
+    happyDOM()?.setViewport({ width })
+  }
+})
+
+function LeavingPage() {
+  const [shown, setShown] = useState(true)
+  const location = useLocation()
+  return (
+    <>
+      {shown ? <Bar /> : null}
+      <output data-testid="page-search">{location.search}</output>
+      <button type="button" onClick={() => setShown(false)}>
+        Leave page
+      </button>
+    </>
+  )
+}
+
+test('a page that goes away with an editor open writes nothing', async () => {
+  const view = render(
+    <MemoryRouter initialEntries={['/?status_code=200']}>
+      <LeavingPage />
+    </MemoryRouter>
+  )
+  fireEvent.click(view.getByRole('button', { name: 'Edit Status code filter' }))
+  const box = await view.findByRole('textbox', { name: 'Status code' })
+  fireEvent.change(box, { target: { value: '404' } })
+  fireEvent.click(view.getByRole('button', { name: 'Leave page' }))
+  await pause(400)
+  expect(view.getByTestId('page-search').textContent).toBe('?status_code=200')
+})
+
+test('Back to an entry with the same search puts its text back at once', async () => {
+  const view = mount(['/?path=%2Fa&method=GET', '/?path=%2Fa&method=POST'], {
+    debounceMs: 100,
+  })
+  const box = view.getByRole('searchbox', {
+    name: 'Search path',
+  }) as HTMLInputElement
+  fireEvent.change(box, { target: { value: '/abandoned' } })
+  fireEvent.click(view.getByRole('button', { name: 'History back' }))
+  await waitFor(() => expect(view.search().get('method')).toBe('GET'))
+  await pause(50)
+  expect(box.value).toBe('/a')
+  await pause(250)
+  expect(view.search().get('path')).toBe('/a')
 })

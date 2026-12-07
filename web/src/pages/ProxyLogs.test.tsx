@@ -406,6 +406,17 @@ test('removing the service from a 30-day window explains the limit instead of se
   view.unmount()
 })
 
+test('a scoped window past 30 days asks for a shorter range, not a service', async () => {
+  const view = mountFiltered('/proxy-logs?project_id=42&time_range=31d')
+  await view.findByText('Proxy logs cover at most 30 days')
+  expect(view.queryByText('Ranges over 7 days need a service')).toBeNull()
+  expect(view.requests).toHaveLength(0)
+  fireEvent.click(view.getByRole('button', { name: 'Last 30 days' }))
+  await waitFor(() => expect(view.location().get('time_range')).toBe('30d'))
+  await view.findByText('/checkout/1')
+  view.unmount()
+})
+
 test('a link whose window ends before it starts says so and offers the last hour', async () => {
   const view = mountFiltered(
     '/proxy-logs?time_range=custom:2026-11-01T10:00:00.000Z/2026-11-01T09:00:00.000Z'

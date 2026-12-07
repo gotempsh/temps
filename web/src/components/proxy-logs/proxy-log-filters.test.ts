@@ -233,6 +233,19 @@ describe('proxyLogWindow', () => {
     expect(read({ time_range: 'custom:soon/later' }).problem).toBe('invalid')
   })
 
+  test('an unreadable old-style bound is reported, not treated as missing', () => {
+    expect(
+      read({ time_range: 'custom', start_date: 'soon', end_date: to }).problem
+    ).toBe('invalid')
+    expect(read({ start_date: from, end_date: 'later' }).problem).toBe(
+      'invalid'
+    )
+    expect(
+      read({ time_range: 'custom', start_date: 'soon', end_date: 'later' })
+        .problem
+    ).toBe('invalid')
+  })
+
   test('like the server, an open end gets five minutes of slack and a fixed end none', () => {
     const minutesPastSevenDays = (minutes: number) =>
       new Date(now - 7 * 86_400_000 - minutes * 60_000).toISOString()
