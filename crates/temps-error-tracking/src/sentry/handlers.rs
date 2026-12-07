@@ -6636,6 +6636,9 @@ mod tests {
                 Some(expected),
                 "Official SDK fixture failed; credential-bearing output suppressed"
             );
+            // Ingest acknowledges once an event is spooled; write what the SDK
+            // sent before any assertion reads the database.
+            self.ctx.digest().await;
             let stdout = std::str::from_utf8(&output.stdout).expect("SDK summary is not UTF8");
             serde_json::from_str(stdout.lines().last().expect("SDK summary missing"))
                 .expect("SDK summary is not JSON")
