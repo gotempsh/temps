@@ -630,16 +630,17 @@ struct HeartbeatAck {
     labels_refused: Option<String>,
 }
 
-/// Put the overlay addresses just listed into heartbeat `body`, stamped
-/// once, now ([`crate::observation::next`]). The heartbeat's retries resend
-/// this body, so a resent report carries the stamp of its listing and the
-/// control plane can tell it from a newer one.
+/// Put the overlay addresses just listed into heartbeat `body`, with the
+/// stamp of their listing ([`crate::observation::observe_all`]). The
+/// heartbeat's retries resend this body, so a resent report carries the
+/// stamp of its listing and the control plane can tell it from a newer one.
 fn add_overlay_addresses(
     body: &mut serde_json::Value,
     addresses: &[crate::overlay_addresses::OverlayAddress],
+    listed: &temps_service_protocol::ObservationStamp,
 ) {
     body["overlay_addresses"] = serde_json::json!(addresses);
-    body["overlay_addresses_observed"] = serde_json::json!(crate::observation::next());
+    body["overlay_addresses_observed"] = serde_json::json!(listed);
 }
 
 /// What a successful heartbeat's response says, or `None` for one that cannot
@@ -1007,12 +1008,17 @@ fn spawn_heartbeat_loop(
             beats_since_addresses_sent = beats_since_addresses_sent.saturating_add(1);
             let mut addresses_to_send = None;
             if let Some(docker) = docker.as_ref() {
-                match crate::overlay_addresses::collect(docker).await {
+                // Stamped as listed, in the order of every read of one
+                // container ([`crate::observation::observe_all`]).
+                let (listed, stamp) =
+                    crate::observation::observe_all(crate::overlay_addresses::collect(docker))
+                        .await;
+                match listed {
                     Ok(addresses) => {
                         if addresses_sent.as_ref() != Some(&addresses)
                             || beats_since_addresses_sent >= OVERLAY_ADDRESSES_RESEND_BEATS
                         {
-                            add_overlay_addresses(&mut body, &addresses);
+                            add_overlay_addresses(&mut body, &addresses, &stamp);
                             addresses_to_send = Some(addresses);
                         }
                     }
@@ -1777,8 +1783,8 @@ pub(crate) async fn serve_mtls(
 pub(crate) mod tests {
     use super::*;
 
-    /// The overlay report is stamped when its body is built, not when it is
-    /// sent: a retry resends the same stamp, and the next listing gets a
+    /// The overlay report carries the stamp of its listing, not of when it
+    /// is sent: a retry resends the same stamp, and the next listing gets a
     /// newer one.
     #[test]
     fn an_overlay_report_is_stamped_once_when_listed() {
@@ -1787,7 +1793,7 @@ pub(crate) mod tests {
             ip: "10.0.4.12".to_string(),
         }];
         let mut body = serde_json::json!({});
-        add_overlay_addresses(&mut body, &addresses);
+        add_overlay_addresses(&mut body, &addresses, &crate::observation::next());
         let sent: temps_service_protocol::ObservationStamp =
             serde_json::from_value(body["overlay_addresses_observed"].clone()).unwrap();
         // What a retry sends is this same body.
@@ -1799,7 +1805,7 @@ pub(crate) mod tests {
         assert_eq!(body["overlay_addresses"][0]["ip"], "10.0.4.12");
 
         let mut next = serde_json::json!({});
-        add_overlay_addresses(&mut next, &addresses);
+        add_overlay_addresses(&mut next, &addresses, &crate::observation::next());
         let listed_again: temps_service_protocol::ObservationStamp =
             serde_json::from_value(next["overlay_addresses_observed"].clone()).unwrap();
         assert!(listed_again.is_newer_than(&sent));

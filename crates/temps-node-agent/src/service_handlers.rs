@@ -616,10 +616,14 @@ async fn run_service_create(
             // We always inspect now because the overlay IP is independent of the
             // auto-assign port path.
             let mut compute_ip: Option<String> = None;
-            match docker
-                .inspect_container(&container_name, None::<InspectContainerOptions>)
-                .await
-            {
+            // Stamped as it is read, in the order of every other read of
+            // this container ([`crate::observation::observe_container`]).
+            let (inspected, stamp) = crate::observation::observe_container(
+                &container_name,
+                docker.inspect_container(&container_name, None::<InspectContainerOptions>),
+            )
+            .await;
+            match inspected {
                 Ok(info) => {
                     if has_auto_assign && first_host_port == 0 {
                         if let Some(network_settings) = &info.network_settings {
@@ -666,7 +670,7 @@ async fn run_service_create(
                 "Service container created and started"
             );
 
-            let observed = compute_ip.as_ref().map(|_| crate::observation::next());
+            let observed = compute_ip.as_ref().map(|_| stamp);
             ok_response(ServiceCreateResponse {
                 container_id: response.id,
                 container_name,
@@ -1080,10 +1084,14 @@ pub async fn create_service_workload(
     let mut host_port = plan.host_port().unwrap_or(0);
     let mut compute_ip = None;
     let mut container_id = String::new();
-    match docker
-        .inspect_container(&container_name, None::<InspectContainerOptions>)
-        .await
-    {
+    // Stamped as it is read, in the order of every other read of this
+    // container ([`crate::observation::observe_container`]).
+    let (inspected, stamp) = crate::observation::observe_container(
+        &container_name,
+        docker.inspect_container(&container_name, None::<InspectContainerOptions>),
+    )
+    .await;
+    match inspected {
         Ok(info) => {
             container_id = info.id.clone().unwrap_or_default();
             if host_port == 0 {
@@ -1116,7 +1124,7 @@ pub async fn create_service_workload(
         workload_mode = "enforce",
         "Database container created from its workload spec and started"
     );
-    let observed = compute_ip.as_ref().map(|_| crate::observation::next());
+    let observed = compute_ip.as_ref().map(|_| stamp);
     ok_response(ServiceCreateResponse {
         container_id,
         container_name,
@@ -1457,10 +1465,15 @@ pub async fn service_status(
         }
     };
 
-    match docker
-        .inspect_container(&name, None::<InspectContainerOptions>)
-        .await
-    {
+    // Stamped as it is read, in the order of every other read of this
+    // container ([`crate::observation::observe_container`]): a status call
+    // still waiting for Docker is not stamped after one that read later.
+    let (inspected, stamp) = crate::observation::observe_container(
+        &name,
+        docker.inspect_container(&name, None::<InspectContainerOptions>),
+    )
+    .await;
+    match inspected {
         Ok(info) => {
             let state_info = info.state.as_ref();
             let running = state_info.and_then(|s| s.running).unwrap_or(false);
@@ -1484,8 +1497,7 @@ pub async fn service_status(
             } else {
                 None
             };
-            // Stamped after the inspect: never older than what it read.
-            let observed = compute_ip.as_ref().map(|_| crate::observation::next());
+            let observed = compute_ip.as_ref().map(|_| stamp);
             ok_response(ServiceStatus {
                 container_name: name,
                 container_id,
