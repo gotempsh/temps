@@ -591,7 +591,7 @@ async fn send(lb: &LoadBalancer, raw_request: &str, ip: &str) -> Reply {
         answered,
         head,
         body,
-        ctx,
+        ctx: *ctx,
         request,
     }
 }
@@ -1623,7 +1623,7 @@ async fn send_on_socket(
         answered,
         head,
         body,
-        ctx,
+        ctx: *ctx,
         request,
     }
 }

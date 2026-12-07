@@ -1654,6 +1654,48 @@ mod preflight_bind_tests {
         );
     }
 
+    /// Pingora allocates the future that serves a request when the
+    /// connection is accepted, and holds it while the connection sits idle.
+    /// The proxy context lives inside that future unless it is boxed, which
+    /// doubled what every idle connection held.
+    #[tokio::test]
+    async fn an_idle_connection_holds_no_request_context() {
+        use pingora_core::apps::HttpServerApp;
+        use pingora_core::protocols::http::ServerSession;
+        use pingora_core::upstreams::peer::HttpPeer;
+        use pingora_proxy::{ProxyHttp, Session};
+
+        struct SameContext;
+        #[async_trait]
+        impl ProxyHttp for SameContext {
+            type CTX = <crate::proxy::LoadBalancer as ProxyHttp>::CTX;
+            fn new_ctx(&self) -> Self::CTX {
+                unreachable!("the request future is measured, never polled")
+            }
+            async fn upstream_peer(
+                &self,
+                _: &mut Session,
+                _: &mut Self::CTX,
+            ) -> pingora_core::Result<Box<HttpPeer>> {
+                unreachable!("the request future is measured, never polled")
+            }
+        }
+
+        let conf = Arc::new(pingora_core::server::configuration::ServerConf::default());
+        let proxy = Arc::new(pingora_proxy::http_proxy(&conf, SameContext));
+        let (_shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+        let session = ServerSession::new_http1(Box::new(std::io::Cursor::new(Vec::<u8>::new())));
+        let request = proxy.process_new_http(session, &shutdown);
+
+        let held = std::mem::size_of_val(&*request);
+        assert!(
+            held <= 8 * 1024,
+            "an idle connection holds a {held}-byte request future; \
+             a {}-byte context inline would add to it",
+            std::mem::size_of::<crate::proxy::ProxyContext>()
+        );
+    }
+
     #[test]
     fn check_address_bindable_succeeds_on_free_port() {
         // Bind to an OS-assigned ephemeral port, then release it immediately so
