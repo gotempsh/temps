@@ -765,6 +765,10 @@ impl ExternalServiceManager {
                     // Each cluster member uses a unique port assigned by the
                     // manager. Map container_port = host_port to avoid conflicts.
                     let volume_name = format!("{}_data", result.container_name);
+                    // Never an address another record on the node still names.
+                    let overlay = self
+                        .cluster_member_overlay_hint(service_id, node_id)
+                        .await?;
                     let limits_for_remote = if member_params.resource_limits.is_unlimited() {
                         None
                     } else {
@@ -783,6 +787,7 @@ impl ExternalServiceManager {
                         network: Some(temps_core::NETWORK_NAME.to_string()),
                         command: member_params.command,
                         resource_limits: limits_for_remote,
+                        overlay: Some(overlay),
                     };
 
                     let response = client.create_service(remote_params).await.map_err(|e| {

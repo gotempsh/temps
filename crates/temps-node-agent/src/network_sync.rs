@@ -2198,6 +2198,9 @@ pub fn mesh_doctor_expectations(
                     endpoint: parsed.endpoint,
                     address: parsed.address,
                     relayed: parsed.relayed,
+                    // The snapshot does not say which peers are offline;
+                    // the control plane's doctor does.
+                    offline: false,
                 })
                 .map_err(|e| e.to_string())
         })
@@ -2237,6 +2240,7 @@ fn worker_probe_targets(
                 address: *address,
                 overlay_gateway: Some(*gateway),
                 agent_api: None,
+                offline: false,
             },
         )
         .collect();

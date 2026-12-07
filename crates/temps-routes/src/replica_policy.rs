@@ -47,6 +47,21 @@ struct CountedFailure {
     was_probe: bool,
 }
 
+/// What a failed connection says about the replica.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectFailureKind {
+    /// The replica's host answered and refused: the process is not
+    /// listening (starting, restarting). Cheap to find out, and often
+    /// over in a moment, so it takes
+    /// [`OUTLIER_CONSECUTIVE_CONNECT_FAILURES`] in a row.
+    Refused,
+    /// Nothing answered: the connect timed out, there is no route, or a
+    /// connection's data went unacknowledged until the kernel gave up. The
+    /// host is down or cut off, and every further request would wait the
+    /// whole timeout to learn it again, so the first one ejects.
+    Unreachable,
+}
+
 /// What a recorded connect failure did to the replica.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectFailureOutcome {
@@ -152,17 +167,23 @@ impl ReplicaState {
         self.connect.fetch_or(PROBE_BIT, Ordering::SeqCst);
     }
 
-    /// A new connection to the replica could not be made (refused, timed
-    /// out or no route). After [`OUTLIER_CONSECUTIVE_CONNECT_FAILURES`] in a
-    /// row, or when the probe after an ejection fails, the replica leaves
-    /// rotation for a backoff that doubles each time.
-    pub fn record_connect_failure(&self) -> ConnectFailureOutcome {
-        self.record_connect_failure_at(now_ms())
+    /// A connection to the replica could not be made, or died unanswered.
+    /// A refused connect takes [`OUTLIER_CONSECUTIVE_CONNECT_FAILURES`] in a
+    /// row, an unreachable replica one; the failed probe after an ejection
+    /// always ejects again. The replica then leaves rotation for a backoff
+    /// that doubles each time.
+    pub fn record_connect_failure(&self, kind: ConnectFailureKind) -> ConnectFailureOutcome {
+        self.record_failure_at(now_ms(), kind)
     }
 
+    #[cfg(test)]
     fn record_connect_failure_at(&self, now: u64) -> ConnectFailureOutcome {
+        self.record_failure_at(now, ConnectFailureKind::Refused)
+    }
+
+    fn record_failure_at(&self, now: u64, kind: ConnectFailureKind) -> ConnectFailureOutcome {
         let counted = self.count_connect_failure();
-        self.decide_after_failure(counted, now)
+        self.decide_after_failure(counted, kind, now)
     }
 
     /// Count a failed connect and take the probe flag, in one step.
@@ -191,12 +212,19 @@ impl ReplicaState {
     /// re-read: either the success saw the ejection and cleared it, or this
     /// sees the generation it advanced and withdraws the ejection (both
     /// sides are `SeqCst`, so at least one of them sees the other).
-    fn decide_after_failure(&self, counted: CountedFailure, now: u64) -> ConnectFailureOutcome {
+    fn decide_after_failure(
+        &self,
+        counted: CountedFailure,
+        kind: ConnectFailureKind,
+        now: u64,
+    ) -> ConnectFailureOutcome {
         let until = self.ejected_until_ms.load(Ordering::SeqCst);
         let ejected_now = until != 0 && until > now;
-        if !counted.was_probe
-            && (counted.failures < u64::from(OUTLIER_CONSECUTIVE_CONNECT_FAILURES) || ejected_now)
-        {
+        let threshold = match kind {
+            ConnectFailureKind::Refused => u64::from(OUTLIER_CONSECUTIVE_CONNECT_FAILURES),
+            ConnectFailureKind::Unreachable => 1,
+        };
+        if !counted.was_probe && (counted.failures < threshold || ejected_now) {
             return ConnectFailureOutcome::Counted;
         }
         let previous = self.ejections.fetch_add(1, Ordering::Relaxed);
@@ -754,6 +782,37 @@ mod tests {
         }
     }
 
+    /// The reported failure: a node died, and every request rotated onto
+    /// its replica waited out the connect timeout. A replica that does not
+    /// answer at all leaves rotation on the first such request.
+    #[test]
+    fn an_unreachable_replica_leaves_rotation_on_the_first_failure() {
+        let backends = vec![entry(0), entry(0)];
+        let now = now_ms();
+        assert_eq!(
+            backends[0]
+                .state
+                .record_failure_at(now, ConnectFailureKind::Unreachable),
+            ConnectFailureOutcome::Ejected(OUTLIER_BASE_EJECTION)
+        );
+        for cursor in 0..6 {
+            let (index, _guard) = reserve(&backends, cursor).unwrap();
+            assert_eq!(index, 1, "cursor {cursor} chose the unreachable replica");
+        }
+        // Its ejection runs out: one probe, which fails again and doubles it.
+        let later = now + u64::try_from(OUTLIER_BASE_EJECTION.as_millis()).unwrap() + 1;
+        assert!(backends[0].state.claim_probe_if_due(|| later));
+        assert_eq!(
+            backends[0]
+                .state
+                .record_failure_at(later, ConnectFailureKind::Unreachable),
+            ConnectFailureOutcome::Ejected(OUTLIER_BASE_EJECTION * 2)
+        );
+        // A connection made again puts it straight back.
+        backends[0].state.record_connect_success();
+        assert!(!backends[0].state.out_of_rotation());
+    }
+
     /// A replica at its own address, with no capacity limit or probe.
     fn replica(port: u16) -> BackendEntry {
         BackendEntry {
@@ -902,7 +961,7 @@ mod tests {
         let third = state.count_connect_failure();
         state.record_connect_success();
         assert_eq!(
-            state.decide_after_failure(third, now),
+            state.decide_after_failure(third, ConnectFailureKind::Refused, now),
             ConnectFailureOutcome::Counted
         );
         assert!(!state.out_of_rotation());
@@ -934,7 +993,7 @@ mod tests {
         // Another request (every replica ejected) connected meanwhile.
         state.record_connect_success();
         assert_eq!(
-            state.decide_after_failure(probe, now),
+            state.decide_after_failure(probe, ConnectFailureKind::Refused, now),
             ConnectFailureOutcome::Counted
         );
         assert!(!state.out_of_rotation());
