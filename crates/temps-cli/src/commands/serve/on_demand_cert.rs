@@ -35,8 +35,8 @@ use temps_database::DbConnection;
 use temps_domains::{DefaultCertificateRepository, DomainService, LetsEncryptProvider};
 use temps_entities::{domains, settings};
 use temps_proxy::on_demand_cert::{
-    CertProvisionFailure, OnDemandCertConfig, OnDemandCertManager, OnDemandCertProvisioner,
-    OnDemandCertState,
+    AcmeOrderBudget, CertProvisionFailure, OnDemandCertConfig, OnDemandCertManager,
+    OnDemandCertProvisioner, OnDemandCertState,
 };
 use temps_proxy::CachedPeerTable;
 use tracing::{info, warn};
@@ -102,13 +102,18 @@ fn acme_email_from_settings_json(data: serde_json::Value) -> Option<String> {
 
 #[async_trait]
 impl OnDemandCertProvisioner for DomainServiceProvisioner {
-    async fn provision(&self, hostname: &str, _email: &str) -> Result<(), CertProvisionFailure> {
+    async fn provision(
+        &self,
+        hostname: &str,
+        _email: &str,
+        budget: &dyn AcmeOrderBudget,
+    ) -> Result<(), CertProvisionFailure> {
         // The manager hands us the boot-time email it was configured with, but
         // the stored setting is re-read here so an email set after boot is
         // honored without a proxy restart.
         let email = self.resolve_email().await;
         self.domain_service
-            .provision_on_demand(hostname, &email)
+            .provision_on_demand(hostname, &email, budget)
             .await
             .map_err(map_provision_error)
     }
@@ -163,6 +168,13 @@ fn map_provision_error(err: temps_domains::DomainServiceError) -> CertProvisionF
             error_chain,
             category: "rate_limited".to_string(),
             backoff_until_epoch: retry_after.map(deadline_epoch_secs),
+        },
+        // Nothing was attempted; the manager holds the host until the cap's
+        // window rolls over (it owns the cap, so it knows when).
+        E::OnDemandOrderCapReached { .. } => CertProvisionFailure {
+            error_chain,
+            category: "order_cap_reached".to_string(),
+            backoff_until_epoch: None,
         },
         E::OnDemandBackoffActive { backoff_until, .. } => CertProvisionFailure {
             error_chain,
@@ -554,6 +566,18 @@ mod tests {
         };
         let failure = map_provision_error(err);
         assert_eq!(failure.category, "internal");
+        assert_eq!(failure.backoff_until_epoch, None);
+    }
+
+    #[test]
+    fn map_order_cap_reached_leaves_the_deadline_to_the_manager() {
+        // F-tls-1: nothing was attempted; the manager owns the cap and holds
+        // the host until its window rolls over.
+        let err = temps_domains::DomainServiceError::OnDemandOrderCapReached {
+            hostname: "app.1.2.3.4.sslip.io".to_string(),
+        };
+        let failure = map_provision_error(err);
+        assert_eq!(failure.category, "order_cap_reached");
         assert_eq!(failure.backoff_until_epoch, None);
     }
 

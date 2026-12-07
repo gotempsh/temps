@@ -13,21 +13,26 @@ use super::*;
 pub const ACME_HTTP01_PREFIX: &str = "/.well-known/acme-challenge/";
 
 /// Map an on-demand cert in-process state to the port-80 503 response the end
-/// user sees while the TLS handshake fast-fails (ADR-018 §5). Pure so the
-/// status/body contract is unit-tested without a Pingora session.
+/// user sees while the TLS handshake fast-fails (ADR-018 §5), or `None` when
+/// the request goes on as usual: a host whose certificate is issued (and only
+/// waits for the loader to serve it), or that waits for the hourly order cap,
+/// is not held. Pure so the status/body contract is unit-tested without a
+/// Pingora session.
 fn on_demand_cert_state_response(
     state: &crate::on_demand_cert::OnDemandCertState,
-) -> (u16, &'static [u8]) {
+) -> Option<(u16, &'static [u8])> {
     match state {
         crate::on_demand_cert::OnDemandCertState::Pending
-        | crate::on_demand_cert::OnDemandCertState::Issuing => (
+        | crate::on_demand_cert::OnDemandCertState::Issuing => Some((
             503,
             b"TLS certificate provisioning in progress. Retry in a few seconds.\n",
-        ),
-        crate::on_demand_cert::OnDemandCertState::Failed { .. } => (
+        )),
+        crate::on_demand_cert::OnDemandCertState::Failed { .. } => Some((
             503,
             b"TLS certificate issuance failed. Contact your administrator.\n",
-        ),
+        )),
+        crate::on_demand_cert::OnDemandCertState::Issued { .. }
+        | crate::on_demand_cert::OnDemandCertState::Deferred { .. } => None,
     }
 }
 
@@ -176,7 +181,11 @@ impl LoadBalancer {
     ) -> Result<bool> {
         // (1) Cert-state 503 — served purely from the in-process cache, no DB.
         if let Some(ref manager) = self.on_demand_cert_manager {
-            if let Some(state) = manager.state_of(&ctx.host) {
+            if let Some((status, body)) = manager
+                .state_of(&ctx.host)
+                .as_ref()
+                .and_then(on_demand_cert_state_response)
+            {
                 // Temps' own uptime probe asks whether the app answers, and
                 // a certificate is a visitor's concern: it goes on to the
                 // app. Read only here, for a host with certificate state, so
@@ -184,7 +193,6 @@ impl LoadBalancer {
                 if self.authenticated_probe(session) {
                     return Ok(false);
                 }
-                let (status, body) = on_demand_cert_state_response(&state);
 
                 let body_bytes = Bytes::from_static(body);
                 let mut resp = ResponseHeader::build(status, None)?;
@@ -444,14 +452,16 @@ mod on_demand_http_tests {
 
     #[test]
     fn pending_and_issuing_map_to_provisioning_503() {
-        let (status, body) = on_demand_cert_state_response(&OnDemandCertState::Pending);
+        let (status, body) =
+            on_demand_cert_state_response(&OnDemandCertState::Pending).expect("held");
         assert_eq!(status, 503);
         assert_eq!(
             body,
             b"TLS certificate provisioning in progress. Retry in a few seconds.\n"
         );
 
-        let (status, body) = on_demand_cert_state_response(&OnDemandCertState::Issuing);
+        let (status, body) =
+            on_demand_cert_state_response(&OnDemandCertState::Issuing).expect("held");
         assert_eq!(status, 503);
         assert_eq!(
             body,
@@ -459,11 +469,27 @@ mod on_demand_http_tests {
         );
     }
 
+    /// F-tls-1: a host whose certificate is issued (waiting for the loader
+    /// to serve it) or that waits for the hourly order cap keeps reaching the
+    /// app over plain HTTP, as a host with no certificate state does.
+    #[test]
+    fn issued_and_deferred_hosts_are_not_held() {
+        assert_eq!(
+            on_demand_cert_state_response(&OnDemandCertState::Issued { until_epoch: 12345 }),
+            None
+        );
+        assert_eq!(
+            on_demand_cert_state_response(&OnDemandCertState::Deferred { until_epoch: 12345 }),
+            None
+        );
+    }
+
     #[test]
     fn failed_maps_to_issuance_failed_503() {
         let (status, body) = on_demand_cert_state_response(&OnDemandCertState::Failed {
             backoff_until_epoch: 12345,
-        });
+        })
+        .expect("held");
         assert_eq!(status, 503);
         assert_eq!(
             body,

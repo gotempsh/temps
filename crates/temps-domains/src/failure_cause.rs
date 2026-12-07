@@ -123,11 +123,12 @@ impl CertFailureCause {
         match self {
             CertFailureCause::RateLimited => "rate_limited",
             CertFailureCause::DnsLookup | CertFailureCause::DnsRecordMismatch => "dns_failure",
-            // The console reads this one as "is port 80 open and reachable?",
-            // which is the question for both.
-            CertFailureCause::Unreachable | CertFailureCause::UpstreamAnswered => {
-                "challenge_mismatch"
-            }
+            // The CA could not connect at all (a connect timeout, a closed or
+            // filtered port): the hint is about reaching port 80.
+            CertFailureCause::Unreachable => "unreachable",
+            // Something answered, but not with the token: the hint is about
+            // what sits in front of port 80.
+            CertFailureCause::UpstreamAnswered => "challenge_mismatch",
             CertFailureCause::CaTransient => "timeout",
             CertFailureCause::CaaForbids | CertFailureCause::Config | CertFailureCause::Unknown => {
                 "internal"
@@ -258,9 +259,9 @@ pub fn classify(text: &str) -> CertFailureCause {
 
 /// The stored and logged name of the cause of a failed attempt: the
 /// `failure_cause` column and the `failure_cause` field of the on-demand
-/// failure log line, which must agree. Install scripts read the log line, and
-/// the legacy `error_category` beside it cannot tell "port 80 is closed" from
-/// "something else answered" (both are `challenge_mismatch`).
+/// failure log line, which must agree. Install scripts read the log line; the
+/// legacy `error_category` beside it is coarser (it folds a DNS lookup and a
+/// DNS record mismatch into `dns_failure`).
 pub fn failure_cause_label(text: &str) -> &'static str {
     classify(text).as_str()
 }
@@ -284,13 +285,13 @@ mod tests {
         assert_eq!(classify(NXDOMAIN), CertFailureCause::DnsLookup);
     }
 
-    /// A closed port 80 reads as `unreachable`, where the legacy category
-    /// says `challenge_mismatch`, so the log line carries both.
+    /// A closed port 80 reads as `unreachable` in both the cause and the
+    /// legacy category.
     #[test]
     fn the_logged_cause_tells_a_closed_port_from_a_wrong_answer() {
         assert_eq!(failure_cause_label(PORT_80_TIMEOUT), "unreachable");
         assert_eq!(failure_cause_label(PORT_80_REFUSED), "unreachable");
-        assert_eq!(
+        assert_ne!(
             CertFailureCause::Unreachable.legacy_category(),
             CertFailureCause::UpstreamAnswered.legacy_category()
         );
@@ -472,8 +473,14 @@ mod tests {
 
     #[test]
     fn legacy_categories_keep_the_existing_console_labels() {
+        // A CA that cannot connect (a connect timeout, a closed port) is not
+        // a wrong answer on port 80: it gets its own category and label.
         assert_eq!(
             CertFailureCause::Unreachable.legacy_category(),
+            "unreachable"
+        );
+        assert_eq!(
+            CertFailureCause::UpstreamAnswered.legacy_category(),
             "challenge_mismatch"
         );
         assert_eq!(CertFailureCause::DnsLookup.legacy_category(), "dns_failure");

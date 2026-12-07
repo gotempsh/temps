@@ -23,17 +23,27 @@
 //!   2. it has a route in the proxy's in-memory route table AND that route is
 //!      **cert-eligible** (stable env/console host, NOT an ephemeral
 //!      per-deployment hostname — see [`temps_routes::RouteInfo::cert_eligible`]);
-//!   3. it is not already `pending`/`issuing` (in-flight dedup);
-//!   4. it is not inside an active failure backoff window;
-//!   5. it is under the global hourly cap, and — WHEN a peer IP is supplied —
-//!      the per-IP novelty cap.
+//!   3. it is not already `pending`/`issuing`, nor just issued and waiting for
+//!      the certificate loader to serve it (`issued`): one job per host;
+//!   4. it is not inside an active failure backoff window, nor deferred until
+//!      the hourly order cap's window rolls over;
+//!   5. WHEN a peer IP is supplied, it is under the per-IP novelty cap.
+//!
+//! The global hourly cap is not a gate check: it limits certificate ORDERS,
+//! and only the ACME flow knows whether an attempt sends one (a host whose
+//! certificate already exists needs none). The job hands the flow an
+//! [`AcmeOrderBudget`] over the cap, which takes a slot right before an order
+//! is sent and gives back the ones an attempt ends up not using. (F-tls-1:
+//! charging the cap per enqueued job let duplicate jobs for already-issued
+//! hosts use it up, and new hosts then got no HTTPS for up to an hour.)
 //!
 //! NOTE on the per-IP cap: the sole production trigger is the TLS SNI callback,
 //! which cannot observe the client IP (OpenSSL does not expose it there), so
 //! `try_enqueue` is currently called with `peer_ip = None` and the per-IP check
 //! does not engage. The real random-SNI flood defenses are therefore checks 1-2
 //! (zone + cert-eligible route), which reject before ANY state mutation, plus
-//! the global hourly cap (check 5). The per-IP limiter remains implemented and
+//! the one-job-per-host dedup and the global hourly cap on orders. The per-IP
+//! limiter remains implemented and
 //! tested so an HTTP-path trigger (where `session.client_addr()` IS available)
 //! can activate it without re-adding the logic; it is defense-in-depth, not the
 //! primary control. (ADR-018 security review, MEDIUM/LOW.)
@@ -48,9 +58,10 @@ use async_trait::async_trait;
 use dashmap::DashMap;
 use std::collections::HashSet;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+pub use temps_core::acme_order_budget::AcmeOrderBudget;
 use temps_routes::CachedPeerTable;
 use thiserror::Error;
 use tokio::sync::{mpsc, Semaphore};
@@ -70,7 +81,18 @@ pub trait OnDemandCertProvisioner: Send + Sync {
     /// failure was a Let's Encrypt rate limit and the resulting backoff deadline
     /// (epoch seconds) the implementation persisted, so the in-process negative
     /// cache can mirror the DB without a round-trip.
-    async fn provision(&self, hostname: &str, email: &str) -> Result<(), CertProvisionFailure>;
+    ///
+    /// `budget` is the hourly cap on certificate orders: the implementation
+    /// takes a slot right before it sends an order, gives back one it took
+    /// for an attempt that sent none, and attempts nothing when no slot is
+    /// left. `Ok` means the host has a certificate, issued now or already in
+    /// the store.
+    async fn provision(
+        &self,
+        hostname: &str,
+        email: &str,
+        budget: &dyn AcmeOrderBudget,
+    ) -> Result<(), CertProvisionFailure>;
 
     /// Of `hostnames`, the ones a serving certificate already covers (an exact
     /// row or a one-level wildcard such as `*.apps.example.com`). Used by
@@ -111,7 +133,7 @@ pub enum OnDemandCertError {
 /// In-process per-host state cache (ADR §3). The authoritative state is the
 /// `domains` row; this is the hot-path cache the gate reads to dedup in-flight
 /// issuance and enforce the negative-cache backoff without a DB lookup.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OnDemandCertState {
     /// Job enqueued, not yet picked up by the consumer.
     Pending,
@@ -119,6 +141,14 @@ pub enum OnDemandCertState {
     Issuing,
     /// Last attempt failed; do not retry until `backoff_until_epoch` (epoch secs).
     Failed { backoff_until_epoch: u64 },
+    /// The last attempt ended with a certificate, issued now or already in
+    /// the store. The certificate loader serves it once its negative cache
+    /// for the host expires; until `until_epoch` no handshake enqueues another
+    /// job for the host (F-tls-1).
+    Issued { until_epoch: u64 },
+    /// The host needed an order while the hourly cap on orders was reached:
+    /// it is tried again once the cap's window rolls over (`until_epoch`).
+    Deferred { until_epoch: u64 },
 }
 
 /// Why an enqueue attempt did or did not result in a queued issuance job. Maps
@@ -132,11 +162,13 @@ pub enum EnqueueOutcome {
     SkippedGate,
     /// No cert-eligible route exists for this hostname (ephemeral or unknown).
     SkippedNoRoute,
-    /// Already pending or issuing — deduplicated.
+    /// Already pending or issuing, or just issued and waiting for the
+    /// certificate loader — deduplicated.
     SkippedDuplicate,
     /// Inside an active failure backoff window.
     SkippedBackoff,
-    /// Per-IP novelty cap or global hourly cap exhausted.
+    /// Per-IP novelty cap exhausted, or deferred until the hourly order cap's
+    /// window rolls over.
     SkippedRateLimit,
     /// On-demand TLS is disabled, or the issuance channel is full/closed.
     SkippedDisabled,
@@ -158,7 +190,9 @@ pub struct OnDemandCertConfig {
     pub email: String,
     /// Concurrent issuance semaphore size (ADR §4 Layer 1).
     pub max_concurrent: u32,
-    /// Global per-hour issuance cap (ADR §4 Layer 3).
+    /// Global per-hour cap on certificate orders sent to the CA (ADR §4
+    /// Layer 3). An attempt that sends no order (the host already has a
+    /// certificate) does not count.
     pub hourly_cap: u32,
     /// The instance's console host (`console.<zone>`), when on a sslip.io-style
     /// install. The console is served as a fall-through, not a `CachedPeerTable`
@@ -187,11 +221,137 @@ const HOURLY_WINDOW_SECS: u64 = 3600;
 /// backoff, and free the permit. (ADR-018 security review, MEDIUM.)
 const ISSUANCE_TIMEOUT_SECS: u64 = 120;
 
+/// How long a host whose attempt ended with a certificate is not enqueued
+/// again. It must outlast the certificate loader's negative cache, which keeps
+/// answering "no certificate" for the host for up to
+/// [`crate::tls_cert_loader::CERT_NEGATIVE_CACHE_TTL`] after the order: every
+/// handshake in that gap used to queue another job (F-tls-1). Past it, a host
+/// still served no certificate is tried again, and that attempt finds the
+/// stored certificate without sending an order.
+const ISSUED_MARKER_SECS: u64 = 120;
+
+const _: () = assert!(
+    ISSUED_MARKER_SECS > crate::tls_cert_loader::CERT_NEGATIVE_CACHE_TTL.as_secs(),
+    "the issued marker must outlast the certificate loader's negative cache"
+);
+
 /// Bounded issuance job channel capacity. Generous enough to absorb a burst of
 /// distinct stable hostnames after a cold start, small enough to bound memory;
 /// when full, `try_enqueue` returns `SkippedDisabled` rather than blocking the
 /// Pingora hot path.
 const JOB_CHANNEL_CAPACITY: usize = 256;
+
+/// The global hourly cap on certificate orders (ADR §4 Layer 3): a fixed
+/// window and a count, both atomics. Spent only by an attempt about to send
+/// an order, through [`JobBudget`].
+struct HourlyOrderCap {
+    cap: u32,
+    /// Start of the current window (epoch seconds).
+    window_start: AtomicU64,
+    /// Orders counted in the current window.
+    count: AtomicU32,
+}
+
+impl HourlyOrderCap {
+    fn new(cap: u32, now: u64) -> Self {
+        Self {
+            cap,
+            window_start: AtomicU64::new(now),
+            count: AtomicU32::new(0),
+        }
+    }
+
+    /// Take a slot at `now`, returning the window it was taken in, or `None`
+    /// when the window's slots are spent.
+    fn try_take(&self, now: u64) -> Option<u64> {
+        let window_start = self.window_start.load(Ordering::Relaxed);
+        if now.saturating_sub(window_start) >= HOURLY_WINDOW_SECS {
+            self.window_start.store(now, Ordering::Relaxed);
+            self.count.store(1, Ordering::Relaxed);
+            return Some(now);
+        }
+        let prev = self.count.fetch_add(1, Ordering::Relaxed);
+        if prev >= self.cap {
+            // Over cap — back the counter out so it doesn't overflow forever.
+            self.count.fetch_sub(1, Ordering::Relaxed);
+            return None;
+        }
+        Some(window_start)
+    }
+
+    /// Return a slot taken in `window`. One taken in a window that has since
+    /// rolled over is not returned: it would free a slot of the new window.
+    fn give_back(&self, window: u64) {
+        if self.window_start.load(Ordering::Relaxed) == window {
+            let _ = self
+                .count
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |c| c.checked_sub(1));
+        }
+    }
+
+    /// When the current window ends (epoch seconds).
+    fn window_end(&self) -> u64 {
+        self.window_start
+            .load(Ordering::Relaxed)
+            .saturating_add(HOURLY_WINDOW_SECS)
+    }
+}
+
+/// No slot held by a [`JobBudget`].
+const NO_SLOT: u64 = u64::MAX;
+
+/// One issuance job's access to the [`HourlyOrderCap`], handed to the
+/// provisioner. Records whether the job sent an order (it took a slot and
+/// kept it) or was refused one, so the manager can tell an issued certificate
+/// from one that already existed, and a cap refusal from a failure.
+struct JobBudget {
+    cap: Arc<HourlyOrderCap>,
+    /// Window of the slot this job holds, or [`NO_SLOT`].
+    held_window: AtomicU64,
+    refused: AtomicBool,
+}
+
+impl JobBudget {
+    fn new(cap: Arc<HourlyOrderCap>) -> Self {
+        Self {
+            cap,
+            held_window: AtomicU64::new(NO_SLOT),
+            refused: AtomicBool::new(false),
+        }
+    }
+
+    /// The job kept a slot: it sent an order.
+    fn sent_order(&self) -> bool {
+        self.held_window.load(Ordering::Relaxed) != NO_SLOT
+    }
+
+    /// The job needed an order and the cap had no slot left.
+    fn was_refused(&self) -> bool {
+        self.refused.load(Ordering::Relaxed)
+    }
+}
+
+impl AcmeOrderBudget for JobBudget {
+    fn try_take(&self) -> bool {
+        match self.cap.try_take(now_epoch_secs()) {
+            Some(window) => {
+                self.held_window.store(window, Ordering::Relaxed);
+                true
+            }
+            None => {
+                self.refused.store(true, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    fn give_back(&self) {
+        let window = self.held_window.swap(NO_SLOT, Ordering::Relaxed);
+        if window != NO_SLOT {
+            self.cap.give_back(window);
+        }
+    }
+}
 
 /// Per-IP novelty counter with a rolling window.
 struct IpNoveltyCounter {
@@ -230,10 +390,9 @@ pub struct OnDemandCertManager {
     /// in [`Self::pre_provision`].
     provisioner: Arc<dyn OnDemandCertProvisioner>,
 
-    /// Global hourly issuance counter window-start (epoch seconds).
-    hourly_window_start: AtomicU64,
-    /// Issuances counted in the current hourly window.
-    hourly_count: AtomicU32,
+    /// Global hourly cap on certificate orders, spent by the jobs that send
+    /// one.
+    order_cap: Arc<HourlyOrderCap>,
 }
 
 impl std::fmt::Debug for OnDemandCertManager {
@@ -261,6 +420,7 @@ impl OnDemandCertManager {
         provisioner: Arc<dyn OnDemandCertProvisioner>,
     ) -> Arc<Self> {
         let (job_tx, job_rx) = mpsc::channel(JOB_CHANNEL_CAPACITY);
+        let hourly_cap = config.hourly_cap;
 
         let manager = Arc::new(Self {
             config,
@@ -269,8 +429,7 @@ impl OnDemandCertManager {
             route_table,
             ip_novelty: DashMap::new(),
             provisioner: Arc::clone(&provisioner),
-            hourly_window_start: AtomicU64::new(now_epoch_secs()),
-            hourly_count: AtomicU32::new(0),
+            order_cap: Arc::new(HourlyOrderCap::new(hourly_cap, now_epoch_secs())),
         });
 
         manager.clone().spawn_consumer(job_rx, provisioner);
@@ -314,25 +473,15 @@ impl OnDemandCertManager {
             }
         }
 
-        // Checks 3 & 4 — in-flight dedup and active backoff window. Read-only
-        // here; the authoritative pending-mark is done atomically below via the
-        // DashMap `entry` API so two concurrent callbacks for the same SNI can't
-        // both enqueue.
+        // Checks 3 & 4 — one job per host, active backoff and deferral
+        // windows. Read-only here; the authoritative pending-mark is done
+        // atomically below via the DashMap `entry` API so two concurrent
+        // callbacks for the same SNI can't both enqueue.
+        let now = self.current_epoch_secs();
         if let Some(entry) = self.state.get(&hostname) {
-            match entry.value() {
-                OnDemandCertState::Pending | OnDemandCertState::Issuing => {
-                    debug!(sni = %hostname, "on-demand cert gate: already in flight");
-                    return EnqueueOutcome::SkippedDuplicate;
-                }
-                OnDemandCertState::Failed {
-                    backoff_until_epoch,
-                } => {
-                    if *backoff_until_epoch > self.current_epoch_secs() {
-                        debug!(sni = %hostname, "on-demand cert gate: in backoff");
-                        return EnqueueOutcome::SkippedBackoff;
-                    }
-                    // Backoff elapsed — fall through and re-enqueue.
-                }
+            if let Some(outcome) = Self::held_by(entry.value(), now) {
+                debug!(sni = %hostname, ?outcome, "on-demand cert gate: host already handled");
+                return outcome;
             }
         }
 
@@ -344,34 +493,23 @@ impl OnDemandCertManager {
             }
         }
 
-        // Check 5b — global hourly cap.
-        if !self.allow_hourly_issuance() {
-            warn!(sni = %hostname, "on-demand cert gate: global hourly cap reached");
-            return EnqueueOutcome::SkippedRateLimit;
-        }
-
         // Atomically claim the pending slot. The DashMap `entry` write lock
         // serializes concurrent callbacks for the same SNI: exactly one caller
         // transitions the entry to `Pending` and proceeds to enqueue; a racing
-        // caller that finds it already `Pending`/`Issuing` dedups, and a `Failed`
-        // entry still inside its backoff window is rejected. (Backoff is
-        // re-checked here under the lock to close the read-check→claim race.) A
-        // `Failed` entry whose backoff has elapsed, or no entry at all, is
-        // claimed fresh.
-        let now = self.current_epoch_secs();
+        // caller that finds the host held (pending, issuing, issued, or in a
+        // backoff or deferral window) is turned away. (Re-checked here under the
+        // lock to close the read-check→claim race.) A host whose window has
+        // elapsed, or with no entry at all, is claimed fresh.
         let claim = match self.state.entry(hostname.clone()) {
-            dashmap::mapref::entry::Entry::Occupied(mut occ) => match occ.get() {
-                OnDemandCertState::Pending | OnDemandCertState::Issuing => {
-                    Err(EnqueueOutcome::SkippedDuplicate)
+            dashmap::mapref::entry::Entry::Occupied(mut occ) => {
+                match Self::held_by(occ.get(), now) {
+                    Some(outcome) => Err(outcome),
+                    None => {
+                        occ.insert(OnDemandCertState::Pending);
+                        Ok(())
+                    }
                 }
-                OnDemandCertState::Failed {
-                    backoff_until_epoch,
-                } if *backoff_until_epoch > now => Err(EnqueueOutcome::SkippedBackoff),
-                OnDemandCertState::Failed { .. } => {
-                    occ.insert(OnDemandCertState::Pending);
-                    Ok(())
-                }
-            },
+            }
             dashmap::mapref::entry::Entry::Vacant(vac) => {
                 vac.insert(OnDemandCertState::Pending);
                 Ok(())
@@ -400,6 +538,28 @@ impl OnDemandCertManager {
                 error!(sni = %hostname, "on-demand cert: job channel closed");
                 EnqueueOutcome::SkippedDisabled
             }
+        }
+    }
+
+    /// Why a host in `state` is not enqueued at `now`, or `None` when it may
+    /// be: its window (backoff, deferral, issued marker) has elapsed.
+    fn held_by(state: &OnDemandCertState, now: u64) -> Option<EnqueueOutcome> {
+        match state {
+            OnDemandCertState::Pending | OnDemandCertState::Issuing => {
+                Some(EnqueueOutcome::SkippedDuplicate)
+            }
+            OnDemandCertState::Issued { until_epoch } if *until_epoch > now => {
+                Some(EnqueueOutcome::SkippedDuplicate)
+            }
+            OnDemandCertState::Failed {
+                backoff_until_epoch,
+            } if *backoff_until_epoch > now => Some(EnqueueOutcome::SkippedBackoff),
+            OnDemandCertState::Deferred { until_epoch } if *until_epoch > now => {
+                Some(EnqueueOutcome::SkippedRateLimit)
+            }
+            OnDemandCertState::Issued { .. }
+            | OnDemandCertState::Failed { .. }
+            | OnDemandCertState::Deferred { .. } => None,
         }
     }
 
@@ -445,25 +605,6 @@ impl OnDemandCertManager {
         prev < MAX_NOVEL_HOSTNAMES_PER_IP_PER_MINUTE
     }
 
-    /// ADR §4 Layer 3: global hourly issuance cap. Returns `true` if a slot is
-    /// available in the current window (and consumes it).
-    fn allow_hourly_issuance(&self) -> bool {
-        let now = self.current_epoch_secs();
-        let window_start = self.hourly_window_start.load(Ordering::Relaxed);
-        if now.saturating_sub(window_start) >= HOURLY_WINDOW_SECS {
-            self.hourly_window_start.store(now, Ordering::Relaxed);
-            self.hourly_count.store(1, Ordering::Relaxed);
-            return true;
-        }
-        let prev = self.hourly_count.fetch_add(1, Ordering::Relaxed);
-        if prev >= self.config.hourly_cap {
-            // Over cap — back the counter out so it doesn't overflow forever.
-            self.hourly_count.fetch_sub(1, Ordering::Relaxed);
-            return false;
-        }
-        true
-    }
-
     /// Seed the in-process state cache from the DB at startup (ADR §3). Rows in
     /// `pending`/`issuing`/`failed` within the last 24h are mirrored so a fresh
     /// proxy doesn't re-enqueue everything during the cold-cache window.
@@ -490,10 +631,9 @@ impl OnDemandCertManager {
     ///
     /// This is the pre-provisioning path (no TLS handshake in flight, so there
     /// is no peer IP). Coverage is resolved in one batched lookup before the
-    /// gate runs, because the gate's dedup and hourly cap are keyed on enqueue:
-    /// without the filter every reload would spend cap on hosts that a wildcard
-    /// certificate already serves, starving the hosts that genuinely need an
-    /// order.
+    /// gate runs, so a reload does not queue a job (and a concurrency slot)
+    /// for every host a wildcard certificate already serves. Such a job would
+    /// spend no order slot, but it would delay the hosts that need one.
     pub async fn pre_provision(&self, hostnames: &[String]) -> PreProvisionSummary {
         let mut summary = PreProvisionSummary {
             total: hostnames.len(),
@@ -551,8 +691,13 @@ impl OnDemandCertManager {
 
         let email = self.config.email.clone();
         let host_for_task = hostname.clone();
-        let handle =
-            tokio::spawn(async move { provisioner.provision(&host_for_task, &email).await });
+        let budget = Arc::new(JobBudget::new(Arc::clone(&self.order_cap)));
+        let job_budget = Arc::clone(&budget);
+        let handle = tokio::spawn(async move {
+            provisioner
+                .provision(&host_for_task, &email, job_budget.as_ref())
+                .await
+        });
 
         // Bound the whole attempt: a stuck LE/network call must not hold its
         // concurrency permit forever. On Elapsed we abort the task and fall
@@ -580,11 +725,43 @@ impl OnDemandCertManager {
 
         match outcome {
             Ok(Ok(())) => {
-                // Success: the cert is now `active` on the `domains` row and the
-                // SNI loader will pick it up. Drop the cache entry so a future
-                // renewal-time miss can re-enter the state machine cleanly.
-                self.state.remove(&hostname);
-                info!(sni = %hostname, "on-demand cert: issued");
+                // The host has a certificate (`active` on the `domains` row).
+                // The SNI loader serves it once its negative cache for the host
+                // expires; until then every handshake still misses, so the host
+                // stays marked and those handshakes queue nothing (F-tls-1).
+                // Past the marker a miss re-enters the state machine cleanly.
+                self.state.insert(
+                    hostname.clone(),
+                    OnDemandCertState::Issued {
+                        until_epoch: self.current_epoch_secs() + ISSUED_MARKER_SECS,
+                    },
+                );
+                if budget.sent_order() {
+                    info!(sni = %hostname, "on-demand cert: issued");
+                } else {
+                    info!(
+                        sni = %hostname,
+                        "on-demand cert: a certificate already covers this host; no order sent"
+                    );
+                }
+            }
+            Ok(Err(failure)) if budget.was_refused() => {
+                // Nothing was attempted: the hourly order cap is spent. Hold
+                // the host until the window rolls over; one line per host and
+                // window, not one per handshake.
+                let until = self.order_cap.window_end();
+                self.state.insert(
+                    hostname.clone(),
+                    OnDemandCertState::Deferred { until_epoch: until },
+                );
+                warn!(
+                    sni = %hostname,
+                    hourly_cap = self.config.hourly_cap,
+                    retry_at = until,
+                    reason = %failure.error_chain,
+                    "on-demand cert: hourly cap on certificate orders reached; this host is \
+                     tried again when the window rolls over"
+                );
             }
             Ok(Err(failure)) => {
                 let backoff = failure
@@ -655,7 +832,10 @@ mod tests {
     use std::sync::Mutex;
     use temps_routes::{BackendEntry, BackendType, CachedPeerTable, RouteInfo};
 
-    /// A provisioner that records calls and returns a configurable result.
+    /// A provisioner that records calls and spends the order budget the way
+    /// `DomainService::provision_on_demand` does: a host a certificate already
+    /// covers sends no order and takes no slot; any other takes one before its
+    /// (fake) order, and attempts nothing when none is left.
     struct FakeProvisioner {
         calls: Arc<Mutex<Vec<String>>>,
         succeed: bool,
@@ -668,8 +848,19 @@ mod tests {
             &self,
             hostname: &str,
             _email: &str,
+            budget: &dyn AcmeOrderBudget,
         ) -> Result<(), CertProvisionFailure> {
             self.calls.lock().unwrap().push(hostname.to_string());
+            if self.covered.contains(hostname) {
+                return Ok(());
+            }
+            if !budget.try_take() {
+                return Err(CertProvisionFailure {
+                    error_chain: "the hourly cap on certificate orders is reached".to_string(),
+                    category: "order_cap_reached".to_string(),
+                    backoff_until_epoch: None,
+                });
+            }
             if self.succeed {
                 Ok(())
             } else {
@@ -736,17 +927,73 @@ mod tests {
         route_table: Arc<CachedPeerTable>,
         provisioner: Arc<dyn OnDemandCertProvisioner>,
     ) -> Arc<OnDemandCertManager> {
+        manager_with_cap(zone, console_host, 10, route_table, provisioner)
+    }
+
+    fn manager_with_cap(
+        zone: &str,
+        console_host: Option<&str>,
+        hourly_cap: u32,
+        route_table: Arc<CachedPeerTable>,
+        provisioner: Arc<dyn OnDemandCertProvisioner>,
+    ) -> Arc<OnDemandCertManager> {
         OnDemandCertManager::new(
             OnDemandCertConfig {
                 zone: zone.to_string(),
                 email: "ops@example.com".to_string(),
                 max_concurrent: 3,
-                hourly_cap: 10,
+                hourly_cap,
                 console_host: console_host.map(|c| c.to_string()),
             },
             route_table,
             provisioner,
         )
+    }
+
+    /// Orders counted against the hourly cap in its current window.
+    fn orders_spent(mgr: &OnDemandCertManager) -> u32 {
+        mgr.order_cap.count.load(Ordering::SeqCst)
+    }
+
+    /// Wait until `host`'s state satisfies `done`, failing after two seconds.
+    async fn wait_for_state(
+        mgr: &OnDemandCertManager,
+        host: &str,
+        done: impl Fn(&OnDemandCertState) -> bool,
+    ) -> OnDemandCertState {
+        for _ in 0..200 {
+            if let Some(state) = mgr.state_of(host) {
+                if done(&state) {
+                    return state;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!(
+            "{host} never reached the expected state: {:?}",
+            mgr.state_of(host)
+        );
+    }
+
+    /// `n` handshakes for `host` at once, from as many threads, as the TLS
+    /// callback runs them. Returns how many enqueued a job.
+    fn concurrent_handshakes(mgr: &Arc<OnDemandCertManager>, host: &str, n: usize) -> usize {
+        let barrier = std::sync::Barrier::new(n);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..n)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        mgr.try_enqueue(host, None)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("handshake thread"))
+                .filter(|outcome| *outcome == EnqueueOutcome::Enqueued)
+                .count()
+        })
     }
 
     fn fake(succeed: bool) -> (Arc<dyn OnDemandCertProvisioner>, Arc<Mutex<Vec<String>>>) {
@@ -1079,5 +1326,163 @@ mod tests {
         assert!(!mgr.is_direct_subdomain_of_zone("deep.sub.1.2.3.4.sslip.io")); // nested
         assert!(!mgr.is_direct_subdomain_of_zone("myapp.other.com")); // out of zone
         assert!(!mgr.is_direct_subdomain_of_zone(".1.2.3.4.sslip.io")); // empty label
+    }
+
+    /// F-tls-1 (a): handshakes for a host that has no certificate yet, both
+    /// while its order runs and in the gap after it until the certificate
+    /// loader serves the new certificate, queue one job and spend one slot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handshakes_during_issuance_and_the_load_gap_spend_one_slot() {
+        let (p, calls) = fake(true);
+        let rt = empty_route_table();
+        rt.insert_route_for_test("myapp.1.2.3.4.sslip.io", route(true));
+        let mgr = manager_with("1.2.3.4.sslip.io", rt, p);
+
+        assert_eq!(concurrent_handshakes(&mgr, "myapp.1.2.3.4.sslip.io", 32), 1);
+        let state = wait_for_state(&mgr, "myapp.1.2.3.4.sslip.io", |s| {
+            matches!(s, OnDemandCertState::Issued { .. })
+        })
+        .await;
+        let OnDemandCertState::Issued { until_epoch } = state else {
+            unreachable!()
+        };
+        assert!(
+            until_epoch
+                >= now_epoch_secs() + crate::tls_cert_loader::CERT_NEGATIVE_CACHE_TTL.as_secs(),
+            "the marker outlasts the loader's negative cache"
+        );
+
+        // The loader still answers "no certificate" for a while: every
+        // handshake then misses again, and none of them queues a job.
+        assert_eq!(concurrent_handshakes(&mgr, "myapp.1.2.3.4.sslip.io", 32), 0);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(*calls.lock().unwrap(), vec!["myapp.1.2.3.4.sslip.io"]);
+        assert_eq!(orders_spent(&mgr), 1, "one order, one slot");
+    }
+
+    /// F-tls-1 (b): a host whose certificate already exists (a handshake
+    /// before the loader serves it) runs one job that sends no order and
+    /// spends no slot, and later handshakes queue nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_host_with_a_certificate_spends_no_slot() {
+        let (p, calls) = fake_covering(&["console.1.2.3.4.sslip.io"]);
+        let rt = empty_route_table();
+        let mgr = manager_with_console("1.2.3.4.sslip.io", Some("console.1.2.3.4.sslip.io"), rt, p);
+
+        assert_eq!(
+            concurrent_handshakes(&mgr, "console.1.2.3.4.sslip.io", 32),
+            1
+        );
+        wait_for_state(&mgr, "console.1.2.3.4.sslip.io", |s| {
+            matches!(s, OnDemandCertState::Issued { .. })
+        })
+        .await;
+        assert_eq!(
+            concurrent_handshakes(&mgr, "console.1.2.3.4.sslip.io", 32),
+            0
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(orders_spent(&mgr), 0, "no order, no slot");
+    }
+
+    /// F-tls-1 (c): the cap still bounds real orders. Past it, a host that
+    /// needs one sends nothing, is held until the window rolls over, and its
+    /// handshakes queue nothing more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_cap_blocks_orders_past_the_limit() {
+        let (p, calls) = fake(true);
+        let rt = empty_route_table();
+        for host in ["a", "b", "c"] {
+            rt.insert_route_for_test(&format!("{host}.1.2.3.4.sslip.io"), route(true));
+        }
+        let mgr = manager_with_cap("1.2.3.4.sslip.io", None, 2, rt, p);
+
+        for host in ["a", "b"] {
+            let host = format!("{host}.1.2.3.4.sslip.io");
+            assert_eq!(mgr.try_enqueue(&host, None), EnqueueOutcome::Enqueued);
+            wait_for_state(&mgr, &host, |s| {
+                matches!(s, OnDemandCertState::Issued { .. })
+            })
+            .await;
+        }
+        assert_eq!(orders_spent(&mgr), 2);
+
+        // The third host is still enqueued (it might already have a
+        // certificate, which needs no slot), but sends no order.
+        assert_eq!(
+            mgr.try_enqueue("c.1.2.3.4.sslip.io", None),
+            EnqueueOutcome::Enqueued
+        );
+        let state = wait_for_state(&mgr, "c.1.2.3.4.sslip.io", |s| {
+            matches!(s, OnDemandCertState::Deferred { .. })
+        })
+        .await;
+        assert_eq!(
+            state,
+            OnDemandCertState::Deferred {
+                until_epoch: mgr.order_cap.window_end()
+            }
+        );
+        assert_eq!(orders_spent(&mgr), 2, "no order past the cap");
+
+        assert_eq!(concurrent_handshakes(&mgr, "c.1.2.3.4.sslip.io", 16), 0);
+        assert_eq!(
+            mgr.try_enqueue("c.1.2.3.4.sslip.io", None),
+            EnqueueOutcome::SkippedRateLimit
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(calls.lock().unwrap().len(), 3, "one job per host");
+    }
+
+    /// Past the issued marker (the loader still served nothing), and past a
+    /// deferral, a host may be tried again.
+    #[tokio::test]
+    async fn an_elapsed_marker_or_deferral_lets_the_host_in_again() {
+        let (p, _) = fake(true);
+        let rt = empty_route_table();
+        rt.insert_route_for_test("a.1.2.3.4.sslip.io", route(true));
+        rt.insert_route_for_test("b.1.2.3.4.sslip.io", route(true));
+        let mgr = manager_with("1.2.3.4.sslip.io", rt, p);
+        let past = now_epoch_secs().saturating_sub(1);
+        mgr.seed_state(vec![
+            (
+                "a.1.2.3.4.sslip.io".to_string(),
+                OnDemandCertState::Issued { until_epoch: past },
+            ),
+            (
+                "b.1.2.3.4.sslip.io".to_string(),
+                OnDemandCertState::Deferred { until_epoch: past },
+            ),
+        ]);
+        assert_eq!(
+            mgr.try_enqueue("a.1.2.3.4.sslip.io", None),
+            EnqueueOutcome::Enqueued
+        );
+        assert_eq!(
+            mgr.try_enqueue("b.1.2.3.4.sslip.io", None),
+            EnqueueOutcome::Enqueued
+        );
+    }
+
+    /// A slot given back returns to the window it was taken in, never to a
+    /// later one, and never below zero.
+    #[test]
+    fn a_slot_is_given_back_only_to_its_own_window() {
+        let cap = HourlyOrderCap::new(1, 1_000);
+        let window = cap.try_take(1_000).expect("a slot");
+        assert_eq!(cap.try_take(1_001), None, "the cap is one");
+        cap.give_back(window);
+        assert_eq!(cap.try_take(1_002), Some(window), "given back");
+
+        // The window rolls over: the old slot is not returned to the new one.
+        let next = cap
+            .try_take(1_000 + HOURLY_WINDOW_SECS)
+            .expect("new window");
+        cap.give_back(window);
+        assert_eq!(cap.count.load(Ordering::SeqCst), 1);
+        cap.give_back(next);
+        cap.give_back(next);
+        assert_eq!(cap.count.load(Ordering::SeqCst), 0, "never below zero");
     }
 }

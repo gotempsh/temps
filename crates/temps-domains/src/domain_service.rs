@@ -8,6 +8,7 @@ use sea_orm::{
     PaginatorTrait, QueryFilter, QueryOrder, TransactionTrait,
 };
 use std::sync::Arc;
+use temps_core::acme_order_budget::AcmeOrderBudget;
 use temps_core::telemetry::{
     NoopTelemetryReporter, TelemetryEvent, TelemetryEventKind, TelemetryReporter,
 };
@@ -153,6 +154,39 @@ fn sorted_domains_query(
     query.order_by(domains::Column::Id, tiebreak)
 }
 
+/// A slot of the proxy's hourly order cap, taken for one on-demand attempt.
+/// Given back when dropped, unless the attempt sent an order
+/// ([`Self::spend`]): every early return gives it back on its own.
+struct OrderSlot<'a> {
+    budget: &'a dyn AcmeOrderBudget,
+    spent: bool,
+}
+
+impl<'a> OrderSlot<'a> {
+    /// Take a slot from `budget`, or `None` when the cap is reached. Built
+    /// lazily: a refused slot must never exist, or dropping it would give
+    /// back a slot that was never taken.
+    fn take(budget: &'a dyn AcmeOrderBudget) -> Option<Self> {
+        budget.try_take().then(|| Self {
+            budget,
+            spent: false,
+        })
+    }
+
+    /// The attempt is sending its order: the slot stays spent.
+    fn spend(mut self) {
+        self.spent = true;
+    }
+}
+
+impl Drop for OrderSlot<'_> {
+    fn drop(&mut self) {
+        if !self.spent {
+            self.budget.give_back();
+        }
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum DomainServiceError {
     #[error("Database error: {0}")]
@@ -201,6 +235,16 @@ pub enum DomainServiceError {
         backoff_until: DateTime<Utc>,
     },
 
+    /// On-demand issuance for `hostname` was not attempted: the proxy's hourly
+    /// cap on certificate orders is reached. Nothing was sent to the CA,
+    /// nothing was written to the domain row, and the failure streak did not
+    /// grow.
+    #[error(
+        "On-demand TLS for {hostname} was not attempted: the hourly cap on certificate orders \
+         is reached"
+    )]
+    OnDemandOrderCapReached { hostname: String },
+
     /// On-demand HTTP-01 issuance for `hostname` hit a Let's Encrypt rate limit
     /// (`urn:ietf:params:acme:error:rateLimited`). `retry_after` carries the LE
     /// `Retry-After` window when the ACME problem document exposed one, else
@@ -216,7 +260,8 @@ pub enum DomainServiceError {
     /// On-demand HTTP-01 issuance for `hostname` failed for a non-rate-limit
     /// reason. `category` is the coarse `error_category` written to the
     /// `on_demand_cert_attempts` audit row (`dns_failure`, `acme_order_expired`,
-    /// `challenge_mismatch`, `timeout`, or `internal`); `error_chain` is the full
+    /// `unreachable`, `challenge_mismatch`, `timeout`, or `internal`);
+    /// `error_chain` is the full
     /// `source()` chain of the underlying error. `backoff_until` is the retry
     /// deadline `provision_on_demand` persisted on the `domains` row, so the
     /// proxy's negative cache waits exactly as long as the ladder says; `None`
@@ -1691,6 +1736,12 @@ impl DomainService {
     /// `letsencrypt.email` settings (falling back to the first user) before
     /// calling, mirroring `TlsService::get_acme_email`.
     ///
+    /// `budget` is the proxy's hourly cap on certificate orders. A slot is
+    /// taken only for an attempt that will send an order: a hostname a
+    /// certificate already covers, a stored backoff, a failed DNS preflight or
+    /// an error before the CA is reached gives it back. With no slot left
+    /// nothing is attempted ([`DomainServiceError::OnDemandOrderCapReached`]).
+    ///
     /// # Caller invariant (security)
     ///
     /// This method enforces only `is_valid_domain` + wildcard rejection. It does
@@ -1707,6 +1758,7 @@ impl DomainService {
         &self,
         hostname: &str,
         email: &str,
+        budget: &dyn AcmeOrderBudget,
     ) -> Result<(), DomainServiceError> {
         let started = Utc::now();
         info!(
@@ -1748,7 +1800,19 @@ impl DomainService {
             }
         }
 
-        // 1. Create or reuse the domains row, transitioning into the issuing state.
+        // 1. Take an order slot from the proxy's hourly cap. It is given back
+        //    on every path below that ends without sending an order.
+        let Some(slot) = OrderSlot::take(budget) else {
+            info!(
+                hostname = %hostname,
+                "on-demand TLS: hourly cap on certificate orders reached, not contacting the CA"
+            );
+            return Err(DomainServiceError::OnDemandOrderCapReached {
+                hostname: hostname.to_string(),
+            });
+        };
+
+        // 2. Create or reuse the domains row, transitioning into the issuing state.
         //    HTTP-01 is the only supported on-demand challenge (wildcards/DNS-01
         //    are explicitly out of scope per ADR §2).
         match self.begin_on_demand_issuing(hostname).await {
@@ -1774,9 +1838,9 @@ impl DomainService {
             Ok(_) => {}
         }
 
-        // 2. Run the ACME order: request_challenge persists the order + serves the
+        // 3. Run the ACME order: request_challenge persists the order + serves the
         //    token, complete_challenge finalizes and stores cert+key as "active".
-        match self.issue_on_demand(hostname, email).await {
+        match self.issue_on_demand(hostname, email, slot).await {
             Ok(()) => {
                 let duration_ms = Self::elapsed_ms(started);
                 info!(
@@ -1885,11 +1949,19 @@ impl DomainService {
         }
     }
 
-    /// Run the optional DNS preflight, then the ACME order.
-    async fn issue_on_demand(&self, hostname: &str, email: &str) -> Result<(), DomainServiceError> {
+    /// Run the optional DNS preflight, then the ACME order. `slot` is spent
+    /// only once the preflight passed and the order is about to be sent; a
+    /// failed preflight gives it back.
+    async fn issue_on_demand(
+        &self,
+        hostname: &str,
+        email: &str,
+        slot: OrderSlot<'_>,
+    ) -> Result<(), DomainServiceError> {
         if self.dns_preflight {
             Self::preflight_dns(hostname).await?;
         }
+        slot.spend();
         self.run_on_demand_acme(hostname, email).await
     }
 
@@ -2228,7 +2300,8 @@ impl DomainService {
     /// Map a `DomainServiceError` from the on-demand flow to a coarse
     /// `error_category` for the audit row plus an optional rate-limit
     /// `Retry-After` deadline. Categories: `rate_limited`, `dns_failure`,
-    /// `acme_order_expired`, `challenge_mismatch`, `timeout`, `internal`.
+    /// `acme_order_expired`, `unreachable`, `challenge_mismatch`, `timeout`,
+    /// `internal`.
     fn categorize_on_demand_error(err: &DomainServiceError) -> (String, Option<DateTime<Utc>>) {
         if let DomainServiceError::OnDemandRateLimited { retry_after, .. } = err {
             // ADR §4 Layer 4: honor the LE Retry-After window when present, else
@@ -2587,7 +2660,7 @@ mod tests {
             .await
             .unwrap();
         service
-            .provision_on_demand(hostname, "ops@example.test")
+            .provision_on_demand(hostname, "ops@example.test", &TestBudget::unlimited())
             .await
             .unwrap();
         let issued = domain_row(db.as_ref(), hostname).await;
@@ -2641,6 +2714,53 @@ mod tests {
     use temps_core::EncryptionService;
 
     use super::*;
+
+    /// An order budget for tests: `cap` slots, counting what is taken and
+    /// given back.
+    struct TestBudget {
+        cap: u32,
+        taken: std::sync::atomic::AtomicU32,
+        given_back: std::sync::atomic::AtomicU32,
+    }
+
+    impl TestBudget {
+        fn unlimited() -> Self {
+            Self::with_cap(u32::MAX)
+        }
+
+        fn with_cap(cap: u32) -> Self {
+            Self {
+                cap,
+                taken: Default::default(),
+                given_back: Default::default(),
+            }
+        }
+
+        /// Slots taken and not given back: the orders sent.
+        fn spent(&self) -> u32 {
+            self.taken.load(std::sync::atomic::Ordering::SeqCst)
+                - self.given_back.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn taken(&self) -> u32 {
+            self.taken.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl AcmeOrderBudget for TestBudget {
+        fn try_take(&self) -> bool {
+            if self.spent() >= self.cap {
+                return false;
+            }
+            self.taken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            true
+        }
+
+        fn give_back(&self) {
+            self.given_back
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
     use chrono::Datelike;
     use std::sync::Arc;
 
@@ -3208,10 +3328,21 @@ mod tests {
         };
         let hostname = "app.1-2-3-4.sslip.io";
 
+        let budget = TestBudget::unlimited();
         service
-            .provision_on_demand(hostname, "ops@example.com")
+            .provision_on_demand(hostname, "ops@example.com", &budget)
             .await
             .expect("on-demand issuance should succeed via cached-auth fast path");
+        assert_eq!(budget.spent(), 1, "one order, one slot");
+
+        // F-tls-1: asked again once the certificate is active (a handshake
+        // before the proxy loads it), no order is sent and no slot spent.
+        service
+            .provision_on_demand(hostname, "ops@example.com", &budget)
+            .await
+            .expect("an active certificate needs no order");
+        assert_eq!(budget.spent(), 1, "the covered host spent nothing");
+        assert_eq!(budget.taken(), 1, "nor even reserved a slot");
 
         // domains row is active with cert material populated.
         let domain = domains::Entity::find()
@@ -3251,7 +3382,7 @@ mod tests {
         let hostname = "broken.1-2-3-4.sslip.io";
 
         let err = service
-            .provision_on_demand(hostname, "ops@example.com")
+            .provision_on_demand(hostname, "ops@example.com", &TestBudget::unlimited())
             .await
             .expect_err("on-demand issuance should fail");
         assert!(matches!(
@@ -3323,7 +3454,7 @@ mod tests {
         let mut rungs = Vec::new();
         for _ in 0..6 {
             let err = service
-                .provision_on_demand(hostname, "ops@example.com")
+                .provision_on_demand(hostname, "ops@example.com", &TestBudget::unlimited())
                 .await
                 .expect_err("issuance keeps failing");
             let DomainServiceError::OnDemandIssuanceFailed {
@@ -3386,7 +3517,7 @@ mod tests {
         };
         let hostname = "held.1-2-3-4.sslip.io";
         let _ = service
-            .provision_on_demand(hostname, "ops@example.com")
+            .provision_on_demand(hostname, "ops@example.com", &TestBudget::unlimited())
             .await;
         // Another process's failure stored a longer deadline meanwhile.
         let held_until = (Utc::now() + Duration::hours(24)).trunc_subsecs(6);
@@ -3406,10 +3537,12 @@ mod tests {
             .await
             .unwrap();
 
+        let refused = TestBudget::unlimited();
         let err = service
-            .provision_on_demand(hostname, "ops@example.com")
+            .provision_on_demand(hostname, "ops@example.com", &refused)
             .await
             .expect_err("a running backoff refuses the attempt");
+        assert_eq!(refused.spent(), 0, "the refusal gives its slot back");
         assert!(
             matches!(
                 &err,
@@ -3438,7 +3571,7 @@ mod tests {
         // Once the deadline passes the next attempt runs again.
         expire_on_demand_backoff(db.as_ref(), hostname).await;
         let err = service
-            .provision_on_demand(hostname, "ops@example.com")
+            .provision_on_demand(hostname, "ops@example.com", &TestBudget::unlimited())
             .await
             .expect_err("issuance still fails");
         assert!(
@@ -3498,7 +3631,7 @@ mod tests {
         let hostname = "flaky.1-2-3-4.sslip.io";
         for _ in 0..3 {
             let _ = service
-                .provision_on_demand(hostname, "ops@example.com")
+                .provision_on_demand(hostname, "ops@example.com", &TestBudget::unlimited())
                 .await;
             expire_on_demand_backoff(db.as_ref(), hostname).await;
         }
@@ -3512,7 +3645,7 @@ mod tests {
 
         // A certificate is issued: the streak ends with it.
         on_demand_service_on(db.clone(), OnDemandMockMode::ImmediateCert)
-            .provision_on_demand(hostname, "ops@example.com")
+            .provision_on_demand(hostname, "ops@example.com", &TestBudget::unlimited())
             .await
             .expect("issuance succeeds");
         let issued = domains::Entity::find()
@@ -3534,7 +3667,7 @@ mod tests {
         cleared.private_key = Set(None);
         cleared.update(db.as_ref()).await.unwrap();
         let _ = service
-            .provision_on_demand(hostname, "ops@example.com")
+            .provision_on_demand(hostname, "ops@example.com", &TestBudget::unlimited())
             .await;
         let row = domains::Entity::find()
             .filter(domains::Column::Domain.eq(hostname))
@@ -3567,7 +3700,7 @@ mod tests {
         };
         let hostname = "mydns.1-2-3-4.sslip.io";
         let _ = service
-            .provision_on_demand(hostname, "ops@example.com")
+            .provision_on_demand(hostname, "ops@example.com", &TestBudget::unlimited())
             .await;
 
         let row = domains::Entity::find()
@@ -3577,16 +3710,15 @@ mod tests {
             .unwrap()
             .expect("domains row exists");
         assert_eq!(row.failure_cause.as_deref(), Some("unreachable"));
-        assert_eq!(row.last_error_type.as_deref(), Some("challenge_mismatch"));
+        // A refused connection is not a wrong answer: the category says so,
+        // and the console asks whether port 80 can be reached.
+        assert_eq!(row.last_error_type.as_deref(), Some("unreachable"));
         let attempt = service
             .latest_on_demand_attempt(hostname)
             .await
             .unwrap()
             .expect("the failure is audited");
-        assert_eq!(
-            attempt.error_category.as_deref(),
-            Some("challenge_mismatch")
-        );
+        assert_eq!(attempt.error_category.as_deref(), Some("unreachable"));
     }
 
     #[tokio::test]
@@ -3602,7 +3734,7 @@ mod tests {
         let hostname = "limited.1-2-3-4.sslip.io";
 
         let err = service
-            .provision_on_demand(hostname, "ops@example.com")
+            .provision_on_demand(hostname, "ops@example.com", &TestBudget::unlimited())
             .await
             .expect_err("rate-limited issuance should fail");
         match err {
@@ -3656,7 +3788,7 @@ mod tests {
         };
         let ok_host = "ok.1-2-3-4.sslip.io";
         service
-            .provision_on_demand(ok_host, "ops@example.com")
+            .provision_on_demand(ok_host, "ops@example.com", &TestBudget::unlimited())
             .await
             .expect("success issuance");
 
@@ -3700,7 +3832,7 @@ mod tests {
         };
         let hostname = "status.1-2-3-4.sslip.io";
         let _ = service
-            .provision_on_demand(hostname, "ops@example.com")
+            .provision_on_demand(hostname, "ops@example.com", &TestBudget::unlimited())
             .await;
 
         let status = service
@@ -3798,10 +3930,12 @@ mod tests {
         };
         insert_served_cert(db.as_ref(), "*.apps.example.com", true).await;
 
+        let budget = TestBudget::unlimited();
         service
-            .provision_on_demand("web.apps.example.com", "ops@example.com")
+            .provision_on_demand("web.apps.example.com", "ops@example.com", &budget)
             .await
             .expect("a wildcard-covered host needs no order");
+        assert_eq!(budget.taken(), 0, "a covered host takes no order slot");
 
         let row = domains::Entity::find()
             .filter(domains::Column::Domain.eq("web.apps.example.com"))
@@ -3811,6 +3945,43 @@ mod tests {
         assert!(row.is_none(), "no per-host row may be created");
         assert!(service
             .latest_on_demand_attempt("web.apps.example.com")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    /// F-tls-1: at the hourly cap on certificate orders nothing is attempted:
+    /// no order, no domains row, no audit row, no failure streak.
+    #[tokio::test]
+    async fn test_provision_on_demand_at_the_order_cap_attempts_nothing() {
+        let Some((service, db, _guard)) = on_demand_service(OnDemandMockMode::Fail(
+            "the CA must not be contacted past the cap".to_string(),
+        ))
+        .await
+        else {
+            return;
+        };
+        let hostname = "late.1-2-3-4.sslip.io";
+
+        let budget = TestBudget::with_cap(0);
+        let err = service
+            .provision_on_demand(hostname, "ops@example.com", &budget)
+            .await
+            .expect_err("no slot left");
+        assert!(
+            matches!(&err, DomainServiceError::OnDemandOrderCapReached { hostname: h } if h == hostname),
+            "{err:?}"
+        );
+        assert_eq!(budget.spent(), 0);
+
+        let row = domains::Entity::find()
+            .filter(domains::Column::Domain.eq(hostname))
+            .one(db.as_ref())
+            .await
+            .unwrap();
+        assert!(row.is_none(), "the row is not touched");
+        assert!(service
+            .latest_on_demand_attempt(hostname)
             .await
             .unwrap()
             .is_none());
@@ -3826,10 +3997,16 @@ mod tests {
         // `.invalid` is reserved (RFC 6761) and never resolves.
         let hostname = "custom.no-such-host.invalid";
 
+        let budget = TestBudget::unlimited();
         let err = service
-            .provision_on_demand(hostname, "ops@example.com")
+            .provision_on_demand(hostname, "ops@example.com", &budget)
             .await
             .expect_err("an unresolvable host must fail the preflight");
+        assert_eq!(
+            budget.spent(),
+            0,
+            "no order was sent: the slot is given back"
+        );
         assert!(matches!(
             &err,
             DomainServiceError::OnDemandIssuanceFailed { category, .. } if category == "dns_failure"
@@ -4677,11 +4854,13 @@ mod tests {
             // hostname or the token path.
             (
                 "[mydns.example.com Http01] urn:ietf:params:acme:error:connection: Fetching http://mydns.example.com/.well-known/acme-challenge/x: Connection refused",
-                "challenge_mismatch",
+                "unreachable",
             ),
+            // A connect timeout during HTTP-01 is the CA failing to reach
+            // port 80, not a wrong answer on it.
             (
                 "[app.example.com Http01] urn:ietf:params:acme:error:connection: Timeout during connect (likely firewall problem)",
-                "challenge_mismatch",
+                "unreachable",
             ),
             (
                 "[app.example.com Http01] urn:ietf:params:acme:error:dns: DNS problem: NXDOMAIN looking up A for app.example.com",
@@ -5472,7 +5651,7 @@ mod tests {
         );
 
         service
-            .provision_on_demand(test_hostname, test_email)
+            .provision_on_demand(test_hostname, test_email, &TestBudget::unlimited())
             .await
             .unwrap_or_else(|e| {
                 // Print full error chain for diagnosis.
