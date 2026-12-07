@@ -660,9 +660,14 @@ impl ClusterHealthReport {
             // F-ha-18: only members neither lost nor unregistered past their
             // join window can still be joining. The others are named, with
             // their remedy, by `protection`; waiting does not fix them.
+            // Only members of the roster count against it: a monitor
+            // registration with no member behind it (left by a removal while
+            // the monitor was unreadable) is named as lost, but it never
+            // took a configured slot.
+            let lost_in_roster = self.down_members.iter().filter(|m| m.lost).count();
             let joining = self
                 .configured_standbys
-                .saturating_sub(lost.len() + unregistered.len());
+                .saturating_sub(lost_in_roster + unregistered.len());
             return ClusterProtection {
                 state: ClusterProtectionState::NotProtected,
                 detail: if joining > 0 {
@@ -1297,6 +1302,27 @@ mod tests {
         let detail = report.protection().detail;
         assert!(
             detail.contains("app-ha-1 is running but not registered")
+                && detail.contains("Not yet protected: 1 standby member(s) are still being set up"),
+            "{detail}"
+        );
+    }
+
+    /// CodeRabbit on #2322: a stale monitor registration with no member
+    /// behind it is named as lost, but the new standby still joining is
+    /// still reported as joining.
+    #[test]
+    fn a_registration_with_no_member_does_not_hide_a_standby_still_joining() {
+        let mut stale = cluster_member_health("app-ha-old", "primary");
+        stale.health = 0;
+        stale.seconds_since_report = 600;
+        let mut report = health_report(vec![
+            stale,
+            cluster_member_health("app-ha-2", "wait_primary"),
+        ]);
+        report.configured_standbys = 1;
+        let detail = report.protection().detail;
+        assert!(
+            detail.contains("lost (app-ha-old)")
                 && detail.contains("Not yet protected: 1 standby member(s) are still being set up"),
             "{detail}"
         );

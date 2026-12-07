@@ -68,6 +68,10 @@ fn down_data_members(
                 // hears its PostgreSQL serving: not down.
                 return None;
             }
+            // A member the monitor lists but has not heard from in a minute
+            // while failing its checks is lost too, so it counts once among
+            // the roster's members (not as one still joining).
+            let lost = lost || monitor_silent(m, rows);
             let unregistered = !lost && unregistered_past_join_window(m, rows, now);
             (lost || unregistered || DOWN_MEMBER_STATUSES.contains(&m.status.as_str())).then(|| {
                 DownDataMember {
@@ -112,6 +116,58 @@ fn member_lost_with_its_node(member: &ServiceMemberInfo, rows: &[MonitorRow<'_>]
         member.status == MEMBER_STATUS_UNREACHABLE || member.monitor_dropped_at.is_some(),
         vouched,
     )
+}
+
+/// Whether the monitor lists `member` (under its container name or legacy
+/// `node-N` name) and has not heard from it for
+/// [`MEMBER_SILENT_AFTER_SECS`](super::lost_members::MEMBER_SILENT_AFTER_SECS)
+/// while its checks fail: the rule `monitor_lost_member` applies to rows.
+fn monitor_silent(member: &ServiceMemberInfo, rows: &[MonitorRow<'_>]) -> bool {
+    let legacy = format!("node-{}", member.ordinal);
+    rows.iter().any(|row| {
+        (row.name == member.container_name || row.name == legacy)
+            && row.health == 0
+            && row.seconds_since_report >= super::lost_members::MEMBER_SILENT_AFTER_SECS
+    })
+}
+
+/// How long after a member's drop was recorded the monitor's word that it
+/// serves overrides the record: past any drop still running
+/// ([`MONITOR_DROP_TIMEOUT`](super::lost_members::MONITOR_DROP_TIMEOUT) and
+/// the forced drop's own kill), so the member it vouches for was never
+/// dropped.
+pub(crate) const DROP_MARK_SETTLED_SECS: i64 = 120;
+
+/// Data members whose drop record the monitor contradicts: recorded more
+/// than [`DROP_MARK_SETTLED_SECS`] before `now`, yet the monitor `rows`
+/// vouch for them (fresh and healthy). The drop was recorded before it ran
+/// and then failed (see `drop_each_rechecked`), so they are still
+/// registered and serving; their record is cleared so their node's
+/// recovery puts them back to `running`.
+pub(crate) fn drop_marks_the_monitor_contradicts(
+    members: &[ServiceMemberInfo],
+    rows: &[MonitorRow<'_>],
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<i32> {
+    members
+        .iter()
+        .filter(|m| is_role_data_member(&m.role))
+        .filter(|m| {
+            m.monitor_dropped_at
+                .is_some_and(|at| (now - at).num_seconds() >= DROP_MARK_SETTLED_SECS)
+        })
+        .filter(|m| {
+            let legacy = format!("node-{}", m.ordinal);
+            rows.iter().any(|row| {
+                (row.name == m.container_name || row.name == legacy)
+                    && crate::services::cluster_state::monitor_vouches(
+                        row.health,
+                        row.seconds_since_report,
+                    )
+            })
+        })
+        .map(|m| m.id)
+        .collect()
 }
 
 /// [`down_data_members`] judged against the monitor `rows` just read: a
@@ -438,6 +494,53 @@ impl ExternalServiceManager {
         with_unregistered_members(status, error_message, &unregistered)
     }
 
+    /// Clear the drop record of every member of cluster `service_id` the
+    /// monitor `rows` just read vouch for (see
+    /// [`drop_marks_the_monitor_contradicts`]). No query unless one has
+    /// such a record; logged, never failed.
+    async fn clear_contradicted_drop_marks(
+        &self,
+        service_id: i32,
+        members: &[ServiceMemberInfo],
+        rows: &[MonitorRow<'_>],
+    ) {
+        let now = chrono::Utc::now();
+        let ids = drop_marks_the_monitor_contradicts(members, rows, now);
+        if ids.is_empty() {
+            return;
+        }
+        let settled = now - chrono::Duration::seconds(DROP_MARK_SETTLED_SECS);
+        let cleared = temps_entities::service_members::Entity::update_many()
+            .col_expr(
+                temps_entities::service_members::Column::MonitorDroppedAt,
+                sea_orm::sea_query::Expr::value(Option::<chrono::DateTime<chrono::Utc>>::None),
+            )
+            .col_expr(
+                temps_entities::service_members::Column::UpdatedAt,
+                sea_orm::sea_query::Expr::value(now),
+            )
+            .filter(temps_entities::service_members::Column::Id.is_in(ids.clone()))
+            .filter(temps_entities::service_members::Column::MonitorDroppedAt.lte(settled))
+            .exec(self.db.as_ref())
+            .await;
+        match cleared {
+            Ok(result) if result.rows_affected > 0 => info!(
+                service_id,
+                member_ids = ?ids,
+                "The monitor vouches for cluster members whose drop was recorded but did not \
+                 go through; cleared the record"
+            ),
+            Ok(_) => {}
+            Err(error) => warn!(
+                service_id,
+                member_ids = ?ids,
+                error = %error,
+                "Could not clear the drop record of cluster members the monitor vouches for; \
+                 retrying on the next health check"
+            ),
+        }
+    }
+
     /// Health-probe a cluster service by fanning out to:
     ///   1. The pg_auto_failover monitor (proves the cluster's control plane
     ///      is alive and we can read state from it).
@@ -625,6 +728,8 @@ impl ExternalServiceManager {
             .collect();
         let (status, error_message) =
             Self::with_lost_members_verdict(&members, &rows, status, error_message);
+        self.clear_contradicted_drop_marks(service.id, &members, &rows)
+            .await;
 
         // The monitor only proves the cluster's members are alive. Linked
         // apps also need the managed superuser to log in on the primary;
@@ -1213,6 +1318,63 @@ mod tests {
                 && message.contains("remove it and add a replica"),
             "{message}"
         );
+    }
+
+    /// CodeRabbit on #2322: a member whose drop was recorded but did not go
+    /// through, which the monitor vouches for again once any drop would be
+    /// over, has its record cleared; one recorded moments ago, or the
+    /// monitor does not vouch for, keeps it.
+    #[test]
+    fn a_drop_record_the_monitor_contradicts_is_cleared_once_settled() {
+        let now = chrono::Utc::now();
+        let serving = [super::MonitorRow {
+            name: "app-ha-1",
+            health: 1,
+            seconds_since_report: 2,
+        }];
+        let mut member = service_member_info(2, "app-ha-1", "replica", "unreachable");
+        member.monitor_dropped_at = Some(now - chrono::Duration::minutes(5));
+        assert_eq!(
+            super::drop_marks_the_monitor_contradicts(std::slice::from_ref(&member), &serving, now),
+            vec![2]
+        );
+        let mut recent = member.clone();
+        recent.monitor_dropped_at = Some(now - chrono::Duration::seconds(30));
+        assert!(super::drop_marks_the_monitor_contradicts(&[recent], &serving, now).is_empty());
+        let silent = [super::MonitorRow {
+            name: "app-ha-1",
+            health: 0,
+            seconds_since_report: 400,
+        }];
+        assert!(super::drop_marks_the_monitor_contradicts(
+            std::slice::from_ref(&member),
+            &silent,
+            now
+        )
+        .is_empty());
+        assert!(super::drop_marks_the_monitor_contradicts(&[member], &[], now).is_empty());
+    }
+
+    /// CodeRabbit on #2322: a running member the monitor lists but has not
+    /// heard from in a minute is lost in the roster, so the protection
+    /// verdict can tell it from a monitor registration with no member.
+    #[test]
+    fn a_member_the_monitor_no_longer_hears_is_lost_in_the_roster() {
+        let members = [service_member_info(2, "app-ha-1", "replica", "running")];
+        let silent = [super::MonitorRow {
+            name: "app-ha-1",
+            health: 0,
+            seconds_since_report: 300,
+        }];
+        let down = super::down_data_members(&members, &silent, chrono::Utc::now());
+        assert_eq!(down.len(), 1, "{down:?}");
+        assert!(down[0].lost && !down[0].unregistered);
+        let restarting = [super::MonitorRow {
+            name: "app-ha-1",
+            health: 0,
+            seconds_since_report: 20,
+        }];
+        assert!(super::down_data_members(&members, &restarting, chrono::Utc::now()).is_empty());
     }
 
     /// F-ha-12: a cluster whose monitor reads healthy after the lost member

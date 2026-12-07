@@ -203,6 +203,11 @@ pub(crate) fn standing_of(
 /// sweep runs inline in the health check and must not hold it up.
 pub(crate) const MONITOR_DROP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How long recording a drop on the member's row may take, on its own
+/// bound rather than the drop's: within the health monitor's grace past the
+/// sweep budget.
+pub(crate) const MARK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// How long one drop may take with the sweep's `deadline` at hand: up to
 /// [`MONITOR_DROP_TIMEOUT`], `None` once under a second is left.
 pub(crate) fn drop_attempt_within(
@@ -273,17 +278,34 @@ pub(crate) fn rechecked(
 /// while an earlier drop ran is skipped. What there is no time left for,
 /// or that cannot be checked, is recorded as failed, beside the failures
 /// already recorded, and retried on the next health check.
-pub(crate) async fn drop_each_rechecked<R, RF, D, DF>(
+///
+/// Each drop is recorded on the member's row with `mark` *before* it runs,
+/// under its own [`MARK_TIMEOUT`] (F-ha-18): a member dropped without the
+/// record would be put back to `running` when its node returns, so a
+/// record that fails or times out calls the drop off (retried on the next
+/// health check). The drop keeps its own deadline, worked out before the
+/// record, so a slow record never cancels a drop that went through. A drop
+/// that fails after its record leaves a mark on a member the monitor still
+/// lists; the health probe clears it once the monitor vouches for that
+/// member again (see `drop_marks_the_monitor_contradicts`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the sweep's state, its bounds and the three steps it runs per member"
+)]
+pub(crate) async fn drop_each_rechecked<R, RF, M, MF, D, DF>(
     sweep: &mut LostMemberSweep,
     service_id: i32,
     selected: Vec<LostClusterMember>,
     deadline: tokio::time::Instant,
     budget: std::time::Duration,
     mut recheck: R,
+    mut mark: M,
     mut drop: D,
 ) where
     R: FnMut(LostClusterMember) -> RF,
     RF: std::future::Future<Output = Result<Option<LostClusterMember>, String>>,
+    M: FnMut(LostClusterMember) -> MF,
+    MF: std::future::Future<Output = Result<(), String>>,
     D: FnMut(LostClusterMember) -> DF,
     DF: std::future::Future<Output = Result<(), ExternalServiceError>>,
 {
@@ -323,6 +345,28 @@ pub(crate) async fn drop_each_rechecked<R, RF, D, DF>(
             sweep.failed.push((lost, out_of_time()));
             continue;
         };
+        let marked = match tokio::time::timeout(MARK_TIMEOUT, mark(lost.clone())).await {
+            Ok(marked) => marked,
+            Err(_) => Err(format!(
+                "recording the drop did not finish within {}s",
+                MARK_TIMEOUT.as_secs()
+            )),
+        };
+        if let Err(reason) = marked {
+            warn!(
+                service_id,
+                member_id = lost.member_id,
+                member = %lost.container_name,
+                error = %reason,
+                "Not dropping a lost cluster member from the monitor: its drop could not be \
+                 recorded first; retrying on the next health check"
+            );
+            sweep.failed.push((
+                lost,
+                format!("not dropped, as it could not be recorded: {reason}"),
+            ));
+            continue;
+        }
         match bounded_drop(attempt, drop(lost.clone())).await {
             Ok(()) => {
                 warn!(
@@ -346,7 +390,8 @@ pub(crate) async fn drop_each_rechecked<R, RF, D, DF>(
                     member = %lost.container_name,
                     error = %error,
                     "Could not drop a cluster member lost with its node from the monitor; \
-                     retrying on the next health check"
+                     retrying on the next health check. Its drop stays recorded until the \
+                     monitor vouches for it again"
                 );
                 sweep.failed.push((lost, error));
             }
@@ -513,19 +558,21 @@ impl ExternalServiceManager {
         Ok(rechecked(lost, &current, &failed_over, &health.members))
     }
 
-    /// Record on member `member_id`'s row that it was force-dropped from
-    /// the monitor (`monitor_dropped_at`), so its node's recovery leaves it
-    /// marked lost rather than `running`. Logged, never failed: the drop
-    /// itself already happened, and without the mark the health verdict
-    /// still reports a member the monitor does not list as not registered
-    /// once it is past its setup window.
+    /// Record on member `member_id`'s row that it is being force-dropped
+    /// from the monitor (`monitor_dropped_at`), so its node's recovery
+    /// leaves it marked lost rather than `running`. Written before the drop
+    /// runs (see [`drop_each_rechecked`]): an error calls the drop off.
     ///
     /// Its node may have come back between the last check and this write,
     /// and its recovery already put it back to `running`: the same
     /// statement marks a `running` member lost again, so whichever runs
     /// first, a dropped member ends lost. Any other status (being removed)
     /// is left as it is.
-    pub(crate) async fn record_monitor_drop(&self, service_id: i32, member_id: i32) {
+    pub(crate) async fn record_monitor_drop(
+        &self,
+        service_id: i32,
+        member_id: i32,
+    ) -> Result<(), String> {
         let now = chrono::Utc::now();
         let recorded = service_members::Entity::update_many()
             .col_expr(
@@ -549,15 +596,12 @@ impl ExternalServiceManager {
             .filter(service_members::Column::Id.eq(member_id))
             .exec(self.db.as_ref())
             .await;
-        if let Err(error) = recorded {
-            tracing::error!(
-                service_id,
-                member_id,
-                error = %error,
-                "Dropped a lost cluster member from the monitor but could not record the \
-                 drop on its row; if its node returns it will be put back to running"
-            );
-        }
+        recorded.map(|_| ()).map_err(|error| {
+            format!(
+                "could not record the drop of member {member_id} of service {service_id}: \
+                 {error}"
+            )
+        })
     }
 
     /// Drop from the monitor, with `--force`, every data member of running
@@ -620,11 +664,10 @@ impl ExternalServiceManager {
             deadline,
             budget,
             move |lost| async move { self.recheck_lost_member(service, lost).await },
+            move |lost| async move { self.record_monitor_drop(service_id, lost.member_id).await },
             move |lost| async move {
                 self.drop_node_from_monitor(service_id, &lost.monitor_name, MonitorDrop::Force)
-                    .await?;
-                self.record_monitor_drop(service_id, lost.member_id).await;
-                Ok(())
+                    .await
             },
         )
         .await;
@@ -862,6 +905,7 @@ mod tests {
                     Ok((!back).then_some(lost))
                 }
             },
+            |_| async { Ok(()) },
             |lost: LostClusterMember| {
                 let (recovered, dropped_names) = (recovered.clone(), dropped_names.clone());
                 async move {
@@ -887,10 +931,103 @@ mod tests {
             std::time::Duration::from_secs(90),
             |_| async { Err("the monitor could not be read again".to_string()) },
             |_| async { Ok(()) },
+            |_| async { Ok(()) },
         )
         .await;
         assert!(sweep.dropped.is_empty());
         assert_eq!(sweep.failed.len(), 1);
+    }
+
+    /// CodeRabbit on #2322: the drop is recorded before it runs, on its own
+    /// bound, so a slow record never cancels a drop that went through (the
+    /// member is reported dropped, not failed), and a record that does not
+    /// finish calls the drop off instead of leaving a dropped member with no
+    /// record, which its node's recovery would put back to `running`.
+    #[tokio::test(start_paused = true)]
+    async fn a_drop_is_recorded_first_and_a_slow_record_never_fails_a_drop_that_went_through() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        let steps: Arc<Mutex<Vec<String>>> = Arc::default();
+        let run = |mark_takes: Duration, drop_takes: Duration| {
+            let steps = steps.clone();
+            async move {
+                steps.lock().unwrap().clear();
+                let mut sweep = LostMemberSweep::default();
+                let (mark_steps, drop_steps) = (steps.clone(), steps.clone());
+                drop_each_rechecked(
+                    &mut sweep,
+                    31,
+                    vec![lost(1)],
+                    tokio::time::Instant::now() + Duration::from_secs(30),
+                    Duration::from_secs(30),
+                    |lost| async move { Ok(Some(lost)) },
+                    move |_| {
+                        let steps = mark_steps.clone();
+                        async move {
+                            tokio::time::sleep(mark_takes).await;
+                            steps.lock().unwrap().push("marked".to_string());
+                            Ok(())
+                        }
+                    },
+                    move |_| {
+                        let steps = drop_steps.clone();
+                        async move {
+                            tokio::time::sleep(drop_takes).await;
+                            steps.lock().unwrap().push("dropped".to_string());
+                            Ok(())
+                        }
+                    },
+                )
+                .await;
+                sweep
+            }
+        };
+
+        // The record and the drop together outlast the drop's 30s deadline,
+        // each within its own bound: dropped, recorded first.
+        let sweep = run(Duration::from_secs(4), Duration::from_secs(28)).await;
+        assert_eq!(sweep.dropped, vec![lost(1)], "{:?}", sweep.failed);
+        assert!(sweep.failed.is_empty(), "{:?}", sweep.failed);
+        assert_eq!(*steps.lock().unwrap(), vec!["marked", "dropped"]);
+
+        // The record times out: the drop is called off, never run unrecorded.
+        let sweep = run(Duration::from_secs(60), Duration::from_secs(1)).await;
+        assert!(sweep.dropped.is_empty());
+        assert_eq!(sweep.failed.len(), 1);
+        assert!(
+            sweep.failed[0].1.contains("could not be recorded"),
+            "{:?}",
+            sweep.failed
+        );
+        assert!(
+            steps.lock().unwrap().is_empty(),
+            "{:?}",
+            steps.lock().unwrap()
+        );
+
+        // The record fails: same.
+        let mut sweep = LostMemberSweep::default();
+        let dropped = Arc::new(Mutex::new(false));
+        let ran = dropped.clone();
+        drop_each_rechecked(
+            &mut sweep,
+            31,
+            vec![lost(1)],
+            tokio::time::Instant::now() + Duration::from_secs(30),
+            Duration::from_secs(30),
+            |lost| async move { Ok(Some(lost)) },
+            |_| async { Err("connection reset".to_string()) },
+            move |_| {
+                let ran = ran.clone();
+                async move {
+                    *ran.lock().unwrap() = true;
+                    Ok(())
+                }
+            },
+        )
+        .await;
+        assert!(sweep.dropped.is_empty() && sweep.failed.len() == 1);
+        assert!(!*dropped.lock().unwrap(), "no drop without its record");
     }
 
     /// CodeRabbit on #2306: a sweep never outlives its budget, and what it
@@ -1152,8 +1289,8 @@ mod tests {
     }
 
     /// The forced drop is recorded on the member's row, so its node's
-    /// recovery leaves it marked lost (F-ha-18); a failed write is logged,
-    /// never an error, as the drop already happened.
+    /// recovery leaves it marked lost (F-ha-18); a failed write is an error
+    /// that calls the drop off.
     #[tokio::test]
     async fn a_forced_drop_is_recorded_on_the_members_row() {
         use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
@@ -1170,8 +1307,14 @@ mod tests {
             println!("Docker client configuration unavailable, skipping");
             return;
         };
-        manager.record_monitor_drop(31, 7).await;
-        manager.record_monitor_drop(31, 8).await;
+        assert_eq!(manager.record_monitor_drop(31, 7).await, Ok(()));
+        let failed = manager.record_monitor_drop(31, 8).await;
+        assert!(
+            failed.as_ref().is_err_and(
+                |e| e.contains("member 8 of service 31") && e.contains("connection reset")
+            ),
+            "{failed:?}"
+        );
         drop(manager);
         let log = std::sync::Arc::try_unwrap(db)
             .expect("manager released the database")

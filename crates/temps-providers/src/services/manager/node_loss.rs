@@ -1437,8 +1437,12 @@ mod tests {
         assert_eq!(read(restored_first.id).await.status, "running");
         manager
             .record_monitor_drop(cluster.id, restored_first.id)
-            .await;
-        manager.record_monitor_drop(cluster.id, removing.id).await;
+            .await
+            .expect("record the drop");
+        manager
+            .record_monitor_drop(cluster.id, removing.id)
+            .await
+            .expect("record the drop");
         let dropped = read(restored_first.id).await;
         assert_eq!(dropped.status, MEMBER_STATUS_UNREACHABLE);
         assert!(dropped.monitor_dropped_at.is_some());
