@@ -47,7 +47,10 @@ use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
 mod write_guard;
-pub use write_guard::{guard_writes, GuardMemory, MemberFence, SwitchoverEpoch, REFENCE_INTERVAL};
+pub use write_guard::{
+    guard_writes, GuardMemory, MemberFence, SwitchoverEpoch, GUARD_COMMAND_TIMEOUT,
+    REFENCE_INTERVAL,
+};
 
 /// Cancellation handle for a running reconciler task.
 ///
@@ -656,18 +659,21 @@ pub async fn reconcile_once(
     // we already do for the IP map below.
     sync_member_roles(db, service_id, &members, &monitor_nodes).await;
 
-    // ---- 2a'. No member the monitor is demoting may take writes ----
+    // ---- 2a'. Point every node's stable primary endpoint at the primary ----
     //
-    // Before the endpoint and DNS: those only stop routing new connections
-    // to it, while a fence also stops its open sessions and the apps that
-    // reach it directly (F-ha-21).
-    guard_writes(fence, service_id, &monitor_nodes, guard).await;
-
-    // ---- 2b. Point every node's stable primary endpoint at the primary ----
-    //
-    // Before the DNS records, which return early when no IP is known: the
-    // endpoints dial host addresses, not overlay IPs.
+    // First, so routing never waits on a member: the write guard below runs
+    // commands in members, each bounded but slow when a host stops
+    // answering. Before the DNS records, which return early when no IP is
+    // known: the endpoints dial host addresses, not overlay IPs.
     publish_primary_endpoint(db, endpoints, service_id, &members, &monitor_nodes).await;
+
+    // ---- 2b. No member the monitor is demoting may take writes ----
+    //
+    // The endpoint and DNS only stop routing new connections to it, while a
+    // fence also stops its open sessions and the apps that reach it
+    // directly (F-ha-21). Every command it runs is bounded
+    // (`GUARD_COMMAND_TIMEOUT`).
+    guard_writes(fence, service_id, &monitor_nodes, guard).await;
 
     // ---- 3. Compute desired records + apply ----
     let drafts = drafts_for_snapshot(service_id, service_name, &monitor_nodes, &ip_by_hostname);

@@ -37,6 +37,9 @@
 
 pub mod driver;
 pub mod fence;
+#[cfg(test)]
+#[cfg(feature = "docker-tests")]
+mod fence_docker_tests;
 
 use super::postgres_role_reconciler::MonitorNode;
 use super::PgAutoFailoverState;
@@ -417,14 +420,34 @@ pub fn settled_writable(node: &MonitorNode) -> bool {
     node.reported_state == node.goal_state && node.state().is_primary()
 }
 
+/// Whether the monitor's `nodes` confirm that `primary`, which Temps fenced,
+/// may take writes again: it is the settled writable primary, and every
+/// other member is a standby (goal `secondary` or `catchingup`), so nothing
+/// is being promoted in its place. The one rule for lifting a fence a
+/// switchover set: anything else, or a monitor that cannot be read, keeps
+/// the fence, because a fence lifted under a promotion that goes ahead lets
+/// the old primary acknowledge writes the new one never gets.
+pub fn primary_may_resume_writes(nodes: &[MonitorNode], primary: &str) -> bool {
+    nodes
+        .iter()
+        .any(|n| n.nodename == primary && settled_writable(n))
+        && nodes.iter().filter(|n| n.nodename != primary).all(|n| {
+            matches!(
+                n.goal(),
+                PgAutoFailoverState::Secondary | PgAutoFailoverState::Catchingup
+            )
+        })
+}
+
 /// Where a promotion stands, from the monitor's view of the old primary and
 /// the target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromotionProgress {
     /// The target is settled writable: the switchover is done.
     Promoted,
-    /// The monitor gave the old primary back its writable goal and the
-    /// target is not being promoted: the promotion was undone.
+    /// The monitor gave the old primary back its writable goal and nothing
+    /// is being promoted ([`primary_may_resume_writes`]): the promotion was
+    /// undone.
     Abandoned,
     /// Still moving.
     InProgress,
@@ -440,13 +463,7 @@ pub fn promotion_progress(
     if find(target).is_some_and(settled_writable) {
         return PromotionProgress::Promoted;
     }
-    let target_moving = find(target).is_some_and(|n| {
-        !matches!(
-            n.goal(),
-            PgAutoFailoverState::Secondary | PgAutoFailoverState::Catchingup
-        )
-    });
-    if find(old_primary).is_some_and(settled_writable) && !target_moving {
+    if primary_may_resume_writes(nodes, old_primary) {
         return PromotionProgress::Abandoned;
     }
     PromotionProgress::InProgress

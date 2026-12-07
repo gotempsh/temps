@@ -31,8 +31,8 @@ use super::fence::{
     FENCE_SCRIPT, UNFENCE_SCRIPT,
 };
 use super::{
-    format_lsn, preflight, promotion_progress, stuck_demotions, PromotionProgress,
-    SwitchoverRefusal,
+    format_lsn, preflight, primary_may_resume_writes, promotion_progress, stuck_demotions,
+    PromotionProgress, SwitchoverRefusal,
 };
 use crate::externalsvc::postgres_role_reconciler::MonitorNode;
 
@@ -121,6 +121,10 @@ pub enum PrimaryAfterFailure {
     WritableAgain,
     /// The fence could not be lifted; writes to it fail until it is.
     StillReadOnly { reason: String },
+    /// The fence was kept: the failover monitor did not confirm the old
+    /// primary may take writes again (`reason`). The write guard lifts it
+    /// once the monitor shows it as the cluster's settled primary.
+    KeptReadOnly { reason: String },
 }
 
 impl PrimaryAfterFailure {
@@ -136,6 +140,11 @@ impl PrimaryAfterFailure {
                 "'{primary}' is still the primary but is READ-ONLY: Temps could not turn writes \
                  back on ({reason}). Run `ALTER SYSTEM RESET default_transaction_read_only; \
                  SELECT pg_reload_conf();` on it, or retry the switchover"
+            ),
+            Self::KeptReadOnly { reason } => format!(
+                "'{primary}' stays READ-ONLY because the failover monitor does not confirm it \
+                 may take writes again ({reason}). Temps lifts the fence once the monitor shows \
+                 it as the cluster's settled primary with nothing being promoted"
             ),
         }
     }
@@ -209,8 +218,30 @@ async fn run_checked(
     Ok(output.stdout)
 }
 
-/// Lift the fence on `primary`, for a switchover that stopped before the
-/// monitor took the promotion.
+/// Undo the fence on `primary` for a switchover that stopped: only once a
+/// fresh monitor read confirms it may take writes again
+/// ([`primary_may_resume_writes`]); otherwise it stays read-only.
+async fn release_fence(
+    host: &dyn SwitchoverHost,
+    timings: &SwitchoverTimings,
+    primary: &str,
+) -> PrimaryAfterFailure {
+    match read_monitor(host, timings).await {
+        Ok(nodes) if primary_may_resume_writes(&nodes, primary) => {
+            lift_fence(host, timings, primary).await
+        }
+        Ok(nodes) => keep_fence(primary, format!("it shows {}", describe(&nodes))),
+        Err(reason) => keep_fence(primary, format!("it could not be read: {reason}")),
+    }
+}
+
+fn keep_fence(primary: &str, reason: String) -> PrimaryAfterFailure {
+    warn!(primary, %reason, "Keeping the switchover fence: the failover monitor does not confirm the primary may take writes again");
+    PrimaryAfterFailure::KeptReadOnly { reason }
+}
+
+/// Lift the fence on `primary` unconditionally: callers have confirmed it
+/// may take writes ([`release_fence`]) or that it is a standby.
 async fn lift_fence(
     host: &dyn SwitchoverHost,
     timings: &SwitchoverTimings,
@@ -318,8 +349,8 @@ pub async fn start_switchover(
         }
         Err(reason) => {
             // The fence may have half-applied (read-only set, sessions not
-            // ended): lift it either way.
-            let after = lift_fence(host, timings, &primary).await;
+            // ended): undo it once the monitor confirms that is safe.
+            let after = release_fence(host, timings, &primary).await;
             return Err(failed(SwitchoverStage::Fence, reason, after));
         }
     };
@@ -337,7 +368,7 @@ pub async fn start_switchover(
         Err(reason) => Err(format!("could not read the failover monitor: {reason}")),
     };
     if let Err(reason) = recheck_result {
-        let after = lift_fence(host, timings, &primary).await;
+        let after = release_fence(host, timings, &primary).await;
         return Err(failed(
             SwitchoverStage::Fence,
             format!("the cluster changed while '{primary}' was being fenced: {reason}"),
@@ -366,7 +397,7 @@ pub async fn start_switchover(
             Err(reason) => reason,
         };
         if Instant::now() >= deadline {
-            let after = lift_fence(host, timings, &primary).await;
+            let after = release_fence(host, timings, &primary).await;
             return Err(failed(
                 SwitchoverStage::CatchUp,
                 format!(
@@ -400,7 +431,7 @@ pub async fn start_switchover(
     match promoted {
         Ok(true) => Ok(started),
         Ok(false) => {
-            let after = lift_fence(host, timings, &primary).await;
+            let after = release_fence(host, timings, &primary).await;
             Err(failed(
                 SwitchoverStage::Promote,
                 format!("the failover monitor did not start a promotion of '{target}'"),

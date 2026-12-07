@@ -224,10 +224,68 @@ async fn a_primary_leaving_synchronous_mode_during_the_fence_aborts_and_unfences
     assert_eq!(stage, SwitchoverStage::Fence);
     assert_eq!(primary_after, PrimaryAfterFailure::WritableAgain);
     assert!(reason.contains("wait_primary"), "{reason}");
+    // The recheck read, then the read that confirms the primary may write.
     assert_eq!(
         host.calls(),
-        ["monitor", "fence:pg-1", "monitor", "unfence:pg-1"]
+        [
+            "monitor",
+            "fence:pg-1",
+            "monitor",
+            "monitor",
+            "unfence:pg-1"
+        ]
     );
+}
+
+/// Another promotion started while Temps fenced the primary: the monitor is
+/// replacing it, so lifting the fence would let it acknowledge writes the
+/// new primary never gets. The fence stays, and the failure says why.
+#[tokio::test]
+async fn a_promotion_underway_during_the_fence_keeps_it() {
+    let host = Scripted::new(vec![protected(), promoting()]);
+    let error = start(&host).await.expect_err("aborted");
+    let SwitchoverError::Failed {
+        stage,
+        primary_after,
+        ..
+    } = error
+    else {
+        panic!("expected a failure, got {error}");
+    };
+    assert_eq!(stage, SwitchoverStage::Fence);
+    assert!(
+        matches!(&primary_after, PrimaryAfterFailure::KeptReadOnly { reason } if reason.contains("prepare_promotion")),
+        "{primary_after:?}"
+    );
+    assert!(
+        !host.calls().iter().any(|c| c.starts_with("unfence")),
+        "{:?}",
+        host.calls()
+    );
+}
+
+/// A fence that failed part way is undone only once the monitor can be
+/// read and confirms the primary may write: unread, it stays.
+#[tokio::test]
+async fn a_failed_fence_is_kept_while_the_monitor_cannot_be_read() {
+    let host = Scripted::new(vec![protected()]);
+    *host.monitor.lock().unwrap() = [Ok(protected()), Err("monitor down".to_string())].into();
+    *host.fence.lock().unwrap() = [Ok(ScriptOutput {
+        exit_code: 6,
+        stdout: String::new(),
+        stderr: "temps: ended sessions had not exited within 5s".to_string(),
+    })]
+    .into();
+    let error = start(&host).await.expect_err("failed");
+    assert!(
+        matches!(
+            &error,
+            SwitchoverError::Failed { primary_after: PrimaryAfterFailure::KeptReadOnly { reason }, .. }
+                if reason.contains("monitor down")
+        ),
+        "{error}"
+    );
+    assert_eq!(host.calls(), ["monitor", "fence:pg-1", "monitor"]);
 }
 
 #[tokio::test]
@@ -248,7 +306,10 @@ async fn a_failed_fence_is_lifted() {
         ),
         "{error}"
     );
-    assert_eq!(host.calls(), ["monitor", "fence:pg-1", "unfence:pg-1"]);
+    assert_eq!(
+        host.calls(),
+        ["monitor", "fence:pg-1", "monitor", "unfence:pg-1"]
+    );
 }
 
 #[tokio::test]

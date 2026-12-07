@@ -31,6 +31,28 @@ use crate::externalsvc::postgres_switchover::{format_lsn, settled_writable, stuc
 /// (a client may override read-only mode in its own session).
 pub const REFENCE_INTERVAL: Duration = Duration::from_secs(10);
 
+/// How long one guard command in a member may take. A member whose host
+/// stops answering would otherwise hold the reconciler's tick for the
+/// command client's own limit (minutes); past this it counts as a failed
+/// attempt and is retried on the next tick.
+pub const GUARD_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// `command` within [`GUARD_COMMAND_TIMEOUT`], as `Err` past it.
+async fn bounded<T>(
+    what: &str,
+    member: &str,
+    command: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::time::timeout(GUARD_COMMAND_TIMEOUT, command)
+        .await
+        .unwrap_or_else(|_| {
+            Err(format!(
+                "{what} on '{member}' did not answer within {}s",
+                GUARD_COMMAND_TIMEOUT.as_secs()
+            ))
+        })
+}
+
 /// What the guard needs from the platform: scripts in a member's container
 /// and the switchover registry.
 #[async_trait::async_trait]
@@ -108,7 +130,12 @@ pub async fn guard_writes(
         if !due {
             continue;
         }
-        match fence.fence(service_id, node).await {
+        // A fence, even one that fails part way, may leave this member
+        // read-only: if the demotion is then abandoned and it settles as
+        // the primary again, it must be checked again, not taken as
+        // confirmed writable from before.
+        lock().confirmed_writable = None;
+        match bounded("the fence", &node.nodename, fence.fence(service_id, node)).await {
             Ok(FenceReport::Fenced {
                 sessions_ended,
                 lsn,
@@ -163,7 +190,13 @@ pub async fn guard_writes(
     if confirmed {
         return;
     }
-    match fence.restore_if_fenced(service_id, primary, epoch).await {
+    match bounded(
+        "the read-write check",
+        &primary.nodename,
+        fence.restore_if_fenced(service_id, primary, epoch),
+    )
+    .await
+    {
         // A switchover began since the epoch was read; it owns the fence.
         Ok(None) => {}
         Ok(Some(outcome)) => {
@@ -208,6 +241,8 @@ mod tests {
         calls: Mutex<Vec<String>>,
         active: bool,
         begun: u64,
+        /// Every member command hangs, as on a host that stopped answering.
+        hangs: bool,
         fence_fails: bool,
         restore: Option<RestoreOutcome>,
         still: Mutex<Vec<String>>,
@@ -226,6 +261,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("fence:{}", node.nodename));
+            if self.hangs {
+                std::future::pending::<()>().await;
+            }
             if self.fence_fails {
                 return Err("connection refused".into());
             }
@@ -246,6 +284,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("restore:{}", node.nodename));
+            if self.hangs {
+                std::future::pending::<()>().await;
+            }
             self.restore
                 .map(Some)
                 .ok_or_else(|| "agent unreachable".to_string())
@@ -388,6 +429,59 @@ mod tests {
         };
         guard_writes(&after, 7, &one, &memory).await;
         assert_eq!(after.calls(), ["restore:a"]);
+    }
+
+    /// A member whose host stops answering holds a guard pass at most
+    /// [`GUARD_COMMAND_TIMEOUT`] per command, never the command client's own
+    /// limit, and the attempt is retried on the next tick.
+    #[tokio::test(start_paused = true)]
+    async fn a_member_that_stops_answering_holds_the_guard_only_briefly() {
+        let fence = Recorder {
+            hangs: true,
+            ..Default::default()
+        };
+        let memory = Mutex::new(GuardMemory::default());
+        let stuck = [
+            node("old", "primary", "demote_timeout"),
+            node("new", "wait_primary", "wait_primary"),
+        ];
+        let started = tokio::time::Instant::now();
+        guard_writes(&fence, 7, &stuck, &memory).await;
+        assert!(
+            started.elapsed() <= GUARD_COMMAND_TIMEOUT * 2,
+            "{:?}",
+            started.elapsed()
+        );
+        guard_writes(&fence, 7, &stuck, &memory).await;
+        assert_eq!(
+            fence.calls(),
+            ["fence:old", "restore:new", "fence:old", "restore:new"],
+            "a timed-out fence is retried on the next tick"
+        );
+    }
+
+    /// The guard fenced the primary it had confirmed writable (a demotion it
+    /// did not start), and the monitor then abandoned that demotion: the
+    /// member settles as the primary again, with no switchover begun, and
+    /// must be checked again so the fence comes off.
+    #[tokio::test]
+    async fn a_primary_the_guard_fenced_is_checked_again_once_it_settles() {
+        let memory = Mutex::new(GuardMemory::default());
+        let settled = [node("a", "primary", "primary")];
+        let fence = Recorder {
+            restore: Some(RestoreOutcome::Restored),
+            ..Default::default()
+        };
+        guard_writes(&fence, 7, &settled, &memory).await;
+        guard_writes(
+            &fence,
+            7,
+            &[node("a", "primary", "demote_timeout")],
+            &memory,
+        )
+        .await;
+        guard_writes(&fence, 7, &settled, &memory).await;
+        assert_eq!(fence.calls(), ["restore:a", "fence:a", "restore:a"]);
     }
 
     /// A switchover that began and failed between two ticks, leaving its

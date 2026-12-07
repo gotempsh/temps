@@ -1,0 +1,317 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! [`FENCE_SCRIPT`] against a real PostgreSQL. Skips without Docker.
+
+use std::time::Duration;
+
+use bollard::exec::{CreateExecOptions, StartExecResults};
+use bollard::models::ContainerCreateBody;
+use bollard::query_parameters::{
+    CreateContainerOptionsBuilder, CreateImageOptionsBuilder, RemoveContainerOptionsBuilder,
+};
+use bollard::Docker;
+use futures::{FutureExt, StreamExt};
+
+use super::fence::{parse_fence, parse_unfence, FenceReport, FENCE_SCRIPT, UNFENCE_SCRIPT};
+
+const IMAGE: &str = "postgres:18-alpine";
+
+async fn docker_or_skip() -> Option<Docker> {
+    let docker = Docker::connect_with_local_defaults().ok()?;
+    if docker.ping().await.is_err() {
+        eprintln!("Docker unavailable, skipping");
+        return None;
+    }
+    let mut pull = docker.create_image(
+        Some(CreateImageOptionsBuilder::new().from_image(IMAGE).build()),
+        None,
+        None,
+    );
+    while let Some(item) = pull.next().await {
+        if let Err(error) = item {
+            eprintln!("could not pull {IMAGE}, skipping: {error}");
+            return None;
+        }
+    }
+    Some(docker)
+}
+
+/// `script` in `container` as `user`: its exit code and its output.
+async fn exec(docker: &Docker, container: &str, user: &str, script: &str) -> (i64, String) {
+    let created = docker
+        .create_exec(
+            container,
+            CreateExecOptions {
+                cmd: Some(vec!["sh", "-c", script]),
+                user: Some(user),
+                attach_stdout: Some(true),
+                attach_stderr: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create exec");
+    let mut text = String::new();
+    if let StartExecResults::Attached { mut output, .. } = docker
+        .start_exec(&created.id, None)
+        .await
+        .expect("start exec")
+    {
+        while let Some(Ok(chunk)) = output.next().await {
+            text.push_str(&chunk.to_string());
+        }
+    }
+    let code = docker
+        .inspect_exec(&created.id)
+        .await
+        .expect("inspect exec")
+        .exit_code
+        .unwrap_or(-1);
+    (code, text)
+}
+
+/// A started PostgreSQL with an app role that is a superuser, as a
+/// cluster's app user is, and a table to write to.
+async fn postgres(docker: &Docker) -> String {
+    let name = format!(
+        "temps-test-fence-{}-{:08x}",
+        std::process::id(),
+        rand::random::<u32>()
+    );
+    docker
+        .create_container(
+            Some(CreateContainerOptionsBuilder::new().name(&name).build()),
+            ContainerCreateBody {
+                image: Some(IMAGE.to_string()),
+                env: Some(vec!["POSTGRES_HOST_AUTH_METHOD=trust".to_string()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("create container");
+    docker
+        .start_container(
+            &name,
+            None::<bollard::query_parameters::StartContainerOptions>,
+        )
+        .await
+        .expect("start container");
+    // The image's entrypoint runs a socket-only server while it initialises,
+    // then the real one: wait until that answers over TCP.
+    let mut ready = false;
+    for _ in 0..120 {
+        let (code, _) = exec(
+            docker,
+            &name,
+            "postgres",
+            "pg_isready -q -h 127.0.0.1 && psql -X -At -d postgres -c 'SELECT 1' >/dev/null 2>&1",
+        )
+        .await;
+        if code == 0 {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(ready, "PostgreSQL in {name} never became ready");
+    let (code, out) = exec(
+        docker,
+        &name,
+        "postgres",
+        "psql -X -v ON_ERROR_STOP=1 -d postgres \
+         -c 'CREATE ROLE appuser LOGIN SUPERUSER' -c 'CREATE TABLE writes (x int)'",
+    )
+    .await;
+    assert_eq!(code, 0, "{out}");
+    name
+}
+
+async fn remove(docker: &Docker, name: &str) {
+    let _ = docker
+        .remove_container(
+            name,
+            Some(
+                RemoveContainerOptionsBuilder::new()
+                    .force(true)
+                    .v(true)
+                    .build(),
+            ),
+        )
+        .await;
+}
+
+/// Start, in the background, an app session named `application_name` that
+/// writes a row in a transaction it keeps open, and wait until it has.
+async fn open_writer(docker: &Docker, name: &str, application_name: &str) -> i64 {
+    let (code, out) = exec(
+        docker,
+        name,
+        "postgres",
+        &format!(
+            "(printf 'BEGIN;\\nINSERT INTO writes VALUES (1);\\nSELECT pg_sleep(60);\\nCOMMIT;\\n' | \
+              PGAPPNAME={application_name} psql -X -h 127.0.0.1 -U appuser -d postgres >/dev/null 2>&1 &)"
+        ),
+    )
+    .await;
+    assert_eq!(code, 0, "{out}");
+    for _ in 0..100 {
+        let (_, pid) = exec(
+            docker,
+            name,
+            "postgres",
+            &format!(
+                "psql -X -At -d postgres -c \"SELECT pid FROM pg_stat_activity \
+                 WHERE application_name = '{application_name}' AND state = 'active' \
+                 AND query LIKE '%pg_sleep%'\""
+            ),
+        )
+        .await;
+        if let Ok(pid) = pid.trim().parse::<i64>() {
+            return pid;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the writer '{application_name}' never started");
+}
+
+async fn session_alive(docker: &Docker, name: &str, pid: i64) -> bool {
+    let (_, out) = exec(
+        docker,
+        name,
+        "postgres",
+        &format!(
+            "psql -X -At -d postgres -c 'SELECT count(*) FROM pg_stat_activity WHERE pid = {pid}'"
+        ),
+    )
+    .await;
+    out.trim() == "1"
+}
+
+/// A client cannot escape the fence by calling itself `pg_autoctl…`: only
+/// the keeper's own role with that name is spared, and the client's open
+/// transaction is ended before the fence position is read.
+#[tokio::test]
+async fn a_client_named_like_the_keeper_is_still_ended_by_the_fence() {
+    let Some(docker) = docker_or_skip().await else {
+        return;
+    };
+    let name = postgres(&docker).await;
+    let result = std::panic::AssertUnwindSafe(async {
+        let writer = open_writer(&docker, &name, "pg_autoctl_writer").await;
+        let (code, out) = exec(&docker, &name, "postgres", FENCE_SCRIPT).await;
+        assert_eq!(code, 0, "{out}");
+        let report = parse_fence(&out).expect("a fence report");
+        assert!(
+            matches!(report, FenceReport::Fenced { sessions_ended, .. } if sessions_ended >= 1),
+            "{report:?}"
+        );
+        assert!(
+            !session_alive(&docker, &name, writer).await,
+            "the session calling itself pg_autoctl survived the fence"
+        );
+        let (_, rows) = exec(
+            &docker,
+            &name,
+            "postgres",
+            "psql -X -At -d postgres -c 'SELECT count(*) FROM writes'",
+        )
+        .await;
+        assert_eq!(rows.trim(), "0", "the ended transaction committed");
+    })
+    .catch_unwind()
+    .await;
+    remove(&docker, &name).await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// `pg_terminate_backend` only signals. A backend that has not exited
+/// could still be finishing a commit after the position is read, so the
+/// fence fails rather than report a position that may not cover it. Here
+/// the backend is stopped (SIGSTOP), so it cannot exit.
+#[tokio::test]
+async fn the_fence_fails_while_an_ended_session_has_not_exited() {
+    let Some(docker) = docker_or_skip().await else {
+        return;
+    };
+    let name = postgres(&docker).await;
+    let result = std::panic::AssertUnwindSafe(async {
+        let writer = open_writer(&docker, &name, "app").await;
+        let (code, out) = exec(&docker, &name, "postgres", &format!("kill -STOP {writer}")).await;
+        assert_eq!(code, 0, "{out}");
+
+        let (code, out) = exec(&docker, &name, "postgres", FENCE_SCRIPT).await;
+        let _ = exec(&docker, &name, "postgres", &format!("kill -CONT {writer}")).await;
+        assert_ne!(code, 0, "the fence reported a position: {out}");
+        assert!(parse_fence(&out).is_err(), "{out}");
+        assert!(
+            out.contains("had not exited") && out.contains(&writer.to_string()),
+            "{out}"
+        );
+    })
+    .catch_unwind()
+    .await;
+    remove(&docker, &name).await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// `default_transaction_read_only` is only a default: a session can turn it
+/// off. The fence also rejects every new TCP login but pg_auto_failover's,
+/// superusers included, so an app that reconnects and asks for a read-write
+/// transaction still cannot write; lifting the fence lets it in again.
+#[tokio::test]
+async fn a_client_overriding_read_only_after_the_fence_cannot_write() {
+    let Some(docker) = docker_or_skip().await else {
+        return;
+    };
+    let name = postgres(&docker).await;
+    let result = std::panic::AssertUnwindSafe(async {
+        let write = |role: &str| {
+            format!(
+                "psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U {role} -d postgres \
+                 -c 'SET default_transaction_read_only = off' \
+                 -c 'BEGIN READ WRITE' -c 'INSERT INTO writes VALUES (1)' -c 'COMMIT'"
+            )
+        };
+        let (code, out) = exec(&docker, &name, "postgres", FENCE_SCRIPT).await;
+        assert_eq!(code, 0, "{out}");
+        parse_fence(&out).expect("a fence report");
+
+        for role in ["appuser", "postgres"] {
+            let (code, out) = exec(&docker, &name, "postgres", &write(role)).await;
+            assert_ne!(code, 0, "{role} wrote on the fenced member: {out}");
+        }
+        let (_, rows) = exec(
+            &docker,
+            &name,
+            "postgres",
+            "psql -X -At -d postgres -c 'SELECT count(*) FROM writes'",
+        )
+        .await;
+        assert_eq!(rows.trim(), "0", "a write landed after the fence");
+
+        let (code, out) = exec(&docker, &name, "postgres", UNFENCE_SCRIPT).await;
+        assert_eq!(code, 0, "{out}");
+        parse_unfence(&out).expect("unfenced");
+        let (code, out) = exec(&docker, &name, "postgres", &write("appuser")).await;
+        assert_eq!(code, 0, "the lifted fence still blocks writes: {out}");
+        let (_, hba) = exec(
+            &docker,
+            &name,
+            "postgres",
+            "grep -c temps-fence \"$(psql -X -At -d postgres -c 'SHOW hba_file')\" || true",
+        )
+        .await;
+        assert_eq!(hba.trim(), "0", "the fence's rule was left in pg_hba.conf");
+    })
+    .catch_unwind()
+    .await;
+    remove(&docker, &name).await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}

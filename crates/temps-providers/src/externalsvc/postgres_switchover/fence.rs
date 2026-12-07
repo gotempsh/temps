@@ -22,40 +22,108 @@ q() { psql -X -At -v ON_ERROR_STOP=1 -p "${NODE_PORT:-5432}" -d postgres "$@"; }
     };
 }
 
-/// Make the member read-only and end its client sessions, then print
+/// The fence's rule, at the top of `pg_hba.conf` between
+/// `# temps-fence begin` and `# temps-fence end`: every TCP login but
+/// pg_auto_failover's own roles (the monitor's health checks, the standbys'
+/// replication) is rejected, superusers included. Apps reach a member only
+/// over TCP; pg_autoctl's keeper uses the local socket. `pg_hba.conf` is a
+/// local file, never replicated, so the promoted standby is untouched, and a
+/// rejoin (rewind or full copy) takes the new primary's.
+///
+/// Shell functions shared by the fence scripts: `fence_hba_on`,
+/// `fence_hba_off` and `fence_hba_set` (prints `t` when the block is in
+/// `pg_hba.conf`). Need [`prelude!`]'s `q`.
+macro_rules! hba_functions {
+    () => {
+        r#"hba=$(q -c 'SHOW hba_file') || exit 2
+fence_hba_set() { if grep -q '^# temps-fence begin' "$hba"; then echo t; else echo f; fi; }
+fence_hba_off() {
+  [ "$(fence_hba_set)" = t ] || return 0
+  sed '/^# temps-fence begin/,/^# temps-fence end/d' "$hba" > "$hba.temps-fence" && cat "$hba.temps-fence" > "$hba" && rm -f "$hba.temps-fence"
+}
+fence_hba_on() {
+  [ "$(fence_hba_set)" = f ] || return 0
+  cp "$hba" "$hba.temps-fence-prev" || return 1
+  { printf '%s\n' "$FENCE_HBA_BLOCK"; cat "$hba.temps-fence-prev"; } > "$hba.temps-fence" && cat "$hba.temps-fence" > "$hba" || { cat "$hba.temps-fence-prev" > "$hba"; return 1; }
+  rm -f "$hba.temps-fence"
+  # A file PostgreSQL cannot parse would be ignored on reload: never leave one.
+  bad=$(q -c "SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL") || bad=1
+  if [ "$bad" != 0 ]; then
+    cat "$hba.temps-fence-prev" > "$hba"; rm -f "$hba.temps-fence-prev"
+    echo "temps: PostgreSQL could not parse pg_hba.conf with the fence's rule; left it as it was" >&2
+    return 1
+  fi
+  rm -f "$hba.temps-fence-prev"
+}
+"#
+    };
+}
+
+/// Fence the member so it takes no write, then print
 /// `temps-fence:<sessions ended>:<WAL insert position>`.
 ///
 /// Order matters:
-/// 1. `default_transaction_read_only = on` through `ALTER SYSTEM`, so it also
-///    holds after a restart, and reload. This is pg_auto_failover's own
-///    split-brain guard (a promoting standby gets it), so libpq's
-///    `target_session_attrs=read-write` skips the member and its keeper turns
-///    it off again the next time the member is promoted.
-/// 2. Wait until a new session sees it: the reload is asynchronous.
-/// 3. End every client session but the keeper's and the monitor's, so no
-///    session keeps the old default or a transaction in flight.
+/// 1. `default_transaction_read_only = on` through `ALTER SYSTEM`. This is
+///    what libpq's `target_session_attrs=read-write` reads, so routing skips
+///    the member; it is pg_auto_failover's own split-brain guard, and its
+///    keeper turns it off again the next time the member is promoted. It is
+///    only a default: a session can override it.
+/// 2. Enforce it: reject every TCP login but pg_auto_failover's in
+///    `pg_hba.conf` (see [`hba_functions!`]), checked before PostgreSQL loads
+///    it, then reload, and wait until a new session sees the new settings.
+/// 3. End every client session but pg_auto_failover's (by role) and the
+///    keeper's (the local socket, as the role this script runs as), and wait
+///    at most 5 s until each has exited: `pg_terminate_backend` only
+///    signals, and a signalled backend can still be finishing a commit. If
+///    one has not exited by then the fence fails, naming it. A client
+///    chooses its application name, but neither its role's being
+///    pg_auto_failover's nor its transport.
 /// 4. Read the WAL insert position *after* that: every transaction committed
-///    before the fence ends at or below it.
+///    before the fence ends at or below it, and none can commit after.
 pub const FENCE_SCRIPT: &str = concat!(
     prelude!(),
-    r#"q -c "ALTER SYSTEM SET default_transaction_read_only = on" -c "SELECT pg_reload_conf()" >/dev/null || exit 2
+    "FENCE_HBA_BLOCK='",
+    "# temps-fence begin: Temps fenced this member for a switchover and removes these lines\n",
+    "host all \"/^(?!pgautofailover_)\" all reject\n",
+    "# temps-fence end",
+    "'\n",
+    hba_functions!(),
+    r#"q -c "ALTER SYSTEM SET default_transaction_read_only = on" >/dev/null || exit 2
+fence_hba_on || exit 2
+q -c "SELECT pg_reload_conf()" >/dev/null || exit 2
 i=0
 until [ "$(q -c 'SHOW default_transaction_read_only' 2>/dev/null)" = on ]; do
   i=$((i + 1))
   if [ "$i" -ge 50 ]; then echo "temps: read-only mode did not take effect within 5s" >&2; exit 3; fi
   sleep 0.1
 done
-ended=$(q -c "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND usename NOT LIKE 'pgautofailover%' AND coalesce(application_name, '') NOT LIKE 'pg_autoctl%'") || exit 4
+pids=$(q -c "SELECT coalesce(string_agg(pid::text, ','), '') FROM pg_stat_activity WHERE backend_type = 'client backend' AND pid <> pg_backend_pid() AND usename NOT LIKE 'pgautofailover%' AND NOT (client_addr IS NULL AND usename = current_user)") || exit 4
+ended=0
+if [ -n "$pids" ]; then
+  ended=$(q -c "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE pid IN ($pids)") || exit 4
+  i=0
+  until [ "$(q -c "SELECT count(*) FROM pg_stat_activity WHERE pid IN ($pids)" 2>/dev/null)" = 0 ]; do
+    i=$((i + 1))
+    if [ "$i" -ge 50 ]; then
+      echo "temps: ended sessions had not exited within 5s, so a commit may still land after the fence: $(q -c "SELECT string_agg(pid::text || ' (' || usename || ', ' || coalesce(application_name, '') || ')', ', ') FROM pg_stat_activity WHERE pid IN ($pids)" 2>&1)" >&2
+      exit 6
+    fi
+    sleep 0.1
+  done
+fi
 lsn=$(q -c "SELECT CASE WHEN pg_is_in_recovery() THEN 'recovery' ELSE pg_current_wal_lsn()::text END") || exit 5
 echo "temps-fence:$ended:$lsn"
 "#
 );
 
 /// Lift the fence: back to the server's configured default (read-write),
-/// then print `temps-unfenced`.
+/// the fence's `pg_hba.conf` rule removed, then print `temps-unfenced`.
 pub const UNFENCE_SCRIPT: &str = concat!(
     prelude!(),
-    r#"q -c "ALTER SYSTEM RESET default_transaction_read_only" -c "SELECT pg_reload_conf()" >/dev/null || exit 2
+    hba_functions!(),
+    r#"q -c "ALTER SYSTEM RESET default_transaction_read_only" >/dev/null || exit 2
+fence_hba_off || exit 2
+q -c "SELECT pg_reload_conf()" >/dev/null || exit 2
 echo "temps-unfenced"
 "#
 );
@@ -63,13 +131,18 @@ echo "temps-unfenced"
 /// Lift a fence left on a member pg_auto_failover now runs as its writable
 /// primary, and only then: a primary (not in recovery) whose
 /// `default_transaction_read_only` comes from `postgresql.auto.conf`, where
-/// both Temps' fence and pg_autoctl write it. Prints `temps-writable:<what>`,
-/// `<what>` being `restored`, `already` or `recovery`.
+/// both Temps' fence and pg_autoctl write it, or whose `pg_hba.conf` holds
+/// the fence's rule. Prints `temps-writable:<what>`, `<what>` being
+/// `restored`, `already` or `recovery`.
 pub const RESTORE_IF_FENCED_SCRIPT: &str = concat!(
     prelude!(),
+    hba_functions!(),
     r#"state=$(q -c "SELECT CASE WHEN pg_is_in_recovery() THEN 'recovery' WHEN EXISTS (SELECT 1 FROM pg_settings WHERE name = 'default_transaction_read_only' AND setting = 'on' AND sourcefile LIKE '%postgresql.auto.conf') THEN 'fenced' ELSE 'already' END") || exit 2
+if [ "$state" = already ] && [ "$(fence_hba_set)" = t ]; then state=fenced; fi
 if [ "$state" = fenced ]; then
-  q -c "ALTER SYSTEM RESET default_transaction_read_only" -c "SELECT pg_reload_conf()" >/dev/null || exit 3
+  q -c "ALTER SYSTEM RESET default_transaction_read_only" >/dev/null || exit 3
+  fence_hba_off || exit 3
+  q -c "SELECT pg_reload_conf()" >/dev/null || exit 3
   state=restored
 fi
 echo "temps-writable:$state"
