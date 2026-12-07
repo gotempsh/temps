@@ -121,8 +121,10 @@ describe('refusalRows', () => {
     expect(rows.map((row) => [row.reason, row.events])).toEqual([
       ['Rate limited (429)', 12],
       ['Busy, parse memory full (503)', 3],
-      ['Dead-lettered', 3],
+      ['Dead-lettered', 2],
+      ['Lost, dead-letter area full', 1],
     ])
+    expect(rows[3].action).not.toContain('Kept')
     expect(rows[0].action).toBe(
       "Raise the project's rate limit or sample in the SDK."
     )

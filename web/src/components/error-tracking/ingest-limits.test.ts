@@ -6,6 +6,7 @@ import {
   ingestLimitsBody,
   ingestLimitsFormValues,
   ingestLimitsSchema,
+  restartPendingLine,
 } from './ingest-limits'
 
 const MIB = 1024 * 1024
@@ -53,5 +54,15 @@ describe('ingest limits form', () => {
         false
       )
     }
+  })
+})
+
+describe('restart pending', () => {
+  test('a saved backlog size the server does not run with asks for a restart', () => {
+    expect(restartPendingLine(stored, 256 * MIB)).toBeNull()
+    expect(restartPendingLine(stored, undefined)).toBeNull()
+    expect(restartPendingLine(stored, 128 * MIB)).toBe(
+      'The server is running with a 128 MiB backlog. Restart it to apply the saved limits.'
+    )
   })
 })

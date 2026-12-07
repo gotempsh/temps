@@ -116,7 +116,7 @@ export function ErrorIngestStatusPage() {
       </div>
       <Refusals status={data} />
       <Forwarding pollMs={ingestPollMs(data)} />
-      <IngestLimits />
+      <IngestLimits runningBacklogBytes={data?.spool_max_bytes} />
       <Disclosure label="Measure capacity">
         <p>
           Sends synthetic events to a DSN and reports what this server took,

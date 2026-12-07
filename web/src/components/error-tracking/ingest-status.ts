@@ -141,8 +141,16 @@ export function refusalRows(status: ErrorIngestStatus): RefusalRow[] {
     {
       key: 'dead_lettered',
       reason: 'Dead-lettered',
-      events: status.dead_lettered + status.dead_letter_dropped,
+      events: status.dead_lettered,
       action: 'Kept under error-spool/dead-letter in the data directory.',
+    },
+    {
+      // The dead-letter area was full or could not be written: these were
+      // not kept anywhere, so nothing points at files to recover.
+      key: 'dead_letter_dropped',
+      reason: 'Lost, dead-letter area full',
+      events: status.dead_letter_dropped,
+      action: 'Not kept. Fix the cause of the dead-letters, then free disk.',
     },
     {
       key: 'recovered',
@@ -154,7 +162,10 @@ export function refusalRows(status: ErrorIngestStatus): RefusalRow[] {
   return rows.filter((row) => row.events > 0)
 }
 
-/** Whether anything in the table was actually lost, not merely retried. */
+/**
+ * Whether any event failed to reach the database for good, kept on disk for
+ * recovery or lost outright, rather than merely retried.
+ */
 export function anyLost(status: ErrorIngestStatus): boolean {
   return status.dead_lettered + status.dead_letter_dropped > 0
 }

@@ -150,6 +150,13 @@ export function AutoResolveForm({
     ...updateErrorAutoResolveMutation(),
     meta: { errorTitle: 'Failed to change auto-resolve' },
     onSuccess: (next) => {
+      // The saved value first: `reset` clears `isDirty`, and the effect
+      // above would otherwise refill the form from the value read before.
+      queryClient.setQueryData(
+        getErrorAutoResolveOptions({ path: { project_id: projectId } })
+          .queryKey,
+        next
+      )
       reset({
         enabled: next.after_hours != null,
         after_hours: next.after_hours ?? DEFAULT_AUTO_RESOLVE_HOURS,

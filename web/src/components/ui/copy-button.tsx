@@ -43,6 +43,7 @@ export function CopyButton({
   children,
   minimal = false,
   label = 'Copy to clipboard',
+  onClick,
   ...props
 }: CopyButtonProps) {
   const [state, setState] = React.useState<'idle' | 'copied' | 'failed'>('idle')
@@ -83,8 +84,13 @@ export function CopyButton({
         state === 'failed' && 'text-destructive',
         className
       )}
-      onClick={() => void handleCopy()}
       {...props}
+      // A caller's handler runs first and can cancel the copy; it never
+      // replaces it (a menu item rendering this `asChild` passes its own).
+      onClick={(event) => {
+        onClick?.(event)
+        if (!event.defaultPrevented) void handleCopy()
+      }}
     >
       {children}
       <Icon className="h-4 w-4" />

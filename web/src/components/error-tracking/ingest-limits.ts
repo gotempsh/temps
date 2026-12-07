@@ -3,6 +3,7 @@
 
 import * as z from 'zod'
 import type { ErrorIngestSettings } from '@/api/client'
+import { formatBytesBinary } from '@/lib/server-monitoring'
 
 const MIB = 1024 * 1024
 
@@ -84,4 +85,17 @@ export function ingestLimitsBody(
     concurrency: values.concurrency,
     max_attempts: values.max_attempts,
   }
+}
+
+/**
+ * Says a restart is pending when the saved backlog size is not the one the
+ * running server reports; `null` when they agree or either is unknown.
+ */
+export function restartPendingLine(
+  saved: ErrorIngestSettings,
+  runningBacklogBytes: number | undefined
+): string | null {
+  if (saved.spool_max_bytes == null || runningBacklogBytes == null) return null
+  if (saved.spool_max_bytes === runningBacklogBytes) return null
+  return `The server is running with a ${formatBytesBinary(runningBacklogBytes)} backlog. Restart it to apply the saved limits.`
 }

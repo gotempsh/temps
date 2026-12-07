@@ -29,8 +29,7 @@ import {
   PackageCheck,
   Tag,
 } from 'lucide-react'
-import { toast } from 'sonner'
-import { writeToClipboard } from '@/lib/clipboard'
+import { CopyButton } from '@/components/ui/copy-button'
 import {
   fixesLine,
   MAX_RELEASE_CHARS,
@@ -203,20 +202,27 @@ export function ResolveMenu({
             onSelect={() => setReleaseOpen(true)}
           />
           {shortId && (
-            <MenuOption
-              icon={GitCommitHorizontal}
-              title="Resolve with a commit"
-              detail={`Copy '${fixesLine(shortId)}' for the commit message`}
-              onSelect={() => {
-                writeToClipboard(fixesLine(shortId)).then(
-                  () =>
-                    toast.success(
-                      'Copied. The issue resolves when that commit is pushed.'
-                    ),
-                  () => toast.error('Could not copy. Select the line instead.')
-                )
-              }}
-            />
+            // Stays open on select, so the copy shows its check mark.
+            <DropdownMenuItem
+              asChild
+              className="w-full items-start text-left"
+              onSelect={(event) => event.preventDefault()}
+            >
+              <CopyButton
+                minimal
+                value={fixesLine(shortId)}
+                icon={GitCommitHorizontal}
+                label={`Copy '${fixesLine(shortId)}'`}
+              >
+                <span className="flex flex-1 flex-col">
+                  <span>Resolve with a commit</span>
+                  <span className="text-xs font-normal text-muted-foreground">
+                    Copy &lsquo;{fixesLine(shortId)}&rsquo; for the commit
+                    message. The issue resolves when it is pushed.
+                  </span>
+                </span>
+              </CopyButton>
+            </DropdownMenuItem>
           )}
         </DropdownMenuContent>
       </DropdownMenu>

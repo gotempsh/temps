@@ -277,3 +277,43 @@ test('a cookieless service says its replays are not forwarded', async () => {
     )
   ).toBeTruthy()
 })
+
+test('a saved auto-resolve stays on while the setting is read again', async () => {
+  let putDone = false
+  mockApi(
+    routes({
+      [`GET ${AUTO_RESOLVE}`]: (r) => {
+        const hours = new URL(r.url).searchParams.get('preview_hours')
+        if (hours) {
+          return jsonResponse({
+            ...autoResolve,
+            preview_hours: Number(hours),
+            would_resolve: 4,
+          })
+        }
+        // The re-read after saving never answers: the form must show what
+        // was saved, not jump back to the value read before.
+        return putDone
+          ? new Promise<Response>(() => {})
+          : jsonResponse(autoResolve)
+      },
+      [`PUT ${AUTO_RESOLVE}`]: () => {
+        putDone = true
+        return jsonResponse({ ...autoResolve, after_hours: 168 })
+      },
+    })
+  )
+  const view = render(wrap(<ErrorAutomationSettings projectId={3} />))
+  const toggle = await view.findByRole('switch', {
+    name: 'Resolve quiet issues automatically',
+  })
+  fireEvent.click(toggle)
+  fireEvent.submit(toggle.closest('form') as HTMLFormElement)
+  await waitFor(() => expect(putDone).toBe(true))
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  expect(
+    view
+      .getByRole('switch', { name: 'Resolve quiet issues automatically' })
+      .getAttribute('aria-checked')
+  ).toBe('true')
+})

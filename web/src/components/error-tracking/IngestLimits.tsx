@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { zodResolver } from '@hookform/resolvers/zod'
-import { Disclosure, Field, SaveRow } from '@temps-sdk/ds'
+import { Callout, Disclosure, Field, SaveRow } from '@temps-sdk/ds'
 import { useEffect } from 'react'
 import { useForm } from 'react-hook-form'
 import { toast } from 'sonner'
@@ -15,6 +15,7 @@ import {
   ingestLimitsFormValues,
   ingestLimitsSchema,
   LIMITS_APPLY_HINT,
+  restartPendingLine,
   type IngestLimitsForm,
 } from './ingest-limits'
 
@@ -41,18 +42,31 @@ const FIELDS: Array<{
 ]
 
 /**
- * The error spool's caps: what they are, and a form to change them. Renders
- * nothing for a role that cannot read platform settings.
+ * The error spool's saved caps and a form to change them. The spool reads
+ * them when the server starts, so they are labelled as saved, and a backlog
+ * size the server is not running with yet says a restart is pending.
+ * Renders nothing for a role that cannot read platform settings.
  */
-export function IngestLimits() {
+export function IngestLimits({
+  runningBacklogBytes,
+}: {
+  /** The backlog size the running server enforces, from its status. */
+  runningBacklogBytes?: number
+}) {
   const settings = useSettingsPage()
   const limits = settings.data?.error_ingest
   if (!limits) return null
+  const pending = restartPendingLine(limits, runningBacklogBytes)
   return (
     <section aria-labelledby="ingest-limits" className="space-y-3">
       <h2 id="ingest-limits" className="text-base font-semibold">
-        Limits
+        Saved limits
       </h2>
+      {pending ? (
+        <Callout tone="warning">{pending}</Callout>
+      ) : (
+        <p className="text-sm text-muted-foreground">{LIMITS_APPLY_HINT}</p>
+      )}
       <LimitFacts limits={limits} />
       <Disclosure label="Edit limits">
         <IngestLimitsEditor limits={limits} />
