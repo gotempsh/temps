@@ -201,6 +201,7 @@ async fn a_switchover_fences_waits_for_the_target_then_promotes() {
             "fence:pg-1",
             "monitor",
             "catch-up:pg-1",
+            "monitor",
             "promote:default/pg-2"
         ]
     );
@@ -208,6 +209,46 @@ async fn a_switchover_fences_waits_for_the_target_then_promotes() {
     assert_eq!(started.target, "pg-2");
     assert_eq!(started.fence_lsn, 0x3000_0100);
     assert_eq!(started.sessions_ended, 2);
+}
+
+/// The target reaches the fence position, but meanwhile the monitor
+/// stopped allowing its promotion (its candidate priority set to 0): no
+/// promotion is asked for, and the fence is lifted from the primary, which
+/// the monitor still shows as the settled primary.
+#[tokio::test]
+async fn a_target_that_loses_its_candidacy_during_the_catch_up_is_not_promoted() {
+    let mut excluded = protected();
+    excluded[1].candidate_priority = 0;
+    let host = Scripted::new(vec![protected(), protected(), excluded]);
+    let error = start(&host).await.expect_err("not promoted");
+    assert!(
+        matches!(
+            &error,
+            SwitchoverError::Failed {
+                stage: SwitchoverStage::Promote,
+                primary_after: PrimaryAfterFailure::WritableAgain,
+                ..
+            }
+        ),
+        "{error}"
+    );
+    let calls = host.calls();
+    assert!(
+        !calls.iter().any(|c| c.starts_with("promote:")),
+        "{calls:?}"
+    );
+    assert_eq!(
+        calls,
+        [
+            "monitor",
+            "fence:pg-1",
+            "monitor",
+            "catch-up:pg-1",
+            "monitor",
+            "monitor",
+            "unfence:pg-1"
+        ]
+    );
 }
 
 #[tokio::test]
@@ -461,7 +502,7 @@ async fn a_target_that_catches_up_on_a_later_check_is_promoted() {
 
 #[tokio::test]
 async fn a_lost_promotion_answer_keeps_the_fence_when_the_monitor_is_promoting() {
-    let host = Scripted::new(vec![protected(), protected(), promoting()]);
+    let host = Scripted::new(vec![protected(), protected(), protected(), promoting()]);
     *host.promotion.lock().unwrap() = [Err(lost("connection reset"))].into();
     start(&host).await.expect("the monitor took it");
     assert!(
@@ -475,6 +516,7 @@ async fn a_lost_promotion_answer_keeps_the_fence_when_the_monitor_is_promoting()
 async fn a_lost_promotion_answer_keeps_the_fence_until_supervision_finds_out() {
     let host = Scripted::new(vec![protected()]);
     *host.monitor.lock().unwrap() = [
+        Ok(protected()),
         Ok(protected()),
         Ok(protected()),
         Err(not_started("monitor connection refused")),
@@ -505,6 +547,7 @@ async fn a_lost_promotion_answer_keeps_the_fence_until_supervision_finds_out() {
 async fn an_unconfirmed_promotion_is_unfenced_only_once_the_monitor_shows_it_abandoned() {
     let host = Scripted::new(vec![protected()]);
     *host.monitor.lock().unwrap() = [
+        Ok(protected()),
         Ok(protected()),
         Ok(protected()),
         Err(not_started("monitor connection refused")),

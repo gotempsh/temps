@@ -133,7 +133,18 @@ fence_settings_back() {
     *) q -c "ALTER SYSTEM RESET default_transaction_read_only" >/dev/null ;;
   esac
 }
-fence_expected_read_only() { case "$(fence_prior)" in on) echo on ;; *) echo off ;; esac; }
+fence_expected_read_only() {
+  # `unset`: no postgresql.auto.conf entry, so what the other configuration
+  # files set takes effect once the fence's entry is reset (else off).
+  case "$(fence_prior)" in
+    on) echo on ;;
+    off) echo off ;;
+    *)
+      fence_file=$(q -c "SELECT CASE WHEN lower(setting) IN ('on', 'true', 'yes', '1') THEN 'on' ELSE 'off' END FROM pg_file_settings WHERE name = 'default_transaction_read_only' AND sourcefile NOT LIKE '%postgresql.auto.conf' AND error IS NULL ORDER BY seqno DESC LIMIT 1" 2>/dev/null)
+      echo "${fence_file:-off}"
+      ;;
+  esac
+}
 fence_wait_read_only() {
   # A new session's value, unless a per-database or per-role setting hides
   # the server's (that one is someone else's, and the server's took effect).
@@ -258,7 +269,7 @@ pub fn unfence_script(own: FenceToken) -> String {
         hba_functions!(),
         &format!(
             "own_process={:016x}\nown_switchover={}\n",
-            own.process, own.switchover
+            own.process, own.issued
         ),
         UNFENCE_BODY,
     ]
@@ -300,7 +311,7 @@ pub fn restore_if_fenced_script(seen: FenceToken) -> String {
         hba_functions!(),
         &format!(
             "seen_process={:016x}\nseen_switchover={}\n",
-            seen.process, seen.switchover
+            seen.process, seen.issued
         ),
         RESTORE_BODY,
     ]
@@ -312,21 +323,22 @@ pub fn is_restore_script(script: &str) -> bool {
     script.contains(RESTORE_BODY)
 }
 
-/// Who applied a fence, recorded with it: the Temps process (a random id
-/// drawn when it starts) and how many switchovers of the cluster that
-/// process had begun. Within one process the count only grows, so a fence
-/// with a higher count than a restore decision belongs to a switchover that
-/// began after it; a fence from another process predates this one's every
-/// decision.
+/// Who issued a fence or a lift, recorded with a fence: the Temps process
+/// (a random id drawn when it starts) and the number that process gave the
+/// command when it issued it. Every fence and every lift (the switchover's
+/// and the write guard's alike) draws the next number, so within one
+/// process a fence with a higher number than a lift was issued after it,
+/// and the lift, should it run late, leaves that fence alone; a fence from
+/// another process predates this one's every command.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FenceToken {
     pub process: u64,
-    pub switchover: u64,
+    pub issued: u64,
 }
 
 impl FenceToken {
     fn render(self) -> String {
-        format!("{:016x}.{}", self.process, self.switchover)
+        format!("{:016x}.{}", self.process, self.issued)
     }
 }
 
@@ -548,7 +560,7 @@ mod tests {
     ) {
         let script = fence_script(FenceToken {
             process: 0xab,
-            switchover: 1,
+            issued: 1,
         });
         let body = &script[script.find("prior=$(").expect("the script body")..];
         let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("{needle}"));

@@ -38,7 +38,7 @@ use crate::externalsvc::postgres_switchover::fence::{
     RestoreOutcome,
 };
 use crate::externalsvc::postgres_switchover::{
-    format_lsn, perform_promotion_on_monitor, primary_may_resume_writes,
+    format_lsn, perform_promotion_on_monitor, primary_may_resume_writes, stuck_demotions,
 };
 use crate::services::*;
 
@@ -148,6 +148,9 @@ pub struct SwitchoverRegistry {
     clusters: std::sync::Mutex<HashMap<i32, ClusterSwitchoverState>>,
     /// This process's id in every [`FenceToken`] it writes.
     process: u64,
+    /// The last number given to a fence or lift this process issued
+    /// ([`Self::issue_token`]).
+    issued: std::sync::atomic::AtomicU64,
 }
 
 impl Default for SwitchoverRegistry {
@@ -155,6 +158,7 @@ impl Default for SwitchoverRegistry {
         Self {
             clusters: Default::default(),
             process: rand::random(),
+            issued: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }
@@ -229,6 +233,21 @@ impl SwitchoverRegistry {
             begun: state.begun,
             process: self.process,
         })
+    }
+
+    /// The token of a fence or lift issued now: this process and the next
+    /// number, so whatever it issues later is newer. A lift that runs late
+    /// (its caller stopped waiting) then leaves alone a fence issued after
+    /// it, whether a switchover's or a write-guard pass's, even when no
+    /// switchover began in between.
+    pub fn issue_token(&self) -> FenceToken {
+        FenceToken {
+            process: self.process,
+            issued: self
+                .issued
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .saturating_add(1),
+        }
     }
 
     /// Record that a promotion call of `service_id` is being sent, or has
@@ -550,7 +569,7 @@ impl SwitchoverHost for ManagerHost<'_> {
     }
 
     fn fence_token(&self) -> FenceToken {
-        self.manager.switchovers.epoch(self.service_id).token()
+        self.manager.switchovers.issue_token()
     }
 }
 
@@ -1101,7 +1120,7 @@ impl crate::externalsvc::postgres_role_reconciler::MemberFence for ExternalServi
             &member,
             &node.nodename,
             WHAT,
-            &fence_script(self.switchovers.epoch(service_id).token()),
+            &fence_script(self.switchovers.issue_token()),
             parse_fence,
         )
         .await?;
@@ -1115,6 +1134,29 @@ impl crate::externalsvc::postgres_role_reconciler::MemberFence for ExternalServi
             ),
         );
         Ok(report)
+    }
+
+    async fn still_demoting(
+        &self,
+        service_id: i32,
+        nodename: &str,
+    ) -> Result<bool, MemberScriptError> {
+        const WHAT: &str = "the demotion check";
+        let host = self
+            .switchover_host(service_id)
+            .await
+            .map_err(|error| not_run(WHAT, nodename, error))?;
+        let nodes = host
+            .monitor_nodes()
+            .await
+            .map_err(|source| MemberScriptError::Command {
+                what: WHAT.to_string(),
+                member: nodename.to_string(),
+                source,
+            })?;
+        Ok(stuck_demotions(&nodes)
+            .iter()
+            .any(|n| n.nodename == nodename))
     }
 
     async fn restore_if_fenced(
@@ -1143,7 +1185,7 @@ impl crate::externalsvc::postgres_role_reconciler::MemberFence for ExternalServi
                 &member,
                 &node.nodename,
                 WHAT,
-                &restore_if_fenced_script(seen.token()),
+                &restore_if_fenced_script(self.switchovers.issue_token()),
                 parse_restore,
             )
             .await
@@ -1498,6 +1540,22 @@ mod tests {
         assert_eq!(status.phase, SwitchoverPhase::Preflight, "{status:?}");
         assert_ne!(status.detail, "stale");
         assert!(registry.active(7), "the next switchover still runs");
+    }
+
+    /// A restore the write guard issued, then a fence a later guard pass
+    /// issued with no switchover in between: the fence's token is newer, so
+    /// the restore, should it run late in the member (after the fence),
+    /// leaves that fence alone. Keyed on the switchover count alone, both
+    /// tokens were equal and the late restore lifted it.
+    #[test]
+    fn a_fence_issued_after_a_lift_is_newer_even_without_a_switchover_between() {
+        let registry = SwitchoverRegistry::default();
+        let restore = registry.issue_token();
+        let before = registry.epoch(7);
+        let fence = registry.issue_token();
+        assert_eq!(registry.epoch(7), before, "no switchover began");
+        assert_eq!(fence.process, restore.process);
+        assert!(fence.issued > restore.issued, "{fence:?} {restore:?}");
     }
 
     #[test]

@@ -433,6 +433,25 @@ impl super::super::MemberFence for RecordingFence<'_> {
         Ok(report)
     }
 
+    async fn still_demoting(
+        &self,
+        _service_id: i32,
+        nodename: &str,
+    ) -> Result<bool, MemberScriptError> {
+        let nodes =
+            self.host
+                .monitor_nodes()
+                .await
+                .map_err(|source| MemberScriptError::Command {
+                    what: "the demotion check".to_string(),
+                    member: nodename.to_string(),
+                    source,
+                })?;
+        Ok(stuck_demotions(&nodes)
+            .iter()
+            .any(|n| n.nodename == nodename))
+    }
+
     async fn restore_if_fenced(
         &self,
         _service_id: i32,
