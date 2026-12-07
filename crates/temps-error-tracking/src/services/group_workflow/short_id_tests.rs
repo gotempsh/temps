@@ -467,3 +467,58 @@ async fn the_deployment_that_carries_a_fix_named_by_an_earlier_commit_reopens_th
         "the deployment carrying the fix reports the error: a regression"
     );
 }
+
+/// A search for a short ID lists that group first, even when groups whose
+/// text mentions the ID were seen more recently.
+#[tokio::test]
+async fn a_short_id_search_ranks_its_group_first() {
+    let test_db = test_db!("short id ranked first");
+    let db = test_db.connection_arc();
+    let project = create_project(db.as_ref()).await;
+    let slug = slug(db.as_ref(), project).await;
+    let short = format_short_id(&slug, 1);
+    let exact = create_group(
+        db.as_ref(),
+        project,
+        GroupSpec {
+            last_seen_offset_secs: 3600,
+            ..GroupSpec::default()
+        },
+    )
+    .await;
+    let title = format!("Error: retry of {short} failed");
+    for _ in 0..6 {
+        create_group(
+            db.as_ref(),
+            project,
+            GroupSpec {
+                title: &title,
+                ..GroupSpec::default()
+            },
+        )
+        .await;
+    }
+    let refine = crate::services::types::GroupListRefinement {
+        search: Some(short.clone()),
+        ..Default::default()
+    };
+    let (groups, total) = crate::services::error_crud_service::ErrorCRUDService::new(db.clone())
+        .list_error_groups(
+            project,
+            None,
+            Some(5),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &refine,
+        )
+        .await
+        .expect("search by short id");
+    assert_eq!(total, 7, "the mentions still match");
+    assert_eq!(groups.len(), 5);
+    assert_eq!(groups[0].id, exact, "the group with that ID comes first");
+    assert_eq!(groups[0].short_id, Some(short));
+}

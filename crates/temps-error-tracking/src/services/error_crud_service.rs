@@ -296,14 +296,23 @@ impl ErrorCRUDService {
                 .add(Expr::col(error_groups::Column::Title).ilike(pattern.clone()))
                 .add(Expr::col(error_groups::Column::ErrorType).ilike(pattern.clone()))
                 .add(Expr::col(error_groups::Column::MessageTemplate).ilike(pattern));
-            // A short ID (`APP-12`) finds its group.
+            // A short ID (`APP-12`) finds its group, and ranks it first:
+            // other groups whose text mentions the ID may be seen more
+            // recently, and a lookup reads only the first page.
             if let Some((prefix, number)) = super::group_workflow::short_id::search_short_id(search)
             {
-                any = any.add(Expr::cust_with_values(
-                    "(short_id_number = $1 AND EXISTS (SELECT 1 FROM projects p \
-                     WHERE p.id = error_groups.project_id AND upper(p.slug) = $2))",
-                    [sea_orm::Value::from(number), sea_orm::Value::from(prefix)],
-                ));
+                let exact = || {
+                    Expr::cust_with_values(
+                        "COALESCE(short_id_number = $1 AND EXISTS (SELECT 1 FROM projects p \
+                         WHERE p.id = error_groups.project_id AND upper(p.slug) = $2), FALSE)",
+                        [
+                            sea_orm::Value::from(number),
+                            sea_orm::Value::from(prefix.clone()),
+                        ],
+                    )
+                };
+                any = any.add(exact());
+                query = query.order_by_desc(exact());
             }
             query = query.filter(any);
         }
