@@ -1,9 +1,11 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { Navigate, Route, Routes } from 'react-router'
+import { Route, Routes } from 'react-router'
 import type { ProjectResponse } from '@/api/client/types.gen'
+import { InsightsHub } from '@/components/insights/InsightsHub'
 import { AiCost } from './AiCost'
+import { ImpactReport } from './ImpactReport'
 import { IncidentImpact } from './IncidentImpact'
 import { Retention } from './Retention'
 import { WhatChanged } from './WhatChanged'
@@ -16,7 +18,7 @@ export default function InsightsAnalytics({
 }) {
   return (
     <Routes>
-      <Route index element={<Navigate to="what-changed" replace />} />
+      <Route index element={<InsightsHub project={project} />} />
       <Route path="what-changed" element={<WhatChanged project={project} />} />
       <Route
         path="incident-impact"
@@ -24,6 +26,7 @@ export default function InsightsAnalytics({
       />
       <Route path="retention" element={<Retention project={project} />} />
       <Route path="ai-cost" element={<AiCost project={project} />} />
+      <Route path="impact" element={<ImpactReport project={project} />} />
     </Routes>
   )
 }

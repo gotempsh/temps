@@ -26,7 +26,7 @@ import { ExportCsvButton } from '@/components/insights/ExportCsvButton'
 import { SaveInsightButton } from '@/components/insights/SaveInsightButton'
 import { FunnelDropOffPanel } from './FunnelDropOffPanel'
 import { FunnelVisualization } from './FunnelVisualization'
-import { clampToDays, DROP_OFF_MAX_DAYS } from './funnel-drop-off'
+import { clampToDays, daysRange, DROP_OFF_MAX_DAYS } from './funnel-drop-off'
 import {
   FUNNEL_DEFAULT_RANGE_KEY,
   funnelQuickRangeBounds,
@@ -39,11 +39,14 @@ interface FunnelDetailProps {
 
 export function FunnelDetail({ project, funnelId }: FunnelDetailProps) {
   const goBack = useGoBack(`/projects/${project.slug}/analytics/funnels`)
-  const [dateRange, setDateRange] = React.useState<DateRange | undefined>(() =>
-    funnelQuickRangeBounds(FUNNEL_DEFAULT_RANGE_KEY)
+  const [params, setParams] = useSearchParams()
+  // A saved drop-off insight opens with its own window (`?days=14`).
+  const [dateRange, setDateRange] = React.useState<DateRange | undefined>(
+    () =>
+      daysRange(Number(params.get('days')), Date.now()) ??
+      funnelQuickRangeBounds(FUNNEL_DEFAULT_RANGE_KEY)
   )
 
-  const [params, setParams] = useSearchParams()
   const requestedStep = Number(params.get('step'))
   const setStep = (step: number | null) =>
     setParams(

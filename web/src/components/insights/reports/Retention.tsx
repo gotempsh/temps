@@ -22,6 +22,7 @@ import type {
 } from '@/api/client/types.gen'
 import { MetricSparkline } from '@/components/charts/metric-sparkline'
 import { InsightUnavailable } from '@/components/insights/InsightUnavailable'
+import { SaveInsightButton } from '@/components/insights/SaveInsightButton'
 import { useInsightsCapabilities } from '@/components/insights/useInsightsCapabilities'
 import { Input } from '@/components/ui/input'
 import { ReadFailure } from '@/components/ui/read-failure'
@@ -306,9 +307,24 @@ export function Retention({ project }: { project: ProjectResponse }) {
         title="Retention"
         actions={
           report.data ? (
-            <HelpPopover label="How retention is counted">
-              {report.data.definition}
-            </HelpPopover>
+            <div className="flex items-center gap-2">
+              <HelpPopover label="How retention is counted">
+                {report.data.definition}
+              </HelpPopover>
+              <SaveInsightButton
+                projectId={project.id}
+                defaultName={`Retention: ${state.start_event || 'page view'} → ${state.return_event || 'page view'}`}
+                definition={{
+                  kind: 'retention',
+                  start_event: state.start_event || null,
+                  return_event: state.return_event || null,
+                  cohorts,
+                  periods: cohorts,
+                  split: split === 'none' ? null : split,
+                  flag_key: split === 'flag_variant' ? (flagKey ?? null) : null,
+                }}
+              />
+            </div>
           ) : undefined
         }
       />

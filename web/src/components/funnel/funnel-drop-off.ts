@@ -29,3 +29,13 @@ export function clampToDays(
     clamped,
   }
 }
+
+/** The last `days` days, ending at `now`; undefined outside 1 to 90. */
+export function daysRange(
+  days: number,
+  now: number
+): { from: Date; to: Date } | undefined {
+  if (!Number.isSafeInteger(days) || days < 1 || days > DROP_OFF_MAX_DAYS)
+    return undefined
+  return { from: new Date(now - days * DAY), to: new Date(now) }
+}

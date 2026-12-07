@@ -77,6 +77,8 @@ import {
   FlaskConical,
   ShieldAlert,
   Target,
+  TrendingUp,
+  Repeat,
 } from 'lucide-react'
 
 /** How wide a page may grow; see `PageWidth` in the design system. */
@@ -397,12 +399,22 @@ export const PROJECT_NAV_SECTIONS: ProjectNavSection[] = [
         url: 'analytics/experiments',
       },
       { title: 'Revenue', icon: CircleDollarSign, url: 'revenue' },
-      // Reports that each answer one question. Becomes a menu as they land.
-      {
-        title: 'Insights',
-        icon: Lightbulb,
-        url: 'analytics/insights/what-changed',
-      },
+      // The questions analytics answers, saved reports, and the reports
+      // that each answer one question.
+      tabOf('Insights', [
+        { title: 'Insights', icon: Lightbulb, url: 'analytics/insights' },
+        {
+          title: 'What changed',
+          icon: TrendingUp,
+          url: 'analytics/insights/what-changed',
+        },
+        {
+          title: 'Retention',
+          icon: Repeat,
+          url: 'analytics/insights/retention',
+        },
+        { title: 'AI cost', icon: Bot, url: 'analytics/insights/ai-cost' },
+      ]),
       tabOf(
         'Settings',
         [
