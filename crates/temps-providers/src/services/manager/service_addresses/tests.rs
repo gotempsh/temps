@@ -733,8 +733,19 @@ async fn a_publish_that_raced_a_newer_store_writes_the_newer_address() {
         "{ips:?}"
     );
 
-    // While another publish holds the lock, this one waits for it.
-    let (held, _) = manager.lock_worker_record(service.id).await.unwrap();
+    // While the service's record lock alone is held (not the DNS generation
+    // lock every DNS writer also takes), a publish queues on exactly that
+    // lock and finishes once it is released.
+    use sea_orm::{ConnectionTrait, TransactionTrait};
+    let key = |service_id: i32| {
+        sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT pg_advisory_xact_lock(hashtextextended('external-service-record:' || $1, 0))",
+            [service_id.to_string().into()],
+        )
+    };
+    let held = db.begin().await.unwrap();
+    held.execute(key(service.id)).await.unwrap();
     let waiting = tokio::spawn({
         let manager = manager.clone();
         async move {
@@ -743,7 +754,33 @@ async fn a_publish_that_raced_a_newer_store_writes_the_newer_address() {
                 .await
         }
     });
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let queued_on_the_record_lock = || {
+        let db = db.clone();
+        async move {
+            db.query_one(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT count(*) AS waiting FROM pg_locks \
+                 WHERE locktype = 'advisory' AND NOT granted AND objsubid = 1 \
+                 AND ((classid::bigint << 32) | objid::bigint) = \
+                     hashtextextended('external-service-record:' || $1, 0)",
+                [service.id.to_string().into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get::<i64>("", "waiting")
+            .unwrap()
+                > 0
+        }
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while !queued_on_the_record_lock().await {
+        assert!(
+            !waiting.is_finished() && tokio::time::Instant::now() < deadline,
+            "the publish never queued on the service's record lock"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert!(!waiting.is_finished(), "waits for the record lock");
     held.commit().await.unwrap();
     waiting.await.unwrap().unwrap().expect("record published");
