@@ -813,6 +813,12 @@ fn rejoin_proof_for(
     )
 }
 
+/// The identity a pairing's registration stages its token under: the
+/// cluster CA its code pins.
+fn paired_plane(ca_fingerprint: &str) -> String {
+    format!("ca:{}", ca_fingerprint.trim())
+}
+
 /// The identity an outbound join's registration over the mesh stages its
 /// token under. A token staged for one control plane identity (`plane`,
 /// from preflight) is sent only to that one: the CA the enrollment answer
@@ -2021,7 +2027,10 @@ impl JoinCommand {
         .await
         .map_err(|error| anyhow::anyhow!("could not bring up the WireGuard mesh: {error}"))?;
 
-        // 3. Register over the mesh against the pinned cluster CA.
+        // 3. Register over the mesh against the pinned cluster CA. A token
+        // staged by this join is bound to that CA, so a pairing with
+        // another cluster at the same mesh address never receives it.
+        self.target_plane = Some(paired_plane(&code.ca_fingerprint));
         self.register_over_mesh(
             MeshRegistration {
                 node_api: std::net::SocketAddr::new(
@@ -2824,6 +2833,35 @@ mod tests {
         direct_control_plane_client, outbound_enroll_client, problem_detail, JoinCommand, JoinMode,
         NameHeldByAnotherNode,
     };
+
+    /// A pairing binds its staged token to the CA its code pins: a later
+    /// pairing with another cluster at the same mesh address and name never
+    /// gets the first cluster's token.
+    #[test]
+    fn a_pairing_binds_its_staged_token_to_the_pinned_ca() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mesh = "https://10.100.0.1:8443";
+        let first = super::paired_plane(" AAAA ");
+        assert_eq!(first, "ca:AAAA");
+        super::super::join_staged_token::stage_token(
+            dir.path(),
+            "web-1",
+            mesh,
+            Some(&first),
+            "first-cluster-token",
+        )
+        .expect("staged");
+        let other = super::paired_plane("bbbb");
+        assert_eq!(
+            super::super::join_staged_token::staged_token(dir.path(), "web-1", mesh, Some(&other)),
+            None
+        );
+        assert_eq!(
+            super::super::join_staged_token::staged_token(dir.path(), "web-1", mesh, Some(&first))
+                .as_deref(),
+            Some("first-cluster-token")
+        );
+    }
 
     /// A staged token goes only to the control plane it was staged for:
     /// the CA an outbound enrollment pins must be the identity preflight
@@ -3735,7 +3773,7 @@ mod tests {
             dir.path(),
             "worker-1",
             first.staging_key(),
-            None,
+            Some("ca:aaaa"),
             "staged-token",
         )
         .expect("staged");
@@ -3747,7 +3785,7 @@ mod tests {
             dir.path(),
             "worker-1",
             retry.staging_key(),
-            None,
+            Some("ca:aaaa"),
         );
         assert_eq!(staged.as_deref(), Some("staged-token"));
 
@@ -3792,14 +3830,19 @@ mod tests {
             reqwest::StatusCode::CONFLICT,
             r#"{"title":"Node Identity Conflict","status":409}"#
         ));
-        super::super::join_staged_token::mark_unproven(dir.path(), "worker-1", public, None)
-            .expect("marked");
+        super::super::join_staged_token::mark_unproven(
+            dir.path(),
+            "worker-1",
+            public,
+            Some("ca:aaaa"),
+        )
+        .expect("marked");
         assert_eq!(
             super::super::join_staged_token::resumable_staged_token(
                 dir.path(),
                 "worker-1",
                 public,
-                None
+                Some("ca:aaaa")
             ),
             None
         );

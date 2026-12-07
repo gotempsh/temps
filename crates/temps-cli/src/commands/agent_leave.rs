@@ -511,6 +511,18 @@ impl LeaveArgs {
             None
         } else {
             super::agent_service::require_root()?;
+            // Root removes what is in this directory: no other user may be
+            // able to swap it, or a directory above it, meanwhile.
+            if let Some(why) = data_dir_untrusted(&data_dir)? {
+                anyhow::bail!(
+                    "Refusing to clean up {dir} as root: {why}, so another user could swap \
+                     files under this root process. Nothing was changed. Make it root's alone \
+                     (`sudo chown -R root:root {dir} && sudo chmod -R go-w {dir}`, with no \
+                     directory above it writable by others and no symbolic link on the way), \
+                     then run `{retry}` again.",
+                    dir = data_dir.display()
+                );
+            }
             Some(hold_join_lock(&data_dir, &retry)?)
         };
         if let Err(reason) = recorded_overlay(&data_dir) {
@@ -567,6 +579,33 @@ impl LeaveArgs {
         );
         Ok(())
     }
+}
+
+/// Why root should not clean up `data_dir`, if it should not: a symbolic
+/// link on its path, or a directory on it (`data_dir` itself, or the
+/// nearest one that exists, and every one above) that someone other than
+/// root could change. Whoever can change one could swap what `leave`
+/// removes for something else.
+fn data_dir_untrusted(data_dir: &Path) -> anyhow::Result<Option<String>> {
+    let absolute = std::path::absolute(data_dir)
+        .map_err(|error| anyhow::anyhow!("could not resolve {}: {error}", data_dir.display()))?;
+    let mut existing = absolute.as_path();
+    while std::fs::symlink_metadata(existing).is_err() {
+        match existing.parent() {
+            Some(parent) => existing = parent,
+            None => break,
+        }
+    }
+    let canonical = std::fs::canonicalize(existing)
+        .map_err(|error| anyhow::anyhow!("could not resolve {}: {error}", existing.display()))?;
+    if canonical != existing {
+        return Ok(Some(format!(
+            "{} goes through a symbolic link (it resolves to {})",
+            existing.display(),
+            canonical.display()
+        )));
+    }
+    super::agent_service::not_root_controlled(&canonical)
 }
 
 /// Take `temps join`'s lock for `data_dir`, refusing while a join holds it.
@@ -1119,11 +1158,14 @@ fn is_agent_command(args: &[String], same_binary: bool) -> bool {
         .any(|arg| AGENT_SUBCOMMANDS.contains(&arg.as_str()))
 }
 
+/// Remove `path` without following a link: a link is removed as a link,
+/// and a directory's contents are removed without following the links in
+/// it (`remove_dir_all`).
 fn remove_path(path: &Path) -> StepOutcome {
-    let removed = if path.is_dir() {
-        std::fs::remove_dir_all(path)
-    } else {
-        std::fs::remove_file(path)
+    let removed = match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(error) => Err(error),
     };
     match removed {
         Ok(()) => StepOutcome::Removed,
@@ -1441,6 +1483,60 @@ mod tests {
                 "{printed}"
             );
         }
+    }
+
+    /// `leave` runs as root: a data directory another user owns, or reached
+    /// through a symbolic link, is refused before anything is touched, with
+    /// the path and why. A root-owned one is accepted, and so is one that
+    /// does not exist yet under a root-owned directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_data_directory_root_does_not_control_is_refused() {
+        // This test's own directory, owned by whoever runs it.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = std::fs::canonicalize(dir.path()).expect("canonical");
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            let why = data_dir_untrusted(&real)
+                .expect("checked")
+                .expect("refused");
+            assert!(why.contains("owned by uid"), "{why}");
+        }
+        let link = real.join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        let why = data_dir_untrusted(&link)
+            .expect("checked")
+            .expect("refused");
+        assert!(why.contains("symbolic link"), "{why}");
+
+        assert_eq!(
+            data_dir_untrusted(Path::new("/usr")).expect("checked"),
+            None
+        );
+        assert_eq!(
+            data_dir_untrusted(Path::new("/usr/temps-leave-test-missing")).expect("checked"),
+            None
+        );
+    }
+
+    /// A link at a data path is removed as a link: what it points to, and
+    /// what is in it, stay.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_a_data_path_is_removed_without_following_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).expect("dir");
+        std::fs::write(elsewhere.join("keep"), "keep me").expect("file");
+        let link = dir.path().join("wireguard");
+        std::os::unix::fs::symlink(&elsewhere, &link).expect("symlink");
+
+        assert_eq!(remove_path(&link), StepOutcome::Removed);
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        assert_eq!(
+            std::fs::read_to_string(elsewhere.join("keep")).expect("kept"),
+            "keep me"
+        );
     }
 
     /// A mesh interface that could not be removed keeps the lockdown table

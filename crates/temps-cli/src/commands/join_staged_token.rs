@@ -30,7 +30,9 @@
 //! An entry is also bound to the identity preflight verified for that
 //! control plane (its cluster CA, or else its mesh key): a staged token is
 //! reused only for the same identity, so another control plane answering at
-//! the same URL never receives it. An attempt the control plane refused
+//! the same URL never receives it, and a token staged without an identity
+//! (a legacy entry, or a control plane that could not be identified) is
+//! never sent at all. An attempt the control plane refused
 //! (a 4xx answer) keeps its token, in case an earlier attempt under that
 //! name did commit: it is no longer resumed as the default name, but still
 //! proves a rejoin. Only a proof the control plane rejected (`409 WireGuard
@@ -93,13 +95,16 @@ fn staged_entries(dir: &Path) -> Vec<StagedToken> {
 }
 
 /// The token staged in `dir` by an earlier join of `node_name` to
-/// `control_plane_url` with identity `plane`, if one is there.
+/// `control_plane_url` with identity `plane`, if one is there. Never one
+/// without an identity: a token goes only to the control plane it was
+/// staged for, and one staged for none is discarded, not sent.
 pub fn staged_token(
     dir: &Path,
     node_name: &str,
     control_plane_url: &str,
     plane: Option<&str>,
 ) -> Option<String> {
+    plane?;
     staged_entries(dir)
         .into_iter()
         .find(|entry| entry.node_name == node_name && entry.is_for(control_plane_url, plane))
@@ -116,6 +121,7 @@ pub fn resumable_staged_token(
     control_plane_url: &str,
     plane: Option<&str>,
 ) -> Option<String> {
+    plane?;
     staged_entries(dir)
         .into_iter()
         .find(|entry| {
@@ -280,13 +286,16 @@ pub fn clear_staged_token(
 mod tests {
     use super::*;
 
+    /// The control plane identity the tests stage under.
+    const PLANE: &str = "ca:aaaa";
+
     /// A retry after a lost answer registers with the token it sent before,
     /// for the same node and control plane only.
     #[test]
     fn a_retry_reuses_the_token_it_sent_for_the_same_node_and_control_plane() {
         let dir = tempfile::tempdir().expect("tempdir");
         assert_eq!(
-            staged_token(dir.path(), "worker-1", "https://cp.example", None),
+            staged_token(dir.path(), "worker-1", "https://cp.example", Some(PLANE)),
             None
         );
 
@@ -294,21 +303,21 @@ mod tests {
             dir.path(),
             "worker-1",
             "https://cp.example/",
-            None,
+            Some(PLANE),
             "token-b",
         )
         .expect("staged");
 
         assert_eq!(
-            staged_token(dir.path(), "worker-1", "https://cp.example", None).as_deref(),
+            staged_token(dir.path(), "worker-1", "https://cp.example", Some(PLANE)).as_deref(),
             Some("token-b")
         );
         assert_eq!(
-            staged_token(dir.path(), "worker-2", "https://cp.example", None),
+            staged_token(dir.path(), "worker-2", "https://cp.example", Some(PLANE)),
             None
         );
         assert_eq!(
-            staged_token(dir.path(), "worker-1", "https://other.example", None),
+            staged_token(dir.path(), "worker-1", "https://other.example", Some(PLANE)),
             None
         );
     }
@@ -356,26 +365,26 @@ mod tests {
     fn a_renamed_join_whose_answer_was_lost_is_retried_under_that_name() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cp = "https://cp.example";
-        stage_token(dir.path(), "web-1", cp, None, "token-a").expect("staged");
-        stage_token(dir.path(), "web-1-2", cp, None, "token-b").expect("staged");
+        stage_token(dir.path(), "web-1", cp, Some(PLANE), "token-a").expect("staged");
+        stage_token(dir.path(), "web-1-2", cp, Some(PLANE), "token-b").expect("staged");
         // A later attempt under the hostname keeps the renamed entry.
-        stage_token(dir.path(), "web-1", cp, None, "token-c").expect("staged");
+        stage_token(dir.path(), "web-1", cp, Some(PLANE), "token-c").expect("staged");
         assert_eq!(
-            staged_token(dir.path(), "web-1-2", cp, None).as_deref(),
+            staged_token(dir.path(), "web-1-2", cp, Some(PLANE)).as_deref(),
             Some("token-b")
         );
         assert_eq!(
-            staged_token(dir.path(), "web-1", cp, None).as_deref(),
+            staged_token(dir.path(), "web-1", cp, Some(PLANE)).as_deref(),
             Some("token-c")
         );
 
-        stage_token(dir.path(), "web-1-2", cp, None, "token-b").expect("staged");
+        stage_token(dir.path(), "web-1-2", cp, Some(PLANE), "token-b").expect("staged");
         assert_eq!(
-            latest_staged_name(dir.path(), cp, None).as_deref(),
+            latest_staged_name(dir.path(), cp, Some(PLANE)).as_deref(),
             Some("web-1-2")
         );
         assert_eq!(
-            latest_staged_name(dir.path(), "https://other.example", None),
+            latest_staged_name(dir.path(), "https://other.example", Some(PLANE)),
             None
         );
     }
@@ -384,26 +393,34 @@ mod tests {
     #[test]
     fn clearing_keeps_another_control_planes_entry() {
         let dir = tempfile::tempdir().expect("tempdir");
-        stage_token(dir.path(), "web-1", "https://cp.example", None, "token-a").expect("staged");
+        stage_token(
+            dir.path(),
+            "web-1",
+            "https://cp.example",
+            Some(PLANE),
+            "token-a",
+        )
+        .expect("staged");
         stage_token(
             dir.path(),
             "web-1",
             "https://other.example",
-            None,
+            Some(PLANE),
             "token-b",
         )
         .expect("staged");
 
         assert!(
-            clear_staged_token(dir.path(), "web-1", "https://cp.example", None).expect("cleared")
+            clear_staged_token(dir.path(), "web-1", "https://cp.example", Some(PLANE))
+                .expect("cleared")
         );
 
         assert_eq!(
-            staged_token(dir.path(), "web-1", "https://cp.example", None),
+            staged_token(dir.path(), "web-1", "https://cp.example", Some(PLANE)),
             None
         );
         assert_eq!(
-            staged_token(dir.path(), "web-1", "https://other.example", None).as_deref(),
+            staged_token(dir.path(), "web-1", "https://other.example", Some(PLANE)).as_deref(),
             Some("token-b")
         );
     }
@@ -413,22 +430,29 @@ mod tests {
     #[test]
     fn a_control_plane_is_matched_by_its_registration_url() {
         let dir = tempfile::tempdir().expect("tempdir");
-        stage_token(dir.path(), "web-1", "https://cp.example/", None, "token-a").expect("staged");
+        stage_token(
+            dir.path(),
+            "web-1",
+            "https://cp.example/",
+            Some(PLANE),
+            "token-a",
+        )
+        .expect("staged");
 
         assert_eq!(
-            staged_token(dir.path(), "web-1", "https://cp.example/api", None).as_deref(),
+            staged_token(dir.path(), "web-1", "https://cp.example/api", Some(PLANE)).as_deref(),
             Some("token-a")
         );
         assert_eq!(
-            latest_staged_name(dir.path(), "https://cp.example/api/", None).as_deref(),
+            latest_staged_name(dir.path(), "https://cp.example/api/", Some(PLANE)).as_deref(),
             Some("web-1")
         );
         assert_eq!(
-            staged_token(dir.path(), "web-1", "https://cp.example/temps", None),
+            staged_token(dir.path(), "web-1", "https://cp.example/temps", Some(PLANE)),
             None
         );
         assert!(
-            clear_staged_token(dir.path(), "web-1", "https://cp.example/api", None)
+            clear_staged_token(dir.path(), "web-1", "https://cp.example/api", Some(PLANE))
                 .expect("cleared")
         );
         assert!(!dir.path().join(STAGED_TOKEN_FILE).exists());
@@ -472,6 +496,20 @@ mod tests {
         );
     }
 
+    /// A token is sent only to the control plane identity it was staged
+    /// for: one staged without an identity (a legacy entry, or a join whose
+    /// control plane could not be identified) is never returned, so it is
+    /// discarded rather than sent to whatever answers.
+    #[test]
+    fn a_token_staged_without_an_identity_is_never_sent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cp = "https://10.100.0.1:8443";
+        stage_token(dir.path(), "web-1", cp, None, "token-legacy").expect("staged");
+        assert_eq!(staged_token(dir.path(), "web-1", cp, None), None);
+        assert_eq!(resumable_staged_token(dir.path(), "web-1", cp, None), None);
+        assert_eq!(staged_token(dir.path(), "web-1", cp, Some("ca:aaaa")), None);
+    }
+
     /// A refused registration (a 4xx such as an exhausted enrollment
     /// token) only stops its name being the next default: the control plane
     /// may still hold its token from an earlier attempt, so it stays the
@@ -480,23 +518,23 @@ mod tests {
     fn a_refused_registration_keeps_its_token_for_the_rejoin_proof() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cp = "https://cp.example";
-        stage_token(dir.path(), "web-1-2", cp, None, "token-t").expect("staged");
+        stage_token(dir.path(), "web-1-2", cp, Some(PLANE), "token-t").expect("staged");
 
-        mark_refused(dir.path(), "web-1-2", cp, None).expect("marked");
-        assert_eq!(latest_staged_name(dir.path(), cp, None), None);
+        mark_refused(dir.path(), "web-1-2", cp, Some(PLANE)).expect("marked");
+        assert_eq!(latest_staged_name(dir.path(), cp, Some(PLANE)), None);
         assert_eq!(
-            resumable_staged_token(dir.path(), "web-1-2", cp, None).as_deref(),
+            resumable_staged_token(dir.path(), "web-1-2", cp, Some(PLANE)).as_deref(),
             Some("token-t")
         );
 
-        mark_unproven(dir.path(), "web-1-2", cp, None).expect("marked");
+        mark_unproven(dir.path(), "web-1-2", cp, Some(PLANE)).expect("marked");
         assert_eq!(
-            resumable_staged_token(dir.path(), "web-1-2", cp, None),
+            resumable_staged_token(dir.path(), "web-1-2", cp, Some(PLANE)),
             None
         );
         // Still the token a new registration under that name reuses.
         assert_eq!(
-            staged_token(dir.path(), "web-1-2", cp, None).as_deref(),
+            staged_token(dir.path(), "web-1-2", cp, Some(PLANE)).as_deref(),
             Some("token-t")
         );
     }
@@ -535,16 +573,16 @@ mod tests {
     fn saving_one_name_keeps_another_names_unresolved_attempt() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cp = "https://cp.example";
-        stage_token(dir.path(), "worker-1", cp, None, "token-1").expect("staged");
-        stage_token(dir.path(), "worker-2", cp, None, "token-2").expect("staged");
+        stage_token(dir.path(), "worker-1", cp, Some(PLANE), "token-1").expect("staged");
+        stage_token(dir.path(), "worker-2", cp, Some(PLANE), "token-2").expect("staged");
 
-        assert!(clear_staged_token(dir.path(), "worker-2", cp, None).expect("cleared"));
+        assert!(clear_staged_token(dir.path(), "worker-2", cp, Some(PLANE)).expect("cleared"));
 
         assert_eq!(
-            staged_token(dir.path(), "worker-1", cp, None).as_deref(),
+            staged_token(dir.path(), "worker-1", cp, Some(PLANE)).as_deref(),
             Some("token-1")
         );
-        assert_eq!(staged_token(dir.path(), "worker-2", cp, None), None);
+        assert_eq!(staged_token(dir.path(), "worker-2", cp, Some(PLANE)), None);
     }
 
     /// A refused attempt, or a name no node may have, is never resumed as
@@ -554,27 +592,27 @@ mod tests {
     fn a_refused_or_invalid_name_is_not_the_next_default() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cp = "https://cp.example";
-        stage_token(dir.path(), "worker-1", cp, None, "token-1").expect("staged");
-        stage_token(dir.path(), "bad name", cp, None, "token-x").expect("staged");
+        stage_token(dir.path(), "worker-1", cp, Some(PLANE), "token-1").expect("staged");
+        stage_token(dir.path(), "bad name", cp, Some(PLANE), "token-x").expect("staged");
         assert_eq!(
-            latest_staged_name(dir.path(), cp, None).as_deref(),
+            latest_staged_name(dir.path(), cp, Some(PLANE)).as_deref(),
             Some("worker-1")
         );
 
-        stage_token(dir.path(), "worker-2", cp, None, "token-2").expect("staged");
-        mark_refused(dir.path(), "worker-2", cp, None).expect("marked");
+        stage_token(dir.path(), "worker-2", cp, Some(PLANE), "token-2").expect("staged");
+        mark_refused(dir.path(), "worker-2", cp, Some(PLANE)).expect("marked");
         assert_eq!(
-            latest_staged_name(dir.path(), cp, None).as_deref(),
+            latest_staged_name(dir.path(), cp, Some(PLANE)).as_deref(),
             Some("worker-1")
         );
         assert_eq!(
-            staged_token(dir.path(), "worker-2", cp, None).as_deref(),
+            staged_token(dir.path(), "worker-2", cp, Some(PLANE)).as_deref(),
             Some("token-2")
         );
 
-        stage_token(dir.path(), "worker-2", cp, None, "token-2").expect("staged");
+        stage_token(dir.path(), "worker-2", cp, Some(PLANE), "token-2").expect("staged");
         assert_eq!(
-            latest_staged_name(dir.path(), cp, None).as_deref(),
+            latest_staged_name(dir.path(), cp, Some(PLANE)).as_deref(),
             Some("worker-2")
         );
     }
