@@ -383,7 +383,9 @@ impl super::super::MemberFence for RecordingFence<'_> {
         &self,
         _service_id: i32,
         node: &MonitorNode,
-    ) -> Result<crate::externalsvc::postgres_switchover::fence::RestoreOutcome, String> {
+        _seen: crate::externalsvc::postgres_role_reconciler::SwitchoverEpoch,
+    ) -> Result<Option<crate::externalsvc::postgres_switchover::fence::RestoreOutcome>, String>
+    {
         use crate::externalsvc::postgres_switchover::fence::{
             parse_restore, RESTORE_IF_FENCED_SCRIPT,
         };
@@ -391,11 +393,14 @@ impl super::super::MemberFence for RecordingFence<'_> {
             .host
             .run_in_member(&node.nodename, RESTORE_IF_FENCED_SCRIPT)
             .await?;
-        parse_restore(&out.stdout)
+        parse_restore(&out.stdout).map(Some)
     }
 
-    fn switchover_active(&self, _service_id: i32) -> bool {
-        false
+    fn switchover_epoch(
+        &self,
+        _service_id: i32,
+    ) -> crate::externalsvc::postgres_role_reconciler::SwitchoverEpoch {
+        Default::default()
     }
 
     fn still_fenced(&self, _service_id: i32, _nodenames: &[&str]) {}

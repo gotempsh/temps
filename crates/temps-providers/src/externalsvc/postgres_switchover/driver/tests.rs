@@ -302,6 +302,70 @@ async fn a_lost_promotion_answer_keeps_the_fence_when_the_monitor_is_promoting()
 }
 
 #[tokio::test]
+async fn a_lost_promotion_answer_keeps_the_fence_while_the_monitor_cannot_be_read() {
+    let host = Scripted::new(vec![protected()]);
+    *host.monitor.lock().unwrap() = [
+        Ok(protected()),
+        Ok(protected()),
+        Err("monitor connection refused".to_string()),
+        Ok(promoted()),
+    ]
+    .into();
+    *host.promotion.lock().unwrap() = [Err("connection reset".to_string())].into();
+    let started = start(&host)
+        .await
+        .expect("the outcome is unknown, not refused");
+    assert!(
+        !host.calls().iter().any(|c| c.starts_with("unfence")),
+        "{:?}",
+        host.calls()
+    );
+    let why = started.unconfirmed.clone().expect("marked unconfirmed");
+    assert!(
+        why.contains("connection reset") && why.contains("monitor connection refused"),
+        "{why}"
+    );
+
+    // Supervision then reads the monitor: here the promotion went ahead.
+    assert_eq!(
+        supervise_promotion(&host, &started, &fast()).await,
+        PromotionEnd::Completed
+    );
+    assert!(!host.calls().iter().any(|c| c.starts_with("unfence")));
+}
+
+#[tokio::test]
+async fn an_unconfirmed_promotion_is_unfenced_only_once_the_monitor_shows_it_abandoned() {
+    let host = Scripted::new(vec![protected()]);
+    *host.monitor.lock().unwrap() = [
+        Ok(protected()),
+        Ok(protected()),
+        Err("monitor connection refused".to_string()),
+        Err("monitor connection refused".to_string()),
+        Ok(protected()),
+    ]
+    .into();
+    *host.promotion.lock().unwrap() = [Err("connection reset".to_string())].into();
+    let started = start(&host)
+        .await
+        .expect("the outcome is unknown, not refused");
+    let end = supervise_promotion(&host, &started, &fast()).await;
+    assert!(matches!(end, PromotionEnd::Abandoned { .. }), "{end:?}");
+    // Two failed reads keep the fence; only the read that shows the old
+    // primary kept as primary lifts it.
+    let calls = host.calls();
+    let promote = calls
+        .iter()
+        .position(|c| c.starts_with("promote:"))
+        .expect("promoted");
+    assert_eq!(
+        calls[promote + 1..],
+        ["monitor", "monitor", "monitor", "unfence:pg-1"],
+        "{calls:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_refused_promotion_is_lifted() {
     let host = Scripted::new(vec![protected()]);
     *host.promotion.lock().unwrap() = [Err(
@@ -352,6 +416,7 @@ fn started() -> SwitchoverStarted {
         fence_lsn: 1,
         target_flushed: 1,
         sessions_ended: 0,
+        unconfirmed: None,
     }
 }
 
