@@ -133,6 +133,19 @@ describe('AttachmentItems', () => {
     expect(html).toMatch(/<button[^>]*disabled=""[^>]*>Retrying…<\/button>/)
   })
 
+  test('at 90% of the quota it warns that new files are dropped', () => {
+    const html = render({
+      items: [],
+      usage: usage({ used_bytes: 250_000_000, quota_bytes: 268_435_456 }),
+    })
+    expect(html).toContain(
+      'The attachment quota is almost full; new files are dropped.'
+    )
+    expect(
+      render({ items: [], usage: usage({ used_bytes: 1_000 }) })
+    ).not.toContain('almost full')
+  })
+
   test('with storage and no files it explains how an SDK sends one', () => {
     const html = render({ items: [], usage: usage() })
     expect(html).toContain('No files were sent with this event')

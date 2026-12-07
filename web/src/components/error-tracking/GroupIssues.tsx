@@ -294,7 +294,11 @@ export function GroupIssues({
     ...getErrorSourceControlOptions({ path: { project_id: projectId } }),
     staleTime: 60_000,
   })
-  const list = useQuery(listErrorGroupIssuesOptions({ path }))
+  const list = useQuery({
+    ...listErrorGroupIssuesOptions({ path }),
+    // While a rule is opening an issue, look again until it is linked.
+    refetchInterval: (query) => (query.state.data?.opening ? 5_000 : false),
+  })
   const [linking, setLinking] = useState(false)
   const [opening, setOpening] = useState(false)
   const [unlinking, setUnlinking] = useState<IssueLinkView | null>(null)
@@ -408,12 +412,21 @@ export function GroupIssues({
               'The issues could not be loaded. Retry.'}
           </AlertDescription>
         </Alert>
-      ) : links.length === 0 ? (
+      ) : links.length === 0 && !list.data.opening ? (
         <p className="text-sm text-muted-foreground">
           No issue tracks this error yet.
         </p>
-      ) : (
+      ) : links.length === 0 ? null : (
         <IssueList links={links} onUnlink={setUnlinking} />
+      )}
+      {list.data?.opening && (
+        <p
+          className="flex items-center gap-2 text-sm text-muted-foreground"
+          role="status"
+        >
+          <CircleDot className="h-3.5 w-3.5" aria-hidden />
+          Opening… An alert rule is opening an issue for this error.
+        </p>
       )}
       {full && (
         <p className="text-xs text-muted-foreground">

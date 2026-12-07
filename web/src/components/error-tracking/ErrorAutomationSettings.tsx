@@ -62,6 +62,7 @@ import {
   type IssueTemplateFormData,
   type ThresholdsFormData,
 } from './automation-settings'
+import { NEXT_PASS_NOTE } from './auto-resolve'
 
 const DEFAULT_AUTO_RESOLVE_HOURS = 168
 
@@ -156,7 +157,8 @@ export function AutoResolveForm({
       toast.success(
         next.after_hours != null
           ? `Issues now resolve after ${formatQuietPeriod(next.after_hours)} without events`
-          : 'Auto-resolve turned off'
+          : 'Auto-resolve turned off',
+        next.after_hours != null ? { description: NEXT_PASS_NOTE } : undefined
       )
       void queryClient.invalidateQueries({
         queryKey: getErrorAutoResolveQueryKey({

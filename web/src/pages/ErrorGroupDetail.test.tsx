@@ -167,3 +167,105 @@ test('a link that reads as two numbers hands off the group on screen', async () 
     expect(subjects.get()).toMatchObject({ kind: 'error_group', groupId: 2 })
   )
 })
+
+function renderGroup(groupId: number) {
+  return render(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      <MemoryRouter initialEntries={[`/errors/${groupId}`]}>
+        <PageSubjectStoreContext.Provider value={createPageSubjectStore()}>
+          <AuthContext.Provider
+            value={
+              { user: { id: 1, role: 'user' } } as unknown as NonNullable<
+                ContextType<typeof AuthContext>
+              >
+            }
+          >
+            <AiAssistantContext.Provider value={assistant}>
+              <BreadcrumbProvider>
+                <Routes>
+                  <Route
+                    path="/errors/:errorGroupId"
+                    element={
+                      <ErrorGroupDetail
+                        project={
+                          {
+                            id: 7,
+                            slug: 'example',
+                            name: 'Example',
+                          } as unknown as ProjectResponse
+                        }
+                      />
+                    }
+                  />
+                </Routes>
+              </BreadcrumbProvider>
+            </AiAssistantContext.Provider>
+          </AuthContext.Provider>
+        </PageSubjectStoreContext.Provider>
+      </MemoryRouter>
+    </QueryClientProvider>
+  )
+}
+
+test('a group the sweep resolved says so, and the latest event shows its attachments', async () => {
+  mockApi({
+    'GET /projects/7/error-groups/205': () =>
+      jsonResponse({
+        id: 205,
+        short_id: 'EXAMPLE-205',
+        title: 'Quiet failure',
+        status: 'resolved',
+        total_count: 3,
+        first_seen: '2026-10-20T10:00:00Z',
+        last_seen: '2026-10-21T10:00:00Z',
+        assigned_to: null,
+        resolution: {
+          in_next_release: false,
+          source_environment_id: 1,
+          auto_resolved_after_hours: 168,
+        },
+      }),
+    'GET /projects/7/error-groups/205/events': () =>
+      jsonResponse({
+        data: [
+          {
+            id: 900,
+            error_group_id: 205,
+            timestamp: '2026-10-21T10:00:00Z',
+            data: {},
+            attachment_count: 2,
+          },
+        ],
+        total: 1,
+        page: 1,
+        page_size: 20,
+      }),
+    'GET /projects/7/error-groups/205/events/900/attachments': () =>
+      jsonResponse({
+        data: [
+          {
+            id: 41,
+            owner_kind: 'error',
+            owner_id: 900,
+            filename: 'app.log',
+            content_type: 'text/plain',
+            attachment_type: 'event.attachment',
+            size_bytes: 2048,
+            created_at: '2026-10-21T10:00:00Z',
+          },
+        ],
+      }),
+  })
+  const view = renderGroup(205)
+  expect(
+    await view.findByText(
+      'Resolved automatically after 7 days without events. A new event reopens it.'
+    )
+  ).toBeTruthy()
+  expect(await view.findByText('app.log')).toBeTruthy()
+  expect(view.getAllByText('EXAMPLE-205').length).toBeGreaterThan(0)
+})

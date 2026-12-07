@@ -4,6 +4,7 @@
 import { useEnvironmentFilter } from '@/components/project-frame/use-environment-filter'
 import { PageHeader } from '@/components/layout/PageContainer'
 import { IngestHealthBanner } from '@/components/error-tracking/IngestHealthBanner'
+import { AutoResolveHint } from '@/components/error-tracking/AutoResolveHint'
 import { ProjectResponse } from '@/api/client'
 import { resolveShortcut } from '@/components/error-tracking/resolve-shortcut'
 import {
@@ -669,6 +670,12 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
                 {group.short_id}
               </span>
             )}
+            {group.status === 'resolved' &&
+              group.resolution?.auto_resolved_after_hours != null && (
+                <Badge variant="outline" className="text-[10px]">
+                  Auto-resolved
+                </Badge>
+              )}
             {group.last_seen && (
               <span>
                 Last <TimeAgo date={group.last_seen} />
@@ -804,6 +811,10 @@ export function ErrorTracking({ project }: ErrorTrackingProps) {
       />
 
       <IngestHealthBanner projectId={project.id} />
+
+      {hasErrors && statusFilter === 'unresolved' && (
+        <AutoResolveHint projectId={project.id} projectSlug={project.slug} />
+      )}
 
       {hasErrors && (
         <AnalyticsFilters

@@ -112,3 +112,17 @@ export const quotaFormSchema = z.object({
     ),
 })
 export type QuotaFormData = z.infer<typeof quotaFormSchema>
+
+/** Share of the quota at which new files are about to be dropped. */
+export const QUOTA_WARNING_SHARE = 0.9
+
+/** Whether the project's attachment quota is at or past 90%. */
+export function quotaAlmostFull(
+  usage: Pick<AttachmentUsage, 'configured' | 'used_bytes' | 'quota_bytes'>
+): boolean {
+  return (
+    usage.configured &&
+    usage.quota_bytes > 0 &&
+    usage.used_bytes / usage.quota_bytes >= QUOTA_WARNING_SHARE
+  )
+}

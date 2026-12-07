@@ -7,18 +7,21 @@ import { sentryTimestampToMillis } from '@/lib/sentry-timestamp'
 import { sentryExceptions, sentryPairs } from '@/lib/sentry-utils'
 import { SentryEvent } from '@/types/sentry'
 import { format } from 'date-fns'
-import { Clock, Code, Globe, Layers, Monitor } from 'lucide-react'
+import { Clock, Code, Globe, Layers, Monitor, Paperclip } from 'lucide-react'
 
 interface SentryListItemProps {
   event: SentryEvent
   onClick?: () => void
   className?: string
+  /** Files stored with the event, shown as a paperclip and count. */
+  attachmentCount?: number
 }
 
 export function SentryListItem({
   event,
   onClick,
   className,
+  attachmentCount = 0,
 }: SentryListItemProps) {
   const sentryData = event.sentry
   const mainException = sentryExceptions(event).slice(-1)[0]
@@ -75,8 +78,18 @@ export function SentryListItem({
                 'Event'}
             </p>
           </div>
-          <div className="text-xs text-muted-foreground font-mono">
-            {sentryData.event_id.slice(0, 8)}
+          <div className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
+            {attachmentCount > 0 && (
+              <span
+                className="inline-flex items-center gap-0.5"
+                title={`${attachmentCount} ${attachmentCount === 1 ? 'file' : 'files'} attached`}
+              >
+                <Paperclip className="h-3 w-3" aria-hidden />
+                <span className="sr-only">Attachments:</span>
+                {attachmentCount}
+              </span>
+            )}
+            <span className="font-mono">{sentryData.event_id.slice(0, 8)}</span>
           </div>
         </div>
 

@@ -65,6 +65,8 @@ import { useAuth } from '@/contexts/AuthContext'
 import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { ShortId, groupTitle } from '@/components/error-tracking/ShortId'
+import { EventAttachments } from '@/components/error-tracking/EventAttachments'
+import { autoResolvedLine } from '@/components/error-tracking/auto-resolve'
 import { cn } from '@/lib/utils'
 import { extractSentryEvent } from '@/lib/sentry-utils'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -341,6 +343,12 @@ export function ErrorGroupDetail({ project }: { project: ProjectResponse }) {
           </p>
         )}
 
+        {errorGroup.resolution?.auto_resolved_after_hours != null && (
+          <p className="text-sm text-muted-foreground">
+            {autoResolvedLine(errorGroup.resolution.auto_resolved_after_hours)}
+          </p>
+        )}
+
         {errorGroup.resolution?.in_release && (
           <p className="text-sm text-muted-foreground">
             Resolved in {errorGroup.resolution.in_release}: events from it or a
@@ -563,6 +571,17 @@ export function ErrorGroupDetail({ project }: { project: ProjectResponse }) {
               </CardContent>
             </Card>
           </div>
+          {latestEvent && (
+            <Card>
+              <CardContent className="pt-6">
+                <EventAttachments
+                  projectId={project.id}
+                  groupId={latestEvent.error_group_id}
+                  eventId={latestEvent.id}
+                />
+              </CardContent>
+            </Card>
+          )}
           {sentryEvent ? (
             <SentryEventDetail
               event={sentryEvent}
@@ -629,6 +648,7 @@ export function ErrorGroupDetail({ project }: { project: ProjectResponse }) {
                   <SentryListItem
                     key={event.id}
                     event={eventSentry}
+                    attachmentCount={event.attachment_count ?? 0}
                     onClick={() =>
                       navigate(
                         `/projects/${project.slug}/errors/${errorGroupId}/event/${event.id}`

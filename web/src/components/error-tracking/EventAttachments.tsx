@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { useState } from 'react'
-import { Link } from 'react-router'
+import { Link, useParams } from 'react-router'
 import {
   type QueryKey,
   useMutation,
@@ -21,6 +21,7 @@ import {
   listFeedbackAttachmentsQueryKey,
 } from '@/api/client/@tanstack/react-query.gen'
 import type { AttachmentUsage, AttachmentView } from '@/api/client/types.gen'
+import { Callout } from '@temps-sdk/ds'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
@@ -33,6 +34,7 @@ import {
   attachmentContentUrl,
   pollWhileEmpty,
   isInlineImage,
+  quotaAlmostFull,
   STORAGE_SETUP_PATH,
 } from './attachments'
 
@@ -173,6 +175,7 @@ export function AttachmentItems({
   usage,
   onDelete,
 }: AttachmentItemsProps) {
+  const { projectSlug } = useParams<{ projectSlug: string }>()
   const list = items ?? []
   // A failed refresh keeps the files already shown, under its error.
   const failure = error ? (
@@ -190,6 +193,19 @@ export function AttachmentItems({
         Attachments
       </h2>
       {usage && !usage.configured && <StorageMissing usage={usage} />}
+      {usage && quotaAlmostFull(usage) && (
+        <Callout tone="warning">
+          <p>The attachment quota is almost full; new files are dropped.</p>
+          {projectSlug && (
+            <Link
+              className="font-medium underline"
+              to={`/projects/${projectSlug}/errors/attachments#setting-error-attachment-quota`}
+            >
+              Change quota
+            </Link>
+          )}
+        </Callout>
+      )}
       {isPending ? (
         <div className="space-y-2">
           <Skeleton className="h-14 w-full" />
