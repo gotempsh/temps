@@ -781,6 +781,14 @@ impl ProjectDirectAccessService {
             });
         }
 
+        // Counted before the write: a change may not take a restricted
+        // project's last owner away (checked below).
+        let owners_before = if authz.is_instance_admin {
+            0
+        } else {
+            count_owners(&txn, project_id).await?
+        };
+
         let now = Utc::now();
         let restricts = grants.is_empty() && op != DirectWrite::Delete;
         let mut owners_added = Vec::new();
@@ -822,23 +830,35 @@ impl ProjectDirectAccessService {
                     keep.dedup();
                     keep.retain(|id| *id != target_user_id);
                     for user_id in keep {
-                        let already_member = team_members::Entity::find()
+                        let current = team_members::Entity::find()
                             .filter(team_members::Column::TeamId.eq(team.id))
                             .filter(team_members::Column::UserId.eq(user_id))
                             .one(&txn)
-                            .await?
-                            .is_some();
-                        if !already_member {
-                            insert_member(
-                                &txn,
-                                team.id,
-                                user_id,
-                                TeamRole::Owner,
-                                caller.user_id,
-                                now,
-                            )
                             .await?;
-                            owners_added.push(user_id);
+                        match current {
+                            None => {
+                                insert_member(
+                                    &txn,
+                                    team.id,
+                                    user_id,
+                                    TeamRole::Owner,
+                                    caller.user_id,
+                                    now,
+                                )
+                                .await?;
+                                owners_added.push(user_id);
+                            }
+                            // A membership left from before the project was
+                            // re-opened, below owner: promoted, or the
+                            // creator would restrict it with no owner.
+                            Some(member) if member.role != TeamRole::Owner.to_string() => {
+                                let mut active: team_members::ActiveModel = member.into();
+                                active.role = Set(TeamRole::Owner.to_string());
+                                active.updated_at = Set(now);
+                                active.update(&txn).await?;
+                                owners_added.push(user_id);
+                            }
+                            Some(_) => {}
                         }
                     }
                 }
@@ -859,12 +879,13 @@ impl ProjectDirectAccessService {
 
         // Only a restricted project can lock its people out. (A project an
         // administrator re-opened can still have stale direct members.)
+        // Restricting it must leave an owner; changing it must not take away
+        // the last one. A project an administrator restricted with no owner
+        // at all can still be shared by its admins.
         let restricted_after = !grants.is_empty() || restricts;
-        if !authz.is_instance_admin
-            && restricted_after
-            && count_owners(&txn, project_id).await? == 0
-        {
-            return Err(TeamError::LastOwner { project_id });
+        if !authz.is_instance_admin && restricted_after {
+            let must_keep = if restricts { 1 } else { owners_before };
+            check_owner_kept(&txn, project_id, must_keep).await?;
         }
 
         if restricts {
@@ -989,7 +1010,27 @@ async fn fetch_users<C: ConnectionTrait>(
 
 /// How many live people hold `owner` on the project through an `owner`
 /// grant.
-async fn count_owners<C: ConnectionTrait>(conn: &C, project_id: i32) -> Result<i64, TeamError> {
+/// Refuses a change that leaves a restricted project with no owner when it
+/// had one (`owners_before > 0`), so nobody is left who can manage it.
+/// Shared with the team-grant routes, where demoting or revoking an owner
+/// team (including a project's direct-access team) could do the same.
+pub(crate) async fn check_owner_kept<C: ConnectionTrait>(
+    conn: &C,
+    project_id: i32,
+    owners_before: i64,
+) -> Result<(), TeamError> {
+    if owners_before > 0 && count_owners(conn, project_id).await? == 0 {
+        return Err(TeamError::LastOwner { project_id });
+    }
+    Ok(())
+}
+
+/// People who are owners of the project: an `owner` grant held through an
+/// `owner` membership, by a live user.
+pub(crate) async fn count_owners<C: ConnectionTrait>(
+    conn: &C,
+    project_id: i32,
+) -> Result<i64, TeamError> {
     Ok(CountRow::find_by_statement(Statement::from_sql_and_values(
         DbBackend::Postgres,
         "SELECT COUNT(DISTINCT tm.user_id)::bigint AS total \

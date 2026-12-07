@@ -892,3 +892,142 @@ async fn a_reopened_project_can_drop_stale_direct_members() {
         .unwrap()
         .is_empty());
 }
+
+/// The team-grant routes are open to a project's owners too; revoking the
+/// direct-access team, or demoting or revoking an ordinary owner team, must
+/// not leave a restricted project with nobody who can manage it.
+#[tokio::test]
+async fn owners_cannot_be_stripped_through_team_grants() {
+    let Some(fx) = fixture().await else { return };
+    let ana = fx.user("Ana").await;
+    let olga = fx.user("Olga").await;
+    let vic = fx.user("Vic").await;
+    let teams_svc = DefaultTeamService::new(fx.db.clone()).with_checker(fx.checker.clone());
+
+    // Ana owns the project directly; a viewers team keeps it restricted.
+    let project = fx.project("app", Some(ana)).await;
+    fx.grant(ana, project, olga, TeamRole::Viewer)
+        .await
+        .unwrap();
+    fx.team_on(
+        project,
+        "viewers",
+        TeamRole::Viewer,
+        &[(vic, TeamRole::Owner)],
+    )
+    .await;
+    let direct = teams::Entity::find()
+        .filter(teams::Column::ProjectId.eq(project))
+        .one(fx.db.as_ref())
+        .await
+        .unwrap()
+        .expect("direct-access team");
+    let err = teams_svc
+        .revoke_project_access(ana, project, direct.id, &GrantAuthz::project_scoped())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, TeamError::LastOwner { .. }), "{err:?}");
+    assert_eq!(fx.role_of(project, ana).await, Some(TeamRole::Owner));
+
+    // An ordinary owner team can be neither demoted nor revoked while it
+    // holds the only owner...
+    let other = fx.project("other", None).await;
+    let core = fx
+        .team_on(other, "core", TeamRole::Owner, &[(ana, TeamRole::Owner)])
+        .await;
+    fx.team_on(
+        other,
+        "readers",
+        TeamRole::Viewer,
+        &[(vic, TeamRole::Owner)],
+    )
+    .await;
+    let err = teams_svc
+        .update_project_access(
+            ana,
+            other,
+            core,
+            TeamRole::Admin,
+            &GrantAuthz::project_scoped(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, TeamError::LastOwner { .. }), "{err:?}");
+    let err = teams_svc
+        .revoke_project_access(ana, other, core, &GrantAuthz::project_scoped())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, TeamError::LastOwner { .. }), "{err:?}");
+    assert_eq!(fx.role_of(other, ana).await, Some(TeamRole::Owner));
+
+    // ...but can once another owner remains, and an administrator always can.
+    fx.team_on(other, "leads", TeamRole::Owner, &[(olga, TeamRole::Owner)])
+        .await;
+    teams_svc
+        .revoke_project_access(ana, other, core, &GrantAuthz::project_scoped())
+        .await
+        .expect("Olga still owns it");
+    teams_svc
+        .revoke_project_access(olga, project, direct.id, &GrantAuthz::instance_admin())
+        .await
+        .expect("instance administrators keep full control");
+}
+
+/// A creator demoted on a project an administrator then re-opened is made
+/// owner again by their next share, instead of restricting it ownerless.
+#[tokio::test]
+async fn sharing_a_reopened_project_makes_its_creator_owner_again() {
+    let Some(fx) = fixture().await else { return };
+    let root = fx.user("Root").await;
+    let ana = fx.user("Ana").await;
+    let bo = fx.user("Bo").await;
+    let carl = fx.user("Carl").await;
+    let project = fx.project("app", Some(ana)).await;
+    fx.grant(ana, project, bo, TeamRole::Viewer).await.unwrap();
+    fx.svc
+        .update(&instance_admin(root), project, ana, TeamRole::Admin)
+        .await
+        .expect("an administrator may demote the last owner");
+    let direct = teams::Entity::find()
+        .filter(teams::Column::ProjectId.eq(project))
+        .one(fx.db.as_ref())
+        .await
+        .unwrap()
+        .expect("direct-access team");
+    DefaultTeamService::new(fx.db.clone())
+        .with_checker(fx.checker.clone())
+        .revoke_project_access(root, project, direct.id, &GrantAuthz::instance_admin())
+        .await
+        .unwrap();
+
+    let change = fx
+        .grant(ana, project, carl, TeamRole::Viewer)
+        .await
+        .expect("the creator may share the re-opened project");
+    assert!(change.restricted_project);
+    assert_eq!(change.owners_added, vec![ana]);
+    assert_eq!(fx.role_of(project, ana).await, Some(TeamRole::Owner));
+    assert_eq!(fx.role_of(project, carl).await, Some(TeamRole::Viewer));
+}
+
+/// A project an administrator restricted with no owner at all (only an
+/// `admin` team) has no owner to lose: its admins may still share it.
+#[tokio::test]
+async fn a_project_restricted_without_owners_can_still_be_shared() {
+    let Some(fx) = fixture().await else { return };
+    let ana = fx.user("Ana").await;
+    let bo = fx.user("Bo").await;
+    let project = fx.project("app", None).await;
+    fx.team_on(project, "ops", TeamRole::Admin, &[(ana, TeamRole::Owner)])
+        .await;
+    assert_eq!(fx.role_of(project, ana).await, Some(TeamRole::Admin));
+
+    fx.grant(ana, project, bo, TeamRole::Viewer)
+        .await
+        .expect("nothing to lose: the project had no owner");
+    assert_eq!(fx.role_of(project, bo).await, Some(TeamRole::Viewer));
+    fx.svc
+        .revoke(&caller(ana), project, bo)
+        .await
+        .expect("and still none after");
+}

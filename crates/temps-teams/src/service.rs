@@ -547,6 +547,13 @@ impl DefaultTeamService {
             .await?
             .ok_or(TeamError::NotFound { team_id })?;
         check_direct_access_team_grant(&team, project_id, role)?;
+        // A role change can demote the project's last owners (the ceiling
+        // lets an owner demote an owner team); counted before the write.
+        let owners_before = if !authz.is_instance_admin && existing.is_some() {
+            crate::direct_access::count_owners(&txn, project_id).await?
+        } else {
+            0
+        };
         let written = match (mode, existing) {
             (GrantWrite::Update, Some(existing)) => {
                 let mut active: project_team_access::ActiveModel = existing.clone().into();
@@ -580,6 +587,8 @@ impl DefaultTeamService {
                 }
             }
         };
+
+        crate::direct_access::check_owner_kept(&txn, project_id, owners_before).await?;
 
         // Gating a previously open project locks out everyone outside the
         // team, and replacing a team's role can demote its members; either
@@ -1153,6 +1162,15 @@ impl TeamService for DefaultTeamService {
             )?)?;
         }
 
+        // Revoking an owner team (a project's direct-access team, say) while
+        // other grants keep the project restricted could leave nobody able
+        // to manage it; counted before the delete.
+        let owners_before = if authz.is_instance_admin {
+            0
+        } else {
+            crate::direct_access::count_owners(&txn, project_id).await?
+        };
+
         let result = project_team_access::Entity::delete_many()
             .filter(project_team_access::Column::ProjectId.eq(project_id))
             .filter(project_team_access::Column::TeamId.eq(team_id))
@@ -1164,6 +1182,7 @@ impl TeamService for DefaultTeamService {
                 team_id,
             });
         }
+        crate::direct_access::check_owner_kept(&txn, project_id, owners_before).await?;
 
         // Members of `team_id` lose the project; their ingress login grants
         // on it must not outlive that.
