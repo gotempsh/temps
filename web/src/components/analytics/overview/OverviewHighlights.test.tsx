@@ -3,17 +3,13 @@
 
 import { afterEach, expect, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
 import type {
   EventTimeline,
   OverviewSummaryResponse,
   ProjectResponse,
 } from '@/api/client/types.gen'
-import {
-  AiAssistantContext,
-  type AiAssistantValue,
-} from '@/components/ai/AiAssistantContext-shared'
 import type { QuickFilter } from '@/hooks/useAnalyticsDateRange'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
@@ -102,43 +98,36 @@ test('never more than three', () => {
 function renderLine({
   filter = '24hours',
   data = summary(138, 100),
-  summaryPending = false,
-  hourly = [],
-  breakdown = () => jsonResponse({ items: [] }),
+  onAskAi = () => {},
 }: {
   filter?: QuickFilter
   data?: OverviewSummaryResponse
-  summaryPending?: boolean
-  /** `null`: the chart's request has not answered. */
-  hourly?: EventTimeline[] | null
-  breakdown?: () => Response | Promise<Response>
+  onAskAi?: () => void
 } = {}) {
-  mockApi({ 'GET /projects/7/events/properties/breakdown': breakdown })
+  mockApi({
+    'GET /projects/7/events/properties/breakdown': () =>
+      jsonResponse({ items: [] }),
+  })
   return render(
     <QueryClientProvider
       client={
         new QueryClient({ defaultOptions: { queries: { retry: false } } })
       }
     >
-      <AiAssistantContext.Provider
-        value={{ open: () => {} } as unknown as AiAssistantValue}
-      >
-        <MemoryRouter>
-          <OverviewHighlights
-            project={{ id: 7, slug: 'demo', name: 'Demo' } as ProjectResponse}
-            startDate={new Date('2026-11-09T00:00:00Z')}
-            endDate={new Date('2026-11-10T00:00:00Z')}
-            environment={undefined}
-            filter={filter}
-            comparison={comparison}
-            summary={data}
-            summaryPending={summaryPending}
-            hourly={hourly ?? undefined}
-            hourlyPending={false}
-            metric="visitors"
-          />
-        </MemoryRouter>
-      </AiAssistantContext.Provider>
+      <MemoryRouter>
+        <OverviewHighlights
+          project={{ id: 7, slug: 'demo', name: 'Demo' } as ProjectResponse}
+          startDate={new Date('2026-11-09T00:00:00Z')}
+          endDate={new Date('2026-11-10T00:00:00Z')}
+          environment={undefined}
+          filter={filter}
+          comparison={comparison}
+          summary={data}
+          hourly={[]}
+          metric="visitors"
+          onAskAi={onAskAi}
+        />
+      </MemoryRouter>
     </QueryClientProvider>
   )
 }
@@ -164,34 +153,11 @@ test('a custom range has no "Why?"', async () => {
   expect(screen.queryByRole('link', { name: /Why did it change/ })).toBeNull()
 })
 
-test('"Ask AI" waits while the numbers are still the previous window\'s', async () => {
-  renderLine({ summaryPending: true })
+test('with findings, the line\'s "Ask AI" opens the assistant, never disabled', async () => {
+  let asked = 0
+  renderLine({ onAskAi: () => (asked += 1) })
   const ask = await screen.findByRole('button', { name: 'Ask AI' })
-  expect(ask.hasAttribute('disabled')).toBe(true)
-  cleanup()
-  renderLine()
-  await waitFor(() =>
-    expect(
-      screen.getByRole('button', { name: 'Ask AI' }).hasAttribute('disabled')
-    ).toBe(false)
-  )
-})
-
-test('"Ask AI" waits for the hourly chart', async () => {
-  renderLine({ hourly: null })
-  await screen.findByText('Visitors are up 38% on the previous 24 hours.')
-  // Let the breakdowns answer: only the chart is missing.
-  await new Promise((resolve) => setTimeout(resolve, 50))
-  expect(
-    screen.getByRole('button', { name: 'Ask AI' }).hasAttribute('disabled')
-  ).toBe(true)
-})
-
-test('"Ask AI" waits for the channels and countries', async () => {
-  renderLine({ breakdown: () => new Promise<Response>(() => {}) })
-  await screen.findByText('Visitors are up 38% on the previous 24 hours.')
-  await new Promise((resolve) => setTimeout(resolve, 50))
-  expect(
-    screen.getByRole('button', { name: 'Ask AI' }).hasAttribute('disabled')
-  ).toBe(true)
+  expect(ask.hasAttribute('disabled')).toBe(false)
+  fireEvent.click(ask)
+  expect(asked).toBe(1)
 })

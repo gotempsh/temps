@@ -15,6 +15,7 @@ import type { ProjectResponse } from '@/api/client/types.gen'
 import {
   AiAssistantContext,
   type AiAssistantValue,
+  type OpenOptions,
 } from '@/components/ai/AiAssistantContext-shared'
 import { dateFilterFromParams } from '@/hooks/useAnalyticsDateRange'
 import { installBrowserWindow } from '@/test/dom'
@@ -110,7 +111,10 @@ function Page() {
   )
 }
 
+const opened: OpenOptions[] = []
+
 function renderCard(search = '') {
+  opened.length = 0
   return render(
     <QueryClientProvider
       client={
@@ -118,7 +122,11 @@ function renderCard(search = '') {
       }
     >
       <AiAssistantContext.Provider
-        value={{ open: () => {} } as unknown as AiAssistantValue}
+        value={
+          {
+            open: (options: OpenOptions) => opened.push(options),
+          } as unknown as AiAssistantValue
+        }
       >
         <MemoryRouter initialEntries={[`/projects/demo/analytics${search}`]}>
           <Page />
@@ -185,4 +193,47 @@ test('a zoom with no recorded preset resets to the last 24 hours', () => {
   expect(presetBeforeZoom('custom')).toBe('24hours')
   expect(presetBeforeZoom('nonsense')).toBe('24hours')
   expect(presetBeforeZoom('7days')).toBe('7days')
+})
+
+test('"Ask about traffic" is always on the card, labelled on phones too, and opens the project chat', async () => {
+  mockOverview()
+  renderCard()
+  const ask = await screen.findByRole('button', { name: 'Ask about traffic' })
+  // The label is the button's own text, never screen-reader-only.
+  expect(ask.querySelector('[class*="sr-only"]')).toBeNull()
+  expect(ask.className).not.toContain('sr-only')
+  fireEvent.click(ask)
+  expect(opened).toHaveLength(1)
+  expect(opened[0].projectId).toBe(7)
+  expect(opened[0].context?.contextType).toBe('project')
+  expect(opened[0].context?.projectSlug).toBe('demo')
+})
+
+test('with nothing changed there is no "What changed" line, and Ask AI is still there', async () => {
+  // A handful of visitors, as many as before: nothing worth a finding.
+  mockApi({
+    'GET /projects/7/analytics/overview-summary': () =>
+      jsonResponse({
+        window: { start: startDate.toISOString(), end: endDate.toISOString() },
+        previous_window: {
+          start: '2026-11-08T00:00:00Z',
+          end: startDate.toISOString(),
+        },
+        current: counts(10),
+        previous: counts(10),
+        returning_visitors: 0,
+      }),
+    'GET /projects/7/analytics/goals/stats': () =>
+      jsonResponse({ visitors: 10, goals: [] }),
+    'GET /projects/7/hourly-visits': () => jsonResponse([]),
+    'GET /projects/7/events/properties/breakdown': () =>
+      jsonResponse({ items: [] }),
+  })
+  renderCard()
+  await screen.findByRole('tab', { name: /Visitors/ })
+  await waitFor(() => expect(screen.getByText(/Hourly visitors/)).toBeTruthy())
+  expect(screen.queryByRole('list', { name: 'What changed' })).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Ask about traffic' }))
+  // Everything loaded: the chat starts from this range's numbers.
+  expect(opened[0].context?.startPrompt).toContain('"visitors": 10')
 })

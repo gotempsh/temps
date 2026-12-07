@@ -15,6 +15,7 @@ import type { ProjectResponse } from '@/api/client'
 import {
   AiAssistantContext,
   type AiAssistantValue,
+  type OpenOptions,
 } from '@/components/ai/AiAssistantContext-shared'
 import { analyticsAlertHref } from '@/lib/alert-analytics'
 import { installBrowserWindow } from '@/test/dom'
@@ -85,7 +86,10 @@ function Location() {
   )
 }
 
+const opened: OpenOptions[] = []
+
 function renderPage(entry = '/projects/demo/analytics') {
+  opened.length = 0
   const view = render(
     <QueryClientProvider
       client={
@@ -93,7 +97,11 @@ function renderPage(entry = '/projects/demo/analytics') {
       }
     >
       <AiAssistantContext.Provider
-        value={{ open: () => {} } as unknown as AiAssistantValue}
+        value={
+          {
+            open: (options: OpenOptions) => opened.push(options),
+          } as unknown as AiAssistantValue
+        }
       >
         <MemoryRouter initialEntries={[entry]}>
           <ProjectAnalyticsOverview
@@ -148,6 +156,28 @@ test('a project without events shows setup in place, without leaving', async () 
   const setup = view.getByRole('link', { name: 'Set up analytics' })
   expect(setup.getAttribute('href')).toBe('/projects/demo/analytics/setup')
   expect(location()).toBe('/projects/demo/analytics')
+})
+
+test('a project without events offers setup help from the AI, beside setup', async () => {
+  mockPage({ hasEvents: false })
+  const { view } = renderPage()
+  fireEvent.click(await view.findByRole('button', { name: 'Get setup help' }))
+  expect(opened).toHaveLength(1)
+  expect(opened[0].projectId).toBe(17)
+  expect(opened[0].context?.startPrompt).toContain(
+    'Demo has not sent any analytics events yet'
+  )
+})
+
+test('a range with no visits still offers Ask AI', async () => {
+  mockPage({ visitors: 0 })
+  const { view } = renderPage()
+  const empty = await view.findByText('No visits in the last 24 hours')
+  const surface = within(empty.closest('.rounded-lg') as HTMLElement)
+  fireEvent.click(surface.getByRole('button', { name: 'Ask about traffic' }))
+  expect(opened[0].context?.startPrompt).toContain(
+    "Summarise how Demo's traffic and conversions are doing in the last 24 hours"
+  )
 })
 
 test('a range with no visits is one surface with a longer range to try', async () => {

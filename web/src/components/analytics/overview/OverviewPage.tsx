@@ -79,11 +79,17 @@ import { EventsPanel } from './EventsPanel'
 import { LanguagesPanel } from './LanguagesPanel'
 import { LocationsPanel } from './LocationsPanel'
 import { OperatingSystemsPanel } from './OperatingSystemsPanel'
+import { OverviewAskAiButton } from './OverviewAskAiButton'
 import { OverviewTrendCard } from './OverviewTrendCard'
 import { PagesPanel } from './PagesPanel'
 import { ReferrersPanel } from './ReferrersPanel'
 import { useEventsCount, type OverviewRange } from './useBreakdown'
 import { useOverviewKpis } from './useOverviewKpis'
+import {
+  analyticsSetupPrompt,
+  overviewFallbackPrompt,
+  useProjectAskAi,
+} from './useOverviewAskAi'
 import { UtmPanel } from './UtmPanel'
 import {
   buildAnalyticsDimensionUrl,
@@ -163,6 +169,19 @@ export function ProjectAnalyticsOverview({
     events.isSuccess &&
     !events.isPlaceholderData &&
     events.data.length === 0
+  // The AI stays reachable in every state: setup help before any event,
+  // the range question when it has no visits (the chart's button covers the
+  // rest).
+  const askSetup = useProjectAskAi(project, analyticsSetupPrompt(project))
+  const askRange = useProjectAskAi(
+    project,
+    overviewFallbackPrompt({
+      project,
+      filter: dateFilter.quickFilter,
+      startDate,
+      endDate,
+    })
+  )
   const zoomedFrom = searchParams.get('before_zoom')
   const resetZoom = () => patch(zoomResetPatch(zoomedFrom), { replace: false })
 
@@ -174,6 +193,14 @@ export function ProjectAnalyticsOverview({
           project={project}
           feature="overview"
           size="compact"
+          secondaryAction={
+            <OverviewAskAiButton
+              onAsk={askSetup}
+              label="Get setup help"
+              title="Ask AI how to add web analytics to this project"
+              className="h-9 text-sm"
+            />
+          }
         />
       </div>
     )
@@ -215,6 +242,7 @@ export function ProjectAnalyticsOverview({
                 updateDateFilter({ quickFilter: '7days', dateRange: undefined })
               }
               onResetZoom={zoomedFrom !== null ? resetZoom : undefined}
+              onAskAi={askRange}
             />
           )}
           {/* Hidden, not unmounted: the cards keep their tab and drill-in
@@ -315,11 +343,13 @@ export function OverviewEmptyRange({
   filter,
   onShowWeek,
   onResetZoom,
+  onAskAi,
 }: {
   filter: QuickFilter
   onShowWeek: () => void
   /** Set when the range is a chart zoom: the way back to its preset. */
   onResetZoom?: () => void
+  onAskAi: () => void
 }) {
   // A week is the next step up from the short presets; from a week, a
   // custom range or a month, the date picker is the way on.
@@ -332,16 +362,19 @@ export function OverviewEmptyRange({
         title={`No visits ${rangePhrase(filter)}`}
         description="Try a longer range."
         action={
-          onResetZoom ? (
-            <Button variant="outline" size="sm" onClick={onResetZoom}>
-              <RotateCcw className="size-3.5" aria-hidden="true" />
-              Reset zoom
-            </Button>
-          ) : offerWeek ? (
-            <Button variant="outline" size="sm" onClick={onShowWeek}>
-              Show 7 days
-            </Button>
-          ) : undefined
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {onResetZoom ? (
+              <Button variant="outline" size="sm" onClick={onResetZoom}>
+                <RotateCcw className="size-3.5" aria-hidden="true" />
+                Reset zoom
+              </Button>
+            ) : offerWeek ? (
+              <Button variant="outline" size="sm" onClick={onShowWeek}>
+                Show 7 days
+              </Button>
+            ) : null}
+            <OverviewAskAiButton onAsk={onAskAi} className="h-8" />
+          </div>
         }
       />
     </div>

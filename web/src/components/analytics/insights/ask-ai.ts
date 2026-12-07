@@ -48,6 +48,35 @@ export function buildStartPrompt(context: AiInsightContext): string {
   ].join('\n\n')
 }
 
+/** The words a project chat opens with: its title and the prompt it starts from. */
+export interface AskAiPrompt {
+  title: string
+  startPrompt: string
+}
+
+function chatOptions(project: InsightsProject, prompt: AskAiPrompt) {
+  return {
+    projectId: project.id,
+    context: {
+      contextType: 'project' as const,
+      contextId: crypto.randomUUID(),
+      title: prompt.title,
+      description:
+        'AI analyzes the analytics stats from this page. Ask follow-up questions to dig deeper.',
+      startPrompt: prompt.startPrompt,
+      projectSlug: project.slug,
+      projectName: project.name,
+    },
+  }
+}
+
+function insightsPrompt(context: AiInsightContext): AskAiPrompt {
+  return {
+    title: `Analytics insights — ${context.surface}`,
+    startPrompt: buildStartPrompt(context),
+  }
+}
+
 /**
  * Opens the project's AI chat seeded with `context`, or `undefined` while
  * there is no context to send. A plain project chat: each ask starts a fresh
@@ -59,18 +88,21 @@ export function useAskAi(
 ): (() => void) | undefined {
   const { open } = useAiAssistant()
   if (!context || !project) return undefined
+  return () => open(chatOptions(project, insightsPrompt(context)))
+}
+
+/**
+ * Like `useAskAi`, but never unavailable: seeded with `context` once its
+ * numbers have loaded, and with `fallback` (a question the model answers
+ * with its own tools) while they load or when there is nothing to show. An
+ * entry point that is always there, never a dead button.
+ */
+export function useAskAiAlways(
+  context: AiInsightContext | undefined,
+  project: InsightsProject,
+  fallback: AskAiPrompt
+): () => void {
+  const { open } = useAiAssistant()
   return () =>
-    open({
-      projectId: project.id,
-      context: {
-        contextType: 'project',
-        contextId: crypto.randomUUID(),
-        title: `Analytics insights — ${context.surface}`,
-        description:
-          'AI analyzes the analytics stats from this page. Ask follow-up questions to dig deeper.',
-        startPrompt: buildStartPrompt(context),
-        projectSlug: project.slug,
-        projectName: project.name,
-      },
-    })
+    open(chatOptions(project, context ? insightsPrompt(context) : fallback))
 }

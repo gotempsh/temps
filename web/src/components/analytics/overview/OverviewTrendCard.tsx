@@ -25,10 +25,12 @@ import { useUrlState } from '@temps-sdk/ds'
 import { useQueryClient } from '@tanstack/react-query'
 import { RotateCcw } from 'lucide-react'
 import * as React from 'react'
+import { OverviewAskAiButton } from './OverviewAskAiButton'
 import { OverviewHighlights } from './OverviewHighlights'
 import { OverviewKpiRow } from './OverviewKpiRow'
 import type { OverviewRange } from './useBreakdown'
 import type { useOverviewKpis } from './useOverviewKpis'
+import { useOverviewAskAi } from './useOverviewAskAi'
 import { useZoomSelection } from './useZoomSelection'
 
 const CHART_ID = 'overview-trend-chart'
@@ -146,6 +148,18 @@ export function OverviewTrendCard({
     [hourly.data, startDate, endDate]
   )
   const label = OVERVIEW_METRIC_LABELS[metric]
+  const askAi = useOverviewAskAi({
+    project,
+    startDate,
+    endDate,
+    environment,
+    filter: dateFilter.quickFilter,
+    summary: kpis.summary.data,
+    summaryPending: kpis.summary.isPlaceholderData,
+    hourly: hourly.data,
+    hourlyPending: hourly.isPlaceholderData,
+    metric,
+  })
 
   return (
     <section
@@ -178,19 +192,22 @@ export function OverviewTrendCard({
                   · changes against {comparison}
                 </span>
               </span>
-              {zoomed ? (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="h-7 gap-1.5 text-xs"
-                  onClick={resetZoom}
-                >
-                  <RotateCcw className="size-3.5" aria-hidden="true" />
-                  Reset zoom
-                </Button>
-              ) : (
-                <span className="max-sm:hidden">Drag to zoom</span>
-              )}
+              <span className="flex shrink-0 items-center gap-3">
+                {zoomed ? (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 gap-1.5 text-xs"
+                    onClick={resetZoom}
+                  >
+                    <RotateCcw className="size-3.5" aria-hidden="true" />
+                    Reset zoom
+                  </Button>
+                ) : (
+                  <span className="max-sm:hidden">Drag to zoom</span>
+                )}
+                <OverviewAskAiButton onAsk={askAi} />
+              </span>
             </div>
             <TrendChart
               points={points}
@@ -220,10 +237,9 @@ export function OverviewTrendCard({
             filter={dateFilter.quickFilter}
             comparison={comparison}
             summary={kpis.summary.data}
-            summaryPending={kpis.summary.isPlaceholderData}
             hourly={hourly.data}
-            hourlyPending={hourly.isPlaceholderData}
             metric={metric}
+            onAskAi={askAi}
           />
         </>
       )}
