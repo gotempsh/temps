@@ -27,6 +27,10 @@ pub struct Model {
     pub retention_days: i32,
     /// A disabled schedule takes no dumps. Defaults to `true`.
     pub enabled: bool,
+    /// The other projects sharing the database whose permission was checked
+    /// when the schedule was made. A run is refused (recorded as a failed
+    /// backup) while the database is shared with any project outside them.
+    pub authorized_project_ids: Vec<i32>,
     pub next_run_at: Option<DBDateTime>,
     pub last_run_at: Option<DBDateTime>,
     pub created_by: Option<i32>,

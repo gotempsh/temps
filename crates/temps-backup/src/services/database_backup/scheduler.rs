@@ -9,18 +9,15 @@
 //! `next_run_at` and `expires_at`), at most [`TICK_BATCH`] of each, so a tick
 //! costs the same however many schedules exist.
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use sea_orm::sea_query::Expr;
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder,
-    QuerySelect, Set,
-};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
 use temps_entities::{database_backup_schedules, database_backups, database_restores};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use super::{
-    next_run_after, DatabaseBackupError, DatabaseBackupService, Result, STATUS_COMPLETED,
+    next_scheduled_run, DatabaseBackupError, DatabaseBackupService, Result, STATUS_COMPLETED,
     STATUS_FAILED, STATUS_PENDING, STATUS_RUNNING, TRIGGER_SCHEDULED,
 };
 
@@ -28,6 +25,9 @@ use super::{
 const TICK_BATCH: u64 = 20;
 /// How often the loop looks for due schedules.
 const TICK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long an expired dump whose deletion failed waits before it is tried
+/// again, so it does not hold up the dumps behind it.
+const DELETE_RETRY_DELAY_MINUTES: i64 = 60;
 
 /// What one tick did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -118,24 +118,14 @@ impl DatabaseBackupService {
         for schedule in due {
             // Advance first, so a schedule whose dump cannot start is not
             // retried every minute until its next run.
-            let next_run = match next_run_after(&schedule.cron_expression, now) {
-                Ok(next_run) => next_run,
-                Err(failure) => {
-                    warn!(
-                        schedule_id = schedule.id,
-                        error = %failure,
-                        "disabling a per-database backup schedule whose expression no longer parses"
-                    );
-                    None
-                }
-            };
-            let mut advanced = schedule.clone().into_active_model();
-            advanced.next_run_at = Set(next_run);
-            advanced.last_run_at = Set(Some(now));
-            if next_run.is_none() {
-                advanced.enabled = Set(false);
+            if !self.advance_schedule(&schedule, now).await? {
+                debug!(
+                    schedule_id = schedule.id,
+                    "the schedule changed since this tick read it; leaving it to the next tick"
+                );
+                report.skipped += 1;
+                continue;
             }
-            advanced.update(self.db.as_ref()).await?;
 
             let target = match self
                 .resolve_target(
@@ -159,6 +149,34 @@ impl DatabaseBackupService {
                     continue;
                 }
             };
+            let unauthorized = unauthorized_sharers(
+                &target.shared_with_project_ids,
+                &schedule.authorized_project_ids,
+            );
+            if !unauthorized.is_empty() {
+                let reason = format!(
+                    "Not backed up: database '{}' is now also used by projects {unauthorized:?}, \
+                     which this schedule was not authorized for. Delete and re-create the \
+                     schedule as someone allowed to back it up in those projects.",
+                    target.database
+                );
+                warn!(
+                    schedule_id = schedule.id,
+                    project_id = schedule.project_id,
+                    database = %target.database,
+                    ?unauthorized,
+                    "refusing a scheduled database backup of a newly shared database"
+                );
+                if let Err(failure) = self.record_refused_run(&target, &schedule, reason).await {
+                    error!(
+                        schedule_id = schedule.id,
+                        error = %failure,
+                        "could not record a refused scheduled database backup"
+                    );
+                }
+                report.skipped += 1;
+                continue;
+            }
             match self
                 .start_backup(&target, TRIGGER_SCHEDULED, Some(&schedule), None)
                 .await
@@ -184,6 +202,55 @@ impl DatabaseBackupService {
         Ok(report)
     }
 
+    /// Move `schedule` (as this tick read it) to its next run after `now`,
+    /// disabling it if its expression no longer parses. Only if nobody
+    /// changed it since it was read: a concurrent edit's expression and next
+    /// run win, and this returns `false`.
+    pub(crate) async fn advance_schedule(
+        &self,
+        schedule: &database_backup_schedules::Model,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let next_run = match next_scheduled_run(&schedule.cron_expression, now) {
+            Ok(next_run) => next_run,
+            Err(failure) => {
+                warn!(
+                    schedule_id = schedule.id,
+                    error = %failure,
+                    "disabling a per-database backup schedule whose expression no longer parses"
+                );
+                None
+            }
+        };
+        let advanced = database_backup_schedules::Entity::update_many()
+            .col_expr(
+                database_backup_schedules::Column::NextRunAt,
+                Expr::value(next_run),
+            )
+            .col_expr(
+                database_backup_schedules::Column::LastRunAt,
+                Expr::value(Some(now)),
+            )
+            .col_expr(
+                database_backup_schedules::Column::Enabled,
+                Expr::value(next_run.is_some()),
+            )
+            .col_expr(
+                database_backup_schedules::Column::UpdatedAt,
+                Expr::value(now),
+            )
+            .filter(database_backup_schedules::Column::Id.eq(schedule.id))
+            .filter(database_backup_schedules::Column::Enabled.eq(true))
+            .filter(
+                database_backup_schedules::Column::CronExpression
+                    .eq(schedule.cron_expression.clone()),
+            )
+            .filter(database_backup_schedules::Column::NextRunAt.eq(schedule.next_run_at))
+            .exec(self.db.as_ref())
+            .await?;
+        Ok(advanced.rows_affected > 0)
+    }
+
     /// Delete the finished dumps whose schedule's retention has passed. A
     /// dump whose object cannot be deleted is kept, and tried again next
     /// tick.
@@ -199,13 +266,49 @@ impl DatabaseBackupService {
         for backup in expired {
             match self.delete_backup_row(&backup).await {
                 Ok(()) => deleted += 1,
-                Err(failure) => warn!(
+                Err(DatabaseBackupError::BackupInUse { restore_id, .. }) => debug!(
                     backup_id = backup.id,
-                    error = %failure,
-                    "could not delete an expired database backup; retrying next tick"
+                    restore_id,
+                    "an expired database backup is being restored; deleting it after the restore"
                 ),
+                Err(failure) => {
+                    warn!(
+                        backup_id = backup.id,
+                        error = %failure,
+                        "could not delete an expired database backup; retrying in an hour"
+                    );
+                    // Move it behind the rest, so one failing dump does not
+                    // keep every later one from being deleted.
+                    let retry_at =
+                        Utc::now() + chrono::Duration::minutes(DELETE_RETRY_DELAY_MINUTES);
+                    if let Err(failure) = database_backups::Entity::update_many()
+                        .col_expr(
+                            database_backups::Column::ExpiresAt,
+                            Expr::value(Some(retry_at)),
+                        )
+                        .filter(database_backups::Column::Id.eq(backup.id))
+                        .exec(self.db.as_ref())
+                        .await
+                    {
+                        error!(
+                            backup_id = backup.id,
+                            error = %failure,
+                            "could not postpone the deletion of an expired database backup"
+                        );
+                    }
+                }
             }
         }
         Ok(deleted)
     }
+}
+
+/// The projects now sharing the database that the schedule was not
+/// authorized for when it was made.
+pub(crate) fn unauthorized_sharers(sharing: &[i32], authorized: &[i32]) -> Vec<i32> {
+    sharing
+        .iter()
+        .copied()
+        .filter(|project_id| !authorized.contains(project_id))
+        .collect()
 }

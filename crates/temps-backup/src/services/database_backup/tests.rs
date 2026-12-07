@@ -468,6 +468,71 @@ fn retention_is_bounded() {
     assert!(validate_retention(MAX_RETENTION_DAYS + 1).is_err());
 }
 
+#[test]
+fn a_schedule_firing_twice_an_hour_on_some_day_is_refused_whenever_it_is_saved() {
+    // Twice within 03:00-03:30: refused at 03:10, when its next two runs
+    // (03:30 today, 03:00 tomorrow) are far apart, as at any other time.
+    for (hour, minute) in [(3, 10), (2, 0), (12, 0)] {
+        let now = Utc
+            .with_ymd_and_hms(2026, 12, 7, hour, minute, 0)
+            .single()
+            .expect("time");
+        let refused = next_run_after("0 0,30 3 * * *", now).expect_err("twice an hour");
+        assert!(
+            refused.to_string().contains("more than once an hour"),
+            "{refused}"
+        );
+    }
+    // Twice an hour on the first of the month only.
+    let now = Utc
+        .with_ymd_and_hms(2026, 12, 7, 2, 0, 0)
+        .single()
+        .expect("time");
+    assert!(next_run_after("0 0,10 4 1 * *", now).is_err());
+}
+
+#[test]
+fn the_scheduler_never_disables_a_saved_schedule_for_its_frequency() {
+    let now = Utc
+        .with_ymd_and_hms(2026, 12, 7, 3, 30, 0)
+        .single()
+        .expect("time");
+    // Even an expression saved before this check existed keeps running.
+    assert_eq!(
+        next_scheduled_run("0 0,30 3 * * *", now).expect("parses"),
+        Some(
+            Utc.with_ymd_and_hms(2026, 12, 8, 3, 0, 0)
+                .single()
+                .expect("time")
+        )
+    );
+    assert!(next_scheduled_run("daily", now).is_err());
+}
+
+#[test]
+fn the_projects_sharing_a_dump_are_the_other_links_to_its_database() {
+    let linked = vec![
+        (10, linked(1, "shop")),
+        (10, linked(2, "shop")),
+        (10, linked(3, "blog")),
+        (11, linked(4, "shop")),
+        (10, linked(2, "shop")),
+    ];
+    assert_eq!(
+        projects_sharing(DatabaseEngine::Postgres, &linked, 10, "shop", 1),
+        vec![2]
+    );
+    assert!(projects_sharing(DatabaseEngine::Postgres, &linked, 10, "blog", 3).is_empty());
+}
+
+#[test]
+fn a_schedule_runs_only_while_every_sharer_was_authorized() {
+    use super::scheduler::unauthorized_sharers;
+    assert!(unauthorized_sharers(&[], &[]).is_empty());
+    assert!(unauthorized_sharers(&[2], &[2, 3]).is_empty());
+    assert_eq!(unauthorized_sharers(&[2, 4], &[2]), vec![4]);
+}
+
 // ── Against real servers ──────────────────────────────────────────────────
 
 mod real_servers {
@@ -865,5 +930,290 @@ mod real_servers {
             over_tcp: false,
         };
         back_up_one_database_of_two(&docker, access, &client).await;
+    }
+}
+
+// ── Against a real database ───────────────────────────────────────────────
+
+mod with_database {
+    use super::*;
+    use sea_orm::{ConnectionTrait, IntoActiveModel};
+
+    /// Two projects (1 and 2) whose links both resolve to `shop` on
+    /// PostgreSQL service 10, and an S3 source (3) nothing can reach.
+    async fn shared_server() -> Option<(temps_test_utils::TestDatabase, DatabaseBackupService)> {
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error) => {
+                println!("Docker/TestDatabase unavailable, skipping: {error}");
+                return None;
+            }
+        };
+        let db = test_db.connection_arc();
+        db.execute_unprepared(
+            "INSERT INTO projects (id,name,repo_name,repo_owner,directory,main_branch,preset,slug,\
+             created_at,updated_at) VALUES \
+             (1,'Shop','repo','owner','/','main','nodejs','shop',now(),now()), \
+             (2,'Storefront','repo','owner','/','main','nodejs','storefront',now(),now());
+             INSERT INTO external_services (id, name, service_type, status, topology, created_at, \
+             updated_at) VALUES (10, 'shared-pg', 'postgres', 'running', 'standalone', now(), now());
+             INSERT INTO project_services (project_id, service_id, database_provisioning_mode, \
+             custom_database_name, env_aliases, created_at, updated_at) VALUES \
+             (1, 10, 'custom', 'shop', '{}', now(), now()), \
+             (2, 10, 'custom', 'shop', '{}', now(), now());
+             INSERT INTO s3_sources (id, name, bucket_name, region, endpoint, bucket_path, \
+             access_key_id, secret_key, is_default, created_at, updated_at) VALUES \
+             (3, 'unreachable', 'dumps', 'us-east-1', 'http://127.0.0.1:1', '', 'not-encrypted', \
+             'not-encrypted', false, now(), now());",
+        )
+        .await
+        .expect("seed the shared server");
+        let encryption = Arc::new(temps_core::EncryptionService::new_from_password(
+            "database-backup-db-tests",
+        ));
+        let docker = Arc::new(
+            bollard::Docker::connect_with_local_defaults()
+                .expect("Docker client configuration should be available"),
+        );
+        let manager = Arc::new(temps_providers::ExternalServiceManager::new(
+            db.clone(),
+            encryption.clone(),
+            docker,
+            Arc::new(temps_providers::DnsRegistry::new(db.clone())),
+        ));
+        let service = DatabaseBackupService::new(
+            db,
+            manager,
+            encryption,
+            Arc::new(temps_core::DockerHandle::disabled(
+                "test",
+                "no Docker in these tests",
+            )),
+        );
+        Some((test_db, service))
+    }
+
+    async fn insert_schedule(
+        service: &DatabaseBackupService,
+        authorized_project_ids: Vec<i32>,
+    ) -> database_backup_schedules::Model {
+        database_backup_schedules::ActiveModel {
+            project_id: Set(1),
+            service_id: Set(10),
+            database_name: Set("shop".to_string()),
+            cron_expression: Set("0 0 3 * * *".to_string()),
+            retention_days: Set(7),
+            enabled: Set(true),
+            authorized_project_ids: Set(authorized_project_ids),
+            next_run_at: Set(Some(Utc::now() - chrono::Duration::minutes(1))),
+            ..Default::default()
+        }
+        .insert(service.db.as_ref())
+        .await
+        .expect("insert schedule")
+    }
+
+    async fn insert_backup(
+        service: &DatabaseBackupService,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> database_backups::Model {
+        database_backups::ActiveModel {
+            project_id: Set(1),
+            service_id: Set(10),
+            database_name: Set("shop".to_string()),
+            engine: Set("postgres".to_string()),
+            format: Set("pg_custom".to_string()),
+            status: Set(STATUS_COMPLETED.to_string()),
+            trigger: Set(TRIGGER_MANUAL.to_string()),
+            s3_source_id: Set(Some(3)),
+            s3_key: Set(Some(
+                "database_backups/postgres/shared-pg/shop/x.dump".to_string(),
+            )),
+            expires_at: Set(expires_at),
+            created_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(service.db.as_ref())
+        .await
+        .expect("insert backup")
+    }
+
+    async fn backups_of(service: &DatabaseBackupService) -> Vec<database_backups::Model> {
+        database_backups::Entity::find()
+            .all(service.db.as_ref())
+            .await
+            .expect("list backups")
+    }
+
+    #[tokio::test]
+    async fn a_schedule_stops_dumping_a_database_another_project_starts_sharing() {
+        let Some((_db, service)) = shared_server().await else {
+            return;
+        };
+        let databases = service.project_databases(1).await.expect("databases");
+        assert_eq!(databases.len(), 1);
+        assert_eq!(databases[0].database, "shop");
+        assert_eq!(databases[0].shared_with_project_ids, vec![2]);
+
+        // Made before project 2 shared the database: authorized for nobody.
+        let schedule = insert_schedule(&service, Vec::new()).await;
+        let report = service.tick().await.expect("tick");
+        assert_eq!((report.started, report.skipped), (0, 1));
+        let refused = backups_of(&service).await;
+        assert_eq!(refused.len(), 1, "one visible refused run, no dump");
+        assert_eq!(refused[0].status, STATUS_FAILED);
+        assert_eq!(refused[0].schedule_id, Some(schedule.id));
+        assert!(refused[0].expires_at.is_some());
+        let message = refused[0].error_message.as_deref().unwrap_or_default();
+        assert!(message.contains("projects [2]"), "{message}");
+        let advanced = database_backup_schedules::Entity::find_by_id(schedule.id)
+            .one(service.db.as_ref())
+            .await
+            .expect("load")
+            .expect("schedule");
+        assert!(advanced.next_run_at.is_some_and(|next| next > Utc::now()));
+        assert!(advanced.enabled);
+
+        // Authorized for project 2, the run gets past the sharing check (and
+        // stops at the missing default storage instead).
+        let mut authorized = advanced.into_active_model();
+        authorized.authorized_project_ids = Set(vec![2]);
+        authorized.next_run_at = Set(Some(Utc::now() - chrono::Duration::minutes(1)));
+        authorized
+            .update(service.db.as_ref())
+            .await
+            .expect("authorize");
+        service.tick().await.expect("tick");
+        assert_eq!(backups_of(&service).await.len(), 1, "no second refusal");
+    }
+
+    #[tokio::test]
+    async fn a_tick_does_not_overwrite_a_schedule_edited_after_it_was_read() {
+        let Some((_db, service)) = shared_server().await else {
+            return;
+        };
+        let read = insert_schedule(&service, Vec::new()).await;
+        let edited_next = Utc::now() + chrono::Duration::days(3);
+        let mut edit = read.clone().into_active_model();
+        edit.cron_expression = Set("0 0 5 * * *".to_string());
+        edit.next_run_at = Set(Some(edited_next));
+        edit.update(service.db.as_ref()).await.expect("edit");
+
+        assert!(!service
+            .advance_schedule(&read, Utc::now())
+            .await
+            .expect("advance"));
+        let kept = database_backup_schedules::Entity::find_by_id(read.id)
+            .one(service.db.as_ref())
+            .await
+            .expect("load")
+            .expect("schedule");
+        assert_eq!(kept.cron_expression, "0 0 5 * * *");
+        assert_eq!(
+            kept.next_run_at.map(|next| next.timestamp()),
+            Some(edited_next.timestamp())
+        );
+        assert!(kept.last_run_at.is_none());
+
+        // The current row advances.
+        assert!(service
+            .advance_schedule(&kept, Utc::now())
+            .await
+            .expect("advance"));
+    }
+
+    #[tokio::test]
+    async fn a_dump_being_restored_is_not_deleted() {
+        let Some((_db, service)) = shared_server().await else {
+            return;
+        };
+        let backup = insert_backup(&service, None).await;
+        let restore = database_restores::ActiveModel {
+            project_id: Set(1),
+            service_id: Set(10),
+            backup_id: Set(Some(backup.id)),
+            source_database: Set("shop".to_string()),
+            target_database: Set("shop_restored".to_string()),
+            overwrite: Set(false),
+            status: Set(STATUS_PENDING.to_string()),
+            created_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(service.db.as_ref())
+        .await
+        .expect("insert restore");
+
+        let refused = service
+            .delete_backup(1, backup.id)
+            .await
+            .expect_err("its restore is pending");
+        assert!(matches!(
+            refused,
+            DatabaseBackupError::BackupInUse { backup_id, restore_id }
+                if backup_id == backup.id && restore_id == restore.id
+        ));
+        assert_eq!(backups_of(&service).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_expired_dump_that_cannot_be_deleted_waits_and_lets_others_go_first() {
+        let Some((_db, service)) = shared_server().await else {
+            return;
+        };
+        let expired = insert_backup(&service, Some(Utc::now() - chrono::Duration::days(1))).await;
+        let report = service.tick().await.expect("tick");
+        assert_eq!(report.expired_deleted, 0);
+        let kept = database_backups::Entity::find_by_id(expired.id)
+            .one(service.db.as_ref())
+            .await
+            .expect("load")
+            .expect("kept, its object could not be deleted");
+        assert!(
+            kept.expires_at
+                .is_some_and(|at| at > Utc::now() + chrono::Duration::minutes(50)),
+            "retried in an hour, behind the other expired dumps"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_queued_overwrite_is_refused_once_the_target_is_shared() {
+        let Some((_db, service)) = shared_server().await else {
+            return;
+        };
+        let backup = insert_backup(&service, None).await;
+        // Queued when `shop` was project 1's alone; project 2 now shares it.
+        let restore = database_restores::ActiveModel {
+            project_id: Set(1),
+            service_id: Set(10),
+            backup_id: Set(Some(backup.id)),
+            source_database: Set("shop".to_string()),
+            target_database: Set("shop".to_string()),
+            overwrite: Set(true),
+            status: Set(STATUS_RUNNING.to_string()),
+            created_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(service.db.as_ref())
+        .await
+        .expect("insert restore");
+        let refused = service
+            .execute_restore(&restore)
+            .await
+            .expect_err("shop is shared now");
+        assert!(matches!(
+            refused,
+            DatabaseBackupError::OverwriteNotOwned {
+                project_id: 1,
+                service_id: 10,
+                ..
+            }
+        ));
+        assert_eq!(
+            service
+                .projects_sharing_backup(&backup)
+                .await
+                .expect("sharers"),
+            vec![2]
+        );
     }
 }

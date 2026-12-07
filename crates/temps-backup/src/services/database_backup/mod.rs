@@ -37,7 +37,7 @@ use chrono::{DateTime, Utc};
 use cron::Schedule;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, IntoActiveModel,
-    PaginatorTrait, QueryFilter, QueryOrder, Set,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use temps_entities::{
     database_backup_schedules, database_backups, database_restores, external_services,
@@ -300,6 +300,36 @@ impl DatabaseBackupService {
         Ok(row)
     }
 
+    /// Record a scheduled run that was refused before it started, as a
+    /// failed backup the project can see, kept for the schedule's retention.
+    pub(crate) async fn record_refused_run(
+        &self,
+        target: &ProjectDatabase,
+        schedule: &database_backup_schedules::Model,
+        reason: String,
+    ) -> Result<database_backups::Model> {
+        let now = Utc::now();
+        Ok(database_backups::ActiveModel {
+            project_id: Set(target.project_id),
+            service_id: Set(target.service_id),
+            database_name: Set(target.database.clone()),
+            engine: Set(target.engine.as_str().to_string()),
+            format: Set(target.engine.format().to_string()),
+            status: Set(STATUS_FAILED.to_string()),
+            trigger: Set(TRIGGER_SCHEDULED.to_string()),
+            schedule_id: Set(Some(schedule.id)),
+            error_message: Set(Some(reason)),
+            expires_at: Set(Some(
+                now + chrono::Duration::days(i64::from(schedule.retention_days)),
+            )),
+            created_at: Set(now),
+            finished_at: Set(Some(now)),
+            ..Default::default()
+        }
+        .insert(self.db.as_ref())
+        .await?)
+    }
+
     async fn run_backup(&self, backup_id: i32) {
         let Ok(_permit) = Arc::clone(&self.permits).acquire_owned().await else {
             return;
@@ -456,8 +486,31 @@ impl DatabaseBackupService {
         Ok(backup)
     }
 
+    /// Delete a dump's object and row while holding the row's lock, so a
+    /// restore cannot start from it in between (see [`Self::start_restore`]),
+    /// and refuse while a restore that reads it has not finished. A failed
+    /// object delete rolls back and keeps the row.
     async fn delete_backup_row(&self, backup: &database_backups::Model) -> Result<()> {
-        if let (Some(s3_source_id), Some(key)) = (backup.s3_source_id, backup.s3_key.as_deref()) {
+        let txn = self.db.begin().await?;
+        let Some(locked) = database_backups::Entity::find_by_id(backup.id)
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+        else {
+            return Ok(());
+        };
+        if let Some(restore) = database_restores::Entity::find()
+            .filter(database_restores::Column::BackupId.eq(locked.id))
+            .filter(database_restores::Column::Status.is_in([STATUS_PENDING, STATUS_RUNNING]))
+            .one(&txn)
+            .await?
+        {
+            return Err(DatabaseBackupError::BackupInUse {
+                backup_id: locked.id,
+                restore_id: restore.id,
+            });
+        }
+        if let (Some(s3_source_id), Some(key)) = (locked.s3_source_id, locked.s3_key.as_deref()) {
             let (source, client) = self.storage(s3_source_id, "delete the dump").await?;
             client
                 .delete_object()
@@ -471,10 +524,37 @@ impl DatabaseBackupService {
                     reason: aws_sdk_s3::error::DisplayErrorContext(&error).to_string(),
                 })?;
         }
-        database_backups::Entity::delete_by_id(backup.id)
-            .exec(self.db.as_ref())
+        database_backups::Entity::delete_by_id(locked.id)
+            .exec(&txn)
             .await?;
+        txn.commit().await?;
         Ok(())
+    }
+
+    /// The other projects whose links resolve, now, to the database `backup`
+    /// was taken from. Releasing or copying the dump needs the caller's
+    /// permission in each of them too.
+    pub async fn projects_sharing_backup(
+        &self,
+        backup: &database_backups::Model,
+    ) -> Result<Vec<i32>> {
+        let engine =
+            DatabaseEngine::from_stored(&backup.engine).unwrap_or(DatabaseEngine::Postgres);
+        let linked = self
+            .manager
+            .linked_databases_on_services(&[backup.service_id])
+            .await
+            .map_err(|error| DatabaseBackupError::Links {
+                service_ids: vec![backup.service_id],
+                reason: error.to_string(),
+            })?;
+        Ok(projects_sharing(
+            engine,
+            &linked,
+            backup.service_id,
+            &backup.database_name,
+            backup.project_id,
+        ))
     }
 
     /// Open a completed dump for streaming to the caller.
@@ -554,25 +634,24 @@ impl DatabaseBackupService {
             });
         }
         if exists {
-            let own = self
-                .project_databases(project_id)
-                .await?
-                .into_iter()
-                .find(|candidate| {
-                    candidate.service_id == service.id && candidate.database == target
-                });
-            match own {
-                Some(own) if own.shared_with_project_ids.is_empty() => {}
-                _ => {
-                    return Err(DatabaseBackupError::OverwriteNotOwned {
-                        project_id,
-                        service_id: service.id,
-                        database: target,
-                    })
-                }
-            }
+            self.require_own_unshared(project_id, service.id, &target)
+                .await?;
         }
 
+        // Record the restore while holding the dump's row lock, which a
+        // delete also takes: either the delete sees this restore and refuses,
+        // or this sees the dump gone.
+        let txn = self.db.begin().await?;
+        let locked = database_backups::Entity::find_by_id(backup.id)
+            .filter(database_backups::Column::ProjectId.eq(project_id))
+            .lock_shared()
+            .one(&txn)
+            .await?
+            .ok_or(DatabaseBackupError::BackupNotFound {
+                project_id,
+                backup_id,
+            })?;
+        completed_location(&locked, "restored")?;
         let row = database_restores::ActiveModel {
             project_id: Set(project_id),
             service_id: Set(service.id),
@@ -585,7 +664,7 @@ impl DatabaseBackupService {
             created_at: Set(Utc::now()),
             ..Default::default()
         }
-        .insert(self.db.as_ref())
+        .insert(&txn)
         .await
         .map_err(|error| {
             if DatabaseBackupError::is_unique_violation(&error) {
@@ -597,6 +676,7 @@ impl DatabaseBackupService {
                 DatabaseBackupError::Database(error)
             }
         })?;
+        txn.commit().await?;
         info!(
             restore_id = row.id,
             backup_id,
@@ -681,6 +761,13 @@ impl DatabaseBackupService {
                 reason: format!("unknown engine '{}'", backup.engine),
             }
         })?;
+        if row.overwrite {
+            // The restore may have waited for a slot: check again, right
+            // before dropping it, that the target is still only this
+            // project's database.
+            self.require_own_unshared(row.project_id, service.id, &row.target_database)
+                .await?;
+        }
         let (source, client) = self.storage(s3_source_id, "read the dump").await?;
         let docker = self.docker("restore a database")?;
         let access = self.server_access(&service, engine, &docker).await?;
@@ -790,6 +877,7 @@ impl DatabaseBackupService {
             cron_expression: Set(schedule.cron_expression.clone()),
             retention_days: Set(schedule.retention_days),
             enabled: Set(schedule.enabled),
+            authorized_project_ids: Set(target.shared_with_project_ids.clone()),
             next_run_at: Set(next_run),
             created_by: Set(user_id),
             ..Default::default()
@@ -848,6 +936,30 @@ impl DatabaseBackupService {
     }
 
     // ── Shared helpers ────────────────────────────────────────────────────
+
+    /// `database` on `service_id` is one of `project_id`'s databases and no
+    /// other project's link resolves to it: the only database a restore may
+    /// replace.
+    async fn require_own_unshared(
+        &self,
+        project_id: i32,
+        service_id: i32,
+        database: &str,
+    ) -> Result<()> {
+        let own = self
+            .project_databases(project_id)
+            .await?
+            .into_iter()
+            .find(|candidate| candidate.service_id == service_id && candidate.database == database);
+        match own {
+            Some(own) if own.shared_with_project_ids.is_empty() => Ok(()),
+            _ => Err(DatabaseBackupError::OverwriteNotOwned {
+                project_id,
+                service_id,
+                database: database.to_string(),
+            }),
+        }
+    }
 
     async fn service(&self, service_id: i32) -> Result<external_services::Model> {
         external_services::Entity::find_by_id(service_id)
@@ -1020,14 +1132,6 @@ pub(crate) fn databases_of_project(
     services: &[(external_services::Model, DatabaseEngine)],
     linked: Vec<(i32, temps_providers::services::LinkedDatabase)>,
 ) -> Vec<ProjectDatabase> {
-    let name_on = |engine: DatabaseEngine, name: &str| match engine {
-        DatabaseEngine::Postgres => name.to_string(),
-        // The MariaDB provider normalizes the same scoped name with its own
-        // rule; for Temps' slugs and custom names the two agree.
-        DatabaseEngine::Mariadb => {
-            temps_providers::externalsvc::MariaDbService::normalize_database_name(name)
-        }
-    };
     let mut databases: Vec<ProjectDatabase> = Vec::new();
     for (service, engine) in services {
         let on_service: Vec<(i32, String, &temps_providers::services::LinkedDatabase)> = linked
@@ -1075,6 +1179,40 @@ pub(crate) fn databases_of_project(
         }
     }
     databases
+}
+
+/// The name a link's database has on a server of `engine`.
+fn name_on(engine: DatabaseEngine, name: &str) -> String {
+    match engine {
+        DatabaseEngine::Postgres => name.to_string(),
+        // The MariaDB provider normalizes the same scoped name with its own
+        // rule; for Temps' slugs and custom names the two agree.
+        DatabaseEngine::Mariadb => {
+            temps_providers::externalsvc::MariaDbService::normalize_database_name(name)
+        }
+    }
+}
+
+/// The projects other than `except` whose links resolve to `database` on
+/// `service_id`, in ascending order.
+pub(crate) fn projects_sharing(
+    engine: DatabaseEngine,
+    linked: &[(i32, temps_providers::services::LinkedDatabase)],
+    service_id: i32,
+    database: &str,
+    except: i32,
+) -> Vec<i32> {
+    linked
+        .iter()
+        .filter(|(on, linked)| {
+            *on == service_id
+                && linked.project_id != except
+                && name_on(engine, &linked.database) == database
+        })
+        .map(|(_, linked)| linked.project_id)
+        .collect::<BTreeSet<i32>>()
+        .into_iter()
+        .collect()
 }
 
 /// The location of a completed dump, or why it has none.
@@ -1157,31 +1295,56 @@ fn validate_retention(retention_days: i32) -> Result<()> {
     }
 }
 
-/// The next time `cron_expression` fires after `now`. The expression must
-/// parse and fire at most once an hour.
+/// How far ahead [`next_run_after`] checks that a schedule never fires twice
+/// within an hour: a year covers every day-of-month, weekday and month
+/// combination a cron expression can single out.
+const CRON_CHECK_WINDOW_DAYS: i64 = 366;
+
+fn parse_cron(cron_expression: &str) -> Result<Schedule> {
+    Schedule::from_str(cron_expression).map_err(|error| DatabaseBackupError::Validation {
+        field: "cron_expression",
+        message: format!(
+            "'{cron_expression}' is not a cron expression (six fields, seconds first, in UTC, \
+             e.g. '0 0 3 * * *' for daily at 03:00): {error}"
+        ),
+    })
+}
+
+/// Validate `cron_expression` for a schedule being saved, and return the next
+/// time it fires after `now`. It must parse and never fire twice within an
+/// hour over the coming year, whatever time it is saved at.
 pub(crate) fn next_run_after(
     cron_expression: &str,
     now: DateTime<Utc>,
 ) -> Result<Option<DateTime<Utc>>> {
-    let schedule =
-        Schedule::from_str(cron_expression).map_err(|error| DatabaseBackupError::Validation {
-            field: "cron_expression",
-            message: format!(
-                "'{cron_expression}' is not a cron expression (six fields, seconds first, in \
-                 UTC, e.g. '0 0 3 * * *' for daily at 03:00): {error}"
-            ),
-        })?;
-    let mut upcoming = schedule.after(&now);
-    let first = upcoming.next();
-    if let (Some(first), Some(second)) = (first, upcoming.next()) {
-        if second - first < chrono::Duration::hours(1) {
-            return Err(DatabaseBackupError::Validation {
-                field: "cron_expression",
-                message: format!(
-                    "'{cron_expression}' fires more than once an hour; back up at most hourly"
-                ),
-            });
+    let schedule = parse_cron(cron_expression)?;
+    let horizon = now + chrono::Duration::days(CRON_CHECK_WINDOW_DAYS);
+    let mut previous: Option<DateTime<Utc>> = None;
+    // At most hourly over a year is under 8,800 runs; anything denser fails
+    // at its first short gap, so this loop is bounded either way.
+    for run in schedule.after(&now).take_while(|run| *run <= horizon) {
+        if let Some(previous) = previous {
+            if run - previous < chrono::Duration::hours(1) {
+                return Err(DatabaseBackupError::Validation {
+                    field: "cron_expression",
+                    message: format!(
+                        "'{cron_expression}' fires more than once an hour (at {previous} and \
+                         {run}); back up at most hourly"
+                    ),
+                });
+            }
         }
+        previous = Some(run);
     }
-    Ok(first)
+    Ok(schedule.after(&now).next())
+}
+
+/// The next time a saved schedule fires after `now`, for the scheduler.
+/// Frequency was checked when the schedule was saved and is not checked
+/// again, so a valid schedule never disables itself.
+pub(crate) fn next_scheduled_run(
+    cron_expression: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>> {
+    Ok(parse_cron(cron_expression)?.after(&now).next())
 }

@@ -12772,6 +12772,20 @@ async fn test_create_database_backups_migration_up_down_up() -> anyhow::Result<(
         .is_err(),
         "one schedule per project and database"
     );
+    let row = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT cardinality(authorized_project_ids) AS n FROM database_backup_schedules \
+             WHERE id = 9701"
+                .to_string(),
+        ))
+        .await?
+        .expect("the schedule exists");
+    assert_eq!(
+        row.try_get::<i32>("", "n")?,
+        0,
+        "a schedule authorizes no other project by default"
+    );
 
     db.execute_unprepared("DELETE FROM database_backup_schedules WHERE id = 9701")
         .await?;

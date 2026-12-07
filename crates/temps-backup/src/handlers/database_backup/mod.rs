@@ -402,6 +402,9 @@ impl From<DatabaseBackupError> for Problem {
             DatabaseBackupError::BackupActive { .. } => {
                 (StatusCode::CONFLICT, "Backup Still Running")
             }
+            DatabaseBackupError::BackupInUse { .. } => {
+                (StatusCode::CONFLICT, "Backup Being Restored")
+            }
             DatabaseBackupError::Validation { .. } => (StatusCode::BAD_REQUEST, "Invalid Request"),
             DatabaseBackupError::DockerUnavailable { .. } => {
                 (StatusCode::SERVICE_UNAVAILABLE, "Docker Unavailable")
@@ -490,6 +493,30 @@ async fn require_on_sharing_projects(
         &format!(
             "database '{}' on service {}",
             target.database, target.service_id
+        ),
+        operation,
+    )
+    .await
+}
+
+/// The caller holds `backups:write` in every other project whose link now
+/// resolves to the database `backup` was taken from: its contents are theirs
+/// too.
+async fn require_on_backup_sharers(
+    state: &DatabaseBackupAppState,
+    auth: &temps_auth::AuthContext,
+    backup: &database_backups::Model,
+    operation: &str,
+) -> Result<(), Problem> {
+    let sharing = state.service.projects_sharing_backup(backup).await?;
+    require_permission_on_projects(
+        state.project_access_checker.as_deref(),
+        auth,
+        &sharing,
+        Permission::BackupsWrite,
+        &format!(
+            "dump {} of database '{}' on service {}",
+            backup.id, backup.database_name, backup.service_id
         ),
         operation,
     )
@@ -744,6 +771,7 @@ pub async fn download_database_backup(
         &state.project_access_checker
     );
     let backup = state.service.get_backup(project_id, backup_id).await?;
+    require_on_backup_sharers(&state, &auth, &backup, "download").await?;
     let download = state.service.open_download(project_id, backup_id).await?;
 
     let mut event = audit(
@@ -835,6 +863,8 @@ pub async fn restore_database_backup(
             &state.project_access_checker
         );
     }
+    let backup = state.service.get_backup(project_id, backup_id).await?;
+    require_on_backup_sharers(&state, &auth, &backup, "restore").await?;
     let restore = state
         .service
         .start_restore(

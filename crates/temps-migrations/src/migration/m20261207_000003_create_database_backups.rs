@@ -11,6 +11,9 @@
 //!
 //! - `database_backup_schedules`: how often a project's database is dumped
 //!   and how long each dump is kept. One per project, service and database.
+//!   `authorized_project_ids` are the other projects sharing the database
+//!   whose permission was checked when the schedule was made; a run is
+//!   refused once the database is shared with any project outside them.
 //! - `database_backups`: one dump each, stored in the instance's backup
 //!   storage (`s3_sources`). At most one is pending or running per database
 //!   (partial unique index), so two runs never dump the same database at once.
@@ -40,6 +43,7 @@ impl MigrationTrait for Migration {
                 cron_expression varchar(255) NOT NULL,
                 retention_days integer NOT NULL CHECK (retention_days > 0),
                 enabled boolean NOT NULL DEFAULT true,
+                authorized_project_ids integer[] NOT NULL DEFAULT ARRAY[]::integer[],
                 next_run_at timestamptz,
                 last_run_at timestamptz,
                 created_by integer,

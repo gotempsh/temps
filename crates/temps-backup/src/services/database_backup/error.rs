@@ -94,6 +94,12 @@ pub enum DatabaseBackupError {
     #[error("Database backup {backup_id} is {status} and cannot be deleted until it ends")]
     BackupActive { backup_id: i32, status: String },
 
+    #[error(
+        "Database backup {backup_id} is the source of restore {restore_id}, which has not \
+         finished; it cannot be deleted until that restore ends"
+    )]
+    BackupInUse { backup_id: i32, restore_id: i32 },
+
     #[error("Invalid {field}: {message}")]
     Validation {
         field: &'static str,
