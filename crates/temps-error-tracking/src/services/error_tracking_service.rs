@@ -622,12 +622,60 @@ impl ErrorTrackingService {
     }
 
     /// Get error group by ID (delegates to CRUD service)
+    ///
+    /// A group whose crashes were obfuscated is renamed here once the
+    /// ProGuard mapping they name has been uploaded: its newest event says
+    /// what the type really is.
     pub async fn get_error_group(
         &self,
         group_id: i32,
         project_id: i32,
     ) -> Result<ErrorGroupDomain, ErrorTrackingError> {
-        self.crud.get_error_group(group_id, project_id).await
+        let group = self.crud.get_error_group(group_id, project_id).await?;
+        let Some(sm_service) = self.source_map_service.get() else {
+            return Ok(group);
+        };
+        let Some((stored_type, data)) = self
+            .crud
+            .latest_event_type_and_data(group_id, project_id)
+            .await?
+        else {
+            return Ok(group);
+        };
+        if stored_type != group.error_type {
+            return Ok(group);
+        }
+        let Some(revealed) = sm_service.proguard_exception_type(project_id, &data).await else {
+            return Ok(group);
+        };
+        if self
+            .crud
+            .adopt_deobfuscated_type(project_id, group_id, &stored_type, &revealed)
+            .await?
+        {
+            return self.crud.get_error_group(group_id, project_id).await;
+        }
+        Ok(group)
+    }
+
+    /// After a read deobfuscated an event's exception type, rename its group
+    /// the same way (see [`ErrorCRUDService::adopt_deobfuscated_type`]). A
+    /// failure is logged: the event is still returned.
+    async fn adopt_event_type(&self, project_id: i32, group_id: i32, from: &str, to: &str) {
+        if from == to {
+            return;
+        }
+        if let Err(error) = self
+            .crud
+            .adopt_deobfuscated_type(project_id, group_id, from, to)
+            .await
+        {
+            tracing::warn!(
+                project_id,
+                group_id,
+                "Could not rename error group after deobfuscating its event: {error}"
+            );
+        }
     }
 
     /// Update error group status (delegates to CRUD service).
@@ -730,9 +778,12 @@ impl ErrorTrackingService {
             .list_error_events_filtered(group_id, project_id, page, page_size, filter)
             .await?;
         if let Some(sm_service) = self.source_map_service.get() {
+            let mut renamed = false;
             for event in &mut events {
                 if let Some(data) = &mut event.data {
+                    let stored_type = data.get("exception_type").cloned();
                     sm_service.symbolicate_stored_event(project_id, data).await;
+                    let deobfuscated = data.get("exception_type") != stored_type.as_ref();
                     if let Some(frames) = data.get("stack_trace") {
                         event.stack_trace = Some(frames.clone());
                     }
@@ -740,6 +791,13 @@ impl ErrorTrackingService {
                         .get("exception_type")
                         .and_then(serde_json::Value::as_str)
                     {
+                        // Every event of the page is the group's: rename it
+                        // once, from the first that reveals a new type.
+                        if deobfuscated && !renamed && ty != event.exception_type {
+                            renamed = true;
+                            self.adopt_event_type(project_id, group_id, &event.exception_type, ty)
+                                .await;
+                        }
                         event.exception_type = ty.to_string();
                     }
                 }
@@ -821,7 +879,9 @@ impl ErrorTrackingService {
         // On-the-fly symbolication: resolve stack frames using stored source maps
         if let Some(sm_service) = self.source_map_service.get() {
             if let Some(data) = &mut event.data {
+                let stored_type = data.get("exception_type").cloned();
                 sm_service.symbolicate_stored_event(project_id, data).await;
+                let deobfuscated = data.get("exception_type") != stored_type.as_ref();
                 if let Some(frames) = data.get("stack_trace") {
                     event.stack_trace = Some(frames.clone());
                 }
@@ -829,6 +889,10 @@ impl ErrorTrackingService {
                     .get("exception_type")
                     .and_then(serde_json::Value::as_str)
                 {
+                    if deobfuscated {
+                        self.adopt_event_type(project_id, group_id, &event.exception_type, ty)
+                            .await;
+                    }
                     event.exception_type = ty.to_string();
                 }
             }

@@ -515,6 +515,27 @@ impl SourceMapService {
         Ok(())
     }
 
+    /// The exception type a stored crash has once the ProGuard mappings
+    /// uploaded since it arrived are applied, or `None` when they change
+    /// nothing. Leaves `data` as it is.
+    pub async fn proguard_exception_type(
+        &self,
+        project_id: i32,
+        data: &serde_json::Value,
+    ) -> Option<String> {
+        let mut event = data.get("sentry")?.clone();
+        if !self.refresh_stored_proguard(project_id, &mut event).await {
+            return None;
+        }
+        event
+            .pointer("/exception/values")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|exceptions| exceptions.last())
+            .and_then(|exception| exception.get("type"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    }
+
     /// Symbolicate stack traces in a raw stored event (JSONB `data` column) on the fly.
     ///
     /// This is used at read time to symbolicate events that were stored before

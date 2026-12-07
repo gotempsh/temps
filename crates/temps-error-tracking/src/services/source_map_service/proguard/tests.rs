@@ -463,6 +463,90 @@ mod database {
         }
     }
 
+    /// The group of a crash stored before its mapping keeps the obfuscated
+    /// title until the mapping arrives; then reading the group (or one of
+    /// its events) renames it once to what the mapping says.
+    #[tokio::test]
+    async fn a_groups_obfuscated_title_is_replaced_once_its_mapping_arrives() {
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Skipping ProGuard group title test: {error}");
+                return;
+            }
+            Err(error) => panic!("ProGuard group title test setup failed: {error}"),
+        };
+        let db = test_db.connection_arc();
+        let project = project(db.as_ref()).await;
+        let maps = Arc::new(SourceMapService::new(db.clone()));
+        let tracking = ErrorTrackingService::new(db.clone());
+        tracking.set_source_map_service(maps.clone());
+        let raw = obfuscated_event();
+        let stack = raw["exception"]["values"][0]["stacktrace"].clone();
+        let crash = CreateErrorEventData {
+            project_id: project,
+            source: Some("sentry".into()),
+            raw_sentry_event: Some(raw),
+            exception_type: Some("c".into()),
+            exception_value: Some("Card declined".into()),
+            stack_trace: Some(stack.clone()),
+            exceptions: vec![ExceptionData {
+                exception_type: "c".into(),
+                exception_value: Some("Card declined".into()),
+                stack_trace: Some(stack),
+                mechanism: None,
+                module: Some("a".into()),
+                thread_id: None,
+            }],
+            ..Default::default()
+        };
+        let group = tracking.process_error_event(crash).await.expect("ingest");
+
+        let before = tracking
+            .get_error_group(group, project)
+            .await
+            .expect("group");
+        assert_eq!(before.title, "c: Card declined");
+        assert_eq!(before.error_type, "c");
+
+        maps.store_proguard_mapping(
+            project,
+            Some(parse_uuid(BUILD_UUID).expect("uuid")),
+            "mapping.txt",
+            MAPPING.as_bytes().to_vec(),
+        )
+        .await
+        .expect("store")
+        .expect("a mapping");
+
+        let after = tracking
+            .get_error_group(group, project)
+            .await
+            .expect("group");
+        assert_eq!(after.title, "PaymentFailed: Card declined");
+        assert_eq!(after.error_type, "PaymentFailed");
+        let listed = tracking
+            .crud
+            .get_error_group(group, project)
+            .await
+            .expect("stored");
+        assert_eq!(listed.title, "PaymentFailed: Card declined", "it is stored");
+
+        // Reading again changes nothing, and a group renamed since (to
+        // anything but the obfuscated type) is never renamed back.
+        assert!(!tracking
+            .crud
+            .adopt_deobfuscated_type(project, group, "c", "Other")
+            .await
+            .expect("no-op"));
+        let again = tracking
+            .get_error_group(group, project)
+            .await
+            .expect("group");
+        assert_eq!(again.title, "PaymentFailed: Card declined");
+    }
+
     /// The frames of an event naming two mappings, with only the app's
     /// uploaded, by module and note.
     fn frames_of(

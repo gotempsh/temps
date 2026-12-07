@@ -4,7 +4,8 @@
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, EntityTrait,
-    FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, Statement, TransactionTrait,
+    FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Statement,
+    TransactionTrait,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -900,6 +901,65 @@ impl ErrorCRUDService {
             .ok_or(ErrorTrackingError::EventNotFound)?;
 
         Ok(Self::to_domain(event))
+    }
+
+    /// The stored exception type and data of the group's newest event, for
+    /// checking whether a ProGuard mapping uploaded since changes the type.
+    pub async fn latest_event_type_and_data(
+        &self,
+        group_id: i32,
+        project_id: i32,
+    ) -> Result<Option<(String, serde_json::Value)>, ErrorTrackingError> {
+        let latest: Option<(String, Option<serde_json::Value>)> = error_events::Entity::find()
+            .select_only()
+            .column(error_events::Column::ExceptionType)
+            .column(error_events::Column::Data)
+            .filter(error_events::Column::ErrorGroupId.eq(group_id))
+            .filter(error_events::Column::ProjectId.eq(project_id))
+            .order_by_desc(error_events::Column::Timestamp)
+            .into_tuple()
+            .one(self.db.as_ref())
+            .await?;
+        Ok(latest.and_then(|(exception_type, data)| data.map(|data| (exception_type, data))))
+    }
+
+    /// Give the group the exception type `to` that a ProGuard mapping
+    /// uploaded after its crashes revealed for `from`, and the title that
+    /// goes with it (`Type: message`). Only a group still named `from` is
+    /// changed, so it happens once and never undoes a newer name. True when
+    /// the group changed.
+    pub async fn adopt_deobfuscated_type(
+        &self,
+        project_id: i32,
+        group_id: i32,
+        from: &str,
+        to: &str,
+    ) -> Result<bool, ErrorTrackingError> {
+        if from == to || to.trim().is_empty() {
+            return Ok(false);
+        }
+        let changed = self
+            .db
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE error_groups SET error_type = $4, updated_at = NOW(), \
+                   title = CASE WHEN left(title, char_length($3)) = $3 \
+                     THEN $4 || substr(title, char_length($3) + 1) ELSE title END \
+                 WHERE id = $1 AND project_id = $2 AND error_type = $3",
+                [group_id.into(), project_id.into(), from.into(), to.into()],
+            ))
+            .await?
+            .rows_affected();
+        if changed > 0 {
+            tracing::info!(
+                project_id,
+                group_id,
+                from,
+                to,
+                "Error group renamed after its ProGuard mapping was uploaded"
+            );
+        }
+        Ok(changed > 0)
     }
 
     /// The newest event of `project_id` stored in the last
