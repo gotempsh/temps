@@ -80,3 +80,11 @@ export function baselineWeeksLabel(weeks: number): string {
   if (weeks <= 0) return 'No earlier week yet'
   return weeks === 1 ? '1 earlier week' : `${weeks} earlier weeks`
 }
+
+/**
+ * What went wrong reading a metric, when the server reports a failure
+ * (`failed: …`) rather than something to set up; `null` otherwise.
+ */
+export function failureDetail(reason: string): string | null {
+  return reason.startsWith('failed:') ? reason.slice(7).trim() : null
+}

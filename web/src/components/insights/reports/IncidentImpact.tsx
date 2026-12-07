@@ -29,6 +29,7 @@ import {
   INCIDENT_METRIC_LABEL,
   baselineWeeksLabel,
   durationLabel,
+  failureDetail,
   fmtIncidentValue,
   incidentParams,
   shortfallLine,
@@ -139,26 +140,41 @@ export function IncidentImpactView({
         <div className="space-y-4">
           <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
             {data.metrics.map((metric) => (
-              <MetricCard key={metric.metric} metric={metric} />
+              <MetricCard
+                key={`${metric.metric}:${metric.currency ?? ''}`}
+                metric={metric}
+              />
             ))}
           </div>
-          {data.unavailable.map((u) => (
-            <InsightUnavailable
-              key={u.metric}
-              size="compact"
-              feature={
-                u.metric === 'revenue' ? 'revenue_impact' : 'conversion_impact'
-              }
-              projectSlug={project.slug}
-              title={`${INCIDENT_METRIC_LABEL[u.metric]} during the incident`}
-              reason={u.reason}
-              example={
-                u.metric === 'revenue'
-                  ? 'Revenue during the outage: $1,240, usually $3,100, ≈ $1,860 less than usual.'
-                  : 'Conversions during the outage: 14, usually 41, ≈ 27 fewer than usual.'
-              }
-            />
-          ))}
+          {data.unavailable.map((u) =>
+            failureDetail(u.reason) !== null ? (
+              <Callout
+                key={u.metric}
+                tone="warning"
+                title={`${INCIDENT_METRIC_LABEL[u.metric]} could not be measured`}
+              >
+                {failureDetail(u.reason)}
+              </Callout>
+            ) : (
+              <InsightUnavailable
+                key={u.metric}
+                size="compact"
+                feature={
+                  u.metric === 'revenue'
+                    ? 'revenue_impact'
+                    : 'conversion_impact'
+                }
+                projectSlug={project.slug}
+                title={`${INCIDENT_METRIC_LABEL[u.metric]} during the incident`}
+                reason={u.reason}
+                example={
+                  u.metric === 'revenue'
+                    ? 'Revenue during the outage: $1,240, usually $3,100, ≈ $1,860 less than usual.'
+                    : 'Conversions during the outage: 14, usually 41, ≈ 27 fewer than usual.'
+                }
+              />
+            )
+          )}
         </div>
       }
     />

@@ -210,3 +210,22 @@ test('the baseline fact counts earlier weeks in words', () => {
   expect(baselineWeeksLabel(1)).toBe('1 earlier week')
   expect(baselineWeeksLabel(4)).toBe('4 earlier weeks')
 })
+
+test('a metric that failed to read shows the failure, not setup', () => {
+  const c = client()
+  c.setQueryData(
+    key,
+    response({
+      unavailable: [
+        {
+          metric: 'conversions',
+          reason: 'failed: Database error in project 4 while counting goals',
+        },
+      ],
+    })
+  )
+  const html = render(c)
+  expect(html).toContain('Conversions could not be measured')
+  expect(html).toContain('Database error in project 4 while counting goals')
+  expect(html).not.toContain('failed:')
+})
