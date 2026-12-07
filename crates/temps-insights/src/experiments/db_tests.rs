@@ -1249,6 +1249,79 @@ async fn a_stop_whose_rate_restore_fails_stays_pending_and_is_retried() {
     assert_eq!(flag.flag.exposure_sample_rate, 0.1, "rate restored");
 }
 
+/// Retrying a stop by hand resumes what the stop set out to do: a planned
+/// completion that kept the flag's rules is not turned into an early stop
+/// that replaces them because the retry asked to serve the control.
+#[tokio::test]
+async fn a_retried_stop_keeps_the_outcome_and_rules_the_first_attempt_chose() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db: Arc<DatabaseConnection> = test_db.connection_arc();
+    let real = Arc::new(FlagService::new(db.clone()));
+    let failing = Arc::new(FailingFlags {
+        inner: real.clone(),
+        fail: std::sync::atomic::AtomicBool::new(false),
+        fail_get: std::sync::atomic::AtomicBool::new(false),
+        fail_update: std::sync::atomic::AtomicBool::new(false),
+    });
+    let (project_id, experiment_id, service, split) =
+        running_experiment(&db, "stop-retry-intent", failing.clone()).await;
+    failing
+        .fail_update
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    service
+        .end(
+            project_id,
+            experiment_id,
+            StopIntent {
+                outcome: ExperimentStatus::Completed,
+                reason: Some("Planned end".into()),
+                serve_control: false,
+                by: Some(EndedBy::PlannedEnd),
+            },
+            Utc::now(),
+        )
+        .await
+        .expect_err("the rate could not be restored");
+    let pending = service.get(project_id, experiment_id).await.unwrap();
+    assert_eq!(pending.status, ExperimentStatus::Stopping);
+    assert!(!pending.stop_serve_control);
+
+    failing
+        .fail_update
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    // What the console's Retry stop sends.
+    let stopped = service
+        .end(
+            project_id,
+            experiment_id,
+            StopIntent {
+                outcome: ExperimentStatus::Stopped,
+                reason: Some("Planned end".into()),
+                serve_control: true,
+                by: Some(EndedBy::User(1)),
+            },
+            Utc::now(),
+        )
+        .await
+        .expect("retry");
+    assert_eq!(stopped.status, ExperimentStatus::Completed);
+    assert!(!stopped.stop_serve_control);
+    assert_eq!(
+        (stopped.stop_source, stopped.stopped_by),
+        (Some(ExperimentStopSource::PlannedEnd), None)
+    );
+    assert!(stopped.replaced_rules.unwrap_or_default().is_empty());
+    let flag = real.get(project_id, "checkout-button").await.unwrap();
+    assert_eq!(
+        parse_rules(&flag.environments[0]),
+        Some(split),
+        "the live rules are untouched"
+    );
+}
+
 /// The flag service, but raising the exposure rate first tries to stop the
 /// experiment, as a stop arriving from another request mid-start would.
 struct StopDuringRaise {

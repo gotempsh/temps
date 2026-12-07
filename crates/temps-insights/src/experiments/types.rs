@@ -180,6 +180,9 @@ pub struct ExperimentResponse {
     pub ends_at: Option<DateTime<Utc>>,
     pub stopped_at: Option<DateTime<Utc>>,
     pub stop_reason: Option<String>,
+    /// Whether the stop serves the control in every environment. A stop
+    /// that failed part way resumes with this choice.
+    pub stop_serve_control: bool,
     /// What ended it, once it is stopping, stopped or completed.
     pub stop_source: Option<ExperimentStopSource>,
     /// The user who stopped it, when `stop_source` is `user`.

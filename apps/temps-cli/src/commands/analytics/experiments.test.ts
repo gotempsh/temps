@@ -38,6 +38,7 @@ describe('describe', () => {
         ends_at: '2026-12-15T00:00:00Z',
         stopped_at: null,
         stop_reason: null,
+        stop_serve_control: false,
         replaced_rules: [],
         created_at: '2026-12-01T00:00:00Z',
         updated_at: '2026-12-01T00:00:00Z',

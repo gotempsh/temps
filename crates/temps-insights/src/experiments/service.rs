@@ -255,6 +255,7 @@ pub fn to_response(model: experiments::Model, flag_key: String) -> ExperimentRes
         ends_at: model.ends_at,
         stopped_at: model.stopped_at,
         stop_reason: model.stop_reason,
+        stop_serve_control: model.stop_serve_control,
         stop_source: model
             .stop_source
             .as_deref()
@@ -1045,9 +1046,26 @@ impl ExperimentService {
                 ));
             }
         }
-        // A stop that was asked to serve the control keeps doing so when
-        // resumed, whoever resumes it.
-        let serve_control = serve_control || model.stop_serve_control;
+        // Stopping it again after a stop failed part way resumes what that
+        // stop set out to do, whoever resumes it: the outcome, the reason,
+        // whether the control is served and what ended it stay as the first
+        // attempt recorded them, so a retry never changes live flag rules
+        // the first attempt chose to keep.
+        let resuming = model.status == ExperimentStatus::Stopping.as_str();
+        let (outcome, reason, serve_control, by) = if resuming {
+            (
+                model
+                    .stop_outcome
+                    .as_deref()
+                    .and_then(ExperimentStatus::parse)
+                    .unwrap_or(outcome),
+                model.stop_reason.clone().or(reason),
+                model.stop_serve_control,
+                None,
+            )
+        } else {
+            (outcome, reason, serve_control, by)
+        };
         let intent = StopIntent {
             outcome,
             reason: reason.clone(),

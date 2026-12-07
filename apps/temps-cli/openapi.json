@@ -36991,6 +36991,10 @@
               "null"
             ]
           },
+          "stop_serve_control": {
+            "description": "Whether the stop serves the control in every environment. A stop\nthat failed part way resumes with this choice.",
+            "type": "boolean"
+          },
           "stop_source": {
             "oneOf": [
               {
@@ -37040,6 +37044,7 @@
           "secondary_goal_ids",
           "exposure_sample_rate",
           "planned_days",
+          "stop_serve_control",
           "created_at",
           "updated_at",
           "results_path"
@@ -62764,6 +62769,14 @@
           "replays_deleted": {
             "format": "int32",
             "type": "integer"
+          },
+          "replica_sweep_after": {
+            "description": "When the final ClickHouse sweep runs: the proxy can write request\nlogs under a deleted visitor's id for up to an hour after the\npurge, so the job purges the same ids once more then. `null` when\nit ran, or when there is no ClickHouse replica to sweep.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "replica_visitors_pending": {
             "description": "Visitors already deleted from PostgreSQL whose ClickHouse replica\ncopies are still to be purged. A completed job always has 0.",

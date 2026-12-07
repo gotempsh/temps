@@ -33,7 +33,8 @@ type Values = z.infer<typeof schema>
 
 /**
  * Stop a running experiment, with a reason, optionally serving control
- * everywhere. Also retries a stop that did not finish.
+ * everywhere. Also retries a stop that did not finish: the server resumes
+ * what that stop recorded, so the retry shows its reason and choice locked.
  */
 export function StopExperimentDialog({
   open,
@@ -45,9 +46,13 @@ export function StopExperimentDialog({
   experiment: ExperimentResponse
 }) {
   const invalidate = useInvalidateExperiment(experiment.project_id)
+  const retrying = experiment.status === 'stopping'
   const form = useForm<Values>({
     resolver: zodResolver(schema),
-    values: { reason: experiment.stop_reason ?? '', serveControl: true },
+    values: {
+      reason: experiment.stop_reason ?? '',
+      serveControl: retrying ? experiment.stop_serve_control : true,
+    },
   })
   const stop = useMutation({
     ...stopExperimentMutation(),
@@ -69,9 +74,13 @@ export function StopExperimentDialog({
       <DialogContent>
         <form onSubmit={submit} className="space-y-4">
           <DialogHeader>
-            <DialogTitle>Stop {experiment.name}?</DialogTitle>
+            <DialogTitle>
+              {retrying ? 'Finish stopping' : 'Stop'} {experiment.name}?
+            </DialogTitle>
             <DialogDescription>
-              Exposure recording returns to what it was before the experiment.
+              {retrying
+                ? 'The stop resumes as it was started.'
+                : 'Exposure recording returns to what it was before the experiment.'}
             </DialogDescription>
           </DialogHeader>
           <Field label="Reason" error={form.formState.errors.reason?.message}>
@@ -79,6 +88,7 @@ export function StopExperimentDialog({
               <Textarea
                 rows={3}
                 placeholder="new-layout wins on Signup"
+                readOnly={retrying && !!experiment.stop_reason}
                 {...props}
                 {...form.register('reason')}
               />
@@ -95,6 +105,7 @@ export function StopExperimentDialog({
                 {(props) => (
                   <Switch
                     {...props}
+                    disabled={retrying}
                     checked={field.value}
                     onCheckedChange={field.onChange}
                   />
@@ -115,7 +126,11 @@ export function StopExperimentDialog({
               variant="destructive"
               disabled={stop.isPending}
             >
-              {stop.isPending ? 'Stopping…' : 'Stop experiment'}
+              {stop.isPending
+                ? 'Stopping…'
+                : retrying
+                  ? 'Retry stop'
+                  : 'Stop experiment'}
             </Button>
           </DialogFooter>
         </form>

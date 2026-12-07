@@ -24,6 +24,7 @@ export function experiment(
     previous_exposure_sample_rate: 0.1,
     planned_days: 14,
     status: 'running',
+    stop_serve_control: false,
     started_at: '2026-12-01T10:00:00Z',
     ends_at: '2026-12-15T10:00:00Z',
     results_path: '/projects/4/experiments/7/results',

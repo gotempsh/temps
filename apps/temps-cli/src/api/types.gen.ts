@@ -17532,6 +17532,11 @@ export type ExperimentResponse = {
     started_at?: string | null;
     status: ExperimentStatus;
     stop_reason?: string | null;
+    /**
+     * Whether the stop serves the control in every environment. A stop
+     * that failed part way resumes with this choice.
+     */
+    stop_serve_control: boolean;
     stop_source?: ExperimentStopSource | null;
     stopped_at?: string | null;
     /**
@@ -29369,6 +29374,13 @@ export type PersonDeletionResponse = {
     performance_metrics_deleted: number;
     project_id: number;
     replays_deleted: number;
+    /**
+     * When the final ClickHouse sweep runs: the proxy can write request
+     * logs under a deleted visitor's id for up to an hour after the
+     * purge, so the job purges the same ids once more then. `null` when
+     * it ran, or when there is no ClickHouse replica to sweep.
+     */
+    replica_sweep_after?: string | null;
     /**
      * Visitors already deleted from PostgreSQL whose ClickHouse replica
      * copies are still to be purged. A completed job always has 0.
