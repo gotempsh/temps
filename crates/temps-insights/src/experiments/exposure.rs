@@ -8,11 +8,12 @@
 //! `ArcSwap` (no lock), ignores an exposure no running experiment wants
 //! without allocating, and otherwise `try_send`s one row into a channel of
 //! [`CHANNEL_CAPACITY`] entries (about 1 MB at most). A full channel drops
-//! the exposure and counts it in [`ExposureRecorder::dropped`], as does a
-//! batch the writer fails to insert, and an exposure a running experiment
-//! wanted that was stored without a visitor (it cannot be attributed to
-//! anyone); that count is reported in every
-//! experiment's results, so low exposure counts are visible. One writer
+//! the exposure and counts it against its experiment
+//! ([`ExposureRecorder::dropped_for`]), as does a batch the writer fails to
+//! insert, and an exposure a running experiment wanted that was stored
+//! without a visitor (it cannot be attributed to anyone); that count is
+//! reported in the experiment's results, so low exposure counts are
+//! visible. One writer
 //! drains the channel in batches of at most
 //! [`BATCH_SIZE`] or every [`BATCH_MAX_AGE`], inserting first exposures per
 //! visitor with `ON CONFLICT DO NOTHING`: a visitor keeps the variant they
@@ -65,16 +66,62 @@ pub struct ExposureRecorder {
 /// Exposures lost since the process started: dropped on a full queue,
 /// stored without a visitor, or in a batch the writer could not insert.
 /// Shared by the recorder, which reports it, and the writer.
-#[derive(Debug, Clone, Default)]
-pub struct ExposureLoss(Arc<AtomicU64>);
+///
+/// Counted in total and per experiment. The per-experiment counters sit in
+/// a map that is replaced, not locked, when the running set changes; a
+/// counter carries over, and the map keeps one entry for every experiment
+/// that ran since the process started (a handful of integers).
+#[derive(Debug, Clone)]
+pub struct ExposureLoss {
+    total: Arc<AtomicU64>,
+    by_experiment: Arc<ArcSwap<HashMap<i32, Arc<AtomicU64>>>>,
+}
+
+impl Default for ExposureLoss {
+    fn default() -> Self {
+        Self {
+            total: Arc::default(),
+            by_experiment: Arc::new(ArcSwap::from_pointee(HashMap::new())),
+        }
+    }
+}
 
 impl ExposureLoss {
-    fn add(&self, n: u64) -> u64 {
-        self.0.fetch_add(n, Ordering::Relaxed) + n
+    /// Count `n` lost exposures of `experiment_id`; returns the new total.
+    fn add(&self, experiment_id: i32, n: u64) -> u64 {
+        if let Some(counter) = self.by_experiment.load().get(&experiment_id) {
+            counter.fetch_add(n, Ordering::Relaxed);
+        }
+        self.total.fetch_add(n, Ordering::Relaxed) + n
     }
 
+    /// Every experiment's lost exposures.
     pub fn get(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
+        self.total.load(Ordering::Relaxed)
+    }
+
+    /// One experiment's lost exposures.
+    pub fn of(&self, experiment_id: i32) -> u64 {
+        self.by_experiment
+            .load()
+            .get(&experiment_id)
+            .map_or(0, |counter| counter.load(Ordering::Relaxed))
+    }
+
+    /// Give each of `experiments` a counter, keeping the ones it has.
+    fn track(&self, experiments: impl Iterator<Item = i32>) {
+        let current = self.by_experiment.load();
+        let mut missing = experiments
+            .filter(|id| !current.contains_key(id))
+            .peekable();
+        if missing.peek().is_none() {
+            return;
+        }
+        let mut next = HashMap::clone(&current);
+        for id in missing {
+            next.insert(id, Arc::default());
+        }
+        self.by_experiment.store(Arc::new(next));
     }
 }
 
@@ -113,12 +160,22 @@ impl ExposureRecorder {
         self.dropped.get()
     }
 
+    /// The exposures of one experiment this process lost.
+    pub fn dropped_for(&self, experiment_id: i32) -> u64 {
+        self.dropped.of(experiment_id)
+    }
+
     /// The loss counter for the writer to add failed batches to.
     pub fn loss(&self) -> ExposureLoss {
         self.dropped.clone()
     }
 
     pub fn replace(&self, index: RunningIndex) {
+        self.dropped.track(
+            index
+                .values()
+                .flat_map(|flags| flags.values().map(|e| e.experiment_id)),
+        );
         self.running.store(Arc::new(index));
     }
 
@@ -168,7 +225,7 @@ impl FlagExposureSink for ExposureRecorder {
         }
         let Some(visitor_id) = exposure.visitor_id else {
             // Wanted by a running experiment but attributable to nobody.
-            let dropped = self.dropped.add(1);
+            let dropped = self.dropped.add(experiment.experiment_id, 1);
             if dropped % 1_000 == 1 {
                 warn!(
                     dropped,
@@ -189,7 +246,7 @@ impl FlagExposureSink for ExposureRecorder {
                 self.accepted.fetch_add(1, Ordering::Relaxed);
             }
             Err(_) => {
-                let dropped = self.dropped.add(1);
+                let dropped = self.dropped.add(experiment.experiment_id, 1);
                 // One line per thousand drops, not one per drop.
                 if dropped % 1_000 == 1 {
                     warn!(
@@ -267,7 +324,15 @@ pub async fn run_writer(
                 inserted, "Wrote experiment exposures"
             ),
             Err(e) => {
-                let lost = loss.add(batch.len() as u64);
+                let mut per_experiment: HashMap<i32, u64> = HashMap::new();
+                for row in &batch {
+                    *per_experiment.entry(row.experiment_id).or_default() += 1;
+                }
+                let lost = per_experiment
+                    .into_iter()
+                    .map(|(experiment_id, n)| loss.add(experiment_id, n))
+                    .max()
+                    .unwrap_or_else(|| loss.get());
                 error!(
                     rows = batch.len(),
                     lost_total = lost,
@@ -341,7 +406,41 @@ mod tests {
         // The writer stops once every sender is gone.
         drop(recorder);
         run_writer(Arc::new(db), receiver, loss.clone()).await;
-        assert_eq!(loss.get(), 3);
+        assert_eq!((loss.get(), loss.of(9)), (3, 3));
+    }
+
+    #[test]
+    fn a_loss_is_counted_against_its_own_experiment() {
+        let (recorder, _receiver) = ExposureRecorder::new();
+        let started_at = Utc::now() - chrono::Duration::hours(1);
+        let experiment = |experiment_id| RunningExperiment {
+            experiment_id,
+            variants: vec!["control".into(), "test".into()],
+            started_at,
+        };
+        recorder.replace(RunningIndex::from([(
+            1,
+            HashMap::from([
+                ("checkout".to_string(), experiment(9)),
+                ("pricing".to_string(), experiment(10)),
+            ]),
+        )]));
+        recorder.offer(FlagExposure {
+            visitor_id: None,
+            ..exposure(1, "checkout", "test")
+        });
+        assert_eq!(
+            (recorder.dropped_for(9), recorder.dropped_for(10)),
+            (1, 0),
+            "only the experiment that lost it"
+        );
+        // A refresh that ends experiment 10 keeps experiment 9's count.
+        recorder.replace(RunningIndex::from([(
+            1,
+            HashMap::from([("checkout".to_string(), experiment(9))]),
+        )]));
+        assert_eq!(recorder.dropped_for(9), 1);
+        assert_eq!(recorder.dropped(), 1);
     }
 
     #[test]

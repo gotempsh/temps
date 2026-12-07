@@ -3,7 +3,6 @@
 
 import { Badge } from '@/components/ui/badge'
 import {
-  Callout,
   DataTable,
   Status,
   fmtNumber,
@@ -232,13 +231,8 @@ export function ExperimentResults({
   const secondary = results.metrics.filter((m) => !m.primary)
   return (
     <div className="space-y-6">
+      {/* Lost exposures are one of the findings; not repeated here. */}
       <FindingsList findings={results.findings} />
-      {results.exposures_dropped > 0 ? (
-        <Callout tone="warning">
-          {fmtNumber(results.exposures_dropped)} exposures were not recorded, so
-          exposed counts are low.
-        </Callout>
-      ) : null}
       {primary.map((metric) => (
         <MetricTable key={`${metric.kind}:${metric.name}`} metric={metric} />
       ))}

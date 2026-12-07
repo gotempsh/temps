@@ -102,6 +102,9 @@ test('a breach and dropped exposures are called out', () => {
       experiment={experiment()}
       results={results({
         exposures_dropped: 12,
+        findings: [
+          '12 exposures of this experiment were lost on this server (recording queue full, a failed write, or an exposure without a visitor); counts are low',
+        ],
         safety: [
           {
             check: 'error_rate',
@@ -117,7 +120,8 @@ test('a breach and dropped exposures are called out', () => {
       })}
     />
   )
-  expect(html).toContain('12 exposures were not recorded')
+  // Said once, as a finding.
+  expect(html.split('12 exposures').length - 1).toBe(1)
   expect(html).toContain('Breached')
   expect(html).toContain('+2 pts')
   expect(html).toContain('Errors rose 4 points over control')

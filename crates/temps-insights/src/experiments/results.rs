@@ -311,7 +311,7 @@ pub fn findings(response: &ExperimentResultsResponse) -> Vec<String> {
     }
     if response.exposures_dropped > 0 {
         out.push(format!(
-            "{} exposures were lost on this server (recording queue full, a failed write, or an exposure without a visitor); counts are low",
+            "{} exposures of this experiment were lost on this server (recording queue full, a failed write, or an exposure without a visitor); counts are low",
             response.exposures_dropped
         ));
     }
@@ -630,7 +630,7 @@ impl ExperimentService {
             window_start: start,
             window_end: end,
             exposed_total: 0,
-            exposures_dropped: self.recorder.dropped(),
+            exposures_dropped: self.recorder.dropped_for(experiment_id),
             metrics: Vec::new(),
             safety: Vec::new(),
             unavailable: Vec::new(),

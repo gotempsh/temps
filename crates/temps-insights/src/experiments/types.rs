@@ -285,11 +285,10 @@ pub struct ExperimentResultsResponse {
     pub window_end: DateTime<Utc>,
     /// Visitors with a recorded exposure, all variants.
     pub exposed_total: i64,
-    /// Exposures this server lost because the recording queue was full, a
-    /// batch failed to insert, or the exposure was stored without a visitor
-    /// (so it could not be attributed), for every experiment since it
-    /// started.
-    /// Non-zero means exposure counts are low.
+    /// Exposures of this experiment that this server lost since it started,
+    /// because the recording queue was full, a batch failed to insert, or
+    /// the exposure was stored without a visitor (so it could not be
+    /// attributed). Non-zero means exposure counts are low.
     pub exposures_dropped: u64,
     pub metrics: Vec<MetricResult>,
     pub safety: Vec<SafetyCheck>,
