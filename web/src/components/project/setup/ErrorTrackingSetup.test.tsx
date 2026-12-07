@@ -125,6 +125,27 @@ test('Android setup reads the DSN from BuildConfig and links mapping upload', ()
   ).toBe('/projects/my-app/errors/source-maps#proguard-mappings')
 })
 
+test('the Android snippet defines the BuildConfig field it reads, as code', () => {
+  const view = renderSetup()
+  fireEvent.click(view.getByText('Android'))
+  fireEvent.click(view.getByRole('button', { name: 'Continue' }))
+
+  const lines = (view.container.textContent ?? '')
+    .split('\n')
+    .map((line) => line.trim())
+  // AGP 8 generates no BuildConfig class unless the build asks for one.
+  expect(lines).toContain('buildConfig = true')
+  // The field `BuildConfig.SENTRY_DSN` reads is declared, not commented out.
+  expect(
+    lines.some((line) =>
+      line.startsWith('buildConfigField("String", "SENTRY_DSN",')
+    )
+  ).toBe(true)
+  // The custom Application class needs its import and its manifest entry.
+  expect(lines).toContain('import android.app.Application')
+  expect(view.container.textContent).toContain('android:name=".MyApplication"')
+})
+
 test('platforms whose traces are readable as sent skip the upload step', () => {
   const view = renderSetup()
   fireEvent.click(view.getByText('Python'))

@@ -524,15 +524,28 @@ export default Sentry.wrap(App);`,
     category: 'mobile',
     packageName: 'io.sentry:sentry-android',
     installCommand:
-      '// app/build.gradle.kts\nimplementation("io.sentry:sentry-android:7.14.0")',
+      '// app/build.gradle.kts\ndependencies {\n    implementation("io.sentry:sentry-android:7.14.0")\n}',
     language: 'text',
     envVarName: 'SENTRY_DSN',
     dsnExpression: 'BuildConfig.SENTRY_DSN',
     icon: <MonoLetterIcon letter="An" />,
     buildSnippet: (dsnExpr) => `// app/build.gradle.kts: give the build the DSN
-// buildConfigField("String", "SENTRY_DSN", "\\"\${System.getenv("SENTRY_DSN")}\\"")
+android {
+    buildFeatures {
+        buildConfig = true
+    }
+    defaultConfig {
+        buildConfigField("String", "SENTRY_DSN", "\\"\${System.getenv("SENTRY_DSN") ?: ""}\\"")
+    }
+}
+
+// AndroidManifest.xml: run MyApplication, which starts the SDK itself
+// <application android:name=".MyApplication">
+//     <meta-data android:name="io.sentry.auto-init" android:value="false" />
+// </application>
 
 // MyApplication.kt
+import android.app.Application
 import io.sentry.android.core.SentryAndroid
 
 class MyApplication : Application() {
