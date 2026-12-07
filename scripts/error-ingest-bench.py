@@ -19,8 +19,15 @@ Example, against a local instance limited to 1 vCPU / 2 GB:
         --status-url http://localhost:8080/api/error-tracking/ingest-status \\
         --api-token "$TEMPS_TOKEN"
 
+Every DSN has a per-minute event limit (a new DSN allows 1,000 a minute),
+enforced with 429 over a sliding minute. A burst larger than the limit is
+refused in part unless it is paced: pass --rate-limit-per-minute with the
+DSN's limit to spread the burst over as many minutes as it needs, or raise
+the DSN's limit for the benchmark. 429s are reported apart, with the limit
+that caused them.
+
 Exit status is non-zero when any request failed for a reason other than a
-503 the SDK would retry, or timed out.
+503 the SDK would retry (429s included), or timed out.
 """
 
 from __future__ import annotations
@@ -91,6 +98,56 @@ def envelope(rng: random.Random, release: str) -> bytes:
     }
     lines = [json.dumps(header), json.dumps({"type": "event"}), json.dumps(event)]
     return ("\n".join(lines) + "\n").encode()
+
+
+DEFAULT_DSN_LIMIT_PER_MINUTE = 1000
+
+
+class Pacer:
+    """Spaces sends evenly so at most `per_minute` start in any minute.
+
+    The server counts a sliding minute, so the slots are kept a little wider
+    than 60 / per_minute: jitter in when a request reaches the server then
+    never puts one more than the limit in its window. Safe to share between
+    threads; each caller sleeps outside the lock.
+    """
+
+    MARGIN = 1.02
+
+    def __init__(self, per_minute: int, clock=time.monotonic, sleep=time.sleep) -> None:
+        if per_minute <= 0:
+            raise ValueError(f"--rate-limit-per-minute must be positive, not {per_minute}")
+        self.interval = 60.0 / per_minute * self.MARGIN
+        self.clock = clock
+        self.sleep = sleep
+        self.next_slot: float | None = None
+        self.lock = threading.Lock()
+
+    def wait(self) -> None:
+        with self.lock:
+            now = self.clock()
+            slot = now if self.next_slot is None else max(now, self.next_slot)
+            self.next_slot = slot + self.interval
+        if slot > now:
+            self.sleep(slot - now)
+
+
+def rate_limit_problem(statuses: dict[int, int], paced_per_minute: int | None) -> str | None:
+    """Say why requests were refused 429 and what to do, or None when none were."""
+    refused = statuses.get(429, 0)
+    if not refused:
+        return None
+    if paced_per_minute:
+        return (
+            f"{refused} request(s) were refused 429 although the burst was paced to "
+            f"{paced_per_minute} a minute: the DSN's per-minute limit is lower than that, or "
+            "another sender shares it. Pass the DSN's own limit to --rate-limit-per-minute."
+        )
+    return (
+        f"{refused} request(s) were refused 429 by the DSN's per-minute event limit (a new DSN "
+        f"allows {DEFAULT_DSN_LIMIT_PER_MINUTE:,} a minute). Pass --rate-limit-per-minute with "
+        "the DSN's limit to pace the burst, or raise the DSN's limit for the benchmark."
+    )
 
 
 class RssSampler(threading.Thread):
@@ -201,7 +258,16 @@ def main() -> int:
     parser.add_argument("--sample-interval", type=float, default=0.2)
     parser.add_argument("--status-url", help="ingest-status endpoint, to wait for the digester")
     parser.add_argument("--api-token", default=os.environ.get("TEMPS_TOKEN"))
+    parser.add_argument(
+        "--rate-limit-per-minute",
+        type=int,
+        help="the DSN's per-minute event limit; sends are paced to stay under it",
+    )
     args = parser.parse_args()
+    try:
+        pacer = Pacer(args.rate_limit_per_minute) if args.rate_limit_per_minute else None
+    except ValueError as error:
+        raise SystemExit(str(error)) from error
 
     url, key = parse_dsn(args.dsn)
     rng = random.Random(args.seed)
@@ -216,8 +282,14 @@ def main() -> int:
 
     started = time.perf_counter()
     results: list[tuple[int, float]] = []
+
+    def send(body: bytes) -> tuple[int, float]:
+        if pacer:
+            pacer.wait()
+        return post(url, key, body, args.timeout)
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as pool:
-        for result in pool.map(lambda body: post(url, key, body, args.timeout), bodies):
+        for result in pool.map(send, bodies):
             results.append(result)
     burst_seconds = time.perf_counter() - started
 
@@ -260,6 +332,7 @@ def main() -> int:
         "events": args.events,
         "payload_mib": round(payload_bytes / 1048576, 2),
         "concurrency": args.concurrency,
+        "paced_per_minute": args.rate_limit_per_minute,
         "burst_seconds": round(burst_seconds, 2),
         "events_per_second": round(args.events / burst_seconds, 1) if burst_seconds else None,
         "statuses": statuses,
@@ -271,6 +344,9 @@ def main() -> int:
         report["digested"] = {"stored": drain["stored"], "dead_lettered": drain["dead_lettered"]}
     if drain_problem:
         report["digest_problem"] = drain_problem
+    limit_problem = rate_limit_problem(statuses, args.rate_limit_per_minute)
+    if limit_problem:
+        report["rate_limit_problem"] = limit_problem
     if sampler and sampler.samples:
         report["rss_mib"] = {
             "start": round(sampler.samples[0] / 1024, 1),
@@ -278,6 +354,8 @@ def main() -> int:
             "end": round(sampler.samples[-1] / 1024, 1),
         }
     print(json.dumps(report, indent=2))
+    if limit_problem:
+        print(limit_problem, file=sys.stderr)
     failures = sum(count for status, count in statuses.items() if status not in (200, 503))
     return 1 if failures or drain_problem else 0
 

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 # SPDX-License-Identifier: MIT OR Apache-2.0
 
-"""Regression tests for error-ingest-bench.py's drain check. They feed status snapshots and never send a request."""
+"""Regression tests for error-ingest-bench.py: the drain check, pacing to a DSN's limit and how 429s are reported. They never send a request."""
 
 from __future__ import annotations
 
@@ -73,6 +73,40 @@ class DrainTest(unittest.TestCase):
         )
         self.assertTrue(progress["settled"])
         self.assertEqual(waited, 0.5)
+
+
+class PacingTest(unittest.TestCase):
+    def test_a_paced_burst_never_starts_more_than_the_limit_in_a_minute(self) -> None:
+        clock = FakeClock()
+        pacer = bench.Pacer(1000, clock=clock, sleep=clock.sleep)
+        starts = []
+        for _ in range(2500):
+            pacer.wait()
+            starts.append(clock.now)
+        for i, start in enumerate(starts):
+            in_window = sum(1 for other in starts[i:] if other < start + 60)
+            self.assertLessEqual(in_window, 1000, f"window starting at {start}")
+        # Spread over the minutes it needs, not much more.
+        self.assertLess(starts[-1], 2.6 * 60 * bench.Pacer.MARGIN)
+
+    def test_a_non_positive_limit_is_refused(self) -> None:
+        with self.assertRaises(ValueError):
+            bench.Pacer(0)
+
+
+class RateLimitReportTest(unittest.TestCase):
+    def test_no_429_is_no_problem(self) -> None:
+        self.assertIsNone(bench.rate_limit_problem({200: 10, 503: 2}, None))
+
+    def test_an_unpaced_429_names_the_default_limit_and_the_flag(self) -> None:
+        problem = bench.rate_limit_problem({200: 1000, 429: 500}, None)
+        self.assertIn("500 request(s) were refused 429", problem)
+        self.assertIn("1,000 a minute", problem)
+        self.assertIn("--rate-limit-per-minute", problem)
+
+    def test_a_paced_429_says_the_limit_is_lower_than_the_pace(self) -> None:
+        problem = bench.rate_limit_problem({429: 3}, 2000)
+        self.assertIn("paced to 2000 a minute", problem)
 
 
 if __name__ == "__main__":
