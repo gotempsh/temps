@@ -518,6 +518,32 @@ pub struct AlertRuleFire {
     pub group_status: String,
 }
 
+/// Days a rule's fires are kept, except a `new_issue` rule's: those say a
+/// group was already announced, so they are kept for good.
+pub const ALERT_FIRE_RETENTION_DAYS: i64 = 30;
+
+/// When a rule last fired and how often in the last day.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RuleFireSummary {
+    pub last_fired_at: Option<chrono::DateTime<Utc>>,
+    pub fires_24h: u64,
+}
+
+impl RuleFireSummary {
+    /// Days the rule's fires are kept; `None` for a `new_issue` rule, whose
+    /// fires are kept for good.
+    pub fn retention_days(trigger_type: &str) -> Option<i64> {
+        (trigger_type != AlertTriggerType::NewIssue.as_str()).then_some(ALERT_FIRE_RETENTION_DAYS)
+    }
+}
+
+#[derive(Debug, FromQueryResult)]
+struct RuleFireSummaryRow {
+    rule_id: i32,
+    last_fired_at: Option<chrono::DateTime<Utc>>,
+    fires_24h: i64,
+}
+
 /// A page of a rule's fires, newest first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlertRuleFirePage {
@@ -821,7 +847,7 @@ impl ErrorAlertService {
                 continue;
             }
             budget -= notify.len();
-            self.record_fires(rule.id, &notify.iter().map(|g| g.id).collect::<Vec<_>>())
+            self.record_fires(rule, &notify.iter().map(|g| g.id).collect::<Vec<_>>())
                 .await;
             for group in notify {
                 info!(
@@ -885,11 +911,13 @@ impl ErrorAlertService {
         }
     }
 
-    /// Record one fire per group in a single insert.
-    async fn record_fires(&self, rule_id: i32, group_ids: &[i32]) {
+    /// Record one fire per group in a single insert, and one `alert_fired`
+    /// entry per group in their activity in another.
+    async fn record_fires(&self, rule: &error_alert_rules::Model, group_ids: &[i32]) {
         if group_ids.is_empty() {
             return;
         }
+        let rule_id = rule.id;
         let now = Utc::now();
         let fires = group_ids
             .iter()
@@ -912,6 +940,35 @@ impl ErrorAlertService {
                 e
             );
         }
+        self.record_fired_activity(rule, group_ids).await;
+    }
+
+    /// The groups' activity says the rule fired. A failed write is logged
+    /// and never stops the alert.
+    async fn record_fired_activity(&self, rule: &error_alert_rules::Model, group_ids: &[i32]) {
+        let details = super::group_workflow::ActivityDetails {
+            rule_id: Some(rule.id),
+            rule_name: Some(rule.name.clone()),
+            ..Default::default()
+        };
+        if let Err(e) = super::group_workflow::activity::record_many(
+            self.db.as_ref(),
+            rule.project_id,
+            group_ids,
+            super::group_workflow::ActivityKind::AlertFired,
+            None,
+            &details,
+        )
+        .await
+        {
+            warn!(
+                "Failed to record the alert_fired activity of rule {} for {} groups in project {}: {}",
+                rule.id,
+                group_ids.len(),
+                rule.project_id,
+                e
+            );
+        }
     }
 
     // === CRUD operations for alert rules ===
@@ -930,6 +987,54 @@ impl ErrorAlertService {
             .all(self.db.as_ref())
             .await?;
         Ok(rules)
+    }
+
+    /// When each of the project's rules last fired and how often in the
+    /// last day, in one grouped query; a rule that never fired is absent.
+    /// With `rule_id`, only that rule.
+    pub async fn fire_summaries(
+        &self,
+        project_id: i32,
+        rule_id: Option<i32>,
+    ) -> Result<std::collections::HashMap<i32, RuleFireSummary>, ErrorTrackingError> {
+        let rows = RuleFireSummaryRow::find_by_statement(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            r#"SELECT f.rule_id,
+                      MAX(f.fired_at) AS last_fired_at,
+                      COUNT(*) FILTER (WHERE f.fired_at >= now() - interval '24 hours') AS fires_24h
+                 FROM error_alert_fires f
+                 JOIN error_alert_rules r ON r.id = f.rule_id
+                WHERE r.project_id = $1 AND ($2::int IS NULL OR r.id = $2)
+                GROUP BY f.rule_id"#,
+            [project_id.into(), rule_id.into()],
+        ))
+        .all(self.db.as_ref())
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                (
+                    row.rule_id,
+                    RuleFireSummary {
+                        last_fired_at: row.last_fired_at,
+                        fires_24h: row.fires_24h.max(0) as u64,
+                    },
+                )
+            })
+            .collect())
+    }
+
+    /// When the rule last fired and how often in the last day.
+    pub async fn fire_summary(
+        &self,
+        project_id: i32,
+        rule_id: i32,
+    ) -> Result<RuleFireSummary, ErrorTrackingError> {
+        Ok(self
+            .fire_summaries(project_id, Some(rule_id))
+            .await?
+            .remove(&rule_id)
+            .unwrap_or_default())
     }
 
     pub async fn get_rule(
@@ -1411,7 +1516,13 @@ impl ErrorAlertService {
         }
     }
 
-    async fn record_fire(&self, rule_id: i32, group_id: i32, notification_sent: bool) {
+    async fn record_fire(
+        &self,
+        rule: &error_alert_rules::Model,
+        group_id: i32,
+        notification_sent: bool,
+    ) {
+        let rule_id = rule.id;
         let fire = error_alert_fires::ActiveModel {
             rule_id: Set(rule_id),
             error_group_id: Set(group_id),
@@ -1426,6 +1537,7 @@ impl ErrorAlertService {
                 rule_id, group_id, e
             );
         }
+        self.record_fired_activity(rule, &[group_id]).await;
     }
 
     async fn try_fire_rule(
@@ -1440,7 +1552,7 @@ impl ErrorAlertService {
 
         let message = self.build_notification_message(rule, group, trigger_type);
 
-        self.record_fire(rule.id, group.id, true).await;
+        self.record_fire(rule, group.id, true).await;
 
         info!(
             "Alert rule '{}' (type: {}) fired for error group {} in project {}",
@@ -1856,6 +1968,94 @@ mod tests {
 
     /// Retention removes old fires, but not the record that a new_issue
     /// rule fired for a group, which is what keeps it from firing again.
+    #[tokio::test]
+    async fn a_fire_is_written_into_the_groups_activity_with_its_rule() {
+        use crate::services::group_workflow::tests::{create_group, create_project, GroupSpec};
+        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Skipping alert fire activity test: {error}");
+                return;
+            }
+            Err(error) => panic!("alert fire activity test database setup failed: {error}"),
+        };
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let group_id = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        let service = ErrorAlertService::new(db.clone());
+        let rule = service
+            .create_rule(
+                project,
+                "Seen twice".into(),
+                "new_issue".into(),
+                serde_json::json!({}),
+                None,
+                None,
+                "High".into(),
+                30,
+                true,
+                RuleActions {
+                    min_event_count: Some(2),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create rule");
+        let group = error_groups::Entity::find_by_id(group_id)
+            .one(db.as_ref())
+            .await
+            .expect("load")
+            .expect("group");
+        let fired = service
+            .evaluate_event_added_with_status(&group, false, "unresolved", Some("error"))
+            .await;
+        assert!(
+            fired.iter().any(|n| n.rule_name == "Seen twice"),
+            "{fired:?}"
+        );
+
+        let rows = db
+            .query_all(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT kind, actor_user_id, details FROM error_group_activity \
+                 WHERE error_group_id = $1 AND kind = 'alert_fired'",
+                [group_id.into()],
+            ))
+            .await
+            .expect("activity");
+        assert_eq!(rows.len(), 1, "one entry per fire");
+        let actor: Option<i32> = rows[0].try_get("", "actor_user_id").expect("actor");
+        assert_eq!(actor, None, "a rule, not a person, fired");
+        let details: serde_json::Value = rows[0].try_get("", "details").expect("details");
+        assert_eq!(details["rule_id"], rule.id);
+        assert_eq!(details["rule_name"], "Seen twice");
+
+        let summary = service
+            .fire_summary(project, rule.id)
+            .await
+            .expect("summary");
+        assert_eq!(summary.fires_24h, 1);
+        assert!(summary.last_fired_at.is_some());
+
+        // A new_issue rule fires once per group, so nothing more is written.
+        service
+            .evaluate_event_added_with_status(&group, false, "unresolved", Some("error"))
+            .await;
+        let again = db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT count(*) AS n FROM error_group_activity \
+                 WHERE error_group_id = $1 AND kind = 'alert_fired'",
+                [group_id.into()],
+            ))
+            .await
+            .expect("count")
+            .expect("row");
+        assert_eq!(again.try_get::<i64>("", "n").expect("n"), 1);
+    }
+
     #[tokio::test]
     async fn retention_keeps_the_fire_that_makes_a_new_issue_rule_fire_once() {
         use crate::services::group_workflow::tests::{create_group, create_project, GroupSpec};

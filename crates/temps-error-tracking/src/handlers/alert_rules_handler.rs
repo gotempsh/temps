@@ -19,7 +19,7 @@ use temps_authz::{permission_guard, project_access_guard, project_scope_guard, R
 use temps_core::{problemdetails::Problem, RequestMetadata};
 use temps_entities::error_alert_rules;
 
-use crate::services::error_alert_service::{RuleActions, RuleActionsUpdate};
+use crate::services::error_alert_service::{RuleActions, RuleActionsUpdate, RuleFireSummary};
 use utoipa::{OpenApi, ToSchema};
 
 #[derive(OpenApi)]
@@ -87,6 +87,25 @@ pub struct AlertRuleResponse {
     pub min_level: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// When the rule last fired; `null` when it never did, or its fires
+    /// are older than `fire_retention_days`.
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub last_fired_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// How many times the rule fired in the last 24 hours.
+    pub fires_24h: u64,
+    /// Days the rule's fires are kept; `null` for a `new_issue` rule, whose
+    /// fires are kept for good.
+    pub fire_retention_days: Option<i64>,
+}
+
+impl AlertRuleResponse {
+    fn with_fires(self, fires: RuleFireSummary) -> Self {
+        Self {
+            last_fired_at: fires.last_fired_at,
+            fires_24h: fires.fires_24h,
+            ..self
+        }
+    }
 }
 
 /// One time the rule fired, with the error group it fired for.
@@ -244,6 +263,7 @@ fn default_enabled() -> bool {
 
 impl From<error_alert_rules::Model> for AlertRuleResponse {
     fn from(rule: error_alert_rules::Model) -> Self {
+        let fire_retention_days = RuleFireSummary::retention_days(&rule.trigger_type);
         Self {
             id: rule.id,
             project_id: rule.project_id,
@@ -260,6 +280,9 @@ impl From<error_alert_rules::Model> for AlertRuleResponse {
             min_level: rule.min_level,
             created_at: rule.created_at.to_rfc3339(),
             updated_at: rule.updated_at.to_rfc3339(),
+            last_fired_at: None,
+            fires_24h: 0,
+            fire_retention_days,
         }
     }
 }
@@ -294,8 +317,15 @@ pub async fn list_alert_rules(
     project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
     let rules = state.alert_service.list_rules(project_id).await?;
+    let mut fires = state.alert_service.fire_summaries(project_id, None).await?;
     Ok(Json(
-        rules.into_iter().map(AlertRuleResponse::from).collect(),
+        rules
+            .into_iter()
+            .map(|rule| {
+                let summary = fires.remove(&rule.id).unwrap_or_default();
+                AlertRuleResponse::from(rule).with_fires(summary)
+            })
+            .collect(),
     ))
 }
 
@@ -323,7 +353,11 @@ pub async fn get_alert_rule(
     project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
     let rule = state.alert_service.get_rule(rule_id, project_id).await?;
-    Ok(Json(AlertRuleResponse::from(rule)))
+    let fires = state
+        .alert_service
+        .fire_summary(project_id, rule_id)
+        .await?;
+    Ok(Json(AlertRuleResponse::from(rule).with_fires(fires)))
 }
 
 /// List the times an alert rule fired, newest first
@@ -527,7 +561,20 @@ pub async fn update_alert_rule(
         );
     }
 
-    Ok(Json(AlertRuleResponse::from(rule)))
+    // The rule is saved: a failed read of its fires shows none, not a 500.
+    let fires = match state.alert_service.fire_summary(project_id, rule_id).await {
+        Ok(fires) => fires,
+        Err(e) => {
+            tracing::warn!(
+                project_id,
+                rule_id,
+                "reading the fires of an updated alert rule failed: {}",
+                e
+            );
+            RuleFireSummary::default()
+        }
+    };
+    Ok(Json(AlertRuleResponse::from(rule).with_fires(fires)))
 }
 
 /// Delete an alert rule
@@ -1132,6 +1179,77 @@ mod tests {
         .await
         .expect("a reader lists fires");
         assert_eq!(read.total_count, 3);
+
+        // The rule says when it last fired and how often in a day, in the
+        // list and on its own; a fire older than a day is not in the count.
+        error_alert_fires::ActiveModel {
+            rule_id: Set(rule.id),
+            error_group_id: Set(older),
+            fired_at: Set(now - chrono::Duration::hours(30)),
+            notification_sent: Set(true),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("an old fire");
+        let (_, Json(quiet)) = create_alert_rule(
+            State(state.clone()),
+            RequireAuth(auth.clone()),
+            Path(project_id),
+            Extension(metadata()),
+            Json(create_request("Quiet")),
+        )
+        .await
+        .expect("a rule that never fired");
+        assert_eq!((quiet.last_fired_at, quiet.fires_24h), (None, 0));
+        let Json(rules) = list_alert_rules(
+            State(state.clone()),
+            RequireAuth(auth.clone()),
+            Path(project_id),
+        )
+        .await
+        .expect("rules");
+        let watched = rules.iter().find(|r| r.id == rule.id).expect("watched");
+        assert_eq!(watched.fires_24h, 3);
+        let last = watched.last_fired_at.expect("last fired");
+        assert!(
+            (last - (now - chrono::Duration::minutes(5)))
+                .num_seconds()
+                .abs()
+                < 2,
+            "{last}"
+        );
+        let quiet_listed = rules.iter().find(|r| r.id == quiet.id).expect("quiet");
+        assert_eq!(
+            (quiet_listed.last_fired_at, quiet_listed.fires_24h),
+            (None, 0)
+        );
+        assert_eq!(
+            watched.fire_retention_days, None,
+            "a new_issue rule keeps its fires for good"
+        );
+        assert_eq!(
+            RuleFireSummary::retention_days("frequency"),
+            Some(crate::services::error_alert_service::ALERT_FIRE_RETENTION_DAYS)
+        );
+        let Json(one) = get_alert_rule(
+            State(state.clone()),
+            RequireAuth(auth.clone()),
+            Path((project_id, rule.id)),
+        )
+        .await
+        .expect("rule");
+        assert_eq!(
+            (one.last_fired_at, one.fires_24h),
+            (watched.last_fired_at, 3)
+        );
+        let json = serde_json::to_value(&one).expect("json");
+        assert!(
+            json["last_fired_at"]
+                .as_str()
+                .is_some_and(|at| at.ends_with('Z')),
+            "{json}"
+        );
     }
 
     #[tokio::test]

@@ -44,6 +44,8 @@ pub enum ActivityKind {
     ResolvedByCommit,
     /// The group had no event for the project's auto-resolve window.
     AutoResolved,
+    /// An alert rule fired for the group.
+    AlertFired,
 }
 
 impl ActivityKind {
@@ -60,6 +62,7 @@ impl ActivityKind {
             Self::IssueUnlinked => "issue_unlinked",
             Self::ResolvedByCommit => "resolved_by_commit",
             Self::AutoResolved => "auto_resolved",
+            Self::AlertFired => "alert_fired",
         }
     }
 
@@ -76,6 +79,7 @@ impl ActivityKind {
             "issue_unlinked" => Self::IssueUnlinked,
             "resolved_by_commit" => Self::ResolvedByCommit,
             "auto_resolved" => Self::AutoResolved,
+            "alert_fired" => Self::AlertFired,
             _ => return None,
         })
     }
@@ -130,6 +134,12 @@ pub struct ActivityDetails {
     /// `auto_resolved`: the window, in hours without an event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inactive_hours: Option<i32>,
+    /// `alert_fired`: the rule that fired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<i32>,
+    /// `alert_fired`: the rule's name when it fired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_name: Option<String>,
 }
 
 /// One entry of a group's activity log.
@@ -450,6 +460,7 @@ mod tests {
             ActivityKind::Merged,
             ActivityKind::Unmerged,
             ActivityKind::Split,
+            ActivityKind::AlertFired,
         ] {
             assert_eq!(ActivityKind::parse(kind.as_str()), Some(kind));
         }

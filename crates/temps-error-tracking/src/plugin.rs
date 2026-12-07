@@ -166,7 +166,7 @@ impl ErrorTrackingPlugin {
         alert_service: Arc<ErrorAlertService>,
         tracking: Arc<ErrorTrackingService>,
     ) {
-        let retention_days = 30;
+        let retention_days = crate::services::error_alert_service::ALERT_FIRE_RETENTION_DAYS;
         let mut ticks = 0_u32;
         loop {
             tokio::time::sleep(tokio::time::Duration::from_secs(15)).await;
