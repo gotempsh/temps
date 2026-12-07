@@ -1417,6 +1417,213 @@ mod with_database {
         );
     }
 
+    /// A backup of `database` and a restore in `status`, created at
+    /// `created_at`. One run per database may be active, so each active run
+    /// needs its own.
+    async fn insert_run(
+        service: &DatabaseBackupService,
+        database: &str,
+        status: &str,
+        created_at: DateTime<Utc>,
+    ) -> (i32, i32) {
+        let backup = insert_backup(service, None).await;
+        let mut run = backup.into_active_model();
+        run.database_name = Set(database.to_string());
+        run.status = Set(status.to_string());
+        run.created_at = Set(created_at);
+        let backup = run.update(service.db.as_ref()).await.expect("backup run");
+        let restore = database_restores::ActiveModel {
+            project_id: Set(1),
+            service_id: Set(10),
+            backup_id: Set(None),
+            source_database: Set(database.to_string()),
+            target_database: Set(format!("{database}_restored_{}", backup.id)),
+            overwrite: Set(false),
+            status: Set(status.to_string()),
+            created_at: Set(created_at),
+            ..Default::default()
+        }
+        .insert(service.db.as_ref())
+        .await
+        .expect("restore run");
+        (backup.id, restore.id)
+    }
+
+    async fn statuses(
+        service: &DatabaseBackupService,
+        (backup, restore): (i32, i32),
+    ) -> (String, String) {
+        let backup = database_backups::Entity::find_by_id(backup)
+            .one(service.db.as_ref())
+            .await
+            .expect("load backup")
+            .expect("backup");
+        let restore = database_restores::Entity::find_by_id(restore)
+            .one(service.db.as_ref())
+            .await
+            .expect("load restore")
+            .expect("restore");
+        (backup.status, restore.status)
+    }
+
+    /// Make every update of `database_restores` fail until the returned
+    /// statement drops the trigger.
+    async fn break_restore_updates(service: &DatabaseBackupService) -> &'static str {
+        service
+            .db
+            .execute_unprepared(
+                "CREATE FUNCTION refuse_restore_update() RETURNS trigger AS $$ \
+                 BEGIN RAISE EXCEPTION 'database_restores is read-only in this test'; END; \
+                 $$ LANGUAGE plpgsql; \
+                 CREATE TRIGGER refuse_restore_update BEFORE UPDATE ON database_restores \
+                 FOR EACH ROW EXECUTE FUNCTION refuse_restore_update();",
+            )
+            .await
+            .expect("install the failing trigger");
+        "DROP TRIGGER refuse_restore_update ON database_restores"
+    }
+
+    #[tokio::test]
+    async fn recovery_fails_only_runs_from_before_the_restart() {
+        let Some((_db, service)) = shared_server().await else {
+            return;
+        };
+        let started = Utc::now();
+        let before = started - chrono::Duration::minutes(5);
+        let after = started + chrono::Duration::seconds(1);
+        let old_pending = insert_run(&service, "shop", STATUS_PENDING, before).await;
+        let old_running = insert_run(&service, "blog", STATUS_RUNNING, before).await;
+        let old_finished = insert_run(&service, "shop", STATUS_COMPLETED, before).await;
+        let new_running = insert_run(&service, "wiki", STATUS_RUNNING, after).await;
+
+        let failed = service.fail_interrupted(started).await.expect("recover");
+
+        assert_eq!(failed, 4, "two backups and two restores");
+        let failed_pair = (STATUS_FAILED.to_string(), STATUS_FAILED.to_string());
+        assert_eq!(statuses(&service, old_pending).await, failed_pair);
+        assert_eq!(statuses(&service, old_running).await, failed_pair);
+        assert_eq!(
+            statuses(&service, old_finished).await,
+            (STATUS_COMPLETED.to_string(), STATUS_COMPLETED.to_string()),
+            "a finished run is left alone"
+        );
+        assert_eq!(
+            statuses(&service, new_running).await,
+            (STATUS_RUNNING.to_string(), STATUS_RUNNING.to_string()),
+            "this process's own run is left alone"
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_changes_both_tables_or_neither() {
+        let Some((_db, service)) = shared_server().await else {
+            return;
+        };
+        let started = Utc::now();
+        let interrupted = insert_run(
+            &service,
+            "shop",
+            STATUS_RUNNING,
+            started - chrono::Duration::minutes(5),
+        )
+        .await;
+        break_restore_updates(&service).await;
+
+        service
+            .fail_interrupted(started)
+            .await
+            .expect_err("the restore update fails");
+
+        assert_eq!(
+            statuses(&service, interrupted).await,
+            (STATUS_RUNNING.to_string(), STATUS_RUNNING.to_string()),
+            "the backup's update was rolled back with the restore's"
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_is_retried_until_it_succeeds() {
+        let Some((_db, service)) = shared_server().await else {
+            return;
+        };
+        let service = Arc::new(service);
+        let started = Utc::now();
+        let interrupted = insert_run(
+            &service,
+            "shop",
+            STATUS_RUNNING,
+            started - chrono::Duration::minutes(5),
+        )
+        .await;
+        let repair = break_restore_updates(&service).await;
+
+        let cancel = CancellationToken::new();
+        let recovering = {
+            let service = service.clone();
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                service
+                    .recover_interrupted_every(
+                        started,
+                        &cancel,
+                        std::time::Duration::from_millis(50),
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !recovering.is_finished(),
+            "recovery keeps trying while it fails, so the scheduler does not start yet"
+        );
+        assert_eq!(
+            statuses(&service, interrupted).await,
+            (STATUS_RUNNING.to_string(), STATUS_RUNNING.to_string())
+        );
+
+        service
+            .db
+            .execute_unprepared(repair)
+            .await
+            .expect("drop the failing trigger");
+        tokio::time::timeout(std::time::Duration::from_secs(10), recovering)
+            .await
+            .expect("recovery finishes once it can")
+            .expect("recovery task");
+        assert_eq!(
+            statuses(&service, interrupted).await,
+            (STATUS_FAILED.to_string(), STATUS_FAILED.to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_stops_retrying_on_shutdown() {
+        let Some((_db, service)) = shared_server().await else {
+            return;
+        };
+        let started = Utc::now();
+        insert_run(
+            &service,
+            "shop",
+            STATUS_RUNNING,
+            started - chrono::Duration::minutes(5),
+        )
+        .await;
+        break_restore_updates(&service).await;
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            service.recover_interrupted_every(
+                started,
+                &cancel,
+                std::time::Duration::from_secs(3600),
+            ),
+        )
+        .await
+        .expect("returns on shutdown instead of waiting an hour");
+    }
+
     #[tokio::test]
     async fn a_queued_overwrite_is_refused_once_the_target_is_shared() {
         let Some((_db, service)) = shared_server().await else {

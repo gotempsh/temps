@@ -84,6 +84,16 @@ impl DatabaseBackupService {
         started_before: DateTime<Utc>,
         cancel: &CancellationToken,
     ) {
+        self.recover_interrupted_every(started_before, cancel, RECOVERY_RETRY_INTERVAL)
+            .await;
+    }
+
+    pub(crate) async fn recover_interrupted_every(
+        &self,
+        started_before: DateTime<Utc>,
+        cancel: &CancellationToken,
+        retry_interval: std::time::Duration,
+    ) {
         loop {
             match self.fail_interrupted(started_before).await {
                 Ok(failed) => {
@@ -102,7 +112,7 @@ impl DatabaseBackupService {
             }
             tokio::select! {
                 _ = cancel.cancelled() => return,
-                _ = tokio::time::sleep(RECOVERY_RETRY_INTERVAL) => {}
+                _ = tokio::time::sleep(retry_interval) => {}
             }
         }
     }

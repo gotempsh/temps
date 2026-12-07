@@ -824,21 +824,26 @@ pub async fn open_dump(
 }
 
 /// Whether `key` is where [`dump_key`] puts backup `backup_id` of `database`:
-/// `.../database_backups/<engine>/<service>/<database>/<when>-<id>.<ext>`,
-/// with no `.` or `..` segment. A stored key is checked against the row's
-/// own identity before it is read, served or deleted, so a wrong key can
-/// never hand one project another dump.
+/// `<prefix>/database_backups/<engine>/<service>/<database>/<when>-<id>.<ext>`.
+/// A stored key is checked against the row's own identity before it is read,
+/// served or deleted, so a wrong key can never hand one project another dump.
+///
+/// The five segments [`dump_key`] writes must be non-empty and neither `.`
+/// nor `..`. The prefix is the storage source's `bucket_path`, which an
+/// administrator configures and [`dump_key`] keeps as it is, so it is not
+/// checked: a path such as `tenant//daily` must keep its dumps reachable.
 pub fn key_belongs_to(key: &str, engine: DatabaseEngine, database: &str, backup_id: i32) -> bool {
     let segments: Vec<&str> = key.split('/').collect();
-    if segments
+    let [.., root, engine_segment, service, database_segment, file] = segments.as_slice() else {
+        return false;
+    };
+    let written = [*root, *engine_segment, *service, *database_segment, *file];
+    if written
         .iter()
         .any(|segment| segment.is_empty() || *segment == "." || *segment == "..")
     {
         return false;
     }
-    let [.., root, engine_segment, _service, database_segment, file] = segments.as_slice() else {
-        return false;
-    };
     *root == "database_backups"
         && *engine_segment == engine.as_str()
         && *database_segment == database
@@ -1026,10 +1031,19 @@ mod tests {
         );
         let bare = dump_key("", DatabaseEngine::Mariadb, "maria", "shop", 7, at);
         assert!(key_belongs_to(&bare, DatabaseEngine::Mariadb, "shop", 7));
+        for prefix in ["tenant//daily", "/tenant/./daily/", "a/../b"] {
+            let under = dump_key(prefix, DatabaseEngine::Postgres, "shared-pg", "shop", 5, at);
+            assert!(
+                key_belongs_to(&under, DatabaseEngine::Postgres, "shop", 5),
+                "a dump under the configured path {prefix:?} stays reachable"
+            );
+        }
         for forged in [
             "backups/whole-server.tar.gz",
             "database_backups/postgres/x/shop/../blog/a-5.dump",
             "database_backups/postgres/x/shop//a-5.dump",
+            "database_backups/postgres//shop/a-5.dump",
+            "database_backups/postgres/../shop/a-5.dump",
             "tenant/other/postgres/x/shop/a-5.dump",
         ] {
             assert!(
