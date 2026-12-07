@@ -310,10 +310,16 @@ pub fn channel_shifts(
                     score::share(change.abs() as f64, total_movement),
                     alignment,
                 ),
-                evidence: format!(
-                    "{name}: {before} visitors to {after} ({:+.0}%)",
-                    relative * 100.0
-                ),
+                // A channel with no visitors before is new; a percentage
+                // from zero would be invented.
+                evidence: if before > 0 {
+                    format!(
+                        "{name}: {before} visitors to {after} ({:+.0}%)",
+                        relative * 100.0
+                    )
+                } else {
+                    format!("{name}: new, {after} visitors (none before)")
+                },
                 before: Some(before as f64),
                 after: Some(after as f64),
                 impact: None,
@@ -948,6 +954,30 @@ mod tests {
         assert_eq!(causes[0].id, "Organic Search");
         // 300 of the 325 visitors that moved, aligned with fewer visitors.
         assert_eq!(causes[0].score, 0.923);
+    }
+
+    #[test]
+    fn a_channel_with_no_visitors_before_is_new_not_a_percentage() {
+        let before = [("Direct".to_string(), 300)];
+        let after = [
+            ("Direct".to_string(), 300),
+            ("Paid Social".to_string(), 120),
+        ];
+        let causes = channel_shifts(
+            &before,
+            &after,
+            ImpactMetric::Visitors,
+            MetricDirection::Better,
+        );
+        let paid = causes
+            .iter()
+            .find(|c| c.id == "Paid Social")
+            .expect("the new channel is a cause");
+        assert_eq!(
+            paid.evidence,
+            "Paid Social: new, 120 visitors (none before)"
+        );
+        assert!(!paid.evidence.contains('%'), "{}", paid.evidence);
     }
 
     #[test]
