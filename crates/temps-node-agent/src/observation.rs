@@ -111,6 +111,19 @@ pub async fn observe_container<T>(
     Ok((value, next()))
 }
 
+/// [`observe_container`] for a read that can fail (a Docker inspect): its
+/// result with the error as text, a read that timed out as an error too,
+/// and the stamp of a read that was made (`None` for a timed-out one).
+pub async fn observe_fallible<T, E: std::fmt::Display>(
+    name: &str,
+    read: impl std::future::Future<Output = Result<T, E>>,
+) -> (Result<T, String>, Option<ObservationStamp>) {
+    match observe_container(name, read).await {
+        Ok((read, stamp)) => (read.map_err(|e| e.to_string()), Some(stamp)),
+        Err(timed_out) => (Err(timed_out.to_string()), None),
+    }
+}
+
 /// Read every container (`read`, the heartbeat's listing) and stamp what it
 /// read, with no read of one container ([`observe_container`]) in progress
 /// meanwhile. Bounded so it never holds the heartbeat up: it waits at most
@@ -176,6 +189,24 @@ mod tests {
         );
         let (listed, _) = observe_all(async { "listing" }).await.unwrap();
         assert_eq!(listed, "listing");
+    }
+
+    /// A fallible read that timed out is an error without a stamp; one that
+    /// was made keeps its error as text, stamped.
+    #[tokio::test(start_paused = true)]
+    async fn a_fallible_read_reports_a_timeout_as_its_error() {
+        let _serial = SERIAL.lock().await;
+        let (read, stamp) = observe_fallible(
+            "postgres-slow",
+            std::future::pending::<Result<(), String>>(),
+        )
+        .await;
+        assert!(read.unwrap_err().contains("postgres-slow"));
+        assert!(stamp.is_none());
+        let (read, stamp) =
+            observe_fallible("postgres-gone", async { Err::<(), _>("no such container") }).await;
+        assert_eq!(read.unwrap_err(), "no such container");
+        assert!(stamp.is_some());
     }
 
     /// A listing that hangs gives up after its own timeout.

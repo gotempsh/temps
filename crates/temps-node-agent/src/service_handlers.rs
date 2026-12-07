@@ -616,17 +616,12 @@ async fn run_service_create(
             // We always inspect now because the overlay IP is independent of the
             // auto-assign port path.
             let mut compute_ip: Option<String> = None;
-            // Stamped as it is read, in the order of every other read of
-            // this container ([`crate::observation::observe_container`]).
-            let (inspected, stamp) = match crate::observation::observe_container(
+            // Stamped as read ([`crate::observation::observe_fallible`]).
+            let (inspected, stamp) = crate::observation::observe_fallible(
                 &container_name,
                 docker.inspect_container(&container_name, None::<InspectContainerOptions>),
             )
-            .await
-            {
-                Ok((inspected, stamp)) => (inspected.map_err(|e| e.to_string()), Some(stamp)),
-                Err(timed_out) => (Err(timed_out.to_string()), None),
-            };
+            .await;
             match inspected {
                 Ok(info) => {
                     if has_auto_assign && first_host_port == 0 {
@@ -1088,17 +1083,12 @@ pub async fn create_service_workload(
     let mut host_port = plan.host_port().unwrap_or(0);
     let mut compute_ip = None;
     let mut container_id = String::new();
-    // Stamped as it is read, in the order of every other read of this
-    // container ([`crate::observation::observe_container`]).
-    let (inspected, stamp) = match crate::observation::observe_container(
+    // Stamped as read ([`crate::observation::observe_fallible`]).
+    let (inspected, stamp) = crate::observation::observe_fallible(
         &container_name,
         docker.inspect_container(&container_name, None::<InspectContainerOptions>),
     )
-    .await
-    {
-        Ok((inspected, stamp)) => (inspected.map_err(|e| e.to_string()), Some(stamp)),
-        Err(timed_out) => (Err(timed_out.to_string()), None),
-    };
+    .await;
     match inspected {
         Ok(info) => {
             container_id = info.id.clone().unwrap_or_default();
