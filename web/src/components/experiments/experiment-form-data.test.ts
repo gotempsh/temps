@@ -6,6 +6,7 @@ import {
   experimentDefaults,
   experimentFlags,
   experimentSchema,
+  secondaryGoalChoices,
   toCreateRequest,
   toUpdateRequest,
 } from './experiment-form-data'
@@ -168,4 +169,16 @@ test('a running experiment is re-read every minute, a stop every 5 s', () => {
   expect(experimentRefetchMs('stopping')).toBe(5_000)
   expect(experimentRefetchMs('stopped')).toBe(false)
   expect(experimentRefetchMs(undefined)).toBe(false)
+})
+
+test('the primary goal is not offered again as a secondary goal', () => {
+  const goals = [
+    { value: '1', label: 'Signup' },
+    { value: '2', label: 'Purchase' },
+  ]
+  expect(secondaryGoalChoices(goals, 'goal', '1')).toEqual([
+    { value: '2', label: 'Purchase' },
+  ])
+  // A funnel as the primary metric leaves every goal available.
+  expect(secondaryGoalChoices(goals, 'funnel', '1')).toEqual(goals)
 })

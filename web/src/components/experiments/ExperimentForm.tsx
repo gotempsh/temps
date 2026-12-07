@@ -40,6 +40,7 @@ import {
   experimentDefaults,
   experimentFlags,
   experimentSchema,
+  secondaryGoalChoices,
   toCreateRequest,
   toUpdateRequest,
   type ExperimentFormValues,
@@ -82,6 +83,7 @@ function ExperimentFormBody({
   )
   const flagKey = useWatch({ control: form.control, name: 'flagKey' })
   const metricKind = useWatch({ control: form.control, name: 'metricKind' })
+  const primaryGoalId = useWatch({ control: form.control, name: 'goalId' })
   const variants = useWatch({ control: form.control, name: 'variants' })
   const exposure = useWatch({ control: form.control, name: 'exposurePercent' })
   const flag = flags.find((f) => f.key === flagKey)
@@ -150,6 +152,11 @@ function ExperimentFormBody({
     value: String(g.id),
     label: g.name,
   }))
+  const secondaryOptions = secondaryGoalChoices(
+    goalOptions,
+    metricKind,
+    primaryGoalId
+  )
   const funnelOptions = (funnels.data?.items ?? []).map((f) => ({
     value: String(f.id),
     label: f.name,
@@ -283,10 +290,19 @@ function ExperimentFormBody({
                       <SearchableSelect
                         label="Goal"
                         value={goal.value}
-                        onValueChange={goal.onChange}
+                        onValueChange={(picked) => {
+                          goal.onChange(picked)
+                          // The primary goal is not also a secondary one.
+                          form.setValue(
+                            'secondaryGoalIds',
+                            form
+                              .getValues('secondaryGoalIds')
+                              .filter((id) => id !== picked)
+                          )
+                        }}
                         options={goalOptions}
                         placeholder="Pick a goal"
-                        emptyText="No goal yet. Add one on the Analytics overview."
+                        emptyText="No goal yet. Add one under Conversions."
                       />
                     )}
                   />
@@ -316,7 +332,7 @@ function ExperimentFormBody({
           </Field>
         )}
       />
-      {goalOptions.length > 0 ? (
+      {secondaryOptions.length > 0 ? (
         <Controller
           control={form.control}
           name="secondaryGoalIds"
@@ -329,7 +345,7 @@ function ExperimentFormBody({
             >
               {() => (
                 <div className="space-y-2">
-                  {goalOptions.map((goal) => (
+                  {secondaryOptions.map((goal) => (
                     <label
                       key={goal.value}
                       className="flex items-center gap-2 text-sm"

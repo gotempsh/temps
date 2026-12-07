@@ -11,7 +11,11 @@ import type {
 } from '@/api/client/types.gen'
 import { ExperimentActions } from './ExperimentActions'
 import { ExperimentView } from './ExperimentDetail'
-import { exposureFact, runAgainToast } from './experiment-data'
+import {
+  exposureFact,
+  runAgainToast,
+  secondaryGoalsFact,
+} from './experiment-data'
 import { experiment, results } from './fixtures.test-data'
 
 const project = { id: 4, slug: 'shop' } as ProjectResponse
@@ -91,5 +95,12 @@ test('after a stop the exposure fact says the flag is back to its own rate', () 
   expect(exposureFact(stopped)).toBe('100% while it ran, now 10%')
   expect(exposureFact({ ...stopped, status: 'running' })).toBe(
     '100%, back to 10% when it ends'
+  )
+})
+
+test('secondary goals are listed by name, and a deleted one by its id', () => {
+  expect(secondaryGoalsFact([], [])).toBeNull()
+  expect(secondaryGoalsFact([2, 9], [{ id: 2, name: 'Purchase' }])).toBe(
+    'Purchase, Goal 9'
   )
 })

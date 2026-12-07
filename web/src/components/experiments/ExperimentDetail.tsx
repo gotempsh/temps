@@ -43,6 +43,7 @@ import {
   endFact,
   experimentRefetchMs,
   exposureFact,
+  secondaryGoalsFact,
   stopLine,
 } from './experiment-data'
 
@@ -166,6 +167,10 @@ export function ExperimentView({
   const metric = experiment.primary_funnel_id
     ? `Funnel: ${funnels.data?.items.find((f) => f.id === experiment.primary_funnel_id)?.name ?? experiment.primary_funnel_id}`
     : `Goal: ${goals.data?.items.find((g) => g.id === experiment.primary_goal_id)?.name ?? experiment.primary_goal_id}`
+  const secondary = secondaryGoalsFact(
+    experiment.secondary_goal_ids,
+    goals.data?.items
+  )
   const stopped = stopLine(experiment)
   return (
     <Detail
@@ -219,6 +224,7 @@ export function ExperimentView({
           ),
         },
         { label: 'Primary metric', value: metric },
+        ...(secondary ? [{ label: 'Secondary goals', value: secondary }] : []),
         {
           label: 'Started',
           value: experiment.started_at

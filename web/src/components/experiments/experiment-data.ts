@@ -132,3 +132,14 @@ export function runAgainToast(
     ? { message }
     : { message, description: `To fix: ${needsFixing.join('; ')}` }
 }
+
+/** The secondary goals by name (an id when the goal is gone), or null. */
+export function secondaryGoalsFact(
+  ids: readonly number[],
+  goals: readonly { id: number; name: string }[] | undefined
+): string | null {
+  if (ids.length === 0) return null
+  return ids
+    .map((id) => goals?.find((goal) => goal.id === id)?.name ?? `Goal ${id}`)
+    .join(', ')
+}

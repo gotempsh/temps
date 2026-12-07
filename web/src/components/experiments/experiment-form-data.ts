@@ -132,3 +132,17 @@ export function toUpdateRequest(
   const { flag_key: _flag, ...rest } = toCreateRequest(values)
   return { ...rest, hypothesis: values.hypothesis }
 }
+
+/**
+ * The goals offered as secondary: every goal but the primary one, which is
+ * already reported.
+ */
+export function secondaryGoalChoices<T extends { value: string }>(
+  goals: readonly T[],
+  metricKind: ExperimentFormValues['metricKind'],
+  primaryGoalId: string
+): T[] {
+  return metricKind === 'goal'
+    ? goals.filter((goal) => goal.value !== primaryGoalId)
+    : [...goals]
+}
