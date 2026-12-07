@@ -791,7 +791,7 @@ function AlertFormBody({
           <p className="text-sm text-muted-foreground">
             {isEditing
               ? 'Update the signal, threshold, and notification settings.'
-              : 'Fire a notification when a metric or a log search crosses a threshold.'}{' '}
+              : 'Fire a notification when a metric, a log search, website visitors or conversions cross a threshold.'}{' '}
             Watches service{' '}
             <span className="font-medium text-foreground">{project.name}</span>{' '}
             only.

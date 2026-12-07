@@ -100,7 +100,7 @@ export default function MetricAlerts({ project }: MetricAlertsProps) {
     <div className="flex w-full flex-col gap-4">
       <PageHeader
         title="Metric alerts"
-        description={`Threshold alerts on OpenTelemetry metrics for ${project.name}.`}
+        description={`Threshold alerts on metrics, log searches, website visitors and conversions for ${project.name}.`}
         actions={
           <>
             <SuggestAlertsButton
@@ -157,7 +157,7 @@ export default function MetricAlerts({ project }: MetricAlertsProps) {
           <EmptyState
             icon={Bell}
             title="No alert rules yet"
-            description="Create an alert to get notified when a metric crosses a threshold. Alerts evaluate on a schedule and fire through your configured notification channels."
+            description="Create an alert to get notified when a metric, a log search, website visitors or conversions cross a threshold. Alerts evaluate on a schedule and fire through your configured notification channels."
             action={
               <Button size="sm" onClick={goToNew} className="gap-1.5">
                 <Plus className="size-4" />

@@ -41,6 +41,14 @@ function isNoGoal(error: unknown): boolean {
   return (error as { status?: number } | null)?.status === 422
 }
 
+/** What the LCP and rate columns say, under the page name on a phone. */
+function narrowRates(p: PageSpeedConversion): string {
+  const lcp =
+    p.lcp_p75_ms == null ? null : `LCP ${(p.lcp_p75_ms / 1000).toFixed(1)} s`
+  const rates = `fast ${fmtRatio(p.fast_conversion_rate)}, slow ${fmtRatio(p.slow_conversion_rate)}`
+  return lcp ? `${lcp} · ${rates}` : rates
+}
+
 const columns: DataTableColumn<PageSpeedConversion>[] = [
   {
     key: 'page',
@@ -52,6 +60,9 @@ const columns: DataTableColumn<PageSpeedConversion>[] = [
         </span>
         <p className="text-xs text-muted-foreground @xl:hidden">
           {fmtPointChange(p.difference)}
+        </p>
+        <p className="text-xs text-muted-foreground @md:hidden">
+          {narrowRates(p)}
         </p>
       </div>
     ),
@@ -65,12 +76,14 @@ const columns: DataTableColumn<PageSpeedConversion>[] = [
   {
     key: 'lcp',
     header: 'LCP p75',
+    className: 'hidden @md:table-cell',
     render: (p) =>
       p.lcp_p75_ms == null ? '—' : `${(p.lcp_p75_ms / 1000).toFixed(1)} s`,
   },
   {
     key: 'fast',
     header: 'Fast rate',
+    className: 'hidden @md:table-cell',
     render: (p) => (
       <span title={`${p.fast_visitors.toLocaleString('en-US')} visitors`}>
         {fmtRatio(p.fast_conversion_rate)}
@@ -80,6 +93,7 @@ const columns: DataTableColumn<PageSpeedConversion>[] = [
   {
     key: 'slow',
     header: 'Slow rate',
+    className: 'hidden @md:table-cell',
     render: (p) => (
       <span title={`${p.slow_visitors.toLocaleString('en-US')} visitors`}>
         {fmtRatio(p.slow_conversion_rate)}

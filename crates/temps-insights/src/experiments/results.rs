@@ -607,8 +607,9 @@ impl ExperimentService {
         unavailable.push(UnavailableSection {
             section: "ai_cost".into(),
             reason: format!(
-                "AI gateway cost is not compared per variant yet; cost per person (requests \
-                 tagged 'user:<user id>') is at /projects/{}/insights/ai-cost/customers",
+                "AI gateway cost is not compared per variant yet. Cost per person (requests \
+                 tagged 'user:<user id>') is under Insights, AI cost (API: \
+                 /projects/{}/insights/ai-cost/customers)",
                 model.project_id
             ),
         });

@@ -22,6 +22,8 @@ import {
   MIN_EXPOSED,
   dataProgress,
   intervalScale,
+  consoleReason,
+  unavailableSectionLabel,
 } from './experiment-data'
 
 function MetricTable({ metric }: { metric: MetricResult }) {
@@ -253,11 +255,13 @@ export function ExperimentResults({
         <SafetyTable checks={results.safety} />
       ) : null}
       {results.unavailable.length > 0 ? (
-        <p className="text-xs text-muted-foreground">
-          {results.unavailable
-            .map((u) => `${u.section}: ${u.reason}`)
-            .join(' · ')}
-        </p>
+        <ul className="space-y-1 text-xs text-muted-foreground">
+          {results.unavailable.map((u) => (
+            <li key={u.section}>
+              {unavailableSectionLabel(u.section)}: {consoleReason(u.reason)}
+            </li>
+          ))}
+        </ul>
       ) : null}
     </div>
   )

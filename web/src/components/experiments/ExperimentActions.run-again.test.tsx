@@ -12,9 +12,11 @@ import type {
 import { ExperimentActions } from './ExperimentActions'
 import { ExperimentView } from './ExperimentDetail'
 import {
+  consoleReason,
   exposureFact,
   runAgainToast,
   secondaryGoalsFact,
+  unavailableSectionLabel,
 } from './experiment-data'
 import { experiment, results } from './fixtures.test-data'
 
@@ -103,4 +105,16 @@ test('secondary goals are listed by name, and a deleted one by its id', () => {
   expect(secondaryGoalsFact([2, 9], [{ id: 2, name: 'Purchase' }])).toBe(
     'Purchase, Goal 9'
   )
+})
+
+test('an unavailable results section reads as words, without an API path', () => {
+  expect(unavailableSectionLabel('ai_cost')).toBe('AI cost')
+  expect(unavailableSectionLabel('revenue_per_visitor')).toBe(
+    'Revenue per visitor'
+  )
+  expect(
+    consoleReason(
+      'Cost per person is under Insights, AI cost (API: /projects/3/insights/ai-cost/customers)'
+    )
+  ).toBe('Cost per person is under Insights, AI cost')
 })

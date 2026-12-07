@@ -72,6 +72,9 @@ test('a goal link opens a conversions rule and sends the analytics source', asyn
     '/projects/shop/metrics/alerts/new?signal=conversions&goal_id=4'
   )
   expect(await view.findByText('Goal')).toBeTruthy()
+  expect(
+    view.getByText(/website visitors or conversions cross a threshold/)
+  ).toBeTruthy()
   expect(view.queryByText('Metric')).toBeNull()
   expect(view.queryByText('Scope')).toBeNull()
   expect(view.getByText('Threshold (conversions per window)')).toBeTruthy()

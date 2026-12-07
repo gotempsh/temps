@@ -3,6 +3,7 @@
 
 import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { fmtDateTime } from '@temps-sdk/ds'
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
@@ -141,4 +142,14 @@ test('rows above the limit are refused before asking', async () => {
   expect(await view.findByText('At most 1,000,000 rows')).toBeTruthy()
   expect(asked).toBe(false)
   mock.restore()
+})
+
+test('the range reads in the format the rest of the console uses', async () => {
+  mockApi({})
+  const { view } = renderDialog()
+  const start = fmtDateTime(new Date('2026-12-01T00:00:00Z'))
+  const end = fmtDateTime(new Date('2026-12-07T00:00:00Z'))
+  expect(
+    await view.findByText(`${start} – ${end}, the range on this page.`)
+  ).toBeTruthy()
 })

@@ -143,3 +143,22 @@ export function secondaryGoalsFact(
     .map((id) => goals?.find((goal) => goal.id === id)?.name ?? `Goal ${id}`)
     .join(', ')
 }
+
+const SECTION_LABELS: Record<string, string> = {
+  ai_cost: 'AI cost',
+  p95_latency: 'Latency (p95)',
+  primary_metric: 'Primary metric',
+}
+
+/** A results section the server could not compute, by its name. */
+export function unavailableSectionLabel(section: string): string {
+  const known = SECTION_LABELS[section]
+  if (known) return known
+  const words = section.replace(/_/g, ' ')
+  return words.charAt(0).toUpperCase() + words.slice(1)
+}
+
+/** A reason without the API path agents follow, which the console has no use for. */
+export function consoleReason(reason: string): string {
+  return reason.replace(/\s*\(API: [^)]*\)/g, '')
+}

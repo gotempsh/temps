@@ -125,6 +125,9 @@ test('each page compares fast and slow loads with a verdict', () => {
   expect(html).toContain('Needs 30 visitors per side')
   expect(html).toContain('Visitors converting on Signup')
   expect(html).toContain('aria-label="Goal"')
+  // On a phone the LCP and rate columns hide, and say it under the page.
+  expect(html).toContain('LCP 3.1 s · fast 4.1%, slow 2.3%')
+  expect(html.match(/hidden @md:table-cell/g)?.length).toBeGreaterThanOrEqual(3)
 })
 
 test('a range over 90 days is clamped, and says so', () => {

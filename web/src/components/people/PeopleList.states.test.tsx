@@ -66,6 +66,8 @@ test('without a query the page asks for one and links to identity setup', () => 
   const html = render(client())
   expect(html).toContain('Find a person')
   expect(html).toContain('Search by email, user ID, name, plan or customer ID.')
+  // An email matches whole, not by its start, and the hint says so.
+  expect(html).toContain('placeholder="Full email, user ID or name"')
   expect(html).toContain('/projects/shop/analytics/settings#identify-users')
   expect(html).toContain('Deletion requests')
 })

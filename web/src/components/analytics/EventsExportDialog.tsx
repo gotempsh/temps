@@ -7,7 +7,7 @@ import { useForm, useWatch } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { z } from 'zod'
 import { Download } from 'lucide-react'
-import { Callout, Field, notify } from '@temps-sdk/ds'
+import { Callout, Field, fmtDateTime, notify } from '@temps-sdk/ds'
 import { exportEventsCsv } from '@/api/client/sdk.gen'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -41,13 +41,6 @@ const schema = z.object({
     .max(EVENTS_EXPORT_MAX_ROWS, 'At most 1,000,000 rows'),
 })
 type Values = z.infer<typeof schema>
-
-const RANGE = new Intl.DateTimeFormat('en-GB', {
-  day: 'numeric',
-  month: 'short',
-  hour: '2-digit',
-  minute: '2-digit',
-})
 
 /** The events in the page's range as a CSV file, one row per event. */
 export function EventsExportDialog({
@@ -135,7 +128,7 @@ export function EventsExportDialog({
             <DialogTitle>Export events</DialogTitle>
             <DialogDescription>
               {startDate && endDate
-                ? `${RANGE.format(startDate)} – ${RANGE.format(endDate)}, the range on this page.`
+                ? `${fmtDateTime(startDate)} – ${fmtDateTime(endDate)}, the range on this page.`
                 : 'The range on this page.'}
             </DialogDescription>
           </DialogHeader>

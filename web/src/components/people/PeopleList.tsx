@@ -223,7 +223,7 @@ export function PeopleList({ project }: { project: ProjectResponse }) {
         <Input
           type="search"
           aria-label="Search people"
-          placeholder="ada@example.com"
+          placeholder="Full email, user ID or name"
           value={text}
           onChange={(event) => setText(event.target.value)}
           maxLength={256}
