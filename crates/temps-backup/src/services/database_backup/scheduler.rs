@@ -11,7 +11,7 @@
 
 use chrono::{DateTime, Utc};
 use sea_orm::sea_query::Expr;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait};
 use temps_entities::{database_backup_schedules, database_backups, database_restores};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
@@ -25,6 +25,8 @@ use super::{
 const TICK_BATCH: u64 = 20;
 /// How often the loop looks for due schedules.
 const TICK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+/// How often startup recovery is retried until the database answers.
+const RECOVERY_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 /// How long an expired dump whose deletion failed waits before it is tried
 /// again, so it does not hold up the dumps behind it.
 const DELETE_RETRY_DELAY_MINUTES: i64 = 60;
@@ -38,20 +40,22 @@ pub struct TickReport {
 }
 
 impl DatabaseBackupService {
-    /// Mark every backup and restore still pending or running as failed. Run
-    /// once at startup, before the API serves requests: nothing in this
-    /// process owns them, so they were interrupted by the restart.
-    pub async fn fail_interrupted(&self) -> Result<u64> {
+    /// Mark every backup and restore created before `started_before` (this
+    /// process's start) and still pending or running as failed: nothing in
+    /// this process owns them, so a restart interrupted them. Rows this
+    /// process created are never touched, so this is safe to run, or retry,
+    /// while the API is serving. One transaction: both tables or neither.
+    pub async fn fail_interrupted(&self, started_before: DateTime<Utc>) -> Result<u64> {
         let message = "Temps restarted while this was running; start it again";
+        let now = Utc::now();
+        let txn = self.db.begin().await?;
         let backups = database_backups::Entity::update_many()
             .col_expr(database_backups::Column::Status, Expr::value(STATUS_FAILED))
             .col_expr(database_backups::Column::ErrorMessage, Expr::value(message))
-            .col_expr(
-                database_backups::Column::FinishedAt,
-                Expr::value(Utc::now()),
-            )
+            .col_expr(database_backups::Column::FinishedAt, Expr::value(now))
             .filter(database_backups::Column::Status.is_in([STATUS_PENDING, STATUS_RUNNING]))
-            .exec(self.db.as_ref())
+            .filter(database_backups::Column::CreatedAt.lt(started_before))
+            .exec(&txn)
             .await?;
         let restores = database_restores::Entity::update_many()
             .col_expr(
@@ -62,14 +66,45 @@ impl DatabaseBackupService {
                 database_restores::Column::ErrorMessage,
                 Expr::value(message),
             )
-            .col_expr(
-                database_restores::Column::FinishedAt,
-                Expr::value(Utc::now()),
-            )
+            .col_expr(database_restores::Column::FinishedAt, Expr::value(now))
             .filter(database_restores::Column::Status.is_in([STATUS_PENDING, STATUS_RUNNING]))
-            .exec(self.db.as_ref())
+            .filter(database_restores::Column::CreatedAt.lt(started_before))
+            .exec(&txn)
             .await?;
+        txn.commit().await?;
         Ok(backups.rows_affected + restores.rows_affected)
+    }
+
+    /// [`Self::fail_interrupted`], retried every [`RECOVERY_RETRY_INTERVAL`]
+    /// until it succeeds (or `cancel` fires). Until then an interrupted row
+    /// keeps holding its database, so a new run of the same kind on it gets
+    /// a 409 rather than racing it.
+    pub async fn recover_interrupted(
+        &self,
+        started_before: DateTime<Utc>,
+        cancel: &CancellationToken,
+    ) {
+        loop {
+            match self.fail_interrupted(started_before).await {
+                Ok(failed) => {
+                    if failed > 0 {
+                        info!(
+                            failed,
+                            "per-database backups and restores interrupted by the restart were marked failed"
+                        );
+                    }
+                    return;
+                }
+                Err(failure) => warn!(
+                    error = %failure,
+                    "could not mark interrupted per-database backups and restores failed; retrying"
+                ),
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(RECOVERY_RETRY_INTERVAL) => {}
+            }
+        }
     }
 
     /// Run [`Self::tick`] every minute until `cancel` fires.

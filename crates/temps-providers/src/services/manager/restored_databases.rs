@@ -134,8 +134,13 @@ pub struct LinkedDatabase {
     /// (`project` and `custom` modes).
     pub environment: Option<LinkedEnvironment>,
     pub mode: DatabaseProvisioningMode,
-    /// The database name the apps receive.
+    /// The database name the apps receive from a PostgreSQL service.
     pub database: String,
+    /// The scoped name before any engine's normalization. Another engine
+    /// derives its own database name from this, not from `database`: the
+    /// engines normalize non-ASCII letters differently, so re-normalizing
+    /// PostgreSQL's (already truncated) name can name a different database.
+    pub scope: String,
 }
 
 /// Which database every linked project reads from one service.
@@ -250,6 +255,7 @@ pub(crate) fn link_databases(
     environments: &[environments::Model],
 ) -> Result<Vec<LinkedDatabase>, ExternalServiceError> {
     let provisioning = DatabaseProvisioningConfig::from_link(link)?;
+    // (PostgreSQL's database name, the raw scoped name it came from)
     let database_for = |environment_slug: &str| {
         provisioning
             .runtime_scope(
@@ -259,25 +265,31 @@ pub(crate) fn link_databases(
                 link.project_id,
             )
             .map(|(project_scope, environment_scope)| {
-                crate::externalsvc::postgres::PostgresService::normalize_database_name(
-                    &crate::externalsvc::scoped_resource_name(&project_scope, &environment_scope),
+                let scope =
+                    crate::externalsvc::scoped_resource_name(&project_scope, &environment_scope);
+                (
+                    crate::externalsvc::postgres::PostgresService::normalize_database_name(&scope),
+                    scope,
                 )
             })
     };
     if provisioning.mode != DatabaseProvisioningMode::ProjectEnvironment {
+        let (database, scope) = database_for("")?;
         return Ok(vec![LinkedDatabase {
             project_id: project.id,
             project_name: project.name.clone(),
             project_slug: project.slug.clone(),
             environment: None,
             mode: provisioning.mode,
-            database: database_for("")?,
+            database,
+            scope,
         }]);
     }
     environments
         .iter()
         .filter(|environment| environment.project_id == project.id)
         .map(|environment| {
+            let (database, scope) = database_for(&environment.slug)?;
             Ok(LinkedDatabase {
                 project_id: project.id,
                 project_name: project.name.clone(),
@@ -288,7 +300,8 @@ pub(crate) fn link_databases(
                     slug: environment.slug.clone(),
                 }),
                 mode: provisioning.mode,
-                database: database_for(&environment.slug)?,
+                database,
+                scope,
             })
         })
         .collect()

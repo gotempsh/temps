@@ -605,6 +605,20 @@ impl BackupService {
             )));
         }
 
+        // Per-database dumps live in this source too; deleting it would leave
+        // them undownloadable and their objects out of retention's reach.
+        let database_backup_count = temps_entities::database_backups::Entity::find()
+            .filter(temps_entities::database_backups::Column::S3SourceId.eq(id))
+            .count(&txn)
+            .await?;
+        if database_backup_count > 0 {
+            return Err(BackupError::Validation(format!(
+                "Cannot delete S3 source '{}': still holds {} per-database backup(s); delete \
+                 them from their projects first",
+                source.name, database_backup_count
+            )));
+        }
+
         // `is_default` as of the lock: a concurrent set-default may have moved
         // it since the read above.
         let was_default = current.is_default;

@@ -698,28 +698,20 @@ impl TempsPlugin for BackupPlugin {
                 ),
             }
 
-            // Per-database backups and restores a restart interrupted are
-            // failed before the API serves requests, then the schedule loop
-            // starts.
+            // Per-database backups and restores a restart interrupted (those
+            // created before now) are failed, retrying until the database
+            // answers, then the schedule loop starts.
             let database_backups =
                 context.require_service::<crate::services::DatabaseBackupService>();
-            match database_backups.fail_interrupted().await {
-                Ok(n) if n > 0 => info!(
-                    failed = n,
-                    "per-database backups and restores interrupted by the restart were marked failed"
-                ),
-                Ok(_) => {}
-                Err(e) => error!(
-                    "Failed to mark interrupted per-database backups and restores failed: {}",
-                    e
-                ),
-            }
+            let process_started = chrono::Utc::now();
             tokio::spawn({
                 let database_backups = Arc::clone(&database_backups);
                 async move {
+                    let cancel = tokio_util::sync::CancellationToken::new();
                     database_backups
-                        .run_scheduler(tokio_util::sync::CancellationToken::new())
+                        .recover_interrupted(process_started, &cancel)
                         .await;
+                    database_backups.run_scheduler(cancel).await;
                 }
             });
 

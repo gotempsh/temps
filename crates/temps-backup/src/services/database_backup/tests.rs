@@ -3,7 +3,7 @@
 
 use super::*;
 use chrono::TimeZone;
-use sea_orm::{DatabaseBackend, MockDatabase};
+use sea_orm::{DatabaseBackend, IntoActiveModel, MockDatabase};
 use temps_providers::services::{DatabaseProvisioningMode, LinkedDatabase, LinkedEnvironment};
 
 fn service(id: i32, name: &str, service_type: &str) -> external_services::Model {
@@ -53,6 +53,7 @@ fn linked(project_id: i32, database: &str) -> LinkedDatabase {
         environment: None,
         mode: DatabaseProvisioningMode::Project,
         database: database.to_string(),
+        scope: database.to_string(),
     }
 }
 
@@ -68,7 +69,9 @@ fn backup_row(status: &str) -> database_backups::Model {
         trigger: TRIGGER_MANUAL.to_string(),
         schedule_id: None,
         s3_source_id: Some(3),
-        s3_key: (status == STATUS_COMPLETED).then(|| "database_backups/x.dump".to_string()),
+        s3_key: (status == STATUS_COMPLETED).then(|| {
+            "database_backups/postgres/shared-pg/shop/20261207T030000Z-5.dump".to_string()
+        }),
         size_bytes: None,
         error_message: None,
         expires_at: None,
@@ -176,6 +179,34 @@ fn a_worker_or_cluster_server_is_listed_but_not_supported() {
         .unsupported_reason
         .as_deref()
         .is_some_and(|reason| reason.contains("cluster")));
+}
+
+#[test]
+fn a_long_non_ascii_mariadb_name_comes_from_the_scope_not_postgres_name() {
+    // PostgreSQL keeps 'é' (two bytes) and cuts at 63 bytes; MariaDB makes it
+    // '_' and keeps 63 characters. Re-normalizing PostgreSQL's name would
+    // name a shorter database than the one MariaDB created.
+    let scope = format!("café_{}", "x".repeat(70));
+    let postgres_name =
+        temps_providers::externalsvc::postgres::PostgresService::normalize_database_name(&scope);
+    let mariadb_name =
+        temps_providers::externalsvc::MariaDbService::normalize_database_name(&scope);
+    assert_ne!(
+        temps_providers::externalsvc::MariaDbService::normalize_database_name(&postgres_name),
+        mariadb_name,
+        "the two rules disagree for this name"
+    );
+    let services = vec![(
+        service(12, "shared-maria", "mariadb"),
+        DatabaseEngine::Mariadb,
+    )];
+    let link = LinkedDatabase {
+        database: postgres_name,
+        scope,
+        ..linked(1, "unused")
+    };
+    let databases = databases_of_project(1, &services, vec![(12, link)]);
+    assert_eq!(databases[0].database, mariadb_name);
 }
 
 #[test]
@@ -533,6 +564,32 @@ fn a_schedule_runs_only_while_every_sharer_was_authorized() {
     assert_eq!(unauthorized_sharers(&[2, 4], &[2]), vec![4]);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_finished_runs_outcome_is_written_even_after_a_failed_write() {
+    let done = backup_row(STATUS_COMPLETED);
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_errors([sea_orm::DbErr::Custom("connection reset".to_string())])
+        .append_query_results([vec![done.clone()]])
+        .into_connection();
+    let mut finished = backup_row(STATUS_RUNNING).into_active_model();
+    finished.status = Set(STATUS_COMPLETED.to_string());
+    persist_with_retry(&db, finished)
+        .await
+        .expect("the second attempt records it");
+
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_errors(
+            (0..OUTCOME_WRITE_ATTEMPTS).map(|_| sea_orm::DbErr::Custom("down".to_string())),
+        )
+        .into_connection();
+    assert!(
+        persist_with_retry(&db, done.into_active_model())
+            .await
+            .is_err(),
+        "gives up after a bounded number of attempts"
+    );
+}
+
 // ── Against real servers ──────────────────────────────────────────────────
 
 mod real_servers {
@@ -877,6 +934,22 @@ mod real_servers {
         let shop = query(docker, &access, "shop", "SELECT item FROM orders;").await;
         assert_eq!(shop.trim(), SHOP_MARKER);
 
+        // A replacing restore from a dump that cannot be read leaves the
+        // target as it was.
+        let unreadable = restore_into(
+            &access,
+            docker,
+            client,
+            BUCKET,
+            "database_backups/missing.dump",
+            "blog",
+            true,
+        )
+        .await;
+        assert!(unreadable.is_err(), "no such dump");
+        let blog = query(docker, &access, "blog", "SELECT title FROM posts;").await;
+        assert_eq!(blog.trim(), BLOG_MARKER, "blog survives an unreadable dump");
+
         // Replacing, when asked, swaps in the dump's data.
         query(docker, &access, "shop_restored", "DELETE FROM orders;").await;
         restore_into(&access, docker, client, BUCKET, &key, "shop_restored", true)
@@ -1017,7 +1090,7 @@ mod with_database {
         service: &DatabaseBackupService,
         expires_at: Option<DateTime<Utc>>,
     ) -> database_backups::Model {
-        database_backups::ActiveModel {
+        let backup = database_backups::ActiveModel {
             project_id: Set(1),
             service_id: Set(10),
             database_name: Set("shop".to_string()),
@@ -1026,16 +1099,27 @@ mod with_database {
             status: Set(STATUS_COMPLETED.to_string()),
             trigger: Set(TRIGGER_MANUAL.to_string()),
             s3_source_id: Set(Some(3)),
-            s3_key: Set(Some(
-                "database_backups/postgres/shared-pg/shop/x.dump".to_string(),
-            )),
             expires_at: Set(expires_at),
             created_at: Set(Utc::now()),
             ..Default::default()
         }
         .insert(service.db.as_ref())
         .await
-        .expect("insert backup")
+        .expect("insert backup");
+        let key = engine::dump_key(
+            "",
+            DatabaseEngine::Postgres,
+            "shared-pg",
+            "shop",
+            backup.id,
+            Utc::now(),
+        );
+        let mut located = backup.into_active_model();
+        located.s3_key = Set(Some(key));
+        located
+            .update(service.db.as_ref())
+            .await
+            .expect("store the dump's key")
     }
 
     async fn backups_of(service: &DatabaseBackupService) -> Vec<database_backups::Model> {
@@ -1215,5 +1299,77 @@ mod with_database {
                 .expect("sharers"),
             vec![2]
         );
+    }
+
+    #[tokio::test]
+    async fn a_retention_change_leaves_the_expression_and_next_run_alone() {
+        let Some((_db, service)) = shared_server().await else {
+            return;
+        };
+        let schedule = insert_schedule(&service, Vec::new()).await;
+        let updated = service
+            .update_schedule(
+                1,
+                schedule.id,
+                ScheduleChanges {
+                    cron_expression: None,
+                    retention_days: Some(30),
+                    enabled: None,
+                },
+            )
+            .await
+            .expect("update retention");
+        assert_eq!(updated.retention_days, 30);
+        assert_eq!(updated.cron_expression, schedule.cron_expression);
+        assert_eq!(
+            updated.next_run_at.map(|at| at.timestamp()),
+            schedule.next_run_at.map(|at| at.timestamp()),
+            "the next run is not recomputed"
+        );
+
+        // Re-enabling a disabled schedule moves its next run to the future.
+        service
+            .update_schedule(
+                1,
+                schedule.id,
+                ScheduleChanges {
+                    cron_expression: None,
+                    retention_days: None,
+                    enabled: Some(false),
+                },
+            )
+            .await
+            .expect("disable");
+        let enabled = service
+            .update_schedule(
+                1,
+                schedule.id,
+                ScheduleChanges {
+                    cron_expression: None,
+                    retention_days: None,
+                    enabled: Some(true),
+                },
+            )
+            .await
+            .expect("enable");
+        assert!(enabled.enabled);
+        assert!(enabled.next_run_at.is_some_and(|at| at > Utc::now()));
+
+        let missing = service
+            .update_schedule(
+                2,
+                schedule.id,
+                ScheduleChanges {
+                    cron_expression: None,
+                    retention_days: Some(3),
+                    enabled: None,
+                },
+            )
+            .await
+            .expect_err("another project's schedule");
+        assert!(matches!(
+            missing,
+            DatabaseBackupError::ScheduleNotFound { .. }
+        ));
     }
 }

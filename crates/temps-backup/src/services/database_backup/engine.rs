@@ -618,10 +618,12 @@ impl ServerAccess {
 
     /// Stream the dump at `key` in `bucket` into `database`, which must
     /// already exist.
+    /// Load `body`, a dump opened with [`open_dump`] from `bucket`/`key`,
+    /// into `database`.
     pub async fn restore_from_s3(
         &self,
         docker: &Docker,
-        client: &aws_sdk_s3::Client,
+        body: aws_sdk_s3::primitives::ByteStream,
         bucket: &str,
         key: &str,
         database: &str,
@@ -634,16 +636,7 @@ impl ServerAccess {
             key: key.to_string(),
             reason,
         };
-        let object = client
-            .get_object()
-            .bucket(bucket)
-            .key(key)
-            .send()
-            .await
-            .map_err(|error| {
-                storage_error(aws_sdk_s3::error::DisplayErrorContext(&error).to_string())
-            })?;
-        let mut body = object.body;
+        let mut body = body;
 
         let exec_error = |step: &'static str, reason: String| DatabaseDumpError::Exec {
             service_id: self.service_id,
@@ -808,6 +801,50 @@ pub fn dump_key(
     }
 }
 
+/// Open the dump at `bucket`/`key` for reading. A restore opens it before it
+/// touches the target database, so a missing or unreadable dump changes
+/// nothing.
+pub async fn open_dump(
+    client: &aws_sdk_s3::Client,
+    bucket: &str,
+    key: &str,
+) -> Result<aws_sdk_s3::primitives::ByteStream, DatabaseDumpError> {
+    client
+        .get_object()
+        .bucket(bucket)
+        .key(key)
+        .send()
+        .await
+        .map(|object| object.body)
+        .map_err(|error| DatabaseDumpError::Storage {
+            bucket: bucket.to_string(),
+            key: key.to_string(),
+            reason: aws_sdk_s3::error::DisplayErrorContext(&error).to_string(),
+        })
+}
+
+/// Whether `key` is where [`dump_key`] puts backup `backup_id` of `database`:
+/// `.../database_backups/<engine>/<service>/<database>/<when>-<id>.<ext>`,
+/// with no `.` or `..` segment. A stored key is checked against the row's
+/// own identity before it is read, served or deleted, so a wrong key can
+/// never hand one project another dump.
+pub fn key_belongs_to(key: &str, engine: DatabaseEngine, database: &str, backup_id: i32) -> bool {
+    let segments: Vec<&str> = key.split('/').collect();
+    if segments
+        .iter()
+        .any(|segment| segment.is_empty() || *segment == "." || *segment == "..")
+    {
+        return false;
+    }
+    let [.., root, engine_segment, _service, database_segment, file] = segments.as_slice() else {
+        return false;
+    };
+    *root == "database_backups"
+        && *engine_segment == engine.as_str()
+        && *database_segment == database
+        && file.ends_with(&format!("-{backup_id}.{}", engine.file_extension()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -961,5 +998,44 @@ mod tests {
             dump_key("", DatabaseEngine::Mariadb, "shared", "shop", 1, at),
             "database_backups/mariadb/shared/shop/20261207T030000Z-1.sql.gz"
         );
+    }
+
+    #[test]
+    fn a_stored_key_must_be_the_dumps_own() {
+        let at = chrono::Utc::now();
+        let key = dump_key(
+            "tenant",
+            DatabaseEngine::Postgres,
+            "shared-pg",
+            "shop",
+            5,
+            at,
+        );
+        assert!(key_belongs_to(&key, DatabaseEngine::Postgres, "shop", 5));
+        assert!(
+            !key_belongs_to(&key, DatabaseEngine::Postgres, "shop", 6),
+            "another dump"
+        );
+        assert!(
+            !key_belongs_to(&key, DatabaseEngine::Postgres, "blog", 5),
+            "another database"
+        );
+        assert!(
+            !key_belongs_to(&key, DatabaseEngine::Mariadb, "shop", 5),
+            "another engine"
+        );
+        let bare = dump_key("", DatabaseEngine::Mariadb, "maria", "shop", 7, at);
+        assert!(key_belongs_to(&bare, DatabaseEngine::Mariadb, "shop", 7));
+        for forged in [
+            "backups/whole-server.tar.gz",
+            "database_backups/postgres/x/shop/../blog/a-5.dump",
+            "database_backups/postgres/x/shop//a-5.dump",
+            "tenant/other/postgres/x/shop/a-5.dump",
+        ] {
+            assert!(
+                !key_belongs_to(forged, DatabaseEngine::Postgres, "shop", 5),
+                "{forged}"
+            );
+        }
     }
 }

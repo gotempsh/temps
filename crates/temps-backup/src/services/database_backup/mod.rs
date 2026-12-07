@@ -35,6 +35,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use cron::Schedule;
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, IntoActiveModel,
     PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
@@ -381,7 +382,7 @@ impl DatabaseBackupService {
                 );
             }
         }
-        if let Err(error) = finished.update(self.db.as_ref()).await {
+        if let Err(error) = persist_with_retry(self.db.as_ref(), finished).await {
             error!(backup_id, error = %error, "could not record the database backup's outcome");
         }
     }
@@ -510,7 +511,25 @@ impl DatabaseBackupService {
                 restore_id: restore.id,
             });
         }
-        if let (Some(s3_source_id), Some(key)) = (locked.s3_source_id, locked.s3_key.as_deref()) {
+        let engine =
+            DatabaseEngine::from_stored(&locked.engine).unwrap_or(DatabaseEngine::Postgres);
+        let object = match (locked.s3_source_id, locked.s3_key.as_deref()) {
+            (Some(s3_source_id), Some(key))
+                if engine::key_belongs_to(key, engine, &locked.database_name, locked.id) =>
+            {
+                Some((s3_source_id, key))
+            }
+            (Some(_), Some(key)) => {
+                warn!(
+                    backup_id = locked.id,
+                    key,
+                    "a database backup's stored location is not its own; deleting the row only"
+                );
+                None
+            }
+            _ => None,
+        };
+        if let Some((s3_source_id, key)) = object {
             let (source, client) = self.storage(s3_source_id, "delete the dump").await?;
             client
                 .delete_object()
@@ -740,7 +759,7 @@ impl DatabaseBackupService {
                 );
             }
         }
-        if let Err(error) = finished.update(self.db.as_ref()).await {
+        if let Err(error) = persist_with_retry(self.db.as_ref(), finished).await {
             error!(restore_id, error = %error, "could not record the database restore's outcome");
         }
     }
@@ -897,30 +916,78 @@ impl DatabaseBackupService {
         })
     }
 
+    /// Change only the fields `changes` carries. A new expression gets its
+    /// own next run; re-enabling recomputes the next run from the stored
+    /// expression, and only if nobody changed that expression meanwhile.
     pub async fn update_schedule(
         &self,
         project_id: i32,
         schedule_id: i32,
         changes: ScheduleChanges,
     ) -> Result<database_backup_schedules::Model> {
-        let current = self.get_schedule(project_id, schedule_id).await?;
-        let cron_expression = changes
-            .cron_expression
-            .unwrap_or_else(|| current.cron_expression.clone());
-        let next_run = next_run_after(&cron_expression, Utc::now())?;
         if let Some(retention_days) = changes.retention_days {
             validate_retention(retention_days)?;
         }
-        let mut active = current.into_active_model();
-        active.cron_expression = Set(cron_expression);
-        active.next_run_at = Set(next_run);
-        if let Some(retention_days) = changes.retention_days {
-            active.retention_days = Set(retention_days);
+        let now = Utc::now();
+        let new_expression = match &changes.cron_expression {
+            Some(expression) => Some((expression.clone(), next_run_after(expression, now)?)),
+            None => None,
+        };
+        // Three tries: each is lost only to a concurrent change of the
+        // expression this one did not set.
+        for _ in 0..3 {
+            let current = self.get_schedule(project_id, schedule_id).await?;
+            let mut update = database_backup_schedules::Entity::update_many()
+                .col_expr(
+                    database_backup_schedules::Column::UpdatedAt,
+                    Expr::value(now),
+                )
+                .filter(database_backup_schedules::Column::Id.eq(schedule_id))
+                .filter(database_backup_schedules::Column::ProjectId.eq(project_id));
+            if let Some((expression, next_run)) = &new_expression {
+                update = update
+                    .col_expr(
+                        database_backup_schedules::Column::CronExpression,
+                        Expr::value(expression.clone()),
+                    )
+                    .col_expr(
+                        database_backup_schedules::Column::NextRunAt,
+                        Expr::value(*next_run),
+                    );
+            } else if changes.enabled == Some(true) && !current.enabled {
+                let next_run = next_scheduled_run(&current.cron_expression, now)?;
+                update = update
+                    .col_expr(
+                        database_backup_schedules::Column::NextRunAt,
+                        Expr::value(next_run),
+                    )
+                    .filter(
+                        database_backup_schedules::Column::CronExpression
+                            .eq(current.cron_expression.clone()),
+                    );
+            }
+            if let Some(retention_days) = changes.retention_days {
+                update = update.col_expr(
+                    database_backup_schedules::Column::RetentionDays,
+                    Expr::value(retention_days),
+                );
+            }
+            if let Some(enabled) = changes.enabled {
+                update = update.col_expr(
+                    database_backup_schedules::Column::Enabled,
+                    Expr::value(enabled),
+                );
+            }
+            if update.exec(self.db.as_ref()).await?.rows_affected > 0 {
+                return self.get_schedule(project_id, schedule_id).await;
+            }
         }
-        if let Some(enabled) = changes.enabled {
-            active.enabled = Set(enabled);
-        }
-        Ok(active.update(self.db.as_ref()).await?)
+        Err(DatabaseBackupError::Validation {
+            field: "cron_expression",
+            message: format!(
+                "schedule {schedule_id} kept changing while it was being updated; try again"
+            ),
+        })
     }
 
     pub async fn delete_schedule(
@@ -1032,19 +1099,14 @@ pub(crate) async fn restore_into(
     target: &str,
     replace: bool,
 ) -> Result<()> {
+    // Open the dump first: if it cannot be read, the target is untouched.
+    let body = engine::open_dump(client, bucket, key).await?;
     if replace {
         access.drop_database(docker, target).await?;
     }
     access.create_database(docker, target).await?;
     let loaded = access
-        .restore_from_s3(
-            docker,
-            client,
-            bucket,
-            key,
-            target,
-            &CancellationToken::new(),
-        )
+        .restore_from_s3(docker, body, bucket, key, target, &CancellationToken::new())
         .await;
     if let Err(failure) = loaded {
         if let Err(cleanup) = access.drop_database(docker, target).await {
@@ -1137,13 +1199,7 @@ pub(crate) fn databases_of_project(
         let on_service: Vec<(i32, String, &temps_providers::services::LinkedDatabase)> = linked
             .iter()
             .filter(|(service_id, _)| *service_id == service.id)
-            .map(|(_, linked)| {
-                (
-                    linked.project_id,
-                    name_on(*engine, &linked.database),
-                    linked,
-                )
-            })
+            .map(|(_, linked)| (linked.project_id, name_on(*engine, linked), linked))
             .collect();
         for (owner, name, linked) in &on_service {
             if *owner != project_id
@@ -1181,14 +1237,42 @@ pub(crate) fn databases_of_project(
     databases
 }
 
-/// The name a link's database has on a server of `engine`.
-fn name_on(engine: DatabaseEngine, name: &str) -> String {
+/// Attempts [`persist_with_retry`] makes, waiting 1, 2, 4 and 8 seconds
+/// between them.
+const OUTCOME_WRITE_ATTEMPTS: u32 = 5;
+
+/// Write a finished run's row, retrying a failed write with backoff: the
+/// dump or restore already happened and is not run again, and a row left
+/// `running` would hold its database until the next restart.
+pub(crate) async fn persist_with_retry<A>(
+    db: &DatabaseConnection,
+    active: A,
+) -> std::result::Result<(), sea_orm::DbErr>
+where
+    A: ActiveModelTrait + sea_orm::ActiveModelBehavior + Send + Clone,
+    <A::Entity as EntityTrait>::Model: IntoActiveModel<A>,
+{
+    let mut attempt = 1;
+    loop {
+        match active.clone().update(db).await {
+            Ok(_) => return Ok(()),
+            Err(error) if attempt < OUTCOME_WRITE_ATTEMPTS => {
+                warn!(attempt, error = %error, "could not record a finished run; retrying");
+                tokio::time::sleep(std::time::Duration::from_secs(1 << (attempt - 1))).await;
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// The name a link's database has on a server of `engine`: what that
+/// engine's provider makes of the link's scoped name.
+fn name_on(engine: DatabaseEngine, linked: &temps_providers::services::LinkedDatabase) -> String {
     match engine {
-        DatabaseEngine::Postgres => name.to_string(),
-        // The MariaDB provider normalizes the same scoped name with its own
-        // rule; for Temps' slugs and custom names the two agree.
+        DatabaseEngine::Postgres => linked.database.clone(),
         DatabaseEngine::Mariadb => {
-            temps_providers::externalsvc::MariaDbService::normalize_database_name(name)
+            temps_providers::externalsvc::MariaDbService::normalize_database_name(&linked.scope)
         }
     }
 }
@@ -1205,9 +1289,7 @@ pub(crate) fn projects_sharing(
     linked
         .iter()
         .filter(|(on, linked)| {
-            *on == service_id
-                && linked.project_id != except
-                && name_on(engine, &linked.database) == database
+            *on == service_id && linked.project_id != except && name_on(engine, linked) == database
         })
         .map(|(_, linked)| linked.project_id)
         .collect::<BTreeSet<i32>>()
@@ -1225,7 +1307,23 @@ fn completed_location(
         backup.s3_source_id,
         backup.s3_key.clone(),
     ) {
-        (STATUS_COMPLETED, Some(source), Some(key)) => Ok((source, key)),
+        (STATUS_COMPLETED, Some(source), Some(key)) => {
+            let engine =
+                DatabaseEngine::from_stored(&backup.engine).unwrap_or(DatabaseEngine::Postgres);
+            if engine::key_belongs_to(&key, engine, &backup.database_name, backup.id) {
+                Ok((source, key))
+            } else {
+                Err(DatabaseBackupError::Storage {
+                    s3_source_id: source,
+                    operation: "find the dump",
+                    reason: format!(
+                        "the stored location of database backup {} is not where its dump is \
+                         kept; refusing to use it",
+                        backup.id
+                    ),
+                })
+            }
+        }
         (STATUS_COMPLETED, None, _) => Err(DatabaseBackupError::Storage {
             s3_source_id: 0,
             operation: "find the dump",

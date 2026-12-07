@@ -82,6 +82,71 @@ async fn delete_s3_source_refuses_retained_backup_records_before_delete() {
 }
 
 #[tokio::test]
+async fn delete_s3_source_refuses_a_source_holding_per_database_backups() {
+    let source = s3_sources::Model {
+        id: 18,
+        backing_service_id: None,
+        name: "database-dumps".to_string(),
+        bucket_name: "backups".to_string(),
+        bucket_path: "tenant".to_string(),
+        access_key_id: "key".to_string(),
+        secret_key: "secret".to_string(),
+        session_token: None,
+        credentials_expire_at: None,
+        region: "us-east-1".to_string(),
+        endpoint: None,
+        force_path_style: Some(true),
+        is_default: false,
+        managed_by_cloud: false,
+        lifecycle_reconcile_failed_at: None,
+        lifecycle_reconcile_generation: 0,
+        worker_credentials: "scoped".to_string(),
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let count_row = |count: i64| {
+        let mut row = std::collections::BTreeMap::new();
+        row.insert("num_items".to_string(), sea_orm::Value::BigInt(Some(count)));
+        row
+    };
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![source.clone()]])
+            .append_exec_results([MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
+            .append_query_results(vec![vec![source]])
+            // No schedules, no whole-server backups, three per-database dumps.
+            .append_query_results(vec![vec![count_row(0)]])
+            .append_query_results(vec![vec![count_row(0)]])
+            .append_query_results(vec![vec![count_row(3)]])
+            .into_connection(),
+    );
+    let service = build_service_for_mock(db.clone()).expect("mock service should construct");
+
+    let error = service
+        .delete_s3_source(18)
+        .await
+        .expect_err("per-database dumps must block source deletion");
+
+    assert!(matches!(
+        error,
+        BackupError::Validation(message)
+            if message.contains("database-dumps") && message.contains("3 per-database backup(s)")
+    ));
+    drop(service);
+    let db = Arc::try_unwrap(db).expect("service must release the mock database");
+    assert!(
+        !db.into_transaction_log()
+            .iter()
+            .flat_map(|transaction| transaction.statements())
+            .any(|statement| statement.sql.starts_with("DELETE")),
+        "validation must stop before DELETE"
+    );
+}
+
+#[tokio::test]
 async fn delete_s3_source_refuses_a_cloud_managed_row() {
     let source = s3_sources::Model {
         id: 21,
