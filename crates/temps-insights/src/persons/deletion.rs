@@ -228,6 +228,8 @@ struct JobRow {
     emails_redacted: i64,
     revenue_events_anonymized: i64,
     ai_usage_untagged: i64,
+    error_groups_redacted: i64,
+    notifications_deleted: i64,
     attempts: i32,
     last_error: Option<String>,
     retry_after: Option<DateTime<Utc>>,
@@ -240,7 +242,8 @@ struct JobRow {
 const JOB_COLUMNS: &str = "id, project_id, subject_kind, user_id_sha256, visitor_ids, status, \
      visitors_deleted, events_deleted, replays_deleted, error_events_deleted, \
      request_logs_deleted, sessions_deleted, performance_metrics_deleted, emails_deleted, \
-     emails_redacted, revenue_events_anonymized, ai_usage_untagged, attempts, last_error, retry_after, \
+     emails_redacted, revenue_events_anonymized, ai_usage_untagged, error_groups_redacted, \
+     notifications_deleted, attempts, last_error, retry_after, \
      replica_pending, created_at, started_at, completed_at";
 
 impl JobRow {
@@ -263,6 +266,8 @@ impl JobRow {
             emails_redacted: self.emails_redacted,
             revenue_events_anonymized: self.revenue_events_anonymized,
             ai_usage_untagged: self.ai_usage_untagged,
+            error_groups_redacted: self.error_groups_redacted,
+            notifications_deleted: self.notifications_deleted,
             attempts: self.attempts,
             last_error: self.last_error,
             retry_after: self.retry_after,
@@ -295,6 +300,14 @@ struct PendingRow {
     replica_sessions_pending: Vec<i32>,
 }
 
+/// A queued deletion and the hash of the user id it deletes, if the person
+/// is identified.
+#[derive(Debug, Clone)]
+pub struct QueuedDeletion {
+    pub deletion: PersonDeletionResponse,
+    pub user_id_sha256: Option<String>,
+}
+
 /// What one batch deleted or anonymised.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct DeletionProgress {
@@ -309,6 +322,13 @@ pub struct DeletionProgress {
     pub emails_redacted: i64,
     pub revenue_events_anonymized: i64,
     pub ai_usage_untagged: i64,
+    pub error_groups_redacted: i64,
+    pub notifications_deleted: i64,
+}
+
+#[derive(Debug, FromQueryResult)]
+struct ErrorGroupTitle {
+    title: String,
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -378,6 +398,79 @@ fn without_addresses(column: &str, list: &str) -> String {
     )
 }
 
+/// Remove the person's text from the error groups their events opened, after
+/// their error events are deleted, in the caller's transaction.
+///
+/// A group takes its title and message from the event that opened it
+/// (`error_groups.visitor_id`), and an app's error message can name the
+/// person ("... for user 42"). Such a group is kept, with its status,
+/// assignee and issue links, and re-titled from its earliest remaining
+/// event, as if that one had opened it; with none left it keeps only the
+/// error type. Its similarity embedding, computed from the message, is
+/// cleared. The group then points at the visitor whose text it now shows,
+/// so a later batch of the same person redacts it again.
+///
+/// The in-app notifications of a new error repeat the group's old title;
+/// those of this project are deleted. Copies already delivered by email,
+/// Slack or webhook cannot be recalled. Returns (groups redacted,
+/// notifications deleted).
+async fn redact_error_text<C: ConnectionTrait>(
+    txn: &C,
+    project_id: i32,
+    ids: &[i32],
+) -> Result<(i64, i64), (&'static str, sea_orm::DbErr)> {
+    let mut b = Binds::default();
+    let p = b.push(project_id);
+    let visitors = b.push(ids.to_vec());
+    // The old titles, read and replaced in one statement: `old` is the row
+    // as it was before this UPDATE.
+    let sql = format!(
+        "UPDATE error_groups g SET \
+             title = COALESCE(CASE WHEN btrim(f.exception_value) <> '' \
+                                   THEN f.exception_type || ': ' || left(f.exception_value, 100) \
+                                   ELSE f.exception_type END, g.error_type), \
+             message_template = COALESCE(f.exception_value, f.exception_type), \
+             embedding = NULL, \
+             visitor_id = f.visitor_id, \
+             updated_at = now() \
+         FROM error_groups old \
+         LEFT JOIN LATERAL ( \
+             SELECT e.exception_type, e.exception_value, e.visitor_id FROM error_events e \
+             WHERE e.error_group_id = old.id AND e.project_id = old.project_id \
+             ORDER BY e.timestamp, e.id LIMIT 1 \
+         ) f ON true \
+         WHERE g.id = old.id AND old.project_id = {p} AND old.visitor_id = ANY({visitors}::int4[]) \
+         RETURNING old.title"
+    );
+    let titles: Vec<String> = ErrorGroupTitle::find_by_statement(statement(sql, b))
+        .all(txn)
+        .await
+        .map_err(|e| ("remove the person's text from error groups", e))?
+        .into_iter()
+        .map(|r| r.title)
+        .collect();
+    if titles.is_empty() {
+        return Ok((0, 0));
+    }
+    let redacted = titles.len() as i64;
+    // Error alert notifications carry the project's slug in their JSON
+    // metadata (`"project":"<slug>"`) and the group's title as their own.
+    let mut b = Binds::default();
+    let p = b.push(project_id);
+    let titles = b.push(titles);
+    let sql = format!(
+        "DELETE FROM notifications n \
+         WHERE n.title = ANY({titles}::text[]) \
+           AND strpos(n.metadata, '\"project\":' || to_json((SELECT slug FROM projects WHERE id = {p}))::text) > 0"
+    );
+    let notifications = txn
+        .execute(statement(sql, b))
+        .await
+        .map_err(|e| ("delete the in-app notifications of the person's errors", e))?
+        .rows_affected() as i64;
+    Ok((redacted, notifications))
+}
+
 /// Delete or anonymise every row of a batch of a person's visitors, in the
 /// caller's transaction. Errors carry what was being deleted.
 async fn delete_person_rows<C: ConnectionTrait>(
@@ -429,6 +522,10 @@ async fn delete_person_rows<C: ConnectionTrait>(
         b.push(ids.to_vec())
     );
     progress.error_events = run(txn, "delete error events", sql, b).await? as i64;
+
+    let (redacted, notifications) = redact_error_text(txn, project_id, ids).await?;
+    progress.error_groups_redacted = redacted;
+    progress.notifications_deleted = notifications;
 
     // Request logs carry the IP address, user agent and paths. Each one is
     // linked to the visitor or to one of its sessions, and written by the
@@ -633,6 +730,19 @@ impl PersonDeletionService {
         key: &PersonKey,
         requested_by: Option<i32>,
     ) -> Result<PersonDeletionResponse, InsightsError> {
+        Ok(self.queue(project_id, key, requested_by).await?.deletion)
+    }
+
+    /// [`Self::request`], also returning the SHA-256 of the user id the
+    /// request resolved to. A request by `visitor_id` for an identified
+    /// visitor deletes the whole person, so the hash comes from the job, not
+    /// from the request: the audit entry names the person actually deleted.
+    pub async fn queue(
+        &self,
+        project_id: i32,
+        key: &PersonKey,
+        requested_by: Option<i32>,
+    ) -> Result<QueuedDeletion, InsightsError> {
         // A visitor that belongs to an identified person stands for the whole
         // person: deleting one device and keeping the others would leave the
         // data subject in the data.
@@ -703,7 +813,11 @@ impl PersonDeletionService {
             visitors = row.visitor_ids.len(),
             "Person deletion queued"
         );
-        Ok(row.into_response())
+        let user_id_sha256 = row.user_id_sha256.clone();
+        Ok(QueuedDeletion {
+            deletion: row.into_response(),
+            user_id_sha256,
+        })
     }
 
     /// The user id of one visitor, if it is identified.
@@ -777,6 +891,9 @@ impl PersonDeletionService {
             .all(self.db.as_ref())
             .await
             .map_err(InsightsError::db(project_id, "list person deletions"))?;
+        if rows.is_empty() {
+            crate::common::ensure_project(self.db.as_ref(), project_id).await?;
+        }
         let mut b = Binds::default();
         let sql = format!(
             "SELECT COUNT(*)::bigint AS total FROM analytics_person_deletions WHERE project_id = {}",
@@ -1084,6 +1201,8 @@ impl PersonDeletionService {
                  emails_deleted = emails_deleted + {}, emails_redacted = emails_redacted + {}, \
                  revenue_events_anonymized = revenue_events_anonymized + {}, \
                  ai_usage_untagged = ai_usage_untagged + {}, \
+                 error_groups_redacted = error_groups_redacted + {}, \
+                 notifications_deleted = notifications_deleted + {}, \
                  replica_pending = ARRAY(SELECT DISTINCT v FROM unnest(replica_pending || {}::int4[]) AS v), \
                  replica_sessions_pending = \
                      ARRAY(SELECT DISTINCT v FROM unnest(replica_sessions_pending || {}::int4[]) AS v), \
@@ -1100,6 +1219,8 @@ impl PersonDeletionService {
             b.push(progress.emails_redacted),
             b.push(progress.revenue_events_anonymized),
             b.push(progress.ai_usage_untagged),
+            b.push(progress.error_groups_redacted),
+            b.push(progress.notifications_deleted),
             b.push(owed),
             b.push(owed_sessions),
             b.push(job.id),
@@ -1274,6 +1395,8 @@ mod tests {
             ("emails_redacted".to_string(), 0i64.into()),
             ("revenue_events_anonymized".to_string(), 0i64.into()),
             ("ai_usage_untagged".to_string(), 0i64.into()),
+            ("error_groups_redacted".to_string(), 0i64.into()),
+            ("notifications_deleted".to_string(), 0i64.into()),
             ("attempts".to_string(), 1.into()),
             ("last_error".to_string(), Option::<String>::None.into()),
             (
@@ -1391,6 +1514,8 @@ mod tests {
                 "count".to_string(),
                 sea_orm::Value::from(2i64),
             )])]])
+            // no error group was opened by these visitors
+            .append_query_results([Vec::<BTreeMap<String, sea_orm::Value>>::new()])
             .append_exec_results(
                 [
                     1,  // set_config

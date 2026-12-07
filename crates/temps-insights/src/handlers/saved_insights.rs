@@ -422,4 +422,58 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     }
+
+    /// No saved insight and no project: a 404, like the capability
+    /// endpoint, not an empty list.
+    #[tokio::test]
+    async fn listing_an_unknown_project_is_a_problem_details_404() {
+        use std::collections::BTreeMap;
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![BTreeMap::from([(
+                "num_items".to_string(),
+                sea_orm::Value::from(0i64),
+            )])]])
+            .append_query_results([Vec::<BTreeMap<String, sea_orm::Value>>::new()])
+            .append_query_results([vec![BTreeMap::from([(
+                "found".to_string(),
+                sea_orm::Value::from(false),
+            )])]]);
+        let (status, body) = send(
+            state(db),
+            "GET",
+            "/projects/404/saved-insights",
+            Some(reader()),
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["detail"], "Project 404 not found");
+    }
+
+    #[tokio::test]
+    async fn an_empty_list_of_a_live_project_is_200() {
+        use std::collections::BTreeMap;
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![BTreeMap::from([(
+                "num_items".to_string(),
+                sea_orm::Value::from(0i64),
+            )])]])
+            .append_query_results([Vec::<BTreeMap<String, sea_orm::Value>>::new()])
+            .append_query_results([vec![BTreeMap::from([(
+                "found".to_string(),
+                sea_orm::Value::from(true),
+            )])]]);
+        let (status, body) = send(
+            state(db),
+            "GET",
+            "/projects/1/saved-insights",
+            Some(reader()),
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], 0);
+    }
 }

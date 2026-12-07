@@ -18,7 +18,7 @@ use temps_analytics_events::services::{
 };
 use temps_analytics_funnels::goals::AnalyticsGoalService;
 use temps_analytics_funnels::services::FunnelService;
-use temps_core::analytics_series::AnalyticsSeriesSource;
+use temps_core::analytics_series::{AnalyticsAlertWiring, AnalyticsSeriesSource};
 use temps_core::plugin::{
     PluginContext, PluginError, PluginRoutes, ServiceRegistrationContext, TempsPlugin,
 };
@@ -128,8 +128,9 @@ impl TempsPlugin for InsightsPlugin {
             )));
             context.register_service(impact);
             // Visitors and conversions per window for metric alert rules
-            // (ADR-126 D5); the OTel plugin picks it up once every plugin
-            // has registered.
+            // (ADR-126 D5); the OTel plugin hands it to its alert evaluator
+            // in `initialize_plugin_services`, once every plugin has
+            // registered (OTel registers before this plugin).
             context.register_service(Arc::new(AnalyticsSeriesProvider::new(
                 db.clone(),
                 goals.clone(),
@@ -159,7 +160,11 @@ impl TempsPlugin for InsightsPlugin {
             context.register_service(Arc::new(SavedInsightService::new(db.clone())));
             context.register_service(Arc::new(PersonService::new(db.clone(), goals)));
             context.register_service(Arc::new(PersonDeletionService::new(db.clone(), clickhouse)));
-            context.register_service(Arc::new(CapabilityService::new(db, profile)));
+            // Marked by the OTel plugin once its alert evaluator holds the
+            // analytics series above; read by the capability endpoint.
+            let alert_wiring = Arc::new(AnalyticsAlertWiring::new());
+            context.register_service(alert_wiring.clone());
+            context.register_service(Arc::new(CapabilityService::new(db, profile, alert_wiring)));
             debug!(?profile, "Insights plugin services registered");
             Ok(())
         })

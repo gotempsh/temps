@@ -265,6 +265,9 @@ impl PersonService {
             .all(self.db.as_ref())
             .await
             .map_err(InsightsError::db(project_id, "search persons"))?;
+        if rows.is_empty() {
+            crate::common::ensure_project(self.db.as_ref(), project_id).await?;
+        }
         let total = rows.first().map_or(0, |r| r.total.max(0) as u64);
         let truncated = rows.first().is_some_and(|r| r.truncated);
         Ok(PersonSearchResponse {

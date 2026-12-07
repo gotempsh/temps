@@ -391,6 +391,13 @@ pub struct PersonDeletionResponse {
     /// AI usage rows whose `user:<user id>` tag was removed; token counts
     /// and cost stay.
     pub ai_usage_untagged: i64,
+    /// Error groups opened by one of the person's events, whose title and
+    /// message (taken from that event) were replaced with those of the
+    /// group's earliest remaining event, or the bare error type.
+    pub error_groups_redacted: i64,
+    /// In-app notifications of those errors, deleted with the old title.
+    /// Copies already sent by email, Slack or webhook cannot be recalled.
+    pub notifications_deleted: i64,
     pub attempts: i32,
     pub last_error: Option<String>,
     /// When a `pending` job that failed a pass is tried again. Each failure

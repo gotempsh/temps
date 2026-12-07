@@ -37,7 +37,7 @@ pub fn routes() -> Router<Arc<InsightsAppState>> {
 /// Call this first. For each insight it says whether it works now
 /// (`configured`), whether this installation's storage can compute it at all
 /// (`supported_on_backend`), and when not, why (`reason`) and where to set it
-/// up (`setup_path`). Also reports where events and request logs are stored
+/// up (`setup_path`, a web console route such as `/projects/shop/revenue`). Also reports where events and request logs are stored
 /// and whether the project tracks visitors cookieless. Example:
 /// `GET /projects/12/insights/capabilities`.
 #[utoipa::path(
@@ -110,6 +110,7 @@ mod tests {
     async fn a_reader_sees_what_is_missing() {
         let db = MockDatabase::new(DatabaseBackend::Postgres).append_query_results([vec![
             BTreeMap::from([
+                ("slug".to_string(), sea_orm::Value::from("shop")),
                 (
                     "identity_mode".to_string(),
                     sea_orm::Value::from("persistent"),
@@ -137,7 +138,7 @@ mod tests {
             .find(|f| f["feature"] == "person_conversions")
             .unwrap();
         assert_eq!(conversions["configured"], false);
-        assert_eq!(conversions["setup_path"], "/projects/1/analytics/goals");
+        assert_eq!(conversions["setup_path"], "/projects/shop/analytics");
     }
 
     #[tokio::test]

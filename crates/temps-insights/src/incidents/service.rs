@@ -16,7 +16,7 @@ use chrono::{DateTime, Duration, Utc};
 use sea_orm::{DatabaseConnection, FromQueryResult};
 
 use super::types::*;
-use crate::common::{statement, Binds};
+use crate::common::{console, statement, Binds};
 use crate::error::InsightsError;
 use crate::impact::service::Unavailable;
 use crate::impact::{ChangeKind, ImpactService};
@@ -389,7 +389,9 @@ impl IncidentImpactService {
                 reason: "No payment was recorded during the incident or at the same hours of the \
                          weeks before; connect a revenue integration to measure revenue"
                     .into(),
-                setup_path: Some(format!("/projects/{project_id}/revenue/integrations")),
+                setup_path: console::project_slug(&self.db, project_id)
+                    .await
+                    .map(|slug| console::revenue(&slug)),
             }),
             Ok(found) => metrics.extend(found.into_iter().map(summarize)),
             Err(e) => unavailable.push(failed(IncidentMetricKind::Revenue, e)),

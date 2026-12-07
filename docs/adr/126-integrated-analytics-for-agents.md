@@ -61,6 +61,13 @@ No console UI in this round. Every endpoint is built for an agent first:
 - a capability endpoint, `GET /projects/{project_id}/insights/capabilities`,
   that says per feature whether it can answer (`configured`, `reason`,
   `setup_path`) and which answers this installation's storage cannot give.
+  `setup_path` is a web console route that fixes what is missing
+  (`/projects/{slug}/analytics` for goals, `/projects/{slug}/revenue`,
+  `/projects/{slug}/analytics/settings` for the identity mode,
+  `/settings/ai-providers`), never an API path; a `Not Configured` (422)
+  problem carries the same route as a `setup_path` member. A cookieless
+  project reports persons, person conversions and revenue, experiments and
+  retention as not available, with the identity setting as the fix.
 
 ### D2. Where each query runs
 
@@ -129,7 +136,15 @@ features reuse the exact matching the Conversions card uses.
     referrer); their web-vitals samples; and the sent emails addressed only
     to their `email` trait, with those emails' opens and clicks;
   - **redacted:** sent emails also addressed to others lose the person's
-    address and the person's opens and clicks, and stay for the others;
+    address and the person's opens and clicks, and stay for the others.
+    An error group opened by one of their events took its title and
+    message from it, and an app's message can name the person: the group
+    is kept (status, assignee, issue links) and re-titled from its earliest
+    remaining event, or left with only the error type when none remains;
+    its similarity embedding, computed from the message, is cleared. The
+    project's in-app notifications that repeated the old title are
+    deleted. Both are counted on the job (`error_groups_redacted`,
+    `notifications_deleted`);
   - **anonymised, kept:** revenue records of their `customer_ref` trait, and
     renewals of the same subscriptions, keep amount, currency, time, product
     and event type, because accounting rules may require keeping a record of
@@ -162,7 +177,10 @@ features reuse the exact matching the Conversions card uses.
   - **Not covered:** records that never name the visitor, a session of
     theirs, their email or customer reference, or their user id (an error
     reported by a backend SDK without the visitor link, an email to an
-    address the app never set as the trait).
+    address the app never set as the trait, an error group opened by
+    another visitor whose message names the person), and copies of an
+    error alert already delivered by email, Slack or a webhook, which
+    cannot be recalled.
 
   Each count is reported on the job. Request logs are matched from one day
   before the visitor was first seen, which bounds the scan of a high-volume
@@ -239,7 +257,12 @@ for conversions, `analytics_goal_id` (cascading on delete, like a log
 rule's saved search). Windows run from 5 minutes to one day, and a rule
 takes no labels, breakdowns or per-series alerting. The evaluator reaches the series
 through a `temps_core::analytics_series::AnalyticsSeriesSource` trait that
-`temps-insights` registers, as the log aggregator does for logs. Static
+`temps-insights` registers, as the log aggregator does for logs. The OTel
+plugin registers before insights, so it hands both sources to its evaluator
+in its initialization phase, after every plugin has registered, and marks
+the `AnalyticsAlertWiring` service insights registered; until it is marked,
+the capability endpoint reports `analytics_alerts` as not configured rather
+than ready. Static
 thresholds and the anomaly detector both work: the anomaly baseline is the
 same series over its lookback, bucketed by the rule window and capped at
 2,016 buckets, and only buckets that end before the scored window feed the
@@ -337,8 +360,10 @@ bounded query per rule per tick, never on ingest.
   service offers each stored `flag_exposure` event of a person (not a bot)
   to the recorder, which ignores flags in no running experiment without
   allocating. The writer batches 500 rows or one second. Exposures dropped
-  on a full queue, or lost in a batch that failed to insert, are counted
-  per process and reported in every experiment's results. The safety
+  on a full queue, lost in a batch that failed to insert, or stored without
+  a visitor for a flag a running experiment measures (nobody to attribute
+  them to) are counted per process and reported in every experiment's
+  results. The safety
   checker runs every five minutes in one process at a time (it holds a
   PostgreSQL advisory lock for the tick, `pg_try_advisory_xact_lock`, and a
   process that cannot take it skips the tick; every process still reloads

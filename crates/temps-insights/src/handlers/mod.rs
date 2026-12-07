@@ -150,10 +150,13 @@ impl From<InsightsError> for Problem {
                     .with_title("Not Supported On This Storage Backend")
                     .with_detail(error.to_string())
             }
-            InsightsError::NotConfigured { .. } => {
+            InsightsError::NotConfigured { ref setup_path, .. } => {
+                // The console route that fixes it, for a client to link to.
+                let setup_path = setup_path.clone();
                 problemdetails::new(StatusCode::UNPROCESSABLE_ENTITY)
                     .with_title("Not Configured")
                     .with_detail(error.to_string())
+                    .with_value("setup_path", setup_path)
             }
             InsightsError::CookielessProject { feature, .. } => {
                 problemdetails::new(StatusCode::UNPROCESSABLE_ENTITY)
@@ -209,6 +212,25 @@ pub(crate) mod test_support {
         }
     }
 
+    /// Keeps every audit entry written, as `(operation, JSON)`.
+    #[derive(Default)]
+    pub struct RecordingAuditLogger {
+        pub entries: std::sync::Mutex<Vec<(String, serde_json::Value)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl AuditLogger for RecordingAuditLogger {
+        async fn create_audit_log(&self, operation: &dyn AuditOperation) -> AuditResult<()> {
+            let json = operation.serialize()?;
+            let value = serde_json::from_str(&json).unwrap_or(serde_json::Value::String(json));
+            self.entries
+                .lock()
+                .expect("audit entries")
+                .push((operation.operation_type(), value));
+            Ok(())
+        }
+    }
+
     pub fn test_user() -> temps_entities::users::Model {
         let now = chrono::Utc::now();
         temps_entities::users::Model {
@@ -256,6 +278,17 @@ pub(crate) mod test_support {
 
     pub fn state(db: MockDatabase) -> Arc<InsightsAppState> {
         state_on(Arc::new(db.into_connection()))
+    }
+
+    /// The handlers' state, writing audit entries to `audit`.
+    pub fn state_with_audit(
+        db: MockDatabase,
+        audit: Arc<dyn AuditLogger>,
+    ) -> Arc<InsightsAppState> {
+        let state = state_on(Arc::new(db.into_connection()));
+        let mut state = Arc::try_unwrap(state).unwrap_or_else(|_| unreachable!("fresh state"));
+        state.audit_service = audit;
+        Arc::new(state)
     }
 
     /// The handlers' state over any connection, a real database included.
@@ -314,7 +347,11 @@ pub(crate) mod test_support {
             )),
             persons: Arc::new(PersonService::new(db.clone(), goals)),
             deletions: Arc::new(PersonDeletionService::new(db.clone(), None)),
-            capabilities: Arc::new(CapabilityService::new(db, StorageProfile::postgres_only())),
+            capabilities: Arc::new(CapabilityService::new(
+                db,
+                StorageProfile::postgres_only(),
+                Arc::new(temps_core::analytics_series::AnalyticsAlertWiring::new()),
+            )),
             audit_service: Arc::new(NoopAuditLogger),
             project_access_checker: None,
         })

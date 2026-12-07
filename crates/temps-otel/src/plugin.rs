@@ -1071,6 +1071,12 @@ pub struct OtelPlugin {
     /// When no plugin provides an `Arc<dyn OtelRelay>`, the slot stays loaded
     /// with `NoopOtelRelay` and the relay loop is a cheap no-op.
     relay_slot: tokio::sync::OnceCell<Arc<crate::relay::OtelRelaySlot>>,
+    /// The metric alert evaluator built in `register_services`. Its log and
+    /// analytics series come from other plugins (the log aggregator,
+    /// insights), which may register after this one, so they are handed to
+    /// it in `initialize_plugin_services`, once every plugin has registered:
+    /// the same two-phase handoff as `retention_resolver_slot`.
+    metric_alert_evaluator: tokio::sync::OnceCell<Arc<crate::services::MetricAlertEvaluator>>,
 }
 
 impl OtelPlugin {
@@ -1078,7 +1084,38 @@ impl OtelPlugin {
         Self {
             retention_resolver_slot: tokio::sync::OnceCell::new(),
             relay_slot: tokio::sync::OnceCell::new(),
+            metric_alert_evaluator: tokio::sync::OnceCell::new(),
         }
+    }
+}
+
+/// Hand the evaluator the series sources other plugins register: log lines
+/// (ADR 108 D1) and analytics visitors and conversions (ADR-126 D5). Called
+/// once every plugin has registered, so the order plugins register in cannot
+/// decide whether log or analytics alerts work. A source that is missing
+/// leaves its rules unevaluated, and each tick says so.
+fn wire_alert_series(evaluator: &crate::services::MetricAlertEvaluator, context: &PluginContext) {
+    if !evaluator.evaluates_logs() {
+        match context.get_service::<dyn temps_core::log_series::LogSeriesSource>() {
+            Some(source) => evaluator.set_log_series(source),
+            None => debug!("No log series source is registered; log alerts will not be evaluated"),
+        }
+    }
+    match context.get_service::<dyn temps_core::analytics_series::AnalyticsSeriesSource>() {
+        Some(source) => {
+            evaluator.set_analytics_series(source);
+            // Lets the insights capability endpoint report analytics alerts
+            // as ready only once something evaluates them.
+            if let Some(wiring) =
+                context.get_service::<temps_core::analytics_series::AnalyticsAlertWiring>()
+            {
+                wiring.mark_wired();
+            }
+            debug!("otel: analytics series wired into the metric alert evaluator");
+        }
+        None => debug!(
+            "No analytics series source is registered; analytics alerts will not be evaluated"
+        ),
     }
 }
 
@@ -2308,30 +2345,13 @@ impl TempsPlugin for OtelPlugin {
             // a deployment (ADR 111, D2): a bounded job every 10 minutes.
             tokio::spawn(operation_trends.run());
 
-            // Spawn the metric alert evaluator run loop (evaluator already created above).
+            // Spawn the metric alert evaluator run loop (evaluator already
+            // created above). Its log and analytics series are handed over in
+            // `initialize_plugin_services`, once every plugin has registered;
+            // until then a tick skips those rules and says so.
             {
                 let evaluator = metric_alert_evaluator;
-                // Log alerts (ADR 108 D1) count lines through the log
-                // aggregator's series source. Setting it here — after every
-                // plugin has registered — is what makes the feature
-                // independent of plugin registration order; it is a no-op
-                // when registration already supplied one.
-                match context.get_service::<dyn temps_core::log_series::LogSeriesSource>() {
-                    Some(source) => evaluator.set_log_series(source),
-                    None => debug!(
-                        "No log series source is registered; log alerts will not be evaluated"
-                    ),
-                }
-                // Analytics alerts (ADR-126 D5) count visitors and
-                // conversions through the insights plugin, set the same way.
-                match context
-                    .get_service::<dyn temps_core::analytics_series::AnalyticsSeriesSource>()
-                {
-                    Some(source) => evaluator.set_analytics_series(source),
-                    None => debug!(
-                        "No analytics series source is registered; analytics alerts will not be evaluated"
-                    ),
-                }
+                let _ = self.metric_alert_evaluator.set(evaluator.clone());
                 tokio::spawn(async move {
                     evaluator.run().await;
                 });
@@ -2367,6 +2387,10 @@ impl TempsPlugin for OtelPlugin {
                         );
                     }
                 }
+            }
+
+            if let Some(evaluator) = self.metric_alert_evaluator.get() {
+                wire_alert_series(evaluator, context);
             }
 
             // Wire in an optional OtelRelay implementation registered by a
@@ -2642,6 +2666,88 @@ async fn apply_retention_all(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── Alert series wiring (ADR-126 D5) ────────────────────────────────
+
+    struct NoSeries;
+
+    #[async_trait::async_trait]
+    impl temps_core::analytics_series::AnalyticsSeriesSource for NoSeries {
+        async fn value(
+            &self,
+            _project_id: i32,
+            _series: temps_core::analytics_series::AnalyticsSeriesKind,
+            _goal_id: Option<i32>,
+            _start: chrono::DateTime<chrono::Utc>,
+            _end: chrono::DateTime<chrono::Utc>,
+        ) -> Result<f64, temps_core::analytics_series::AnalyticsSeriesError> {
+            Ok(0.0)
+        }
+
+        async fn buckets(
+            &self,
+            _project_id: i32,
+            _series: temps_core::analytics_series::AnalyticsSeriesKind,
+            _goal_id: Option<i32>,
+            _start: chrono::DateTime<chrono::Utc>,
+            _end: chrono::DateTime<chrono::Utc>,
+            _bucket_secs: i64,
+        ) -> Result<
+            Vec<(chrono::DateTime<chrono::Utc>, f64)>,
+            temps_core::analytics_series::AnalyticsSeriesError,
+        > {
+            Ok(Vec::new())
+        }
+    }
+
+    /// The insights plugin registers after this one, so its analytics
+    /// series only exists once every plugin has registered: initialization
+    /// must hand it to the evaluator and mark analytics alerts as wired.
+    #[tokio::test]
+    async fn initialization_wires_a_series_registered_by_a_later_plugin() {
+        let plugin = OtelPlugin::new();
+        let evaluator =
+            Arc::new(crate::services::metric_alert_evaluator::tests::offline_evaluator());
+        assert!(plugin.metric_alert_evaluator.set(evaluator.clone()).is_ok());
+        assert!(!evaluator.evaluates_analytics());
+
+        // What a plugin registered after OTel provides.
+        let registry = ServiceRegistrationContext::new();
+        registry.register_service(
+            Arc::new(NoSeries) as Arc<dyn temps_core::analytics_series::AnalyticsSeriesSource>
+        );
+        let wiring = Arc::new(temps_core::analytics_series::AnalyticsAlertWiring::new());
+        registry.register_service(wiring.clone());
+
+        plugin
+            .initialize_plugin_services(&registry.create_plugin_context())
+            .await
+            .expect("initialization succeeds");
+
+        assert!(evaluator.evaluates_analytics());
+        assert!(wiring.is_wired());
+    }
+
+    /// Without an analytics source nothing is marked wired, so the
+    /// capability endpoint does not report analytics alerts as ready.
+    #[tokio::test]
+    async fn without_a_series_analytics_alerts_stay_unwired() {
+        let plugin = OtelPlugin::new();
+        let evaluator =
+            Arc::new(crate::services::metric_alert_evaluator::tests::offline_evaluator());
+        assert!(plugin.metric_alert_evaluator.set(evaluator.clone()).is_ok());
+        let registry = ServiceRegistrationContext::new();
+        let wiring = Arc::new(temps_core::analytics_series::AnalyticsAlertWiring::new());
+        registry.register_service(wiring.clone());
+
+        plugin
+            .initialize_plugin_services(&registry.create_plugin_context())
+            .await
+            .expect("initialization succeeds");
+
+        assert!(!evaluator.evaluates_analytics());
+        assert!(!wiring.is_wired());
+    }
 
     // ── Cross-project trace hint writer ─────────────────────────────────
 

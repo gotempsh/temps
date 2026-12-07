@@ -100,6 +100,32 @@ pub trait AnalyticsSeriesSource: Send + Sync {
     ) -> Result<Vec<(DateTime<Utc>, f64)>, AnalyticsSeriesError>;
 }
 
+/// Whether a metric alert evaluator in this process evaluates analytics
+/// rules. `temps-insights` registers one and reports it in its capability
+/// endpoint; the evaluator's plugin marks it once it holds the series
+/// source, after every plugin has registered. Unmarked means an analytics
+/// rule can be saved but nothing will evaluate it, and the capability says
+/// so instead of reading as ready.
+#[derive(Debug, Default)]
+pub struct AnalyticsAlertWiring {
+    wired: std::sync::atomic::AtomicBool,
+}
+
+impl AnalyticsAlertWiring {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record that an evaluator now reads analytics series.
+    pub fn mark_wired(&self) {
+        self.wired.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn is_wired(&self) -> bool {
+        self.wired.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,5 +148,13 @@ mod tests {
             goal_id: 9,
         };
         assert_eq!(error.to_string(), "Goal 9 not found in project 3");
+    }
+
+    #[test]
+    fn alert_wiring_starts_unwired_until_marked() {
+        let wiring = AnalyticsAlertWiring::new();
+        assert!(!wiring.is_wired());
+        wiring.mark_wired();
+        assert!(wiring.is_wired());
     }
 }

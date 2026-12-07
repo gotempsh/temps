@@ -85,6 +85,9 @@ impl SavedInsightService {
             .all(self.db.as_ref())
             .await
             .map_err(InsightsError::db(project_id, "list saved insights"))?;
+        if rows.is_empty() {
+            crate::common::ensure_project(self.db.as_ref(), project_id).await?;
+        }
         let items = rows
             .into_iter()
             .map(|row| to_response(row, now))

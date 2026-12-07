@@ -27,7 +27,7 @@ use temps_analytics_funnels::goals::{
 };
 
 use super::types::*;
-use crate::common::{normalize_page, statement, Binds, TimeWindow};
+use crate::common::{console, normalize_page, statement, Binds, TimeWindow};
 use crate::error::InsightsError;
 use crate::impact::stats::proportion_difference;
 use crate::persons::service::goal_lateral;
@@ -451,15 +451,20 @@ impl ErrorImpactService {
                     id: goal_id.to_string(),
                 },
             )?,
-            None => goals
-                .into_iter()
-                .next()
-                .ok_or_else(|| InsightsError::NotConfigured {
-                    project_id,
-                    feature: "page speed against conversion",
-                    reason: "the project defines no conversion goals".into(),
-                    setup_path: format!("/projects/{project_id}/analytics/goals"),
-                })?,
+            None => match goals.into_iter().next() {
+                Some(goal) => goal,
+                None => {
+                    let slug = console::project_slug(&self.db, project_id)
+                        .await
+                        .ok_or(InsightsError::ProjectNotFound { project_id })?;
+                    return Err(InsightsError::NotConfigured {
+                        project_id,
+                        feature: "page speed against conversion",
+                        reason: "the project defines no conversion goals".into(),
+                        setup_path: console::goals(&slug),
+                    });
+                }
+            },
         };
 
         let mut b = Binds::default();

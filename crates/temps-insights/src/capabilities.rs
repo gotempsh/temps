@@ -15,7 +15,9 @@ use sea_orm::{DatabaseConnection, FromQueryResult};
 use serde::Serialize;
 use utoipa::ToSchema;
 
-use crate::common::{statement, Binds, StorageProfile};
+use temps_core::analytics_series::AnalyticsAlertWiring;
+
+use crate::common::{console, statement, Binds, StorageProfile};
 use crate::error::InsightsError;
 
 /// One insight the API can compute.
@@ -89,7 +91,8 @@ pub struct FeatureCapability {
     pub supported_on_backend: bool,
     /// Why it is not available, when it is not.
     pub reason: Option<String>,
-    /// Where to set it up (API path), when something is missing.
+    /// Where to set it up, when something is missing: a route of the web
+    /// console (`/projects/{slug}/...`, `/settings/...`), never an API path.
     pub setup_path: Option<String>,
 }
 
@@ -109,6 +112,7 @@ pub struct InsightsCapabilities {
 
 #[derive(Debug, FromQueryResult)]
 struct Facts {
+    slug: String,
     identity_mode: String,
     has_goals: bool,
     has_revenue_integration: bool,
@@ -118,11 +122,22 @@ struct Facts {
 pub struct CapabilityService {
     db: Arc<DatabaseConnection>,
     storage: StorageProfile,
+    /// Set once a metric alert evaluator in this process reads analytics
+    /// series; until then analytics alerts are not reported as ready.
+    alerts: Arc<AnalyticsAlertWiring>,
 }
 
 impl CapabilityService {
-    pub fn new(db: Arc<DatabaseConnection>, storage: StorageProfile) -> Self {
-        Self { db, storage }
+    pub fn new(
+        db: Arc<DatabaseConnection>,
+        storage: StorageProfile,
+        alerts: Arc<AnalyticsAlertWiring>,
+    ) -> Self {
+        Self {
+            db,
+            storage,
+            alerts,
+        }
     }
 
     pub fn storage(&self) -> StorageProfile {
@@ -133,7 +148,7 @@ impl CapabilityService {
         let mut b = Binds::default();
         let p = b.push(project_id);
         let sql = format!(
-            "SELECT p.analytics_identity_mode::text AS identity_mode, \
+            "SELECT p.slug, p.analytics_identity_mode::text AS identity_mode, \
                  EXISTS (SELECT 1 FROM analytics_goals g WHERE g.project_id = p.id) AS has_goals, \
                  EXISTS (SELECT 1 FROM revenue_integrations r WHERE r.project_id = p.id) AS has_revenue_integration, \
                  EXISTS (SELECT 1 FROM ai_usage_logs u WHERE u.project_id = p.id \
@@ -170,24 +185,54 @@ impl CapabilityService {
             reason: Some(reason),
             setup_path: Some(setup_path),
         };
-        let mut features = vec![ready(InsightsFeature::Persons)];
-        features.push(if facts.has_goals {
+        let cookieless = facts.identity_mode == "cookieless";
+        // A cookieless visitor lasts one day, so a person cannot be
+        // followed across visits and an experiment cannot keep a visitor
+        // on one variant. The identity mode is the setting that fixes it.
+        let cookieless_reason = |what: &str| {
+            format!(
+                "The project tracks visitors in cookieless mode, where a visitor lasts one day, \
+                 so {what}; switch visitor identity to persistent"
+            )
+        };
+        let mut features = vec![if cookieless {
+            missing(
+                InsightsFeature::Persons,
+                cookieless_reason("a person cannot be followed across visits"),
+                console::identity(&facts.slug),
+            )
+        } else {
+            ready(InsightsFeature::Persons)
+        }];
+        features.push(if cookieless {
+            missing(
+                InsightsFeature::PersonConversions,
+                cookieless_reason("a person cannot be followed across visits"),
+                console::identity(&facts.slug),
+            )
+        } else if facts.has_goals {
             ready(InsightsFeature::PersonConversions)
         } else {
             missing(
                 InsightsFeature::PersonConversions,
                 "The project defines no conversion goals".into(),
-                format!("/projects/{project_id}/analytics/goals"),
+                console::goals(&facts.slug),
             )
         });
-        features.push(if facts.has_revenue_integration {
+        features.push(if cookieless {
+            missing(
+                InsightsFeature::PersonRevenue,
+                cookieless_reason("a person cannot be followed across visits"),
+                console::identity(&facts.slug),
+            )
+        } else if facts.has_revenue_integration {
             ready(InsightsFeature::PersonRevenue)
         } else {
             missing(
                 InsightsFeature::PersonRevenue,
                 "The project has no revenue integration, so there are no revenue events to link"
                     .into(),
-                format!("/projects/{project_id}/revenue/integrations"),
+                console::revenue(&facts.slug),
             )
         });
         features.push(ready(InsightsFeature::PersonDeletion));
@@ -198,7 +243,7 @@ impl CapabilityService {
             missing(
                 InsightsFeature::ConversionImpact,
                 "The project defines no conversion goals".into(),
-                format!("/projects/{project_id}/analytics/goals"),
+                console::goals(&facts.slug),
             )
         });
         features.push(if facts.has_revenue_integration {
@@ -208,10 +253,24 @@ impl CapabilityService {
                 InsightsFeature::RevenueImpact,
                 "The project has no revenue integration, so there are no payments to compare"
                     .into(),
-                format!("/projects/{project_id}/revenue/integrations"),
+                console::revenue(&facts.slug),
             )
         });
-        features.push(ready(InsightsFeature::AnalyticsAlerts));
+        features.push(if self.alerts.is_wired() {
+            ready(InsightsFeature::AnalyticsAlerts)
+        } else {
+            FeatureCapability {
+                feature: InsightsFeature::AnalyticsAlerts,
+                configured: false,
+                supported_on_backend: true,
+                reason: Some(
+                    "No metric alert evaluator reads analytics series in this server process, so \
+                     an analytics alert rule would be saved but never evaluated"
+                        .into(),
+                ),
+                setup_path: None,
+            }
+        });
         features.push(ready(InsightsFeature::FunnelDropOff));
         features.push(if self.storage.request_logs_in_clickhouse {
             FeatureCapability {
@@ -237,7 +296,7 @@ impl CapabilityService {
                 "The project has no revenue integration, so no subscription can be matched to \
                  the people an error reaches"
                     .into(),
-                format!("/projects/{project_id}/revenue/integrations"),
+                console::revenue(&facts.slug),
             )
         });
         features.push(if facts.has_goals {
@@ -246,10 +305,16 @@ impl CapabilityService {
             missing(
                 InsightsFeature::PageSpeedConversion,
                 "The project defines no conversion goals".into(),
-                format!("/projects/{project_id}/analytics/goals"),
+                console::goals(&facts.slug),
             )
         });
-        features.push(if facts.has_goals {
+        features.push(if cookieless {
+            missing(
+                InsightsFeature::Experiments,
+                cookieless_reason("a returning visitor cannot be kept on the variant they saw"),
+                console::identity(&facts.slug),
+            )
+        } else if facts.has_goals {
             ready(InsightsFeature::Experiments)
         } else {
             missing(
@@ -257,7 +322,7 @@ impl CapabilityService {
                 "The project defines no conversion goals for an experiment to measure (a funnel \
                  also works)"
                     .into(),
-                format!("/projects/{project_id}/analytics/goals"),
+                console::goals(&facts.slug),
             )
         });
         features.push(if self.storage.request_logs_in_clickhouse {
@@ -279,13 +344,13 @@ impl CapabilityService {
         features.push(ready(InsightsFeature::WhatChanged));
         features.push(ready(InsightsFeature::SavedInsights));
         features.push(ready(InsightsFeature::CsvExport));
-        features.push(if facts.identity_mode == "cookieless" {
+        features.push(if cookieless {
             missing(
                 InsightsFeature::Retention,
                 "The project tracks visitors in cookieless mode, where a visitor lasts one day, \
                  so nobody can be followed across weeks"
                     .into(),
-                format!("/projects/{project_id}/analytics/identity"),
+                console::identity(&facts.slug),
             )
         } else {
             ready(InsightsFeature::Retention)
@@ -313,7 +378,7 @@ impl CapabilityService {
                 "The project made no AI gateway request in the last 30 days; tag each request \
                  'user:<user id>' (header x-tags) to attribute its cost to a person"
                     .into(),
-                "/ai/providers".into(),
+                console::AI_PROVIDERS.into(),
             )
         });
         let backend = |in_clickhouse: bool| {
@@ -341,6 +406,7 @@ mod tests {
 
     fn facts_row(goals: bool, revenue: bool) -> BTreeMap<String, sea_orm::Value> {
         BTreeMap::from([
+            ("slug".to_string(), "shop".into()),
             ("identity_mode".to_string(), "persistent".into()),
             ("has_goals".to_string(), goals.into()),
             ("has_revenue_integration".to_string(), revenue.into()),
@@ -349,7 +415,9 @@ mod tests {
     }
 
     fn service(db: MockDatabase, storage: StorageProfile) -> CapabilityService {
-        CapabilityService::new(Arc::new(db.into_connection()), storage)
+        let alerts = Arc::new(AnalyticsAlertWiring::new());
+        alerts.mark_wired();
+        CapabilityService::new(Arc::new(db.into_connection()), storage, alerts)
     }
 
     #[tokio::test]
@@ -368,7 +436,7 @@ mod tests {
         assert!(!conversions.configured);
         assert_eq!(
             conversions.setup_path.as_deref(),
-            Some("/projects/7/analytics/goals")
+            Some("/projects/shop/analytics")
         );
         let revenue = caps
             .features
@@ -393,26 +461,39 @@ mod tests {
             find(InsightsFeature::ErrorRevenueImpact)
                 .setup_path
                 .as_deref(),
-            Some("/projects/7/revenue/integrations")
+            Some("/projects/shop/revenue")
         );
         assert_eq!(
             find(InsightsFeature::PageSpeedConversion)
                 .setup_path
                 .as_deref(),
-            Some("/projects/7/analytics/goals")
+            Some("/projects/shop/analytics")
         );
         assert_eq!(
             find(InsightsFeature::ConversionImpact)
                 .setup_path
                 .as_deref(),
-            Some("/projects/7/analytics/goals")
+            Some("/projects/shop/analytics")
         );
         assert_eq!(
             find(InsightsFeature::RevenueImpact).setup_path.as_deref(),
-            Some("/projects/7/revenue/integrations")
+            Some("/projects/shop/revenue")
         );
         let ai_cost = find(InsightsFeature::AiCostPerCustomer);
-        assert_eq!(ai_cost.setup_path.as_deref(), Some("/ai/providers"));
+        assert_eq!(
+            ai_cost.setup_path.as_deref(),
+            Some("/settings/ai-providers")
+        );
+        // Every setup link is a console route addressed by slug, never an
+        // API path that 404s in the console.
+        for feature in &caps.features {
+            if let Some(path) = feature.setup_path.as_deref() {
+                assert!(
+                    path.starts_with("/projects/shop/") || path.starts_with("/settings/"),
+                    "{feature:?}"
+                );
+            }
+        }
         assert!(ai_cost
             .reason
             .as_deref()
@@ -447,6 +528,69 @@ mod tests {
             }
         }
         assert_eq!(caps.request_logs_backend, "clickhouse");
+    }
+
+    #[tokio::test]
+    async fn analytics_alerts_are_not_ready_until_an_evaluator_reads_them() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![facts_row(true, true)]]);
+        let caps = CapabilityService::new(
+            Arc::new(db.into_connection()),
+            StorageProfile::postgres_only(),
+            Arc::new(AnalyticsAlertWiring::new()),
+        )
+        .for_project(7)
+        .await
+        .unwrap();
+        let alerts = caps
+            .features
+            .iter()
+            .find(|f| f.feature == InsightsFeature::AnalyticsAlerts)
+            .unwrap();
+        assert!(!alerts.configured);
+        assert!(alerts
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("never evaluated"));
+    }
+
+    #[tokio::test]
+    async fn a_cookieless_project_has_no_persons_or_experiments() {
+        let mut row = facts_row(true, true);
+        row.insert("identity_mode".to_string(), "cookieless".into());
+        let db = MockDatabase::new(DatabaseBackend::Postgres).append_query_results([vec![row]]);
+        let caps = service(db, StorageProfile::postgres_only())
+            .for_project(7)
+            .await
+            .unwrap();
+        for feature in [
+            InsightsFeature::Persons,
+            InsightsFeature::PersonConversions,
+            InsightsFeature::PersonRevenue,
+            InsightsFeature::Experiments,
+            InsightsFeature::Retention,
+        ] {
+            let found = caps.features.iter().find(|f| f.feature == feature).unwrap();
+            assert!(!found.configured, "{feature:?}");
+            assert!(
+                found.reason.as_deref().unwrap().contains("cookieless"),
+                "{feature:?}"
+            );
+            assert_eq!(
+                found.setup_path.as_deref(),
+                Some("/projects/shop/analytics/settings"),
+                "{feature:?}"
+            );
+        }
+        // Deleting a person's data is never gated on the identity mode.
+        assert!(
+            caps.features
+                .iter()
+                .find(|f| f.feature == InsightsFeature::PersonDeletion)
+                .unwrap()
+                .configured
+        );
     }
 
     #[tokio::test]

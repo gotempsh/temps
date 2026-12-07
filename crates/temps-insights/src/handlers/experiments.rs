@@ -827,6 +827,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn listing_an_unknown_project_is_a_problem_details_404() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![BTreeMap::from([(
+                "num_items".to_string(),
+                sea_orm::Value::from(0i64),
+            )])]])
+            .append_query_results([Vec::<BTreeMap<String, sea_orm::Value>>::new()])
+            .append_query_results([vec![BTreeMap::from([(
+                "found".to_string(),
+                sea_orm::Value::from(false),
+            )])]]);
+        let (status, body) = send(
+            state(db),
+            "GET",
+            "/projects/404/experiments",
+            Some(reader()),
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["detail"], "Project 404 not found");
+    }
+
+    #[tokio::test]
     async fn settings_out_of_range_are_refused_before_any_query() {
         let (status, body) = send(
             state(empty_db()),

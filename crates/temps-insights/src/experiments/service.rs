@@ -321,6 +321,9 @@ impl ExperimentService {
             .all(self.db.as_ref())
             .await
             .map_err(InsightsError::db(project_id, "list experiments"))?;
+        if rows.is_empty() {
+            crate::common::ensure_project(self.db.as_ref(), project_id).await?;
+        }
         Ok(ExperimentListResponse {
             items: rows
                 .into_iter()

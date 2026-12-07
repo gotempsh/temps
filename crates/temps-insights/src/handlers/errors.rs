@@ -205,7 +205,11 @@ mod tests {
     #[tokio::test]
     async fn page_speed_without_goals_says_where_to_create_one() {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results([Vec::<BTreeMap<String, sea_orm::Value>>::new()]);
+            .append_query_results([Vec::<BTreeMap<String, sea_orm::Value>>::new()])
+            .append_query_results([vec![BTreeMap::from([(
+                "slug".to_string(),
+                sea_orm::Value::from("shop"),
+            )])]]);
         let (status, body) = send(
             state(db),
             "GET",
@@ -218,7 +222,9 @@ mod tests {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert_eq!(body["title"], "Not Configured");
         let detail = body["detail"].as_str().unwrap();
-        assert!(detail.contains("/projects/1/analytics/goals"), "{detail}");
+        // A console route, by slug, not an API path.
+        assert!(detail.contains("/projects/shop/analytics"), "{detail}");
+        assert_eq!(body["setup_path"], "/projects/shop/analytics");
     }
 
     #[tokio::test]

@@ -4,6 +4,7 @@
 //! Pieces every insight shares: bounded time windows, pagination, opaque
 //! cursors and where this installation keeps its data.
 
+pub mod console;
 pub mod cursor;
 pub mod storage;
 pub mod window;
@@ -32,6 +33,38 @@ impl Binds {
     /// Append values rendered elsewhere starting at [`Self::next_index`].
     pub fn extend(&mut self, values: Vec<sea_orm::Value>) {
         self.values.extend(values);
+    }
+}
+
+/// A missing (or deleted) project is a 404, not an empty page. Lists call
+/// it only when a page comes back empty, so a populated list costs no extra
+/// query.
+pub async fn ensure_project(
+    db: &sea_orm::DatabaseConnection,
+    project_id: i32,
+) -> Result<(), crate::error::InsightsError> {
+    use sea_orm::FromQueryResult;
+    #[derive(Debug, FromQueryResult)]
+    struct Found {
+        found: bool,
+    }
+    let mut b = Binds::default();
+    let sql = format!(
+        "SELECT EXISTS (SELECT 1 FROM projects WHERE id = {} AND NOT is_deleted) AS found",
+        b.push(project_id)
+    );
+    let found = Found::find_by_statement(statement(sql, b))
+        .one(db)
+        .await
+        .map_err(crate::error::InsightsError::db(
+            project_id,
+            "load the project",
+        ))?
+        .is_some_and(|r| r.found);
+    if found {
+        Ok(())
+    } else {
+        Err(crate::error::InsightsError::ProjectNotFound { project_id })
     }
 }
 

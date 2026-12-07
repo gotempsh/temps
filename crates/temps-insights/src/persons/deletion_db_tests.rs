@@ -945,3 +945,186 @@ fn the_session_log_purge_binds_one_project_and_every_session() {
         "ALTER TABLE proxy_logs DELETE WHERE project_id = ? AND session_id IN (?, ?)"
     );
 }
+
+/// An error group opened by an event of `visitor`, titled from its message.
+async fn error_group(db: &DatabaseConnection, p: i32, visitor: i32, message: &str) -> i32 {
+    scalar(
+        db,
+        "INSERT INTO error_groups (title, error_type, message_template, first_seen, last_seen, total_count, status, \
+                                   ignore_user_count, ignore_forever, resolved_in_next_release, issue_type, project_id, \
+                                   visitor_id, created_at, updated_at) \
+         VALUES ('TypeError: ' || $3, 'TypeError', $3, now(), now(), 1, 'unresolved', 0, false, false, 'error', $1, \
+                 $2, now(), now()) \
+         RETURNING id::bigint AS n",
+        vec![p.into(), visitor.into(), message.into()],
+    )
+    .await as i32
+}
+
+async fn error_event(
+    db: &DatabaseConnection,
+    p: i32,
+    group: i32,
+    visitor: i32,
+    message: &str,
+    minutes_ago: i32,
+) {
+    exec(
+        db,
+        "INSERT INTO error_events (error_group_id, project_id, visitor_id, fingerprint_hash, timestamp, exception_type, \
+                                   exception_value, source, created_at) \
+         VALUES ($1, $2, $3, 'fp', now() - make_interval(mins => $5), 'TypeError', $4, 'custom', now())",
+        vec![group.into(), p.into(), visitor.into(), message.into(), minutes_ago.into()],
+    )
+    .await;
+}
+
+/// An in-app "new error" notification, as error alerts store it: metadata
+/// is the compact JSON `serde_json::to_string` writes.
+async fn error_notification(db: &DatabaseConnection, title: &str, project_slug: &str) {
+    exec(
+        db,
+        "INSERT INTO notifications (notification_id, title, message, notification_type, priority, metadata, created_at, \
+                                    batch_key, occurrence_count, next_allowed_at) \
+         VALUES (gen_random_uuid()::text, $1, $1, 'error', 'high', \
+                 '{\"trigger\":\"new_issue\",\"project\":' || to_json($2::text)::text || '}', now(), \
+                 gen_random_uuid()::text, 1, now())",
+        vec![title.into(), project_slug.into()],
+    )
+    .await;
+}
+
+/// An error group takes its title and message from the event that opened
+/// it, so a message naming the person stays behind after their error events
+/// are deleted. Deletion re-titles such a group from its earliest remaining
+/// event (or the bare error type), and deletes the in-app notifications that
+/// repeated the old title in this project.
+#[tokio::test]
+async fn deleting_a_person_removes_their_text_from_error_groups_and_notifications() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let (p, env) = create_project(&db, "deletion-error-text").await;
+    let (other_project, _) = create_project(&db, "deletion-error-text-other").await;
+    let ana = create_visitor(&db, p, env, "ana", Some("u-1"), None, 3).await;
+    let bob = create_visitor(&db, p, env, "bob", Some("u-2"), None, 3).await;
+
+    // Opened by Ana, then hit by Bob too.
+    let shared = error_group(&db, p, ana, "checkout failed for visitor-ana").await;
+    error_event(&db, p, shared, ana, "checkout failed for visitor-ana", 30).await;
+    error_event(&db, p, shared, bob, "checkout failed for visitor-bob", 20).await;
+    exec(
+        &db,
+        "UPDATE error_groups SET embedding = array_fill(0.5::real, ARRAY[384])::vector WHERE id = $1",
+        vec![shared.into()],
+    )
+    .await;
+    // Opened by Ana, only Ana's events.
+    let only_ana = error_group(&db, p, ana, "profile of visitor-ana is empty").await;
+    error_event(&db, p, only_ana, ana, "profile of visitor-ana is empty", 25).await;
+    // Opened by Bob: nothing of Ana's in it.
+    let bobs = error_group(&db, p, bob, "cart of visitor-bob is stale").await;
+    error_event(&db, p, bobs, bob, "cart of visitor-bob is stale", 15).await;
+
+    error_notification(
+        &db,
+        "TypeError: checkout failed for visitor-ana",
+        "deletion-error-text",
+    )
+    .await;
+    error_notification(
+        &db,
+        "TypeError: profile of visitor-ana is empty",
+        "deletion-error-text",
+    )
+    .await;
+    error_notification(
+        &db,
+        "TypeError: cart of visitor-bob is stale",
+        "deletion-error-text",
+    )
+    .await;
+    // Same title in another project: not this deletion's to remove.
+    error_notification(
+        &db,
+        "TypeError: checkout failed for visitor-ana",
+        "deletion-error-text-other",
+    )
+    .await;
+    let _ = other_project;
+
+    let deletions = PersonDeletionService::new(db.clone(), None);
+    let queued = deletions
+        .request(p, &PersonKey::User("u-1".into()), None)
+        .await
+        .expect("request");
+    assert!(deletions.run_once().await.expect("run"));
+    let done = deletions.get(p, queued.id).await.expect("status");
+    assert_eq!(done.status, PersonDeletionStatus::Completed, "{done:?}");
+    assert_eq!(
+        (done.error_groups_redacted, done.notifications_deleted),
+        (2, 2),
+        "{done:?}"
+    );
+
+    let group_text = |id: i32| {
+        let db = db.clone();
+        async move {
+            text(
+                &db,
+                "SELECT title || ' | ' || COALESCE(message_template, '<none>') || ' | ' || \
+                        COALESCE(visitor_id::text, '<none>') || ' | ' || \
+                        CASE WHEN embedding IS NULL THEN 'no embedding' ELSE 'embedding' END AS t \
+                 FROM error_groups WHERE id = $1",
+                vec![id.into()],
+            )
+            .await
+        }
+    };
+    assert_eq!(
+        group_text(shared).await,
+        format!("TypeError: checkout failed for visitor-bob | checkout failed for visitor-bob | {bob} | no embedding"),
+        "re-titled from the earliest remaining event, Bob's"
+    );
+    assert_eq!(
+        group_text(only_ana).await,
+        "TypeError | <none> | <none> | no embedding",
+        "no event left: only the error type"
+    );
+    assert_eq!(
+        group_text(bobs).await,
+        format!("TypeError: cart of visitor-bob is stale | cart of visitor-bob is stale | {bob} | no embedding"),
+        "a group Ana never opened is untouched"
+    );
+    let leftover = scalar(
+        &db,
+        "SELECT COUNT(*)::bigint AS n FROM error_groups WHERE project_id = $1 \
+           AND (title LIKE '%visitor-ana%' OR message_template LIKE '%visitor-ana%')",
+        vec![p.into()],
+    )
+    .await;
+    assert_eq!(leftover, 0, "no error group of the project names Ana");
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT COUNT(*)::bigint AS n FROM notifications WHERE title LIKE '%visitor-ana%' \
+               AND metadata LIKE '%\"deletion-error-text\"%'",
+            vec![]
+        )
+        .await,
+        0,
+        "the project's notifications naming Ana are gone"
+    );
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT COUNT(*)::bigint AS n FROM notifications WHERE title LIKE '%visitor-bob%' \
+               OR metadata LIKE '%\"deletion-error-text-other\"%'",
+            vec![]
+        )
+        .await,
+        2,
+        "Bob's notification and the other project's stay"
+    );
+}

@@ -343,4 +343,29 @@ mod tests {
         assert_eq!(comparison["before"]["sample_size"], 10_000);
         assert_eq!(body["window_hours"], 24);
     }
+
+    #[tokio::test]
+    async fn listing_deployments_of_an_unknown_project_is_a_problem_details_404() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![BTreeMap::from([(
+                "total".to_string(),
+                sea_orm::Value::from(0i64),
+            )])]])
+            .append_query_results([Vec::<BTreeMap<String, sea_orm::Value>>::new()])
+            .append_query_results([vec![BTreeMap::from([(
+                "found".to_string(),
+                sea_orm::Value::from(false),
+            )])]]);
+        let (status, body) = send(
+            state(db),
+            "GET",
+            "/projects/404/insights/deployments",
+            Some(reader()),
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["detail"], "Project 404 not found");
+    }
 }

@@ -304,7 +304,9 @@ pub async fn unlink_analytics_visitor(
 /// visitors, their events, session replays, error events, request logs
 /// (PostgreSQL and ClickHouse), request sessions, web-vitals samples, and
 /// sent emails addressed only to their `email` trait. Redacted: shared
-/// emails lose their address and their opens and clicks. Anonymised and
+/// emails lose their address and their opens and clicks; error groups
+/// opened by one of their events lose the title and message taken from it,
+/// and the in-app notifications that repeated it are deleted. Anonymised and
 /// kept for accounting: revenue records of their `customer_ref` trait keep
 /// amount, currency and time without any customer reference or payload; AI
 /// usage keeps its cost without their `user:` tag. Returns `202` with a
@@ -351,16 +353,19 @@ pub async fn delete_analytics_person(
         DELETE_ANALYTICS_PERSON_OPERATION,
     )?;
     let key = PersonService::selector(project_id, request.user_id.as_deref(), request.visitor_id)?;
-    let deletion = state
+    let queued = state
         .deletions
-        .request(project_id, &key, auth.user_id_opt())
+        .queue(project_id, &key, auth.user_id_opt())
         .await?;
+    let deletion = queued.deletion;
+    // The person the job resolved to: a visitor_id request for an
+    // identified visitor deletes the whole person, named by its user id.
     let audit = PersonDeletionRequestedAudit {
         context: audit_context(&auth, &metadata),
         project_id,
         deletion_id: deletion.id,
         subject_kind: deletion.subject_kind.clone(),
-        user_id_sha256: request.user_id.as_deref().map(|u| sha256_hex(u.trim())),
+        user_id_sha256: queued.user_id_sha256,
         visitors_requested: deletion.visitors_requested,
     };
     if let Err(e) = state.audit_service.create_audit_log(&audit).await {
@@ -463,6 +468,7 @@ mod tests {
     use axum::http::StatusCode;
     use sea_orm::{DatabaseBackend, MockDatabase};
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     #[tokio::test]
     async fn every_person_endpoint_requires_authentication() {
@@ -590,6 +596,49 @@ mod tests {
         assert!(body["detail"].as_str().unwrap().contains("project 1"));
     }
 
+    /// No match and no project: a 404, like the capability endpoint, not
+    /// an empty result.
+    #[tokio::test]
+    async fn searching_an_unknown_project_is_a_problem_details_404() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<BTreeMap<String, sea_orm::Value>>::new()])
+            .append_query_results([vec![BTreeMap::from([(
+                "found".to_string(),
+                sea_orm::Value::from(false),
+            )])]]);
+        let (status, body) = send(
+            state(db),
+            "GET",
+            "/projects/404/analytics/persons?q=ana",
+            Some(reader()),
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["detail"], "Project 404 not found");
+    }
+
+    #[tokio::test]
+    async fn listing_deletions_of_an_unknown_project_is_a_problem_details_404() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<BTreeMap<String, sea_orm::Value>>::new()])
+            .append_query_results([vec![BTreeMap::from([(
+                "found".to_string(),
+                sea_orm::Value::from(false),
+            )])]]);
+        let (status, body) = send(
+            state(db),
+            "GET",
+            "/projects/404/analytics/persons/deletions",
+            Some(reader()),
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
+
     #[tokio::test]
     async fn an_unknown_deletion_is_a_problem_details_404_with_its_id() {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
@@ -608,10 +657,52 @@ mod tests {
         assert_eq!(body["detail"], "Person deletion 42 not found in project 1");
     }
 
+    /// A job row as the queue's INSERT returns it.
+    fn queued_job(
+        subject_kind: &str,
+        user_id_sha256: Option<String>,
+    ) -> BTreeMap<String, sea_orm::Value> {
+        let mut job = deletion_job_row();
+        job.insert("subject_kind".to_string(), subject_kind.into());
+        job.insert("user_id_sha256".to_string(), user_id_sha256.into());
+        job
+    }
+
     #[tokio::test]
-    async fn an_admin_queues_a_deletion_and_gets_202() {
+    async fn a_deletion_by_visitor_id_audits_the_person_it_resolved_to() {
+        let hash = crate::persons::deletion::sha256_hex("u-7");
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            // visitor 5 is identified: the whole person u-7 is deleted
+            .append_query_results([vec![BTreeMap::from([(
+                "user_id".to_string(),
+                sea_orm::Value::from(Some("u-7".to_string())),
+            )])]])
+            .append_query_results([vec![
+                BTreeMap::from([("id".to_string(), sea_orm::Value::from(5))]),
+                BTreeMap::from([("id".to_string(), sea_orm::Value::from(6))]),
+            ]])
+            .append_query_results([vec![queued_job("user_id", Some(hash.clone()))]]);
+        let audit = Arc::new(RecordingAuditLogger::default());
+        let (status, body) = send(
+            state_with_audit(db, audit.clone()),
+            "POST",
+            "/projects/1/analytics/persons/deletions",
+            Some(admin()),
+            Some(r#"{"visitor_id":5}"#),
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let entries = audit.entries.lock().unwrap();
+        let (operation, entry) = entries.first().expect("one audit entry");
+        assert_eq!(operation, "ANALYTICS_PERSON_DELETION_REQUESTED");
+        assert_eq!(entry["user_id_sha256"], hash);
+        assert_eq!(entry["subject_kind"], "user_id");
+    }
+
+    fn deletion_job_row() -> BTreeMap<String, sea_orm::Value> {
         let now = chrono::Utc::now();
-        let job = BTreeMap::from([
+        BTreeMap::from([
             ("id".to_string(), sea_orm::Value::from(9)),
             ("project_id".to_string(), 1.into()),
             ("subject_kind".to_string(), "visitor".into()),
@@ -629,6 +720,8 @@ mod tests {
             ("emails_redacted".to_string(), 0i64.into()),
             ("revenue_events_anonymized".to_string(), 0i64.into()),
             ("ai_usage_untagged".to_string(), 0i64.into()),
+            ("error_groups_redacted".to_string(), 0i64.into()),
+            ("notifications_deleted".to_string(), 0i64.into()),
             ("attempts".to_string(), 0.into()),
             ("last_error".to_string(), Option::<String>::None.into()),
             (
@@ -645,7 +738,12 @@ mod tests {
                 "completed_at".to_string(),
                 Option::<chrono::DateTime<chrono::Utc>>::None.into(),
             ),
-        ]);
+        ])
+    }
+
+    #[tokio::test]
+    async fn an_admin_queues_a_deletion_and_gets_202() {
+        let job = deletion_job_row();
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             // visitor 5 is anonymous: it is its own person
             .append_query_results([vec![BTreeMap::from([(

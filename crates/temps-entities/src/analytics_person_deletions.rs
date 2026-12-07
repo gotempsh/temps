@@ -45,6 +45,11 @@ pub struct Model {
     pub revenue_events_anonymized: i64,
     /// AI usage rows whose `user:<user id>` tag was removed.
     pub ai_usage_untagged: i64,
+    /// Error groups opened by the person's events whose title and message
+    /// were replaced (ADR-126 D3).
+    pub error_groups_redacted: i64,
+    /// In-app notifications that repeated those titles, deleted.
+    pub notifications_deleted: i64,
     pub attempts: i32,
     pub last_error: Option<String>,
     /// A worker owns the job until this time; another may take it after.

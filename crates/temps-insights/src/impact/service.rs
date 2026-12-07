@@ -30,7 +30,7 @@ use temps_analytics_funnels::goals::{
 
 use super::stats::{self, Difference};
 use super::types::*;
-use crate::common::{statement, Binds};
+use crate::common::{console, statement, Binds};
 use crate::error::InsightsError;
 
 pub const DEFAULT_WINDOW_HOURS: i64 = 24;
@@ -668,10 +668,18 @@ impl ImpactService {
             ImpactMetric::Revenue => {
                 let periods = self.periods(project_id, windows).await.map_err(failed)?;
                 let since = periods.last().map_or(windows.before.0, |p| p.0);
-                let currency = self.main_currency(project_id, since, windows.after.1).await.map_err(failed)?.ok_or(Unavailable {
-                    reason: "No payment with an amount was recorded around this change; connect a revenue integration to measure revenue".into(),
-                    setup_path: Some(format!("/projects/{project_id}/revenue/integrations")),
-                })?;
+                let Some(currency) = self
+                    .main_currency(project_id, since, windows.after.1)
+                    .await
+                    .map_err(failed)?
+                else {
+                    return Err(Unavailable {
+                        reason: "No payment with an amount was recorded around this change; connect a revenue integration to measure revenue".into(),
+                        setup_path: console::project_slug(&self.db, project_id)
+                            .await
+                            .map(|slug| console::revenue(&slug)),
+                    });
+                };
                 let mut baseline = Vec::with_capacity(periods.len());
                 for period in &periods {
                     let row = self
@@ -773,6 +781,9 @@ impl ImpactService {
         .all(self.db.as_ref())
         .await
         .map_err(InsightsError::db(project_id, "list deployments"))?;
+        if rows.is_empty() {
+            crate::common::ensure_project(self.db.as_ref(), project_id).await?;
+        }
 
         let mut deployments = Vec::with_capacity(rows.len());
         for row in rows {
@@ -820,13 +831,18 @@ impl ImpactService {
             Some(id) => goals.into_iter().find(|g| g.id == id),
             None => goals.into_iter().next(),
         };
-        goal.ok_or_else(|| Unavailable {
-            reason: match goal_id {
-                Some(id) => format!("Goal {id} not found in project {project_id}"),
-                None => "The project defines no conversion goals".into(),
-            },
-            setup_path: Some(format!("/projects/{project_id}/analytics/goals")),
-        })
+        match goal {
+            Some(goal) => Ok(goal),
+            None => Err(Unavailable {
+                reason: match goal_id {
+                    Some(id) => format!("Goal {id} not found in project {project_id}"),
+                    None => "The project defines no conversion goals".into(),
+                },
+                setup_path: console::project_slug(&self.db, project_id)
+                    .await
+                    .map(|slug| console::goals(&slug)),
+            }),
+        }
     }
 
     pub async fn visitors(

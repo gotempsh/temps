@@ -1174,6 +1174,16 @@ impl MetricAlertEvaluator {
         }
     }
 
+    /// Whether analytics rules can be evaluated: a series source is set.
+    pub fn evaluates_analytics(&self) -> bool {
+        self.analytics_series.get().is_some()
+    }
+
+    /// Whether log rules can be evaluated: a log series source is set.
+    pub fn evaluates_logs(&self) -> bool {
+        self.log_series.get().is_some()
+    }
+
     /// Whether AI summarization is opted in for this project
     /// (`projects.ai_alert_summaries_enabled = true`). Feature-level gate; the
     /// foundation's `is_available` is the separate capability gate.
@@ -2831,7 +2841,7 @@ impl MetricAlertEvaluator {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -3435,7 +3445,7 @@ mod tests {
     }
 
     /// An evaluator over a database no test query reaches.
-    fn offline_evaluator() -> MetricAlertEvaluator {
+    pub(crate) fn offline_evaluator() -> MetricAlertEvaluator {
         evaluator_on(sea_orm::MockDatabase::new(
             sea_orm::DatabaseBackend::Postgres,
         ))
