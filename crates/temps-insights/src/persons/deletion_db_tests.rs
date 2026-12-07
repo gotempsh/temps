@@ -994,6 +994,134 @@ async fn error_notification(db: &DatabaseConnection, title: &str, project_slug: 
     .await;
 }
 
+/// An in-app notification with the given metadata (compact JSON).
+async fn notification_with(db: &DatabaseConnection, title: &str, metadata: &str) {
+    exec(
+        db,
+        "INSERT INTO notifications (notification_id, title, message, notification_type, priority, metadata, created_at, \
+                                    batch_key, occurrence_count, next_allowed_at) \
+         VALUES (gen_random_uuid()::text, $1, $1, 'error', 'high', $2, now(), gen_random_uuid()::text, 1, now())",
+        vec![title.into(), metadata.into()],
+    )
+    .await;
+}
+
+/// The alarm an error alert fires, as `fire_alarm_silent` stores it.
+async fn error_alarm(db: &DatabaseConnection, p: i32, group: i32, title: &str) {
+    exec(
+        db,
+        "INSERT INTO alarms (project_id, alarm_type, severity, status, title, message, metadata, fired_at, \
+                             created_at, updated_at) \
+         VALUES ($1, 'error_tracking_threshold', 'warning', 'firing', $3, $3, \
+                 json_build_object('trigger', 'new_issue', 'group_id', $2), now(), now(), now())",
+        vec![p.into(), group.into(), title.into()],
+    )
+    .await;
+}
+
+/// Error alerts sent before the project's slug changed still repeat the
+/// person's text: deletion finds their notifications by the group (its ID,
+/// or the deep link of one written before the ID was recorded) and their
+/// alarms by the project and group, not by the current slug.
+#[tokio::test]
+async fn deletion_finds_alerts_of_the_person_s_errors_after_a_slug_change() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let (p, env) = create_project(&db, "deletion-alert-slug").await;
+    let ana = create_visitor(&db, p, env, "ana", Some("u-1"), None, 3).await;
+    let bob = create_visitor(&db, p, env, "bob", Some("u-2"), None, 3).await;
+    let anas = error_group(&db, p, ana, "export of visitor-ana failed").await;
+    error_event(&db, p, anas, ana, "export of visitor-ana failed", 30).await;
+    let bobs = error_group(&db, p, bob, "export of visitor-bob failed").await;
+    error_event(&db, p, bobs, bob, "export of visitor-bob failed", 20).await;
+
+    let title = "TypeError: export of visitor-ana failed";
+    // Sent under the old slug: one recording the group, one older with only
+    // its deep link.
+    notification_with(
+        &db,
+        title,
+        &format!(
+            r#"{{"trigger":"new_issue","group_id":"{anas}","project":"deletion-alert-slug"}}"#
+        ),
+    )
+    .await;
+    notification_with(
+        &db,
+        title,
+        &format!(
+            r#"{{"project":"deletion-alert-slug","_action_url":"https://console.example/projects/deletion-alert-slug/errors/{anas}"}}"#
+        ),
+    )
+    .await;
+    // Bob's: another group, same project.
+    notification_with(
+        &db,
+        "TypeError: export of visitor-bob failed",
+        &format!(r#"{{"group_id":"{bobs}","project":"deletion-alert-slug"}}"#),
+    )
+    .await;
+    error_alarm(&db, p, anas, title).await;
+    error_alarm(&db, p, bobs, "TypeError: export of visitor-bob failed").await;
+    exec(
+        &db,
+        "UPDATE projects SET slug = 'deletion-alert-slug-renamed' WHERE id = $1",
+        vec![p.into()],
+    )
+    .await;
+
+    let deletions = PersonDeletionService::new(db.clone(), None);
+    let queued = deletions
+        .request(p, &PersonKey::User("u-1".into()), None)
+        .await
+        .expect("request");
+    assert!(deletions.run_once().await.expect("run"));
+    let done = deletions.get(p, queued.id).await.expect("status");
+    assert_eq!(done.status, PersonDeletionStatus::Completed, "{done:?}");
+    assert_eq!(
+        (
+            done.error_groups_redacted,
+            done.notifications_deleted,
+            done.alarms_deleted
+        ),
+        (1, 2, 1),
+        "{done:?}"
+    );
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT COUNT(*)::bigint AS n FROM notifications WHERE title LIKE '%visitor-ana%'",
+            vec![]
+        )
+        .await,
+        0,
+        "no notification names Ana"
+    );
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT COUNT(*)::bigint AS n FROM alarms WHERE project_id = $1 AND title LIKE '%visitor-ana%'",
+            vec![p.into()]
+        )
+        .await,
+        0,
+        "no alarm names Ana"
+    );
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT (SELECT COUNT(*) FROM notifications WHERE title LIKE '%visitor-bob%') \
+                  + (SELECT COUNT(*) FROM alarms WHERE project_id = $1 AND title LIKE '%visitor-bob%') AS n",
+            vec![p.into()]
+        )
+        .await,
+        2,
+        "Bob's notification and alarm stay"
+    );
+}
+
 /// An error group takes its title and message from the event that opened
 /// it, so a message naming the person stays behind after their error events
 /// are deleted. Deletion re-titles such a group from its earliest remaining

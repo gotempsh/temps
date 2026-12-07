@@ -142,9 +142,13 @@ features reuse the exact matching the Conversions card uses.
     is kept (status, assignee, issue links) and re-titled from its earliest
     remaining event, or left with only the error type when none remains;
     its similarity embedding, computed from the message, is cleared. The
-    project's in-app notifications that repeated the old title are
-    deleted. Both are counted on the job (`error_groups_redacted`,
-    `notifications_deleted`);
+    error alerts that repeated the old title are deleted: in-app
+    notifications, found by the group's ID in their metadata (`group_id`,
+    or the group in the deep link of one written before the ID was
+    recorded) or the project's current slug, so a slug change since the
+    alert does not hide them; and the alarms, by project and group. All
+    three are counted on the job (`error_groups_redacted`,
+    `notifications_deleted`, `alarms_deleted`);
   - **anonymised, kept:** revenue records of their `customer_ref` trait, and
     renewals of the same subscriptions, keep amount, currency, time, product
     and event type, because accounting rules may require keeping a record of
@@ -180,7 +184,10 @@ features reuse the exact matching the Conversions card uses.
     address the app never set as the trait, an error group opened by
     another visitor whose message names the person), and copies of an
     error alert already delivered by email, Slack or a webhook, which
-    cannot be recalled.
+    cannot be recalled. An in-app notification written before alerts
+    recorded the group's ID, with no deep link (no external URL was
+    configured), whose project's slug has changed since, has nothing left
+    that ties it to the group and stays.
 
   Each count is reported on the job. Request logs are matched from one day
   before the visitor was first seen, which bounds the scan of a high-volume

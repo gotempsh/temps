@@ -230,6 +230,7 @@ struct JobRow {
     ai_usage_untagged: i64,
     error_groups_redacted: i64,
     notifications_deleted: i64,
+    alarms_deleted: i64,
     attempts: i32,
     last_error: Option<String>,
     retry_after: Option<DateTime<Utc>>,
@@ -243,7 +244,7 @@ const JOB_COLUMNS: &str = "id, project_id, subject_kind, user_id_sha256, visitor
      visitors_deleted, events_deleted, replays_deleted, error_events_deleted, \
      request_logs_deleted, sessions_deleted, performance_metrics_deleted, emails_deleted, \
      emails_redacted, revenue_events_anonymized, ai_usage_untagged, error_groups_redacted, \
-     notifications_deleted, attempts, last_error, retry_after, \
+     notifications_deleted, alarms_deleted, attempts, last_error, retry_after, \
      replica_pending, created_at, started_at, completed_at";
 
 impl JobRow {
@@ -268,6 +269,7 @@ impl JobRow {
             ai_usage_untagged: self.ai_usage_untagged,
             error_groups_redacted: self.error_groups_redacted,
             notifications_deleted: self.notifications_deleted,
+            alarms_deleted: self.alarms_deleted,
             attempts: self.attempts,
             last_error: self.last_error,
             retry_after: self.retry_after,
@@ -324,10 +326,12 @@ pub struct DeletionProgress {
     pub ai_usage_untagged: i64,
     pub error_groups_redacted: i64,
     pub notifications_deleted: i64,
+    pub alarms_deleted: i64,
 }
 
 #[derive(Debug, FromQueryResult)]
 struct ErrorGroupTitle {
+    id: i32,
     title: String,
 }
 
@@ -410,15 +414,14 @@ fn without_addresses(column: &str, list: &str) -> String {
 /// cleared. The group then points at the visitor whose text it now shows,
 /// so a later batch of the same person redacts it again.
 ///
-/// The in-app notifications of a new error repeat the group's old title;
-/// those of this project are deleted. Copies already delivered by email,
-/// Slack or webhook cannot be recalled. Returns (groups redacted,
-/// notifications deleted).
+/// An error alert repeats the group's old title in an in-app notification
+/// and an alarm; both are deleted. Copies already delivered by email, Slack
+/// or webhook cannot be recalled.
 async fn redact_error_text<C: ConnectionTrait>(
     txn: &C,
     project_id: i32,
     ids: &[i32],
-) -> Result<(i64, i64), (&'static str, sea_orm::DbErr)> {
+) -> Result<ErrorTextRedacted, (&'static str, sea_orm::DbErr)> {
     let mut b = Binds::default();
     let p = b.push(project_id);
     let visitors = b.push(ids.to_vec());
@@ -440,35 +443,69 @@ async fn redact_error_text<C: ConnectionTrait>(
              ORDER BY e.timestamp, e.id LIMIT 1 \
          ) f ON true \
          WHERE g.id = old.id AND old.project_id = {p} AND old.visitor_id = ANY({visitors}::int4[]) \
-         RETURNING old.title"
+         RETURNING old.id, old.title"
     );
-    let titles: Vec<String> = ErrorGroupTitle::find_by_statement(statement(sql, b))
+    let groups = ErrorGroupTitle::find_by_statement(statement(sql, b))
         .all(txn)
         .await
-        .map_err(|e| ("remove the person's text from error groups", e))?
-        .into_iter()
-        .map(|r| r.title)
-        .collect();
-    if titles.is_empty() {
-        return Ok((0, 0));
+        .map_err(|e| ("remove the person's text from error groups", e))?;
+    if groups.is_empty() {
+        return Ok(ErrorTextRedacted::default());
     }
-    let redacted = titles.len() as i64;
-    // Error alert notifications carry the project's slug in their JSON
-    // metadata (`"project":"<slug>"`) and the group's title as their own.
+    let (group_ids, titles): (Vec<i32>, Vec<String>) =
+        groups.into_iter().map(|g| (g.id, g.title)).unzip();
+
+    // An error alert notification has the group's title and, in its JSON
+    // metadata, the group's ID (`"group_id":"<id>"`). One written before it
+    // recorded the ID is found by the group in its deep link
+    // (`.../errors/<id>"`), or by the project's current slug
+    // (`"project":"<slug>"`); with neither, after a slug change, it is left.
     let mut b = Binds::default();
     let p = b.push(project_id);
+    let ids_bind = b.push(group_ids.clone());
     let titles = b.push(titles);
     let sql = format!(
         "DELETE FROM notifications n \
-         WHERE n.title = ANY({titles}::text[]) \
-           AND strpos(n.metadata, '\"project\":' || to_json((SELECT slug FROM projects WHERE id = {p}))::text) > 0"
+         USING unnest({ids_bind}::int4[], {titles}::text[]) AS r(id, title) \
+         WHERE n.title = r.title \
+           AND (strpos(n.metadata, '\"group_id\":\"' || r.id || '\"') > 0 \
+                OR strpos(n.metadata, '/errors/' || r.id || '\"') > 0 \
+                OR strpos(n.metadata, '\"project\":' || \
+                          to_json((SELECT slug FROM projects WHERE id = {p}))::text) > 0)"
     );
     let notifications = txn
         .execute(statement(sql, b))
         .await
         .map_err(|e| ("delete the in-app notifications of the person's errors", e))?
         .rows_affected() as i64;
-    Ok((redacted, notifications))
+
+    // The alarm of an error alert carries the group's title and its ID.
+    let mut b = Binds::default();
+    let sql = format!(
+        "DELETE FROM alarms a WHERE a.project_id = {} AND a.alarm_type = 'error_tracking_threshold' \
+           AND a.metadata->>'group_id' = ANY(SELECT id::text FROM unnest({}::int4[]) AS id)",
+        b.push(project_id),
+        b.push(group_ids.clone())
+    );
+    let alarms = txn
+        .execute(statement(sql, b))
+        .await
+        .map_err(|e| ("delete the error alarms of the person's errors", e))?
+        .rows_affected() as i64;
+
+    Ok(ErrorTextRedacted {
+        groups: group_ids.len() as i64,
+        notifications,
+        alarms,
+    })
+}
+
+/// What [`redact_error_text`] changed.
+#[derive(Debug, Default)]
+struct ErrorTextRedacted {
+    groups: i64,
+    notifications: i64,
+    alarms: i64,
 }
 
 /// Delete or anonymise every row of a batch of a person's visitors, in the
@@ -523,9 +560,10 @@ async fn delete_person_rows<C: ConnectionTrait>(
     );
     progress.error_events = run(txn, "delete error events", sql, b).await? as i64;
 
-    let (redacted, notifications) = redact_error_text(txn, project_id, ids).await?;
-    progress.error_groups_redacted = redacted;
-    progress.notifications_deleted = notifications;
+    let text = redact_error_text(txn, project_id, ids).await?;
+    progress.error_groups_redacted = text.groups;
+    progress.notifications_deleted = text.notifications;
+    progress.alarms_deleted = text.alarms;
 
     // Request logs carry the IP address, user agent and paths. Each one is
     // linked to the visitor or to one of its sessions, and written by the
@@ -1203,6 +1241,7 @@ impl PersonDeletionService {
                  ai_usage_untagged = ai_usage_untagged + {}, \
                  error_groups_redacted = error_groups_redacted + {}, \
                  notifications_deleted = notifications_deleted + {}, \
+                 alarms_deleted = alarms_deleted + {}, \
                  replica_pending = ARRAY(SELECT DISTINCT v FROM unnest(replica_pending || {}::int4[]) AS v), \
                  replica_sessions_pending = \
                      ARRAY(SELECT DISTINCT v FROM unnest(replica_sessions_pending || {}::int4[]) AS v), \
@@ -1221,6 +1260,7 @@ impl PersonDeletionService {
             b.push(progress.ai_usage_untagged),
             b.push(progress.error_groups_redacted),
             b.push(progress.notifications_deleted),
+            b.push(progress.alarms_deleted),
             b.push(owed),
             b.push(owed_sessions),
             b.push(job.id),
@@ -1397,6 +1437,7 @@ mod tests {
             ("ai_usage_untagged".to_string(), 0i64.into()),
             ("error_groups_redacted".to_string(), 0i64.into()),
             ("notifications_deleted".to_string(), 0i64.into()),
+            ("alarms_deleted".to_string(), 0i64.into()),
             ("attempts".to_string(), 1.into()),
             ("last_error".to_string(), Option::<String>::None.into()),
             (

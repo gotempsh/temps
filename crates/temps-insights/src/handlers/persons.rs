@@ -722,6 +722,7 @@ mod tests {
             ("ai_usage_untagged".to_string(), 0i64.into()),
             ("error_groups_redacted".to_string(), 0i64.into()),
             ("notifications_deleted".to_string(), 0i64.into()),
+            ("alarms_deleted".to_string(), 0i64.into()),
             ("attempts".to_string(), 0.into()),
             ("last_error".to_string(), Option::<String>::None.into()),
             (

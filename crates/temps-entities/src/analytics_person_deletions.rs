@@ -50,6 +50,8 @@ pub struct Model {
     pub error_groups_redacted: i64,
     /// In-app notifications that repeated those titles, deleted.
     pub notifications_deleted: i64,
+    /// Error alarms of those groups, deleted with the old title.
+    pub alarms_deleted: i64,
     pub attempts: i32,
     pub last_error: Option<String>,
     /// A worker owns the job until this time; another may take it after.

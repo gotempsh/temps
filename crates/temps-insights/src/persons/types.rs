@@ -398,6 +398,9 @@ pub struct PersonDeletionResponse {
     /// In-app notifications of those errors, deleted with the old title.
     /// Copies already sent by email, Slack or webhook cannot be recalled.
     pub notifications_deleted: i64,
+    /// Error alarms of those groups (Monitoring → Alarms), deleted with the
+    /// old title.
+    pub alarms_deleted: i64,
     pub attempts: i32,
     pub last_error: Option<String>,
     /// When a `pending` job that failed a pass is tried again. Each failure

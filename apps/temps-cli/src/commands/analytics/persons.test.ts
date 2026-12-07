@@ -175,6 +175,7 @@ describe('describeDeletion', () => {
         ai_usage_untagged: 0,
         error_groups_redacted: 0,
         notifications_deleted: 0,
+        alarms_deleted: 0,
         replica_visitors_pending: 0,
         last_error: 'replay storage timed out',
         created_at: '2026-11-20T10:00:00Z',
