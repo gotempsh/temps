@@ -173,15 +173,77 @@ impl PostgresService {
         container: &str,
         error: &crate::externalsvc::RestoreNetworkError,
     ) -> EngineError {
-        EngineError::failed(
-            &self.name,
-            format!(
-                "the restore's container '{container}' cannot reach the backup's store over \
-                 the overlay network: {error}"
-            ),
-        )
+        restore_network_error(&self.name, container, error)
     }
+}
+
+/// The engine error for a restore whose `container` failed on the way to
+/// the backup's store: a network failure says so; a container that stopped
+/// is reported as itself, since no network setting would fix it.
+fn restore_network_error(
+    service: &str,
+    container: &str,
+    error: &crate::externalsvc::RestoreNetworkError,
+) -> EngineError {
+    let message = if error.is_network_failure() {
+        format!(
+            "the restore's container '{container}' cannot reach the backup's store over the \
+             overlay network: {error}"
+        )
+    } else {
+        format!("the restore's container '{container}' did not stay up: {error}")
+    };
+    EngineError::failed(service, message)
 }
 
 /// Importing data from an external PostgreSQL server (see `crate::data_import`).
 mod data_import;
+
+#[cfg(test)]
+mod restore_network_error_tests {
+    use super::restore_network_error;
+    use crate::externalsvc::RestoreNetworkError;
+
+    /// A restore whose container crash-loops is reported as that crash,
+    /// with its logs: not as a store it could not resolve or reach.
+    #[test]
+    fn a_container_that_stopped_is_not_reported_as_the_network() {
+        let error = restore_network_error(
+            "orders-copy",
+            "postgres-orders-copy",
+            &RestoreNetworkError::ContainerNotRunning {
+                container: "postgres-orders-copy".to_string(),
+                status: "restarting".to_string(),
+                exit_code: Some(1),
+                restarts: 3,
+                last_logs: "FATAL:  could not load server certificate file".to_string(),
+            },
+        )
+        .to_string();
+        assert!(error.contains("did not stay up"), "{error}");
+        assert!(error.contains("restarted 3 times"), "{error}");
+        assert!(
+            error.contains("could not load server certificate file"),
+            "{error}"
+        );
+        for network_word in ["reach the backup's store", "overlay", "resolve"] {
+            assert!(!error.contains(network_word), "{network_word} in: {error}");
+        }
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_resolved_is_still_the_networks_failure() {
+        let error = restore_network_error(
+            "orders-copy",
+            "postgres-orders-copy",
+            &RestoreNetworkError::StoreUnresolved {
+                container: "postgres-orders-copy".to_string(),
+                store_host: "store.overlay.internal".to_string(),
+                waited_secs: 20,
+            },
+        )
+        .to_string();
+        assert!(error.contains("cannot reach the backup's store"), "{error}");
+        assert!(error.contains("could not resolve the store"), "{error}");
+    }
+}

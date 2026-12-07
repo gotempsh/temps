@@ -270,6 +270,13 @@ impl PostgresService {
     ) -> std::result::Result<(), PostgresArchiveVerificationError> {
         use sqlx::Connection;
 
+        // A server that exits on start (a restored setting naming a file the
+        // service does not have) never answers: when the wait ends, the
+        // container's own state and logs say why, not a bare timeout.
+        let container = self.get_live_container_name(config);
+        let restarts_before =
+            crate::externalsvc::restore_container_state::restart_count(&self.docker, &container)
+                .await;
         let connection = format!(
             "postgres://{}:{}@{}:{}/{}?sslmode={}",
             urlencoding::encode(&config.username),
@@ -303,26 +310,43 @@ impl PostgresService {
             ),
         )
         .await;
-        result
-            .map_err(|_| PostgresArchiveVerificationError {
-                service_name: self.name.clone(),
-                reason:
-                    "the restored database did not finish starting and recovering within 90 seconds"
-                        .to_string(),
-            })?
-            .map_err(|error| PostgresArchiveVerificationError {
-                service_name: self.name.clone(),
-                reason: restore_login_guidance(
-                    error
-                        .as_database_error()
-                        .and_then(|db| db.code())
-                        .as_deref(),
-                )
-                .map(str::to_owned)
-                .unwrap_or_else(|| {
-                    format!("could not verify the restored database's readiness: {error}")
-                }),
-            })
+        let result = match result {
+            Ok(result) => result,
+            Err(_) => {
+                let reason =
+                    match crate::externalsvc::restore_container_state::stopped_container_error(
+                        &self.docker,
+                        &container,
+                        restarts_before,
+                    )
+                    .await
+                    {
+                        Some(stopped) => format!(
+                            "the restored database did not start within 90 seconds: {stopped}"
+                        ),
+                        None => "the restored database did not finish starting and recovering \
+                             within 90 seconds"
+                            .to_string(),
+                    };
+                return Err(PostgresArchiveVerificationError {
+                    service_name: self.name.clone(),
+                    reason,
+                });
+            }
+        };
+        result.map_err(|error| PostgresArchiveVerificationError {
+            service_name: self.name.clone(),
+            reason: restore_login_guidance(
+                error
+                    .as_database_error()
+                    .and_then(|db| db.code())
+                    .as_deref(),
+            )
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                format!("could not verify the restored database's readiness: {error}")
+            }),
+        })
     }
 
     async fn restore_backup_file(
