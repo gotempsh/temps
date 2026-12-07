@@ -31,6 +31,7 @@ pub mod job_processor;
 pub use job_processor::*;
 
 mod linked_service_addresses;
+pub mod lost_node_members;
 pub mod workflow_planner;
 pub use workflow_planner::*;
 

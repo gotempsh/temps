@@ -141,6 +141,7 @@ pub mod managed_s3;
 pub mod naming;
 pub mod port_util;
 pub mod recreate_guard;
+pub mod restore_container_state;
 pub mod restore_helper;
 pub mod restore_image;
 pub mod restore_staging;
@@ -1172,6 +1173,29 @@ pub enum RestoreNetworkError {
         #[source]
         source: RestoreNetworkSource,
     },
+    /// The container stopped serving while the restore waited for its
+    /// routes, so every probe in it failed: what failed is the container,
+    /// not the network ([`restore_container_state`]).
+    #[error(
+        "container '{container}' stopped or restarted ({}), so the restore stopped waiting for \
+         it; its last log lines:\n{last_logs}",
+        restore_container_state::describe_stopped(.status, .exit_code, .restarts)
+    )]
+    ContainerNotRunning {
+        container: String,
+        status: String,
+        exit_code: Option<i64>,
+        restarts: i64,
+        last_logs: String,
+    },
+}
+
+impl RestoreNetworkError {
+    /// Whether the failure is the network's: `false` when the restore's
+    /// container itself stopped, which no network setting would fix.
+    pub fn is_network_failure(&self) -> bool {
+        !matches!(self, Self::ContainerNotRunning { .. })
+    }
 }
 
 /// Returned by [`RestoreGate::begin_target_writes`] when a cancellation won

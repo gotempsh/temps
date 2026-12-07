@@ -235,10 +235,10 @@ impl LoadBalancer {
     ) -> Result<Flow> {
         let external_url = self
             .config_service
-            .get_settings()
+            .settings()
             .await
             .ok()
-            .and_then(|settings| settings.external_url);
+            .and_then(|settings| settings.external_url.clone());
         let next = match ctx.query_string.as_deref() {
             Some(qs) if !qs.is_empty() => format!("{}?{}", ctx.path, qs),
             _ => ctx.path.clone(),

@@ -13412,6 +13412,7 @@ name = "temps-config"
 version = "0.1.0-beta.67"
 dependencies = [
  "anyhow",
+ "arc-swap",
  "chrono",
  "dirs",
  "hex",
