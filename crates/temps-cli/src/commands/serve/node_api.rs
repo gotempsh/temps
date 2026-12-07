@@ -884,9 +884,19 @@ mod tests {
         roots.add(ca_der).unwrap();
         #[allow(
             clippy::disallowed_methods,
+            deprecated,
             reason = "the stand-in for a node on a release that still used ring"
         )]
-        let previous_release = Arc::new(rustls::crypto::ring::default_provider());
+        let previous_release = Arc::new(rustls::crypto::CryptoProvider {
+            // The order of ring's key exchange groups before rustls 0.23.48, which
+            // every release from before the switch shipped with.
+            kx_groups: vec![
+                rustls::crypto::ring::kx_group::X25519,
+                rustls::crypto::ring::kx_group::SECP256R1,
+                rustls::crypto::ring::kx_group::SECP384R1,
+            ],
+            ..rustls::crypto::ring::default_provider()
+        });
         let client = rustls::ClientConfig::builder_with_provider(previous_release)
             .with_safe_default_protocol_versions()
             .unwrap()

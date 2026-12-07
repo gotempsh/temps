@@ -344,23 +344,23 @@ rcgen = { version = "0.14.8", features = ["x509-parser"] }
 #
 # Crypto provider (ADR-126): Temps uses `aws_lc_rs`, taken from
 # `temps_core::tls_provider`, never named at a call site.
-# `prefer-post-quantum` puts the X25519MLKEM768 hybrid first in that
-# provider's key exchange groups, so a connection uses it whenever the peer
-# supports it and falls back to X25519 or a NIST curve when it does not. It is
-# declared here rather than left to feature unification, so a crate built on
-# its own gets the same group order as the `temps` binary.
+# The provider's key exchange groups are named in
+# `temps_core::tls_provider::KX_GROUPS` (X25519MLKEM768, X25519, P-256,
+# P-384), not taken from rustls' defaults, which change between patch
+# releases. The `prefer-post-quantum` feature that used to put the hybrid
+# first is obsolete from 0.23.48, the floor here: that release deprecates
+# `ring::default_provider`, which `clippy.toml` already refuses.
 #
 # `ring` stays compiled in for two reasons: reqwest 0.12's `rustls-tls`
 # enables it regardless, and the mixed-version tests use a `ring` peer as the
 # stand-in for a node or control plane on a release from before the switch.
 # Production code must not select it (`disallowed-methods` in `clippy.toml`).
-rustls = { version = "0.23.46", default-features = false, features = [
+rustls = { version = "0.23.48", default-features = false, features = [
     "ring",
     "std",
     "tls12",
     "logging",
     "aws_lc_rs",
-    "prefer-post-quantum"
 ] }
 rustls-pemfile = "2.0"
 rustls-platform-verifier = "0.5"

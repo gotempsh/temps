@@ -851,8 +851,22 @@ mod tests {
 
     /// The provider of a node or control plane on a release from before
     /// `tls_provider`: classical key exchange only.
+    #[allow(
+        clippy::disallowed_methods,
+        deprecated,
+        reason = "ring is the stand-in for a release from before the switch: it has no ML-KEM"
+    )]
     fn previous_release_provider() -> Arc<rustls::crypto::CryptoProvider> {
-        Arc::new(rustls::crypto::ring::default_provider())
+        Arc::new(rustls::crypto::CryptoProvider {
+            // The order of ring's key exchange groups before rustls 0.23.48, which
+            // every release from before the switch shipped with.
+            kx_groups: vec![
+                rustls::crypto::ring::kx_group::X25519,
+                rustls::crypto::ring::kx_group::SECP256R1,
+                rustls::crypto::ring::kx_group::SECP384R1,
+            ],
+            ..rustls::crypto::ring::default_provider()
+        })
     }
 
     #[test]

@@ -94,9 +94,10 @@ Two rules hold for all of them:
 Every rustls configuration Temps builds takes its provider from
 `temps_core::tls_provider`: `crypto_provider()` to name it,
 `install_default()` to make it the process default. It is `aws-lc-rs` with
-key exchange groups X25519MLKEM768, X25519, P-256, P-384, in that order. The
-order comes from the `prefer-post-quantum` rustls feature, now declared in the
-workspace manifest instead of arriving through feature unification. A
+key exchange groups X25519MLKEM768, X25519, P-256, P-384, in that order,
+named in `tls_provider::KX_GROUPS` rather than taken from rustls' defaults,
+which change between patch releases (0.23.48 moved P-384 ahead of X25519,
+which would have moved classical-only peers off X25519). A
 `clippy.toml` `disallowed-methods` entry stops new code from naming `ring`.
 
 What this moves to the hybrid, when the peer supports it: control plane to

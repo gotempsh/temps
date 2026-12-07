@@ -67,8 +67,9 @@ impl WorkloadTls {
         )?;
         // The provider the rest of the workspace takes from
         // `temps_core::tls_provider` (ADR-126), named directly because this
-        // crate does not depend on `temps-core`. The workspace's
-        // `prefer-post-quantum` rustls feature puts X25519MLKEM768 first.
+        // crate does not depend on `temps-core`. Both ends of the connection
+        // are built from it, so they agree on X25519MLKEM768, which rustls
+        // puts first in its default key exchange groups.
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let mut roots = RootCertStore::empty();
         roots.add(ca.der().clone()).map_err(tls_error)?;

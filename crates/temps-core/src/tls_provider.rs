@@ -9,20 +9,40 @@
 //! ([`install_default`]). Both come from here, so the choice is made in one
 //! place.
 //!
-//! The provider is `aws-lc-rs` with its default key exchange groups, which the
-//! workspace's `prefer-post-quantum` rustls feature orders as X25519MLKEM768,
-//! X25519, P-256, P-384. A connection therefore uses the post-quantum hybrid
-//! whenever the peer supports it, and nothing else changes when it does not:
-//! the classical groups are still offered and accepted, so a peer on `ring`
-//! (a node or control plane on a release from before this provider, or any
-//! classical-only client or server) negotiates X25519 or a NIST curve exactly
-//! as before. The hybrid is preferred, never required.
+//! The provider is `aws-lc-rs` with the key exchange groups in [`KX_GROUPS`]:
+//! X25519MLKEM768, X25519, P-256, P-384, in that order. A connection
+//! therefore uses the post-quantum hybrid whenever the peer supports it, and
+//! nothing else changes when it does not: the classical groups are still
+//! offered and accepted, so a peer on `ring` (a node or control plane on a
+//! release from before this provider, or any classical-only client or
+//! server) negotiates X25519 or a NIST curve exactly as before. The hybrid is
+//! preferred, never required.
 
-use rustls::crypto::CryptoProvider;
+use rustls::crypto::aws_lc_rs::{self, kx_group};
+use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use std::sync::{Arc, LazyLock};
 
-static PROVIDER: LazyLock<Arc<CryptoProvider>> =
-    LazyLock::new(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+/// The key exchange groups Temps offers and accepts, most preferred first.
+///
+/// Named here rather than taken from rustls' defaults, which change between
+/// patch releases (0.23.48 moved P-384 ahead of X25519). A client here sends
+/// key shares for the hybrid and the first classical group, so X25519 second
+/// keeps a classical-only peer on X25519, as with every release from before
+/// this provider (whose ring provider listed X25519 first), and spares a peer
+/// that supports X25519 only a HelloRetryRequest.
+pub const KX_GROUPS: &[&dyn SupportedKxGroup] = &[
+    kx_group::X25519MLKEM768,
+    kx_group::X25519,
+    kx_group::SECP256R1,
+    kx_group::SECP384R1,
+];
+
+static PROVIDER: LazyLock<Arc<CryptoProvider>> = LazyLock::new(|| {
+    Arc::new(CryptoProvider {
+        kx_groups: KX_GROUPS.to_vec(),
+        ..aws_lc_rs::default_provider()
+    })
+});
 
 /// The provider to name when building a rustls configuration:
 /// `ClientConfig::builder_with_provider(crypto_provider())`.
@@ -129,8 +149,22 @@ mod tests {
     use rustls::NamedGroup;
 
     /// The provider of every release before this module existed.
+    #[allow(
+        clippy::disallowed_methods,
+        deprecated,
+        reason = "ring is the stand-in for a release from before the switch: it has no ML-KEM"
+    )]
     fn previous_release_provider() -> Arc<CryptoProvider> {
-        Arc::new(rustls::crypto::ring::default_provider())
+        Arc::new(rustls::crypto::CryptoProvider {
+            // The order of ring's key exchange groups before rustls 0.23.48, which
+            // every release from before the switch shipped with.
+            kx_groups: vec![
+                rustls::crypto::ring::kx_group::X25519,
+                rustls::crypto::ring::kx_group::SECP256R1,
+                rustls::crypto::ring::kx_group::SECP384R1,
+            ],
+            ..rustls::crypto::ring::default_provider()
+        })
     }
 
     /// A peer that supports one classical group only, like a PostgreSQL
@@ -196,7 +230,7 @@ mod tests {
                 NamedGroup::secp256r1,
                 NamedGroup::secp384r1,
             ],
-            "dropping the workspace's `prefer-post-quantum` rustls feature moves the hybrid last"
+            "the hybrid first, then X25519 so a classical-only peer's key share is accepted"
         );
     }
 

@@ -1204,9 +1204,19 @@ mod tests {
     fn the_public_listener_still_serves_a_classical_only_visitor() {
         #[allow(
             clippy::disallowed_methods,
+            deprecated,
             reason = "ring is the classical-only client: it has no ML-KEM"
         )]
-        let classical = Arc::new(rustls::crypto::ring::default_provider());
+        let classical = Arc::new(rustls::crypto::CryptoProvider {
+            // The order of ring's key exchange groups before rustls 0.23.48, which
+            // every release from before the switch shipped with.
+            kx_groups: vec![
+                rustls::crypto::ring::kx_group::X25519,
+                rustls::crypto::ring::kx_group::SECP256R1,
+                rustls::crypto::ring::kx_group::SECP384R1,
+            ],
+            ..rustls::crypto::ring::default_provider()
+        });
         assert_eq!(
             visitor_key_exchange(classical),
             (rustls::NamedGroup::X25519, rustls::NamedGroup::X25519)
