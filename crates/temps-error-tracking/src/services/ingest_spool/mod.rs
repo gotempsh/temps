@@ -616,19 +616,24 @@ fn run_writer(shared: Arc<SpoolShared>, receiver: Receiver<WriterCommand>, mut n
     let seal_age = shared.limits.batch_max_age;
     let segment_max = shared.limits.segment_max_bytes();
     let mut active: Option<ActiveSegment> = None;
+    let mut pending = PendingSeals::default();
     loop {
-        let wait = match &active {
+        let mut wait = match &active {
             Some(segment) => seal_age.saturating_sub(segment.opened_at.elapsed()),
             None => Duration::from_secs(3600),
         };
+        if !pending.is_empty() {
+            wait = wait.min(SEAL_RETRY_INTERVAL);
+        }
         let first = match receiver.recv_timeout(wait) {
             Ok(command) => command,
             Err(RecvTimeoutError::Timeout) => {
-                seal_active(&shared, &mut active);
+                // Sealing the active segment retries the pending ones first.
+                seal_active(&shared, &mut active, &mut pending);
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => {
-                seal_active(&shared, &mut active);
+                seal_active(&shared, &mut active, &mut pending);
                 return;
             }
         };
@@ -743,8 +748,8 @@ fn run_writer(shared: Arc<SpoolShared>, receiver: Receiver<WriterCommand>, mut n
                 seal_age,
             )
         });
-        if failure.is_some() || due || !seal_acks.is_empty() {
-            seal_active(&shared, &mut active);
+        if failure.is_some() || due || !seal_acks.is_empty() || !pending.is_empty() {
+            seal_active(&shared, &mut active, &mut pending);
         }
         for ack in seal_acks {
             let _ = ack.send(());
@@ -759,19 +764,90 @@ fn segment_due(bytes: u64, age: Duration, segment_max: u64, seal_age: Duration) 
     bytes >= segment_max || age >= seal_age
 }
 
-fn seal_active(shared: &SpoolShared, active: &mut Option<ActiveSegment>) {
-    let Some(segment) = active.take() else {
-        return;
-    };
-    drop(segment.file);
-    if let Err(error) = segment::seal(&shared.dir, segment.seq) {
-        tracing::error!(
-            spool_dir = %shared.dir.display(),
-            segment = segment.seq,
-            %error,
-            "Could not seal an error spool segment; it is replayed at the next restart"
-        );
-        return;
+/// How often the writer retries a segment it could not seal.
+const SEAL_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Segments closed for appends but not yet renamed to sealed, oldest first.
+/// A seal that fails (a full disk refuses the rename) stays here and is
+/// retried, so the events in it, already acknowledged, reach the digester
+/// once the cause clears instead of waiting for the next restart.
+#[derive(Default)]
+struct PendingSeals {
+    seqs: std::collections::VecDeque<u64>,
+    /// Set while sealing fails, so the error is logged once, not per retry.
+    failing_since: Option<Instant>,
+}
+
+impl PendingSeals {
+    fn is_empty(&self) -> bool {
+        self.seqs.is_empty()
     }
-    shared.sealed.notify_one();
+}
+
+/// Close the active segment for appends and seal it, after every segment
+/// still waiting to be sealed.
+fn seal_active(
+    shared: &SpoolShared,
+    active: &mut Option<ActiveSegment>,
+    pending: &mut PendingSeals,
+) {
+    if let Some(segment) = active.take() {
+        drop(segment.file);
+        pending.seqs.push_back(segment.seq);
+    }
+    seal_pending(&shared.dir, &shared.sealed, pending);
+}
+
+/// Seal the pending segments in order, stopping at the first that fails so
+/// a later segment never reaches the digester before an earlier one.
+fn seal_pending(dir: &Path, sealed: &Notify, pending: &mut PendingSeals) {
+    while let Some(&seq) = pending.seqs.front() {
+        match seal_segment(dir, seq) {
+            Ok(()) => {
+                pending.seqs.pop_front();
+                sealed.notify_one();
+            }
+            Err(error) => {
+                if pending.failing_since.is_none() {
+                    tracing::error!(
+                        spool_dir = %dir.display(),
+                        segment = seq,
+                        waiting = pending.seqs.len(),
+                        %error,
+                        "Could not seal an error spool segment; retrying every second"
+                    );
+                    pending.failing_since = Some(Instant::now());
+                }
+                return;
+            }
+        }
+    }
+    if let Some(since) = pending.failing_since.take() {
+        tracing::info!(
+            spool_dir = %dir.display(),
+            failed_for_ms = since.elapsed().as_millis() as u64,
+            "Error spool segments sealed again"
+        );
+    }
+}
+
+/// Seal one segment. A rename that went through but whose directory sync
+/// failed leaves only the sealed file; that segment counts as sealed.
+fn seal_segment(dir: &Path, seq: u64) -> std::io::Result<()> {
+    match segment::seal(dir, seq) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if !segment::segment_path(dir, seq, segment::OPEN_SUFFIX).exists()
+                && segment::segment_path(dir, seq, segment::SEALED_SUFFIX).is_file() =>
+        {
+            tracing::warn!(
+                spool_dir = %dir.display(),
+                segment = seq,
+                %error,
+                "Sealed an error spool segment, but syncing its directory failed"
+            );
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }

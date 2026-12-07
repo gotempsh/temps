@@ -859,3 +859,45 @@ async fn a_mark_is_digested_once_every_event_before_it_is() {
     digester.drain_once().await;
     assert!(spool.digested(restarted));
 }
+
+#[test]
+fn a_segment_that_could_not_be_sealed_is_sealed_once_the_cause_clears() {
+    let dir = tempfile::tempdir().unwrap();
+    for seq in [1, 2] {
+        let mut file = segment::open_for_append(dir.path(), seq).unwrap();
+        segment::write_frame(&mut file, b"accepted").unwrap();
+    }
+    // A directory where the sealed file goes makes the rename fail, as a
+    // full disk would.
+    let blocker = segment::segment_path(dir.path(), 1, segment::SEALED_SUFFIX);
+    std::fs::create_dir(&blocker).unwrap();
+    std::fs::write(blocker.join("x"), b"x").unwrap();
+    let sealed = Notify::new();
+    let mut pending = PendingSeals::default();
+    pending.seqs.extend([1, 2]);
+
+    seal_pending(dir.path(), &sealed, &mut pending);
+    // Nothing is sealed past the segment that failed.
+    assert_eq!(pending.seqs, [1, 2]);
+    assert!(pending.failing_since.is_some());
+    let open = |seq| segment::segment_path(dir.path(), seq, segment::OPEN_SUFFIX);
+    assert!(open(1).exists() && open(2).exists());
+
+    std::fs::remove_dir_all(&blocker).unwrap();
+    seal_pending(dir.path(), &sealed, &mut pending);
+    assert!(pending.is_empty());
+    assert!(pending.failing_since.is_none());
+    let mut segments: Vec<(u64, String)> = segment::list_segments(dir.path())
+        .unwrap()
+        .into_iter()
+        .map(|(seq, suffix, _)| (seq, suffix))
+        .collect();
+    segments.sort();
+    assert_eq!(
+        segments,
+        vec![
+            (1, segment::SEALED_SUFFIX.to_string()),
+            (2, segment::SEALED_SUFFIX.to_string())
+        ]
+    );
+}
