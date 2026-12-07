@@ -30,7 +30,7 @@ use temps_entities::{
     deployment_containers, deployments, ingress_connector_nodes, ingress_connectors,
     node_public_ingress,
 };
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use utoipa::ToSchema;
 
 use super::addresses::{
@@ -40,9 +40,14 @@ use super::addresses::{
 use super::compute::{is_local_only, Resolution};
 use super::model::Audience;
 use super::service::{resolve, ReachabilityError, ReachabilityService};
+use super::transitions::{summarize, ReachabilityTransitions, TransitionScope};
 
 /// How long an environment's address is reused.
 pub const ADDRESS_TTL: Duration = Duration::from_secs(60);
+/// How long the last address computed for an environment answers a list
+/// (`cached`), which never computes one. Monitors judge an environment about
+/// once a minute; past this a list says nothing rather than something old.
+pub const LISTED_TTL: Duration = Duration::from_secs(15 * 60);
 /// How long the preview domain's status is reused when nothing it depends
 /// on changed (D2: "every 30 minutes").
 pub const PREVIEW_TTL: Duration = Duration::from_secs(30 * 60);
@@ -77,10 +82,99 @@ pub fn episode_key(environment_id: i32) -> String {
     format!("reachability:{environment_id}")
 }
 
+/// An environment's address as it was last judged.
+struct CachedAddress {
+    /// When it was stored: what its freshness is counted from.
+    at: Instant,
+    /// When the addresses it was judged from were read. A judgment made
+    /// from an older reading never replaces it.
+    gathered_at: Instant,
+    address: EnvironmentAddress,
+}
+
+/// The addresses last judged, by environment.
+#[derive(Default)]
+struct AddressCache(Mutex<HashMap<i32, CachedAddress>>);
+
+impl AddressCache {
+    /// Keep the address for the lists and the next minute. Two judgments
+    /// of an environment can overlap (a deployment going live during a
+    /// monitor check) and the older one can finish last: what it says is
+    /// returned to its caller, and never replaces the newer answer here.
+    fn remember(&self, address: &EnvironmentAddress, gathered_at: Instant) {
+        let Ok(mut cache) = self.0.lock() else {
+            return;
+        };
+        cache.retain(|_, cached| cached.at.elapsed() < LISTED_TTL);
+        if cache
+            .get(&address.environment_id)
+            .is_some_and(|cached| cached.gathered_at > gathered_at)
+        {
+            debug!(
+                environment_id = address.environment_id,
+                "an address judged from an older reading than the one kept is not kept"
+            );
+            return;
+        }
+        if cache.len() >= MAX_CACHED {
+            if let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, cached)| cached.at)
+                .map(|(id, _)| *id)
+            {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(
+            address.environment_id,
+            CachedAddress {
+                at: Instant::now(),
+                gathered_at,
+                address: address.clone(),
+            },
+        );
+    }
+
+    /// The address when it was judged within `ttl`.
+    fn within(&self, environment_id: i32, ttl: Duration) -> Option<EnvironmentAddress> {
+        let cache = self.0.lock().ok()?;
+        cache
+            .get(&environment_id)
+            .filter(|cached| cached.at.elapsed() < ttl)
+            .map(|cached| cached.address.clone())
+    }
+}
+
+/// A turn per environment. [`MAX_CACHED`] of them at most; the ones nobody
+/// holds or waits for are dropped beyond that.
+#[derive(Default)]
+struct Turns(Mutex<HashMap<i32, Arc<tokio::sync::Mutex<()>>>>);
+
+impl Turns {
+    fn of(&self, environment_id: i32) -> Arc<tokio::sync::Mutex<()>> {
+        let Ok(mut turns) = self.0.lock() else {
+            return Arc::default();
+        };
+        if turns.len() >= MAX_CACHED && !turns.contains_key(&environment_id) {
+            turns.retain(|_, turn| Arc::strong_count(turn) > 1);
+        }
+        turns.entry(environment_id).or_default().clone()
+    }
+}
+
 pub struct EnvironmentAddressService {
     reachability: Arc<ReachabilityService>,
     notifications: Arc<dyn NotificationService>,
-    cache: Mutex<HashMap<i32, (Instant, EnvironmentAddress)>>,
+    /// Records when an address stops or starts being reachable, and raises
+    /// the alarm for a route that broke.
+    transitions: Arc<ReachabilityTransitions>,
+    cache: AddressCache,
+    /// One judgment of an environment at a time, from reading its addresses
+    /// to keeping the answer. Two that overlap each hold evidence from a
+    /// different moment (the list of addresses, a DNS answer, a
+    /// certificate), and the one that began later is not always the one
+    /// that looked last: taken in turn, the later one always is.
+    turns: Turns,
     preview: tokio::sync::Mutex<Option<PreviewCache>>,
 }
 
@@ -88,11 +182,14 @@ impl EnvironmentAddressService {
     pub fn new(
         reachability: Arc<ReachabilityService>,
         notifications: Arc<dyn NotificationService>,
+        transitions: Arc<ReachabilityTransitions>,
     ) -> Self {
         Self {
             reachability,
             notifications,
-            cache: Mutex::new(HashMap::new()),
+            transitions,
+            cache: AddressCache::default(),
+            turns: Turns::default(),
             preview: tokio::sync::Mutex::new(None),
         }
     }
@@ -190,13 +287,27 @@ impl EnvironmentAddressService {
         Ok(response)
     }
 
-    /// The environment's address, judged now.
+    /// The environment's address, judged now, once the judgment of it that
+    /// is under way (if any) has ended.
     pub async fn compute(
         &self,
         project_id: i32,
         environment_id: i32,
     ) -> Result<EnvironmentAddress, ReachabilityError> {
+        let _turn = self.turns.of(environment_id).lock_owned().await;
+        self.judge_in_turn(project_id, environment_id).await
+    }
+
+    /// [`Self::compute`], for a caller that holds the environment's turn.
+    async fn judge_in_turn(
+        &self,
+        project_id: i32,
+        environment_id: i32,
+    ) -> Result<EnvironmentAddress, ReachabilityError> {
         let reach = &self.reachability;
+        // Before anything is read: it orders this judgment among the
+        // others of the environment.
+        let gathered_at = Instant::now();
         let scope = reach.scope(project_id, environment_id).await?;
         let settings = reach.settings().await?;
         let gathered = reach
@@ -215,6 +326,22 @@ impl EnvironmentAddressService {
                 super::probe_cache::ProbeMode::Fresh,
             )
             .await;
+        let taken = self
+            .transitions
+            .observe(
+                &TransitionScope {
+                    project_id,
+                    project_slug: scope.project.slug.clone(),
+                    environment_id,
+                    environment_name: scope.environment.name.clone(),
+                    deployment_id: scope.environment.current_deployment_id,
+                    deployed: gathered.deployed,
+                    gathered_at,
+                },
+                &addresses,
+            )
+            .await;
+        let summary = summarize(&addresses);
         let primary = primary_address(&addresses);
         let no_address = if primary.is_none() {
             no_address_reason(&addresses)
@@ -299,8 +426,13 @@ impl EnvironmentAddressService {
             primary,
             no_address_reason: no_address,
             warning,
+            reach: summary,
         };
-        self.remember(&address);
+        // A judgment the recorder dropped as older than the last one taken
+        // is returned to its caller and kept nowhere.
+        if taken {
+            self.cache.remember(&address, gathered_at);
+        }
         Ok(address)
     }
 
@@ -324,31 +456,6 @@ impl EnvironmentAddressService {
             .all(db)
             .await?;
         Ok(!ports.is_empty() && ports.iter().all(Option::is_none))
-    }
-
-    fn remember(&self, address: &EnvironmentAddress) {
-        let Ok(mut cache) = self.cache.lock() else {
-            return;
-        };
-        cache.retain(|_, (at, _)| at.elapsed() < ADDRESS_TTL);
-        if cache.len() >= MAX_CACHED {
-            if let Some(oldest) = cache
-                .iter()
-                .min_by_key(|(_, (at, _))| *at)
-                .map(|(id, _)| *id)
-            {
-                cache.remove(&oldest);
-            }
-        }
-        cache.insert(address.environment_id, (Instant::now(), address.clone()));
-    }
-
-    fn fresh(&self, environment_id: i32) -> Option<EnvironmentAddress> {
-        let cache = self.cache.lock().ok()?;
-        cache
-            .get(&environment_id)
-            .filter(|(at, _)| at.elapsed() < ADDRESS_TTL)
-            .map(|(_, address)| address.clone())
     }
 
     /// Open or close the environment's notification episode (D5.4).
@@ -421,19 +528,21 @@ impl EnvironmentAddresses for EnvironmentAddressService {
         project_id: i32,
         environment_id: i32,
     ) -> Result<EnvironmentAddress, EnvironmentAddressError> {
-        if let Some(address) = self.fresh(environment_id) {
+        if let Some(address) = self.cache.within(environment_id, ADDRESS_TTL) {
             return Ok(address);
         }
-        self.compute(project_id, environment_id)
+        let _turn = self.turns.of(environment_id).lock_owned().await;
+        // Judged by another caller while this one waited for the turn.
+        if let Some(address) = self.cache.within(environment_id, ADDRESS_TTL) {
+            return Ok(address);
+        }
+        self.judge_in_turn(project_id, environment_id)
             .await
             .map_err(|e| address_error(project_id, environment_id, e))
     }
 
     fn cached(&self, environment_id: i32) -> Option<EnvironmentAddress> {
-        let cache = self.cache.lock().ok()?;
-        cache
-            .get(&environment_id)
-            .map(|(_, address)| address.clone())
+        self.cache.within(environment_id, LISTED_TTL)
     }
 
     async fn deployment_completed(
@@ -511,6 +620,63 @@ mod tests {
             placement(3, 7),
         ]);
         assert_eq!(carriers, std::collections::HashSet::from([1]));
+    }
+
+    #[test]
+    fn an_address_judged_from_an_older_reading_does_not_replace_a_newer_one() {
+        let address = |reason: Option<&str>| EnvironmentAddress {
+            environment_id: 9,
+            primary: None,
+            no_address_reason: reason.map(str::to_string),
+            warning: None,
+            reach: None,
+        };
+        let cache = AddressCache::default();
+        let older = Instant::now();
+        let newer = older + Duration::from_millis(5);
+        // The check that read the addresses last finishes first.
+        cache.remember(&address(None), newer);
+        // The one that read them earlier finishes afterwards: not kept.
+        cache.remember(&address(Some("No DNS record exists yet.")), older);
+        let kept = cache.within(9, ADDRESS_TTL).expect("an address");
+        assert_eq!(kept.no_address_reason, None);
+        // The next judgment replaces it, and so does one from the same
+        // reading.
+        cache.remember(&address(Some("The tunnel is down.")), newer);
+        let kept = cache.within(9, LISTED_TTL).expect("an address");
+        assert_eq!(
+            kept.no_address_reason.as_deref(),
+            Some("The tunnel is down.")
+        );
+        assert!(cache.within(9, Duration::ZERO).is_none(), "its age counts");
+        assert!(cache.within(10, ADDRESS_TTL).is_none());
+    }
+
+    #[tokio::test]
+    async fn judgments_of_one_environment_take_turns_and_others_do_not_wait() {
+        let turns = Turns::default();
+        let held = turns.of(7).lock_owned().await;
+        // The same environment waits; another one does not.
+        assert!(turns.of(7).try_lock().is_err());
+        assert!(turns.of(8).try_lock().is_ok());
+        drop(held);
+        assert!(turns.of(7).try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn turns_nobody_holds_are_dropped_when_there_are_too_many() {
+        let turns = Turns::default();
+        let held = turns.of(1).lock_owned().await;
+        for environment_id in 2..=MAX_CACHED as i32 {
+            turns.of(environment_id);
+        }
+        assert_eq!(turns.0.lock().expect("turns").len(), MAX_CACHED);
+        turns.of(MAX_CACHED as i32 + 1);
+        let kept = turns.0.lock().expect("turns").len();
+        assert_eq!(kept, 2, "the one that is held, and the new one");
+        // The held one is still the same lock.
+        assert!(turns.of(1).try_lock().is_err());
+        drop(held);
     }
 
     #[test]

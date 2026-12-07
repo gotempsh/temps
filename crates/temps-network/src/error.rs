@@ -58,6 +58,11 @@ pub enum NetworkError {
         diagnosis: String,
     },
 
+    /// An `ip` or `bridge` command that keeps overlay unicast frames on the
+    /// path to the one node hosting their destination failed.
+    #[error("overlay unicast forwarding command `{command}` failed: {reason}")]
+    OverlayCommand { command: String, reason: String },
+
     // ----- routes -----
     /// Adding or removing a route failed.
     #[error("route operation '{op}' for {cidr} via {via} failed: {reason}")]

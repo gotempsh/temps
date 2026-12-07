@@ -152,7 +152,7 @@ impl LoadBalancer {
         // would turn a transient database blip into a console that 301s to a
         // certificate it may not have.
         let console_force_https = if ctx.environment.is_none() {
-            match self.config_service.get_settings().await {
+            match self.config_service.settings().await {
                 Ok(settings) => {
                     let request_host = ctx
                         .host
@@ -219,7 +219,13 @@ impl LoadBalancer {
                 )
             },
         );
-        if needs_redirect {
+        // A signed probe is Temps' own monitor asking whether the app
+        // answers. Redirecting it would make that depend on a certificate
+        // and a TLS listener, which are a visitor's concern (reachability),
+        // so it is let through to the app over the connection it came on.
+        // The signature is bound to this host and expires in seconds, and
+        // it is only read for a request that would otherwise be redirected.
+        if needs_redirect && !self.authenticated_probe(session) {
             // Build the HTTPS redirect URL preserving path and query string
             let redirect_url = if let Some(query) = &ctx.query_string {
                 format!(

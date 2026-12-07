@@ -21,7 +21,8 @@
 //! are cached per monitor and recomputed once per day, so a refresh scans at
 //! most the current day of raw checks.
 //!
-//! Load and bounds: one refresh is ~6 queries per minute plus one 90-day
+//! Load and bounds: one refresh is ~6 queries per minute (one more while a
+//! component counts an address visitors cannot reach) plus one 90-day
 //! aggregate per monitor per day. Memory is one snapshot (a few KB of JSON and
 //! HTML) per published page plus 90 small counters per selected monitor.
 
@@ -34,8 +35,8 @@ use axum::body::Bytes;
 use chrono::{NaiveDate, Utc};
 use sea_orm::sea_query::{Expr, Query};
 use sea_orm::{
-    ColumnTrait, DatabaseBackend, DatabaseConnection, DbErr, EntityTrait, FromQueryResult,
-    QueryFilter, QueryOrder, Statement, Value,
+    ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, EntityTrait,
+    FromQueryResult, QueryFilter, QueryOrder, Statement, Value,
 };
 use temps_core::UtcDateTime;
 use temps_entities::{status_monitors, status_page_monitors, status_pages};
@@ -250,6 +251,9 @@ pub(crate) struct SelectionRow {
     pub project_id: i32,
     pub environment_id: Option<i32>,
     pub is_active: bool,
+    /// The component is down while visitors cannot reach its environment.
+    /// Already `false` for a monitor the setting does not apply to.
+    pub counts_unreachable: bool,
 }
 
 #[derive(Debug, Clone, FromQueryResult)]
@@ -336,6 +340,10 @@ pub(crate) struct RefreshData {
     /// Maintenance windows in progress or scheduled per status page,
     /// soonest first.
     pub maintenances: HashMap<i32, Vec<MaintenanceRow>>,
+    /// Environments visitors cannot get to: an address that was set up is
+    /// not reachable and none is. Only asked for the environments of
+    /// components that count it.
+    pub unreachable_environments: HashSet<i32>,
 }
 
 pub struct StatusSnapshotCache {
@@ -435,7 +443,8 @@ impl StatusSnapshotCache {
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        let data = load_refresh_data(db, &mut state, &monitor_ids, &[page.id], now).await?;
+        let mut data = load_refresh_data(db, &mut state, &monitor_ids, &[page.id], now).await?;
+        data.unreachable_environments = load_unreachable_environments(db, &selections).await?;
         Ok(assemble_public_page(page, &selections, &data, now))
     }
 
@@ -513,7 +522,8 @@ impl StatusSnapshotCache {
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        let data = load_refresh_data(db, &mut state, &monitor_ids, &page_ids, now).await?;
+        let mut data = load_refresh_data(db, &mut state, &monitor_ids, &page_ids, now).await?;
+        data.unreachable_environments = load_unreachable_environments(db, &selections).await?;
         let mut verified_hosts = super::domains::load_verified_hosts(db, &page_ids).await?;
         if matches!(scope, Scope::All) {
             let live: HashSet<i32> = monitor_ids.iter().copied().collect();
@@ -672,7 +682,9 @@ async fn load_selections(
         let sql = format!(
             r#"
             SELECT spm.status_page_id, spm.monitor_id, spm.display_name, spm.group_name,
-                   sm.project_id, sm.environment_id, sm.is_active
+                   sm.project_id, sm.environment_id, sm.is_active,
+                   (spm.counts_unreachable AND sm.is_managed AND sm.check_kind = 'environment')
+                       AS counts_unreachable
             FROM status_page_monitors spm
             JOIN status_monitors sm ON sm.id = spm.monitor_id
             JOIN projects p ON p.id = sm.project_id AND NOT p.is_deleted
@@ -692,6 +704,53 @@ async fn load_selections(
         );
     }
     Ok(rows)
+}
+
+/// Which environments of the components that count it visitors cannot get
+/// to right now: at least one address a way in was set up for is not
+/// reachable, and none is. Read from the newest transition of each address
+/// (`reachability_transitions`), which the reachability checks keep current
+/// while the environment's monitor runs. An environment with nothing set up
+/// has no rows and is never an outage here.
+async fn load_unreachable_environments(
+    db: &DatabaseConnection,
+    selections: &[SelectionRow],
+) -> Result<HashSet<i32>, DbErr> {
+    let mut environment_ids: Vec<i32> = selections
+        .iter()
+        .filter(|selection| selection.counts_unreachable && selection.is_active)
+        .filter_map(|selection| selection.environment_id)
+        .collect();
+    environment_ids.sort_unstable();
+    environment_ids.dedup();
+    let mut unreachable = HashSet::new();
+    for chunk in environment_ids.chunks(MAX_IDS_PER_QUERY) {
+        let sql = format!(
+            r#"
+            SELECT environment_id
+            FROM (
+                SELECT DISTINCT ON (environment_id, address) environment_id, state
+                FROM reachability_transitions
+                WHERE environment_id IN ({})
+                ORDER BY environment_id, address, at DESC, id DESC
+            ) latest
+            GROUP BY environment_id
+            HAVING bool_or(state = 'not_reachable') AND NOT bool_or(state = 'reachable')
+            "#,
+            placeholders(1, chunk.len())
+        );
+        for row in db
+            .query_all(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                &sql,
+                id_values(chunk),
+            ))
+            .await?
+        {
+            unreachable.insert(row.try_get::<i32>("", "environment_id")?);
+        }
+    }
+    Ok(unreachable)
 }
 
 async fn load_day_counts(
@@ -1142,6 +1201,10 @@ pub(crate) fn assemble_page(
                 .collect();
             let status = if selection.is_active && in_maintenance.contains(&selection.monitor_id) {
                 PublicComponentStatus::Maintenance
+            } else if selection.is_active && cannot_be_reached(selection, data) {
+                // The app answers this server, and visitors cannot get to
+                // it: for the public that is an outage.
+                PublicComponentStatus::Outage
             } else if selection.is_active {
                 data.latest_status
                     .get(&selection.monitor_id)
@@ -1253,6 +1316,15 @@ pub(crate) fn assemble_page(
         notices,
         events,
     }
+}
+
+/// The component counts an unreachable environment as an outage, and its
+/// environment is one.
+fn cannot_be_reached(selection: &SelectionRow, data: &RefreshData) -> bool {
+    selection.counts_unreachable
+        && selection
+            .environment_id
+            .is_some_and(|id| data.unreachable_environments.contains(&id))
 }
 
 fn clamp_count(count: i64) -> u32 {
@@ -1510,6 +1582,7 @@ mod tests {
             project_id: 3,
             environment_id,
             is_active: true,
+            counts_unreachable: false,
         }
     }
 
@@ -1600,6 +1673,57 @@ mod tests {
         );
         assert_eq!(component.uptime_percentage, Some(75.0));
         assert_eq!(out.status, PublicComponentStatus::Outage);
+    }
+
+    /// The app answers this server (its monitor is operational) and visitors
+    /// cannot get to it. A component that counts that shows an outage; one
+    /// whose owner turned it off shows what the monitor says.
+    #[test]
+    fn a_component_that_counts_it_shows_an_outage_while_visitors_cannot_get_in() {
+        let now = now();
+        let mut data = RefreshData::default();
+        for monitor_id in [1, 2, 3, 4] {
+            data.latest_status
+                .insert(monitor_id, "operational".to_string());
+        }
+        data.days.insert(
+            1,
+            HashMap::from([(
+                now.date_naive(),
+                DayCounts {
+                    operational: 4,
+                    ..Default::default()
+                },
+            )]),
+        );
+        data.unreachable_environments.insert(10);
+        let counts = |mut row: SelectionRow| {
+            row.counts_unreachable = true;
+            row
+        };
+        let mut paused = counts(selection(4, "Paused", Some(10)));
+        paused.is_active = false;
+        let out = assemble_public_page(
+            &page(),
+            &[
+                counts(selection(1, "Shop", Some(10))),
+                // Turned off by the page's owner.
+                selection(2, "Shop, not counted", Some(10)),
+                // Counts it, and its own environment is reachable.
+                counts(selection(3, "Docs", Some(11))),
+                paused,
+            ],
+            &data,
+            now,
+        );
+        assert_eq!(out.components[0].status, PublicComponentStatus::Outage);
+        assert_eq!(out.components[1].status, PublicComponentStatus::Operational);
+        assert_eq!(out.components[2].status, PublicComponentStatus::Operational);
+        assert_eq!(out.components[3].status, PublicComponentStatus::Unknown);
+        assert_eq!(out.status, PublicComponentStatus::Outage);
+        // Only what the component is now: its uptime history is still what
+        // its checks recorded.
+        assert_eq!(out.components[0].uptime_percentage, Some(100.0));
     }
 
     #[test]

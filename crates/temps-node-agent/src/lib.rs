@@ -39,6 +39,7 @@ pub mod mesh_listener;
 pub mod netpol_guard;
 pub mod network_policy;
 pub mod network_sync;
+pub mod node_removed;
 pub mod node_runtime;
 mod output_buffer;
 pub mod overlay_addresses;
@@ -89,6 +90,13 @@ pub enum AgentError {
 
     #[error("Agent server error: {0}")]
     ServerError(String),
+
+    /// The control plane removed this agent's node (F-node-7).
+    #[error("{}", crate::node_removed::removal_explanation(*node_id, control_plane_url))]
+    NodeRemoved {
+        node_id: i32,
+        control_plane_url: String,
+    },
 
     #[error("Service operation failed for '{service_name}': {reason}")]
     ServiceOperation {

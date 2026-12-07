@@ -10535,7 +10535,7 @@ export type CreateS3SourceRequest = {
      * one, `use_tls` decides it (plain `http://` when that is unset too).
      * With `backing_service_id` and no endpoint, the address the control
      * plane reaches the managed service at is used; backups that run in a
-     * container on another host reach it by its internal name instead.
+     * container reach it by its internal name instead, unless both run on the control plane.
      */
     endpoint?: string | null;
     /**
@@ -14345,7 +14345,8 @@ export type DrainNodeResponse = {
  */
 export type DrainStatusResponse = {
     /**
-     * Can the node be safely removed?
+     * Can the node be safely removed? Never while it hosts sandboxes or
+     * managed services (`hosted_services`).
      */
     can_remove: boolean;
     /**
@@ -14353,6 +14354,12 @@ export type DrainStatusResponse = {
      * deployments may still be converging asynchronously on other nodes.
      */
     drain_complete: boolean;
+    /**
+     * Managed services and cluster members still on the node. Draining does
+     * not move them; each has to be moved or deleted before the node can be
+     * removed.
+     */
+    hosted_services?: Array<HostedServiceResponse>;
     message: string;
     node_id: number;
     node_name: string;
@@ -17596,7 +17603,7 @@ export type Finding = {
 /**
  * What a finding on an address is about (ADR 070 D4).
  */
-export type FindingKind = 'plain_http_served' | 'plain_http_not_chosen' | 'plain_http_allowed';
+export type FindingKind = 'plain_http_served' | 'plain_http_not_chosen' | 'plain_http_allowed' | 'certificate_expiring';
 
 /**
  * How much a finding matters.
@@ -20273,6 +20280,33 @@ export type HostImagePreparation = {
      * Why the status could not be read.
      */
     status_error?: string | null;
+};
+
+/**
+ * A managed service on a node, or a member of one, that draining does not
+ * move: the node cannot be removed while any remain (F-node-2).
+ */
+export type HostedServiceResponse = {
+    /**
+     * One line naming it, e.g. `postgres 'orders' (id 4) member
+     * 'orders-node-2' (replica)`.
+     */
+    description: string;
+    /**
+     * The cluster member's container on the node; absent for a service that
+     * runs on the node as a whole.
+     */
+    member?: string | null;
+    /**
+     * The member's role in its cluster (`primary`, `replica`, `monitor`).
+     */
+    member_role?: string | null;
+    service_id: number;
+    service_name: string;
+    /**
+     * `postgres`, `redis`, ...
+     */
+    service_type: string;
 };
 
 /**
@@ -25613,6 +25647,12 @@ export type NodeInfoResponse = {
      */
     compute_cidr?: string | null;
     created_at: string;
+    /**
+     * Managed services and cluster members on this node (F-node-2).
+     * Draining does not move them: a node with any cannot be removed. `None`
+     * for the control plane, or when they could not be read.
+     */
+    hosted_services?: Array<HostedServiceResponse> | null;
     id: number;
     labels: unknown;
     last_heartbeat?: string | null;
@@ -30030,6 +30070,7 @@ export type ProjectLimitsResponse = {
  */
 export type ProjectMonitorHealth = {
     project_id: number;
+    reachable?: ReachSummary | null;
     /**
      * Short, credential-free explanation of the worker observation.
      */
@@ -31923,6 +31964,37 @@ export type ReachNaming = 'wildcard' | 'per_app';
 export type ReachState = 'reachable' | 'not_reachable' | 'checking' | 'unknown';
 
 /**
+ * "Can a visitor get to it?", beside "does the app answer?" (the uptime
+ * monitor). Counted over the addresses visitors could use: an address that
+ * only opens on this computer is left out once the environment has another.
+ */
+export type ReachSummary = {
+    /**
+     * How many of `total` are reachable.
+     */
+    reachable: number;
+    /**
+     * What reachability said about one address: the first that is not
+     * reachable when there is one, otherwise the first Temps is still
+     * checking or cannot tell about, and for `local_only` the first address
+     * of the environment. `None` when every address is reachable. A
+     * certificate is part of it: for an address this server serves over
+     * HTTPS itself, one that is missing or expired is the reason.
+     */
+    reason?: string | null;
+    state: ReachSummaryState;
+    /**
+     * How many addresses were counted.
+     */
+    total: number;
+};
+
+/**
+ * Whether visitors can get to an environment, over all its addresses.
+ */
+export type ReachSummaryState = 'reachable' | 'partly_reachable' | 'not_reachable' | 'local_only' | 'unknown';
+
+/**
  * How traffic gets in.
  */
 export type ReachWay = 'tunnel' | 'direct' | 'tailnet_domain' | 'tailnet_name';
@@ -32711,6 +32783,13 @@ export type RemoveNodeResponse = {
      * nodes they still target.
      */
     placements_updated?: Array<NodePlacementReference>;
+    /**
+     * Cluster members of managed services that ran on the node, retired with
+     * it when it was removed as gone (`force=true` on an unreachable node,
+     * F-node-8): dropped from their cluster's monitor and deleted. Add a
+     * member on another node to restore each cluster's redundancy.
+     */
+    retired_members?: Array<string>;
 };
 
 export type RenameApplicationRequest = {
@@ -34236,7 +34315,7 @@ export type S3ConnectionTestResponse = {
     ok: boolean;
     /**
      * With `service_id`: the endpoint that service's backups use, which is
-     * the managed store's internal name when it runs on another host.
+     * the managed store's internal name unless both run on the control plane.
      */
     service_endpoint?: string | null;
 };
@@ -39071,6 +39150,13 @@ export type StatusPageListResponse = {
  */
 export type StatusPageMonitorInput = {
     /**
+     * Show an outage while visitors cannot reach the monitor's environment,
+     * even though the app answers. Only a managed monitor of an environment
+     * has it; it is ignored for any other. Omit to keep what the page has
+     * for this monitor; a monitor new to the page starts with it on.
+     */
+    counts_unreachable?: boolean | null;
+    /**
      * Public name shown instead of the monitor's internal name, e.g. "API".
      */
     display_name: string;
@@ -39085,6 +39171,13 @@ export type StatusPageMonitorInput = {
 };
 
 export type StatusPageMonitorResponse = {
+    /**
+     * Whether the page shows an outage while visitors cannot reach the
+     * monitor's environment, even though the app answers. `None` for a
+     * monitor it does not apply to: one created by hand probes the address
+     * visitors use itself.
+     */
+    counts_unreachable?: boolean | null;
     /**
      * The name shown on the public page.
      */

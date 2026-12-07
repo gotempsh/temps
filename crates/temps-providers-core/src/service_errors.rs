@@ -163,6 +163,22 @@ pub enum ExternalServiceError {
     #[error("Database error: {reason}")]
     DatabaseError { reason: String },
 
+    /// The lost-member sweep could not record on a member's row that it is
+    /// about to force-drop that member from the cluster's pg_auto_failover
+    /// monitor (`service_members.monitor_dropped_at`), so the drop is called
+    /// off and retried on the next health check (F-ha-18).
+    #[error(
+        "Could not record that member {member_id} ('{member}') of cluster service {service_id} \
+         is being dropped from its pg_auto_failover monitor, so the drop was not run: {source}"
+    )]
+    MonitorDropNotRecorded {
+        service_id: i32,
+        member_id: i32,
+        member: String,
+        #[source]
+        source: sea_orm::DbErr,
+    },
+
     /// `repoint_continuous_archive_source` physically repoints the
     /// container's `archive_command` before persisting the new pin -- if the
     /// persist step then fails (after retrying), the live WAL destination
@@ -271,6 +287,35 @@ pub enum ExternalServiceError {
     ClusterBusy {
         service_id: i32,
         action: &'static str,
+    },
+
+    /// A member whose removal was admitted is still there in part: the
+    /// failover monitor still lists it, or its container could not be
+    /// removed. Its row is kept as `removing`, so retrying the removal
+    /// finishes it.
+    #[error(
+        "Could not finish removing member '{container_name}' (id {member_id}) of cluster \
+         service {service_id}: {reason}. The member is kept as being removed; retry the removal \
+         to finish it"
+    )]
+    ClusterMemberRemovalIncomplete {
+        service_id: i32,
+        member_id: i32,
+        container_name: String,
+        reason: String,
+    },
+
+    /// The removal of a member was not admitted because the failover
+    /// monitor could not be read again, under the removal's lock, to
+    /// confirm the peers still protecting the cluster. Nothing was changed.
+    #[error(
+        "Could not confirm that cluster service {service_id} keeps its quorum without member          {member_id}: the standing of {peers} changed since the removal was requested and the          failover monitor could not be read again ({reason}). Nothing was changed; retry the          removal"
+    )]
+    ClusterMemberRemovalUnconfirmed {
+        service_id: i32,
+        member_id: i32,
+        peers: String,
+        reason: String,
     },
 
     /// A Stop or Start stalled past the claim's stale window and another
@@ -652,6 +697,7 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
         | E::ProjectNotFound { .. }
         | E::EnvironmentNotFound { .. }
         | E::DatabaseError { .. }
+        | E::MonitorDropNotRecorded { .. }
         | E::ArchiveSourceDesynced { .. }
         | E::ParameterValidationFailed { .. }
         | E::DataSafetyRefusal { .. }
@@ -682,6 +728,8 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
         | E::ClusterMemberProvisioning { .. }
         | E::ClusterNotSettled { .. }
         | E::ClusterBusy { .. }
+        | E::ClusterMemberRemovalIncomplete { .. }
+        | E::ClusterMemberRemovalUnconfirmed { .. }
         | E::ClusterClaimTakenOver { .. }
         | E::ClusterClaimUnconfirmed { .. }
         | E::LockTimeout { .. }

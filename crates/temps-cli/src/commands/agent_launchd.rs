@@ -115,7 +115,10 @@ pub fn render_plist(
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
-  <true/>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
   <key>ThrottleInterval</key>
   <integer>{THROTTLE_SECS}</integer>
   <key>ProcessType</key>
@@ -327,7 +330,9 @@ fn install(args: &InstallArgs) -> anyhow::Result<()> {
             String::from_utf8_lossy(&kicked.stderr).trim()
         );
     }
-    println!("Installed and started the {LABEL} LaunchAgent (starts at login, restarts on exit).");
+    println!(
+        "Installed and started the {LABEL} LaunchAgent (starts at login, restarts if it fails)."
+    );
     println!("  Plist:  {}", path.display());
     println!("  Status: temps agent service status");
     println!("  Logs:   tail -f {}", log.display());
@@ -779,7 +784,11 @@ mod tests {
         );
         assert!(plist.contains("<string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>"));
         assert!(plist.contains("<key>RunAtLoad</key>\n  <true/>"));
-        assert!(plist.contains("<key>KeepAlive</key>\n  <true/>"));
+        // Restarted only after a failed exit: an agent whose node was
+        // removed exits 0 and stays stopped (F-node-7).
+        assert!(plist.contains(
+            "<key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>\n  </dict>"
+        ));
         assert!(plist.contains(MANAGED_MARKER));
     }
 

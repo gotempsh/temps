@@ -12246,3 +12246,295 @@ async fn database_clock(db: &DatabaseConnection) -> anyhow::Result<String> {
         .expect("clock_timestamp returns one row");
     Ok(row.try_get::<String>("", "at")?)
 }
+
+// ---------------------------------------------------------------------------
+// m20261206_000002 — reachability_transitions + status_page_monitors.counts_unreachable
+// ---------------------------------------------------------------------------
+
+/// `(display_name, counts_unreachable)` of every status page component.
+async fn components_counting_unreachable(
+    db: &DatabaseConnection,
+) -> anyhow::Result<Vec<(String, bool)>> {
+    let rows = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT display_name, counts_unreachable FROM status_page_monitors \
+             ORDER BY display_name"
+                .to_string(),
+        ))
+        .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok((
+                row.try_get::<String>("", "display_name")?,
+                row.try_get::<bool>("", "counts_unreachable")?,
+            ))
+        })
+        .collect()
+}
+
+/// A public status page must not turn green on upgrade: the components that
+/// showed a broken route as an outage (managed environment monitors, which
+/// probed the address visitors use) keep doing so, and nothing else starts.
+#[tokio::test]
+async fn test_address_reachability_status_migration_up_down_up() -> anyhow::Result<()> {
+    let container = start_pg_container!("test_address_reachability_status_migration_up_down_up");
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+
+    let target = "m20261206_000002_address_reachability_status";
+    let pre_target_count = Migrator::migrations()
+        .iter()
+        .position(|m| m.name() == target)
+        .unwrap_or_else(|| panic!("migration {target} not registered"));
+    Migrator::up(&db, Some(pre_target_count as u32)).await?;
+    assert!(!table_exists_in_db(&db, "reachability_transitions").await?);
+    assert!(!column_exists(&db, "status_page_monitors", "counts_unreachable").await?);
+
+    // An install with a status page of three components: the managed monitor
+    // of an environment, a monitor of the same environment created by hand,
+    // and a monitor of something outside Temps.
+    db.execute_unprepared(
+        "INSERT INTO projects \
+         (name, repo_name, repo_owner, directory, main_branch, preset, created_at, updated_at, slug) \
+         VALUES ('Shop', '', '', '.', 'main', 'nodejs', now(), now(), 'reach-test'); \
+         INSERT INTO environments \
+         (name, slug, subdomain, host, upstreams, created_at, updated_at, project_id) \
+         SELECT 'production', 'production', 'reach-test-production', '', '[]', now(), now(), id \
+         FROM projects WHERE slug = 'reach-test'; \
+         INSERT INTO status_monitors \
+         (project_id, environment_id, name, monitor_type, check_interval_seconds, is_active, \
+          is_managed, check_kind, created_at, updated_at) \
+         SELECT project_id, id, 'production Monitor', 'web', 60, true, true, 'environment', now(), now() \
+         FROM environments WHERE subdomain = 'reach-test-production'; \
+         INSERT INTO status_monitors \
+         (project_id, environment_id, name, monitor_type, check_interval_seconds, is_active, \
+          is_managed, check_kind, created_at, updated_at) \
+         SELECT project_id, id, 'Readiness', 'web', 60, true, false, 'environment', now(), now() \
+         FROM environments WHERE subdomain = 'reach-test-production'; \
+         INSERT INTO status_monitors \
+         (project_id, name, monitor_type, check_interval_seconds, is_active, is_managed, \
+          check_kind, target, check_spec, created_at, updated_at) \
+         SELECT id, 'Payments API', 'web', 60, true, false, 'http', 'https://api.example.com/health', \
+                '{}'::jsonb, now(), now() \
+         FROM projects WHERE slug = 'reach-test'; \
+         INSERT INTO status_pages (slug, title) VALUES ('reach-test-page', 'Example status'); \
+         INSERT INTO status_page_monitors (status_page_id, monitor_id, display_name, position) \
+         SELECT p.id, m.id, m.name, 0 FROM status_pages p, status_monitors m \
+         WHERE p.slug = 'reach-test-page'",
+    )
+    .await?;
+
+    let after_upgrade = vec![
+        ("Payments API".to_string(), false),
+        ("Readiness".to_string(), false),
+        ("production Monitor".to_string(), true),
+    ];
+
+    // Up.
+    Migrator::up(&db, Some(1)).await?;
+    assert!(table_exists_in_db(&db, "reachability_transitions").await?);
+    assert_eq!(components_counting_unreachable(&db).await?, after_upgrade);
+
+    // The table records a change, refuses a state it does not know, and goes
+    // with its environment.
+    db.execute_unprepared(
+        "INSERT INTO reachability_transitions (environment_id, address, from_state, state, reason) \
+         SELECT id, 'shop.example.com', NULL, 'reachable', 'Answers.' \
+         FROM environments WHERE subdomain = 'reach-test-production'",
+    )
+    .await?;
+    let unknown_state = db
+        .execute_unprepared(
+            "INSERT INTO reachability_transitions (environment_id, address, state, reason) \
+             SELECT id, 'shop.example.com', 'checking', 'Not judged yet.' \
+             FROM environments WHERE subdomain = 'reach-test-production'",
+        )
+        .await;
+    assert!(
+        unknown_state.is_err(),
+        "only a settled state is a transition"
+    );
+
+    // An owner turns it off; a component added later starts off at the
+    // column's default (the service decides for new components).
+    db.execute_unprepared(
+        "UPDATE status_page_monitors SET counts_unreachable = false \
+         WHERE display_name = 'production Monitor'",
+    )
+    .await?;
+
+    // Down. Only migrations up to the target are applied here, so roll back
+    // exactly one: `steps_back_to` counts from the newest registered
+    // migration and would also undo the one before the target as soon as a
+    // later migration exists.
+    Migrator::down(&db, Some(1)).await?;
+    assert!(!table_exists_in_db(&db, "reachability_transitions").await?);
+    assert!(!column_exists(&db, "status_page_monitors", "counts_unreachable").await?);
+
+    // Up again: the same answer as the first time, from the same rows.
+    Migrator::up(&db, Some(1)).await?;
+    assert_eq!(components_counting_unreachable(&db).await?, after_upgrade);
+    let transitions = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT COUNT(*) AS n FROM reachability_transitions".to_string(),
+        ))
+        .await?
+        .expect("count returns one row");
+    assert_eq!(transitions.try_get::<i64>("", "n")?, 0);
+
+    // Deleting the environment takes its transitions with it.
+    db.execute_unprepared(
+        "INSERT INTO reachability_transitions (environment_id, address, from_state, state, reason) \
+         SELECT id, 'shop.example.com', NULL, 'not_reachable', 'No DNS record.' \
+         FROM environments WHERE subdomain = 'reach-test-production'; \
+         DELETE FROM environments WHERE subdomain = 'reach-test-production'",
+    )
+    .await?;
+    let transitions = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT COUNT(*) AS n FROM reachability_transitions".to_string(),
+        ))
+        .await?
+        .expect("count returns one row");
+    assert_eq!(
+        transitions.try_get::<i64>("", "n")?,
+        0,
+        "transitions go with their environment"
+    );
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// m20261206_000003 — orphaned_service_containers
+// ---------------------------------------------------------------------------
+
+/// Rows of `orphaned_service_containers`.
+async fn orphaned_container_count(db: &DatabaseConnection) -> anyhow::Result<i64> {
+    let row = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT COUNT(*) AS n FROM orphaned_service_containers".to_string(),
+        ))
+        .await?
+        .expect("count returns one row");
+    Ok(row.try_get::<i64>("", "n")?)
+}
+
+/// A container a removal left on a lost node is recorded once per node and
+/// name, and goes with its node: deleting the node is never blocked by it.
+#[tokio::test]
+async fn test_orphaned_service_containers_migration_up_down_up() -> anyhow::Result<()> {
+    let container = start_pg_container!("test_orphaned_service_containers_migration_up_down_up");
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+
+    let target = "m20261206_000003_create_orphaned_service_containers";
+    let pre_target_count = Migrator::migrations()
+        .iter()
+        .position(|m| m.name() == target)
+        .unwrap_or_else(|| panic!("migration {target} not registered"));
+    Migrator::up(&db, Some(pre_target_count as u32)).await?;
+    assert!(!table_exists_in_db(&db, "orphaned_service_containers").await?);
+
+    Migrator::up(&db, Some(1)).await?;
+    assert!(table_exists_in_db(&db, "orphaned_service_containers").await?);
+    assert_eq!(
+        orphaned_container_count(&db).await?,
+        0,
+        "nothing to backfill"
+    );
+
+    db.execute_unprepared(
+        "INSERT INTO nodes (name, token_hash, address, private_address, role, status, \
+         labels, capacity) \
+         VALUES ('gone', 'h-gone', '127.0.0.9', '10.0.0.9', 'worker', 'offline', '{}', '{}'); \
+         INSERT INTO orphaned_service_containers (node_id, container_name) \
+         SELECT id, 'postgres-orders-3' FROM nodes WHERE name = 'gone'",
+    )
+    .await?;
+    assert_eq!(orphaned_container_count(&db).await?, 1);
+    // Once per node and container name.
+    assert!(db
+        .execute_unprepared(
+            "INSERT INTO orphaned_service_containers (node_id, container_name) \
+             SELECT id, 'postgres-orders-3' FROM nodes WHERE name = 'gone'",
+        )
+        .await
+        .is_err());
+    // Deleting the node takes its records with it.
+    db.execute_unprepared("DELETE FROM nodes WHERE name = 'gone'")
+        .await?;
+    assert_eq!(orphaned_container_count(&db).await?, 0);
+
+    Migrator::down(&db, Some(steps_back_to(target))).await?;
+    assert!(!table_exists_in_db(&db, "orphaned_service_containers").await?);
+    Migrator::up(&db, Some(1)).await?;
+    assert!(table_exists_in_db(&db, "orphaned_service_containers").await?);
+    Ok(())
+}
+
+/// F-ha-18: `service_members.monitor_dropped_at` is added nullable, so a
+/// member existing at the upgrade reads as never dropped, and `down`
+/// removes it.
+#[tokio::test]
+async fn test_service_member_monitor_dropped_at_migration_up_down_up() -> anyhow::Result<()> {
+    let container =
+        start_pg_container!("test_service_member_monitor_dropped_at_migration_up_down_up");
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+
+    let target = "m20261207_000001_service_member_monitor_dropped_at";
+    let pre_target_count = Migrator::migrations()
+        .iter()
+        .position(|m| m.name() == target)
+        .unwrap_or_else(|| panic!("migration {target} not registered"));
+    Migrator::up(&db, Some(pre_target_count as u32)).await?;
+    assert!(!column_exists(&db, "service_members", "monitor_dropped_at").await?);
+    db.execute_unprepared(
+        "INSERT INTO external_services \
+         (name, service_type, status, topology, created_at, updated_at) \
+         VALUES ('orders-ha', 'postgres', 'running', 'cluster', now(), now()); \
+         INSERT INTO service_members \
+         (service_id, role, container_name, status, ordinal, created_at, updated_at) \
+         SELECT id, 'replica', 'orders-ha-1', 'unreachable', 1, now(), now() \
+         FROM external_services WHERE name = 'orders-ha'",
+    )
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    assert!(column_exists(&db, "service_members", "monitor_dropped_at").await?);
+    let row = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM service_members WHERE monitor_dropped_at IS NULL"
+                .to_string(),
+        ))
+        .await?
+        .expect("count returns one row");
+    assert_eq!(
+        row.try_get::<i64>("", "n")?,
+        1,
+        "an existing member reads as never dropped"
+    );
+    db.execute_unprepared("UPDATE service_members SET monitor_dropped_at = now()")
+        .await?;
+
+    Migrator::down(&db, Some(steps_back_to(target))).await?;
+    assert!(!column_exists(&db, "service_members", "monitor_dropped_at").await?);
+    Migrator::up(&db, Some(1)).await?;
+    assert!(column_exists(&db, "service_members", "monitor_dropped_at").await?);
+    Ok(())
+}

@@ -28,6 +28,7 @@ pub(super) fn st(pairs: &[(&str, &str)]) -> Vec<ClusterNodeState> {
             name: n.to_string(),
             state: s.to_string(),
             health: 1,
+            seconds_since_report: 0,
         })
         .collect()
 }
@@ -50,6 +51,8 @@ pub(super) fn service_member_info(
         compute_ip: Some(format!("172.20.0.{id}")),
         provisioning_step: None,
         provisioning_error: None,
+        monitor_dropped_at: None,
+        created_at: chrono::Utc::now(),
         live_state: None,
     }
 }
@@ -169,6 +172,7 @@ pub(super) fn service_member_model(id: i32, ordinal: i32, role: &str) -> service
         config: None,
         provisioning_step: None,
         provisioning_error: None,
+        monitor_dropped_at: None,
         created_at: Utc::now(),
         updated_at: Utc::now(),
     }
@@ -276,6 +280,7 @@ pub(super) fn cluster_member(ordinal: i32, role: &str, status: &str) -> service_
         config: None,
         provisioning_step: None,
         provisioning_error: None,
+        monitor_dropped_at: None,
         created_at: Utc::now(),
         updated_at: Utc::now(),
     }

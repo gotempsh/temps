@@ -68,6 +68,7 @@ import {
 } from '@/hooks/useNodeCapability'
 import {
   canAddWorkerNode,
+  goneHostRetirement,
   nodeIsUnreachable,
   nodeRemoval,
   nodeRemovalBlocker,
@@ -1143,6 +1144,7 @@ function NodeDetail({
     nodeId,
     nodeName: node?.name ?? '',
     onRemoved: onBack,
+    goneHost: node ? goneHostRetirement(node) : null,
     // Live sandboxes block removal and draining doesn't move them: point
     // straight at the tab that can destroy them.
     onShowSandboxes: () =>
@@ -1350,11 +1352,12 @@ function NodeDetail({
               <span className="max-sm:sr-only">Undrain</span>
             </Button>
           )}
-          {removal.kind === 'drain-first' && removalBlocker && (
-            <span className="text-xs text-muted-foreground">
-              {removalBlocker}
-            </span>
-          )}
+          {(removal.kind === 'drain-first' || removal.kind === 'services') &&
+            removalBlocker && (
+              <span className="text-xs text-muted-foreground">
+                {removalBlocker}
+              </span>
+            )}
           {canRemove && (
             <Button
               variant="destructive"
@@ -1491,6 +1494,36 @@ function NodeDetail({
               Sandboxes tab
             </Link>
             , then remove the node.
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {removal.kind === 'services' && (
+        <Alert>
+          <AlertCircle className="h-4 w-4" />
+          <AlertTitle>
+            This node still hosts {removal.services.length} managed service(s)
+            or cluster member(s)
+          </AlertTitle>
+          <AlertDescription>
+            <p>
+              Draining does not move managed services, so the node can&rsquo;t
+              be removed yet. Add a member on another node and remove this one
+              from the service&rsquo;s Members tab, or delete or recreate a
+              standalone service elsewhere, then remove the node.
+            </p>
+            <ul className="mt-2 list-disc space-y-1 pl-5">
+              {removal.services.map((service) => (
+                <li key={service.description}>
+                  <Link
+                    to={`/storage/${service.service_id}`}
+                    className="underline underline-offset-2"
+                  >
+                    {service.description}
+                  </Link>
+                </li>
+              ))}
+            </ul>
           </AlertDescription>
         </Alert>
       )}

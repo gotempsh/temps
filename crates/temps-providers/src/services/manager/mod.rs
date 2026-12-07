@@ -24,11 +24,14 @@ pub(crate) use healthcheck::{HEALTHCHECK_CHANNEL, HEALTHCHECK_WRITES};
 mod import;
 mod lifecycle;
 pub mod link_env_aliases;
+mod lost_members;
+mod lost_node_members;
 mod managed_s3;
 mod member_addresses;
 mod member_watch;
 mod networking;
 mod node_loss;
+mod pending_removals;
 mod persistence;
 mod project_links;
 mod readiness;
@@ -44,10 +47,16 @@ mod wal_health;
 
 pub use archive_target::{ArchiveTargetTestError, ArchiveTargetTestOutcome};
 pub use cluster_dns_readiness::{ClusterDnsAction, ClusterDnsReadiness, ServiceClusterDnsStatus};
+pub(crate) use health::unregistered_members_note;
 pub use healthcheck::{
     service_overrides, HealthcheckApplied, HealthcheckCapability, ServiceHealthcheck,
     ServiceHealthcheckUpdate,
 };
+pub(crate) use lost_members::monitor_lost_member;
+#[cfg(all(test, feature = "docker-tests"))]
+pub(crate) use lost_members::{members_to_drop, monitor_has_live_writer};
+pub use lost_members::{LostClusterMember, LostMemberSweep};
+pub use lost_node_members::{LostMemberRetirementStopped, RetiredClusterMember};
 pub use member_addresses::{MemberAddressError, CONTROL_PLANE_MEMBER_FOLLOW_INTERVAL};
 pub use member_watch::{
     abandoned_cluster_claim, member_restart_delay, member_watch_decision, AbandonedClaim,
@@ -61,6 +70,7 @@ pub use node_loss::{
     ServiceDeletion, ServiceOnLostNode, LOST_NODE_ALARM_REASON, LOST_NODE_RECOVERY_HEARTBEAT_SECS,
     MEMBER_STATUS_UNREACHABLE, SERVICE_STATUS_UNAVAILABLE,
 };
+pub use pending_removals::FinishedMemberRemovals;
 pub use restore_network::{routes_to, OverlayRestoreNetwork};
 pub use restored_databases::{
     InventoryError, InventoryRole, LinkedDatabase, LinkedEnvironment, PostgresInventory,

@@ -19,6 +19,7 @@ temps-routes = { path = "../temps-routes" }
 temps-config = { path = "../temps-config" }
 temps-domains = { path = "../temps-domains" }
 temps-projects = { path = "../temps-projects" }
+temps-alarms = { path = "../temps-alarms" }
 
 async-trait.workspace = true
 axum.workspace = true

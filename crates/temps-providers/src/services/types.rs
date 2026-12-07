@@ -415,6 +415,23 @@ pub struct DownDataMember {
     /// be removed and the replica added again. Otherwise it was stopped (or
     /// exited) and a Start resumes it.
     pub provisioning_failed: bool,
+    /// Lost with its node (offline past the failover grace period): neither
+    /// a Start nor waiting brings it back; it has to be removed and replaced.
+    pub lost: bool,
+    /// Its row says running, but the monitor, read fine, does not list it
+    /// past its join window (F-ha-18): dropped from the monitor, or never
+    /// joined. Not being set up; it has to be removed and replaced.
+    pub unregistered: bool,
+    /// Older clusters registered the member with the monitor as
+    /// `node-<ordinal>` rather than by its container name.
+    pub ordinal: i32,
+}
+
+impl DownDataMember {
+    /// Whether the monitor row named `nodename` is this member's.
+    pub fn is_listed_as(&self, nodename: &str) -> bool {
+        nodename == self.container_name || nodename == format!("node-{}", self.ordinal)
+    }
 }
 
 /// Whether a cluster could fail over if its primary failed right now.
@@ -441,6 +458,19 @@ pub struct ClusterProtection {
 }
 
 impl ClusterHealthReport {
+    /// A report of a monitor that could not be read: no member rows, and
+    /// `monitor_error` saying why, after `monitor_response_ms`.
+    pub(crate) fn unreadable(monitor_response_ms: i64, monitor_error: String) -> Self {
+        Self {
+            configured_standbys: 0,
+            down_members: Vec::new(),
+            checked_at: chrono::Utc::now(),
+            monitor_response_ms,
+            members: vec![],
+            monitor_error: Some(monitor_error),
+        }
+    }
+
     /// Whether a standby could take over now, from the monitor's view.
     ///
     /// A standby protects the cluster only once pg_auto_failover reports it
@@ -449,6 +479,85 @@ impl ClusterHealthReport {
     /// lists every member as running, yet a primary failure cannot fail over,
     /// which is what this tells the operator.
     pub fn protection(&self) -> ClusterProtection {
+        let protection = self.protection_with_lost_members();
+        let unregistered = self.unregistered_member_names();
+        if unregistered.is_empty() || protection.state == ClusterProtectionState::Unknown {
+            return protection;
+        }
+        ClusterProtection {
+            state: protection.state,
+            detail: format!(
+                "{}. {}",
+                crate::services::manager::unregistered_members_note(&unregistered),
+                protection.detail
+            ),
+        }
+    }
+
+    /// Running data members the monitor does not list past their join
+    /// window (see [`DownDataMember::unregistered`]), in a stable order.
+    pub fn unregistered_member_names(&self) -> Vec<String> {
+        self.down_members
+            .iter()
+            .filter(|m| m.unregistered)
+            .map(|m| m.container_name.clone())
+            .collect()
+    }
+
+    fn protection_with_lost_members(&self) -> ClusterProtection {
+        let protection = self.protection_verdict();
+        let lost = self.lost_member_names();
+        if lost.is_empty() || protection.state == ClusterProtectionState::Unknown {
+            return protection;
+        }
+        // F-ha-12: a lost member is reported whatever else holds, even with
+        // a standby still protecting the primary.
+        let data_members = self.configured_standbys + 1;
+        ClusterProtection {
+            state: protection.state,
+            detail: format!(
+                "Degraded: {} of {} data members lost ({}): remove {} and add a replica on \
+                 another node to restore the cluster's redundancy. {}",
+                lost.len(),
+                data_members.max(lost.len()),
+                lost.join(", "),
+                if lost.len() == 1 { "it" } else { "them" },
+                protection.detail
+            ),
+        }
+    }
+
+    /// Data members lost with their node, or that the monitor has not heard
+    /// from in a minute while failing its checks, in a stable order. Each
+    /// counts once, under its container name when Temps knows it, whatever
+    /// name the monitor lists it under.
+    pub fn lost_member_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .down_members
+            .iter()
+            .filter(|m| m.lost)
+            .map(|m| m.container_name.clone())
+            .collect();
+        for member in &self.members {
+            if !crate::services::manager::monitor_lost_member(member) {
+                continue;
+            }
+            let name = self
+                .down_members
+                .iter()
+                .find(|down| down.is_listed_as(&member.nodename))
+                .map_or_else(
+                    || member.nodename.clone(),
+                    |down| down.container_name.clone(),
+                );
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
+    }
+
+    fn protection_verdict(&self) -> ClusterProtection {
         use crate::externalsvc::cluster_role::PgAutoFailoverState;
 
         if let Some(error) = &self.monitor_error {
@@ -509,10 +618,18 @@ impl ClusterHealthReport {
         // catching up there). Waiting will not fix it.
         // Only with a standby configured: starting the only data member
         // cannot create one, so that case keeps the add-a-replica advice.
-        if self.configured_standbys > 0 && !self.down_members.is_empty() {
+        // A lost member is reported by `protection` itself, with its own
+        // remedy: starting the stopped members cannot bring it back.
+        let lost = self.lost_member_names();
+        let unregistered = self.unregistered_member_names();
+        let down: Vec<&DownDataMember> = self
+            .down_members
+            .iter()
+            .filter(|m| !m.lost && !m.unregistered && !lost.contains(&m.container_name))
+            .collect();
+        if self.configured_standbys > 0 && !down.is_empty() {
             let names = |failed: bool| {
-                self.down_members
-                    .iter()
+                down.iter()
                     .filter(|m| m.provisioning_failed == failed)
                     .map(|m| m.container_name.as_str())
                     .collect::<Vec<_>>()
@@ -540,15 +657,29 @@ impl ClusterHealthReport {
             };
         }
         if standbys.is_empty() {
+            // F-ha-18: only members neither lost nor unregistered past their
+            // join window can still be joining. The others are named, with
+            // their remedy, by `protection`; waiting does not fix them.
+            // Only members of the roster count against it: a monitor
+            // registration with no member behind it (left by a removal while
+            // the monitor was unreadable) is named as lost, but it never
+            // took a configured slot.
+            let lost_in_roster = self.down_members.iter().filter(|m| m.lost).count();
+            let joining = self
+                .configured_standbys
+                .saturating_sub(lost_in_roster + unregistered.len());
             return ClusterProtection {
                 state: ClusterProtectionState::NotProtected,
-                detail: if self.configured_standbys > 0 {
+                detail: if joining > 0 {
                     format!(
-                        "Not yet protected: {} standby member(s) are still being set up and \
-                         have not registered with the monitor. The cluster cannot fail over \
-                         until a standby reaches secondary",
-                        self.configured_standbys
+                        "Not yet protected: {joining} standby member(s) are still being set up \
+                         and have not registered with the monitor. The cluster cannot fail over \
+                         until a standby reaches secondary"
                     )
+                } else if self.configured_standbys > 0 {
+                    "Not protected: no standby is registered with the monitor, so a primary \
+                     failure cannot fail over"
+                        .to_string()
                 } else {
                     "Not protected: the cluster has no standby, so a primary failure \
                      cannot fail over. Add a replica member"
@@ -556,8 +687,18 @@ impl ClusterHealthReport {
                 },
             };
         }
+        // A lost standby is not copying anything, whatever it last reported:
+        // `protection` already says to remove and replace it.
+        let row_lost = |m: &ClusterMemberHealth| {
+            crate::services::manager::monitor_lost_member(m)
+                || self
+                    .down_members
+                    .iter()
+                    .any(|down| down.lost && down.is_listed_as(&m.nodename))
+        };
         let cloning: Vec<String> = standbys
             .iter()
+            .filter(|m| !row_lost(m))
             .filter(|m| {
                 matches!(m.reported_state.as_str(), "wait_standby" | "catchingup")
                     || (m.reported_state == "init" && m.goal_state != "init")
@@ -613,6 +754,16 @@ pub struct ServiceMemberInfo {
     /// canonical names. NULL for members created before steps were recorded.
     pub provisioning_step: Option<String>,
     pub provisioning_error: Option<String>,
+    /// When Temps force-dropped this member from the pg_auto_failover
+    /// monitor while it was lost with its node (see
+    /// `service_members.monitor_dropped_at`). Internal: feeds the health
+    /// verdict, not part of any response.
+    #[serde(skip)]
+    pub monitor_dropped_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// When the member's row was created. Internal: tells a member still
+    /// joining the monitor from one that should have joined long ago.
+    #[serde(skip)]
+    pub created_at: chrono::DateTime<chrono::Utc>,
     /// Live FSM state from the pg_auto_failover monitor (`primary`,
     /// `secondary`, `catchingup`, `report_lsn`, …). `None` when the
     /// monitor is unreachable, not applicable (non-cluster service), or
@@ -1100,11 +1251,245 @@ mod tests {
         );
     }
 
+    /// F-ha-18: a two-member cluster after its old primary (app-ha-1) was
+    /// dropped from the monitor while lost and its node came back. The
+    /// monitor lists only the promoted member. Kept lost, app-ha-1 is named
+    /// with its remedy; nothing claims a standby is still being set up.
+    #[test]
+    fn a_member_dropped_while_lost_is_not_a_standby_being_set_up() {
+        let mut report = health_report(vec![cluster_member_health("app-ha-2", "wait_primary")]);
+        report.configured_standbys = 1;
+        report.down_members = vec![lost("app-ha-1")];
+        let detail = report.protection().detail;
+        assert!(
+            detail.starts_with("Degraded: 1 of 2 data members lost (app-ha-1)")
+                && detail.contains("no standby is registered with the monitor")
+                && !detail.contains("being set up"),
+            "{detail}"
+        );
+    }
+
+    /// F-ha-18, a cluster an earlier release left behind: the dropped member
+    /// was put back to `running`, so the row looks healthy while the monitor
+    /// does not list it. Past its join window it is reported as not
+    /// registered, with what to do, never as being set up.
+    #[test]
+    fn a_running_member_the_monitor_does_not_list_is_named_not_being_set_up() {
+        let mut report = health_report(vec![cluster_member_health("app-ha-2", "wait_primary")]);
+        report.configured_standbys = 1;
+        report.down_members = vec![DownDataMember {
+            unregistered: true,
+            ..stopped("app-ha-1")
+        }];
+        let protection = report.protection();
+        assert_eq!(protection.state, ClusterProtectionState::NotProtected);
+        assert!(
+            protection.detail.starts_with(
+                "Degraded: data member(s) app-ha-1 is running but not registered with the \
+                 pg_auto_failover monitor"
+            ) && protection.detail.contains("remove it and add a replica")
+                && protection
+                    .detail
+                    .contains("no standby is registered with the monitor")
+                && !protection.detail.contains("being set up")
+                && !protection.detail.contains("are not running: start"),
+            "{}",
+            protection.detail
+        );
+
+        // One member still joining beside it is still counted as joining.
+        report.configured_standbys = 2;
+        let detail = report.protection().detail;
+        assert!(
+            detail.contains("app-ha-1 is running but not registered")
+                && detail.contains("Not yet protected: 1 standby member(s) are still being set up"),
+            "{detail}"
+        );
+    }
+
+    /// CodeRabbit on #2322: a stale monitor registration with no member
+    /// behind it is named as lost, but the new standby still joining is
+    /// still reported as joining.
+    #[test]
+    fn a_registration_with_no_member_does_not_hide_a_standby_still_joining() {
+        let mut stale = cluster_member_health("app-ha-old", "primary");
+        stale.health = 0;
+        stale.seconds_since_report = 600;
+        let mut report = health_report(vec![
+            stale,
+            cluster_member_health("app-ha-2", "wait_primary"),
+        ]);
+        report.configured_standbys = 1;
+        let detail = report.protection().detail;
+        assert!(
+            detail.contains("lost (app-ha-old)")
+                && detail.contains("Not yet protected: 1 standby member(s) are still being set up"),
+            "{detail}"
+        );
+    }
+
+    /// The ordinal a test member name such as `app-ha-2` ends with.
+    fn ordinal_of(name: &str) -> i32 {
+        name.rsplit('-')
+            .next()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+    }
+
     fn stopped(name: &str) -> DownDataMember {
         DownDataMember {
             container_name: name.to_string(),
             provisioning_failed: false,
+            lost: false,
+            unregistered: false,
+            ordinal: ordinal_of(name),
         }
+    }
+
+    fn lost(name: &str) -> DownDataMember {
+        DownDataMember {
+            container_name: name.to_string(),
+            provisioning_failed: false,
+            lost: true,
+            unregistered: false,
+            ordinal: ordinal_of(name),
+        }
+    }
+
+    /// A member lost with its node that the monitor also lists, silent,
+    /// under its legacy `node-N` name is one lost member, not two.
+    #[test]
+    fn a_lost_member_listed_under_its_legacy_name_counts_once() {
+        let mut silent = cluster_member_health("node-1", "primary");
+        silent.health = 0;
+        silent.seconds_since_report = 300;
+        let mut report = health_report(vec![
+            silent,
+            cluster_member_health("app-ha-2", "wait_primary"),
+        ]);
+        report.configured_standbys = 1;
+        report.down_members = vec![lost("app-ha-1")];
+        assert_eq!(report.lost_member_names(), vec!["app-ha-1"]);
+        let detail = report.protection().detail;
+        assert!(
+            detail.starts_with("Degraded: 1 of 2 data members lost (app-ha-1)"),
+            "{detail}"
+        );
+    }
+
+    /// A standby lost while it was still copying is not told it is still
+    /// copying: it is told to be removed and replaced.
+    #[test]
+    fn a_lost_standby_is_not_reported_as_still_copying() {
+        let mut silent = cluster_member_health("app-ha-2", "catchingup");
+        silent.health = 0;
+        silent.seconds_since_report = 300;
+        let mut report = health_report(vec![
+            cluster_member_health("app-ha-1", "wait_primary"),
+            silent,
+        ]);
+        report.configured_standbys = 1;
+        let detail = report.protection().detail;
+        assert!(
+            detail.starts_with("Degraded: 1 of 2 data members lost (app-ha-2)"),
+            "{detail}"
+        );
+        assert!(!detail.contains("still copying"), "{detail}");
+
+        // A standby that is copying and not lost keeps the advice.
+        report.members[1].health = 1;
+        report.members[1].seconds_since_report = 1;
+        assert!(report.protection().detail.contains("still copying"));
+    }
+
+    /// A stopped member the monitor has not heard from in a minute is lost,
+    /// even on a node Temps still has: it is told to be removed and
+    /// replaced, not to be started as well.
+    #[test]
+    fn a_stopped_member_silent_to_the_monitor_is_not_told_to_start() {
+        let mut silent = cluster_member_health("app-ha-3", "secondary");
+        silent.health = 0;
+        silent.seconds_since_report = 300;
+        let mut report = health_report(vec![
+            cluster_member_health("app-ha-1", "wait_primary"),
+            silent,
+        ]);
+        report.configured_standbys = 2;
+        report.down_members = vec![stopped("app-ha-2"), stopped("app-ha-3")];
+        let detail = report.protection().detail;
+        assert!(
+            detail.starts_with("Degraded: 1 of 3 data members lost (app-ha-3)"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("Member(s) app-ha-2 are not running: start"),
+            "a stopped member that is not lost keeps its advice: {detail}"
+        );
+        assert!(
+            !detail.contains("app-ha-2, app-ha-3") && !detail.contains("Member(s) app-ha-3"),
+            "{detail}"
+        );
+    }
+
+    /// F-ha-12: with a member lost, the verdict says so first, even while a
+    /// standby still protects the primary.
+    #[test]
+    fn a_lost_member_degrades_even_a_protected_cluster() {
+        let mut report = health_report(vec![
+            cluster_member_health("app-ha-2", "primary"),
+            cluster_member_health("app-ha-3", "secondary"),
+        ]);
+        report.configured_standbys = 2;
+        report.down_members = vec![lost("app-ha-1")];
+        let protection = report.protection();
+        assert_eq!(protection.state, ClusterProtectionState::Protected);
+        assert!(
+            protection.detail.starts_with(
+                "Degraded: 1 of 3 data members lost (app-ha-1): remove it and add a replica"
+            ) && protection.detail.contains("Protected: standby app-ha-3"),
+            "{}",
+            protection.detail
+        );
+    }
+
+    /// The reported two-member case: the primary's member is lost and the
+    /// survivor has no standby. It is told the member is lost, not to start
+    /// stopped members.
+    #[test]
+    fn a_lost_member_of_two_is_not_told_to_start() {
+        let mut report = health_report(vec![cluster_member_health("app-ha-2", "wait_primary")]);
+        report.configured_standbys = 1;
+        report.down_members = vec![lost("app-ha-1")];
+        let protection = report.protection();
+        assert_eq!(protection.state, ClusterProtectionState::NotProtected);
+        assert!(
+            protection
+                .detail
+                .starts_with("Degraded: 1 of 2 data members lost (app-ha-1)")
+                && !protection
+                    .detail
+                    .contains("start the service's stopped members"),
+            "{}",
+            protection.detail
+        );
+    }
+
+    /// A member the monitor has not heard from in a minute counts as lost
+    /// too, without Temps having given its node up; a restart does not.
+    #[test]
+    fn a_member_silent_to_the_monitor_is_lost_after_a_minute() {
+        let mut silent = cluster_member_health("app-ha-1", "primary");
+        silent.health = 0;
+        silent.seconds_since_report = 300;
+        let mut report = health_report(vec![
+            silent.clone(),
+            cluster_member_health("app-ha-2", "wait_primary"),
+        ]);
+        report.configured_standbys = 1;
+        assert_eq!(report.lost_member_names(), vec!["app-ha-1"]);
+
+        report.members[0].seconds_since_report = 5;
+        assert!(report.lost_member_names().is_empty());
     }
 
     /// A standby whose provisioning failed is not resumed by a Start: the
@@ -1118,6 +1503,9 @@ mod tests {
             DownDataMember {
                 container_name: "app-ha-3".to_string(),
                 provisioning_failed: true,
+                lost: false,
+                unregistered: false,
+                ordinal: 3,
             },
         ];
         let detail = report.protection().detail;

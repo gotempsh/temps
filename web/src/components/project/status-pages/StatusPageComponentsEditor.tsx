@@ -9,6 +9,7 @@ import {
 import type { ProjectResponse } from '@/api/client'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
+import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import {
   SearchableSelect,
@@ -249,6 +250,7 @@ function ComponentRowEditor({
 }) {
   const nameId = useId()
   const groupId = useId()
+  const reachId = useId()
   const { choices, error, refetch } = useMonitorChoices(row.project_id)
   const label = row.display_name || row.monitor_name
   const chooseEnvironment = Boolean(error) || choices.length > 1
@@ -390,6 +392,32 @@ function ComponentRowEditor({
           </div>
         )}
       </div>
+      {/* Only for the monitor Temps manages: it checks whether the app
+          answers, so a broken route is a separate question the page's owner
+          decides how to show. */}
+      {row.counts_unreachable !== null && (
+        <div className="flex items-start gap-2">
+          <Checkbox
+            id={reachId}
+            className="mt-0.5"
+            checked={row.counts_unreachable}
+            onCheckedChange={(checked) =>
+              onChange({ ...row, counts_unreachable: checked === true })
+            }
+            aria-describedby={`${reachId}-help`}
+          />
+          <div className="min-w-0 space-y-0.5">
+            <label htmlFor={reachId} className="block text-sm">
+              Show an outage when visitors cannot reach it
+            </label>
+            <p id={`${reachId}-help`} className="text-xs text-muted-foreground">
+              The monitor checks that the app answers. With this on, the page
+              also shows an outage while its address is not reachable (DNS, a
+              tunnel, a certificate).
+            </p>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

@@ -13412,6 +13412,7 @@ name = "temps-config"
 version = "0.1.0-beta.67"
 dependencies = [
  "anyhow",
+ "arc-swap",
  "chrono",
  "dirs",
  "hex",
@@ -14617,6 +14618,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "temps-alarms",
  "temps-auth",
  "temps-config",
  "temps-connector-pins",
@@ -15402,6 +15404,7 @@ dependencies = [
  "temps-migrations",
  "temps-network",
  "temps-node-dns",
+ "temps-nodes",
  "temps-providers-core",
  "temps-providers-mariadb",
  "temps-providers-mongodb",

@@ -275,6 +275,7 @@ async fn fixture() -> Option<Fx> {
                 monitor_id: monitor.id,
                 display_name: "API".to_string(),
                 group_name: None,
+                counts_unreachable: None,
             }],
             appearance: None,
         })

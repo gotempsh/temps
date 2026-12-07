@@ -32,4 +32,7 @@ pub struct NodeAdminState {
     /// Internal DNS observability: resolver health, records, queries,
     /// traffic, test resolution (ADR-095).
     pub cluster_dns: Arc<crate::services::cluster_dns::ClusterDnsService>,
+    /// Retires the cluster members of a node removed as gone for good
+    /// (F-node-8).
+    pub lost_node_members: Arc<dyn crate::services::hosted_services::LostNodeMembers>,
 }
