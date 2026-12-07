@@ -26,6 +26,8 @@ import { RollbackToLastSuccessful } from '@/components/deployments/RollbackToLas
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
+import { DeploymentImpactCard } from '@/components/deployments/DeploymentImpactCard'
+import { servedTraffic } from '@/components/deployments/deployment-impact'
 import { RefreshButton } from '@/components/ui/refresh-button'
 import { CopyButton } from '@/components/ui/copy-button'
 import {
@@ -1707,6 +1709,11 @@ export function DeploymentDetails({ project }: DeploymentDetailsProps) {
 
         {/* Deployment overview — preview and (extra) URLs. */}
         <OverviewClassic {...overviewProps} />
+
+        {/* What it did to the project's metrics, once it served traffic. */}
+        {servedTraffic(deployment) && (
+          <DeploymentImpactCard project={project} deployment={deployment} />
+        )}
 
         {/* Build configuration */}
         {hasBuildConfig && md && (
