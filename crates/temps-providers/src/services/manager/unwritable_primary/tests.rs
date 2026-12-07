@@ -355,13 +355,19 @@ fn the_request_is_skipped_when_the_cluster_changed_since_the_decision() {
     let decided = fail_over();
     let formation = formation();
     assert_eq!(
-        decision_still_holds(&decided, &formation, &stuck_primary_report()),
+        decision_still_holds(
+            &decided,
+            &formation,
+            &stuck_primary_report(),
+            &|_: &str| Ok(())
+        ),
         Ok(())
     );
 
     let mut moved = stuck_primary_report();
     moved.members[1].goal_state = "prepare_promotion".to_string();
-    let changed = decision_still_holds(&decided, &formation, &moved).unwrap_err();
+    let changed =
+        decision_still_holds(&decided, &formation, &moved, &|_: &str| Ok(())).unwrap_err();
     assert!(changed.contains("formation changed"), "{changed}");
     assert!(
         changed.contains("app-ha-2=secondary→prepare_promotion"),
@@ -370,7 +376,8 @@ fn the_request_is_skipped_when_the_cluster_changed_since_the_decision() {
 
     let mut behind = stuck_primary_report();
     behind.members[0].reported_lsn = Some(0x0400_0000);
-    let changed = decision_still_holds(&decided, &formation, &behind).unwrap_err();
+    let changed =
+        decision_still_holds(&decided, &formation, &behind, &|_: &str| Ok(())).unwrap_err();
     assert!(changed.contains("verdict changed"), "{changed}");
 }
 
@@ -963,7 +970,8 @@ fn a_promotion_is_sent_only_in_its_own_due_episode() {
             generation,
             &fail_over(),
             &formation(),
-            &report
+            &report,
+            &|_: &str| Ok(())
         ),
         Ok(())
     );
@@ -978,6 +986,7 @@ fn a_promotion_is_sent_only_in_its_own_due_episode() {
         &fail_over(),
         &formation(),
         &report,
+        &|_: &str| Ok(()),
     )
     .expect_err("another episode");
     assert!(refused.contains("episode ended"), "{refused}");
@@ -995,9 +1004,16 @@ fn a_promotion_is_sent_only_in_its_own_due_episode() {
         cluster_member_health("app-ha-1", "primary"),
         cluster_member_health("app-ha-2", "secondary"),
     ]);
-    assert!(
-        send_only_while_due(&episodes, 7, current, &fail_over(), &formation(), &writable).is_err()
-    );
+    assert!(send_only_while_due(
+        &episodes,
+        7,
+        current,
+        &fail_over(),
+        &formation(),
+        &writable,
+        &|_: &str| Ok(())
+    )
+    .is_err());
     assert_eq!(episodes.unwritable_for(7, Instant::now()), None);
 }
 
@@ -1060,4 +1076,93 @@ async fn a_failed_commit_after_the_step_succeeded_keeps_its_result() {
         })
         .await;
     assert!(matches!(held, Ok(42)), "{held:?}");
+}
+
+/// Two quorum standbys behind a primary that last reported `lsn`.
+fn two_standby_report(behind_priority: i32, ahead_lsn: i64) -> ClusterHealthReport {
+    let mut report = stuck_primary_report();
+    report.members[1].candidate_priority = behind_priority;
+    let mut ahead = cluster_member_health("app-ha-3", "secondary");
+    ahead.candidate_priority = 50;
+    ahead.reported_lsn = Some(ahead_lsn);
+    report.members.push(ahead);
+    report
+}
+
+/// CodeRabbit on #2326: with two quorum standbys (`ANY 1`) a commit can be
+/// acknowledged by one of them alone after the primary's last report. A
+/// standby that only reached the primary's reported position is behind
+/// that one, and is never promoted, whatever its priority: the most
+/// advanced standby is, and priority only breaks a tie.
+#[test]
+fn a_standby_behind_another_quorum_standby_is_never_promoted() {
+    let primary_lsn = 0x0300_0000;
+    // app-ha-2 (priority 100) is at the primary's reported position;
+    // app-ha-3 (priority 50) received a commit past it.
+    let report = two_standby_report(100, primary_lsn + 0x100);
+    assert_eq!(
+        unwritable_primary_verdict(&report),
+        UnwritablePrimaryVerdict::FailOver {
+            primary: "app-ha-1".to_string(),
+            standby: "app-ha-3".to_string(),
+        }
+    );
+
+    // At the same position, priority decides.
+    let tied = two_standby_report(100, primary_lsn);
+    assert_eq!(unwritable_primary_verdict(&tied), fail_over());
+
+    // The most advanced standby cannot be promoted: hold, never fall back
+    // to the one behind it.
+    let mut unpromotable = two_standby_report(100, primary_lsn + 0x100);
+    unpromotable.members[2].candidate_priority = 0;
+    let UnwritablePrimaryVerdict::Hold { reason, .. } = unwritable_primary_verdict(&unpromotable)
+    else {
+        panic!("a failover could lose a commit only app-ha-3 acknowledged");
+    };
+    assert!(reason.contains("0/03000100"), "{reason}");
+}
+
+/// CodeRabbit on #2326: when the preferred standby is one Temps may not
+/// promote (not running), the next eligible one at the most advanced
+/// position is chosen, and the check under the lock applies the same rule.
+#[test]
+fn the_next_eligible_standby_is_chosen_when_the_preferred_is_not_running() {
+    let report = two_standby_report(100, 0x0300_0000);
+    let mut stopped = crate::services::test_support::cluster_member(2, "replica", "stopped");
+    stopped.container_name = "app-ha-2".to_string();
+    let mut running = crate::services::test_support::cluster_member(3, "replica", "running");
+    running.container_name = "app-ha-3".to_string();
+    let members = vec![stopped, running];
+    let promotable = temps_allows_promoting(&members);
+    let chosen = unwritable_primary_verdict_among(&report, &promotable);
+    let to_third = UnwritablePrimaryVerdict::FailOver {
+        primary: "app-ha-1".to_string(),
+        standby: "app-ha-3".to_string(),
+    };
+    assert_eq!(chosen, to_third);
+    assert_eq!(
+        decision_still_holds(&chosen, &FormationState::of(&report), &report, &promotable),
+        Ok(())
+    );
+
+    // The console's verdict skips a standby Temps lists as down, too.
+    let mut console = report.clone();
+    console.down_members.push(DownDataMember {
+        container_name: "app-ha-2".to_string(),
+        provisioning_failed: false,
+        lost: false,
+        unregistered: false,
+        ordinal: 2,
+    });
+    assert_eq!(unwritable_primary_verdict(&console), to_third);
+
+    // No eligible standby at that position: hold, and say why.
+    let none = |_: &str| Err("not running".to_string());
+    let UnwritablePrimaryVerdict::Hold { reason, .. } =
+        unwritable_primary_verdict_among(&report, &none)
+    else {
+        panic!("nothing to promote");
+    };
+    assert!(reason.contains("can be promoted: not running"), "{reason}");
 }

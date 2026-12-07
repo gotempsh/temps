@@ -119,8 +119,38 @@ impl UnwritablePrimaryVerdict {
 
 /// Decide from one monitor report whether to ask for a failover away from
 /// a primary that takes no writes. Fails closed: anything the report does
-/// not show plainly is a [`UnwritablePrimaryVerdict::Hold`].
+/// not show plainly is a [`UnwritablePrimaryVerdict::Hold`]. A standby the
+/// report lists among the data members Temps records as down is not
+/// promoted; [`unwritable_primary_verdict_among`] takes Temps' own rule.
 pub fn unwritable_primary_verdict(report: &ClusterHealthReport) -> UnwritablePrimaryVerdict {
+    unwritable_primary_verdict_among(report, &|nodename: &str| match report
+        .down_members
+        .iter()
+        .find(|d| d.is_listed_as(nodename))
+    {
+        Some(down) => Err(format!(
+            "Temps records standby member {} as not running",
+            down.container_name
+        )),
+        None => Ok(()),
+    })
+}
+
+/// [`unwritable_primary_verdict`], promoting only a standby `promotable`
+/// accepts (by its monitor name), the next eligible one otherwise.
+///
+/// The standby promoted is one at the most advanced WAL position any
+/// quorum standby reported, never one behind another: with several quorum
+/// standbys (`ANY n`) a commit can be acknowledged by one of them alone,
+/// after the primary's last report, so reaching the primary's reported
+/// position does not show a standby has every acknowledged commit. Once
+/// the primary has taken no writes for [`UNWRITABLE_PRIMARY_FAILOVER_AFTER`]
+/// and the standbys' keepers reported within the last 30s, their reported
+/// positions are their final ones. Priority only breaks a tie.
+pub(crate) fn unwritable_primary_verdict_among(
+    report: &ClusterHealthReport,
+    promotable: &dyn Fn(&str) -> Result<(), String>,
+) -> UnwritablePrimaryVerdict {
     let Some(primary) = unwritable_primary(report) else {
         return UnwritablePrimaryVerdict::Writable;
     };
@@ -196,11 +226,29 @@ pub fn unwritable_primary_verdict(report: &ClusterHealthReport) -> UnwritablePri
                 .to_string(),
         );
     }
-    // The standby must have reached the last WAL position the primary
-    // reported: past it, the primary cannot have acknowledged anything.
-    let standby = candidates
+    // The most advanced position any standby that can acknowledge a
+    // commit (one in the replication quorum, whatever its health) reported,
+    // and at least the primary's own.
+    let most_advanced = report
+        .members
         .iter()
-        .filter(|m| m.reported_lsn.is_some_and(|lsn| lsn >= primary_lsn))
+        .filter(|m| m.nodename != primary.nodename && m.replication_quorum)
+        .filter_map(|m| m.reported_lsn)
+        .fold(primary_lsn, i64::max);
+    let caught_up: Vec<&&ClusterMemberHealth> = candidates
+        .iter()
+        .filter(|m| m.reported_lsn.is_some_and(|lsn| lsn >= most_advanced))
+        .collect();
+    let mut refused = Vec::new();
+    let standby = caught_up
+        .iter()
+        .filter(|m| match promotable(&m.nodename) {
+            Ok(()) => true,
+            Err(reason) => {
+                refused.push(reason);
+                false
+            }
+        })
         .max_by(|a, b| {
             a.candidate_priority
                 .cmp(&b.candidate_priority)
@@ -211,6 +259,28 @@ pub fn unwritable_primary_verdict(report: &ClusterHealthReport) -> UnwritablePri
             primary: primary.nodename.clone(),
             standby: standby.nodename.clone(),
         },
+        None if !caught_up.is_empty() => hold(format!(
+            "no standby at the most advanced WAL position {} can be promoted: {}",
+            lsn_text(most_advanced),
+            refused.join("; ")
+        )),
+        None if most_advanced > primary_lsn => hold(format!(
+            "a quorum standby reported WAL position {}, past the primary's last reported {}, \
+             and no healthy promotable standby has reached it ({}), so a failover could lose \
+             a commit only that standby acknowledged",
+            lsn_text(most_advanced),
+            lsn_text(primary_lsn),
+            candidates
+                .iter()
+                .map(|m| format!(
+                    "{} at {}",
+                    m.nodename,
+                    m.reported_lsn
+                        .map_or_else(|| "unknown".to_string(), lsn_text)
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
         None => hold(format!(
             "no standby has reached the primary's last reported WAL position {} ({}), so a \
              failover could lose committed writes",
@@ -275,6 +345,7 @@ pub fn decision_still_holds(
     decided: &UnwritablePrimaryVerdict,
     formation: &FormationState,
     now: &ClusterHealthReport,
+    promotable: &dyn Fn(&str) -> Result<(), String>,
 ) -> Result<(), String> {
     let current = FormationState::of(now);
     if &current != formation {
@@ -282,7 +353,7 @@ pub fn decision_still_holds(
             "the formation changed since the decision (was {formation}, now {current})"
         ));
     }
-    let verdict = unwritable_primary_verdict(now);
+    let verdict = unwritable_primary_verdict_among(now, promotable);
     if &verdict != decided {
         return Err(format!(
             "the verdict changed since the decision (was {decided:?}, now {verdict:?})"
@@ -515,11 +586,12 @@ pub(crate) fn send_only_while_due(
     decided: &UnwritablePrimaryVerdict,
     formation: &FormationState,
     now: &ClusterHealthReport,
+    promotable: &dyn Fn(&str) -> Result<(), String>,
 ) -> Result<(), String> {
-    if unwritable_primary_verdict(now) == UnwritablePrimaryVerdict::Writable {
+    if unwritable_primary(now).is_none() {
         episodes.end(service_id, generation);
     }
-    decision_still_holds(decided, formation, now)?;
+    decision_still_holds(decided, formation, now, promotable)?;
     if !episodes.dispatch(service_id, generation, Instant::now()) {
         return Err(
             "its outage episode ended, or is not yet due, while the request waited".to_string(),
@@ -704,6 +776,19 @@ pub(crate) fn standby_member_allows_promotion(
     Ok(())
 }
 
+/// Temps' rule for which standby it may promote, by monitor name: one of
+/// `members`, a data member ([`data_member_listed_as`]) recorded running
+/// ([`standby_member_allows_promotion`]).
+pub(crate) fn temps_allows_promoting(
+    members: &[service_members::Model],
+) -> impl Fn(&str) -> Result<(), String> + '_ {
+    move |nodename: &str| {
+        let member = data_member_listed_as(members, nodename)
+            .ok_or_else(|| format!("standby {nodename} is not a data member Temps knows"))?;
+        standby_member_allows_promotion(member)
+    }
+}
+
 /// Whether cluster `service`, as read under its row lock, may still be
 /// failed over: it is a running Postgres cluster. Any other status is a
 /// lifecycle action (Stop, Start, Retry, a member restart, an upgrade) or
@@ -840,7 +925,30 @@ impl ExternalServiceManager {
             return None;
         }
         let report = self.cluster_health(service).await;
-        let verdict = unwritable_primary_verdict(&report);
+        if unwritable_primary(&report).is_none() {
+            episodes.clear(service.id);
+            return None;
+        }
+        // Which standbys Temps may promote decides which one is chosen, so
+        // the members are read before the verdict.
+        let members = match service_members::Entity::find()
+            .filter(service_members::Column::ServiceId.eq(service.id))
+            .all(self.db.as_ref())
+            .await
+        {
+            Ok(members) => members,
+            Err(error) => {
+                warn!(
+                    service_id = service.id,
+                    error = %error,
+                    "Could not load the cluster's members to check it for an unwritable \
+                     primary; checking again later"
+                );
+                return None;
+            }
+        };
+        let promotable = temps_allows_promoting(&members);
+        let verdict = unwritable_primary_verdict_among(&report, &promotable);
         let formation = FormationState::of(&report);
         let now = Instant::now();
         let Some(generation) = episodes.ask_in_episode(service.id, &verdict, &formation, now)
@@ -864,41 +972,8 @@ impl ExternalServiceManager {
         let unwritable_for = episodes
             .unwritable_for(service.id, now)
             .unwrap_or(UNWRITABLE_PRIMARY_FAILOVER_AFTER);
-        let members = match service_members::Entity::find()
-            .filter(service_members::Column::ServiceId.eq(service.id))
-            .all(self.db.as_ref())
-            .await
-        {
-            Ok(members) => members,
-            Err(error) => {
-                warn!(
-                    service_id = service.id,
-                    error = %error,
-                    "Could not load the cluster's members to fail over from its unwritable \
-                     primary; asking again later"
-                );
-                return None;
-            }
-        };
-        let Some(member) = data_member_listed_as(&members, &standby) else {
-            warn!(
-                service_id = service.id,
-                standby = %standby,
-                "The standby the monitor lists is not a data member Temps knows; not asking \
-                 for a failover"
-            );
-            return None;
-        };
-        if let Err(reason) = standby_member_allows_promotion(member) {
-            info!(
-                service_id = service.id,
-                primary = %primary,
-                standby = %standby,
-                reason = %reason,
-                "Not asking for a failover to a standby Temps does not record as running"
-            );
-            return None;
-        }
+        // The verdict chose it among the members `promotable` accepts.
+        let member = data_member_listed_as(&members, &standby)?;
         warn!(
             service_id = service.id,
             primary = %primary,
@@ -1084,8 +1159,16 @@ impl ExternalServiceManager {
                         ))
                     })?;
                 let now = super::health::monitor_report_from_rows(&rows);
-                send_only_while_due(episodes, service_id, generation, decided, formation, &now)
-                    .map_err(not_eligible)?;
+                send_only_while_due(
+                    episodes,
+                    service_id,
+                    generation,
+                    decided,
+                    formation,
+                    &now,
+                    &temps_allows_promoting(members),
+                )
+                .map_err(not_eligible)?;
                 match request_promotion(&client, standby).await {
                     Ok(true) => Ok(()),
                     Ok(false) => Err(rejected(format!("{standby} is already the primary"))),

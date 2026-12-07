@@ -1098,6 +1098,7 @@ async fn a_primary_that_takes_no_writes_while_its_keeper_reports_is_failed_over_
             &fail_over,
             &crate::services::FormationState::of(&report),
             &monitor_report(&cluster).await,
+            &|_: &str| Ok(()),
         )
         .expect("nothing changed since the decision");
 
