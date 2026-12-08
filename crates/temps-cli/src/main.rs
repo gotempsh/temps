@@ -103,6 +103,7 @@ mod tests {
     }
 
     /// Bytes this thread has allocated through jemalloc so far.
+    #[cfg(target_env = "gnu")]
     fn allocated_by_this_thread() -> u64 {
         option::<u64>(c"thread.allocated")
     }
