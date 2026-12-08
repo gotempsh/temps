@@ -178,7 +178,8 @@ export function AttachmentItems({
   usage,
   onDelete,
 }: AttachmentItemsProps) {
-  const { projectSlug } = useParams<{ projectSlug: string }>()
+  // The project routes mount under `/projects/:slug/*`.
+  const { slug: projectSlug } = useParams<{ slug: string }>()
   const list = items ?? []
   // A failed refresh keeps the files already shown, under its error.
   const failure = error ? (
