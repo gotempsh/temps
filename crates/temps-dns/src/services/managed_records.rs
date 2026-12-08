@@ -998,8 +998,9 @@ impl ManagedDnsRecordService {
                 RecordOwnership::OwnedByOther(_, _) => format!(
                     "a {sibling_type} record already exists at this name and is managed by another temps install; adding a {record_type} record next to it would split the name's traffic"
                 ),
-                RecordOwnership::Unmanaged(_) => format!(
-                    "a {sibling_type} record already exists at this name and is not managed by temps; adding a {record_type} record next to it would split the name's traffic"
+                RecordOwnership::Unmanaged(record) => format!(
+                    "a {sibling_type} record ({}) already exists at this name and is not managed by temps; adding a {record_type} record next to it would split the name's traffic",
+                    record.content.to_value_string()
                 ),
             };
             return Err(Self::record_conflict(zone, name, record_type, &reason));
@@ -1099,21 +1100,25 @@ impl ManagedDnsRecordService {
                 ));
             }
             (None, RegistryState::Absent) => {}
-            (Some(_), RegistryState::Absent) => {
-                return Err(Self::record_conflict(
-                    zone,
-                    &request.name,
-                    record_type,
-                    "an existing record with this name is not managed by temps, and temps never overwrites a record it does not manage; adopt the record explicitly or remove it at the provider, then retry",
-                ));
-            }
-            (Some(_), RegistryState::Occupied) => {
+            (Some(record), RegistryState::Absent) => {
                 return Err(Self::record_conflict(
                     zone,
                     &request.name,
                     record_type,
                     &format!(
-                        "an existing record with this name is not managed by temps, and a TXT record that is not a temps marker occupies its ownership registry name '{}'; remove that TXT record at the provider, then retry",
+                        "an existing record with this name ({}) is not managed by temps, and temps never overwrites a record it does not manage; adopt the record explicitly or remove it at the provider, then retry",
+                        record.content.to_value_string()
+                    ),
+                ));
+            }
+            (Some(record), RegistryState::Occupied) => {
+                return Err(Self::record_conflict(
+                    zone,
+                    &request.name,
+                    record_type,
+                    &format!(
+                        "an existing record with this name ({}) is not managed by temps, and a TXT record that is not a temps marker occupies its ownership registry name '{}'; remove that TXT record at the provider, then retry",
+                        record.content.to_value_string(),
                         registry_record_name(&request.name, record_type)
                     ),
                 ));
@@ -2507,6 +2512,11 @@ mod tests {
         .unwrap_err();
 
         assert!(matches!(err, DnsError::RecordConflict { .. }));
+        // The refusal names the record and what it holds now, so the
+        // operator can tell whose record is in the way.
+        let message = err.to_string();
+        assert!(message.contains("A 'app'"), "{message}");
+        assert!(message.contains("(203.0.113.1)"), "{message}");
         // Original record untouched
         assert_eq!(
             provider.record_value("app", DnsRecordType::A).unwrap(),

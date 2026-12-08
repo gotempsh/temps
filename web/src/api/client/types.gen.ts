@@ -919,6 +919,86 @@ export type AddressReachability = {
 };
 
 /**
+ * Whether Temps can write a domain's address record through a provider.
+ */
+export type AddressRecordAvailability = 'ready' | 'no_provider' | 'no_zone' | 'outside_scope' | 'no_public_address' | 'wildcard';
+
+/**
+ * The record Temps wrote.
+ */
+export type AddressRecordCreated = {
+    name: string;
+    provider: AddressRecordProvider;
+    proxied: boolean;
+    record_type: string;
+    value: string;
+    zone: string;
+};
+
+/**
+ * The address record a domain needs, and whether Temps can write it.
+ */
+export type AddressRecordPlan = {
+    availability: AddressRecordAvailability;
+    domain_id: number;
+    /**
+     * The record's fully qualified name: the domain.
+     */
+    name: string;
+    provider?: AddressRecordProvider | null;
+    proxy: AddressRecordProxy;
+    /**
+     * Why the record cannot be written automatically; `None` when ready.
+     */
+    reason?: string | null;
+    /**
+     * The provider's record scope; empty for whole zones.
+     */
+    record_scope: Array<string>;
+    /**
+     * `A` for an IPv4 server address, `AAAA` for IPv6.
+     */
+    record_type: string;
+    /**
+     * Where to fix it in the console, when a setting would.
+     */
+    setup_path?: string | null;
+    /**
+     * The server's public address, `None` when it cannot be detected.
+     */
+    value?: string | null;
+    /**
+     * The provider zone the record would be written in.
+     */
+    zone?: string | null;
+};
+
+export type AddressRecordProvider = {
+    id: number;
+    name: string;
+    provider_type: string;
+};
+
+/**
+ * Whether the record can be proxied (a CDN in front, e.g. Cloudflare's
+ * orange cloud), and what the console should say about it.
+ */
+export type AddressRecordProxy = {
+    /**
+     * What Temps writes when the caller does not choose: always DNS only.
+     */
+    default_proxied: boolean;
+    /**
+     * Why DNS only is the default, or why proxying is unavailable.
+     */
+    note?: string | null;
+    /**
+     * The provider can proxy this record.
+     */
+    supported: boolean;
+};
+
+/**
  * Who can reach an address.
  */
 export type AddressScope = 'public' | 'private' | 'cgnat' | 'local';
@@ -9001,6 +9081,18 @@ export type CreateAccessSession = {
      */
     services: Array<SessionServiceVersion>;
     ttl_seconds: number;
+};
+
+/**
+ * Create the address record.
+ */
+export type CreateAddressRecordRequest = {
+    /**
+     * Proxy the record through the provider's CDN (Cloudflare's orange
+     * cloud). Defaults to DNS only, which HTTP-01 needs to reach this
+     * server directly.
+     */
+    proxied?: boolean | null;
 };
 
 export type CreateAlertRuleRequest = {
@@ -61998,6 +62090,102 @@ export type ListOnDemandCertsResponses = {
 };
 
 export type ListOnDemandCertsResponse2 = ListOnDemandCertsResponses[keyof ListOnDemandCertsResponses];
+
+export type GetAddressRecordPlanData = {
+    body?: never;
+    path: {
+        /**
+         * Domain ID
+         */
+        domain_id: number;
+    };
+    query?: never;
+    url: '/domains/{domain_id}/address-record';
+};
+
+export type GetAddressRecordPlanErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Domain not found
+     */
+    404: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type GetAddressRecordPlanError = GetAddressRecordPlanErrors[keyof GetAddressRecordPlanErrors];
+
+export type GetAddressRecordPlanResponses = {
+    /**
+     * What Temps would write, or why it cannot
+     */
+    200: AddressRecordPlan;
+};
+
+export type GetAddressRecordPlanResponse = GetAddressRecordPlanResponses[keyof GetAddressRecordPlanResponses];
+
+export type CreateAddressRecordData = {
+    body: CreateAddressRecordRequest;
+    path: {
+        /**
+         * Domain ID
+         */
+        domain_id: number;
+    };
+    query?: never;
+    url: '/domains/{domain_id}/address-record';
+};
+
+export type CreateAddressRecordErrors = {
+    /**
+     * No provider or zone, a wildcard domain, a name outside the provider's record scope, or a proxy the record cannot have
+     */
+    400: ProblemDetails;
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Domain not found
+     */
+    404: ProblemDetails;
+    /**
+     * A record Temps does not own exists at the name; the detail names it and its value
+     */
+    409: ProblemDetails;
+    /**
+     * The DNS provider failed
+     */
+    502: ProblemDetails;
+    /**
+     * The server's public address could not be detected
+     */
+    503: ProblemDetails;
+};
+
+export type CreateAddressRecordError = CreateAddressRecordErrors[keyof CreateAddressRecordErrors];
+
+export type CreateAddressRecordResponses = {
+    /**
+     * Record created (or already in place)
+     */
+    200: AddressRecordCreated;
+};
+
+export type CreateAddressRecordResponse = CreateAddressRecordResponses[keyof CreateAddressRecordResponses];
 
 export type GetCertificateSettingsData = {
     body?: never;

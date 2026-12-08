@@ -19,8 +19,13 @@ use axum::{
 };
 use http_body_util::BodyExt;
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, DatabaseBackend, MockDatabase};
+use std::net::IpAddr;
 use temps_auth::{AuthContext, Permission};
+use temps_core::server_public_address::ServerPublicAddress;
 use temps_core::{AuditLogger, AuditOperation, NoopTelemetryReporter, RequestMetadata};
+use temps_dns::errors::DnsError;
+use temps_dns::providers::{DnsRecord, DnsRecordRequest};
+use temps_domains::address_record::{AddressRecordDns, AddressZone, DomainAddressRecordService};
 use temps_domains::tls::{
     ChallengeData, ChallengeType, ProviderError, ProvisioningResult, ValidationResult,
 };
@@ -108,6 +113,43 @@ impl temps_core::SensitiveActionAuthorizer for AllowAllSensitiveActions {
     }
 }
 
+/// DNS for tests that never reach the address-record service.
+struct UnusedAddressRecordDns;
+
+#[async_trait]
+impl AddressRecordDns for UnusedAddressRecordDns {
+    async fn has_active_provider(&self) -> Result<bool, DnsError> {
+        panic!("this test must not plan an address record")
+    }
+    async fn zone_for(&self, _fqdn: &str) -> Result<Option<AddressZone>, DnsError> {
+        panic!("this test must not plan an address record")
+    }
+    async fn write(
+        &self,
+        _fqdn: &str,
+        _request: DnsRecordRequest,
+        _proxied: bool,
+    ) -> Result<DnsRecord, DnsError> {
+        panic!("this test must not write an address record")
+    }
+}
+
+struct FixedAddress(Option<IpAddr>);
+
+#[async_trait]
+impl ServerPublicAddress for FixedAddress {
+    async fn detected_public_ip(&self) -> Option<IpAddr> {
+        self.0
+    }
+}
+
+fn unused_address_records() -> Arc<DomainAddressRecordService> {
+    Arc::new(DomainAddressRecordService::new(
+        Arc::new(UnusedAddressRecordDns),
+        Arc::new(FixedAddress(None)),
+    ))
+}
+
 fn test_user() -> temps_entities::users::Model {
     let now = chrono::Utc::now();
     temps_entities::users::Model {
@@ -180,6 +222,7 @@ fn permission_router() -> axum::Router {
         audit_service: Arc::new(RecordingAudit::default()),
         telemetry: Arc::new(NoopTelemetryReporter),
         sensitive_action_authorizer: Arc::new(AllowAllSensitiveActions),
+        address_records: unused_address_records(),
     });
     temps_domains::configure_routes().with_state(state)
 }
@@ -305,6 +348,7 @@ async fn test_setup_dns_inactive_provider_rejects_without_dns_or_audit_touch() {
         audit_service: audit.clone(),
         telemetry: Arc::new(NoopTelemetryReporter),
         sensitive_action_authorizer: Arc::new(AllowAllSensitiveActions),
+        address_records: unused_address_records(),
     });
 
     let mut request = Request::builder()
@@ -433,6 +477,7 @@ async fn test_setup_dns_normalized_zone_ambiguity_returns_conflict() {
         audit_service: Arc::new(RecordingAudit::default()),
         telemetry: Arc::new(NoopTelemetryReporter),
         sensitive_action_authorizer: Arc::new(AllowAllSensitiveActions),
+        address_records: unused_address_records(),
     });
     let mut request = Request::builder()
         .method(Method::POST)
@@ -489,4 +534,330 @@ async fn certificate_settings_permissions_precede_database_access() {
             );
         }
     }
+}
+
+// ── HTTP-01 address record (`/domains/{domain_id}/address-record`) ──────
+
+/// `example.com` at a Cloudflare provider, optionally limited to a record
+/// scope, holding an unowned `taken` A record. Writes follow the
+/// managed-record contract: an existing record is a conflict naming it.
+struct ZoneDns {
+    scope: Option<Vec<&'static str>>,
+    writes: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl AddressRecordDns for ZoneDns {
+    async fn has_active_provider(&self) -> Result<bool, DnsError> {
+        Ok(true)
+    }
+    async fn zone_for(&self, _fqdn: &str) -> Result<Option<AddressZone>, DnsError> {
+        Ok(Some(AddressZone {
+            provider_id: 7,
+            provider_name: "Cloudflare".into(),
+            provider_type: "cloudflare".into(),
+            zone: "example.com".into(),
+            record_scope: self
+                .scope
+                .as_ref()
+                .and_then(|scope| temps_dns::providers::RecordScope::parse(scope).unwrap()),
+            capabilities: temps_dns::providers::DnsProviderCapabilities {
+                a_record: true,
+                proxy: true,
+                ..Default::default()
+            },
+        }))
+    }
+    async fn write(
+        &self,
+        fqdn: &str,
+        request: DnsRecordRequest,
+        proxied: bool,
+    ) -> Result<DnsRecord, DnsError> {
+        self.writes.lock().unwrap().push(fqdn.to_string());
+        if request.name == "taken" {
+            return Err(DnsError::RecordConflict {
+                domain: "example.com".into(),
+                name: "taken".into(),
+                record_type: "A".into(),
+                reason: "an existing record with this name (198.51.100.7) is not managed by temps, and temps never overwrites a record it does not manage".into(),
+            });
+        }
+        Ok(DnsRecord {
+            id: Some("new".into()),
+            zone: "example.com".into(),
+            name: request.name,
+            fqdn: fqdn.into(),
+            content: request.content,
+            ttl: 300,
+            proxied,
+            metadata: Default::default(),
+        })
+    }
+}
+
+fn http01_domain(name: &str) -> temps_entities::domains::Model {
+    let now = chrono::Utc::now();
+    temps_entities::domains::Model {
+        id: 55,
+        domain: name.into(),
+        certificate: None,
+        private_key: None,
+        expiration_time: None,
+        last_renewed: None,
+        status: "challenge_requested".into(),
+        dns_challenge_token: None,
+        dns_challenge_value: None,
+        http_challenge_token: None,
+        http_challenge_key_authorization: None,
+        last_error: None,
+        last_error_type: None,
+        is_wildcard: false,
+        verification_method: "http-01".into(),
+        on_demand_backoff_until: None,
+        on_demand_failure_streak: 0,
+        on_demand_last_failure_at: None,
+        failure_cause: None,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+/// A router whose database answers one domain lookup with `domain` (none
+/// when `None`), over `dns` and a server at 203.0.113.10.
+fn address_record_router(
+    domain: Option<temps_entities::domains::Model>,
+    dns: Arc<ZoneDns>,
+    audit: Arc<RecordingAudit>,
+) -> axum::Router {
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![domain.into_iter().collect::<Vec<_>>()])
+            .into_connection(),
+    );
+    let encryption = Arc::new(temps_core::EncryptionService::new_from_password("test"));
+    let repository = Arc::new(DefaultCertificateRepository::new(
+        db.clone(),
+        encryption.clone(),
+    ));
+    let provider = Arc::new(UnusedCertificateProvider);
+    let domain_service = Arc::new(DomainService::new(
+        db,
+        provider.clone(),
+        repository.clone(),
+        encryption,
+    ));
+    let state = Arc::new(DomainAppState {
+        tls_service: Arc::new(TlsService::new(repository.clone(), provider).unwrap()),
+        repository,
+        domain_service,
+        dns_provider_service: None,
+        audit_service: audit,
+        telemetry: Arc::new(NoopTelemetryReporter),
+        sensitive_action_authorizer: Arc::new(AllowAllSensitiveActions),
+        address_records: Arc::new(DomainAddressRecordService::new(
+            dns,
+            Arc::new(FixedAddress(Some("203.0.113.10".parse().unwrap()))),
+        )),
+    });
+    temps_domains::configure_routes().with_state(state)
+}
+
+fn zone_dns(scope: Option<Vec<&'static str>>) -> Arc<ZoneDns> {
+    Arc::new(ZoneDns {
+        scope,
+        writes: Mutex::new(Vec::new()),
+    })
+}
+
+async fn address_record_call(
+    router: axum::Router,
+    method: Method,
+    permissions: Option<Vec<Permission>>,
+    body: &str,
+) -> (StatusCode, Option<String>, serde_json::Value) {
+    let mut request = Request::builder()
+        .method(method)
+        .uri("/domains/55/address-record")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    if let Some(permissions) = permissions {
+        request.extensions_mut().insert(auth(permissions));
+    }
+    request.extensions_mut().insert(metadata());
+    let response = router.oneshot(request).await.unwrap();
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .map(|value| value.to_str().unwrap().to_string());
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let json = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+    (status, content_type, json)
+}
+
+const WRITE: [Permission; 2] = [Permission::DomainsWrite, Permission::DnsProvidersWrite];
+const READ: [Permission; 2] = [Permission::DomainsRead, Permission::DnsProvidersRead];
+
+#[tokio::test]
+async fn address_record_requires_authentication() {
+    for method in [Method::GET, Method::POST] {
+        let dns = zone_dns(None);
+        let (status, _, _) = address_record_call(
+            address_record_router(None, dns.clone(), Arc::default()),
+            method.clone(),
+            None,
+            "{}",
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method}");
+        assert!(dns.writes.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn address_record_permissions_are_checked_before_any_lookup() {
+    // The database has no domain row queued: a guard moved below the
+    // lookup would fail on the empty mock instead of answering 403.
+    for (method, permissions) in [
+        (Method::GET, vec![Permission::DomainsRead]),
+        (Method::GET, vec![Permission::DnsProvidersRead]),
+        (Method::POST, vec![Permission::DomainsWrite]),
+        (Method::POST, vec![Permission::DnsProvidersWrite]),
+        (Method::POST, READ.to_vec()),
+    ] {
+        let dns = zone_dns(None);
+        let audit = Arc::new(RecordingAudit::default());
+        let (status, content_type, problem) = address_record_call(
+            address_record_router(None, dns.clone(), audit.clone()),
+            method.clone(),
+            Some(permissions.clone()),
+            "{}",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {permissions:?}");
+        assert_eq!(content_type.as_deref(), Some("application/problem+json"));
+        assert!(problem["title"].is_string(), "{problem}");
+        assert!(dns.writes.lock().unwrap().is_empty());
+        assert!(audit.operations.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn address_record_plan_names_provider_zone_and_value() {
+    let (status, _, plan) = address_record_call(
+        address_record_router(
+            Some(http01_domain("app.apps.example.com")),
+            zone_dns(None),
+            Arc::default(),
+        ),
+        Method::GET,
+        Some(READ.to_vec()),
+        "",
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    assert_eq!(plan["availability"], "ready");
+    assert_eq!(plan["name"], "app.apps.example.com");
+    assert_eq!(plan["record_type"], "A");
+    assert_eq!(plan["value"], "203.0.113.10");
+    assert_eq!(plan["zone"], "example.com");
+    assert_eq!(plan["provider"]["name"], "Cloudflare");
+    assert_eq!(plan["proxy"]["default_proxied"], false);
+}
+
+#[tokio::test]
+async fn address_record_is_created_and_audited() {
+    let dns = zone_dns(None);
+    let audit = Arc::new(RecordingAudit::default());
+    let (status, _, created) = address_record_call(
+        address_record_router(
+            Some(http01_domain("app.example.com")),
+            dns.clone(),
+            audit.clone(),
+        ),
+        Method::POST,
+        Some(WRITE.to_vec()),
+        "{}",
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["name"], "app.example.com");
+    assert_eq!(created["record_type"], "A");
+    assert_eq!(created["value"], "203.0.113.10");
+    assert_eq!(created["proxied"], false);
+    assert_eq!(created["zone"], "example.com");
+    assert_eq!(*dns.writes.lock().unwrap(), vec!["app.example.com"]);
+    assert_eq!(
+        *audit.operations.lock().unwrap(),
+        vec!["DOMAIN_ADDRESS_RECORD_CREATED"]
+    );
+}
+
+#[tokio::test]
+async fn address_record_outside_the_provider_scope_is_a_problem_naming_record_and_scope() {
+    let dns = zone_dns(Some(vec!["apps.example.com"]));
+    let audit = Arc::new(RecordingAudit::default());
+    let (status, content_type, problem) = address_record_call(
+        address_record_router(
+            Some(http01_domain("evilapps.example.com")),
+            dns.clone(),
+            audit.clone(),
+        ),
+        Method::POST,
+        Some(WRITE.to_vec()),
+        "{}",
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+    assert_eq!(content_type.as_deref(), Some("application/problem+json"));
+    assert!(problem["title"].is_string(), "{problem}");
+    let detail = problem["detail"].as_str().unwrap();
+    assert!(detail.contains("'evilapps.example.com'"), "{detail}");
+    assert!(detail.contains("apps.example.com"), "{detail}");
+    assert!(dns.writes.lock().unwrap().is_empty());
+    assert_eq!(
+        *audit.operations.lock().unwrap(),
+        vec!["DOMAIN_ADDRESS_RECORD_CREATE_FAILED"]
+    );
+}
+
+#[tokio::test]
+async fn address_record_over_an_unowned_record_is_a_conflict_naming_its_value() {
+    let (status, content_type, problem) = address_record_call(
+        address_record_router(
+            Some(http01_domain("taken.example.com")),
+            zone_dns(None),
+            Arc::default(),
+        ),
+        Method::POST,
+        Some(WRITE.to_vec()),
+        "{}",
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+    assert_eq!(content_type.as_deref(), Some("application/problem+json"));
+    let detail = problem["detail"].as_str().unwrap();
+    assert!(detail.contains("'taken'"), "{detail}");
+    assert!(detail.contains("198.51.100.7"), "{detail}");
+}
+
+#[tokio::test]
+async fn address_record_for_a_missing_domain_is_not_found() {
+    let (status, content_type, problem) = address_record_call(
+        address_record_router(None, zone_dns(None), Arc::default()),
+        Method::POST,
+        Some(WRITE.to_vec()),
+        "{}",
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::NOT_FOUND, "{problem}");
+    assert_eq!(content_type.as_deref(), Some("application/problem+json"));
+    assert!(problem["detail"].as_str().unwrap().contains("55"));
 }

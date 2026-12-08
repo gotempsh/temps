@@ -42,6 +42,10 @@ Listing a zone returns only the records in the scope, and asking for one record 
 - An address in the zone but outside the scope counts as unmanaged: only "a DNS record you add" is offered, with a warning saying which provider limits it and to what. When that option is not available either, the plan is blocked with the same reason.
 - "Straight to …" asks whether the record is proxied when the zone's provider can proxy it, defaulting to the zone's setting. Cloudflare's free certificate covers one level below the zone only and ADR-031 refuses a deeper proxied record, so for `myapp.apps.example.com` the record is DNS only and the plan says why. Proxying such names needs Advanced Certificate Manager, which Temps does not detect.
 
+### D5. The HTTP-01 address record goes through the same path
+
+The domain page's HTTP-01 card offers to create the record the challenge needs (`app.example.com A <this server>`) with the provider that manages the zone (`GET`/`POST /domains/{domain_id}/address-record`). It writes through `ManagedDnsRecordService::set_managed_record` like every routing record (ADR-031), so an A, AAAA or CNAME record Temps does not own is never overwritten, and the conflict names the record and its current value. The value is the server's own detected public address, never one the client sends. A name outside the provider's scope is refused with `OutsideRecordScope` before any provider call, and the card offers the manual record with that reason. The record is DNS only unless the operator turns the proxy on: HTTP-01 is checked over plain HTTP, which only passes a proxy that forwards `/.well-known/acme-challenge/` to this server without redirecting to HTTPS first.
+
 ## Consequences
 
 - Writers outside the scope now fail loudly instead of writing: a preview domain or generated hostnames configured outside the scope report the refusal on their sync. The operator moves them under the scope or widens it.
