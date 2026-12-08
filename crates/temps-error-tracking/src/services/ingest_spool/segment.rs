@@ -28,6 +28,13 @@ pub(super) const CURSOR_SUFFIX: &str = "cursor";
 pub(super) const HIGH_WATER_FILE: &str = "high-water";
 /// Bytes of framing in front of each payload.
 pub(super) const FRAME_HEADER_BYTES: u64 = 8;
+/// Spool records carry SDK payloads and client IPs from every project, so
+/// only the server's own account may list the spool or read its files,
+/// whatever the umask: the API's project permissions do not guard a file.
+#[cfg(unix)]
+const PRIVATE_DIR_MODE: u32 = 0o700;
+#[cfg(unix)]
+const PRIVATE_FILE_MODE: u32 = 0o600;
 /// Largest payload a frame may carry. Larger lengths are a torn or corrupt
 /// frame, so a reader never allocates from a garbage length.
 pub(super) const MAX_FRAME_BYTES: u32 = 64 * 1024 * 1024;
@@ -137,9 +144,60 @@ pub(super) fn decode_frames(bytes: &[u8]) -> SegmentContents {
     }
 }
 
+/// Options that create a file only the server's account can read. A mode
+/// applies when the file is created; [`make_private_dir`] tightens files an
+/// older version left.
+pub(super) fn private_options() -> OpenOptions {
+    #[cfg_attr(not(unix), allow(unused_mut, reason = "a mode is set on Unix only"))]
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(PRIVATE_FILE_MODE);
+    }
+    options
+}
+
+/// Write `bytes` to `path`, created only the server's account can read.
+pub(super) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    private_options()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(path)?
+        .write_all(bytes)
+}
+
+/// Create `dir` if needed, and make it and the files directly in it private
+/// to the server's account, tightening what an older version created with
+/// the umask's modes.
+pub(super) fn make_private_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(PRIVATE_DIR_MODE)
+            .create(dir)?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(PRIVATE_DIR_MODE))?;
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let metadata = entry.metadata()?;
+            if metadata.is_file() && metadata.permissions().mode() & 0o077 != 0 {
+                fs::set_permissions(entry.path(), fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)
+    }
+}
+
 /// Create (or open for append) the segment `seq` the writer appends to.
 pub(super) fn open_for_append(dir: &Path, seq: u64) -> io::Result<File> {
-    OpenOptions::new()
+    private_options()
         .create(true)
         .append(true)
         .open(segment_path(dir, seq, OPEN_SUFFIX))
@@ -179,7 +237,7 @@ pub(super) fn segment_bytes(dir: &Path) -> io::Result<u64> {
 /// Record that segment numbers up to `seq` are used. Durable before the
 /// segment receives its first acknowledged record.
 pub(super) fn write_high_water(dir: &Path, seq: u64) -> io::Result<()> {
-    let mut file = OpenOptions::new()
+    let mut file = private_options()
         .create(true)
         .write(true)
         .truncate(true)

@@ -922,3 +922,56 @@ fn a_segment_stored_before_its_seal_was_retried_does_not_hold_back_later_ones() 
         .collect();
     assert_eq!(segments, vec![(2, segment::SEALED_SUFFIX.to_string())]);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn spooled_events_are_readable_by_the_server_account_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode =
+        |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("spool");
+    let letters = dir.join(segment::DEAD_LETTER_DIR);
+    // As an older version left it under umask 022: everyone may list the
+    // spool and read its files.
+    std::fs::create_dir_all(&letters).unwrap();
+    let old_letter = letters.join("0000000000000001-000000-0.json");
+    std::fs::write(&old_letter, "{}").unwrap();
+    for (path, old) in [(&dir, 0o755), (&letters, 0o755), (&old_letter, 0o644)] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(old)).unwrap();
+    }
+
+    let poison_limits = SpoolLimits {
+        max_attempts: 1,
+        ..limits()
+    };
+    let (spool, digester) = ErrorSpool::open(&dir, poison_limits).unwrap();
+    assert_eq!(mode(&dir), 0o700, "the spool is tightened at startup");
+    assert_eq!(mode(&letters), 0o700, "so is its dead-letter area");
+    assert_eq!(
+        mode(&old_letter),
+        0o600,
+        "and the files an older version left"
+    );
+
+    let writer = Arc::new(RecordingWriter::default());
+    writer.poison.lock().unwrap().push("poison".into());
+    let mut digester = digester.with_writer(writer.clone()).with_options(fast());
+    spool.append(&record(&["good", "poison"])).await.unwrap();
+    spool.seal().await;
+    digester.drain_once().await;
+    spool.append(&record(&["waiting"])).await.unwrap();
+
+    let mut files = 0;
+    for folder in [&dir, &letters] {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                files += 1;
+                assert_eq!(mode(&path), 0o600, "{} is private", path.display());
+            }
+        }
+    }
+    // The open segment, the high-water mark and both dead letters.
+    assert!(files >= 4, "only {files} spool files were checked");
+}

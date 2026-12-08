@@ -563,7 +563,7 @@ impl SpoolDigester {
             stats.dead_lettered.load(Ordering::Relaxed)
         );
         let path = self.shared.dir.join(segment::DEAD_LETTER_DIR).join(name);
-        match std::fs::write(&path, &bytes) {
+        match segment::write_private(&path, &bytes) {
             Ok(()) => {
                 self.dead_letter_bytes += bytes.len() as u64;
                 stats.dead_lettered.fetch_add(1, Ordering::Relaxed);
@@ -597,7 +597,7 @@ fn read_cursor(path: &Path) -> usize {
 /// rewritten after a restart, which the store deduplicates, so a failure is
 /// logged and not fatal.
 fn write_cursor(path: &Path, next: usize) {
-    if let Err(error) = std::fs::write(path, next.to_string()) {
+    if let Err(error) = segment::write_private(path, next.to_string().as_bytes()) {
         tracing::warn!(path = %path.display(), %error, "Could not record error spool progress");
     }
 }

@@ -345,7 +345,7 @@ impl ErrorSpool {
     ) -> Result<(Self, SpoolDigester), SpoolError> {
         let dir = dir.into();
         for path in [dir.clone(), dir.join(segment::DEAD_LETTER_DIR)] {
-            std::fs::create_dir_all(&path)
+            segment::make_private_dir(&path)
                 .map_err(|source| SpoolError::Directory { path, source })?;
         }
         let segments = segment::list_segments(&dir).map_err(|source| SpoolError::Directory {
