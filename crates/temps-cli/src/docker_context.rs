@@ -53,6 +53,14 @@ pub struct DockerEndpoint {
 }
 
 impl DockerEndpoint {
+    /// Whether the daemon is reached through a socket on this machine
+    /// (`unix://` or `npipe://`), so the containers it reports run here. A
+    /// `tcp://`, `http(s)://` or `ssh://` endpoint may be another host, whose
+    /// container addresses mean something else from this one.
+    pub fn is_local_socket(&self) -> bool {
+        self.host.starts_with("unix://") || self.host.starts_with("npipe://")
+    }
+
     /// One-line description, e.g.
     /// `unix:///var/run/docker.sock (default socket; DOCKER_HOST is not set)`.
     pub fn describe(&self) -> String {
@@ -480,6 +488,25 @@ mod tests {
             described.contains("'desktop' points at /home/op/.docker/run/docker.sock"),
             "{described}"
         );
+    }
+
+    #[test]
+    fn only_a_socket_on_this_machine_counts_as_a_local_daemon() {
+        for host in [
+            "unix:///var/run/docker.sock",
+            "unix:///home/op/.colima/docker.sock",
+            "npipe:////./pipe/docker_engine",
+        ] {
+            assert!(endpoint_from(Some(host), None).is_local_socket(), "{host}");
+        }
+        for host in [
+            "tcp://10.0.0.5:2376",
+            "http://127.0.0.1:2375",
+            "ssh://op@build-host",
+        ] {
+            assert!(!endpoint_from(Some(host), None).is_local_socket(), "{host}");
+        }
+        assert!(endpoint_from(None, None).is_local_socket());
     }
 
     #[test]

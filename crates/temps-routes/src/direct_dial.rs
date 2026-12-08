@@ -143,13 +143,16 @@ impl DirectDial {
             });
     }
 
-    /// Clear the slot if it still holds `address`: a connect to it failed. An
-    /// address the watcher verified since is kept.
+    /// Clear the slot if it still holds `address`, or holds nothing: a
+    /// connect to it failed. Either way the generation advances, so a probe
+    /// that started before the failure cannot publish the address after it.
+    /// A different address the watcher verified since is kept.
     pub fn forget(&self, address: SocketAddrV4) {
         let _ = self
             .value
             .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-                (value & ADDRESS_MASK == encode(address)).then(|| cleared(value))
+                let held = value & ADDRESS_MASK;
+                (held == encode(address) || held & PRESENT == 0).then(|| cleared(value))
             });
     }
 
@@ -336,6 +339,20 @@ mod tests {
         slot.forget(addr("172.18.0.4:8080"));
         assert_eq!(slot.get(), Some(addr("172.18.0.5:8080")));
         slot.forget(addr("172.18.0.5:8080"));
+        assert_eq!(slot.get(), None);
+    }
+
+    #[test]
+    fn a_failed_connect_on_an_empty_slot_still_stops_an_older_probe() {
+        let slot = DirectDial::default();
+        slot.set(addr("172.18.0.5:8080"));
+        let dialled = slot.get();
+        // Another request already cleared the slot; a probe starts on it.
+        slot.forget(addr("172.18.0.5:8080"));
+        let probe_saw = slot.version();
+        // The first request's connect fails after the probe started.
+        slot.forget(dialled.unwrap());
+        assert!(!slot.set_if_unchanged(probe_saw, addr("172.18.0.5:8080")));
         assert_eq!(slot.get(), None);
     }
 

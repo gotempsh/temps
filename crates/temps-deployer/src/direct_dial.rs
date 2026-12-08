@@ -211,6 +211,42 @@ where
     }
 }
 
+/// How far back the events subscription replays, so events from the moment it
+/// was requested are not missed while the request is still being sent. Docker
+/// timestamps events in whole seconds or finer; replaying a little more than
+/// needed only costs an extra pass.
+const EVENTS_REPLAY_MARGIN: Duration = Duration::from_secs(2);
+
+/// The events this watcher follows, starting a little before `now`. The
+/// daemon is local (direct dial is only enabled for a local socket), so its
+/// clock is this host's.
+fn events_options(now: std::time::SystemTime) -> EventsOptions {
+    let since = now
+        .checked_sub(EVENTS_REPLAY_MARGIN)
+        .and_then(|since| since.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|since| since.as_secs().to_string());
+    let filters = HashMap::from([
+        (
+            "type".to_string(),
+            vec!["container".to_string(), "network".to_string()],
+        ),
+        (
+            "event".to_string(),
+            STOP_ACTIONS
+                .iter()
+                .chain(START_ACTIONS.iter())
+                .chain(NETWORK_ACTIONS.iter())
+                .map(|action| action.to_string())
+                .collect(),
+        ),
+    ]);
+    EventsOptions {
+        since,
+        filters: Some(filters),
+        ..Default::default()
+    }
+}
+
 /// Fills the route table's direct-dial slots from this host's Docker daemon.
 pub struct DirectDialWatcher {
     docker: Arc<Docker>,
@@ -242,29 +278,16 @@ impl DirectDialWatcher {
     /// Follow Docker's events, verifying slots as they change, until the
     /// events stream fails.
     async fn watch(&self) {
-        let filters = HashMap::from([
-            (
-                "type".to_string(),
-                vec!["container".to_string(), "network".to_string()],
-            ),
-            (
-                "event".to_string(),
-                STOP_ACTIONS
-                    .iter()
-                    .chain(START_ACTIONS.iter())
-                    .chain(NETWORK_ACTIONS.iter())
-                    .map(|action| action.to_string())
-                    .collect(),
-            ),
-        ]);
-        let mut events = self.docker.events(Some(EventsOptions {
-            filters: Some(filters),
-            ..Default::default()
-        }));
-        // Subscribed before the first pass, so a container stopping during it
-        // is still seen. Events keep being applied while a pass lists
-        // containers and probes: a stop clears its slots at once, and the
-        // slot's new version keeps the pass from publishing over it.
+        // The subscription is only sent when the stream is first polled, which
+        // can be after the first pass lists containers. Asking Docker to replay
+        // events from just before now covers that gap: a container that stops
+        // while the first listing runs is still seen. Events keep being applied
+        // while a pass lists containers and probes: a stop clears its slots at
+        // once, and the slot's new version keeps the pass from publishing over
+        // it.
+        let mut events = self
+            .docker
+            .events(Some(events_options(std::time::SystemTime::now())));
         let mut next_pass = tokio::time::Instant::now();
         let mut pass: Option<Pin<Box<dyn Future<Output = Duration> + Send + '_>>> = None;
         let mut pass_again = false;
@@ -368,6 +391,18 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_events_subscription_replays_from_before_it_was_requested() {
+        let now = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let options = events_options(now);
+        // A container stopping while the first listing runs, before Docker
+        // accepted the subscription, is replayed rather than missed.
+        assert_eq!(options.since.as_deref(), Some("1699999998"));
+        assert_eq!(options.until, None);
+        let filters = options.filters.expect("events are filtered");
+        assert!(filters["event"].iter().any(|e| e == STOP_ACTIONS[0]));
     }
 
     #[test]

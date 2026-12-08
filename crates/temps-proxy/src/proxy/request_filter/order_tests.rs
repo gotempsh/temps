@@ -3264,6 +3264,10 @@ async fn a_failed_direct_connect_retries_the_same_replicas_published_port() {
         published: "127.0.0.1:32768".parse().unwrap(),
     };
     ctx.direct_dial = DirectDialUsed::pick(&backend, &[]);
+    // The first attempt selected this replica's container.
+    ctx.deployment = Some(Arc::new(deployment(1, PROJECT, ENVIRONMENT)));
+    ctx.container_id = Some("abc123def456".to_string());
+    ctx.container_name = Some("app-1".to_string());
     let state = Arc::new(temps_routes::replica_policy::ReplicaState::default());
     ctx.replica_in_flight = Some(temps_routes::replica_policy::InFlightGuard::acquire(
         state.clone(),
@@ -3295,4 +3299,7 @@ async fn a_failed_direct_connect_retries_the_same_replicas_published_port() {
     assert!(ctx.direct_dial.is_none());
     assert!(ctx.direct_fallback.is_none());
     assert_eq!(state.in_flight.load(Ordering::Relaxed), 1);
+    // The retry is logged against the same container, not the deployment.
+    assert_eq!(ctx.container_id.as_deref(), Some("abc123def456"));
+    assert_eq!(ctx.container_name.as_deref(), Some("app-1"));
 }

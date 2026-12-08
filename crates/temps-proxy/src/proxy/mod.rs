@@ -4690,12 +4690,13 @@ impl ProxyHttp for LoadBalancer {
         };
         let selection = if let Some(published) = ctx.direct_fallback.take() {
             // The retry after a failed connect to a container's Docker network
-            // address: the same replica, through its published port.
+            // address: the same replica, through its published port, so the
+            // request is still logged against that replica's container.
             PeerSelection {
                 in_flight: ctx.replica_in_flight.take(),
                 peer: Box::new(HttpPeer::new(published.to_string(), false, String::new())),
-                container_id: None,
-                container_name: None,
+                container_id: ctx.container_id.clone(),
+                container_name: ctx.container_name.clone(),
                 direct: None,
             }
         } else if let Some(ingress_address) = public_surface_address {
