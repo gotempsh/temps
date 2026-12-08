@@ -31538,7 +31538,8 @@ export type ProjectIngestSetup = {
 export type ProjectIngestStatus = {
     /**
      * Whether the server takes error events now. False while the disk is
-     * low or the backlog is full; SDKs retry what is refused.
+     * low, the backlog is full or the database (which checks DSN keys) is
+     * unreachable; SDKs retry what is refused.
      */
     accepting: boolean;
     /**
@@ -40679,9 +40680,11 @@ export type SpoolStatus = {
     accepted_events: number;
     accepted_records: number;
     /**
-     * Whether the digester can reach the database. While it cannot, ingest
-     * keeps accepting events into the spool, up to its caps, and they are
-     * stored once the database is back.
+     * Whether the digester can reach the database. While it cannot, the
+     * events already in the spool wait there and are stored once it is
+     * back; new SDK requests are refused with 503 (and retried) unless
+     * their DSN key was checked moments before, since checking one reads
+     * the database.
      */
     database_available: boolean;
     dead_letter_dropped: number;

@@ -65235,7 +65235,7 @@
         "description": "Error ingest as one project sees it: whether this server takes its\nevents, and how often its own rate limit refused them.",
         "properties": {
           "accepting": {
-            "description": "Whether the server takes error events now. False while the disk is\nlow or the backlog is full; SDKs retry what is refused.",
+            "description": "Whether the server takes error events now. False while the disk is\nlow, the backlog is full or the database (which checks DSN keys) is\nunreachable; SDKs retry what is refused.",
             "type": "boolean"
           },
           "counted_since": {
@@ -84487,7 +84487,7 @@
             "type": "integer"
           },
           "database_available": {
-            "description": "Whether the digester can reach the database. While it cannot, ingest\nkeeps accepting events into the spool, up to its caps, and they are\nstored once the database is back.",
+            "description": "Whether the digester can reach the database. While it cannot, the\nevents already in the spool wait there and are stored once it is\nback; new SDK requests are refused with 503 (and retried) unless\ntheir DSN key was checked moments before, since checking one reads\nthe database.",
             "type": "boolean"
           },
           "dead_letter_dropped": {
