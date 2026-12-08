@@ -76756,6 +76756,26 @@
         ],
         "type": "string"
       },
+      "ServerVersion": {
+        "description": "The Temps release this server runs, answered by `GET /version`.",
+        "properties": {
+          "build": {
+            "description": "The full build string: the tag, the commit for a build between\nreleases, and when it was built, e.g.\n`v0.1.0-beta.67-6af2f4949 built 2026-12-08 10:00:00 UTC`.",
+            "example": "v0.1.0-beta.67 (6af2f4949) built 2026-12-08 10:00:00 UTC",
+            "type": "string"
+          },
+          "version": {
+            "description": "Release tag of the running server, e.g. `v0.1.0-beta.67` or\n`v0.1.0-nightly.20261207.542df6c78`. A build made between releases\nreports the release it was built after; `build` tells them apart.",
+            "example": "v0.1.0-beta.67",
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "build"
+        ],
+        "type": "object"
+      },
       "ServiceAccessInfo": {
         "description": "Response containing information about how the service is being accessed",
         "properties": {
@@ -208213,6 +208233,36 @@
           "Sandboxes"
         ],
         "x-maturity": "experimental"
+      }
+    },
+    "/version": {
+      "get": {
+        "description": "Readable by any authenticated caller, whatever its permissions, like\n`/.well-known/temps.json`: a tool that only needs to know which release it\ntalks to must not need a permission that reads instance settings. It is\nanswered from the binary, so it works in every serve profile, with or\nwithout a Docker daemon, and whether or not a newer release exists.",
+        "operationId": "get_server_version",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerVersion"
+                }
+              }
+            },
+            "description": "The running server's version"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Get the version of the running Temps server",
+        "tags": [
+          "Platform"
+        ]
       }
     },
     "/visitors/{visitor_id}/session-replays": {

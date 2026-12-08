@@ -33,6 +33,32 @@ impl PlatformInfo {
     }
 }
 
+/// The Temps release this server runs, answered by `GET /version`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ServerVersion {
+    /// Release tag of the running server, e.g. `v0.1.0-beta.67` or
+    /// `v0.1.0-nightly.20261207.542df6c78`. A build made between releases
+    /// reports the release it was built after; `build` tells them apart.
+    #[schema(example = "v0.1.0-beta.67")]
+    pub version: String,
+    /// The full build string: the tag, the commit for a build between
+    /// releases, and when it was built, e.g.
+    /// `v0.1.0-beta.67-6af2f4949 built 2026-12-08 10:00:00 UTC`.
+    #[schema(example = "v0.1.0-beta.67 (6af2f4949) built 2026-12-08 10:00:00 UTC")]
+    pub build: String,
+}
+
+impl ServerVersion {
+    /// The version of a binary whose build string is `build`, as `temps
+    /// --version` prints it.
+    pub fn from_build(build: &str) -> Self {
+        Self {
+            version: temps_core::worker_install::version_tag(build),
+            build: build.to_string(),
+        }
+    }
+}
+
 /// Which capabilities this server process actually provides.
 ///
 /// A client cannot tell "this build has no sandboxes" from "this process was

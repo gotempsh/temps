@@ -8,6 +8,7 @@ import { controlPlaneReachLabel } from '../../lib/control-plane-reach.js'
 import { settingsWriteBody, settingsWriteError } from '../../lib/settings-revision.js'
 import {
   getPlatformInfo,
+  getServerVersion,
   getPlatformFeatures,
   getAccessInfo,
   getControlPlaneReach,
@@ -38,6 +39,12 @@ export function registerPlatformCommands(program: Command): void {
     .description('Get platform information')
     .option('--json', 'Output in JSON format')
     .action(platformInfoAction)
+
+  platform
+    .command('version')
+    .description('Show which Temps release the server runs')
+    .option('--json', 'Output in JSON format')
+    .action(platformVersionAction)
 
   platform
     .command('features')
@@ -167,6 +174,45 @@ async function platformInfoAction(options: { json?: boolean }): Promise<void> {
   keyValue('OS Type', platformInfo.os_type)
   keyValue('Architecture', platformInfo.architecture)
   keyValue('Platforms', platformInfo.platforms.join(', ') || colors.muted('none'))
+  newline()
+}
+
+/** The rows `temps platform version` prints for the server's answer. */
+export function serverVersionRows(version: { version: string; build: string }): [string, string][] {
+  return [
+    ['Version', version.version],
+    ['Build', version.build],
+  ]
+}
+
+/** Report which Temps release the server runs; any signed-in caller may ask. */
+async function platformVersionAction(options: { json?: boolean }): Promise<void> {
+  await requireAuth()
+  await setupClient()
+
+  const version = await withSpinner('Fetching server version...', async () => {
+    const { data, error } = await getServerVersion({ client })
+    if (error) {
+      throw new Error(getErrorMessage(error))
+    }
+    return data
+  })
+
+  if (!version) {
+    info('Server version not available')
+    return
+  }
+
+  if (options.json) {
+    json(version)
+    return
+  }
+
+  newline()
+  header(`${icons.globe} Server Version`)
+  for (const [key, value] of serverVersionRows(version)) {
+    keyValue(key, value)
+  }
   newline()
 }
 

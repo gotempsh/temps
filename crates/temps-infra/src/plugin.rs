@@ -56,17 +56,17 @@ impl DnsAppState for InfraState {
 }
 
 /// Infrastructure Plugin for managing platform information and network diagnostics
-pub struct InfraPlugin;
-
-impl InfraPlugin {
-    pub fn new() -> Self {
-        Self
-    }
+pub struct InfraPlugin {
+    /// Build string of the running `temps` binary, served by `GET /version`.
+    build: &'static str,
 }
 
-impl Default for InfraPlugin {
-    fn default() -> Self {
-        Self::new()
+impl InfraPlugin {
+    /// `build` is the binary's build string (`TEMPS_VERSION`, as `temps
+    /// --version` prints it), which only the binary crate's build script
+    /// knows.
+    pub fn new(build: &'static str) -> Self {
+        Self { build }
     }
 }
 
@@ -156,7 +156,9 @@ impl TempsPlugin for InfraPlugin {
 
             // Create PlatformInfoService
             let platform_info_service = Arc::new(
-                PlatformInfoService::with_handle(Arc::new(docker_handle)).with_features(features),
+                PlatformInfoService::with_handle(Arc::new(docker_handle))
+                    .with_features(features)
+                    .with_version(crate::types::ServerVersion::from_build(self.build)),
             );
             context.register_service(platform_info_service.clone());
 
@@ -241,6 +243,9 @@ mod tests {
     use super::*;
     use sea_orm::{DatabaseBackend, DatabaseConnection, MockDatabase};
 
+    /// A build string in the shape the `temps` build script writes.
+    const TEST_BUILD: &str = "v0.1.0-beta.67-6af2f4949 built 2026-12-08 10:00:00 UTC";
+
     fn control_plane_context(db: DatabaseConnection) -> ServiceRegistrationContext {
         // Construct configuration directly: this fixture must not read process
         // environment or create installation secrets in the user's data dir.
@@ -296,7 +301,7 @@ mod tests {
     #[tokio::test]
     async fn stateless_control_plane_uses_persisted_capabilities() {
         let context = control_plane_context(mode_database(true));
-        InfraPlugin::new()
+        InfraPlugin::new(TEST_BUILD)
             .register_services(&context)
             .await
             .unwrap();
@@ -314,7 +319,7 @@ mod tests {
             .append_query_errors([sea_orm::DbErr::Custom("mode lookup unavailable".into())])
             .into_connection();
         let context = control_plane_context(db);
-        let error = InfraPlugin::new()
+        let error = InfraPlugin::new(TEST_BUILD)
             .register_services(&context)
             .await
             .unwrap_err();
@@ -325,14 +330,30 @@ mod tests {
 
     #[tokio::test]
     async fn test_infra_plugin_name() {
-        let infra_plugin = InfraPlugin::new();
+        let infra_plugin = InfraPlugin::new(TEST_BUILD);
         assert_eq!(infra_plugin.name(), "infra");
     }
 
+    /// `GET /version` reports the build the binary passed in, even in the
+    /// control-plane profile, which has no Docker daemon to ask.
     #[tokio::test]
-    async fn test_infra_plugin_default() {
-        let infra_plugin = InfraPlugin;
-        assert_eq!(infra_plugin.name(), "infra");
+    async fn the_version_served_is_the_build_the_binary_passed_in() {
+        let context = control_plane_context(mode_database(false));
+        InfraPlugin::new(TEST_BUILD)
+            .register_services(&context)
+            .await
+            .expect("register_services must succeed with no Docker daemon registered");
+        let infra_state = context
+            .get_service::<InfraState>()
+            .expect("InfraPlugin must register InfraState");
+
+        assert_eq!(
+            infra_state.platform_info_service().version(),
+            &crate::types::ServerVersion {
+                version: "v0.1.0-beta.67".to_string(),
+                build: TEST_BUILD.to_string(),
+            }
+        );
     }
 
     /// Regression test for a Greptile finding on PR #1031: `BackupPlugin` and
@@ -349,7 +370,7 @@ mod tests {
     async fn control_plane_profile_reports_remote_backups_and_log_aggregation_as_available() {
         let context = control_plane_context(mode_database(false));
 
-        let infra_plugin = InfraPlugin::new();
+        let infra_plugin = InfraPlugin::new(TEST_BUILD);
         infra_plugin
             .register_services(&context)
             .await

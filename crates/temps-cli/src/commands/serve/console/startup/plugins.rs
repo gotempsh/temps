@@ -187,8 +187,9 @@ async fn register_builtin_plugins<R: PluginRegistrar>(
         || Box::new(PerformancePlugin),
         // Geolocation services (database validated in pre-validation).
         || Box::new(GeoPlugin::new()),
-        // Infrastructure and platform information (no dependencies).
-        || Box::new(InfraPlugin::new()),
+        // Infrastructure and platform information (no dependencies). It
+        // serves `GET /version` from this binary's build string.
+        || Box::new(InfraPlugin::new(env!("TEMPS_VERSION"))),
         // Audit logging (depends on database and geo services).
         || Box::new(AuditPlugin::new()),
         // Project-scoped RBAC. Project-facing plugins capture its

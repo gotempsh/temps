@@ -7,7 +7,22 @@ import {
   isTerminalUpdateAttempt,
   parseUpdateChannel,
   buildSelfUpdateSettings,
+  serverVersionRows,
 } from './index.js'
+
+describe('serverVersionRows', () => {
+  test('shows the release tag and the full build string', () => {
+    expect(
+      serverVersionRows({
+        version: 'v0.1.0-beta.67',
+        build: 'v0.1.0-beta.67 (6af2f4949) built 2026-12-08 10:00:00 UTC',
+      })
+    ).toEqual([
+      ['Version', 'v0.1.0-beta.67'],
+      ['Build', 'v0.1.0-beta.67 (6af2f4949) built 2026-12-08 10:00:00 UTC'],
+    ])
+  })
+})
 
 describe('extractIpValue', () => {
   test('unwraps an { ip } object', () => {

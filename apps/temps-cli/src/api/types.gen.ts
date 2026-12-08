@@ -36213,6 +36213,24 @@ export type SeriesStateEntry = {
 export type ServerTlsMode = 'off' | 'available' | 'required';
 
 /**
+ * The Temps release this server runs, answered by `GET /version`.
+ */
+export type ServerVersion = {
+    /**
+     * The full build string: the tag, the commit for a build between
+     * releases, and when it was built, e.g.
+     * `v0.1.0-beta.67-6af2f4949 built 2026-12-08 10:00:00 UTC`.
+     */
+    build: string;
+    /**
+     * Release tag of the running server, e.g. `v0.1.0-beta.67` or
+     * `v0.1.0-nightly.20261207.542df6c78`. A build made between releases
+     * reports the release it was built after; `build` tells them apart.
+     */
+    version: string;
+};
+
+/**
  * Response containing information about how the service is being accessed
  */
 export type ServiceAccessInfo = {
@@ -113483,6 +113501,29 @@ export type CmdKillResponses = {
 };
 
 export type CmdKillResponse = CmdKillResponses[keyof CmdKillResponses];
+
+export type GetServerVersionData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/version';
+};
+
+export type GetServerVersionErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+};
+
+export type GetServerVersionResponses = {
+    /**
+     * The running server's version
+     */
+    200: ServerVersion;
+};
+
+export type GetServerVersionResponse = GetServerVersionResponses[keyof GetServerVersionResponses];
 
 export type GetVisitorSessionsData = {
     body?: never;

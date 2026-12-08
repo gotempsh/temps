@@ -12,7 +12,7 @@ use utoipa::OpenApi;
 
 use crate::services::{PlatformInfoError, PlatformInfoService};
 use crate::types::{
-    NetworkInterface, PlatformFeatures, PlatformInfo, PrivateIpInfo, PublicIpInfo,
+    NetworkInterface, PlatformFeatures, PlatformInfo, PrivateIpInfo, PublicIpInfo, ServerVersion,
     ServiceAccessInfo,
 };
 
@@ -67,6 +67,7 @@ pub trait InfraAppState: Send + Sync + 'static {
 #[openapi(
     paths(
         get_platform_info,
+        get_server_version,
         get_platform_features,
         get_public_ip,
         get_private_ip,
@@ -76,6 +77,7 @@ pub trait InfraAppState: Send + Sync + 'static {
         schemas(
             PlatformFeatures,
             PlatformInfo,
+            ServerVersion,
             ServiceAccessInfo,
             PublicIpInfo,
             PrivateIpInfo,
@@ -131,6 +133,37 @@ where
         .map_err(Problem::from)?;
 
     Ok(Json(platform_info))
+}
+
+/// Get the version of the running Temps server
+///
+/// Readable by any authenticated caller, whatever its permissions, like
+/// `/.well-known/temps.json`: a tool that only needs to know which release it
+/// talks to must not need a permission that reads instance settings. It is
+/// answered from the binary, so it works in every serve profile, with or
+/// without a Docker daemon, and whether or not a newer release exists.
+#[utoipa::path(
+    get,
+    path = "/version",
+    responses(
+        (status = 200, description = "The running server's version", body = ServerVersion),
+        (status = 401, description = "Unauthorized"),
+    ),
+    tag = "Platform",
+    security(("bearer_auth" = []))
+)]
+pub async fn get_server_version<T>(
+    RequireAuth(auth): RequireAuth,
+    State(app_state): State<Arc<T>>,
+) -> Result<Json<ServerVersion>, Problem>
+where
+    T: InfraAppState,
+{
+    // Authentication only (the extractor answers 401 without it); no
+    // permission is checked on purpose, see the doc comment above.
+    debug!(user_id = ?auth.user_id_opt(), "Reporting the server version");
+
+    Ok(Json(app_state.platform_info_service().version().clone()))
 }
 
 /// Report which capabilities this server process actually provides.
@@ -297,6 +330,7 @@ where
 {
     Router::new()
         .route("/.well-known/temps.json", get(get_platform_info::<T>))
+        .route("/version", get(get_server_version::<T>))
         .route("/platform/features", get(get_platform_features::<T>))
         .route("/platform/public-ip", get(get_public_ip::<T>))
         .route("/platform/private-ip", get(get_private_ip::<T>))
@@ -443,6 +477,76 @@ mod tests {
         );
         assert_eq!(platform_info(Some(key)).await, StatusCode::CONFLICT);
         assert_eq!(platform_info(admin()).await, StatusCode::CONFLICT);
+    }
+
+    /// `GET /version` as `auth`, against a server without Docker built as
+    /// `build`.
+    async fn server_version(
+        auth: Option<AuthContext>,
+        build: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let service =
+            PlatformInfoService::without_docker().with_version(ServerVersion::from_build(build));
+        let app = configure_platform_routes::<TestState>().with_state(Arc::new(TestState(service)));
+        let mut request = Request::builder()
+            .uri("/version")
+            .body(Body::empty())
+            .expect("request");
+        if let Some(auth) = auth {
+            request.extensions_mut().insert(auth);
+        }
+        let response = app.oneshot(request).await.expect("response");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    const RELEASE_BUILD: &str = "v0.1.0-beta.67 (6af2f4949) built 2026-12-08 10:00:00 UTC";
+
+    #[tokio::test]
+    async fn version_refuses_anonymous_callers() {
+        let (status, _) = server_version(None, RELEASE_BUILD).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// Any signed-in caller reads the version, including a key holding no
+    /// platform or settings permission, and without a Docker daemon.
+    #[tokio::test]
+    async fn version_is_readable_by_any_signed_in_caller_without_docker() {
+        let key = AuthContext::new_api_key(
+            user(),
+            None,
+            Some(vec![Permission::ProjectsRead]),
+            "projects-only".into(),
+            8,
+        );
+        for auth in [key, AuthContext::new_session(user(), Role::User)] {
+            let (status, body) = server_version(Some(auth), RELEASE_BUILD).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                body,
+                serde_json::json!({
+                    "version": "v0.1.0-beta.67",
+                    "build": RELEASE_BUILD,
+                })
+            );
+        }
+    }
+
+    /// A build made between releases reports the release it was built
+    /// after, and its full build string says which commit it is.
+    #[tokio::test]
+    async fn version_of_a_build_between_releases_names_the_release_before_it() {
+        let build = "v0.1.0-nightly.20261207.542df6c78-1a2b3c4d5 built 2026-12-08 10:00:00 UTC";
+        let (status, body) = server_version(admin(), build).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["version"], "v0.1.0-nightly.20261207.542df6c78");
+        assert_eq!(body["build"], build);
     }
 
     #[tokio::test]

@@ -10,6 +10,7 @@ use tracing::{debug, error, info};
 
 use crate::types::{
     NetworkInterface, PlatformFeatures, PlatformInfo, PrivateIpInfo, PublicIpInfo, ServerMode,
+    ServerVersion,
 };
 
 // ---------------------------------------------------------------------------
@@ -80,6 +81,7 @@ pub struct PlatformInfoService {
     network_cache: Arc<RwLock<Option<CachedNetworkInfo>>>,
     cache_duration: Duration,
     features: PlatformFeatures,
+    version: ServerVersion,
 }
 
 impl PlatformInfoService {
@@ -104,6 +106,9 @@ impl PlatformInfoService {
             network_cache: Arc::new(RwLock::new(None)),
             cache_duration: Duration::from_secs(600), // Cache for 10 minutes
             features: crate::types::PlatformFeatures::full(docker_present),
+            // This crate's package version until the serve bootstrap, which
+            // knows the release it was built as, sets it.
+            version: ServerVersion::from_build(env!("CARGO_PKG_VERSION")),
         }
     }
 
@@ -129,6 +134,21 @@ impl PlatformInfoService {
     pub fn with_features(mut self, features: PlatformFeatures) -> Self {
         self.features = features;
         self
+    }
+
+    /// Report `version` as the running server's version.
+    ///
+    /// Called once at startup by the serve bootstrap with the build string of
+    /// the `temps` binary, which only that crate's build script knows.
+    pub fn with_version(mut self, version: ServerVersion) -> Self {
+        self.version = version;
+        self
+    }
+
+    /// The running server's version, as served by `GET /version`. Answered
+    /// from the binary, so it needs no Docker daemon or database.
+    pub fn version(&self) -> &ServerVersion {
+        &self.version
     }
 
     /// Capabilities of this process, as served by `GET /platform/features`.
