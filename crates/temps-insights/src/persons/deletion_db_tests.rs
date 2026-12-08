@@ -1826,3 +1826,94 @@ async fn a_device_re_linked_after_the_request_is_skipped_not_erased() {
         "Bob's AI usage keeps his tag"
     );
 }
+
+/// A subscription id is the provider's, unique only within its integration:
+/// two integrations of one project can both have a subscription "42" for
+/// different customers.
+#[tokio::test]
+async fn another_integrations_subscription_with_the_same_id_is_kept() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let (p, env) = create_project(&db, "deletion-shared-subscription-id").await;
+    create_visitor(
+        &db,
+        p,
+        env,
+        "laptop",
+        Some("u-1"),
+        Some(serde_json::json!({"customer_ref": "cus_ada"})),
+        3,
+    )
+    .await;
+    for (provider, customer) in [("stripe", "cus_ada"), ("lemonsqueezy", "cus_other")] {
+        let integration = scalar(
+            &db,
+            "INSERT INTO revenue_integrations (project_id, provider, webhook_path_token, \
+                                               webhook_signing_secret_encrypted, status, created_at, updated_at) \
+             VALUES ($1, $2, 'tok-' || $2, 'enc', 'active', now(), now()) RETURNING id::bigint AS n",
+            vec![p.into(), provider.into()],
+        )
+        .await as i32;
+        // One event names the customer; a later one only the subscription.
+        for (event, named) in [("created", Some(customer)), ("renewed", None)] {
+            exec(
+                &db,
+                "INSERT INTO revenue_events (project_id, integration_id, provider, provider_event_id, event_type, \
+                                             customer_ref, subscription_ref, amount_minor, currency, occurred_at, \
+                                             payload, created_at) \
+                 VALUES ($1, $2, $3, $4, 'payment_succeeded', $5, '42', 1500, 'EUR', now(), \
+                         '{\"name\": \"x\"}'::jsonb, now())",
+                vec![
+                    p.into(),
+                    integration.into(),
+                    provider.into(),
+                    event.into(),
+                    named.map(str::to_string).into(),
+                ],
+            )
+            .await;
+        }
+        exec(
+            &db,
+            "INSERT INTO revenue_subscriptions_state (project_id, integration_id, provider, \
+                                                      provider_subscription_id, customer_ref, status, mrr_minor, \
+                                                      currency) \
+             VALUES ($1, $2, $3, '42', $4, 'active', 2500, 'eur')",
+            vec![p.into(), integration.into(), provider.into(), customer.into()],
+        )
+        .await;
+    }
+
+    let deletions = PersonDeletionService::new(db.clone(), None);
+    let queued = deletions
+        .request(p, &PersonKey::User("u-1".into()), None)
+        .await
+        .expect("request");
+    assert!(deletions.run_once().await.expect("run"));
+    let done = deletions.get(p, queued.id).await.expect("status");
+    assert_eq!(done.status, PersonDeletionStatus::Completed, "{done:?}");
+    assert_eq!(done.revenue_events_anonymized, 2, "{done:?}");
+    assert_eq!(
+        text(
+            &db,
+            "SELECT string_agg(provider, ',') AS t FROM revenue_subscriptions_state WHERE project_id = $1",
+            vec![p.into()]
+        )
+        .await,
+        "lemonsqueezy"
+    );
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT COUNT(*)::bigint AS n FROM revenue_events \
+             WHERE project_id = $1 AND provider = 'lemonsqueezy' AND subscription_ref = '42' \
+               AND payload <> '{}'::jsonb",
+            vec![p.into()]
+        )
+        .await,
+        2,
+        "the other customer's payments are untouched"
+    );
+}

@@ -845,15 +845,20 @@ async fn delete_person_rows<C: ConnectionTrait>(
         // placeholder would go on counting in live totals and be duplicated
         // by the provider's next event for that subscription, which instead
         // starts a fresh row.
+        //
+        // A subscription id is unique only within its integration (another
+        // provider can use the same one for someone else), so it is always
+        // matched together with the integration.
         let mut b = Binds::default();
         let p = b.push(project_id);
         let refs = b.push(traits.customer_refs.clone());
         let sql = format!(
             "DELETE FROM revenue_subscriptions_state \
              WHERE project_id = {p} AND (customer_ref = ANY({refs}::text[]) \
-               OR provider_subscription_id IN (SELECT subscription_ref FROM revenue_events \
-                                               WHERE project_id = {p} AND customer_ref = ANY({refs}::text[]) \
-                                                 AND subscription_ref IS NOT NULL))"
+               OR (integration_id, provider_subscription_id) IN \
+                    (SELECT integration_id, subscription_ref FROM revenue_events \
+                     WHERE project_id = {p} AND customer_ref = ANY({refs}::text[]) \
+                       AND subscription_ref IS NOT NULL))"
         );
         run(txn, "delete the person's subscription state", sql, b).await?;
         let mut b = Binds::default();
@@ -871,9 +876,10 @@ async fn delete_person_rows<C: ConnectionTrait>(
             "UPDATE revenue_events SET customer_ref = NULL, subscription_ref = NULL, trace_id = NULL, \
                  payload = '{{}}'::jsonb \
              WHERE project_id = {p} AND (customer_ref = ANY({refs}::text[]) \
-               OR subscription_ref IN (SELECT subscription_ref FROM revenue_events \
-                                       WHERE project_id = {p} AND customer_ref = ANY({refs}::text[]) \
-                                         AND subscription_ref IS NOT NULL))"
+               OR (integration_id, subscription_ref) IN \
+                    (SELECT integration_id, subscription_ref FROM revenue_events \
+                     WHERE project_id = {p} AND customer_ref = ANY({refs}::text[]) \
+                       AND subscription_ref IS NOT NULL))"
         );
         progress.revenue_events_anonymized =
             run(txn, "anonymise the person's revenue", sql, b).await? as i64;
