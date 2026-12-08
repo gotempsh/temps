@@ -74594,6 +74594,13 @@
             "description": "Name of the hosting node; `\"control-plane\"` for control-plane\nsandboxes.",
             "type": "string"
           },
+          "owner_name": {
+            "description": "The name of that user, on a workspace shared with the caller through\nits project (`access.shared`), so a client can say whose it is\n(temps-native). Absent on the caller's own sandboxes, when the\ncreator no longer has access to the project, and when their user is\ngone.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "owner_user_id": {
             "description": "The Temps user who created the sandbox (temps-native). A workspace\nshared through its project shows its creator here, not the caller.",
             "format": "int32",
