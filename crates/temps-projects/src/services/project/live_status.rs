@@ -10,7 +10,10 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
-use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, EntityTrait, FromQueryResult, QueryFilter, QueryOrder,
+    QuerySelect,
+};
 use serde::{Deserialize, Serialize};
 use temps_entities::{deployments, environments};
 use utoipa::ToSchema;
@@ -21,6 +24,30 @@ use crate::services::types::ProjectError;
 /// Deployment states in which an environment's current deployment serves
 /// traffic. A paused, stopped or failed deployment does not.
 const LIVE_DEPLOYMENT_STATES: &[&str] = &["deployed", "completed"];
+
+/// The columns of an environment a live status reads, rather than the whole
+/// row.
+#[derive(Debug, Clone, FromQueryResult)]
+struct EnvironmentRow {
+    id: i32,
+    project_id: i32,
+    name: String,
+    slug: String,
+    sleeping: bool,
+    current_deployment_id: Option<i32>,
+}
+
+/// The columns of a deployment a live status reads. The row's JSON columns
+/// (context, commit, configuration snapshot) are never loaded.
+#[derive(Debug, Clone, FromQueryResult)]
+struct DeploymentRow {
+    id: i32,
+    project_id: i32,
+    environment_id: i32,
+    state: String,
+    ready_at: Option<DateTime<Utc>>,
+    finished_at: Option<DateTime<Utc>>,
+}
 
 /// Whether one long-lived (non-preview) environment of a project serves a
 /// deployment now, and which one.
@@ -72,10 +99,20 @@ pub(super) async fn environment_live_status<C: ConnectionTrait>(
         return Ok(HashMap::new());
     }
     let environments = environments::Entity::find()
+        .select_only()
+        .columns([
+            environments::Column::Id,
+            environments::Column::ProjectId,
+            environments::Column::Name,
+            environments::Column::Slug,
+            environments::Column::Sleeping,
+            environments::Column::CurrentDeploymentId,
+        ])
         .filter(environments::Column::ProjectId.is_in(project_ids.iter().copied()))
         .filter(environments::Column::DeletedAt.is_null())
         .filter(environments::Column::IsPreview.eq(false))
         .order_by_asc(environments::Column::Id)
+        .into_model::<EnvironmentRow>()
         .all(db)
         .await
         .map_err(|error| ProjectError::DatabaseError {
@@ -91,7 +128,17 @@ pub(super) async fn environment_live_status<C: ConnectionTrait>(
         Vec::new()
     } else {
         deployments::Entity::find()
+            .select_only()
+            .columns([
+                deployments::Column::Id,
+                deployments::Column::ProjectId,
+                deployments::Column::EnvironmentId,
+                deployments::Column::State,
+                deployments::Column::ReadyAt,
+                deployments::Column::FinishedAt,
+            ])
             .filter(deployments::Column::Id.is_in(current))
+            .into_model::<DeploymentRow>()
             .all(db)
             .await
             .map_err(|error| ProjectError::DatabaseError {
@@ -106,10 +153,10 @@ pub(super) async fn environment_live_status<C: ConnectionTrait>(
 /// Pair each environment with its current deployment. `environments` must be
 /// ordered by ID, so the oldest of a project comes first.
 fn summarise(
-    environments: Vec<environments::Model>,
-    deployments: Vec<deployments::Model>,
+    environments: Vec<EnvironmentRow>,
+    deployments: Vec<DeploymentRow>,
 ) -> HashMap<i32, Vec<EnvironmentLiveStatus>> {
-    let deployments: HashMap<i32, deployments::Model> = deployments
+    let deployments: HashMap<i32, DeploymentRow> = deployments
         .into_iter()
         .map(|deployment| (deployment.id, deployment))
         .collect();
@@ -225,6 +272,39 @@ mod tests {
         }
     }
 
+    fn env_row(environment: &environments::Model) -> EnvironmentRow {
+        EnvironmentRow {
+            id: environment.id,
+            project_id: environment.project_id,
+            name: environment.name.clone(),
+            slug: environment.slug.clone(),
+            sleeping: environment.sleeping,
+            current_deployment_id: environment.current_deployment_id,
+        }
+    }
+
+    fn deployment_row(deployment: &deployments::Model) -> DeploymentRow {
+        DeploymentRow {
+            id: deployment.id,
+            project_id: deployment.project_id,
+            environment_id: deployment.environment_id,
+            state: deployment.state.clone(),
+            ready_at: deployment.ready_at,
+            finished_at: deployment.finished_at,
+        }
+    }
+
+    /// `summarise` over entity fixtures.
+    fn summarise_models(
+        environments: Vec<environments::Model>,
+        deployments: Vec<deployments::Model>,
+    ) -> HashMap<i32, Vec<EnvironmentLiveStatus>> {
+        summarise(
+            environments.iter().map(env_row).collect(),
+            deployments.iter().map(deployment_row).collect(),
+        )
+    }
+
     fn at(rfc3339: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(rfc3339)
             .expect("a valid timestamp")
@@ -239,7 +319,7 @@ mod tests {
         live.ready_at = Some(at("2026-12-08T09:00:00Z"));
         live.finished_at = Some(at("2026-12-08T09:01:00Z"));
 
-        let status = summarise(vec![production], vec![live]);
+        let status = summarise_models(vec![production], vec![live]);
 
         assert_eq!(
             status[&10],
@@ -264,7 +344,7 @@ mod tests {
         let mut live = deployment(100, &production, "deployed");
         live.finished_at = Some(at("2026-12-08T09:01:00Z"));
 
-        let status = summarise(vec![production], vec![live]);
+        let status = summarise_models(vec![production], vec![live]);
 
         assert!(status[&10][0].online);
         assert_eq!(status[&10][0].live_since, Some(at("2026-12-08T09:01:00Z")));
@@ -277,7 +357,7 @@ mod tests {
             production.current_deployment_id = Some(100);
             let current = deployment(100, &production, state);
 
-            let status = summarise(vec![production], vec![current]);
+            let status = summarise_models(vec![production], vec![current]);
 
             assert!(!status[&10][0].online, "{state} is not online");
             assert_eq!(status[&10][0].deployment_state.as_deref(), Some(state));
@@ -286,7 +366,7 @@ mod tests {
 
     #[test]
     fn an_environment_that_never_deployed_is_listed_offline() {
-        let status = summarise(vec![environment(1, 10, "production")], Vec::new());
+        let status = summarise_models(vec![environment(1, 10, "production")], Vec::new());
 
         let production = &status[&10][0];
         assert!(!production.online);
@@ -302,7 +382,7 @@ mod tests {
         production.sleeping = true;
         let live = deployment(100, &production, "completed");
 
-        let status = summarise(vec![production], vec![live]);
+        let status = summarise_models(vec![production], vec![live]);
 
         assert!(status[&10][0].online);
         assert!(status[&10][0].sleeping);
@@ -313,7 +393,7 @@ mod tests {
         let staging = environment(1, 10, "staging");
         let production = environment(2, 10, "Production");
 
-        let status = summarise(vec![staging, production], Vec::new());
+        let status = summarise_models(vec![staging, production], Vec::new());
 
         let names: Vec<_> = status[&10]
             .iter()
@@ -327,7 +407,7 @@ mod tests {
         let main = environment(3, 10, "main");
         let qa = environment(7, 10, "qa");
 
-        let status = summarise(vec![main, qa], Vec::new());
+        let status = summarise_models(vec![main, qa], Vec::new());
 
         assert_eq!(status[&10][0].environment_id, 3);
         assert!(status[&10][0].production);
@@ -341,7 +421,7 @@ mod tests {
         let second = environment(2, 20, "production");
         let live = deployment(100, &first, "completed");
 
-        let status = summarise(vec![first, second], vec![live]);
+        let status = summarise_models(vec![first, second], vec![live]);
 
         assert_eq!(status.len(), 2);
         assert!(status[&10][0].online);
@@ -356,7 +436,7 @@ mod tests {
         let staging = environment(2, 10, "staging");
         let foreign = deployment(100, &staging, "completed");
 
-        let status = summarise(vec![production, staging], vec![foreign]);
+        let status = summarise_models(vec![production, staging], vec![foreign]);
 
         assert!(!status[&10][0].online);
         assert_eq!(status[&10][0].deployment_id, None);
@@ -389,6 +469,16 @@ mod tests {
         assert!(status[&10][0].online);
         let log = db.into_transaction_log();
         assert_eq!(log.len(), 2, "one query per page, not per project: {log:?}");
+        // Only the columns a status needs: no JSON columns, no full rows.
+        let sql = format!("{log:?}");
+        for unread in [
+            "context_vars",
+            "commit_json",
+            "deployment_config",
+            "upstreams",
+        ] {
+            assert!(!sql.contains(unread), "{unread} is not read: {sql}");
+        }
     }
 
     #[tokio::test]

@@ -9725,3 +9725,105 @@ fn only_the_project_list_carries_environment_status() {
     let never_deployed = serde_json::to_value(never_deployed).unwrap();
     assert_eq!(never_deployed["environment_status"], serde_json::json!([]));
 }
+
+/// Against PostgreSQL: the list's live status reads each long-lived
+/// environment's current deployment, leaves preview and deleted environments
+/// out, and keeps projects apart.
+#[tokio::test]
+async fn environment_live_status_reads_current_deployments_from_the_database() {
+    use temps_entities::upstream_config::UpstreamList;
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let online = insert_reinstall_test_project(db.as_ref(), "live-status-online", None).await;
+    let offline = insert_reinstall_test_project(db.as_ref(), "live-status-offline", None).await;
+    let environment = |project_id: i32, name: &str, is_preview: bool| environments::ActiveModel {
+        project_id: Set(project_id),
+        name: Set(name.to_string()),
+        slug: Set(format!("{name}-{project_id}")),
+        subdomain: Set(format!("{name}-{project_id}")),
+        host: Set(format!("{name}-{project_id}.example.com")),
+        upstreams: Set(UpstreamList::default()),
+        is_preview: Set(is_preview),
+        ..Default::default()
+    };
+    let staging = environment(online.id, "staging", false)
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+    let production = environment(online.id, "production", false)
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+    environment(online.id, "preview", true)
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+    let mut deleted = environment(online.id, "removed", false);
+    deleted.deleted_at = Set(Some(chrono::Utc::now()));
+    deleted.insert(db.as_ref()).await.unwrap();
+    let paused_production = environment(offline.id, "production", false)
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+
+    let ready_at = chrono::DateTime::parse_from_rfc3339("2026-12-08T09:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let deployment = |project_id: i32, environment_id: i32, state: &str| {
+        temps_entities::deployments::ActiveModel {
+            project_id: Set(project_id),
+            environment_id: Set(environment_id),
+            slug: Set(format!("live-status-{environment_id}")),
+            state: Set(state.to_string()),
+            metadata: Set(Some(Default::default())),
+            ready_at: Set(Some(ready_at)),
+            ..Default::default()
+        }
+    };
+    let live = deployment(online.id, production.id, "completed")
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+    let paused = deployment(offline.id, paused_production.id, "paused")
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+    for (environment_id, deployment_id) in
+        [(production.id, live.id), (paused_production.id, paused.id)]
+    {
+        environments::ActiveModel {
+            id: Set(environment_id),
+            current_deployment_id: Set(Some(deployment_id)),
+            ..Default::default()
+        }
+        .update(db.as_ref())
+        .await
+        .unwrap();
+    }
+
+    let status = service
+        .environment_live_status(&[online.id, offline.id])
+        .await
+        .unwrap();
+
+    let online_status = &status[&online.id];
+    let listed: Vec<_> = online_status
+        .iter()
+        .map(|status| (status.environment_id, status.production, status.online))
+        .collect();
+    assert_eq!(
+        listed,
+        vec![(production.id, true, true), (staging.id, false, false)],
+        "preview and deleted environments are left out"
+    );
+    assert_eq!(online_status[0].deployment_id, Some(live.id));
+    assert_eq!(online_status[0].live_since, Some(ready_at));
+    let offline_status = &status[&offline.id];
+    assert_eq!(offline_status.len(), 1);
+    assert!(!offline_status[0].online);
+    assert_eq!(
+        offline_status[0].deployment_state.as_deref(),
+        Some("paused")
+    );
+}
