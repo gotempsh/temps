@@ -12270,7 +12270,67 @@ async fn test_error_group_short_ids_backfill_in_first_seen_order_and_keep_counti
     // A group created before the backfill runs takes the counter's number;
     // the backfill continues after it instead of reusing it.
     db.execute_unprepared(&group(blog, "between", 0)).await?;
+
+    // Batches read unnumbered groups through a partial index in the order
+    // they number them, instead of scanning and sorting every remaining
+    // group of the project per batch.
+    temps_migrations::index_unnumbered_error_groups(&db).await;
+    let txn = db.begin().await?;
+    txn.execute_unprepared("SET LOCAL enable_seqscan = off")
+        .await?;
+    let plan = txn
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            format!(
+                "EXPLAIN SELECT id, first_seen FROM error_groups \
+                 WHERE project_id = {shop} AND short_id_number IS NULL \
+                 ORDER BY first_seen, id LIMIT 2000"
+            ),
+        ))
+        .await?
+        .into_iter()
+        .map(|row| row.try_get_by_index::<String>(0))
+        .collect::<Result<Vec<_>, _>>()?
+        .join("\n");
+    txn.rollback().await?;
+    assert!(
+        plan.contains(temps_migrations::UNNUMBERED_GROUPS_INDEX) && !plan.contains("Sort"),
+        "a batch reads its groups in order through the index:\n{plan}"
+    );
+
+    // Another server mid-batch holds the upgrade's lock: this one leaves the
+    // work to it instead of waiting or failing.
+    let holder = db.begin().await?;
+    holder
+        .execute_unprepared(
+            "SELECT pg_advisory_xact_lock(hashtext('temps:error-group-short-id-backfill'))",
+        )
+        .await?;
+    assert_eq!(
+        temps_migrations::short_id_batch(&db).await?,
+        temps_migrations::Batch::Busy
+    );
+    holder.rollback().await?;
+
     temps_migrations::backfill_error_group_short_ids(&db).await?;
+    // A server that saw the marker before this one dropped it finds the
+    // work done instead of failing on the missing table.
+    assert_eq!(
+        temps_migrations::short_id_batch(&db).await?,
+        temps_migrations::Batch::Finished
+    );
+    let index_left: bool = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            format!(
+                "SELECT to_regclass('{}') IS NOT NULL AS present",
+                temps_migrations::UNNUMBERED_GROUPS_INDEX
+            ),
+        ))
+        .await?
+        .expect("index lookup")
+        .try_get("", "present")?;
+    assert!(!index_left, "a finished backfill drops its index");
     let marker_left: bool = db
         .query_one(sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Postgres,
@@ -12433,9 +12493,30 @@ async fn test_error_release_order_backfill_takes_the_deployment_time_of_a_deploy
         .expect("release exists")
         .try_get("", "untouched")?;
     assert!(untouched, "the migration rewrites no existing release");
+
+    // Another server mid-batch holds the upgrade's lock: this one leaves the
+    // work to it instead of waiting or failing.
+    let holder = db.begin().await?;
+    holder
+        .execute_unprepared(
+            "SELECT pg_advisory_xact_lock(hashtext('temps:error-release-order-backfill'))",
+        )
+        .await?;
+    assert_eq!(
+        temps_migrations::release_order_batch(&db).await?,
+        temps_migrations::Batch::Busy
+    );
+    holder.rollback().await?;
+
     temps_migrations::backfill_error_release_order(&db).await?;
     // Run again, as on the next boot: the finished backfill left no marker.
     temps_migrations::backfill_error_release_order(&db).await?;
+    // A server that saw the cursor table before this one dropped it finds
+    // the work done instead of failing on the missing table.
+    assert_eq!(
+        temps_migrations::release_order_batch(&db).await?,
+        temps_migrations::Batch::Finished
+    );
     let row = db
         .query_one(sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Postgres,

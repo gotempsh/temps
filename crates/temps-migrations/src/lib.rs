@@ -18,6 +18,8 @@ pub use sea_orm_migration::prelude::*;
 mod error_tracking_backfill;
 pub use error_tracking_backfill::{
     backfill_error_group_short_ids, backfill_error_release_order, backfill_error_tracking,
+    index_unnumbered_error_groups, release_order_batch, short_id_batch, Batch,
+    UNNUMBERED_GROUPS_INDEX,
 };
 mod general_vault_backfill;
 pub use general_vault_backfill::backfill_legacy_vault_links;

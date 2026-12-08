@@ -19,7 +19,9 @@
 //!   project's counter row first, the same row the trigger takes, so a group
 //!   created meanwhile and a backfilled one never share a number. The
 //!   one-row `error_group_short_id_backfill` table marks the work as pending
-//!   and is dropped when it is done, so a later boot checks one row.
+//!   and is dropped when it is done, so a later boot checks one row. The
+//!   backfill reads unnumbered groups through a temporary partial index it
+//!   builds concurrently and drops when it is done.
 //! - `error_groups.resolved_in_release`: the release (a commit SHA, for a
 //!   git deployment) a commit message ("Fixes SLUG-12") resolved the group
 //!   in. Only an event from that release or a newer one reopens it.
@@ -81,6 +83,7 @@ impl MigrationTrait for Migration {
                 "DROP TRIGGER IF EXISTS error_group_assign_short_id ON error_groups;
                  DROP FUNCTION IF EXISTS error_group_assign_short_id();
                  DROP INDEX IF EXISTS idx_error_groups_project_short_id;
+                 DROP INDEX IF EXISTS idx_error_groups_unnumbered;
                  DROP TABLE IF EXISTS error_group_short_id_counters;
                  DROP TABLE IF EXISTS error_group_short_id_backfill;
                  ALTER TABLE error_groups DROP COLUMN IF EXISTS short_id_number;

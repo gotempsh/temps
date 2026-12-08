@@ -11,16 +11,45 @@
 //! `m20261209_000003_error_release_order`) and dropped once the work is
 //! done, so every later boot checks one catalog entry and returns. An
 //! interrupted run resumes where its last committed batch stopped.
+//!
+//! Several servers may boot against one database at once. Every batch takes
+//! a transaction-scoped advisory lock for its upgrade before it reads the
+//! marker, and the marker is dropped only in a batch holding that lock, so
+//! no batch reads a marker another server is dropping. A server that finds
+//! the lock taken leaves the rest of the upgrade to the server holding it
+//! rather than waiting on it.
 
 use sea_orm::{
     ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction, DbErr, Statement,
     TransactionTrait,
 };
+use tracing::warn;
 
 /// Groups numbered per committed batch.
 const SHORT_ID_BATCH: i64 = 2_000;
 /// Releases rewritten per committed batch.
 const RELEASE_BATCH: i32 = 1_000;
+
+/// Advisory lock keys, one per upgrade (`hashtext` of a fixed name, so two
+/// binaries agree on them).
+const SHORT_ID_LOCK: &str = "temps:error-group-short-id-backfill";
+const RELEASE_ORDER_LOCK: &str = "temps:error-release-order-backfill";
+
+/// The temporary index the short ID backfill reads unnumbered groups through,
+/// in the order it numbers them.
+pub const UNNUMBERED_GROUPS_INDEX: &str = "idx_error_groups_unnumbered";
+
+/// What one committed batch found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum Batch {
+    /// It did some of the work; run another.
+    Progressed,
+    /// Nothing was left; the marker is gone.
+    Finished,
+    /// Another server holds this upgrade's lock and carries on with it.
+    Busy,
+}
 
 /// Finish every pending error-tracking backfill.
 pub async fn backfill_error_tracking(db: &DatabaseConnection) -> Result<(), DbErr> {
@@ -40,11 +69,41 @@ async fn table_exists(db: &DatabaseConnection, table: &str) -> Result<bool, DbEr
     row.try_get("", "present")
 }
 
-async fn begin_batch(db: &DatabaseConnection) -> Result<DatabaseTransaction, DbErr> {
+/// Begin a batch holding `lock`, or `None` when another server holds it.
+async fn begin_batch(
+    db: &DatabaseConnection,
+    lock: &str,
+) -> Result<Option<DatabaseTransaction>, DbErr> {
     let tx = db.begin().await?;
     tx.execute_unprepared("SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='60s'")
         .await?;
-    Ok(tx)
+    let locked: bool = tx
+        .query_one(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT pg_try_advisory_xact_lock(hashtext($1)) AS locked",
+            [lock.into()],
+        ))
+        .await?
+        .ok_or_else(|| DbErr::Custom(format!("Taking the advisory lock {lock} returned no row")))?
+        .try_get("", "locked")?;
+    if !locked {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    Ok(Some(tx))
+}
+
+/// Whether `table` exists, read inside a batch holding its upgrade's lock.
+async fn marker_present(tx: &DatabaseTransaction, table: &str) -> Result<bool, DbErr> {
+    let row = tx
+        .query_one(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT to_regclass(quote_ident(current_schema()) || '.' || $1) IS NOT NULL AS present",
+            [table.into()],
+        ))
+        .await?
+        .ok_or_else(|| DbErr::Custom(format!("Cannot check whether table {table} exists")))?;
+    row.try_get("", "present")
 }
 
 /// Number the error groups that have no short ID yet, per project, in
@@ -53,26 +112,70 @@ pub async fn backfill_error_group_short_ids(db: &DatabaseConnection) -> Result<(
     if !table_exists(db, "error_group_short_id_backfill").await? {
         return Ok(());
     }
-    loop {
-        let next = db
-            .query_one(Statement::from_string(
-                DatabaseBackend::Postgres,
-                "SELECT project_id FROM error_groups WHERE short_id_number IS NULL LIMIT 1",
-            ))
-            .await?;
-        let Some(next) = next else { break };
-        let project_id: i32 = next.try_get("", "project_id")?;
-        while short_id_batch(db, project_id).await? > 0 {}
+    index_unnumbered_error_groups(db).await;
+    let mut last = short_id_batch(db).await?;
+    while last == Batch::Progressed {
+        last = short_id_batch(db).await?;
     }
-    db.execute_unprepared("DROP TABLE IF EXISTS error_group_short_id_backfill")
-        .await?;
+    if last == Batch::Finished {
+        // Empty by now, and dropped without blocking writes. Best effort: a
+        // leftover partial index over no rows costs nothing.
+        let statement = format!("DROP INDEX CONCURRENTLY IF EXISTS {UNNUMBERED_GROUPS_INDEX}");
+        if let Err(error) = db.execute_unprepared(&statement).await {
+            warn!(
+                index = UNNUMBERED_GROUPS_INDEX,
+                %error,
+                "Could not drop the index used to number existing error groups"
+            );
+        }
+    }
     Ok(())
 }
 
-/// Number up to [`SHORT_ID_BATCH`] of a project's unnumbered groups in one
-/// committed transaction. Returns how many it numbered.
-pub(crate) async fn short_id_batch(db: &DatabaseConnection, project_id: i32) -> Result<u64, DbErr> {
-    let tx = begin_batch(db).await?;
+/// Build [`UNNUMBERED_GROUPS_INDEX`] without blocking writes, so each batch
+/// reads its next groups in order instead of scanning and sorting every
+/// remaining group of the project. Best effort: without it the backfill is
+/// slower, not wrong, so a failed build (another server building it at the
+/// same moment, a lock timeout) is logged and the backfill goes on.
+#[doc(hidden)]
+pub async fn index_unnumbered_error_groups(db: &DatabaseConnection) {
+    let statement = format!(
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS {UNNUMBERED_GROUPS_INDEX} \
+         ON error_groups (project_id, first_seen, id) WHERE short_id_number IS NULL"
+    );
+    if let Err(error) = db.execute_unprepared(&statement).await {
+        warn!(
+            index = UNNUMBERED_GROUPS_INDEX,
+            %error,
+            "Could not build the index for numbering existing error groups; numbering them without it"
+        );
+    }
+}
+
+/// Number up to [`SHORT_ID_BATCH`] unnumbered groups of one project in one
+/// committed transaction. When none is left it drops the marker.
+#[doc(hidden)]
+pub async fn short_id_batch(db: &DatabaseConnection) -> Result<Batch, DbErr> {
+    let Some(tx) = begin_batch(db, SHORT_ID_LOCK).await? else {
+        return Ok(Batch::Busy);
+    };
+    if !marker_present(&tx, "error_group_short_id_backfill").await? {
+        tx.commit().await?;
+        return Ok(Batch::Finished);
+    }
+    let next = tx
+        .query_one(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT project_id FROM error_groups WHERE short_id_number IS NULL LIMIT 1",
+        ))
+        .await?;
+    let Some(next) = next else {
+        tx.execute_unprepared("DROP TABLE error_group_short_id_backfill")
+            .await?;
+        tx.commit().await?;
+        return Ok(Batch::Finished);
+    };
+    let project_id: i32 = next.try_get("", "project_id")?;
     // Lock the project's counter row, the row the insert trigger increments,
     // so a group created during this batch waits for it and then takes the
     // next number after the ones handed out here. Every number comes from
@@ -106,24 +209,22 @@ pub(crate) async fn short_id_batch(db: &DatabaseConnection, project_id: i32) -> 
         ))
         .await?
         .rows_affected();
-    if numbered > 0 {
-        let last = i64::try_from(numbered)
-            .ok()
-            .and_then(|numbered| i32::try_from(i64::from(base) + numbered).ok())
-            .ok_or_else(|| {
-                DbErr::Custom(format!(
-                    "Short IDs of project {project_id} would pass the largest number after {base}"
-                ))
-            })?;
-        tx.execute(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "UPDATE error_group_short_id_counters SET last_number = $2 WHERE project_id = $1",
-            [project_id.into(), last.into()],
-        ))
-        .await?;
-    }
+    let last = i64::try_from(numbered)
+        .ok()
+        .and_then(|numbered| i32::try_from(i64::from(base) + numbered).ok())
+        .ok_or_else(|| {
+            DbErr::Custom(format!(
+                "Short IDs of project {project_id} would pass the largest number after {base}"
+            ))
+        })?;
+    tx.execute(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "UPDATE error_group_short_id_counters SET last_number = $2 WHERE project_id = $1",
+        [project_id.into(), last.into()],
+    ))
+    .await?;
     tx.commit().await?;
-    Ok(numbered)
+    Ok(Batch::Progressed)
 }
 
 /// Fill the ordering columns of the releases that existed when the
@@ -133,25 +234,32 @@ pub async fn backfill_error_release_order(db: &DatabaseConnection) -> Result<(),
     if !table_exists(db, "error_release_order_backfill").await? {
         return Ok(());
     }
-    while release_order_batch(db).await? {}
-    db.execute_unprepared("DROP TABLE IF EXISTS error_release_order_backfill")
-        .await?;
+    while release_order_batch(db).await? == Batch::Progressed {}
     Ok(())
 }
 
 /// Rewrite up to [`RELEASE_BATCH`] releases past the cursor in one committed
-/// transaction. Returns whether any were left to rewrite.
-pub(crate) async fn release_order_batch(db: &DatabaseConnection) -> Result<bool, DbErr> {
-    let tx = begin_batch(db).await?;
+/// transaction. When none is left it drops the cursor table.
+#[doc(hidden)]
+pub async fn release_order_batch(db: &DatabaseConnection) -> Result<Batch, DbErr> {
+    let Some(tx) = begin_batch(db, RELEASE_ORDER_LOCK).await? else {
+        return Ok(Batch::Busy);
+    };
+    if !marker_present(&tx, "error_release_order_backfill").await? {
+        tx.commit().await?;
+        return Ok(Batch::Finished);
+    }
     let Some(cursor) = tx
         .query_one(Statement::from_string(
             DatabaseBackend::Postgres,
-            "SELECT cursor_id, last_id FROM error_release_order_backfill WHERE singleton FOR UPDATE",
+            "SELECT cursor_id, last_id FROM error_release_order_backfill WHERE singleton",
         ))
         .await?
     else {
+        tx.execute_unprepared("DROP TABLE error_release_order_backfill")
+            .await?;
         tx.commit().await?;
-        return Ok(false);
+        return Ok(Batch::Finished);
     };
     let from: i32 = cursor.try_get("", "cursor_id")?;
     let last: i32 = cursor.try_get("", "last_id")?;
@@ -167,10 +275,10 @@ pub(crate) async fn release_order_batch(db: &DatabaseConnection) -> Result<bool,
         .transpose()?
         .flatten();
     let Some(upto) = upto else {
-        tx.execute_unprepared("DELETE FROM error_release_order_backfill WHERE singleton")
+        tx.execute_unprepared("DROP TABLE error_release_order_backfill")
             .await?;
         tx.commit().await?;
-        return Ok(false);
+        return Ok(Batch::Finished);
     };
     // The deployment time first, while the row is not marked yet: once the
     // trigger below marks it as ordered by its deployment, nothing adopts
@@ -201,5 +309,5 @@ pub(crate) async fn release_order_batch(db: &DatabaseConnection) -> Result<bool,
     ))
     .await?;
     tx.commit().await?;
-    Ok(true)
+    Ok(Batch::Progressed)
 }
