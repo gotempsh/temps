@@ -984,7 +984,8 @@ pub struct UpdateDeploymentConfigRequest {
     /// `STOPSIGNAL`) before they are killed: the previous deployment once a
     /// new one is live, and a deployment a user stops, restarts, pauses or
     /// tears down. Idle sleep and cleanup of a deployment that never went
-    /// live keep 10 seconds. Absent leaves the current value unchanged; the
+    /// live keep 10 seconds; deleting the project removes its containers
+    /// without waiting. Absent leaves the current value unchanged; the
     /// platform default is 10 seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_timeout_seconds: Option<i32>,

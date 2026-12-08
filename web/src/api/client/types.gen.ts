@@ -12474,7 +12474,8 @@ export type DeploymentConfig = {
      * redeploy or rollback) has gone live, and when a user stops, restarts,
      * pauses or tears them down. Idle sleep, the paused-deployment sweep and
      * the cleanup of a deployment that never went live keep the 10-second
-     * default. Raise it for long requests or jobs (uploads, exports, builds,
+     * default; deleting the project removes its containers without waiting.
+     * Raise it for long requests or jobs (uploads, exports, builds,
      * streaming responses, WebSockets).
      * An override is 1 to 3600 seconds. Absent on a project means the
      * platform default of 10 seconds; absent on an environment means it
@@ -43641,7 +43642,8 @@ export type UpdateDeploymentConfigRequest = {
      * `STOPSIGNAL`) before they are killed: the previous deployment once a
      * new one is live, and a deployment a user stops, restarts, pauses or
      * tears down. Idle sleep and cleanup of a deployment that never went
-     * live keep 10 seconds. Absent leaves the current value unchanged; the
+     * live keep 10 seconds; deleting the project removes its containers
+     * without waiting. Absent leaves the current value unchanged; the
      * platform default is 10 seconds.
      */
     stopTimeoutSeconds?: number | null;
@@ -43888,7 +43890,8 @@ export type UpdateEnvironmentSettingsRequest = {
      * the image sets `STOPSIGNAL`) before they are killed: the previous
      * deployment once a new one is live, and a deployment a user stops,
      * restarts, pauses or tears down. Idle sleep and cleanup of a deployment
-     * that never went live keep 10 seconds. Absent leaves the current value
+     * that never went live keep 10 seconds; deleting the project removes its
+     * containers without waiting. Absent leaves the current value
      * unchanged. Send JSON `null` to clear the override (inherit the project
      * value, else 10 seconds).
      */
