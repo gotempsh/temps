@@ -1266,6 +1266,7 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
                      FROM events FINAL \
                      WHERE project_id = ? AND timestamp >= fromUnixTimestamp64Milli(?) \
                        AND timestamp < fromUnixTimestamp64Milli(?) AND visitor_id IS NOT NULL \
+                       AND (? = 0 OR environment_id = ?) \
                        AND event_name = 'flag_exposure' \
                        AND JSONExtractString(props, 'flag_key') = ? \
                      GROUP BY vid \
@@ -1291,6 +1292,8 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
                 .bind(q.scope.project_id)
                 .bind(start_ms)
                 .bind(read_end_ms)
+                .bind(env_flag)
+                .bind(env_value)
                 .bind(key.clone()),
             None => query,
         };
@@ -3212,6 +3215,70 @@ mod tests {
             .query_retention(spec(Some(RetentionSplit::ErrorInFirstSession)))
             .await;
         assert!(matches!(errors, Err(EventsError::Validation(m)) if m.contains("PostgreSQL")));
+    }
+
+    /// Same seed and expectation as
+    /// `a_retention_flag_split_reads_exposures_of_the_report_environment` on
+    /// Timescale.
+    #[tokio::test]
+    async fn ch_retention_split_reads_one_environment() {
+        use crate::services::events_service::tests::{
+            assert_retention_reads_one_environment, RETENTION_ENVIRONMENT_SEED,
+        };
+        use crate::services::queries::{RetentionSpec, RetentionSplit};
+        let Some((backend, client, _container)) = setup_clickhouse().await else {
+            println!("SKIPPED: ClickHouse container unavailable — this test asserted NOTHING");
+            return;
+        };
+        let start = Utc::now() - Duration::days(14);
+        let rows: Vec<SeedRow> = RETENTION_ENVIRONMENT_SEED
+            .iter()
+            .enumerate()
+            .map(|(n, (env, minutes, name, variant))| {
+                let at = start + Duration::days(1) + Duration::minutes(*minutes);
+                let mut row = make_row(
+                    n as i64 + 1,
+                    43,
+                    "s-1",
+                    Some(7),
+                    if *name == "page_view" {
+                        "page_view"
+                    } else {
+                        "custom"
+                    },
+                    name,
+                    at.timestamp_millis(),
+                );
+                row.environment_id = Some(i32::from(*env));
+                if let Some(v) = variant {
+                    row.props =
+                        serde_json::json!({"flag_key": "checkout", "variant": v, "reason": "rule"})
+                            .to_string();
+                }
+                row
+            })
+            .collect();
+        insert_rows(&client, &rows).await;
+        let split = backend
+            .query_retention(RetentionSpec {
+                scope: AnalyticsScope {
+                    environment_id: Some(1),
+                    ..AnalyticsScope::project(43)
+                },
+                start,
+                cohorts: 2,
+                periods: 2,
+                start_event: None,
+                return_event: None,
+                split: Some(RetentionSplit::FlagVariant {
+                    flag_key: "checkout".into(),
+                }),
+                end: Utc::now(),
+                split_visitor_cap: crate::services::queries::MAX_RETENTION_SPLIT_VISITORS,
+            })
+            .await
+            .expect("split retention");
+        assert_retention_reads_one_environment(&split);
     }
 
     /// Same seed and expectations as

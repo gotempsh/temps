@@ -2520,6 +2520,13 @@ fn session_last_access_is_stale(
 /// Shared by both the Timescale (`events_service`) and ClickHouse
 /// (`clickhouse_backend`) `AnalyticsEvents` implementations so the two backends
 /// can't drift back into inconsistent trend semantics.
+/// SQL for the stable id of a session column: the UUID of a
+/// `v2|<uuid>|<timestamp>` cookie, whose timestamp changes when the proxy
+/// reissues it, or the raw value of any other format.
+fn stable_session_key(column: &str) -> String {
+    format!("(CASE WHEN {column} LIKE 'v2|%' THEN split_part({column}, '|', 2) ELSE {column} END)")
+}
+
 pub(crate) fn calculate_trend_percentage(current: i64, previous: i64) -> Option<f64> {
     if previous > 0 {
         Some(((current - previous) as f64 / previous as f64) * 100.0)
@@ -2916,10 +2923,15 @@ impl crate::services::traits::AnalyticsEvents for AnalyticsEventsService {
                 SELECT DISTINCT ON (x.visitor_id) x.visitor_id, x.props ->> 'variant' AS segment
                 FROM events x JOIN cohort c ON c.visitor_id = x.visitor_id
                 WHERE x.project_id = $1 AND x.timestamp >= $2 AND x.timestamp < $5
+                  AND ($4::int IS NULL OR x.environment_id = $4)
                   AND x.event_name = 'flag_exposure' AND x.props ->> 'flag_key' = $9
                 ORDER BY x.visitor_id, x.timestamp"#
                 .to_string(),
-            Some(RetentionSplit::ErrorInFirstSession) => r#"
+            // The session is matched by its stable id: a `v2|<uuid>|<ts>`
+            // cookie is reissued with a new timestamp as the session goes
+            // on, so the raw strings of one session differ.
+            Some(RetentionSplit::ErrorInFirstSession) => format!(
+                r#"
                 SELECT b.visitor_id,
                        CASE WHEN EXISTS (
                            SELECT 1 FROM error_events x
@@ -2933,12 +2945,14 @@ impl crate::services::traits::AnalyticsEvents for AnalyticsEventsService {
                            MAX(e.timestamp) AS last_event
                     FROM cohort c
                     JOIN events e ON e.project_id = $1 AND e.visitor_id = c.visitor_id
-                                 AND e.session_id = c.session_id
+                                 AND {session_key_e} = {session_key_c}
                     WHERE e.timestamp >= c.first_at - INTERVAL '1 day'
                       AND e.timestamp < c.first_at + INTERVAL '1 day'
                     GROUP BY c.visitor_id
-                ) b"#
-                .to_string(),
+                ) b"#,
+                session_key_e = stable_session_key("e.session_id"),
+                session_key_c = stable_session_key("c.session_id"),
+            ),
         };
         // A split reads at most `split_visitor_cap` visitors, in the hash
         // order the ClickHouse backend also uses. The cap is a validated
@@ -7847,6 +7861,27 @@ pub(crate) mod tests {
         );
     }
 
+    /// One visitor of two environments, reported on production (1): its
+    /// first exposure to the `checkout` flag was in staging (2), variant
+    /// `a`, and its production exposure came after, variant `b`.
+    /// `(environment, minutes after the cohort's start + 1 day, event, variant)`.
+    pub(crate) const RETENTION_ENVIRONMENT_SEED: [(u8, i64, &str, Option<&str>); 3] = [
+        (1, 0, "page_view", None),
+        (2, 1, "flag_exposure", Some("a")),
+        (1, 2, "flag_exposure", Some("b")),
+    ];
+
+    /// What both backends return for [`RETENTION_ENVIRONMENT_SEED`] split by
+    /// the flag on production: the production variant, never staging's.
+    pub(crate) fn assert_retention_reads_one_environment(split: &crate::types::RetentionMatrix) {
+        let sizes: Vec<_> = split
+            .sizes
+            .iter()
+            .map(|s| (s.cohort, s.segment.as_deref(), s.visitors))
+            .collect();
+        assert_eq!(sizes, vec![(0, Some("b"), 1)], "{split:?}");
+    }
+
     /// The seed of `assert_retention_expectations` split with a cap of 2
     /// of its 3 cohort visitors: a sample of exactly 2, reported as such.
     pub(crate) fn assert_sampled_retention(sampled: &crate::types::RetentionMatrix) {
@@ -8091,6 +8126,232 @@ pub(crate) mod tests {
             })
             .await;
         assert!(matches!(invalid, Err(EventsError::Validation(m)) if m.contains("cohorts")));
+    }
+
+    /// Seeds a project with a production (returned first) and a staging
+    /// environment, and one visitor.
+    async fn retention_project(
+        db: &sea_orm::DatabaseConnection,
+        slug: &str,
+    ) -> (i32, i32, i32, i32) {
+        use sea_orm::{ActiveModelTrait, Set};
+        use temps_entities::{
+            environments, projects, source_type::SourceType, upstream_config::UpstreamList, visitor,
+        };
+        let now = chrono::Utc::now();
+        let project = projects::ActiveModel {
+            name: Set(slug.to_string()),
+            repo_name: Set("test-repo".to_string()),
+            repo_owner: Set("test-owner".to_string()),
+            directory: Set("/".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            slug: Set(slug.to_string()),
+            source_type: Set(SourceType::Git),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("project");
+        let mut envs = Vec::new();
+        for name in ["production", "staging"] {
+            let env = environments::ActiveModel {
+                name: Set(name.to_string()),
+                slug: Set(format!("{slug}-{name}")),
+                subdomain: Set(format!("{slug}-{name}")),
+                host: Set("site.example".to_string()),
+                upstreams: Set(UpstreamList::default()),
+                project_id: Set(project.id),
+                ..Default::default()
+            }
+            .insert(db)
+            .await
+            .expect("environment");
+            envs.push(env.id);
+        }
+        let visitor = visitor::ActiveModel {
+            visitor_id: Set(format!("{slug}-visitor")),
+            project_id: Set(project.id),
+            first_seen: Set(now - chrono::Duration::days(30)),
+            last_seen: Set(now),
+            is_crawler: Set(false),
+            has_activity: Set(true),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("visitor");
+        (project.id, envs[0], envs[1], visitor.id)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test fixture: one argument per event column the scenarios vary"
+    )]
+    async fn retention_event(
+        db: &sea_orm::DatabaseConnection,
+        project_id: i32,
+        environment_id: i32,
+        visitor_id: i32,
+        session_id: &str,
+        name: &str,
+        variant: Option<&str>,
+        at: chrono::DateTime<chrono::Utc>,
+    ) {
+        use sea_orm::{ActiveModelTrait, Set};
+        temps_entities::events::ActiveModel {
+            project_id: Set(project_id),
+            environment_id: Set(Some(environment_id)),
+            session_id: Set(Some(session_id.to_string())),
+            visitor_id: Set(Some(visitor_id)),
+            event_type: Set(if name == "page_view" {
+                "page_view"
+            } else {
+                "custom"
+            }
+            .to_string()),
+            event_name: Set(Some(name.to_string())),
+            props: Set(variant.map(
+                |v| serde_json::json!({"flag_key": "checkout", "variant": v, "reason": "rule"}),
+            )),
+            page_path: Set("/".to_string()),
+            hostname: Set("site.example".to_string()),
+            pathname: Set("/".to_string()),
+            href: Set("https://site.example/".to_string()),
+            timestamp: Set(at),
+            is_crawler: Set(false),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("event");
+    }
+
+    fn retention_spec(
+        project_id: i32,
+        environment_id: i32,
+        start: chrono::DateTime<chrono::Utc>,
+        split: crate::services::queries::RetentionSplit,
+    ) -> crate::services::queries::RetentionSpec {
+        use crate::services::queries::{AnalyticsScope, RetentionSpec};
+        RetentionSpec {
+            scope: AnalyticsScope {
+                environment_id: Some(environment_id),
+                ..AnalyticsScope::project(project_id)
+            },
+            start,
+            cohorts: 2,
+            periods: 2,
+            start_event: None,
+            return_event: None,
+            split: Some(split),
+            end: chrono::Utc::now(),
+            split_visitor_cap: crate::services::queries::MAX_RETENTION_SPLIT_VISITORS,
+        }
+    }
+
+    /// Same seed and expectation as
+    /// `ch_retention_split_reads_one_environment` in the ClickHouse backend.
+    #[tokio::test]
+    async fn a_retention_flag_split_reads_exposures_of_the_report_environment() {
+        use crate::services::queries::RetentionSplit;
+        use crate::services::traits::AnalyticsEvents;
+        let Ok(test_db) = temps_test_utils::TestDatabase::with_migrations().await else {
+            println!("Database not available, skipping test");
+            return;
+        };
+        let db = test_db.connection_arc();
+        let (project, production, staging, visitor) =
+            retention_project(db.as_ref(), "retention-environment").await;
+        let start = chrono::Utc::now() - chrono::Duration::days(14);
+        for (env, minutes, name, variant) in RETENTION_ENVIRONMENT_SEED {
+            let at = start + chrono::Duration::days(1) + chrono::Duration::minutes(minutes);
+            let env = if env == 1 { production } else { staging };
+            retention_event(db.as_ref(), project, env, visitor, "s-1", name, variant, at).await;
+        }
+        let split = AnalyticsEventsService::new(db.clone())
+            .query_retention(retention_spec(
+                project,
+                production,
+                start,
+                RetentionSplit::FlagVariant {
+                    flag_key: "checkout".into(),
+                },
+            ))
+            .await
+            .expect("split retention");
+        assert_retention_reads_one_environment(&split);
+    }
+
+    #[tokio::test]
+    async fn an_error_later_in_a_session_whose_cookie_was_reissued_counts_as_first_session() {
+        use crate::services::queries::RetentionSplit;
+        use crate::services::traits::AnalyticsEvents;
+        use sea_orm::ConnectionTrait;
+        let Ok(test_db) = temps_test_utils::TestDatabase::with_migrations().await else {
+            println!("Database not available, skipping test");
+            return;
+        };
+        let db = test_db.connection_arc();
+        let (project, production, _, visitor) =
+            retention_project(db.as_ref(), "retention-session").await;
+        let start = chrono::Utc::now() - chrono::Duration::days(14);
+        let first = start + chrono::Duration::days(1);
+        let later = first + chrono::Duration::minutes(10);
+        // One session: the proxy reissued its cookie between the two events,
+        // so only the timestamp part of the raw id differs.
+        let uuid = "0b9a3c0e-2f1d-4a57-9d1e-5c7f00000001";
+        for (at, ts) in [(first, 1_000), (later, 1_600)] {
+            let session = format!("v2|{uuid}|{ts}");
+            retention_event(
+                db.as_ref(),
+                project,
+                production,
+                visitor,
+                &session,
+                "page_view",
+                None,
+                at,
+            )
+            .await;
+        }
+        db.execute(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "WITH g AS ( \
+                 INSERT INTO error_groups (title, error_type, first_seen, last_seen, total_count, status, \
+                                           ignore_user_count, ignore_forever, resolved_in_next_release, \
+                                           issue_type, project_id, created_at, updated_at) \
+                 VALUES ('TypeError', 'TypeError', $2, $2, 1, 'unresolved', 0, false, false, 'error', $1, now(), now()) \
+                 RETURNING id \
+             ) \
+             INSERT INTO error_events (error_group_id, project_id, visitor_id, fingerprint_hash, timestamp, \
+                                       exception_type, exception_value, data, source, created_at) \
+             SELECT g.id, $1, $3, 'fp', $2, 'TypeError', 'boom', '{}'::jsonb, 'custom', now() FROM g",
+            [project.into(), later.into(), visitor.into()],
+        ))
+        .await
+        .expect("error event");
+        let split = AnalyticsEventsService::new(db.clone())
+            .query_retention(retention_spec(
+                project,
+                production,
+                start,
+                RetentionSplit::ErrorInFirstSession,
+            ))
+            .await
+            .expect("error split");
+        let sizes: Vec<_> = split
+            .sizes
+            .iter()
+            .map(|s| (s.cohort, s.segment.as_deref(), s.visitors))
+            .collect();
+        assert_eq!(
+            sizes,
+            vec![(0, Some("error_in_first_session"), 1)],
+            "{split:?}"
+        );
     }
 
     /// Same seed and expectations as `ch_session_bounce_matches_the_timescale_definition`
