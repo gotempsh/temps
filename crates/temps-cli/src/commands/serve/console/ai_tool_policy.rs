@@ -982,6 +982,7 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "get_project_group_by_slug",
             "get_project_group_membership",
             "get_project_ip_access",
+            "get_project_ai_usage",
             "get_project_limits",
             "get_project_runtime_health",
             "get_runtime_health",
