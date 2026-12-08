@@ -181,6 +181,34 @@ Reset pagination when filters change. Show no rate or percentile when there
 are no observations; never substitute a misleading 100% or zero duration.
 Keep demo/debug controls outside the normal filter toolbar.
 
+## List filters
+
+A list, log or table page filters through `FilterBar` and `useFilterState`
+(`src/filter-bar/`). The page declares its fields once with `defineFilters`:
+an id, a sentence-case label, a group and one of six kinds (`enum`, `text`,
+`number`, `number-range`, `boolean`, `flag`). The component draws the rest.
+
+- **One toolbar row, then the chips.** Search (only when the endpoint has a
+  text match to bind it to), "Filter", up to three presets, then the time range
+  and the page's own controls on the right. Under it one removable chip per
+  active filter and "Clear all"; that row exists only when there are chips.
+- **The URL is the state**, under the parameter names the API (or the page's
+  existing links) already use. Parameters the schema does not own pass through
+  untouched. The request is built from the parsed values, never from raw
+  parameters, so a chip always matches what was sent.
+- **Apply at once.** Picking a value applies on click; typed values apply
+  after 300 ms, on Enter and when the editor closes. No Apply button, no
+  draft state. Every change resets the page in the same navigation.
+- **Offer only what the endpoint does.** A field is `multiple` only if the
+  endpoint takes several values, and a text field lists only the operators
+  it implements.
+- **Clear all keeps the time range.** The range is not a filter.
+- **Chips wrap, never scroll.** On a phone the menu and editors open in a
+  bottom sheet behind one "Filters" button, and chips past three fold into
+  "+N more".
+- Predicates over keys known only at runtime (log or span attributes) keep
+  their own builder and render through `FilterChip` in `customChips`.
+
 ## Charts
 
 `TimeChart` (wraps `ThresholdLineChart`) for every time series. Don't hand-roll

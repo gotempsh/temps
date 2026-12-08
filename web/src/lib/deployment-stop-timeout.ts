@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 /**
- * The stop timeout: how long a replaced deployment's containers get between
- * SIGTERM and SIGKILL. The server resolves the environment value, then the
+ * The stop timeout: how long a deployment's containers get between their
+ * stop signal (SIGTERM unless the image sets STOPSIGNAL) and SIGKILL when a
+ * redeploy or rollback replaces them, or a user stops, restarts, pauses or
+ * tears them down. Idle sleep and cleanup of a deployment that never went
+ * live keep the default. The server resolves the environment value, then the
  * project value, then this default, and refuses anything outside the range.
  */
 export const DEFAULT_STOP_TIMEOUT_SECONDS = 10

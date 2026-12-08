@@ -143,6 +143,32 @@ pub enum SandboxError {
     #[error("Sandbox {sandbox_id} not found")]
     NotFound { sandbox_id: String },
 
+    /// The caller reaches this workspace through a team grant on its project
+    /// and may read it, but their project permissions do not include this
+    /// action. Mapped to HTTP 403. A caller who cannot even read it gets
+    /// [`SandboxError::NotFound`] instead, so its existence is not disclosed.
+    #[error(
+        "Your access to workspace {sandbox_id} through project {project_id} does not allow '{action}': it needs the project permissions {required}. A project admin can raise your team's role on the project."
+    )]
+    ActionNotGranted {
+        sandbox_id: String,
+        project_id: i32,
+        action: &'static str,
+        required: String,
+    },
+
+    /// The project access checker could not answer whether the caller may
+    /// reach a workspace through its project. Access is refused (fail
+    /// closed). Mapped to HTTP 500.
+    #[error(
+        "Could not check access to sandbox {sandbox_id} through project {project_id}: {reason}"
+    )]
+    AccessCheckFailed {
+        sandbox_id: String,
+        project_id: i32,
+        reason: String,
+    },
+
     /// The sandbox row exists (it is listed, and owned by the caller) but its
     /// VM or container is not running and the provider cannot serve the
     /// request: the VMM exited, was killed together with the Temps service,
@@ -257,6 +283,19 @@ pub enum SandboxError {
         "Sandbox {sandbox_id} belongs to agent run {run_id} and its lifecycle is managed by that run — stop or cancel agent run {run_id} instead"
     )]
     ManagedByAgentRun { sandbox_id: String, run_id: i32 },
+
+    /// A project was asked to be attached to a sandbox that is already
+    /// attached to another one. A sandbox's project is set once: what one
+    /// project gave it (its services, its members) is never carried to
+    /// another. Mapped to HTTP 409.
+    #[error(
+        "Sandbox {sandbox_id} is already attached to project {project_id}, so project {requested} can't be attached to it; create a new sandbox for project {requested}"
+    )]
+    AlreadyAttachedToProject {
+        sandbox_id: String,
+        project_id: i32,
+        requested: i32,
+    },
 
     /// A workspace was requested for a project that doesn't exist (or was
     /// soft-deleted). Mapped to HTTP 404.

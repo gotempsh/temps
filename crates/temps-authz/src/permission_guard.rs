@@ -1337,6 +1337,12 @@ mod tests {
     #[test]
     fn project_permission_guard_coverage_snapshot() {
         let expected_crates: &[&str] = &[
+            // A project's own AI usage and limits: reading them narrows
+            // ProjectsRead to the project whose usage is requested.
+            "temps-ai-gateway",
+            // Per-database backups narrow backup permissions to the project
+            // whose database is backed up, restored or downloaded.
+            "temps-backup",
             "temps-deployments",
             "temps-dns",
             "temps-environments",

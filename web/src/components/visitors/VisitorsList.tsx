@@ -8,22 +8,11 @@ import {
 } from '@/api/client/@tanstack/react-query.gen'
 import type {
   ProjectResponse,
+  VisitorFacetValue,
   VisitorInfo,
-  VisitorFacets,
-  VisitorSegmentFilters,
 } from '@/api/client/types.gen'
 import { Button } from '@/components/ui/button'
-import { Badge } from '@/components/ui/badge'
-import { Switch } from '@/components/ui/switch'
-import { Label } from '@/components/ui/label'
 import { TimeRangeFilter } from '@/components/ui/time-range-filter'
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select'
 import { ResponsivePagination } from '@/components/ui/responsive-pagination'
 import { TableColumnPicker } from '@/components/table/TableColumnPicker'
 import { useTableColumns } from '@/components/table/useTableColumns'
@@ -35,29 +24,25 @@ import {
 import {
   Callout,
   DataTable,
+  FilterBar,
   PageHeader,
   PageState,
   RecordLink,
   fmtDateTime,
   fmtNumber,
   fmtRelativeTime,
+  useFilterState,
   useUrlState,
   type DataTableColumn,
+  type FilterOption,
+  type FilterOptionSource,
 } from '@temps-sdk/ds'
 import { useQuery } from '@tanstack/react-query'
-import {
-  AlertCircle,
-  Bot,
-  RefreshCw,
-  SlidersHorizontal,
-  User,
-  Users,
-  X,
-} from 'lucide-react'
+import { AlertCircle, Bot, RefreshCw, User, Users } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useLocation } from 'react-router'
-import { resolveTimeRange } from '@/lib/time-range-filter'
-import { FacetCombobox } from './FacetCombobox'
+import { rangePhrase, resolveTimeRange } from '@/lib/time-range-filter'
+import { countryFlag } from '@/components/analytics/overview/AnalyticsDimensionIdentity-shared'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import {
   VisitorLocationCell,
@@ -72,6 +57,8 @@ import {
   VISITOR_COLUMN_CLASS,
   type VisitorColumn,
 } from './visitor-columns'
+import type { IdentityFilterKey } from './visitor-identity'
+import { visitorFilters, visitorQuery } from './visitor-filters'
 
 interface VisitorsListProps {
   project: ProjectResponse
@@ -79,19 +66,30 @@ interface VisitorsListProps {
   onRememberList?: (state: ListReturnState) => void
 }
 
-const FILTERS = [
-  { key: 'filter_country', label: 'Country', facet: 'country' },
-  { key: 'filter_region', label: 'Region', facet: 'region' },
-  { key: 'filter_city', label: 'City', facet: 'city' },
-  { key: 'filter_channel', label: 'Channel', facet: 'channel' },
-  { key: 'filter_referrer', label: 'Referrer', facet: 'referrer' },
-] as const satisfies readonly {
-  key: keyof VisitorSegmentFilters
-  label: string
-  facet: keyof VisitorFacets
-}[]
+/** The facet that lists each location and acquisition field's values. */
+const FACETS = {
+  filter_country: 'country',
+  filter_region: 'region',
+  filter_city: 'city',
+  filter_channel: 'channel',
+  filter_referrer: 'referrer',
+} as const satisfies Record<IdentityFilterKey, string>
 
-type FilterKey = (typeof FILTERS)[number]['key']
+function facetOptions(
+  values: VisitorFacetValue[] | undefined,
+  withFlag: boolean
+): FilterOption[] | undefined {
+  return values?.map(({ value, count, code }) => {
+    const flag = withFlag ? countryFlag(code || value) : undefined
+    return {
+      value,
+      count,
+      icon: flag ? (
+        <span className="text-base leading-none">{flag}</span>
+      ) : undefined,
+    }
+  })
+}
 
 function positiveInteger(value: string | undefined, fallback: number) {
   const parsed = Number(value)
@@ -114,26 +112,18 @@ export function VisitorsList({
   const requestedLimit = positiveInteger(state.limit, 25)
   const limit = [10, 25, 50, 100].includes(requestedLimit) ? requestedLimit : 25
   const timeRange = state.time_range || '30d'
-  const visitorType = state.visitor_type === 'humans' ? 'humans' : 'all'
-  const activityOnly = state.activity !== 'all'
-  const environment = positiveInteger(state.environment, 0) || undefined
-  const filters = Object.fromEntries(
-    FILTERS.filter(({ key }) => state[key]?.trim()).map(({ key }) => [
-      key,
-      state[key]!.trim(),
-    ])
-  ) as Partial<Record<FilterKey, string>>
-  const activeFilters = FILTERS.filter(({ key }) => !!filters[key])
-  // Not a facet: set from a visitor's "same user on other devices" link.
-  const userIdFilter = state.filter_user_id?.trim() || undefined
-  const filterCount =
-    activeFilters.length +
-    Number(!!userIdFilter) +
-    Number(visitorType !== 'all') +
-    Number(!activityOnly) +
-    Number(!!environment)
-  const filtersExpanded = state.filters === 'open'
-  const hasFilters = filterCount > 0 || timeRange !== '30d'
+  const filters = useFilterState(visitorFilters, { dropParams: ['filters'] })
+  const activityOnly = !filters.values.activity
+  const hasFilters = filters.activeCount > 0
+  // A range other than the default: an empty list then names it, rather than
+  // "No visitors yet". "Last 30 days" is offered only when it widens the range;
+  // past 30 days it would narrow it.
+  const otherRange = timeRange !== '30d'
+  const resolvedRange = resolveTimeRange(timeRange, initialNow)
+  const shorterRange =
+    otherRange &&
+    Date.parse(resolvedRange.to) - Date.parse(resolvedRange.from) <
+      30 * 86_400_000
   const { visibleKeys, changeColumns, resetColumns } = useTableColumns({
     options: VISITOR_COLUMNS,
     defaults: DEFAULT_VISITOR_COLUMNS,
@@ -146,26 +136,53 @@ export function VisitorsList({
     return { from: resolved.from, to: resolved.to }
   }, [saved, timeRange, initialNow, refreshedAt])
 
+  // Built from the parsed filters, never from raw URL parameters, so a chip
+  // can never disagree with what was sent.
   const queryFilters = {
     project_id: project.id,
     start_date: dateRange.from,
     end_date: dateRange.to,
-    environment_id: environment,
-    include_crawlers: visitorType === 'humans' ? false : undefined,
-    has_activity_only: activityOnly,
-    filter_user_id: userIdFilter,
-    ...filters,
+    ...visitorQuery(filters.values),
   }
+  // Facet counts load once a value list is first opened, then stay on and
+  // follow the other filters, as the endpoint intends.
+  const [facetsWanted, setFacetsWanted] = useState(false)
   const facets = useQuery({
     ...getVisitorFacetsOptions({
       query: { ...queryFilters, per_facet_limit: 50 },
     }),
-    enabled: filtersExpanded,
+    enabled: facetsWanted,
   })
+  const [environmentsWanted, setEnvironmentsWanted] = useState(false)
   const environments = useQuery({
     ...getEnvironmentsOptions({ path: { project_id: project.id } }),
-    enabled: filtersExpanded || visibleKeys.includes('environment'),
+    enabled:
+      environmentsWanted ||
+      filters.values.environment !== undefined ||
+      visibleKeys.includes('environment'),
   })
+  const facetSource = (key: IdentityFilterKey): FilterOptionSource => ({
+    options: facetOptions(facets.data?.[FACETS[key]], key === 'filter_country'),
+    isLoading: facets.isLoading,
+    isError: facets.isError,
+    onRetry: () => void facets.refetch(),
+  })
+  const optionSources: Partial<Record<string, FilterOptionSource>> = {
+    filter_country: facetSource('filter_country'),
+    filter_region: facetSource('filter_region'),
+    filter_city: facetSource('filter_city'),
+    filter_channel: facetSource('filter_channel'),
+    filter_referrer: facetSource('filter_referrer'),
+    environment: {
+      options: environments.data?.map((item) => ({
+        value: String(item.id),
+        label: item.name,
+      })),
+      isLoading: environments.isLoading,
+      isError: environments.isError,
+      onRetry: () => void environments.refetch(),
+    },
+  }
   const query = useQuery(
     getVisitorsOptions({
       query: { ...queryFilters, offset: (page - 1) * limit, limit },
@@ -179,18 +196,6 @@ export function VisitorsList({
   }, [query.isSuccess, page, totalPages, patch])
   useListScrollRestoration(containerRef, saved, !!data, url)
 
-  const updateFilter = (key: FilterKey, value: string | undefined) =>
-    patch({ [key]: value?.trim(), page: undefined })
-  const clearFilters = () =>
-    patch({
-      ...Object.fromEntries(FILTERS.map(({ key }) => [key, undefined])),
-      filter_user_id: undefined,
-      environment: undefined,
-      visitor_type: undefined,
-      activity: undefined,
-      time_range: undefined,
-      page: undefined,
-    })
   const rememberList = () =>
     onRememberList?.(
       captureListReturnState(containerRef.current, {
@@ -200,8 +205,9 @@ export function VisitorsList({
       })
     )
   const identityFilters = {
-    activeFilter: (key: FilterKey) => filters[key],
-    onFilter: updateFilter,
+    activeFilter: (key: IdentityFilterKey) => filters.values[key],
+    onFilter: (key: IdentityFilterKey, value: string | undefined) =>
+      filters.set(key, value),
   }
 
   const renderValue = (key: VisitorColumn, visitor: VisitorInfo) => {
@@ -312,195 +318,35 @@ export function VisitorsList({
           </>
         }
       />
-      <div className="flex flex-wrap items-center gap-2">
-        <fieldset aria-label="Time range" className="min-w-0">
-          <TimeRangeFilter
-            value={timeRange}
-            customLabel={timeRange === '30d' ? '30d' : undefined}
-            onChange={(value) => patch({ time_range: value, page: undefined })}
-          />
-        </fieldset>
-        <Select
-          value={visitorType}
-          onValueChange={(value) =>
-            patch({
-              visitor_type: value === 'all' ? undefined : value,
-              page: undefined,
-            })
-          }
-        >
-          <SelectTrigger aria-label="Visitor type" className="w-40">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="all">All visitors</SelectItem>
-            <SelectItem value="humans">Humans only</SelectItem>
-          </SelectContent>
-        </Select>
-        <Button
-          type="button"
-          variant={filtersExpanded ? 'secondary' : 'outline'}
-          size="sm"
-          aria-expanded={filtersExpanded}
-          aria-controls="visitors-filter-panel"
-          onClick={() =>
-            patch({ filters: filtersExpanded ? undefined : 'open' })
-          }
-        >
-          <SlidersHorizontal className="mr-2 size-4" aria-hidden="true" />
-          Filters
-          {filterCount > 0 && (
-            <Badge variant="secondary" className="ml-2 tabular-nums">
-              {filterCount}
-            </Badge>
-          )}
-        </Button>
-        <div className="ml-auto">
+      <FilterBar
+        schema={visitorFilters}
+        state={filters}
+        noun="visitors"
+        optionSources={optionSources}
+        onOpenField={(id) => {
+          if (id === 'environment') setEnvironmentsWanted(true)
+          else setFacetsWanted(true)
+        }}
+        timeRange={
+          <fieldset aria-label="Time range" className="min-w-0">
+            <TimeRangeFilter
+              value={timeRange}
+              customLabel={timeRange === '30d' ? '30d' : undefined}
+              onChange={(value) =>
+                patch({ time_range: value, page: undefined })
+              }
+            />
+          </fieldset>
+        }
+        trailing={
           <TableColumnPicker
             options={VISITOR_COLUMNS}
             visibleKeys={visibleKeys}
             onChange={changeColumns}
             onReset={resetColumns}
           />
-        </div>
-      </div>
-      {filtersExpanded && (
-        <div
-          id="visitors-filter-panel"
-          className="space-y-4 rounded-lg border bg-muted/30 p-4"
-        >
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3">
-            {FILTERS.map(({ key, label, facet }) => (
-              <FacetCombobox
-                key={key}
-                label={label}
-                value={filters[key]}
-                options={facets.data?.[facet] ?? []}
-                onChange={(value) => updateFilter(key, value)}
-                loading={facets.isLoading}
-                error={!!facets.error}
-                onRetry={() => void facets.refetch()}
-              />
-            ))}
-            <Select
-              value={environment ? String(environment) : 'all'}
-              onValueChange={(value) =>
-                patch({
-                  environment: value === 'all' ? undefined : value,
-                  page: undefined,
-                })
-              }
-            >
-              <SelectTrigger aria-label="Environment">
-                <SelectValue placeholder="All environments" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="all">All environments</SelectItem>
-                {environments.data?.map((item) => (
-                  <SelectItem key={item.id} value={String(item.id)}>
-                    {item.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-          {environments.error && (
-            <Callout tone="error" title="Could not load environments">
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => void environments.refetch()}
-              >
-                Retry environments
-              </Button>
-            </Callout>
-          )}
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2">
-                <Switch
-                  id="visitors-activity-only"
-                  checked={activityOnly}
-                  onCheckedChange={(checked) =>
-                    patch({
-                      activity: checked ? undefined : 'all',
-                      page: undefined,
-                    })
-                  }
-                  aria-describedby="visitors-activity-help"
-                />
-                <Label htmlFor="visitors-activity-only">
-                  Only visitors with activity
-                </Label>
-              </div>
-              <p
-                id="visitors-activity-help"
-                className="text-xs text-muted-foreground"
-              >
-                Exclude visitor records with no recorded events or sessions.
-              </p>
-            </div>
-            {hasFilters && (
-              <Button variant="ghost" size="sm" onClick={clearFilters}>
-                Clear filters
-              </Button>
-            )}
-          </div>
-        </div>
-      )}
-      {(activeFilters.length > 0 ||
-        userIdFilter ||
-        environment ||
-        !activityOnly) && (
-        <div
-          role="group"
-          className="flex flex-wrap items-center gap-2"
-          aria-label="Active visitor filters"
-        >
-          {activeFilters.map(({ key, label }) => (
-            <Button
-              key={key}
-              variant="outline"
-              size="sm"
-              onClick={() => updateFilter(key, undefined)}
-              aria-label={`Remove ${label} filter`}
-            >
-              <span className="max-w-48 truncate">
-                {label}: {filters[key]}
-              </span>
-              <X className="ml-1 size-3" aria-hidden="true" />
-            </Button>
-          ))}
-          {userIdFilter && (
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() =>
-                patch({ filter_user_id: undefined, page: undefined })
-              }
-              aria-label="Remove User id filter"
-            >
-              <span className="max-w-48 truncate">User id: {userIdFilter}</span>
-              <X className="ml-1 size-3" aria-hidden="true" />
-            </Button>
-          )}
-          {environment && (
-            <Badge variant="secondary">
-              Environment:{' '}
-              {environments.data?.find((item) => item.id === environment)
-                ?.name ?? environment}
-            </Badge>
-          )}
-          {!activityOnly && (
-            <Badge variant="secondary">
-              Including visitors without activity
-            </Badge>
-          )}
-          <Button variant="ghost" size="sm" onClick={clearFilters}>
-            Clear filters
-          </Button>
-        </div>
-      )}
+        }
+      />
       {error && data && (
         <Callout tone="error" title="Visitors could not refresh">
           <div className="flex flex-wrap items-center gap-3">
@@ -532,16 +378,35 @@ export function VisitorsList({
             size="compact"
             variant="empty"
             icon={Users}
-            title={hasFilters ? 'No matching visitors' : 'No visitors yet'}
+            title={
+              hasFilters
+                ? 'No matching visitors'
+                : otherRange
+                  ? `No visitors in ${rangePhrase(timeRange)}`
+                  : 'No visitors yet'
+            }
             description={
               hasFilters
-                ? 'Try another time range or clear the filters.'
-                : 'Visitors with recorded activity will appear here.'
+                ? `Nothing in ${rangePhrase(timeRange)} matches ${filters.summaryWith(optionSources)}.`
+                : otherRange
+                  ? shorterRange
+                    ? 'Try a longer time range.'
+                    : 'Try another time range.'
+                  : 'Visitors with recorded activity will appear here.'
             }
             action={
               hasFilters ? (
-                <Button variant="outline" onClick={clearFilters}>
+                <Button variant="outline" onClick={filters.clear}>
                   Clear filters
+                </Button>
+              ) : shorterRange ? (
+                <Button
+                  variant="outline"
+                  onClick={() =>
+                    patch({ time_range: undefined, page: undefined })
+                  }
+                >
+                  Last 30 days
                 </Button>
               ) : undefined
             }

@@ -301,6 +301,7 @@ fn upstream() -> BackendType {
             tier: 0,
             capacity: None,
             check_health: false,
+            direct: None,
             pinned: None,
             address: "127.0.0.1:9".to_string(),
             container_id: None,
@@ -591,7 +592,7 @@ async fn send(lb: &LoadBalancer, raw_request: &str, ip: &str) -> Reply {
         answered,
         head,
         body,
-        ctx,
+        ctx: *ctx,
         request,
     }
 }
@@ -1623,7 +1624,7 @@ async fn send_on_socket(
         answered,
         head,
         body,
-        ctx,
+        ctx: *ctx,
         request,
     }
 }
@@ -3185,6 +3186,114 @@ async fn an_application_cannot_name_the_source_of_its_response() {
     }
 }
 
+/// What the proxy does to one response header for a client that accepts gzip,
+/// in Pingora's order: `adjust_upstream_modules`, then the compression ctx.
+async fn compress_for_gzip_client(content_length: &str) -> pingora_http::ResponseHeader {
+    compress_for_client("gzip", content_length).await
+}
+
+/// The same for a client that sends `accept_encoding`.
+async fn compress_for_client(
+    accept_encoding: &str,
+    content_length: &str,
+) -> pingora_http::ResponseHeader {
+    compress_for_fields(&[accept_encoding], content_length).await
+}
+
+/// The same for a client that sends one `Accept-Encoding` field per entry,
+/// through `response_filter`, which writes what the client receives.
+async fn compress_for_fields(
+    accept_encoding: &[&str],
+    content_length: &str,
+) -> pingora_http::ResponseHeader {
+    let fixture = fixture();
+    let (mut client, server) = tokio::io::duplex(4096);
+    let fields: String = accept_encoding
+        .iter()
+        .map(|value| format!("Accept-Encoding: {value}\r\n"))
+        .collect();
+    client
+        .write_all(format!("GET / HTTP/1.1\r\nHost: {HOST}\r\n{fields}\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut session = Session::new_h1(Box::new(server) as pingora_core::protocols::Stream);
+    assert!(session.read_request().await.unwrap());
+    let request = session.req_header().clone();
+    session.upstream_compression.adjust_level(6);
+    session.upstream_compression.request_filter(&request);
+    let mut ctx = fixture.lb.new_ctx();
+
+    let mut response = pingora_http::ResponseHeader::build(200, None).unwrap();
+    response
+        .insert_header("Content-Type", "application/json")
+        .unwrap();
+    response
+        .insert_header("Content-Length", content_length)
+        .unwrap();
+    fixture
+        .lb
+        .adjust_upstream_modules(&mut session, &response, false, &mut ctx)
+        .await
+        .unwrap();
+    session
+        .upstream_compression
+        .response_header_filter(&mut response, false);
+    fixture
+        .lb
+        .response_filter(&mut session, &mut response, &mut ctx)
+        .await
+        .unwrap();
+    response
+}
+
+#[tokio::test]
+async fn a_small_response_reaches_the_client_uncompressed() {
+    let response = compress_for_gzip_client("512").await;
+    assert!(response.headers.get("content-encoding").is_none());
+    assert_eq!(response.headers.get("content-length").unwrap(), "512");
+}
+
+#[tokio::test]
+async fn a_response_of_1_kb_or_more_is_still_compressed() {
+    let response = compress_for_gzip_client("2338").await;
+    assert_eq!(response.headers.get("content-encoding").unwrap(), "gzip");
+}
+
+#[tokio::test]
+async fn a_small_response_is_compressed_for_a_client_that_refuses_identity() {
+    let response = compress_for_client("gzip, identity;q=0", "300").await;
+    assert_eq!(response.headers.get("content-encoding").unwrap(), "gzip");
+}
+
+/// A client may split `Accept-Encoding` over several fields; a refusal in the
+/// second one counts as much as in the first.
+#[tokio::test]
+async fn identity_refused_in_a_second_accept_encoding_field_still_compresses() {
+    let response = compress_for_fields(&["gzip", "identity;q=0"], "300").await;
+    assert_eq!(response.headers.get("content-encoding").unwrap(), "gzip");
+}
+
+/// The uncompressed small body depends on `Accept-Encoding` (a client that
+/// refuses identity gets it compressed), so a shared cache must key on it.
+#[tokio::test]
+async fn a_small_uncompressed_response_varies_on_accept_encoding() {
+    let response = compress_for_gzip_client("512").await;
+    assert!(response.headers.get("content-encoding").is_none());
+    let vary: Vec<_> = response.headers.get_all("vary").iter().collect();
+    assert_eq!(vary, ["Accept-Encoding"]);
+
+    // A compressed response carries Pingora's own Vary, once.
+    let response = compress_for_gzip_client("2338").await;
+    let vary: Vec<_> = response.headers.get_all("vary").iter().collect();
+    assert_eq!(vary.len(), 1, "{vary:?}");
+}
+
+#[tokio::test]
+async fn a_browser_gets_zstd_although_it_lists_gzip_first() {
+    let response = compress_for_client("gzip, deflate, br, zstd", "4096").await;
+    assert_eq!(response.headers.get("content-encoding").unwrap(), "zstd");
+}
+
 /// Records the level of every event emitted while it is the current
 /// subscriber, so a test can see what a call would have logged.
 #[derive(Default)]
@@ -3236,4 +3345,142 @@ async fn the_per_request_access_line_is_logged_at_debug_not_info() {
         "a proxied response must log nothing at INFO or above, got {levels:?}"
     );
     assert!(levels.contains(&tracing::Level::DEBUG), "got {levels:?}");
+}
+
+/// A connect to a container's verified Docker network address fails: the
+/// retry goes to the same replica's published port, keeping its in-flight
+/// slot, instead of selecting a backend again (which could hand it another
+/// replica's direct address).
+#[tokio::test]
+async fn a_failed_direct_connect_retries_the_same_replicas_published_port() {
+    use temps_routes::direct_dial::{DirectBackend, DirectDial, DirectDialUsed};
+
+    let fixture = fixture();
+    let (mut client, server) = tokio::io::duplex(4096);
+    client
+        .write_all(format!("GET / HTTP/1.1\r\nHost: {HOST}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut session = Session::new_h1(Box::new(server) as pingora_core::protocols::Stream);
+    assert!(session.read_request().await.unwrap());
+    let mut ctx = fixture.lb.new_ctx();
+
+    let slot = Arc::new(DirectDial::default());
+    slot.set("172.17.0.2:3000".parse().unwrap());
+    let backend = DirectBackend {
+        slot: slot.clone(),
+        published: "127.0.0.1:32768".parse().unwrap(),
+    };
+    ctx.direct_dial = DirectDialUsed::pick(&backend, &[]);
+    // The first attempt selected this replica's container.
+    ctx.deployment = Some(Arc::new(deployment(1, PROJECT, ENVIRONMENT)));
+    ctx.container_id = Some("abc123def456".to_string());
+    ctx.container_name = Some("app-1".to_string());
+    let state = Arc::new(temps_routes::replica_policy::ReplicaState::default());
+    ctx.replica_in_flight = Some(temps_routes::replica_policy::InFlightGuard::acquire(
+        state.clone(),
+    ));
+
+    let peer =
+        pingora_core::upstreams::peer::HttpPeer::new("172.17.0.2:3000", false, String::new());
+    let error = pingora_core::Error::new(pingora_core::ErrorType::ConnectRefused);
+    let error = fixture
+        .lb
+        .fail_to_connect(&mut session, &peer, &mut ctx, error);
+    assert!(error.retry(), "a failed direct connect is retried");
+    assert_eq!(slot.get(), None, "the direct address is forgotten");
+    assert_eq!(
+        state.in_flight.load(Ordering::Relaxed),
+        1,
+        "the retry keeps the replica's in-flight slot"
+    );
+
+    let retry = fixture
+        .lb
+        .upstream_peer(&mut session, &mut ctx)
+        .await
+        .unwrap();
+    assert_eq!(
+        pingora_core::upstreams::peer::Peer::address(retry.as_ref()).to_string(),
+        "127.0.0.1:32768"
+    );
+    assert!(ctx.direct_dial.is_none());
+    assert!(ctx.direct_fallback.is_none());
+    assert_eq!(state.in_flight.load(Ordering::Relaxed), 1);
+    // The retry is logged against the same container, not the deployment.
+    assert_eq!(ctx.container_id.as_deref(), Some("abc123def456"));
+    assert_eq!(ctx.container_name.as_deref(), Some("app-1"));
+}
+
+/// An established connection to a container's Docker network address stops
+/// answering (the address went away, not the host): the replica stays in
+/// rotation and the request retries once on its published port, instead of
+/// the replica being ejected and the retry going to another one.
+#[tokio::test]
+async fn a_dead_direct_address_keeps_the_replica_and_retries_its_published_port() {
+    use temps_routes::direct_dial::{DirectBackend, DirectDial, DirectDialUsed};
+
+    let fixture = fixture();
+    let (mut client, server) = tokio::io::duplex(4096);
+    client
+        .write_all(format!("GET / HTTP/1.1\r\nHost: {HOST}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut session = Session::new_h1(Box::new(server) as pingora_core::protocols::Stream);
+    assert!(session.read_request().await.unwrap());
+    let mut ctx = fixture.lb.new_ctx();
+
+    let slot = Arc::new(DirectDial::default());
+    slot.set("172.17.0.2:3000".parse().unwrap());
+    let backend = DirectBackend {
+        slot: slot.clone(),
+        published: "127.0.0.1:32768".parse().unwrap(),
+    };
+    ctx.direct_dial = DirectDialUsed::pick(&backend, &[]);
+    let state = Arc::new(temps_routes::replica_policy::ReplicaState::default());
+    ctx.replica_in_flight = Some(temps_routes::replica_policy::InFlightGuard::acquire(
+        state.clone(),
+    ));
+
+    let peer =
+        pingora_core::upstreams::peer::HttpPeer::new("172.17.0.2:3000", false, String::new());
+    let error = pingora_core::Error::because(
+        pingora_core::ErrorType::ReadError,
+        "upstream",
+        std::io::Error::from(std::io::ErrorKind::TimedOut),
+    )
+    .into_up();
+    let error = fixture
+        .lb
+        .error_while_proxy(&peer, &mut session, error, &mut ctx, false);
+    assert!(error.retry(), "an idempotent request is replayed");
+    assert!(!state.out_of_rotation(), "the replica stays in rotation");
+    assert_eq!(slot.get(), None, "the direct address is forgotten");
+    assert_eq!(state.in_flight.load(Ordering::Relaxed), 1);
+
+    let retry = fixture
+        .lb
+        .upstream_peer(&mut session, &mut ctx)
+        .await
+        .unwrap();
+    assert_eq!(
+        pingora_core::upstreams::peer::Peer::address(retry.as_ref()).to_string(),
+        "127.0.0.1:32768"
+    );
+
+    // The published port failing the same way is the replica's host: that
+    // one is counted against it.
+    let peer =
+        pingora_core::upstreams::peer::HttpPeer::new("127.0.0.1:32768", false, String::new());
+    let error = pingora_core::Error::because(
+        pingora_core::ErrorType::ReadError,
+        "upstream",
+        std::io::Error::from(std::io::ErrorKind::TimedOut),
+    )
+    .into_up();
+    let error = fixture
+        .lb
+        .error_while_proxy(&peer, &mut session, error, &mut ctx, false);
+    assert!(!error.retry(), "a request is replayed once");
+    assert!(state.out_of_rotation());
 }

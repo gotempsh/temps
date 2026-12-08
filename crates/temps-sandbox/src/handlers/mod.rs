@@ -10,7 +10,9 @@ pub mod egress_recording;
 pub mod image_preparation;
 pub mod placement;
 pub mod preview_access;
+pub mod project_attach;
 pub mod sandboxes;
+pub(crate) mod shared_streams;
 pub mod snapshots;
 pub mod terminal;
 pub mod version_header;
@@ -100,6 +102,7 @@ pub struct SandboxAppState {
         sandboxes::create_preview_link,
         sandboxes::clear_preview_password,
         preview_access::update_preview_access,
+        project_attach::attach_sandbox_project,
         sandboxes::resize_sandbox,
         sandboxes::set_egress_policy,
         egress_recording::get_egress_recording,
@@ -138,6 +141,8 @@ pub struct SandboxAppState {
         sandboxes::CreateSandboxBody,
         sandboxes::SourceBody,
         sandboxes::SandboxResponse,
+        sandboxes::SandboxAccessResponse,
+        crate::services::sandbox_service::SandboxAction,
         sandboxes::ListSandboxesResponse,
         sandboxes::ExtendTimeoutBody,
         sandboxes::ExecBody,
@@ -168,6 +173,8 @@ pub struct SandboxAppState {
         sandboxes::SetPreviewPasswordResponse,
         preview_access::UpdatePreviewAccessBody,
         preview_access::PreviewAccessResponse,
+        project_attach::AttachSandboxProjectBody,
+        project_attach::SandboxProjectResponse,
         temps_entities::ingress_mode::SandboxPreviewAccess,
         sandboxes::ResizeSandboxBody,
         temps_sandbox_providers::SandboxEgressPolicy,
@@ -335,6 +342,7 @@ mod tests {
             "/v1/sandboxes/{id}/fs/mkdir",
             "/v1/sandboxes/{id}/domain",
             "/v1/sandboxes/{id}/preview-password",
+            "/v1/sandboxes/{id}/project",
             "/v1/sandboxes/{id}/preview-link",
             "/v1/sandboxes/{id}/preview-access",
             "/v1/sandboxes/{id}/events",

@@ -2148,6 +2148,7 @@ Usage commands
 
 **Subcommands:**
 
+- `project` - A project's own AI usage, its limits and this month's spend (anyone who may read the project)
 - `get-by` - Get usage by project
 - `get-by-provider` - Get usage by provider
 - `get-conversations` - Get conversations
@@ -2156,6 +2157,19 @@ Usage commands
 - `get-summary` - Get usage summary
 - `get-timeseries` - Get usage timeseries
 - `get-top-models` - Get usage top models
+
+##### `ai gateway usage project`
+
+A project's own AI usage, its limits and this month's spend (anyone who may read the project)
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--from <value>` | ISO 8601 start time (defaults to 24h ago) | - | No |
+| `--to <value>` | ISO 8601 end time (defaults to now) | - | No |
+| `--json` | Output in JSON format | - | No |
 
 ##### `ai gateway usage get-by`
 

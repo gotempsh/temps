@@ -76,6 +76,7 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 mod acme;
+mod compression;
 mod edge_rules;
 mod markdown;
 mod outlier;
@@ -171,6 +172,26 @@ fn connect_failure_retries(failed: &mut Vec<String>, tries: usize, address: Stri
     let address_already_failed = failed.contains(&address);
     failed.push(address);
     connect_retry_allowed(tries, address_already_failed)
+}
+
+/// A connect to a container's Docker network address failed although the
+/// watcher verified it. That says nothing about the replica, which its
+/// published port may still reach: forget the address and return that
+/// published port, which the retry dials directly instead of selecting again
+/// (selection could hand it another replica's direct address, and a request
+/// could then try several before reaching a published port). No failure is
+/// counted against the replica. The address is skipped from then on, so this
+/// happens once per address until it is verified again. `None` when the peer
+/// was not a direct address.
+fn retry_after_direct_dial_failure(
+    direct: &mut Option<temps_routes::direct_dial::DirectDialUsed>,
+    failed: &mut Vec<String>,
+    address: &impl std::fmt::Display,
+) -> Option<std::net::SocketAddr> {
+    let direct = direct.take()?;
+    direct.connect_failed();
+    failed.push(address.to_string());
+    Some(direct.published())
 }
 
 /// Serve requests a client pipelines on one HTTP/1.1 connection in order (RFC 9112
@@ -407,7 +428,6 @@ fn should_apply_production_https_default(
 pub struct ProxyContext {
     pub response_modified: bool,
     pub response_compressed: bool,
-    pub upstream_response_headers: Option<ResponseHeader>,
     pub content_type: Option<String>,
     pub buffer: Vec<u8>,
     pub project: Option<Arc<projects::Model>>,
@@ -467,6 +487,9 @@ pub struct ProxyContext {
     /// passed through unconverted. `None` when compression was off anyway
     /// (streaming requests) or the client sent none.
     pub markdown_fallback_accept_encoding: Option<String>,
+    /// The response is a small body sent uncompressed to a client that
+    /// accepts an encoding: `response_filter` marks it `Vary: Accept-Encoding`.
+    pub vary_on_accept_encoding: bool,
     /// Number of upstream connection attempts (for retry logic)
     pub upstream_connect_tries: usize,
     /// Backends this request failed to connect to, so a retry goes elsewhere.
@@ -475,6 +498,13 @@ pub struct ProxyContext {
     /// Whether this request was already replayed on another replica after
     /// its replica's host stopped answering: that happens at most once.
     pub dead_peer_replayed: bool,
+    /// Set while the selected upstream is a local container's Docker network
+    /// address: a failed connect to it falls back to the published port
+    /// without counting against the replica.
+    pub direct_dial: Option<temps_routes::direct_dial::DirectDialUsed>,
+    /// After a failed direct connect: the same replica's published port, which
+    /// the retry dials without selecting a backend again.
+    pub direct_fallback: Option<std::net::SocketAddr>,
     /// Time upstream took to accept the request body (upload diagnostics, Pingora 0.8.0)
     pub upstream_write_pending_time_ms: Option<i32>,
     /// When `upstream_peer` started resolving/connecting the upstream. Basis
@@ -3873,14 +3903,18 @@ enum ConsoleFallThrough {
 
 #[async_trait]
 impl ProxyHttp for LoadBalancer {
-    type CTX = ProxyContext;
+    /// Boxed because Pingora keeps the context inline in the future of every
+    /// client connection, several times over across its await points, and
+    /// allocates that future when the connection is accepted. Inline, the
+    /// 2.4 KB context doubled the 7.7 KB an idle connection holds; boxed, it
+    /// is allocated only when a request arrives.
+    type CTX = Box<ProxyContext>;
 
     fn new_ctx(&self) -> Self::CTX {
-        ProxyContext {
+        Box::new(ProxyContext {
             replica_in_flight: None,
             response_modified: false,
             response_compressed: false,
-            upstream_response_headers: None,
             content_type: None,
             buffer: vec![],
             project: None,
@@ -3920,9 +3954,12 @@ impl ProxyHttp for LoadBalancer {
             wants_markdown: false,
             markdown_buffer: Vec::new(),
             markdown_fallback_accept_encoding: None,
+            vary_on_accept_encoding: false,
             upstream_connect_tries: 0,
             failed_upstreams: Vec::new(),
             dead_peer_replayed: false,
+            direct_dial: None,
+            direct_fallback: None,
             upstream_write_pending_time_ms: None,
             upstream_start_time: None,
             upstream_response_time_ms: None,
@@ -3941,7 +3978,7 @@ impl ProxyHttp for LoadBalancer {
             status_page_host: false,
             streaming_session: false,
             connection_permit: None,
-        }
+        })
     }
 
     async fn early_request_filter(
@@ -4120,12 +4157,9 @@ impl ProxyHttp for LoadBalancer {
             if !ctx.is_sse && !ctx.is_websocket {
                 ctx.wants_markdown = true;
                 if !compression_disabled {
-                    ctx.markdown_fallback_accept_encoding = session
-                        .req_header()
-                        .headers
-                        .get("accept-encoding")
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_owned);
+                    ctx.markdown_fallback_accept_encoding =
+                        compression::accept_encoding(session.req_header())
+                            .and_then(|value| String::from_utf8(value.into_owned()).ok());
                 }
                 // Don't compress the response ourselves, and ask the upstream
                 // not to either, so the body filter receives raw HTML.
@@ -4154,6 +4188,41 @@ impl ProxyHttp for LoadBalancer {
             self.run_request_stages(session, ctx).await?,
             request_filter::Flow::Answered
         ))
+    }
+
+    /// Runs before Pingora's response compression sees the header: the only
+    /// point where compression can still be turned off for this response, or
+    /// given the encoding and level the proxy prefers.
+    async fn adjust_upstream_modules(
+        &self,
+        session: &mut PingoraSession,
+        upstream_response: &ResponseHeader,
+        _end_of_stream: bool,
+        ctx: &mut Self::CTX,
+    ) -> Result<()>
+    where
+        Self::CTX: Send + Sync,
+    {
+        // Decide from the borrowed request header first; the compression ctx is
+        // changed only after that borrow ends.
+        let accept_encoding = compression::accept_encoding(session.req_header());
+        let send_uncompressed = compression::send_small_body_uncompressed(
+            upstream_response,
+            accept_encoding.as_deref(),
+        );
+        let client = compression::client_encodings(accept_encoding.as_deref());
+        drop(accept_encoding);
+        ctx.vary_on_accept_encoding = compression::skip_compression_for_small_body(
+            &mut session.upstream_compression,
+            upstream_response,
+            send_uncompressed,
+        );
+        compression::choose_client_encoding(
+            &mut session.upstream_compression,
+            client,
+            upstream_response,
+        );
+        Ok(())
     }
 
     async fn upstream_response_filter(
@@ -4203,14 +4272,15 @@ impl ProxyHttp for LoadBalancer {
             }
         }
 
-        ctx.upstream_response_headers = Some(upstream_response.clone());
-
-        let headers_map: HashMap<String, String> = upstream_response
-            .headers
-            .iter()
-            .filter_map(|(k, v)| v.to_str().ok().map(|val| (k.to_string(), val.to_string())))
-            .collect();
-        ctx.response_headers = Some(headers_map.clone());
+        // Read only if the request fails before `response_filter`, which
+        // captures the headers again after adding its own.
+        ctx.response_headers = Some(
+            upstream_response
+                .headers
+                .iter()
+                .filter_map(|(k, v)| v.to_str().ok().map(|val| (k.to_string(), val.to_string())))
+                .collect(),
+        );
 
         // Detect SSE by content-type header from upstream
         let is_sse = upstream_response
@@ -4326,6 +4396,9 @@ impl ProxyHttp for LoadBalancer {
     where
         Self::CTX: Send + Sync,
     {
+        if ctx.vary_on_accept_encoding {
+            compression::vary_on_accept_encoding(upstream_response);
+        }
         if let Some(version) =
             downstream_response_version(session.req_header().version, upstream_response.version)
         {
@@ -4660,11 +4733,23 @@ impl ProxyHttp for LoadBalancer {
                 .as_ref()
                 .and_then(|route| route.target.as_ref())
         };
-        let selection = if let Some(ingress_address) = public_surface_address {
+        let selection = if let Some(published) = ctx.direct_fallback.take() {
+            // The retry after a failed connect to a container's Docker network
+            // address: the same replica, through its published port, so the
+            // request is still logged against that replica's container.
+            PeerSelection {
+                in_flight: ctx.replica_in_flight.take(),
+                peer: Box::new(HttpPeer::new(published.to_string(), false, String::new())),
+                container_id: ctx.container_id.clone(),
+                container_name: ctx.container_name.clone(),
+                direct: None,
+            }
+        } else if let Some(ingress_address) = public_surface_address {
             PeerSelection {
                 in_flight: None,
                 peer: Box::new(HttpPeer::new(ingress_address, false, String::new())),
                 container_id: None,
+                direct: None,
                 container_name: None,
             }
         } else if let Some(target) = path_target {
@@ -4708,6 +4793,7 @@ impl ProxyHttp for LoadBalancer {
         };
 
         ctx.replica_in_flight = selection.in_flight;
+        ctx.direct_dial = selection.direct;
         let mut peer = selection.peer;
 
         // The console failed to start: nothing is listening on its address
@@ -4822,7 +4908,9 @@ impl ProxyHttp for LoadBalancer {
     /// replica's host is gone (a pooled connection reused after its node
     /// died, see [`upstream_tcp_keepalive`]) takes the replica out of
     /// rotation and, for an idempotent request whose body can be replayed,
-    /// retries once on another replica.
+    /// retries once on another replica. The same error on a container's
+    /// direct address only stops dialling that address: the request retries
+    /// once on the same replica's published port.
     fn error_while_proxy(
         &self,
         peer: &HttpPeer,
@@ -4831,11 +4919,43 @@ impl ProxyHttp for LoadBalancer {
         ctx: &mut Self::CTX,
         client_reused: bool,
     ) -> Box<Error> {
+        let replayable = session.req_header().method.is_idempotent()
+            && !session.as_ref().retry_buffer_truncated();
+        if ctx.direct_dial.is_some() && outlier::is_dead_peer(&e) {
+            // The container's Docker network address stopped answering, which
+            // says nothing about its published port: the replica stays in
+            // rotation, later requests take the published port until the
+            // address is verified again, and this one retries there once.
+            let mut e = e.more_context(format!("Peer: {}", peer));
+            let published = retry_after_direct_dial_failure(
+                &mut ctx.direct_dial,
+                &mut ctx.failed_upstreams,
+                peer.address(),
+            );
+            let response_started = final_response_started(session.as_ref().response_written());
+            let retry = replayable
+                && !response_started
+                && !ctx.dead_peer_replayed
+                && ctx.upstream_connect_tries < MAX_UPSTREAM_CONNECT_RETRIES;
+            match published {
+                Some(published) if retry => {
+                    ctx.dead_peer_replayed = true;
+                    ctx.upstream_connect_tries += 1;
+                    ctx.direct_fallback = Some(published);
+                    debug!(
+                        "Direct address {} stopped answering, retrying through the published port: {:?}",
+                        peer.address(),
+                        e
+                    );
+                    e.set_retry(true);
+                }
+                _ => e.set_retry(false),
+            }
+            return e;
+        }
         let dead_peer =
             outlier::record_dead_peer(ctx.replica_in_flight.as_ref(), peer.address(), &e).is_some();
         let mut e = e.more_context(format!("Peer: {}", peer));
-        let replayable = session.req_header().method.is_idempotent()
-            && !session.as_ref().retry_buffer_truncated();
         if !replayable {
             e.set_retry(false);
         } else if dead_peer {
@@ -4872,6 +4992,21 @@ impl ProxyHttp for LoadBalancer {
         ctx: &mut Self::CTX,
         mut e: Box<Error>,
     ) -> Box<Error> {
+        if let Some(published) = retry_after_direct_dial_failure(
+            &mut ctx.direct_dial,
+            &mut ctx.failed_upstreams,
+            peer.address(),
+        ) {
+            // The retry is the same replica: it keeps its in-flight slot.
+            ctx.direct_fallback = Some(published);
+            debug!(
+                "Direct connect to container at {} failed, retrying through its published port: {:?}",
+                peer.address(),
+                e
+            );
+            e.set_retry(true);
+            return e;
+        }
         outlier::record_connect_failure(ctx.replica_in_flight.as_ref(), peer.address(), &e);
         ctx.replica_in_flight.take();
         // Retry on connection failure — handles stale pooled connections where

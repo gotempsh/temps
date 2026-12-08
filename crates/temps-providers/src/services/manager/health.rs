@@ -284,7 +284,7 @@ pub(crate) fn unregistered_members_note(unregistered: &[String]) -> String {
     )
 }
 
-fn format_pg_error<E: std::error::Error>(err: &E) -> String {
+pub(super) fn format_pg_error<E: std::error::Error>(err: &E) -> String {
     let mut out = err.to_string();
     let mut cause: Option<&dyn std::error::Error> = err.source();
     while let Some(c) = cause {
@@ -346,6 +346,107 @@ fn compute_uptime_percent(entries: &[HealthCheckEntry], window_hours: i64) -> Op
     } else {
         Some((operational as f64 / total as f64) * 100.0)
     }
+}
+
+/// The monitor's row for each registered data node, read by
+/// [`ExternalServiceManager::cluster_health`]; parse a row with
+/// [`monitor_node_row`].
+pub(crate) const MONITOR_NODES_QUERY: &str =
+    "SELECT nodename::text, nodehost::text, nodeport::int4, \
+            reportedstate::text, goalstate::text, \
+            health::int4, \
+            EXTRACT(EPOCH FROM (now() - reporttime))::int8 AS sec_since_report, \
+            candidatepriority::int4, \
+            replicationquorum::bool, \
+            nodeid::int8, \
+            (reportedlsn - '0/0'::pg_lsn)::int8 AS reported_lsn \
+     FROM pgautofailover.node";
+
+/// A [`MONITOR_NODES_QUERY`] row: the node's monitor `nodeid` and its
+/// member health, before replication state is joined in.
+pub(crate) fn monitor_node_row(row: &tokio_postgres::Row) -> (i64, ClusterMemberHealth) {
+    (
+        row.get(9),
+        ClusterMemberHealth {
+            nodename: row.get(0),
+            nodehost: row.get(1),
+            nodeport: row.get(2),
+            reported_state: row.get(3),
+            goal_state: row.get(4),
+            health: row.get(5),
+            seconds_since_report: row.get(6),
+            candidate_priority: row.get(7),
+            replication_quorum: row.get(8),
+            sync_state: None,
+            replay_lag_ms: None,
+            reported_lsn: row.try_get(10).ok().flatten(),
+        },
+    )
+}
+
+/// How long [`probe_app_access`] waits for the login, then for its answer.
+const APP_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Log in to the primary at `host:port` as the cluster's app user, as an
+/// app would, and say whether a new session may write (F-ha-22): the
+/// connection, for further reads, and what the login found. A login that
+/// fails for any other reason than `pg_hba.conf` rejecting it (a timeout, a
+/// network error, a wrong password) says nothing about the fence: `None`.
+pub(crate) async fn probe_app_access(
+    host: &str,
+    port: u16,
+    user: &str,
+    password: &str,
+    database: &str,
+) -> (Option<tokio_postgres::Client>, Option<PrimaryAppAccess>) {
+    let connected = tokio::time::timeout(
+        APP_PROBE_TIMEOUT,
+        temps_providers_postgres::query::connect_with_private_tls_ladder(
+            host, port, user, password, database,
+        ),
+    )
+    .await;
+    let client = match connected {
+        Ok(Ok(client)) => client,
+        Ok(Err(error)) => {
+            return (
+                None,
+                login_rejected_by_hba(&error.to_string()).then_some(PrimaryAppAccess::Rejected),
+            )
+        }
+        Err(_) => return (None, None),
+    };
+    let read_only = tokio::time::timeout(
+        APP_PROBE_TIMEOUT,
+        client.query_one("SHOW transaction_read_only", &[]),
+    )
+    .await;
+    let access = match read_only {
+        Ok(Ok(row)) => match row.try_get::<_, String>(0).ok().as_deref() {
+            Some("on") => Some(PrimaryAppAccess::ReadOnly),
+            Some("off") => Some(PrimaryAppAccess::Writable),
+            _ => None,
+        },
+        _ => None,
+    };
+    (Some(client), access)
+}
+
+/// Whether a failed login's error is PostgreSQL's `pg_hba.conf` rejecting
+/// it (a `reject` rule, the switchover fence's), in the server's English
+/// messages, which Temps' cluster images use. In any other language the
+/// check says nothing, and the verdict stays the monitor's.
+fn login_rejected_by_hba(error: &str) -> bool {
+    error.contains("pg_hba.conf rejects connection")
+}
+
+/// A report of the monitor's nodes from the [`MONITOR_NODES_QUERY`] rows
+/// `rows`, without replication state or Temps' own member records.
+pub(crate) fn monitor_report_from_rows(rows: &[tokio_postgres::Row]) -> ClusterHealthReport {
+    let mut report = ClusterHealthReport::unreadable(0, String::new());
+    report.monitor_error = None;
+    report.members = rows.iter().map(|row| monitor_node_row(row).1).collect();
+    report
 }
 
 impl ExternalServiceManager {
@@ -791,7 +892,12 @@ impl ExternalServiceManager {
     /// SECURITY: keeps `sslmode=require`: the self-signed connector may skip
     /// certificate authentication, but it must never downgrade this socket
     /// to cleartext. `autoctl_node` authenticates with SCRAM.
-    async fn monitor_conn_string(&self, service_id: i32, host: &str, port: i32) -> String {
+    pub(super) async fn monitor_conn_string(
+        &self,
+        service_id: i32,
+        host: &str,
+        port: i32,
+    ) -> String {
         let monitor_auth = match crate::externalsvc::postgres_cluster::load_cluster_auth_secrets(
             self.db.as_ref(),
             self.encryption_service.as_ref(),
@@ -903,17 +1009,7 @@ impl ExternalServiceManager {
 
         let nodes_rows = match tokio::time::timeout(
             PROBE_TIMEOUT,
-            monitor_client.query(
-                "SELECT nodename::text, nodehost::text, nodeport::int4, \
-                        reportedstate::text, goalstate::text, \
-                        health::int4, \
-                        EXTRACT(EPOCH FROM (now() - reporttime))::int8 AS sec_since_report, \
-                        candidatepriority::int4, \
-                        replicationquorum::bool, \
-                        nodeid::int8 \
-                 FROM pgautofailover.node",
-                &[],
-            ),
+            monitor_client.query(MONITOR_NODES_QUERY, &[]),
         )
         .await
         {
@@ -946,46 +1042,22 @@ impl ExternalServiceManager {
         // (nodeid, nodename, nodehost) — keys for the pg_stat_replication join.
         let mut replication_keys: Vec<(i64, String, String)> = Vec::new();
         for row in &nodes_rows {
-            let nodename: String = row.get(0);
-            let nodehost: String = row.get(1);
-            let nodeport: i32 = row.get(2);
-            let reported_state: String = row.get(3);
-            let goal_state: String = row.get(4);
-            let health: i32 = row.get(5);
-            let seconds_since_report: i64 = row.get(6);
-            let candidate_priority: i32 = row.get(7);
-            let replication_quorum: bool = row.get(8);
-            let node_id: i64 = row.get(9);
-            replication_keys.push((node_id, nodename.clone(), nodehost.clone()));
+            let (node_id, member) = monitor_node_row(row);
+            replication_keys.push((node_id, member.nodename.clone(), member.nodehost.clone()));
 
             // Only treat a node as primary for the pg_stat_replication
             // join if pg_auto_failover *currently* believes it's primary
             // AND the node is healthy. A stale ghost-primary
             // (`reportedstate='primary'` but `health<=0`) would otherwise
             // route us to a dead host and the panel would lose sync data.
-            if live_state_is_writable_primary(Some(&reported_state))
-                && health == 1
-                && seconds_since_report < 30
+            if live_state_is_writable_primary(Some(&member.reported_state))
+                && member.health == 1
+                && member.seconds_since_report < 30
             {
-                primary_member_name = Some(nodename.clone());
+                primary_member_name = Some(member.nodename.clone());
             }
 
-            by_name.insert(
-                nodename.clone(),
-                ClusterMemberHealth {
-                    nodename,
-                    nodehost,
-                    nodeport,
-                    reported_state,
-                    goal_state,
-                    health,
-                    seconds_since_report,
-                    candidate_priority,
-                    replication_quorum,
-                    sync_state: None,
-                    replay_lag_ms: None,
-                },
-            );
+            by_name.insert(member.nodename.clone(), member);
         }
 
         // ---- replication state from the primary, best-effort ----
@@ -1013,6 +1085,8 @@ impl ExternalServiceManager {
             None => None,
         };
 
+        let mut primary_app_access = None;
+        let access_probe = self.switchovers.access_probe_begins(service.id);
         if let Some((primary_host, primary_port)) = trusted_primary_endpoint {
             let app_creds = self
                 .get_service_parameters(service.id)
@@ -1038,18 +1112,11 @@ impl ExternalServiceManager {
                 });
 
             if let Some((user, password, database)) = app_creds {
-                if let Ok(Ok(primary_client)) = tokio::time::timeout(
-                    PROBE_TIMEOUT,
-                    temps_providers_postgres::query::connect_with_private_tls_ladder(
-                        &primary_host,
-                        primary_port,
-                        &user,
-                        &password,
-                        &database,
-                    ),
-                )
-                .await
-                {
+                let (primary_client, access) =
+                    probe_app_access(&primary_host, primary_port, &user, &password, &database)
+                        .await;
+                primary_app_access = access;
+                if let Some(primary_client) = primary_client {
                     if let Ok(Ok(rep_rows)) = tokio::time::timeout(
                         PROBE_TIMEOUT,
                         primary_client.query(
@@ -1085,6 +1152,13 @@ impl ExternalServiceManager {
             }
         }
 
+        let primary_refusal = self.switchovers.note_primary_access(
+            service.id,
+            primary_member_name.as_deref(),
+            primary_app_access,
+            access_probe,
+        );
+
         // Stable-order output: by candidate_priority desc, then nodename
         // ascending so the UI doesn't reshuffle on every poll.
         let mut rows: Vec<ClusterMemberHealth> = by_name.into_values().collect();
@@ -1094,15 +1168,27 @@ impl ExternalServiceManager {
                 .then(a.nodename.cmp(&b.nodename))
         });
         let down_members = down_members_in(&members, &rows);
+        let data_members = members
+            .iter()
+            .filter(|m| is_role_data_member(&m.role))
+            .map(|m| crate::services::RecordedDataMember {
+                container_name: m.container_name.clone(),
+                ordinal: m.ordinal,
+                status: m.status.clone(),
+            })
+            .collect();
         let members = rows;
 
         ClusterHealthReport {
             configured_standbys,
             down_members,
+            data_members,
             checked_at: chrono::Utc::now(),
             monitor_response_ms,
             members,
             monitor_error: None,
+            primary_app_access,
+            primary_refusal,
         }
     }
 

@@ -50,7 +50,7 @@ jobs:
   cargo-audit:
     name: Rust Dependency Audit (cargo-audit)
     env:
-      AUDIT_IGNORE: RUSTSEC-2025-0134,RUSTSEC-2023-0071,RUSTSEC-2024-0388,RUSTSEC-2026-0253,RUSTSEC-2024-0449,RUSTSEC-2025-0141,RUSTSEC-2026-0387,RUSTSEC-2026-0440,RUSTSEC-2026-0543,RUSTSEC-2026-0555,RUSTSEC-2026-0620
+      AUDIT_IGNORE: RUSTSEC-2025-0134,RUSTSEC-2023-0071,RUSTSEC-2024-0388,RUSTSEC-2026-0253,RUSTSEC-2024-0449,RUSTSEC-2025-0141,RUSTSEC-2026-0387,RUSTSEC-2026-0440,RUSTSEC-2026-0543,RUSTSEC-2026-0555,RUSTSEC-2026-0620,RUSTSEC-2026-0374
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -137,6 +137,18 @@ jobs:
       #   chrono is the workspace-wide date type and is required by sea-orm;
       #   chrono-tz comes with it for timezone handling. Neither has a
       #   maintained drop-in replacement yet. Drop both once one exists.
+      # - RUSTSEC-2026-0374 (basic-toml 0.1.10): archived by its author; no
+      #   vulnerability reported. No workspace crate uses it. Its only
+      #   dependent is i18n-config, whose only dependents are the
+      #   i18n-embed-fl and i18n-embed-impl proc-macros. They read age's own
+      #   i18n.toml while compiling age (microsandbox's `local` feature ->
+      #   age), so basic-toml runs inside the compiler and is not linked into
+      #   any Temps binary. Checked 2026-12-07: every i18n-config release
+      #   since 0.4.7 uses basic-toml, every i18n-embed-fl/-impl release
+      #   requires `i18n-config ^0.4.7`, and every age release (through
+      #   0.13.0) uses those, so no upgrade drops it. A temps-core guard test
+      #   fails if basic-toml or i18n-config gains another dependent. Drop
+      #   this entry once i18n-config moves to the `toml` crate.
       #
       # The four below are vulnerability/unsoundness advisories (not "unmaintained"
       # notices). A version bump here cannot clear any of them: either no fix is
@@ -190,7 +202,7 @@ jobs:
       # dependency graph, which can fail independently of this repository's
       # Cargo.lock (for example, when an upstream build-only crate is broken).
       - name: Install cargo-audit
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
         with:
           tool: cargo-audit@0.22.2
           fallback: none
@@ -239,7 +251,7 @@ jobs:
           toolchain: 1.99.1
 
       - name: Install cargo-deny
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
         with:
           tool: cargo-deny@0.20.2
           fallback: none

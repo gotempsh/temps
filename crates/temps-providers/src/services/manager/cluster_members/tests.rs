@@ -327,6 +327,9 @@ fn standing_blocks_deletion_of_a_wait_primary_member() {
     let report = |members| ClusterHealthReport {
         configured_standbys: 0,
         down_members: Vec::new(),
+        data_members: Vec::new(),
+        primary_app_access: None,
+        primary_refusal: None,
         checked_at: chrono::Utc::now(),
         monitor_response_ms: 5,
         monitor_error: None,
@@ -2030,6 +2033,9 @@ fn the_primary_guard_knows_a_member_by_its_legacy_monitor_name() {
             cluster_member_health("node-2", "secondary"),
         ],
         down_members: Vec::new(),
+        data_members: Vec::new(),
+        primary_app_access: None,
+        primary_refusal: None,
     };
     let mut member = cluster_member(1, "replica", "running");
     member.container_name = "postgres-orders-1".to_string();
@@ -2061,6 +2067,9 @@ fn another_primary_is_confirmed_only_by_a_readable_unambiguous_monitor() {
         monitor_error,
         members,
         down_members: Vec::new(),
+        data_members: Vec::new(),
+        primary_app_access: None,
+        primary_refusal: None,
     };
 
     assert_eq!(
@@ -2150,6 +2159,9 @@ fn a_standby_may_go_while_a_primary_with_a_silent_agent_still_serves() {
     let report = |primary_row| ClusterHealthReport {
         configured_standbys: 2,
         down_members: Vec::new(),
+        data_members: Vec::new(),
+        primary_app_access: None,
+        primary_refusal: None,
         checked_at: chrono::Utc::now(),
         monitor_response_ms: 5,
         monitor_error: None,
@@ -2226,6 +2238,9 @@ async fn a_removal_is_admitted_on_the_monitor_read_taken_under_its_lock() {
     let health = |other_health: Option<i32>| ClusterHealthReport {
         configured_standbys: 2,
         down_members: Vec::new(),
+        data_members: Vec::new(),
+        primary_app_access: None,
+        primary_refusal: None,
         checked_at: chrono::Utc::now(),
         monitor_response_ms: 5,
         monitor_error: other_health
@@ -2417,6 +2432,9 @@ async fn a_member_that_registered_since_the_request_keeps_the_usual_floor() {
         let health = ClusterHealthReport {
             configured_standbys: 1,
             down_members: Vec::new(),
+            data_members: Vec::new(),
+            primary_app_access: None,
+            primary_refusal: None,
             checked_at: chrono::Utc::now(),
             monitor_response_ms: 5,
             monitor_error: None,

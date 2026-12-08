@@ -46,7 +46,7 @@ use temps_entities::deployment_config::{
 };
 use temps_entities::{deployments, environments, projects, settings};
 use temps_proxy::config::ProxyConfig;
-use temps_proxy::proxy::{LoadBalancer, ProxyContext};
+use temps_proxy::proxy::LoadBalancer;
 use temps_proxy::services::{ProjectContextResolverImpl, UpstreamResolverImpl};
 use temps_proxy::traits::{ProjectContextResolver, UpstreamResolver};
 use temps_routes::{BackendEntry, BackendType, CachedPeerTable, RouteInfo};
@@ -285,6 +285,7 @@ fn app_route(project_id: i32, configure: impl FnOnce(&mut environments::Model)) 
                 tier: 0,
                 capacity: None,
                 check_health: false,
+                direct: None,
                 pinned: None,
                 address: "127.0.0.1:9".to_string(),
                 container_id: None,
@@ -528,7 +529,7 @@ async fn drive(lb: &LoadBalancer, scenario: &Scenario, request: &[u8]) -> (bool,
     client.write_all(request).await.unwrap();
     let mut session = Session::new_h1(Box::new(server) as pingora_core::protocols::Stream);
     assert!(session.read_request().await.unwrap(), "request must parse");
-    let mut ctx: ProxyContext = lb.new_ctx();
+    let mut ctx = lb.new_ctx();
 
     let (answered, sample) = if scenario.all_hooks {
         measure(async {

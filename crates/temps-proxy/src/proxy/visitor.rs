@@ -353,7 +353,7 @@ mod visitor_tests {
         let mut ctx = lb.new_ctx();
         ctx.user_agent = BROWSER.to_string();
         ctx.host = "app.example.com".to_string();
-        ctx
+        *ctx
     }
 
     #[tokio::test]

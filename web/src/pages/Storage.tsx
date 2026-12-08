@@ -9,6 +9,7 @@ import {
 } from '@/api/client/@tanstack/react-query.gen'
 import { ExternalServiceInfo } from '@/api/client/types.gen'
 import {
+  displayedServiceStatus,
   listServiceHealthStatuses,
   type HealthStatus,
 } from '@/lib/service-health'
@@ -313,7 +314,10 @@ function ServiceStatusDot({ status }: { status: string }) {
   const tone =
     status === 'running' || status === 'active' || status === 'ready'
       ? 'bg-success'
-      : status === 'error' || status === 'failed' || status === 'unavailable'
+      : status === 'error' ||
+          status === 'failed' ||
+          status === 'unavailable' ||
+          status === 'down'
         ? 'bg-destructive'
         : status === 'pending' ||
             status === 'initializing' ||
@@ -472,7 +476,9 @@ function ServiceCard({
 
       <div className="mt-auto flex items-center justify-between gap-3 border-t pt-3 text-xs text-muted-foreground">
         <div className="flex min-w-0 items-center gap-3">
-          <ServiceStatusDot status={service.status} />
+          <ServiceStatusDot
+            status={displayedServiceStatus(service.status, health)}
+          />
           <span className="truncate">
             Created <TimeAgo date={service.created_at} />
           </span>

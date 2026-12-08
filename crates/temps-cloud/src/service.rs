@@ -1680,14 +1680,21 @@ impl CloudService {
             .filter(temps_entities::backups::Column::S3SourceId.eq(source.id))
             .count(self.db.as_ref())
             .await?;
-        if schedule_count > 0 || backup_count > 0 {
+        // Per-database dumps keep only their key: without the source they
+        // could no longer be downloaded, restored or deleted from storage.
+        let database_backup_count = temps_entities::database_backups::Entity::find()
+            .filter(temps_entities::database_backups::Column::S3SourceId.eq(source.id))
+            .count(self.db.as_ref())
+            .await?;
+        if schedule_count > 0 || backup_count > 0 || database_backup_count > 0 {
             tracing::warn!(
                 s3_source_id = source.id,
                 schedule_count,
                 backup_count,
-                "Cloud-managed S3 source is still referenced by backup schedules or records; \
-                 leaving it in place on disconnect instead of cascading away backup history. \
-                 Remove the schedules, then delete the source manually."
+                database_backup_count,
+                "Cloud-managed S3 source is still referenced by backup schedules, backup \
+                 records or per-database dumps; leaving it in place on disconnect instead of \
+                 cascading away backup history. Remove them, then delete the source manually."
             );
             return Ok(false);
         }
@@ -2215,6 +2222,41 @@ mod tests {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         }
+    }
+
+    #[tokio::test]
+    async fn disconnect_keeps_a_managed_source_that_holds_per_database_dumps() {
+        let count_row = |count: i64| {
+            let mut row = std::collections::BTreeMap::new();
+            row.insert("num_items".to_string(), sea_orm::Value::BigInt(Some(count)));
+            row
+        };
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![managed_row(4, "temps-cloud-tenant-abc")]])
+                // No schedules, no whole-server backups, two per-database dumps.
+                .append_query_results(vec![vec![count_row(0)]])
+                .append_query_results(vec![vec![count_row(0)]])
+                .append_query_results(vec![vec![count_row(2)]])
+                .into_connection(),
+        );
+        let service = test_cloud_service(db.clone());
+
+        let removed = service
+            .remove_managed_backup_source()
+            .await
+            .expect("the lookups succeed");
+
+        assert!(!removed, "the source still holds per-database dumps");
+        drop(service);
+        let db = Arc::try_unwrap(db).expect("service must release the mock database");
+        assert!(
+            !db.into_transaction_log()
+                .iter()
+                .flat_map(|transaction| transaction.statements())
+                .any(|statement| statement.sql.starts_with("DELETE")),
+            "the source must not be deleted"
+        );
     }
 
     #[tokio::test]

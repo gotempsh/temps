@@ -16,7 +16,7 @@ use temps_entities::{external_services, nodes};
 // use crate::routes::types::external_services::EnvironmentVariableInfo;
 use temps_core::EncryptionService;
 
-mod cluster_state;
+pub(crate) mod cluster_state;
 pub(crate) use cluster_state::FAILOVER_WITHOUT_WRITER;
 mod cluster_topology;
 mod engine_selection;
@@ -33,6 +33,8 @@ mod service_metadata;
 mod test_support;
 #[cfg(test)]
 pub(crate) use test_support::environment_preview_project;
+#[cfg(all(test, feature = "docker-tests"))]
+pub(crate) use test_support::LocalClusterHealth;
 mod transactions;
 mod types;
 
@@ -52,8 +54,16 @@ pub use manager::{
     MEMBER_REMOVING_STATUS, MEMBER_RESTART_BASE_DELAY, MEMBER_RESTART_CLAIM_STATUS,
     MEMBER_RESTART_MAX_DELAY, MEMBER_RESTART_STABLE_AFTER,
 };
+pub use manager::{
+    decision_still_holds, unwritable_primary_verdict, FormationState, UnwritablePrimaryEpisodes,
+    UnwritablePrimaryFailover, UnwritablePrimaryFailoverAudit, UnwritablePrimaryFailoverError,
+    UnwritablePrimaryVerdict, UNWRITABLE_PRIMARY_FAILOVER_AFTER,
+    UNWRITABLE_PRIMARY_FAILOVER_TIMEOUT, UNWRITABLE_PRIMARY_RETRY_AFTER,
+};
 #[cfg(all(test, feature = "docker-tests"))]
-pub(crate) use manager::{members_to_drop, monitor_has_live_writer};
+pub(crate) use manager::{
+    members_to_drop, monitor_has_live_writer, monitor_report_from_rows, MONITOR_NODES_QUERY,
+};
 pub use manager::{routes_to, OverlayRestoreNetwork};
 pub use manager::{
     service_overrides, HealthcheckApplied, HealthcheckCapability, ServiceHealthcheck,
@@ -69,6 +79,7 @@ pub use manager::{
     ServiceDeletion, ServiceOnLostNode, LOST_NODE_ALARM_REASON, LOST_NODE_RECOVERY_HEARTBEAT_SECS,
     MEMBER_STATUS_UNREACHABLE, SERVICE_STATUS_UNAVAILABLE,
 };
+pub use manager::{FencedMemberStatus, SwitchoverPhase, SwitchoverRegistry, SwitchoverStatus};
 pub use manager::{
     InventoryError, InventoryRole, LinkedDatabase, LinkedEnvironment, PostgresInventory,
     ServiceLinkedDatabases, MAX_INVENTORY_ENTRIES,
@@ -196,6 +207,9 @@ pub struct ExternalServiceManager {
     /// the plugin replaces it with the process's shared one, which the
     /// control plane's forwarder and the node API read.
     primary_endpoints: Arc<temps_network::primary_endpoint::PrimaryEndpointTable>,
+    /// Each cluster's last switchover and the members Temps fenced (F-ha-21),
+    /// for the cluster health report. Shared by every clone.
+    switchovers: Arc<SwitchoverRegistry>,
 }
 
 impl ExternalServiceManager {
@@ -235,6 +249,7 @@ impl ExternalServiceManager {
             worker_credentials,
             cpu_limits_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             primary_endpoints: Arc::default(),
+            switchovers: Arc::default(),
         }
     }
 
@@ -263,6 +278,7 @@ impl ExternalServiceManager {
             worker_credentials,
             cpu_limits_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             primary_endpoints: Arc::default(),
+            switchovers: Arc::default(),
         }
     }
 

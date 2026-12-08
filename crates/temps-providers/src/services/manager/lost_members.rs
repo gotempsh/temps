@@ -119,6 +119,11 @@ pub(crate) fn monitor_has_live_writer(monitor: &[ClusterMemberHealth]) -> bool {
 /// former primary's diverged WAL, while a dropped one can never rejoin. If
 /// the writer is lost later, the next sweep finds none and drops then.
 ///
+/// A member whose keeper still reports to the monitor is never dropped
+/// either: see the unwritable-primary failover (F-ha-20), which handles a
+/// primary that reports but takes no writes and defers to this sweep once
+/// its keeper goes quiet.
+///
 /// [`lost_with_its_node`]: crate::services::cluster_state::lost_with_its_node
 pub(crate) fn members_to_drop(
     members: &[service_members::Model],
@@ -138,6 +143,14 @@ pub(crate) fn members_to_drop(
                     true,
                     crate::services::cluster_state::monitor_row_is_fresh(row),
                 ) && row.health != 1
+                    // Its keeper still reports, so it is not lost to
+                    // pg_auto_failover (it reports its WAL position and
+                    // blocks no election). A primary like that taking no
+                    // writes is the unwritable-primary failover's to
+                    // handle (F-ha-20), which leaves it able to rejoin; a
+                    // forced drop never would. The two never both act:
+                    // that failover holds once the keeper stops reporting.
+                    && !crate::services::cluster_state::keeper_reports(row)
             })?;
             Some(LostClusterMember {
                 member_id: member.id,
@@ -844,6 +857,7 @@ mod tests {
             replication_quorum: true,
             sync_state: None,
             replay_lag_ms: None,
+            reported_lsn: None,
         }
     }
 
@@ -878,6 +892,9 @@ mod tests {
         ClusterHealthReport {
             configured_standbys: 1,
             down_members: Vec::new(),
+            data_members: Vec::new(),
+            primary_app_access: None,
+            primary_refusal: None,
             checked_at: Utc::now(),
             monitor_response_ms: 5,
             members,
@@ -1693,5 +1710,45 @@ mod tests {
         let members = vec![on_node(1, 11)];
         let monitor = vec![row("postgres-ha-1", 0, 300)];
         assert!(members_to_drop(&members, &HashSet::from([11]), &monitor).is_empty());
+    }
+
+    /// #2322 and #2323 never both act on one cluster: a lost primary whose
+    /// keeper still reports while it takes no writes is the
+    /// unwritable-primary failover's (it can rejoin afterwards), not the
+    /// sweep's; once its keeper goes quiet the failover holds, and the
+    /// sweep drops it.
+    #[test]
+    fn the_sweep_and_the_unwritable_primary_failover_never_both_act() {
+        use crate::services::{unwritable_primary_verdict, UnwritablePrimaryVerdict};
+        let members = vec![marked_on_node(1, 11), on_node(2, 12)];
+        let lost_nodes = HashSet::from([11]);
+        let monitor = |seconds_since_report: i64| {
+            let mut primary = row("postgres-ha-1", 0, seconds_since_report);
+            primary.goal_state = "primary".to_string();
+            primary.reported_lsn = Some(0x0300_0000);
+            vec![
+                primary,
+                crate::services::test_support::cluster_member_health("postgres-ha-2", "secondary"),
+            ]
+        };
+        for secs in [0, 5, 29, 30, 45, 120] {
+            let rows = monitor(secs);
+            let report = crate::services::test_support::health_report(rows.clone());
+            let failover = matches!(
+                unwritable_primary_verdict(&report),
+                UnwritablePrimaryVerdict::FailOver { .. }
+            );
+            let dropped = !members_to_drop(&members, &lost_nodes, &rows).is_empty();
+            assert!(
+                !(failover && dropped),
+                "both act with the keeper last heard {secs}s ago"
+            );
+            // The keeper still reporting: the failover's; silent: the sweep's.
+            assert_eq!(
+                (failover, dropped),
+                (secs < 30, secs >= 30),
+                "keeper last heard {secs}s ago"
+            );
+        }
     }
 }

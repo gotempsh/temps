@@ -142,6 +142,7 @@ impl Permission {
             | Permission::BackupsWrite
             | Permission::BackupsDelete
             | Permission::BackupsCreate
+            | Permission::DatabaseBackupsCreate
             | Permission::CronsWrite
             | Permission::CronsDelete
             | Permission::CronsCreate
