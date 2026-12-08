@@ -146,8 +146,10 @@ mod tests {
     fn malloc_called_from_c_is_served_by_jemalloc() {
         const SIZE: usize = 1 << 20;
         let before = allocated_by_this_thread();
+        // `black_box`: an optimized build otherwise drops an allocation that
+        // is only written to and freed, and there is nothing to count.
         // SAFETY: a plain allocation, written to and freed below.
-        let block = unsafe { libc::malloc(SIZE) };
+        let block = std::hint::black_box(unsafe { libc::malloc(std::hint::black_box(SIZE)) });
         assert!(!block.is_null());
         // SAFETY: `block` is `SIZE` writable bytes.
         unsafe { std::ptr::write_bytes(block.cast::<u8>(), 1, SIZE) };
