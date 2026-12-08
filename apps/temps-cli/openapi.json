@@ -168370,7 +168370,7 @@
     },
     "/projects/{project_id}/analytics/persons/timeline": {
       "get": {
-        "description": "Answers \"what did this user do before they churned / hit the error /\npaid?\": page views labelled by device, custom events, conversions, survey\nresponses, flag evaluations, errors, replays, emails sent, opened and\nclicked, and revenue, newest first. Bounded to a window (default the last\n90 days, at most 366) and paginated with `cursor`. Sources that cannot be\nlinked (no goals defined, no `email` or `customer_ref` trait) are listed\nin `unavailable_sources` with the reason. Called by the assistant, the\ntimeline leaves out payments (listed in `unavailable_sources`): the\nrevenue tools it can use show totals only. Example:\n`GET /projects/12/analytics/persons/timeline?user_id=u_123&limit=50`.",
+        "description": "Answers \"what did this user do before they churned / hit the error /\npaid?\": page views labelled by device, custom events, conversions, survey\nresponses, flag evaluations, errors, replays, emails sent, opened and\nclicked, and revenue, newest first. Errors need `error_tracking:read` and\nemails `emails:read`; without them they are listed in\n`unavailable_sources`. Bounded to a window (default the last\n90 days, at most 366) and paginated with `cursor`. Sources that cannot be\nlinked (no goals defined, no `email` or `customer_ref` trait) are listed\nin `unavailable_sources` with the reason. Called by the assistant, the\ntimeline leaves out payments (listed in `unavailable_sources`): the\nrevenue tools it can use show totals only. Example:\n`GET /projects/12/analytics/persons/timeline?user_id=u_123&limit=50`.",
         "operationId": "get_analytics_person_timeline",
         "parameters": [
           {
@@ -188543,7 +188543,7 @@
     },
     "/projects/{project_id}/exports/events.csv": {
       "get": {
-        "description": "One row per event, oldest first, in pages of 5,000, over at most 366\ndays (default the last 30) and at most `max_rows` events (default and\nmost 1,000,000). When `max_rows` leaves matching events out, the\n`X-Temps-Export-Truncated` header is `true` and the last row's first\ncell starts with `#truncated` and names the timestamp and id to resume\nfrom; otherwise the header is `false`. Columns: id,\ntimestamp, environment_id, session_id, visitor_id, event_type,\nevent_name, pathname, page_title, referrer_hostname, channel,\nutm_source, utm_medium, utm_campaign, browser, operating_system,\ndevice_type, country, language, properties (JSON). Query strings, full\nURLs and user agents are left out. Text a spreadsheet would run as a\nformula is prefixed with `'`. Two exports run at once per server; a\nthird gets 429. A client that takes no data for 60 seconds, or an\nexport running over 30 minutes, is cut off and frees its slot. A\nfailure after the first page ends the body early instead of finishing\nit. Example:\n`GET /projects/12/exports/events.csv?start=2026-11-01T00:00:00Z&event_name=signup`.",
+        "description": "One row per event, oldest first, in pages of 5,000, over at most 366\ndays (default the last 30) and at most `max_rows` events (default and\nmost 1,000,000). When `max_rows` leaves matching events out, the\n`X-Temps-Export-Truncated` header is `true` and the last row's first\ncell starts with `#truncated` and names the `start` and `after_id` to\nresume with; otherwise the header is `false`. Columns: id,\ntimestamp, environment_id, session_id, visitor_id, event_type,\nevent_name, pathname, page_title, referrer_hostname, channel,\nutm_source, utm_medium, utm_campaign, browser, operating_system,\ndevice_type, country, language, properties (JSON). Query strings, full\nURLs and user agents are left out. Text a spreadsheet would run as a\nformula is prefixed with `'`. Two exports run at once per server; a\nthird gets 429. A client that takes no data for 60 seconds, or an\nexport running over 30 minutes, is cut off and frees its slot. A\nfailure after the first page ends the body early instead of finishing\nit. Example:\n`GET /projects/12/exports/events.csv?start=2026-11-01T00:00:00Z&event_name=signup`.",
         "operationId": "export_events_csv",
         "parameters": [
           {
@@ -188613,6 +188613,16 @@
               "minimum": 0,
               "type": "integer"
             }
+          },
+          {
+            "description": "Resume a truncated export: skip events at exactly `start` whose id is\nat or below this one. Needs `start`; both come from the `#truncated`\nrow.",
+            "in": "query",
+            "name": "after_id",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
           }
         ],
         "responses": {
@@ -188635,7 +188645,7 @@
             }
           },
           "400": {
-            "description": "Invalid window, max_rows or event_name"
+            "description": "Invalid window, max_rows or event_name, or after_id without start"
           },
           "401": {
             "description": "Unauthorized"

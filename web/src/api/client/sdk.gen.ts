@@ -10193,7 +10193,9 @@ export const getAnalyticsPerson = <ThrowOnError extends boolean = false>(options
  * Answers "what did this user do before they churned / hit the error /
  * paid?": page views labelled by device, custom events, conversions, survey
  * responses, flag evaluations, errors, replays, emails sent, opened and
- * clicked, and revenue, newest first. Bounded to a window (default the last
+ * clicked, and revenue, newest first. Errors need `error_tracking:read` and
+ * emails `emails:read`; without them they are listed in
+ * `unavailable_sources`. Bounded to a window (default the last
  * 90 days, at most 366) and paginated with `cursor`. Sources that cannot be
  * linked (no goals defined, no `email` or `customer_ref` trait) are listed
  * in `unavailable_sources` with the reason. Called by the assistant, the
@@ -13138,8 +13140,8 @@ export const exportBreakdownCsv = <ThrowOnError extends boolean = false>(options
  * days (default the last 30) and at most `max_rows` events (default and
  * most 1,000,000). When `max_rows` leaves matching events out, the
  * `X-Temps-Export-Truncated` header is `true` and the last row's first
- * cell starts with `#truncated` and names the timestamp and id to resume
- * from; otherwise the header is `false`. Columns: id,
+ * cell starts with `#truncated` and names the `start` and `after_id` to
+ * resume with; otherwise the header is `false`. Columns: id,
  * timestamp, environment_id, session_id, visitor_id, event_type,
  * event_name, pathname, page_title, referrer_hostname, channel,
  * utm_source, utm_medium, utm_campaign, browser, operating_system,

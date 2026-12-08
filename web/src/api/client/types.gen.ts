@@ -100752,13 +100752,19 @@ export type ExportEventsCsvData = {
          * Stop after this many events, 1 to 1,000,000. Default 1,000,000.
          */
         max_rows?: number;
+        /**
+         * Resume a truncated export: skip events at exactly `start` whose id is
+         * at or below this one. Needs `start`; both come from the `#truncated`
+         * row.
+         */
+        after_id?: number;
     };
     url: '/projects/{project_id}/exports/events.csv';
 };
 
 export type ExportEventsCsvErrors = {
     /**
-     * Invalid window, max_rows or event_name
+     * Invalid window, max_rows or event_name, or after_id without start
      */
     400: unknown;
     /**
