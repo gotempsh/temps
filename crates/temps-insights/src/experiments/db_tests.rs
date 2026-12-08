@@ -53,7 +53,8 @@ impl NotificationService for Notifications {
     }
 }
 
-/// A notification service whose sends all fail.
+/// A notification service no destination of which accepts anything. Like
+/// the real one, its plain send still succeeds.
 struct Undeliverable;
 
 #[async_trait]
@@ -66,7 +67,14 @@ impl NotificationService for Undeliverable {
         &self,
         _notification: NotificationData,
     ) -> Result<(), NotificationError> {
-        Err(NotificationError::SendError("smtp unreachable".into()))
+        Ok(())
+    }
+
+    async fn send_notification_confirmed(
+        &self,
+        _notification: NotificationData,
+    ) -> Result<bool, NotificationError> {
+        Ok(false)
     }
 
     async fn is_configured(&self) -> Result<bool, NotificationError> {
@@ -346,7 +354,7 @@ async fn an_experiment_runs_reports_and_stops_itself_on_a_breach() {
         .await
         .expect("read")
         .expect("experiment");
-    // A warning that failed to send is not recorded as sent: the checks
+    // A warning that reached nobody is not recorded as sent: the checks
     // below still send it.
     let mut failed = TickOutcome::default();
     SafetyChecker::new(

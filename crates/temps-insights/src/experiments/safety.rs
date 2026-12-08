@@ -335,8 +335,16 @@ impl SafetyChecker {
             metadata,
             bypass_throttling: false,
         };
-        match self.notifications.send_notification(notification).await {
-            Ok(()) => true,
+        match self
+            .notifications
+            .send_notification_confirmed(notification)
+            .await
+        {
+            Ok(true) => true,
+            Ok(false) => {
+                warn!("An experiment safety notification reached no destination");
+                false
+            }
             Err(e) => {
                 warn!(error = %e, "Failed to send an experiment safety notification");
                 false
