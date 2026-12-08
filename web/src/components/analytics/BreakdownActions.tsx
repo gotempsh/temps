@@ -9,6 +9,7 @@ import { DIMENSIONS, type DimensionKey } from './DimensionList-shared'
 import {
   breakdownAggregation,
   breakdownColumn,
+  breakdownCustomEventsOnly,
   breakdownWindowDays,
 } from './breakdown-export'
 
@@ -29,6 +30,7 @@ export function BreakdownActions({
   const column = breakdownColumn(dimension)
   if (!column) return null
   const aggregation = breakdownAggregation(dimension)
+  const customEventsOnly = breakdownCustomEventsOnly(dimension) || undefined
   return (
     <div className="flex flex-wrap justify-end gap-2">
       <ExportCsvButton
@@ -42,6 +44,7 @@ export function BreakdownActions({
               start: startDate?.toISOString(),
               end: endDate?.toISOString(),
               environment_id: environmentId,
+              custom_events_only: customEventsOnly,
             },
             parseAs: 'blob',
             throwOnError: true,
@@ -57,6 +60,7 @@ export function BreakdownActions({
           aggregation_level: aggregation,
           environment_id: environmentId ?? null,
           window_days: breakdownWindowDays(startDate, endDate),
+          custom_events_only: customEventsOnly ?? null,
         }}
       />
     </div>

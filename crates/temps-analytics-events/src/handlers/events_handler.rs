@@ -532,6 +532,7 @@ pub async fn get_property_breakdown(
         operating_system: query.filter_os,
         channel: query.filter_channel,
         referrer: query.filter_referrer,
+        custom_events_only: query.custom_events_only.unwrap_or(false),
     };
 
     let spec = PropertyBreakdownSpec::new(

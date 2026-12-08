@@ -6,6 +6,7 @@ import { dimensionOfColumn } from '@/components/insights/saved-insight-href'
 import {
   breakdownAggregation,
   breakdownColumn,
+  breakdownCustomEventsOnly,
   breakdownWindowDays,
 } from './breakdown-export'
 
@@ -24,6 +25,11 @@ test('a saved breakdown keeps 1 to 90 days of the range', () => {
   expect(breakdownWindowDays(new Date('2025-01-01T00:00:00Z'), end)).toBe(90)
   expect(breakdownWindowDays(new Date('2026-12-06T23:00:00Z'), end)).toBe(1)
   expect(breakdownWindowDays(undefined, end)).toBe(30)
+})
+
+test('only the events page keeps to custom events', () => {
+  expect(breakdownCustomEventsOnly('events')).toBe(true)
+  expect(breakdownCustomEventsOnly('browsers')).toBe(false)
 })
 
 test('the events page counts events, every other dimension visitors', () => {

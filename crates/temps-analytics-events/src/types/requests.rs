@@ -292,6 +292,9 @@ pub struct PropertyBreakdownQuery {
     /// breakdown percentages share a denominator with the headline counts,
     /// which always exclude crawlers.
     pub include_crawlers: Option<bool>,
+    /// Only custom events: none without a name, and no page views, page
+    /// leaves or heartbeats. The population of the console's Events page.
+    pub custom_events_only: Option<bool>,
 }
 
 /// Optional filters for property breakdown drill-downs.
@@ -310,6 +313,9 @@ pub struct PropertyBreakdownFilters {
     pub channel: Option<String>,
     /// Filter by referrer hostname (for referrer -> pages drill-downs)
     pub referrer: Option<String>,
+    /// Only custom events: none without a name, and no page views, page
+    /// leaves or heartbeats. The population of the console's Events page.
+    pub custom_events_only: bool,
 }
 
 /// Query parameters for property timeline (group by column over time)

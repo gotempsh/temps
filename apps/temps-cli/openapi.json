@@ -11696,7 +11696,7 @@
             "type": "number"
           },
           "method": {
-            "description": "`normal_approximation` (a difference of two proportions) or\n`seasonal_baseline` (a 95% prediction interval from the spread of the\nsame clock hours on earlier periods, never narrower than chance).",
+            "description": "`normal_approximation` (a difference of two proportions),\n`seasonal_baseline` (a 95% prediction interval from the spread of the\nsame clock hours on earlier periods, never narrower than chance) or\n`poisson_difference` (a count or an amount against the window just\nbefore, with the noise chance alone gives each; \"what changed\").",
             "type": "string"
           },
           "upper": {
@@ -63492,8 +63492,18 @@
             "format": "date-time",
             "type": "string"
           },
+          "customer_refs_kept": {
+            "description": "`customer_ref` traits whose billing records were kept, for the same\nreasons: set by the browser, or shared with another person (two\npeople of one company can share a billing customer).",
+            "format": "int64",
+            "type": "integer"
+          },
           "emails_deleted": {
             "description": "Sent emails addressed only to the person, deleted with their opens\nand clicks.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "emails_kept": {
+            "description": "Email addresses among the person's traits whose mail was kept: the\nbrowser set the address (so the backend never vouched for it), or a\nvisitor of another person in the project carries it too.",
             "format": "int64",
             "type": "integer"
           },
@@ -63622,6 +63632,8 @@
           "error_groups_redacted",
           "notifications_deleted",
           "alarms_deleted",
+          "emails_kept",
+          "customer_refs_kept",
           "attempts",
           "replica_visitors_pending",
           "created_at"
@@ -68327,6 +68339,13 @@
           "aggregation_level": {
             "$ref": "#/components/schemas/AggregationLevel",
             "description": "Aggregation level"
+          },
+          "custom_events_only": {
+            "description": "Only custom events: none without a name, and no page views, page\nleaves or heartbeats. The population of the console's Events page.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "deployment_id": {
             "description": "Optional deployment filter",
@@ -78836,6 +78855,13 @@
                   {
                     "type": "null"
                   }
+                ]
+              },
+              "custom_events_only": {
+                "description": "Only custom events: none without a name, and no page views, page\nleaves or heartbeats. The population of the console's Events page.",
+                "type": [
+                  "boolean",
+                  "null"
                 ]
               },
               "environment_id": {
@@ -93737,13 +93763,21 @@
               "null"
             ]
           },
+          "traits_cleared": {
+            "description": "The traits removed with it (`email`, `customer_ref`, and any other\nkey identify or enrichment set), sorted.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "visitor_id": {
             "format": "int32",
             "type": "integer"
           }
         },
         "required": [
-          "visitor_id"
+          "visitor_id",
+          "traits_cleared"
         ],
         "type": "object"
       },
@@ -188457,6 +188491,15 @@
               "format": "int32",
               "minimum": 0,
               "type": "integer"
+            }
+          },
+          {
+            "description": "Only custom events: none without a name, and no page views, page\nleaves or heartbeats. The population of the console's Events page.",
+            "in": "query",
+            "name": "custom_events_only",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],

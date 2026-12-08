@@ -3,10 +3,7 @@
 
 import { useQuery } from '@tanstack/react-query'
 import { listExperimentsOptions } from '@/api/client/@tanstack/react-query.gen'
-import type {
-  ExperimentResponse,
-  FlagResponse,
-} from '@/api/client/types.gen'
+import type { ExperimentResponse, FlagResponse } from '@/api/client/types.gen'
 
 /** Each flag's running experiment, by flag key (one can run per flag). */
 export function runningByFlag(

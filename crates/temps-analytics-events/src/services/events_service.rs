@@ -775,6 +775,11 @@ impl AnalyticsEventsService {
             conditions.push(format!("e.channel = ${}", param_idx));
             param_idx += 1;
         }
+        if filters.custom_events_only {
+            conditions.push(format!(
+                "e.event_name IS NOT NULL AND e.event_name NOT IN {SYSTEM_EVENTS}"
+            ));
+        }
         if let Some(ref referrer) = filters.referrer {
             if referrer == "Direct" {
                 conditions.push("e.referrer_hostname IS NULL".to_string());
@@ -2520,6 +2525,10 @@ fn session_last_access_is_stale(
 /// Shared by both the Timescale (`events_service`) and ClickHouse
 /// (`clickhouse_backend`) `AnalyticsEvents` implementations so the two backends
 /// can't drift back into inconsistent trend semantics.
+/// Events the tracker records on its own, left out of a custom-event
+/// population, as a SQL list.
+pub(crate) const SYSTEM_EVENTS: &str = "('page_view', 'page_leave', 'heartbeat')";
+
 /// SQL for the stable id of a session column: the UUID of a
 /// `v2|<uuid>|<timestamp>` cookie, whose timestamp changes when the proxy
 /// reissues it, or the raw value of any other format.
@@ -8250,6 +8259,95 @@ pub(crate) mod tests {
             end: chrono::Utc::now(),
             split_visitor_cap: crate::services::queries::MAX_RETENTION_SPLIT_VISITORS,
         }
+    }
+
+    /// Events by name for a custom-event breakdown: the tracker's own events
+    /// and two custom ones.
+    pub(crate) const CUSTOM_EVENT_SEED: [&str; 7] = [
+        "page_view",
+        "page_view",
+        "page_view",
+        "page_leave",
+        "heartbeat",
+        "signup",
+        "signup",
+    ];
+
+    /// What both backends return for [`CUSTOM_EVENT_SEED`] grouped by event
+    /// name with `custom_events_only`: the custom events alone, as the whole.
+    pub(crate) fn assert_custom_events_only(breakdown: &crate::types::PropertyBreakdownResponse) {
+        let items: Vec<_> = breakdown
+            .items
+            .iter()
+            .map(|i| (i.value.as_str(), i.count, i.percentage.round() as i64))
+            .collect();
+        assert_eq!(items, vec![("signup", 2, 100)], "{breakdown:?}");
+    }
+
+    pub(crate) fn custom_events_spec(
+        project_id: i32,
+        start: chrono::DateTime<chrono::Utc>,
+    ) -> crate::services::queries::PropertyBreakdownSpec {
+        use crate::services::queries::{AnalyticsScope, PropertyBreakdownSpec, TimeRange};
+        PropertyBreakdownSpec::new(
+            TimeRange {
+                start,
+                end: chrono::Utc::now(),
+            },
+            AnalyticsScope::project(project_id),
+            None,
+            crate::types::PropertyColumn::EventName,
+            "events",
+            Some(20),
+            Some(crate::types::PropertyBreakdownFilters {
+                custom_events_only: true,
+                ..Default::default()
+            }),
+        )
+    }
+
+    /// Same seed and expectation as
+    /// `ch_custom_event_breakdown_leaves_out_the_tracker_s_events`.
+    #[tokio::test]
+    async fn a_custom_event_breakdown_leaves_out_the_tracker_s_events() {
+        use crate::services::traits::AnalyticsEvents;
+        use sea_orm::ConnectionTrait;
+        let Ok(test_db) = temps_test_utils::TestDatabase::with_migrations().await else {
+            println!("Database not available, skipping test");
+            return;
+        };
+        let db = test_db.connection_arc();
+        let (project, production, _, visitor) =
+            retention_project(db.as_ref(), "custom-events-breakdown").await;
+        let start = chrono::Utc::now() - chrono::Duration::hours(3);
+        let at = start + chrono::Duration::hours(1);
+        for name in CUSTOM_EVENT_SEED {
+            retention_event(
+                db.as_ref(),
+                project,
+                production,
+                visitor,
+                "s-1",
+                name,
+                None,
+                at,
+            )
+            .await;
+        }
+        // An event without a name is no custom event either.
+        db.execute(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "UPDATE events SET event_name = NULL \
+             WHERE id = (SELECT id FROM events WHERE project_id = $1 AND event_name = 'heartbeat')",
+            [project.into()],
+        ))
+        .await
+        .expect("unnamed event");
+        let breakdown = AnalyticsEventsService::new(db.clone())
+            .query_property_breakdown(custom_events_spec(project, start))
+            .await
+            .expect("breakdown");
+        assert_custom_events_only(&breakdown);
     }
 
     /// Same seed and expectation as

@@ -424,6 +424,7 @@ fn property_breakdown_sql(col: &str, sentinel: &str, count_sql: &str) -> String 
                   AND (? = 0 OR browser = ?)
                   AND (? = 0 OR operating_system = ?)
                   AND (? = 0 OR channel = ?)
+                  AND (? = 0 OR ifNull(event_name, '') NOT IN ('', 'page_view', 'page_leave', 'heartbeat'))
                   AND (? = 0
                        OR (? = 1 AND referrer_hostname = ?)
                        OR (? = 2 AND referrer_hostname = ''))
@@ -862,6 +863,7 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
             .bind(&f_os_value)
             .bind(f_channel_flag)
             .bind(&f_channel_value)
+            .bind(i32::from(f.custom_events_only))
             // Referrer filter has three states (none / equality / direct-only)
             // so it gets three params; matched by the (? = 0 OR …) chain.
             .bind(f_referrer_flag)
@@ -3215,6 +3217,39 @@ mod tests {
             .query_retention(spec(Some(RetentionSplit::ErrorInFirstSession)))
             .await;
         assert!(matches!(errors, Err(EventsError::Validation(m)) if m.contains("PostgreSQL")));
+    }
+
+    /// Same seed and expectation as
+    /// `a_custom_event_breakdown_leaves_out_the_tracker_s_events` on Timescale.
+    #[tokio::test]
+    async fn ch_custom_event_breakdown_leaves_out_the_tracker_s_events() {
+        use crate::services::events_service::tests::{
+            assert_custom_events_only, custom_events_spec, CUSTOM_EVENT_SEED,
+        };
+        let Some((backend, client, _container)) = setup_clickhouse().await else {
+            println!("SKIPPED: ClickHouse container unavailable — this test asserted NOTHING");
+            return;
+        };
+        let start = Utc::now() - Duration::hours(3);
+        let at = (start + Duration::hours(1)).timestamp_millis();
+        let rows: Vec<SeedRow> = CUSTOM_EVENT_SEED
+            .iter()
+            .enumerate()
+            .map(|(n, name)| {
+                let kind = if *name == "page_view" {
+                    "page_view"
+                } else {
+                    "custom"
+                };
+                make_row(n as i64 + 1, 44, "s-1", Some(7), kind, name, at)
+            })
+            .collect();
+        insert_rows(&client, &rows).await;
+        let breakdown = backend
+            .query_property_breakdown(custom_events_spec(44, start))
+            .await
+            .expect("breakdown");
+        assert_custom_events_only(&breakdown);
     }
 
     /// Same seed and expectation as

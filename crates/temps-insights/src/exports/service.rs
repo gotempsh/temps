@@ -27,7 +27,9 @@ use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, Quer
 use temps_analytics_events::services::{
     AnalyticsEvents, AnalyticsScope, EventPageSpec, PropertyBreakdownSpec, TimeRange,
 };
-use temps_analytics_events::types::{ExportEvent, PropertyBreakdownResponse};
+use temps_analytics_events::types::{
+    ExportEvent, PropertyBreakdownFilters, PropertyBreakdownResponse,
+};
 use temps_analytics_funnels::services::{FunnelFilter, FunnelMetrics, FunnelService};
 use temps_entities::{funnels, projects};
 use tokio::sync::Semaphore;
@@ -266,7 +268,13 @@ impl ExportService {
                 query.group_by.clone(),
                 level.as_str(),
                 Some(limit as i32),
-                None,
+                query
+                    .custom_events_only
+                    .filter(|only| *only)
+                    .map(|custom_events_only| PropertyBreakdownFilters {
+                        custom_events_only,
+                        ..Default::default()
+                    }),
             ))
             .await
             .map_err(|e| InsightsError::Dependency {

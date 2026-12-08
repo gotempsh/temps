@@ -37,11 +37,13 @@ afterEach(() => {
   window.HTMLAnchorElement.prototype.click = original.click
 })
 
-async function exportedLevel(dimension: DimensionKey): Promise<string | null> {
-  let level = null as string | null
+async function exported(
+  dimension: DimensionKey
+): Promise<URLSearchParams | null> {
+  let params = null as URLSearchParams | null
   const api = mockApi({
     'GET /projects/4/exports/breakdown.csv': (request) => {
-      level = new URL(request.url).searchParams.get('aggregation_level')
+      params = new URL(request.url).searchParams
       return new Response('value,count\n', {
         headers: { 'Content-Type': 'text/csv' },
       })
@@ -62,11 +64,16 @@ async function exportedLevel(dimension: DimensionKey): Promise<string | null> {
   await waitFor(() => expect(saved.length).toBe(1))
   api.restore()
   cleanup()
-  return level
+  return params
 }
 
 test('a breakdown CSV counts what its page counts', async () => {
-  expect(await exportedLevel('browsers')).toBe('visitors')
+  const browsers = await exported('browsers')
+  expect(browsers?.get('aggregation_level')).toBe('visitors')
+  expect(browsers?.get('custom_events_only')).toBeNull()
   saved.length = 0
-  expect(await exportedLevel('events')).toBe('events')
+  // The events page lists custom events only, so its file does too.
+  const events = await exported('events')
+  expect(events?.get('aggregation_level')).toBe('events')
+  expect(events?.get('custom_events_only')).toBe('true')
 })

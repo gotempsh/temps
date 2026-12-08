@@ -23,6 +23,14 @@ export function breakdownAggregation(
   return DIMENSIONS[dimension].useEventsCount ? 'events' : 'visitors'
 }
 
+/**
+ * The events page lists custom events only (no page views, page leaves,
+ * heartbeats or unnamed events), so its CSV and saved breakdown do too.
+ */
+export function breakdownCustomEventsOnly(dimension: DimensionKey): boolean {
+  return DIMENSIONS[dimension].useEventsCount === true
+}
+
 /** Whole days a range spans, within the 1 to 90 a saved breakdown keeps. */
 export function breakdownWindowDays(
   start: Date | undefined,

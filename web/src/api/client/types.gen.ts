@@ -5681,9 +5681,11 @@ export type ChangeEvent = {
 export type ChangeInterval = {
     lower: number;
     /**
-     * `normal_approximation` (a difference of two proportions) or
+     * `normal_approximation` (a difference of two proportions),
      * `seasonal_baseline` (a 95% prediction interval from the spread of the
-     * same clock hours on earlier periods, never narrower than chance).
+     * same clock hours on earlier periods, never narrower than chance) or
+     * `poisson_difference` (a count or an amount against the window just
+     * before, with the noise chance alone gives each; "what changed").
      */
     method: string;
     upper: number;
@@ -29897,10 +29899,22 @@ export type PersonDeletionResponse = {
     completed_at?: string | null;
     created_at: string;
     /**
+     * `customer_ref` traits whose billing records were kept, for the same
+     * reasons: set by the browser, or shared with another person (two
+     * people of one company can share a billing customer).
+     */
+    customer_refs_kept: number;
+    /**
      * Sent emails addressed only to the person, deleted with their opens
      * and clicks.
      */
     emails_deleted: number;
+    /**
+     * Email addresses among the person's traits whose mail was kept: the
+     * browser set the address (so the backend never vouched for it), or a
+     * visitor of another person in the project carries it too.
+     */
+    emails_kept: number;
     /**
      * Sent emails also addressed to others: the person's address and their
      * opens and clicks were removed, the email kept for the others.
@@ -32898,6 +32912,11 @@ export type PropertyBreakdownQuery = {
      * Aggregation level
      */
     aggregation_level?: AggregationLevel;
+    /**
+     * Only custom events: none without a name, and no page views, page
+     * leaves or heartbeats. The population of the console's Events page.
+     */
+    custom_events_only?: boolean | null;
     /**
      * Optional deployment filter
      */
@@ -37736,6 +37755,11 @@ export type SavedInsightDefinition = {
     window_days?: number | null;
 } | {
     aggregation_level?: AggregationLevel | null;
+    /**
+     * Only custom events: none without a name, and no page views, page
+     * leaves or heartbeats. The population of the console's Events page.
+     */
+    custom_events_only?: boolean | null;
     environment_id?: number | null;
     event_name?: string | null;
     group_by: PropertyColumn;
@@ -44794,6 +44818,11 @@ export type UnlinkVisitorResponse = {
      * The user id the visitor carried before; `None` if it had none.
      */
     previous_user_id?: string | null;
+    /**
+     * The traits removed with it (`email`, `customer_ref`, and any other
+     * key identify or enrichment set), sorted.
+     */
+    traits_cleared: Array<string>;
     visitor_id: number;
 };
 
@@ -100652,6 +100681,11 @@ export type ExportBreakdownCsvData = {
          * Values, 1 to 100. Default 100.
          */
         limit?: number;
+        /**
+         * Only custom events: none without a name, and no page views, page
+         * leaves or heartbeats. The population of the console's Events page.
+         */
+        custom_events_only?: boolean;
     };
     url: '/projects/{project_id}/exports/breakdown.csv';
 };

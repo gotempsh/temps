@@ -81,6 +81,10 @@ pub enum SavedInsightDefinition {
         /// 1 to 100. Default 20.
         limit: Option<u32>,
         environment_id: Option<i32>,
+        /// Only custom events: none without a name, and no page views, page
+        /// leaves or heartbeats. The population of the console's Events page.
+        #[serde(default)]
+        custom_events_only: Option<bool>,
     },
 }
 

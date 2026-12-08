@@ -50,6 +50,9 @@ pub struct BreakdownExportQuery {
     pub environment_id: Option<i32>,
     /// Values, 1 to 100. Default 100.
     pub limit: Option<u32>,
+    /// Only custom events: none without a name, and no page views, page
+    /// leaves or heartbeats. The population of the console's Events page.
+    pub custom_events_only: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, IntoParams)]

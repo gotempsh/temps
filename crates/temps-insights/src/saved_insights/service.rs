@@ -586,6 +586,7 @@ pub fn run_path(
             window_days,
             limit,
             environment_id,
+            custom_events_only,
         } => {
             let days = window_days.unwrap_or(DEFAULT_WINDOW_DAYS);
             q.put("start_date", instant(now - Duration::days(days)))
@@ -597,7 +598,11 @@ pub fn run_path(
                 )
                 .opt("event_name", event_name.as_ref())
                 .opt("limit", *limit)
-                .opt("environment_id", *environment_id);
+                .opt("environment_id", *environment_id)
+                .opt(
+                    "custom_events_only",
+                    custom_events_only.filter(|only| *only),
+                );
             q.render(format!(
                 "/projects/{project_id}/events/properties/breakdown"
             ))
@@ -713,6 +718,7 @@ mod tests {
                 window_days: None,
                 limit: None,
                 environment_id: None,
+                custom_events_only: None,
             },
         ] {
             assert!(validate(1, &bad).is_err(), "{bad:?}");
@@ -760,6 +766,7 @@ mod tests {
             window_days: Some(1),
             limit: None,
             environment_id: None,
+            custom_events_only: None,
         };
         assert_eq!(
             run_path(12, &breakdown, now()),

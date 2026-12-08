@@ -96,10 +96,23 @@ test('a breakdown opens its dimension page over its window', () => {
   ).toContain('&environment=3')
   // Saved without a level it runs as events; the browser page counts visitors.
   expect(href({ kind: 'breakdown', group_by: 'browser' })).toBeNull()
-  // The events page counts events.
-  expect(href({ kind: 'breakdown', group_by: 'event_name' })).toContain(
-    '/analytics/dimensions/events?'
-  )
+  // The events page counts custom events.
+  expect(
+    href({
+      kind: 'breakdown',
+      group_by: 'event_name',
+      custom_events_only: true,
+    })
+  ).toContain('/analytics/dimensions/events?')
+  // Over every event (page views included) it is another report.
+  expect(href({ kind: 'breakdown', group_by: 'event_name' })).toBeNull()
+  expect(
+    href({
+      kind: 'breakdown',
+      group_by: 'event_type',
+      custom_events_only: true,
+    })
+  ).toBeNull()
   expect(
     href({ kind: 'breakdown', group_by: 'browser', event_name: 'signup' })
   ).toBeNull()

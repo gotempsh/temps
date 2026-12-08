@@ -6,7 +6,10 @@ import {
   DIMENSIONS,
   type DimensionKey,
 } from '@/components/analytics/DimensionList-shared'
-import { breakdownAggregation } from '@/components/analytics/breakdown-export'
+import {
+  breakdownAggregation,
+  breakdownCustomEventsOnly,
+} from '@/components/analytics/breakdown-export'
 import {
   ALL_ENVIRONMENTS,
   ENVIRONMENT_PARAM,
@@ -45,7 +48,8 @@ function query(params: Record<string, string | number | null | undefined>) {
 
 /** The analytics page a breakdown column is shown on, if one shows it. */
 export function dimensionOfColumn(column: string): DimensionKey | null {
-  if (column === 'event_name' || column === 'event_type') return 'events'
+  // The events page lists custom events by name; see `breakdownCustomEventsOnly`.
+  if (column === 'event_name') return 'events'
   for (const key of Object.keys(DIMENSIONS) as DimensionKey[])
     if (DIMENSIONS[key].groupBy === column) return key
   return null
@@ -125,9 +129,13 @@ export function savedInsightHref(
       // A dimension page counts one thing over every event: events on the
       // events page, visitors on the others. A breakdown saved without a
       // level runs as events, like the API's default.
+      // The events page lists custom events only: a breakdown over every
+      // event would open there as a different report.
       if (
         !dimension ||
         definition.event_name ||
+        Boolean(definition.custom_events_only) !==
+          breakdownCustomEventsOnly(dimension) ||
         (definition.aggregation_level ?? 'events') !==
           breakdownAggregation(dimension)
       )
