@@ -42,6 +42,7 @@ mod plugin;
 pub use plugin::{PluginTool, PluginToolAccess, PluginToolsError, PluginToolsIndex};
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use crate::secrets::{secret_paths_for_request_body, SecretPath};
 
@@ -339,15 +340,18 @@ impl From<&ApiOperation> for OperationSchema {
 /// [`from_openapi_write_allowlist`]: ReadOnlyApiIndex::from_openapi_write_allowlist
 #[derive(Debug, Clone)]
 pub struct ReadOnlyApiIndex {
-    operations: Vec<ApiOperation>,
+    // Each part is shared by every clone of the index and copied only by the
+    // clone that changes it ([`Self::operations_mut`]), so a caller republished
+    // with the same operations does not hold them a second time.
+    operations: Arc<Vec<ApiOperation>>,
     /// Tag name → human description, from the OpenAPI document's top-level
     /// `tags`. Used to describe CLI sections in `--help`. Empty when the
     /// document declares no tag descriptions.
-    tag_descriptions: BTreeMap<String, String>,
+    tag_descriptions: Arc<BTreeMap<String, String>>,
     /// `operation_id` → where in its request body a credential goes (fields the
     /// API flagged `x-temps-secret`). Only operations that have such fields are
     /// present. Computed once, at construction, from the OpenAPI document.
-    secret_paths: HashMap<String, Vec<SecretPath>>,
+    secret_paths: Arc<HashMap<String, Vec<SecretPath>>>,
 }
 
 /// The document's `components`, serialized once so request-body schemas can be
@@ -403,9 +407,9 @@ impl ReadOnlyApiIndex {
         }
 
         Self {
-            operations,
-            tag_descriptions: extract_tag_descriptions(openapi),
-            secret_paths: HashMap::new(),
+            operations: Arc::new(operations),
+            tag_descriptions: Arc::new(extract_tag_descriptions(openapi)),
+            secret_paths: Arc::default(),
         }
     }
 
@@ -434,9 +438,9 @@ impl ReadOnlyApiIndex {
         }
 
         Self {
-            operations,
-            tag_descriptions: extract_tag_descriptions(openapi),
-            secret_paths: HashMap::new(),
+            operations: Arc::new(operations),
+            tag_descriptions: Arc::new(extract_tag_descriptions(openapi)),
+            secret_paths: Arc::default(),
         }
     }
 
@@ -493,9 +497,11 @@ impl ReadOnlyApiIndex {
             let body_params = resolve_body_params(op, openapi);
             let credential_paths = secret_paths_of(op, &components);
             if !credential_paths.is_empty() {
-                index.secret_paths.insert(op_id.clone(), credential_paths);
+                index
+                    .secret_paths_mut()
+                    .insert(op_id.clone(), credential_paths);
             }
-            index.operations.push(build_api_operation(
+            index.operations_mut().push(build_api_operation(
                 op_id.clone(),
                 path.clone(),
                 "POST",
@@ -570,10 +576,31 @@ impl ReadOnlyApiIndex {
         }
 
         Self {
-            operations,
-            tag_descriptions: extract_tag_descriptions(openapi),
-            secret_paths,
+            operations: Arc::new(operations),
+            tag_descriptions: Arc::new(extract_tag_descriptions(openapi)),
+            secret_paths: Arc::new(secret_paths),
         }
+    }
+
+    /// The operations, for adding to them. Copies them first when another
+    /// clone of this index shares them, so call it only with something to add.
+    pub(crate) fn operations_mut(&mut self) -> &mut Vec<ApiOperation> {
+        Arc::make_mut(&mut self.operations)
+    }
+
+    /// The credential paths, for adding to them. Copies like
+    /// [`Self::operations_mut`].
+    pub(crate) fn secret_paths_mut(&mut self) -> &mut HashMap<String, Vec<SecretPath>> {
+        Arc::make_mut(&mut self.secret_paths)
+    }
+
+    /// Whether `self` and `other` hold the same operations in memory, not
+    /// merely equal ones.
+    #[cfg(test)]
+    pub(crate) fn shares_operations_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.operations, &other.operations)
+            && Arc::ptr_eq(&self.secret_paths, &other.secret_paths)
+            && Arc::ptr_eq(&self.tag_descriptions, &other.tag_descriptions)
     }
 
     /// All indexed operations, in document order.
