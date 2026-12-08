@@ -91,6 +91,33 @@ pub fn baseline_difference(baseline: &[f64], after: f64, noise_floor: f64) -> Op
     })
 }
 
+/// Two totals over windows of the same length, `after - before`, with a 95%
+/// interval from the variance chance alone gives each: a Poisson count's
+/// own value, a compound Poisson sum's sum of squares. `None` when a value
+/// is not finite.
+pub fn total_difference(
+    before: f64,
+    before_variance: f64,
+    after: f64,
+    after_variance: f64,
+) -> Option<Difference> {
+    if ![before, before_variance, after, after_variance]
+        .iter()
+        .all(|v| v.is_finite())
+    {
+        return None;
+    }
+    let half = Z95 * (before_variance.max(0.0) + after_variance.max(0.0)).sqrt();
+    let change = after - before;
+    Some(Difference {
+        before,
+        after,
+        change,
+        lower: change - half,
+        upper: change + half,
+    })
+}
+
 impl Difference {
     /// Every value divided by `by` (a total over a window, per hour).
     pub fn scaled(self, by: f64) -> Option<Self> {
@@ -124,6 +151,20 @@ pub fn weighted_mean(points: impl IntoIterator<Item = (f64, i64)>) -> Option<f64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_totals_differ_beyond_poisson_noise() {
+        let d = total_difference(120.0, 120.0, 40.0, 40.0).expect("difference");
+        assert_eq!(d.change, -80.0);
+        let half = Z95 * 160f64.sqrt();
+        assert!(
+            (d.upper - (-80.0 + half)).abs() < 1e-9 && d.significant(),
+            "{d:?}"
+        );
+        let same = total_difference(40.0, 40.0, 42.0, 42.0).expect("difference");
+        assert!(!same.significant(), "{same:?}");
+        assert!(total_difference(f64::NAN, 1.0, 1.0, 1.0).is_none());
+    }
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-6

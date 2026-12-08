@@ -122,9 +122,11 @@ pub struct ImpactWindow {
 pub struct ChangeInterval {
     pub lower: f64,
     pub upper: f64,
-    /// `normal_approximation` (a difference of two proportions) or
+    /// `normal_approximation` (a difference of two proportions),
     /// `seasonal_baseline` (a 95% prediction interval from the spread of the
-    /// same clock hours on earlier periods, never narrower than chance).
+    /// same clock hours on earlier periods, never narrower than chance) or
+    /// `poisson_difference` (a count or an amount against the window just
+    /// before, with the noise chance alone gives each; "what changed").
     pub method: String,
 }
 

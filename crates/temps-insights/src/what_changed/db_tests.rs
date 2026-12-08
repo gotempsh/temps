@@ -280,3 +280,88 @@ async fn fewer_visitors_are_explained_by_the_changes_and_the_channel_that_lost_t
     assert_eq!(top.causes.len(), 2);
     assert_eq!(top.candidates_considered, 6);
 }
+
+/// The previous window is the headline's baseline, not the same hours of
+/// earlier days: a drop from the hours just before is reported even when
+/// earlier days were as quiet as now.
+#[tokio::test]
+async fn the_headline_compares_with_the_window_just_before() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db: Arc<DatabaseConnection> = test_db.connection_arc();
+    let (project_id, env) = create_project(db.as_ref(), "what-changed-previous").await;
+    let now = Utc::now();
+    db.execute(Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "UPDATE projects SET created_at = $2 WHERE id = $1",
+        [project_id.into(), (now - Duration::days(30)).into()],
+    ))
+    .await
+    .expect("backdate the project");
+    // The window is 3 to 1 hours ago; the previous one 5 to 3 hours ago.
+    // 120 visitors then, 40 now, and 40 at the same hours on each of the
+    // five earlier days.
+    let mut groups = vec![("previous", 4, 120), ("now", 2, 40)];
+    for day in 1..=5 {
+        groups.push(("day", 24 * day + 2, 40));
+    }
+    for (label, hours_ago, visitors) in groups {
+        for i in 0..visitors {
+            let key = format!("v-{label}-{hours_ago}-{i}");
+            let visitor = create_visitor(db.as_ref(), project_id, env, &key, None, None, 8).await;
+            create_event(
+                db.as_ref(),
+                project_id,
+                env,
+                visitor,
+                "page_view",
+                None,
+                "/",
+                "Firefox",
+                hours_ago,
+            )
+            .await;
+        }
+    }
+    let goals = Arc::new(AnalyticsGoalService::new(db.clone()));
+    let events = Arc::new(AnalyticsEventsService::new(db.clone()));
+    let impact = Arc::new(ImpactService::new(
+        db.clone(),
+        goals,
+        events.clone(),
+        Arc::new(StubTraffic),
+    ));
+    let service = WhatChangedService::new(db.clone(), impact, events, Arc::new(StubTraffic));
+    let response = service
+        .what_changed(
+            project_id,
+            &WhatChangedQuery {
+                metric: ImpactMetric::Visitors,
+                start: Some(now - Duration::hours(3)),
+                end: Some(now - Duration::hours(1)),
+                goal_id: None,
+                limit: None,
+            },
+            true,
+            Utc::now(),
+        )
+        .await
+        .expect("what changed");
+    let headline = response.headline.expect("headline");
+    assert_eq!(
+        (headline.before.sample_size, headline.after.sample_size),
+        (120, 40),
+        "{headline:?}"
+    );
+    assert_eq!(
+        (headline.before.start, headline.before.end),
+        (now - Duration::hours(5), now - Duration::hours(3))
+    );
+    assert_eq!(
+        headline.interval.as_ref().map(|i| i.method.as_str()),
+        Some("poisson_difference")
+    );
+    assert_eq!(headline.before.value, Some(60.0), "per hour");
+    assert_eq!(response.direction, MetricDirection::Worse, "{headline:?}");
+}

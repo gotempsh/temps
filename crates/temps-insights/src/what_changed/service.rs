@@ -361,9 +361,11 @@ impl WhatChangedService {
         }
         self.ensure_project(project_id).await?;
         let metric = query.metric;
+        // The headline is the window against the one just before it, as the
+        // response says, for every metric.
         let (headline, headline_unavailable) = match self
             .impact
-            .compare_one(
+            .compare_previous(
                 project_id,
                 metric,
                 query.goal_id,

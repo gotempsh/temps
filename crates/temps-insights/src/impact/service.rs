@@ -46,6 +46,8 @@ pub const P95_CHANGE_THRESHOLD: f64 = 0.2;
 pub const BASELINE_PERIODS: i64 = 5;
 pub const MIN_BASELINE_PERIODS: usize = 3;
 pub const SEASONAL_METHOD: &str = "seasonal_baseline";
+/// A total against the window just before, with Poisson noise on each.
+pub const PREVIOUS_WINDOW_METHOD: &str = "poisson_difference";
 
 /// Two windows around a change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -712,6 +714,85 @@ impl ImpactService {
         }
     }
 
+    /// One metric in `windows.after` against `windows.before` itself, the
+    /// window just before it. Visitors and revenue are otherwise judged
+    /// against the same clock hours of earlier days ([`Self::compare_one`]);
+    /// here they compare the two totals, with the variance chance alone
+    /// gives each. The other metrics already compare the two windows.
+    pub async fn compare_previous(
+        &self,
+        project_id: i32,
+        metric: ImpactMetric,
+        goal_id: Option<i32>,
+        windows: Windows,
+    ) -> Result<ImpactComparison, Unavailable> {
+        let failed = |e: InsightsError| Unavailable {
+            reason: format!("failed: {e}"),
+            setup_path: None,
+        };
+        let hours = Windows::hours(windows.after);
+        match metric {
+            ImpactMetric::Visitors => {
+                let b = self
+                    .visitors(project_id, windows.before)
+                    .await
+                    .map_err(failed)?;
+                let a = self
+                    .visitors(project_id, windows.after)
+                    .await
+                    .map_err(failed)?;
+                let diff = stats::total_difference(b as f64, b as f64, a as f64, a as f64)
+                    .and_then(|d| d.scaled(hours));
+                Ok(previous_total_comparison(
+                    metric,
+                    None,
+                    "visitors_per_hour",
+                    windows,
+                    (b, a),
+                    diff,
+                ))
+            }
+            ImpactMetric::Revenue => {
+                let Some(currency) = self
+                    .main_currency(project_id, windows.before.0, windows.after.1)
+                    .await
+                    .map_err(failed)?
+                else {
+                    return Err(Unavailable {
+                        reason: "No payment with an amount was recorded in these windows; connect a revenue integration to measure revenue".into(),
+                        setup_path: console::project_slug(&self.db, project_id)
+                            .await
+                            .map(|slug| console::revenue(&slug)),
+                    });
+                };
+                let b = self
+                    .revenue(project_id, &currency, windows.before)
+                    .await
+                    .map_err(failed)?;
+                let a = self
+                    .revenue(project_id, &currency, windows.after)
+                    .await
+                    .map_err(failed)?;
+                let diff = stats::total_difference(
+                    b.total.unwrap_or(0.0),
+                    b.total_squares.unwrap_or(0.0),
+                    a.total.unwrap_or(0.0),
+                    a.total_squares.unwrap_or(0.0),
+                )
+                .and_then(|d| d.scaled(hours));
+                Ok(previous_total_comparison(
+                    metric,
+                    Some(currency),
+                    "minor_units_per_hour",
+                    windows,
+                    (b.payments, a.payments),
+                    diff,
+                ))
+            }
+            _ => self.compare_one(project_id, metric, goal_id, windows).await,
+        }
+    }
+
     /// The earlier periods a count or an amount is judged against, left out
     /// before the project existed.
     async fn periods(
@@ -1124,6 +1205,33 @@ fn build(
         verdict_reason,
         approximation,
     }
+}
+
+/// A count or an amount against the window just before. Only the earlier
+/// window needs the minimum sample: an outage that empties this one is the
+/// change to report, not a lack of data.
+fn previous_total_comparison(
+    metric: ImpactMetric,
+    currency: Option<String>,
+    unit: &str,
+    windows: Windows,
+    samples: (i64, i64),
+    diff: Option<Difference>,
+) -> ImpactComparison {
+    let mut comparison = build(
+        metric,
+        None,
+        currency,
+        unit,
+        windows,
+        samples,
+        diff,
+        PREVIOUS_WINDOW_METHOD,
+        None,
+    );
+    (comparison.verdict, comparison.verdict_reason) =
+        verdict(metric, windows, (samples.0, samples.0), diff.as_ref());
+    comparison
 }
 
 /// Verdict of a count or an amount against earlier periods.

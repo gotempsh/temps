@@ -441,7 +441,9 @@ is the first endpoint an agent calls for "why did signups drop yesterday?".
 
 *Implemented:* `explain_what_changed`, `analytics:read`. The window is 1
 hour to 7 days (default the last 24 hours) and the previous window has the
-same length. The headline is an impact comparison of the two windows, and
+same length. The headline is an impact comparison of the two windows
+(visitors and revenue compare the two totals directly, `poisson_difference`,
+not the same hours of earlier days), and
 its verdict gives the metric's direction. Candidates:
 - deployments, flag changes and experiment starts and stops in the window,
   or up to a quarter of it (at most 6 hours) before it. The eight most
