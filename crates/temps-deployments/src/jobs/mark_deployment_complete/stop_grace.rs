@@ -1,17 +1,19 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The stop grace period a superseded deployment's containers get, the
-//! teardown budget that has to cover it, and the graceful stop and removal
-//! of a legacy container.
+//! The stop grace period a deployment's containers get when Temps stops
+//! them (a superseded deployment after a redeploy or rollback, or an
+//! operator's stop, pause or restart), the teardown budget that has to cover
+//! it, and the graceful stop and removal of a legacy container.
 
 use sea_orm::EntityTrait;
 
-/// The grace period a superseded deployment's containers get between SIGTERM
-/// and SIGKILL: the environment's stop timeout, else the project's, else the
-/// platform default (10 s). A failed lookup falls back to the default, with a
-/// warning: the teardown must still happen.
-pub(crate) async fn superseded_stop_grace(
+/// The grace period an environment's containers get between SIGTERM and
+/// SIGKILL whenever Temps stops one that served traffic: the environment's
+/// stop timeout, else the project's, else the platform default (10 s). A
+/// failed lookup falls back to the default, with a warning: the stop must
+/// still happen.
+pub(crate) async fn environment_stop_grace(
     db: &sea_orm::DatabaseConnection,
     environment_id: i32,
 ) -> std::time::Duration {
@@ -41,7 +43,7 @@ pub(crate) async fn superseded_stop_grace(
         tracing::warn!(
             environment_id,
             %error,
-            "Could not read the stop timeout; stopping superseded containers with the default grace period"
+            "Could not read the stop timeout; stopping containers with the default grace period"
         );
         None
     });
@@ -50,7 +52,7 @@ pub(crate) async fn superseded_stop_grace(
     )
 }
 
-/// [`superseded_stop_grace`] for several environments in two queries, one for
+/// [`environment_stop_grace`] for several environments in two queries, one for
 /// the environments and one for their projects. An environment missing from
 /// the answer, or a failed read, gets the platform default, with a warning.
 pub(crate) async fn stop_graces(

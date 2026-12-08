@@ -481,11 +481,15 @@ pub struct UpdateEnvironmentSettingsRequest {
     pub health: Option<Option<temps_core::repo_config::HealthCheckConfig>>,
     #[serde(default)]
     pub health_check_timeout_seconds: Option<i32>,
-    /// Override how long, in seconds (1-3600), this environment's previous
-    /// deployment gets to finish in-flight requests after SIGTERM, once a new
-    /// deployment is live, before it is killed. Absent leaves the current
-    /// value unchanged. Send JSON `null` to clear the override (inherit the
-    /// project value, else 10 seconds).
+    /// Override how long, in seconds (1-3600), this environment's containers
+    /// get to finish in-flight work after their stop signal (SIGTERM unless
+    /// the image sets `STOPSIGNAL`) before they are killed: the previous
+    /// deployment once a new one is live, and a deployment a user stops,
+    /// restarts, pauses or tears down. Idle sleep and cleanup of a deployment
+    /// that never went live keep 10 seconds; deleting the project removes its
+    /// containers without waiting. Absent leaves the current value
+    /// unchanged. Send JSON `null` to clear the override (inherit the project
+    /// value, else 10 seconds).
     #[serde(default, deserialize_with = "deserialize_optional_optional_i32")]
     pub stop_timeout_seconds: Option<Option<i32>>,
     /// Minimum (request) CPU in microcores. Send JSON `null` to clear (no request).
