@@ -284,6 +284,19 @@ pub enum SandboxError {
     )]
     ManagedByAgentRun { sandbox_id: String, run_id: i32 },
 
+    /// A project was asked to be attached to a sandbox that is already
+    /// attached to another one. A sandbox's project is set once: what one
+    /// project gave it (its services, its members) is never carried to
+    /// another. Mapped to HTTP 409.
+    #[error(
+        "Sandbox {sandbox_id} is already attached to project {project_id}, so project {requested} can't be attached to it; create a new sandbox for project {requested}"
+    )]
+    AlreadyAttachedToProject {
+        sandbox_id: String,
+        project_id: i32,
+        requested: i32,
+    },
+
     /// A workspace was requested for a project that doesn't exist (or was
     /// soft-deleted). Mapped to HTTP 404.
     #[error("Project {project_id} not found")]

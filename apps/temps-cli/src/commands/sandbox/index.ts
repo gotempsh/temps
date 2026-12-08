@@ -27,6 +27,7 @@ import {
 } from './workspace-source.js'
 import { shellAction } from './shell.js'
 import { registerSandboxRecordingCommands } from './recording.js'
+import { registerSandboxProjectCommand } from './project.js'
 import {
   buildEgressPolicy,
   buildPreviewAccessBody,
@@ -670,6 +671,7 @@ export function registerSandboxCommands(program: Command): void {
     .action(egressAction)
 
   registerSandboxRecordingCommands(sandbox)
+  registerSandboxProjectCommand(sandbox)
 
   // ── Filesystem subgroup ──
   const fs = sandbox.command('fs').description('Filesystem operations inside a sandbox')

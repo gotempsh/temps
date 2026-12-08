@@ -24,6 +24,7 @@ use temps_core::{AuditContext, AuditOperation, RequestMetadata};
 use tracing::error;
 use utoipa::{OpenApi, ToSchema};
 
+use crate::error::AiGatewayError;
 use crate::handlers::types::AiGatewayAppState;
 use crate::services::limits_service::{
     EffectiveLimits, LimitScope, LimitSettings, DEFAULT_MAX_REQUESTS_PER_MINUTE,
@@ -306,10 +307,19 @@ async fn update_instance_limits(
     Ok(Json(LimitSettingsBody::from(saved)))
 }
 
-async fn project_limits_response(
+pub(crate) async fn project_limits_response(
     app_state: &AiGatewayAppState,
     project_id: i32,
 ) -> Result<ProjectLimitsResponse, Problem> {
+    Ok(read_project_limits(app_state, project_id).await?)
+}
+
+/// [`project_limits_response`] with the service's typed error, for callers
+/// that decide themselves what a failure shows.
+pub(crate) async fn read_project_limits(
+    app_state: &AiGatewayAppState,
+    project_id: i32,
+) -> Result<ProjectLimitsResponse, AiGatewayError> {
     let stored = app_state
         .limits_service
         .get_settings(LimitScope::Project(project_id))
