@@ -951,6 +951,9 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "get_activity_status",
     // Domains, DNS and delivery
     "get_http_challenge_debug",
+    // Provider name and type, zone, record scope and the server's public
+    // address; never the provider's credentials.
+    "get_address_record_plan",
     "get_record_ownership",
     "get_visible_custom_domain_by_hostname",
     "get_delivery_capabilities",
@@ -1314,6 +1317,9 @@ pub const AI_WRITE_ALLOWLIST: &[&str] = &[
     "create_or_recreate_order",
     "finalize_order",
     "setup_dns_challenge",
+    // Takes only `proxied`; the value is the server's own address and the
+    // write is ownership-guarded (never overwrites a record Temps does not own).
+    "create_address_record",
     "cancel_domain_order",
     "create_custom_domain",
     "update_custom_domain",
