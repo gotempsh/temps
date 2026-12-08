@@ -33233,7 +33233,7 @@
             "type": "string"
           },
           "live_since": {
-            "description": "When the current deployment became ready to serve (its `ready_at`,\nelse when its deploy finished). A redeploy, rollback or promotion\nmakes a new current deployment, so this is when what is online last\nchanged.",
+            "description": "When the current deployment became ready to serve (its `ready_at`,\nelse when its deploy finished). A redeploy, rollback or promotion\nmakes a new current deployment, so this is usually when what is\nonline last changed. When a failed readiness check puts the previous\ndeployment back, that deployment keeps its original time, which can\npredate its return.",
             "format": "date-time",
             "type": [
               "string",
@@ -33249,7 +33249,7 @@
             "type": "boolean"
           },
           "sleeping": {
-            "description": "On-demand environment whose containers are stopped for inactivity;\nthey start on the next request.",
+            "description": "The environment's stored on-demand sleep flag: when set, its\ncontainers were stopped for inactivity and start on the next request.\nIt can be set with nothing to wake (no current deployment), so read it\ntogether with `online`.",
             "type": "boolean"
           }
         },

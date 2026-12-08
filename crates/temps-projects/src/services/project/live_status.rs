@@ -3,16 +3,16 @@
 
 //! Whether each project of a list serves a deployment now.
 //!
-//! A project list answers "which of these are online?" from two queries for
-//! the whole page (environments, then their current deployments), rather than
-//! a call per project.
+//! A project list answers "which of these are online?" from one query for the
+//! whole page (its environments joined to their current deployments), rather
+//! than a call per project.
 
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, EntityTrait, FromQueryResult, QueryFilter, QueryOrder,
-    QuerySelect,
+    ColumnTrait, ConnectionTrait, EntityTrait, FromQueryResult, JoinType, QueryFilter, QueryOrder,
+    QuerySelect, RelationTrait,
 };
 use serde::{Deserialize, Serialize};
 use temps_entities::{deployments, environments};
@@ -25,26 +25,20 @@ use crate::services::types::ProjectError;
 /// traffic. A paused, stopped or failed deployment does not.
 const LIVE_DEPLOYMENT_STATES: &[&str] = &["deployed", "completed"];
 
-/// The columns of an environment a live status reads, rather than the whole
-/// row.
+/// One environment and its current deployment, read together so the pointer
+/// and the deployment's state come from the same snapshot. Only the columns
+/// a live status uses: no JSON column of either row is loaded.
 #[derive(Debug, Clone, FromQueryResult)]
-struct EnvironmentRow {
-    id: i32,
+struct LiveRow {
+    environment_id: i32,
     project_id: i32,
     name: String,
     slug: String,
     sleeping: bool,
-    current_deployment_id: Option<i32>,
-}
-
-/// The columns of a deployment a live status reads. The row's JSON columns
-/// (context, commit, configuration snapshot) are never loaded.
-#[derive(Debug, Clone, FromQueryResult)]
-struct DeploymentRow {
-    id: i32,
-    project_id: i32,
-    environment_id: i32,
-    state: String,
+    deployment_id: Option<i32>,
+    deployment_project_id: Option<i32>,
+    deployment_environment_id: Option<i32>,
+    deployment_state: Option<String>,
     ready_at: Option<DateTime<Utc>>,
     finished_at: Option<DateTime<Utc>>,
 }
@@ -63,8 +57,10 @@ pub struct EnvironmentLiveStatus {
     /// `completed`). An environment asleep on demand is still online: the
     /// next request wakes it.
     pub online: bool,
-    /// On-demand environment whose containers are stopped for inactivity;
-    /// they start on the next request.
+    /// The environment's stored on-demand sleep flag: when set, its
+    /// containers were stopped for inactivity and start on the next request.
+    /// It can be set with nothing to wake (no current deployment), so read it
+    /// together with `online`.
     pub sleeping: bool,
     /// The environment's current deployment, live or not. `null` when it has
     /// never had one, or it was removed.
@@ -74,8 +70,10 @@ pub struct EnvironmentLiveStatus {
     pub deployment_state: Option<String>,
     /// When the current deployment became ready to serve (its `ready_at`,
     /// else when its deploy finished). A redeploy, rollback or promotion
-    /// makes a new current deployment, so this is when what is online last
-    /// changed.
+    /// makes a new current deployment, so this is usually when what is
+    /// online last changed. When a failed readiness check puts the previous
+    /// deployment back, that deployment keeps its original time, which can
+    /// predate its return.
     pub live_since: Option<DateTime<Utc>>,
 }
 
@@ -98,95 +96,67 @@ pub(super) async fn environment_live_status<C: ConnectionTrait>(
     if project_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let environments = environments::Entity::find()
+    let rows = environments::Entity::find()
         .select_only()
-        .columns([
-            environments::Column::Id,
-            environments::Column::ProjectId,
-            environments::Column::Name,
-            environments::Column::Slug,
-            environments::Column::Sleeping,
-            environments::Column::CurrentDeploymentId,
-        ])
+        .column_as(environments::Column::Id, "environment_id")
+        .column(environments::Column::ProjectId)
+        .column(environments::Column::Name)
+        .column(environments::Column::Slug)
+        .column(environments::Column::Sleeping)
+        .column_as(deployments::Column::Id, "deployment_id")
+        .column_as(deployments::Column::ProjectId, "deployment_project_id")
+        .column_as(deployments::Column::EnvironmentId, "deployment_environment_id")
+        .column_as(deployments::Column::State, "deployment_state")
+        .column_as(deployments::Column::ReadyAt, "ready_at")
+        .column_as(deployments::Column::FinishedAt, "finished_at")
+        .join(
+            JoinType::LeftJoin,
+            environments::Relation::CurrentDeployment.def(),
+        )
         .filter(environments::Column::ProjectId.is_in(project_ids.iter().copied()))
         .filter(environments::Column::DeletedAt.is_null())
         .filter(environments::Column::IsPreview.eq(false))
         .order_by_asc(environments::Column::Id)
-        .into_model::<EnvironmentRow>()
+        .into_model::<LiveRow>()
         .all(db)
         .await
         .map_err(|error| ProjectError::DatabaseError {
             reason: format!(
-                "reading the environments of projects {project_ids:?} for their live status: {error}"
+                "reading the environments and current deployments of projects {project_ids:?} for their live status: {error}"
             ),
         })?;
-    let current: Vec<i32> = environments
-        .iter()
-        .filter_map(|environment| environment.current_deployment_id)
-        .collect();
-    let deployments = if current.is_empty() {
-        Vec::new()
-    } else {
-        deployments::Entity::find()
-            .select_only()
-            .columns([
-                deployments::Column::Id,
-                deployments::Column::ProjectId,
-                deployments::Column::EnvironmentId,
-                deployments::Column::State,
-                deployments::Column::ReadyAt,
-                deployments::Column::FinishedAt,
-            ])
-            .filter(deployments::Column::Id.is_in(current))
-            .into_model::<DeploymentRow>()
-            .all(db)
-            .await
-            .map_err(|error| ProjectError::DatabaseError {
-                reason: format!(
-                    "reading the current deployments of projects {project_ids:?} for their live status: {error}"
-                ),
-            })?
-    };
-    Ok(summarise(environments, deployments))
+    Ok(summarise(rows))
 }
 
-/// Pair each environment with its current deployment. `environments` must be
-/// ordered by ID, so the oldest of a project comes first.
-fn summarise(
-    environments: Vec<EnvironmentRow>,
-    deployments: Vec<DeploymentRow>,
-) -> HashMap<i32, Vec<EnvironmentLiveStatus>> {
-    let deployments: HashMap<i32, DeploymentRow> = deployments
-        .into_iter()
-        .map(|deployment| (deployment.id, deployment))
-        .collect();
+/// Turn the joined rows into each project's statuses. `rows` must be ordered
+/// by environment ID, so the oldest environment of a project comes first.
+fn summarise(rows: Vec<LiveRow>) -> HashMap<i32, Vec<EnvironmentLiveStatus>> {
     let mut by_project: HashMap<i32, Vec<EnvironmentLiveStatus>> = HashMap::new();
-    for environment in environments {
+    for row in rows {
         // A deployment of another environment or project is never this
         // environment's, whatever the column says.
-        let deployment = environment
-            .current_deployment_id
-            .and_then(|id| deployments.get(&id))
-            .filter(|deployment| {
-                deployment.environment_id == environment.id
-                    && deployment.project_id == environment.project_id
-            });
+        let owned = row.deployment_environment_id == Some(row.environment_id)
+            && row.deployment_project_id == Some(row.project_id);
+        let deployment_state = row.deployment_state.filter(|_| owned);
         by_project
-            .entry(environment.project_id)
+            .entry(row.project_id)
             .or_default()
             .push(EnvironmentLiveStatus {
-                environment_id: environment.id,
-                environment_slug: environment.slug,
-                environment_name: environment.name,
+                environment_id: row.environment_id,
+                environment_slug: row.slug,
+                environment_name: row.name,
                 production: false,
-                online: deployment.is_some_and(|deployment| {
-                    LIVE_DEPLOYMENT_STATES.contains(&deployment.state.as_str())
-                }),
-                sleeping: environment.sleeping,
-                deployment_id: deployment.map(|deployment| deployment.id),
-                deployment_state: deployment.map(|deployment| deployment.state.clone()),
-                live_since: deployment
-                    .and_then(|deployment| deployment.ready_at.or(deployment.finished_at)),
+                online: deployment_state
+                    .as_deref()
+                    .is_some_and(|state| LIVE_DEPLOYMENT_STATES.contains(&state)),
+                sleeping: row.sleeping,
+                deployment_id: row.deployment_id.filter(|_| owned),
+                deployment_state,
+                live_since: if owned {
+                    row.ready_at.or(row.finished_at)
+                } else {
+                    None
+                },
             });
     }
     for statuses in by_project.values_mut() {
@@ -272,36 +242,57 @@ mod tests {
         }
     }
 
-    fn env_row(environment: &environments::Model) -> EnvironmentRow {
-        EnvironmentRow {
-            id: environment.id,
+    /// The joined row the query returns for `environment`, given the
+    /// deployments its `current_deployment_id` can point at.
+    fn live_row(environment: &environments::Model, deployments: &[deployments::Model]) -> LiveRow {
+        let deployment = environment
+            .current_deployment_id
+            .and_then(|id| deployments.iter().find(|deployment| deployment.id == id));
+        LiveRow {
+            environment_id: environment.id,
             project_id: environment.project_id,
             name: environment.name.clone(),
             slug: environment.slug.clone(),
             sleeping: environment.sleeping,
-            current_deployment_id: environment.current_deployment_id,
+            deployment_id: deployment.map(|deployment| deployment.id),
+            deployment_project_id: deployment.map(|deployment| deployment.project_id),
+            deployment_environment_id: deployment.map(|deployment| deployment.environment_id),
+            deployment_state: deployment.map(|deployment| deployment.state.clone()),
+            ready_at: deployment.and_then(|deployment| deployment.ready_at),
+            finished_at: deployment.and_then(|deployment| deployment.finished_at),
         }
     }
 
-    fn deployment_row(deployment: &deployments::Model) -> DeploymentRow {
-        DeploymentRow {
-            id: deployment.id,
-            project_id: deployment.project_id,
-            environment_id: deployment.environment_id,
-            state: deployment.state.clone(),
-            ready_at: deployment.ready_at,
-            finished_at: deployment.finished_at,
-        }
+    /// The row as the database would answer it, for `MockDatabase`.
+    fn mock_row(row: &LiveRow) -> std::collections::BTreeMap<&'static str, sea_orm::Value> {
+        std::collections::BTreeMap::from([
+            ("environment_id", row.environment_id.into()),
+            ("project_id", row.project_id.into()),
+            ("name", row.name.clone().into()),
+            ("slug", row.slug.clone().into()),
+            ("sleeping", row.sleeping.into()),
+            ("deployment_id", row.deployment_id.into()),
+            ("deployment_project_id", row.deployment_project_id.into()),
+            (
+                "deployment_environment_id",
+                row.deployment_environment_id.into(),
+            ),
+            ("deployment_state", row.deployment_state.clone().into()),
+            ("ready_at", row.ready_at.into()),
+            ("finished_at", row.finished_at.into()),
+        ])
     }
 
-    /// `summarise` over entity fixtures.
+    /// `summarise` over entity fixtures, joined as the query joins them.
     fn summarise_models(
         environments: Vec<environments::Model>,
         deployments: Vec<deployments::Model>,
     ) -> HashMap<i32, Vec<EnvironmentLiveStatus>> {
         summarise(
-            environments.iter().map(env_row).collect(),
-            deployments.iter().map(deployment_row).collect(),
+            environments
+                .iter()
+                .map(|environment| live_row(environment, &deployments))
+                .collect(),
         )
     }
 
@@ -453,24 +444,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reads_environments_then_only_their_current_deployments() {
+    async fn one_query_reads_environments_with_their_current_deployments() {
         let mut production = environment(1, 10, "production");
         production.current_deployment_id = Some(100);
         let live = deployment(100, &production, "completed");
+        let staging = environment(2, 20, "staging");
         let db = MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results([vec![production]])
-            .append_query_results([vec![live]])
+            .append_query_results([vec![
+                mock_row(&live_row(&production, std::slice::from_ref(&live))),
+                mock_row(&live_row(&staging, &[])),
+            ]])
             .into_connection();
 
-        let status = environment_live_status(&db, &[10])
+        let status = environment_live_status(&db, &[10, 20])
             .await
-            .expect("two queries");
+            .expect("one query");
 
         assert!(status[&10][0].online);
+        assert_eq!(status[&10][0].deployment_id, Some(100));
+        assert!(!status[&20][0].online);
         let log = db.into_transaction_log();
-        assert_eq!(log.len(), 2, "one query per page, not per project: {log:?}");
-        // Only the columns a status needs: no JSON columns, no full rows.
+        assert_eq!(log.len(), 1, "one query per page, not per project: {log:?}");
+        // The pointer and the deployment's state come from one statement, and
+        // only the columns a status needs: no JSON columns, no full rows.
         let sql = format!("{log:?}");
+        assert!(sql.contains("LEFT JOIN"), "{sql}");
         for unread in [
             "context_vars",
             "commit_json",
@@ -479,20 +477,6 @@ mod tests {
         ] {
             assert!(!sql.contains(unread), "{unread} is not read: {sql}");
         }
-    }
-
-    #[tokio::test]
-    async fn environments_without_a_deployment_skip_the_deployment_query() {
-        let db = MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results([vec![environment(1, 10, "production")]])
-            .into_connection();
-
-        let status = environment_live_status(&db, &[10])
-            .await
-            .expect("one query");
-
-        assert!(!status[&10][0].online);
-        assert_eq!(db.into_transaction_log().len(), 1);
     }
 
     #[tokio::test]

@@ -16027,8 +16027,10 @@ export type EnvironmentLiveStatus = {
     /**
      * When the current deployment became ready to serve (its `ready_at`,
      * else when its deploy finished). A redeploy, rollback or promotion
-     * makes a new current deployment, so this is when what is online last
-     * changed.
+     * makes a new current deployment, so this is usually when what is
+     * online last changed. When a failed readiness check puts the previous
+     * deployment back, that deployment keeps its original time, which can
+     * predate its return.
      */
     live_since?: string | null;
     /**
@@ -16043,8 +16045,10 @@ export type EnvironmentLiveStatus = {
      */
     production: boolean;
     /**
-     * On-demand environment whose containers are stopped for inactivity;
-     * they start on the next request.
+     * The environment's stored on-demand sleep flag: when set, its
+     * containers were stopped for inactivity and start on the next request.
+     * It can be set with nothing to wake (no current deployment), so read it
+     * together with `online`.
      */
     sleeping: boolean;
 };
