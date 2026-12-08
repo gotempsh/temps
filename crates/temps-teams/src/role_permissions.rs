@@ -70,6 +70,9 @@ const DEPLOYER_ADDITIONS: &[Permission] = &[
     // created stays with project admins (it needs `ProjectsWrite`).
     Permission::SandboxesWrite,
     Permission::SandboxesExec,
+    // Back up the project's own database on a shared server now. Choosing
+    // how often, restoring and downloading need `BackupsWrite` (admins).
+    Permission::DatabaseBackupsCreate,
 ];
 
 /// `deployer` plus full operational control of a project — every
@@ -233,6 +236,27 @@ mod tests {
             let perms = as_set(role);
             assert!(perms.contains(&Permission::SandboxesWrite), "{role:?}");
             assert!(perms.contains(&Permission::ProjectsWrite), "{role:?}");
+        }
+    }
+
+    /// Per-database backups: a viewer sees them, a deployer backs up now,
+    /// and only admins and owners schedule, restore and download.
+    #[test]
+    fn database_backup_permissions_follow_the_project_roles() {
+        let viewer = as_set(TeamRole::Viewer);
+        let deployer = as_set(TeamRole::Deployer);
+        assert!(viewer.contains(&Permission::BackupsRead));
+        assert!(!viewer.contains(&Permission::DatabaseBackupsCreate));
+        assert!(deployer.contains(&Permission::DatabaseBackupsCreate));
+        assert!(!deployer.contains(&Permission::BackupsWrite));
+        assert!(!deployer.contains(&Permission::BackupsCreate));
+        for role in [TeamRole::Admin, TeamRole::Owner] {
+            let perms = as_set(role);
+            assert!(
+                perms.contains(&Permission::DatabaseBackupsCreate),
+                "{role:?}"
+            );
+            assert!(perms.contains(&Permission::BackupsWrite), "{role:?}");
         }
     }
 

@@ -425,6 +425,7 @@ mod tests {
                 }),
                 mode: DatabaseProvisioningMode::ProjectEnvironment,
                 database: format!("{slug}_{env}"),
+                scope: format!("{slug}_{env}"),
             })
             .collect()
     }

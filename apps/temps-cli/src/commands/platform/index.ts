@@ -9,6 +9,7 @@ import { settingsWriteBody, settingsWriteError } from '../../lib/settings-revisi
 import {
   getPlatformInfo,
   getPlatformFeatures,
+  getPlatformVersion,
   getAccessInfo,
   getControlPlaneReach,
   getPrivateIp,
@@ -25,6 +26,7 @@ import { withSpinner } from '../../ui/spinner.js'
 import { registerPlatformExtraCommands } from './extra.js'
 import { promptConfirm } from '../../ui/prompts.js'
 import { newline, header, icons, json, colors, info, keyValue, success, warning, error, formatDate } from '../../ui/output.js'
+import type { PlatformVersion } from '../../api/types.gen.js'
 
 export function registerPlatformCommands(program: Command): void {
   const platform = program
@@ -38,6 +40,12 @@ export function registerPlatformCommands(program: Command): void {
     .description('Get platform information')
     .option('--json', 'Output in JSON format')
     .action(platformInfoAction)
+
+  platform
+    .command('version')
+    .description('Show the version of the Temps server you are signed in to')
+    .option('--json', 'Output in JSON format')
+    .action(platformVersionAction)
 
   platform
     .command('features')
@@ -178,6 +186,48 @@ async function platformInfoAction(options: { json?: boolean }): Promise<void> {
  * started with `--profile control-plane` deploys to worker nodes only, and
  * nothing else in the CLI says so.
  */
+/**
+ * The rows `temps platform version` prints: the release tag, then the full
+ * build string only when it says more than the tag (a commit, a build time).
+ */
+export function serverVersionRows(version: PlatformVersion): Array<[string, string]> {
+  const rows: Array<[string, string]> = [['Version', version.version]]
+  if (version.build && version.build !== version.version) {
+    rows.push(['Build', version.build])
+  }
+  return rows
+}
+
+async function platformVersionAction(options: { json?: boolean }): Promise<void> {
+  await requireAuth()
+  await setupClient()
+
+  const version = await withSpinner('Fetching server version...', async () => {
+    const { data, error } = await getPlatformVersion({ client })
+    if (error) {
+      throw new Error(getErrorMessage(error))
+    }
+    return data
+  })
+
+  if (!version) {
+    info('Server version not available')
+    return
+  }
+
+  if (options.json) {
+    json(version)
+    return
+  }
+
+  newline()
+  header(`${icons.globe} Temps Server`)
+  for (const [label, value] of serverVersionRows(version)) {
+    keyValue(label, value)
+  }
+  newline()
+}
+
 async function platformFeaturesAction(options: { json?: boolean }): Promise<void> {
   await requireAuth()
   await setupClient()

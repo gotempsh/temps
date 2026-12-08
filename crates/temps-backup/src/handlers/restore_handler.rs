@@ -494,7 +494,7 @@ fn restore_source_visible(
 // `service_id`, no project scoping" gap.
 use crate::handlers::authz::{
     accessible_service_ids, require_service_access, require_services_access,
-    visible_linked_projects,
+    require_whole_services_access, visible_linked_projects,
 };
 
 #[utoipa::path(
@@ -587,10 +587,12 @@ async fn start_restore(
             }
         }
     };
-    require_service_access(
+    // A restore writes into the target: on a server shared by several
+    // projects, every one of them.
+    require_whole_services_access(
         &app_state,
         &auth,
-        id,
+        &[id],
         target_permission,
         "target service",
         "restore",
@@ -922,7 +924,9 @@ async fn require_restore_source_access(
                     ));
             }
 
-            require_services_access(
+            // Every project linked to a source: a backup of a server shared
+            // by several projects holds all of their data.
+            require_whole_services_access(
                 app_state,
                 auth,
                 &source_service_ids,
