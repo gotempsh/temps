@@ -22,6 +22,11 @@ The status endpoint is read with the API token in the TEMPS_TOKEN
 environment variable. Export it rather than passing --api-token: a flag's
 value is visible to every account that can list the host's processes.
 
+The status counters are server-wide. The burst counts as digested only once
+the spool is empty, so another DSN's events or an earlier backlog never end
+the timer early; when either shared the server during the run, the report
+says so, because its stored count and drain time then include them.
+
 Every DSN has a per-minute event limit (a new DSN allows 1,000 a minute),
 enforced with 429 over a sliding minute. A burst larger than the limit is
 refused in part unless it is paced: pass --rate-limit-per-minute with the
@@ -214,20 +219,48 @@ def drain_progress(before: dict, now: dict, accepted: int) -> dict:
     """What the digester did with the burst, from two status snapshots.
 
     Counters are cumulative, so only their growth since `before` belongs to
-    the burst. A dead-lettered event is settled (the digester is done with
-    it) but not stored, so it is reported apart and never counts as written.
+    the run. A dead-lettered event is settled (the digester is done with it)
+    but not stored, so it is reported apart and never counts as written.
+
+    The counters are server-wide: another DSN's events, or a backlog that
+    was waiting before the burst, grow them too. So the burst is settled
+    only once the spool holds nothing (every acknowledged event, the
+    burst's included, was digested) and the counters grew by at least what
+    it sent. `foreign_events` and `backlog_bytes` say when the counts and
+    the drain time include other work.
     """
 
     def grew(key: str) -> int:
         return max(0, now.get(key, 0) - before.get(key, 0))
+
+    def waiting(snapshot: dict) -> int:
+        return snapshot.get("spool_bytes", 0) + snapshot.get("inflight_bytes", 0)
 
     stored = grew("written_events") + grew("duplicate_events")
     dead_lettered = grew("dead_lettered")
     return {
         "stored": stored,
         "dead_lettered": dead_lettered,
-        "settled": stored + dead_lettered >= accepted,
+        "waiting_bytes": waiting(now),
+        "foreign_events": max(0, grew("accepted_events") - accepted),
+        "backlog_bytes": waiting(before),
+        "settled": waiting(now) == 0 and stored + dead_lettered >= accepted,
     }
+
+
+def shared_server_problem(progress: dict) -> str | None:
+    """Why a settled burst's counts and drain time include other work."""
+    parts = []
+    if progress["foreign_events"]:
+        parts.append(f"{progress['foreign_events']} event(s) not sent by this run were accepted during it")
+    if progress["backlog_bytes"]:
+        parts.append(f"{progress['backlog_bytes']} byte(s) of earlier events were waiting before it")
+    if not parts:
+        return None
+    return (
+        "other ingest shared the server: " + "; ".join(parts)
+        + ". The stored count and the drain time include that work."
+    )
 
 
 def wait_for_drain(status, accepted: int, before: dict, deadline_seconds: float,
@@ -325,7 +358,12 @@ def main() -> int:
             if drain is None:
                 drain_problem = "the ingest status could not be read after the burst"
             elif waited is None:
-                drain_problem = "the digester did not settle the accepted events within 600 s"
+                drain_problem = (
+                    "the digester did not settle the accepted events within 600 s "
+                    f"({drain['waiting_bytes']} byte(s) still waiting in the spool)"
+                )
+            elif shared := shared_server_problem(drain):
+                drain_problem = shared
             elif drain["dead_lettered"]:
                 drain_problem = f"{drain['dead_lettered']} accepted event(s) were dead-lettered, not stored"
             if waited is not None:

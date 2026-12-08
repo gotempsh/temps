@@ -17,8 +17,14 @@ bench = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(bench)
 
 
-def status(written=0, duplicates=0, dead=0) -> dict:
-    return {"written_events": written, "duplicate_events": duplicates, "dead_lettered": dead}
+def status(written=0, duplicates=0, dead=0, accepted=0, waiting=0) -> dict:
+    return {
+        "written_events": written,
+        "duplicate_events": duplicates,
+        "dead_lettered": dead,
+        "accepted_events": accepted,
+        "spool_bytes": waiting,
+    }
 
 
 class FakeClock:
@@ -74,6 +80,32 @@ class DrainTest(unittest.TestCase):
         self.assertTrue(progress["settled"])
         self.assertEqual(waited, 0.5)
 
+
+    def test_an_earlier_backlog_draining_does_not_settle_the_burst(self) -> None:
+        # 100 earlier events are written while the burst's 100 still wait in
+        # the spool: the server-wide counter grew by 100, the burst is not done.
+        progress = bench.drain_progress(
+            status(written=500, waiting=4096),
+            status(written=600, accepted=100, waiting=2048),
+            100,
+        )
+        self.assertFalse(progress["settled"])
+
+    def test_a_burst_sharing_the_server_settles_once_the_spool_is_empty_and_says_so(self) -> None:
+        progress = bench.drain_progress(
+            status(written=500, waiting=4096),
+            status(written=650, accepted=150),
+            100,
+        )
+        self.assertTrue(progress["settled"])
+        problem = bench.shared_server_problem(progress)
+        self.assertIn("50 event(s) not sent by this run", problem)
+        self.assertIn("4096 byte(s) of earlier events", problem)
+
+    def test_a_burst_alone_on_the_server_reports_no_sharing(self) -> None:
+        progress = bench.drain_progress(status(), status(written=100, accepted=100), 100)
+        self.assertTrue(progress["settled"])
+        self.assertIsNone(bench.shared_server_problem(progress))
 
     def test_the_documented_command_keeps_the_token_out_of_argv(self) -> None:
         self.assertNotIn('--api-token "', bench.__doc__)
