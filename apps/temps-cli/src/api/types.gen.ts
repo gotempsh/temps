@@ -86582,6 +86582,10 @@ export type DeleteAnalyticsGoalErrors = {
      */
     404: unknown;
     /**
+     * Alert rules watch the goal; delete them first
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;

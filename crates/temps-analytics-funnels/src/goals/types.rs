@@ -250,4 +250,16 @@ pub enum AnalyticsGoalError {
 
     #[error("Stored conversion goal {goal_id} is unreadable: {reason}")]
     Corrupt { goal_id: i32, reason: String },
+
+    #[error(
+        "Conversion goal '{name}' ({goal_id}) in project {project_id} is watched by alert rules \
+         {alert_rules}; delete those rules first"
+    )]
+    WatchedByAlertRules {
+        project_id: i32,
+        goal_id: i32,
+        name: String,
+        /// The rules' names, quoted and joined.
+        alert_rules: String,
+    },
 }

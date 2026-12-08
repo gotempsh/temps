@@ -80,6 +80,11 @@ impl From<AnalyticsGoalError> for Problem {
             AnalyticsGoalError::LimitReached { .. } => problemdetails::new(StatusCode::CONFLICT)
                 .with_title("Too Many Conversion Goals")
                 .with_detail(error.to_string()),
+            AnalyticsGoalError::WatchedByAlertRules { .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Conversion Goal Has Alert Rules")
+                    .with_detail(error.to_string())
+            }
             AnalyticsGoalError::Database { .. } => {
                 tracing::error!(error = %error, "Conversion goal request failed");
                 problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
@@ -312,6 +317,7 @@ async fn update_analytics_goal(
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Goal not found"),
+        (status = 409, description = "Alert rules watch the goal; delete them first"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -444,6 +450,15 @@ mod tests {
             status(AnalyticsGoalError::LimitReached {
                 project_id: 1,
                 limit: 50
+            }),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            status(AnalyticsGoalError::WatchedByAlertRules {
+                project_id: 1,
+                goal_id: 2,
+                name: "Signup".into(),
+                alert_rules: "'Signups dropped'".into(),
             }),
             StatusCode::CONFLICT
         );

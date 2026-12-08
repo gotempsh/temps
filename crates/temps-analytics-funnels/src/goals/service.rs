@@ -12,10 +12,10 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection,
-    EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, Set, Statement,
-    TransactionTrait,
+    EntityTrait, FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+    Statement, TransactionTrait,
 };
-use temps_entities::analytics_goals;
+use temps_entities::{analytics_goals, metric_alert_rules};
 
 use super::query::{self, percentage, validate_json_key};
 use super::types::*;
@@ -426,15 +426,55 @@ impl AnalyticsGoalService {
 
     /// Delete a goal and return what it was, for the audit log. Events are
     /// untouched: a goal is only a way of reading them.
+    ///
+    /// Refused while an alert rule watches the goal's conversions: the rule
+    /// would go with it, and an alarm it had open would stay firing with
+    /// nothing left to resolve it. The goal's row is locked first, so a rule
+    /// created meanwhile is either seen here or fails on the deleted goal.
     pub async fn delete(
         &self,
         project_id: i32,
         goal_id: i32,
     ) -> Result<AnalyticsGoal, AnalyticsGoalError> {
-        let model = self.find_model(project_id, goal_id).await?;
+        let txn = self
+            .db
+            .begin()
+            .await
+            .map_err(Self::db_error(project_id, "delete goal"))?;
+        let model = analytics_goals::Entity::find_by_id(goal_id)
+            .filter(analytics_goals::Column::ProjectId.eq(project_id))
+            .lock_exclusive()
+            .one(&txn)
+            .await
+            .map_err(Self::db_error(project_id, "lock goal for deletion"))?
+            .ok_or(AnalyticsGoalError::NotFound {
+                project_id,
+                goal_id,
+            })?;
+        let alert_rules: Vec<String> = metric_alert_rules::Entity::find()
+            .filter(metric_alert_rules::Column::AnalyticsGoalId.eq(goal_id))
+            .select_only()
+            .column(metric_alert_rules::Column::Name)
+            .order_by_asc(metric_alert_rules::Column::Id)
+            .limit(MAX_NAMED_ALERT_RULES + 1)
+            .into_tuple()
+            .all(&txn)
+            .await
+            .map_err(Self::db_error(project_id, "find alert rules watching goal"))?;
+        if !alert_rules.is_empty() {
+            return Err(AnalyticsGoalError::WatchedByAlertRules {
+                project_id,
+                goal_id,
+                name: model.name,
+                alert_rules: name_alert_rules(&alert_rules),
+            });
+        }
         analytics_goals::Entity::delete_by_id(goal_id)
             .filter(analytics_goals::Column::ProjectId.eq(project_id))
-            .exec(self.db.as_ref())
+            .exec(&txn)
+            .await
+            .map_err(Self::db_error(project_id, "delete goal"))?;
+        txn.commit()
             .await
             .map_err(Self::db_error(project_id, "delete goal"))?;
         AnalyticsGoal::try_from(model)
@@ -572,6 +612,25 @@ impl AnalyticsGoalService {
                 })
                 .collect(),
         })
+    }
+}
+
+/// How many watching alert rules a refused goal deletion names.
+const MAX_NAMED_ALERT_RULES: u64 = 5;
+
+/// `'A', 'B'`, or the first [`MAX_NAMED_ALERT_RULES`] and how many more
+/// when `names` holds one past that.
+fn name_alert_rules(names: &[String]) -> String {
+    let shown = names
+        .iter()
+        .take(MAX_NAMED_ALERT_RULES as usize)
+        .map(|n| format!("'{n}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if names.len() > MAX_NAMED_ALERT_RULES as usize {
+        format!("{shown} and more")
+    } else {
+        shown
     }
 }
 
@@ -1078,6 +1137,91 @@ mod tests {
                 .total,
             0
         );
+    }
+
+    #[test]
+    fn a_refused_deletion_names_at_most_five_alert_rules() {
+        let names = |n: usize| (1..=n).map(|i| format!("Rule {i}")).collect::<Vec<_>>();
+        assert_eq!(name_alert_rules(&names(1)), "'Rule 1'");
+        assert_eq!(
+            name_alert_rules(&names(5)),
+            "'Rule 1', 'Rule 2', 'Rule 3', 'Rule 4', 'Rule 5'"
+        );
+        assert_eq!(
+            name_alert_rules(&names(6)),
+            "'Rule 1', 'Rule 2', 'Rule 3', 'Rule 4', 'Rule 5' and more"
+        );
+    }
+
+    /// Deleting a goal would take its alert rules with it and strand any
+    /// alarm they had open, so it is refused until those rules are gone.
+    #[tokio::test]
+    async fn a_goal_watched_by_an_alert_rule_is_not_deleted() {
+        let Some(test_db) = test_db().await else {
+            return;
+        };
+        let db = test_db.db.clone();
+        let (project_id, _) = create_project(db.as_ref(), "goals-alerted").await;
+        let service = AnalyticsGoalService::new(db.clone());
+        let goal = service
+            .create(project_id, event_input("Signup", "signup"))
+            .await
+            .expect("create");
+        db.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO metric_alert_rules \
+             (project_id, name, metric_name, aggregation, detection_kind, detection_config, \
+              window_secs, for_duration_secs, severity, source, analytics_series, analytics_goal_id) \
+             VALUES ($1, 'Signups dropped', 'analytics.conversions', 'sum', 'static', \
+              '{\"kind\":\"static\",\"comparator\":\"lt\",\"threshold\":1}'::jsonb, \
+              3600, 0, 'warning', 'analytics', 'conversions', $2)",
+            [project_id.into(), goal.id.into()],
+        ))
+        .await
+        .expect("alert rule on the goal");
+
+        let refused = service.delete(project_id, goal.id).await;
+        match &refused {
+            Err(AnalyticsGoalError::WatchedByAlertRules {
+                project_id: p,
+                goal_id,
+                name,
+                alert_rules,
+            }) => {
+                assert_eq!((*p, *goal_id), (project_id, goal.id));
+                assert_eq!(name, "Signup");
+                assert_eq!(alert_rules, "'Signups dropped'");
+            }
+            other => panic!("expected the deletion to be refused, got {other:?}"),
+        }
+        let message = refused.unwrap_err().to_string();
+        assert!(message.contains("'Signups dropped'"), "{message}");
+        assert!(message.contains("delete those rules first"), "{message}");
+        service
+            .get(project_id, goal.id)
+            .await
+            .expect("the goal stays");
+        let rules = metric_alert_rules::Entity::find()
+            .filter(metric_alert_rules::Column::AnalyticsGoalId.eq(goal.id))
+            .count(db.as_ref())
+            .await
+            .expect("count rules");
+        assert_eq!(rules, 1, "the rule stays");
+
+        // Once the rule is gone the goal can go.
+        metric_alert_rules::Entity::delete_many()
+            .filter(metric_alert_rules::Column::AnalyticsGoalId.eq(goal.id))
+            .exec(db.as_ref())
+            .await
+            .expect("delete the rule");
+        service
+            .delete(project_id, goal.id)
+            .await
+            .expect("delete the goal");
+        assert!(matches!(
+            service.get(project_id, goal.id).await,
+            Err(AnalyticsGoalError::NotFound { .. })
+        ));
     }
 
     #[tokio::test]

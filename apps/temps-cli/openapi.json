@@ -166899,6 +166899,9 @@
           "404": {
             "description": "Goal not found"
           },
+          "409": {
+            "description": "Alert rules watch the goal; delete them first"
+          },
           "500": {
             "description": "Internal server error"
           }
