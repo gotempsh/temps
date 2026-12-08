@@ -71,11 +71,9 @@ function readConsent(): boolean | null {
   }
 }
 
-// Returns whether the choice was saved.
-function writeConsent(value: boolean): boolean {
+function writeConsent(value: boolean) {
   try {
     localStorage.setItem(CONSENT_KEY, String(value));
-    return true;
   } catch {
     try {
       // Removing works on full storage, so an old "true" cannot come back.
@@ -83,7 +81,6 @@ function writeConsent(value: boolean): boolean {
     } catch {
       // Storage is blocked: nothing was saved and nothing can be read.
     }
-    return false;
   }
 }
 
@@ -113,19 +110,19 @@ function ConsentedRecording() {
 
   useEffect(() => {
     setConsent(readConsent());
-    // A choice made in another tab applies here too.
-    const sync = (event: StorageEvent) => {
-      if (event.key === CONSENT_KEY || event.key === null) setConsent(readConsent());
-    };
-    window.addEventListener('storage', sync);
-    return () => window.removeEventListener('storage', sync);
+    // A choice made in another tab applies here too. It arrives as a message,
+    // not through storage, so it works when the choice could not be saved.
+    const tabs = new BroadcastChannel(CONSENT_KEY);
+    tabs.onmessage = (event: MessageEvent<boolean>) => setConsent(event.data);
+    return () => tabs.close();
   }, []);
 
   const decide = (value: boolean) => {
-    // A "no" always applies. A "yes" applies only once saved: other tabs learn
-    // of a withdrawal through the saved key, so they could not stop without it.
-    const saved = writeConsent(value);
-    setConsent(value && saved);
+    writeConsent(value);
+    setConsent(value); // applies even when the choice could not be saved
+    const tabs = new BroadcastChannel(CONSENT_KEY);
+    tabs.postMessage(value);
+    tabs.close();
   };
 
   return (
