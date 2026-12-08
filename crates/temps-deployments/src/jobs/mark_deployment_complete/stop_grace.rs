@@ -7,8 +7,9 @@
 
 use sea_orm::EntityTrait;
 
-/// The grace period a superseded deployment's containers get between SIGTERM
-/// and SIGKILL: the environment's stop timeout, else the project's, else the
+/// The grace period a container of the environment gets between SIGTERM and
+/// SIGKILL, whether a new deployment supersedes it or it is stopped, paused
+/// or torn down: the environment's stop timeout, else the project's, else the
 /// platform default (10 s). A failed lookup falls back to the default, with a
 /// warning: the teardown must still happen.
 pub(crate) async fn superseded_stop_grace(

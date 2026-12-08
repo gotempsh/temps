@@ -712,8 +712,11 @@ impl DeploymentService {
         // CP dockerd for a remote container would 404 silently, leaving the
         // container running while the UI thinks it stopped.
         let deployer = self.deployer_for_node(container.node_id).await?;
+        // The environment's stop timeout, so an app that finishes its work
+        // on SIGTERM gets the same time here as when a redeploy replaces it.
+        let grace = self.stop_grace(environment_id).await;
         deployer
-            .stop_container(&container.container_id)
+            .stop_container_with_grace(&container.container_id, grace)
             .await
             .map_err(|e| DeploymentError::Other(format!("Failed to stop container: {}", e)))?;
 
@@ -824,8 +827,9 @@ impl DeploymentService {
         .await?;
 
         let deployer = self.deployer_for_node(container.node_id).await?;
+        let grace = self.stop_grace(environment_id).await;
         deployer
-            .stop_container(&container.container_id)
+            .stop_container_with_grace(&container.container_id, grace)
             .await
             .map_err(|e| DeploymentError::Other(format!("Failed to stop container: {}", e)))?;
 

@@ -2395,12 +2395,15 @@ async fn test_pause_deployment_stops_real_container() -> Result<(), Box<dyn std:
 }
 
 /// A worker agent for pause/resume tests: answers container stop/start with a
-/// scripted status and records which container ids it was asked about.
+/// scripted status and records which container ids it was asked about, and
+/// the grace period each stop asked for.
 #[derive(Clone)]
 struct FakeWorkerAgent {
     /// HTTP status the next stop/start answers with.
     status: Arc<std::sync::atomic::AtomicU16>,
     stopped: Arc<std::sync::Mutex<Vec<String>>>,
+    /// `grace_seconds` of each stop request, `None` when it named none.
+    stop_graces: Arc<std::sync::Mutex<Vec<Option<u64>>>>,
     started: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
@@ -2425,14 +2428,22 @@ impl FakeWorkerAgent {
         let agent = Self {
             status: Arc::new(std::sync::atomic::AtomicU16::new(200)),
             stopped: Arc::default(),
+            stop_graces: Arc::default(),
             started: Arc::default(),
         };
         let router = axum::Router::new()
             .route(
                 "/agent/containers/{id}/stop",
                 post(
-                    |State(agent): State<FakeWorkerAgent>, Path(id): Path<String>| async move {
+                    |State(agent): State<FakeWorkerAgent>,
+                     Path(id): Path<String>,
+                     body: axum::body::Bytes| async move {
+                        let grace =
+                            serde_json::from_slice::<temps_deployer::StopContainerRequest>(&body)
+                                .ok()
+                                .and_then(|request| request.grace_seconds);
                         agent.stopped.lock().expect("stopped ids").push(id);
+                        agent.stop_graces.lock().expect("stop graces").push(grace);
                         answer(&agent)
                     },
                 ),
@@ -2466,6 +2477,10 @@ impl FakeWorkerAgent {
 
     fn started(&self) -> Vec<String> {
         self.started.lock().expect("started ids").clone()
+    }
+
+    fn stop_graces(&self) -> Vec<Option<u64>> {
+        self.stop_graces.lock().expect("stop graces").clone()
     }
 }
 
@@ -2539,6 +2554,143 @@ async fn pause_stops_a_worker_container_through_its_node() -> Result<(), Box<dyn
         .ok_or("container row")?;
     assert_eq!(row.status.as_deref(), Some("stopped"));
     assert!(row.finished_at.is_some());
+    Ok(())
+}
+
+/// Set the stop timeout on the project and the environment (`None` clears it).
+async fn set_stop_timeouts(
+    db: &Arc<temps_database::DbConnection>,
+    project: &projects::Model,
+    environment: &environments::Model,
+    project_seconds: Option<i32>,
+    environment_seconds: Option<i32>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut active: projects::ActiveModel = project.clone().into();
+    let mut config = project.deployment_config.clone().unwrap_or_default();
+    config.stop_timeout_seconds = project_seconds;
+    active.deployment_config = Set(Some(config));
+    active.update(db.as_ref()).await?;
+
+    let mut active: environments::ActiveModel = environment.clone().into();
+    let mut config = environment.deployment_config.clone().unwrap_or_default();
+    config.stop_timeout_seconds = environment_seconds;
+    active.deployment_config = Set(Some(config));
+    active.update(db.as_ref()).await?;
+    Ok(())
+}
+
+/// Run one way of stopping a worker's container and return the grace period
+/// each stop request carried to the worker.
+async fn stop_graces_sent_by(
+    operation: &str,
+    project_seconds: Option<i32>,
+    environment_seconds: Option<i32>,
+) -> Result<Option<Vec<Option<u64>>>, Box<dyn std::error::Error>> {
+    if !database_integration_tests_available().await {
+        eprintln!("Docker unavailable; skipping stop grace {operation} integration test");
+        return Ok(None);
+    }
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (project, environment, deployment, container) = setup_test_deployment(&db).await?;
+    set_stop_timeouts(
+        &db,
+        &project,
+        &environment,
+        project_seconds,
+        environment_seconds,
+    )
+    .await?;
+    let (agent, address) = FakeWorkerAgent::spawn().await?;
+    let (_node, container) = place_on_worker(&db, &container, &address).await?;
+
+    // Nothing may stop the worker's container through this host's Docker.
+    let mut local = MockContainerDeployer::new();
+    local.expect_stop_container().never();
+    let service = create_cleanup_service_for_test(db.clone(), Arc::new(local));
+
+    let id = container.container_id.clone();
+    match operation {
+        "stop" => {
+            service
+                .stop_container(project.id, environment.id, id.clone())
+                .await?
+        }
+        "restart" => {
+            service
+                .restart_container(project.id, environment.id, id.clone())
+                .await?;
+            assert_eq!(agent.started(), vec![id.clone()], "restart starts it again");
+        }
+        "pause" => service.pause_deployment(project.id, deployment.id).await?,
+        "teardown deployment" => {
+            service
+                .teardown_deployment(project.id, deployment.id)
+                .await?
+        }
+        "teardown environment" => {
+            service
+                .teardown_environment(project.id, environment.id)
+                .await?
+        }
+        other => return Err(format!("unknown stop operation {other}").into()),
+    }
+    assert_eq!(
+        agent.stopped(),
+        vec![id],
+        "{operation} stops the container once"
+    );
+    Ok(Some(agent.stop_graces()))
+}
+
+/// Every way an operator stops an app gives it the environment's stop
+/// timeout, not only a redeploy: an app that finishes its work on SIGTERM
+/// must not be killed after 10 s because it was stopped from the console.
+#[tokio::test]
+async fn every_stop_gives_the_container_the_environment_stop_timeout(
+) -> Result<(), Box<dyn std::error::Error>> {
+    for operation in [
+        "stop",
+        "restart",
+        "pause",
+        "teardown deployment",
+        "teardown environment",
+    ] {
+        let Some(graces) = stop_graces_sent_by(operation, Some(30), Some(600)).await? else {
+            return Ok(());
+        };
+        assert_eq!(graces, vec![Some(600)], "{operation}");
+    }
+    Ok(())
+}
+
+/// An environment without its own stop timeout follows its project's.
+#[tokio::test]
+async fn a_stop_follows_the_project_stop_timeout_when_the_environment_sets_none(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(graces) = stop_graces_sent_by("stop", Some(900), None).await? else {
+        return Ok(());
+    };
+    assert_eq!(graces, vec![Some(900)]);
+    Ok(())
+}
+
+/// With no stop timeout anywhere, a stop keeps today's 10 s grace period.
+#[tokio::test]
+async fn a_stop_keeps_the_default_grace_period_without_a_stop_timeout(
+) -> Result<(), Box<dyn std::error::Error>> {
+    for operation in ["stop", "pause", "teardown environment"] {
+        let Some(graces) = stop_graces_sent_by(operation, None, None).await? else {
+            return Ok(());
+        };
+        assert_eq!(
+            graces,
+            vec![Some(
+                temps_config::deployment_config::resolve_stop_timeout_seconds(None)
+            )],
+            "{operation}"
+        );
+    }
     Ok(())
 }
 

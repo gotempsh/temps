@@ -5,7 +5,8 @@
 
 use super::*;
 use crate::jobs::mark_deployment_complete::{
-    environment_lifecycle_lock, MAX_CONCURRENT_REPLICA_STOPS,
+    environment_lifecycle_lock, superseded_stop_grace, teardown_budget,
+    MAX_CONCURRENT_REPLICA_STOPS,
 };
 use futures::StreamExt;
 
@@ -15,10 +16,15 @@ pub(super) const PAUSABLE_DEPLOYMENT_STATES: &[&str] = &["deployed", "completed"
 /// Deployment states a resume applies to: only one paused by `pause_deployment`.
 const RESUMABLE_DEPLOYMENT_STATES: &[&str] = &["paused"];
 
-/// How long a pause or resume waits for one replica's runtime to answer. Docker
-/// itself gives a container 10s to stop; this bounds an unreachable worker,
-/// whose HTTP client would otherwise hold the request for minutes.
+/// How long a pause or resume waits for one replica's runtime to answer, at
+/// the default 10s stop grace period; a stop waits this plus any grace beyond
+/// the default ([`teardown_budget`]). It bounds an unreachable worker, whose
+/// HTTP client would otherwise hold the request for minutes.
 const REPLICA_LIFECYCLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long an environment teardown waits for one replica to stop, at the
+/// default stop grace period; see [`teardown_budget`].
+const TEARDOWN_REPLICA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// What an operator can do about a pause that did not complete, given the state
 /// it left the deployment in (`None` when that could not be read).
@@ -81,14 +87,34 @@ impl DeploymentService {
             .all(self.db.as_ref())
             .await?;
 
-        for container in containers {
-            self.stop_replica_for_teardown(&container).await?;
+        // Every replica gets the environment's stop grace period, and they
+        // stop together, so a long one costs the request one grace period
+        // rather than one per replica. The first failure is returned once
+        // every stop has been tried; the replicas that did stop are recorded.
+        let grace = self.stop_grace(deployment.environment_id).await;
+        let stops = containers.into_iter().map(|container| async move {
+            let result = self.stop_replica_for_teardown(&container, grace).await;
+            (container, result)
+        });
+        let stops: Vec<_> = futures::stream::iter(stops)
+            .buffer_unordered(MAX_CONCURRENT_REPLICA_STOPS)
+            .collect()
+            .await;
+        let mut first_failure = None;
+        for (container, result) in stops {
+            if let Err(error) = result {
+                first_failure.get_or_insert(error);
+                continue;
+            }
 
             // Mark container as deleted
             let mut active_container: deployment_containers::ActiveModel = container.into();
             active_container.deleted_at = Set(Some(chrono::Utc::now()));
             active_container.status = Set(Some("stopped".to_string()));
             active_container.update(self.db.as_ref()).await?;
+        }
+        if let Some(error) = first_failure {
+            return Err(error);
         }
 
         // Update deployment state to "stopped"
@@ -99,14 +125,24 @@ impl DeploymentService {
         Ok(())
     }
 
+    /// The stop grace period for a container of `environment_id`: the
+    /// environment's stop timeout, else its project's, else the platform
+    /// default (10 s). The same value a redeploy gives the containers it
+    /// replaces, so every way of stopping an app gives it the same time.
+    pub(super) async fn stop_grace(&self, environment_id: i32) -> std::time::Duration {
+        superseded_stop_grace(self.db.as_ref(), environment_id).await
+    }
+
     /// Stop one replica of a deployment being torn down, wherever it runs.
     /// A replica the workload plane started (a microVM, or a container on a
     /// worker) is retired by deleting its workload: this host's Docker
     /// cannot see it and answers 404. Any other replica is stopped by the
-    /// deployer of the node that runs it.
+    /// deployer of the node that runs it, with `grace` between SIGTERM and
+    /// SIGKILL.
     async fn stop_replica_for_teardown(
         &self,
         container: &temps_entities::deployment_containers::Model,
+        grace: std::time::Duration,
     ) -> Result<(), DeploymentError> {
         let workload = crate::services::plane_deployer::deployment_replica_workload(
             self.db.as_ref(),
@@ -132,7 +168,7 @@ impl DeploymentService {
         }
         self.deployer_for_node(container.node_id)
             .await?
-            .stop_container(&container.container_id)
+            .stop_container_with_grace(&container.container_id, grace)
             .await
             .map_err(|e| DeploymentError::ContainerOperation {
                 container_id: container.container_id.clone(),
@@ -247,6 +283,7 @@ impl DeploymentService {
     async fn stop_replica_for_pause(
         &self,
         container: &temps_entities::deployment_containers::Model,
+        grace: std::time::Duration,
     ) -> Result<(), DeploymentError> {
         let failure = |reason: String| DeploymentError::ContainerOperation {
             container_id: container.container_id.clone(),
@@ -255,9 +292,10 @@ impl DeploymentService {
             reason,
         };
         let deployer = self.replica_deployer(container, "stop").await?;
+        let budget = teardown_budget(REPLICA_LIFECYCLE_TIMEOUT, grace);
         match tokio::time::timeout(
-            REPLICA_LIFECYCLE_TIMEOUT,
-            deployer.stop_container(&container.container_id),
+            budget,
+            deployer.stop_container_with_grace(&container.container_id, grace),
         )
         .await
         {
@@ -275,7 +313,7 @@ impl DeploymentService {
             Ok(Err(error)) => Err(failure(error.to_string())),
             Err(_) => Err(failure(format!(
                 "no answer after {}s; it may still be running",
-                REPLICA_LIFECYCLE_TIMEOUT.as_secs()
+                budget.as_secs()
             ))),
         }
     }
@@ -335,6 +373,13 @@ impl DeploymentService {
             .all(self.db.as_ref())
             .await?;
 
+        // Every replica gets the environment's stop grace period, bounded by
+        // a per-replica budget that covers it. One deployment's replicas stop
+        // together, so a long grace period costs the request once per
+        // deployment, not once per replica.
+        let grace = self.stop_grace(env_id).await;
+        let budget = teardown_budget(TEARDOWN_REPLICA_TIMEOUT, grace);
+
         // Stop all containers for all deployments
         for deployment in &deployments {
             let containers = deployment_containers::Entity::find()
@@ -343,14 +388,21 @@ impl DeploymentService {
                 .all(self.db.as_ref())
                 .await?;
 
-            for container in containers {
-                // Stop container with timeout - don't fail the whole teardown if one container fails
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(30),
-                    self.stop_replica_for_teardown(&container),
-                )
-                .await
-                {
+            // Stop each container with a timeout - don't fail the whole
+            // teardown if one container fails
+            let stops = containers.into_iter().map(|container| async move {
+                let result =
+                    tokio::time::timeout(budget, self.stop_replica_for_teardown(&container, grace))
+                        .await;
+                (container, result)
+            });
+            let stops: Vec<_> = futures::stream::iter(stops)
+                .buffer_unordered(MAX_CONCURRENT_REPLICA_STOPS)
+                .collect()
+                .await;
+
+            for (container, result) in stops {
+                match result {
                     Ok(Ok(())) => {}
                     // The plane still runs it: keep the row, so a later
                     // cleanup finds the workload and retires it, rather than
@@ -370,8 +422,9 @@ impl DeploymentService {
                     }
                     Err(_) => {
                         warn!(
-                            "Timed out stopping container {} after 30s during teardown (continuing)",
-                            container.container_id
+                            "Timed out stopping container {} after {}s during teardown (continuing)",
+                            container.container_id,
+                            budget.as_secs()
                         );
                     }
                 }
@@ -525,8 +578,9 @@ impl DeploymentService {
         // not abort the others: the operator wants as little as possible left
         // running.
         let total = containers.len();
+        let grace = self.stop_grace(environment_id).await;
         let stops = containers.into_iter().map(|container| async move {
-            let result = self.stop_replica_for_pause(&container).await;
+            let result = self.stop_replica_for_pause(&container, grace).await;
             (container, result)
         });
         let stops: Vec<_> = futures::stream::iter(stops)

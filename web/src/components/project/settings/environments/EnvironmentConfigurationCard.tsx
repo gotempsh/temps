@@ -987,9 +987,10 @@ export function EnvironmentConfigurationCard({
           icon={Clock}
         >
           <p className="text-xs text-muted-foreground mb-4">
-            How long this environment&apos;s previous deployment gets to finish
-            in-flight work after SIGTERM, before it is killed, when a new
-            deployment replaces it. Leave blank to follow the project (default{' '}
+            How long this environment&apos;s containers get to finish in-flight
+            work after SIGTERM, before they are killed: when a new deployment
+            or a rollback replaces them, and when you stop, restart or pause
+            them. Leave blank to follow the project (default{' '}
             {DEFAULT_STOP_TIMEOUT_SECONDS} seconds).
           </p>
           <div className="w-full sm:w-[200px]">

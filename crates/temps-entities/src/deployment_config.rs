@@ -394,10 +394,12 @@ pub struct DeploymentConfig {
     /// value and may override it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_check_timeout_seconds: Option<i32>,
-    /// How long, in seconds, a superseded deployment's containers get to
-    /// finish in-flight work after SIGTERM before they are killed, once a new
-    /// deployment has gone live. Raise it for long requests (uploads,
-    /// exports, streaming responses, WebSockets).
+    /// How long, in seconds, a container gets to finish in-flight work after
+    /// SIGTERM before it is killed: when a new deployment or a rollback
+    /// replaces it (after the new one has gone live, so a long value never
+    /// delays it), and when it is stopped, restarted, paused or torn down.
+    /// Raise it for long requests (uploads, exports, streaming responses,
+    /// WebSockets) or work the app finishes on SIGTERM.
     /// An override is 1 to 3600 seconds. Absent on a project means the
     /// platform default of 10 seconds; absent on an environment means it
     /// inherits the project's value, else the platform default.
