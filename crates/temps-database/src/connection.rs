@@ -391,6 +391,35 @@ impl PoolSettings {
     }
 }
 
+/// Prepared statements one pooled connection keeps ready (sqlx's default is
+/// 100).
+///
+/// For each one sqlx holds its SQL and the description of every parameter
+/// and result column, about 19 KB for the wide rows Sea-ORM selects, and
+/// PostgreSQL holds the parsed statement in that connection's backend. The
+/// limit is per connection, and an idle server alone cycles through some 240
+/// distinct statements, so every connection filled its 100 slots: 1.9 MB
+/// each, here and again in PostgreSQL, for statements most of which run once
+/// a minute.
+///
+/// With 32 slots a connection keeps the statements it runs every few seconds
+/// and prepares a rarer one again when its turn comes, which costs one more
+/// round trip. Measured on an idle server (29 statements a second over two
+/// connections): 12 statements a second are prepared instead of 5, and the
+/// connections hold a third of the memory.
+const STATEMENT_CACHE_CAPACITY: usize = 32;
+
+/// How the server's pool connects to `database_url`: Temps' SQL logging
+/// policy (the one [`connect_options`] documents) and
+/// [`STATEMENT_CACHE_CAPACITY`].
+fn pooled_connect_options(database_url: &str) -> Result<PgConnectOptions, sqlx::Error> {
+    Ok(database_url
+        .parse::<PgConnectOptions>()?
+        .statement_cache_capacity(STATEMENT_CACHE_CAPACITY)
+        .log_statements(log::LevelFilter::Trace)
+        .log_slow_statements(log::LevelFilter::Warn, SLOW_STATEMENT_THRESHOLD))
+}
+
 /// The server pool's options.
 ///
 /// A connection's I/O buffers grow to the largest statement it has sent and
@@ -432,14 +461,9 @@ pub async fn connect_pooled(database_url: &str) -> ServiceResult<DbConnection> {
     )]
     let settings = PoolSettings::from_lookup(|name| std::env::var(name).ok());
 
-    // The same SQL logging policy as `connect_options`.
-    let pg_options = database_url
-        .parse::<PgConnectOptions>()
-        .map_err(|e| {
-            ServiceError::Database(format!("Invalid database URL for {host}:{port}: {e}"))
-        })?
-        .log_statements(log::LevelFilter::Trace)
-        .log_slow_statements(log::LevelFilter::Warn, SLOW_STATEMENT_THRESHOLD);
+    let pg_options = pooled_connect_options(database_url).map_err(|e| {
+        ServiceError::Database(format!("Invalid database URL for {host}:{port}: {e}"))
+    })?;
 
     // Connect with timeout
     match timeout(
@@ -1058,6 +1082,72 @@ mod tests {
 
         let logs = String::from_utf8(buffer.0.lock().unwrap().clone())?;
         Ok(logs)
+    }
+
+    /// A pooled connection keeps [`STATEMENT_CACHE_CAPACITY`] statements
+    /// prepared, however many different ones it runs, and one it dropped
+    /// still runs: it is prepared again.
+    #[tokio::test]
+    async fn a_pooled_connection_keeps_a_bounded_number_of_prepared_statements(
+    ) -> anyhow::Result<()> {
+        let container = match GenericImage::new("postgres", "18-alpine")
+            .with_exposed_port(testcontainers::core::ContainerPort::Tcp(5432))
+            .with_wait_for(WaitFor::message_on_stderr(
+                "database system is ready to accept connections",
+            ))
+            .with_env_var("POSTGRES_DB", "postgres")
+            .with_env_var("POSTGRES_USER", "postgres")
+            .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+            .with_test_labels()
+            .start()
+            .await
+        {
+            Ok(container) => container,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping Docker-dependent statement cache test: {error}");
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let host = container.get_host().await?.to_string();
+        let port = container.get_host_port_ipv4(5432).await?;
+        let database_url = format!("postgresql://postgres@{host}:{port}/postgres");
+
+        let mut connection = pooled_connect_options(&database_url)?.connect().await?;
+        let distinct = STATEMENT_CACHE_CAPACITY * 2 + 5;
+        for i in 0..distinct {
+            let value: i32 = sqlx::query_scalar(&format!("SELECT $1::int4 + {i}"))
+                .bind(0_i32)
+                .fetch_one(&mut connection)
+                .await?;
+            assert_eq!(usize::try_from(value)?, i);
+            assert!(connection.cached_statements_size() <= STATEMENT_CACHE_CAPACITY);
+        }
+        assert_eq!(
+            connection.cached_statements_size(),
+            STATEMENT_CACHE_CAPACITY
+        );
+        // PostgreSQL was told to drop the ones sqlx dropped.
+        let prepared: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_prepared_statements")
+            .persistent(false)
+            .fetch_one(&mut connection)
+            .await?;
+        assert_eq!(usize::try_from(prepared)?, STATEMENT_CACHE_CAPACITY);
+
+        // The first statement left the cache long ago; it is prepared again.
+        let value: i32 = sqlx::query_scalar("SELECT $1::int4 + 0")
+            .bind(41_i32)
+            .fetch_one(&mut connection)
+            .await?;
+        assert_eq!(value, 41);
+        assert_eq!(
+            connection.cached_statements_size(),
+            STATEMENT_CACHE_CAPACITY
+        );
+        connection.close().await?;
+        Ok(())
     }
 
     #[tokio::test]
