@@ -18,7 +18,7 @@ use axum::{
     Json, Router,
 };
 use temps_authz::{
-    deny_deployment_token, project_permission_guard, project_scope_guard, RequireAuth,
+    deny_deployment_token, project_permission_guard, project_scope_guard, AuthContext, RequireAuth,
 };
 use temps_core::problemdetails::Problem;
 use temps_core::RequestMetadata;
@@ -190,7 +190,9 @@ pub async fn get_analytics_person(
 /// Answers "what did this user do before they churned / hit the error /
 /// paid?": page views labelled by device, custom events, conversions, survey
 /// responses, flag evaluations, errors, replays, emails sent, opened and
-/// clicked, and revenue, newest first. Bounded to a window (default the last
+/// clicked, and revenue, newest first. Errors need `error_tracking:read` and
+/// emails `emails:read`; without them they are listed in
+/// `unavailable_sources`. Bounded to a window (default the last
 /// 90 days, at most 366) and paginated with `cursor`. Sources that cannot be
 /// linked (no goals defined, no `email` or `customer_ref` trait) are listed
 /// in `unavailable_sources` with the reason. Called by the assistant, the
@@ -234,9 +236,42 @@ pub async fn get_analytics_person_timeline(
     } else {
         TimelineReader::Api
     };
+    let access = TimelineAccess {
+        emails: may_read_emails(&auth, project_id, &state).await.is_ok(),
+        errors: may_read_errors(&auth, project_id, &state).await.is_ok(),
+    };
     Ok(Json(
-        state.persons.timeline(project_id, &query, reader).await?,
+        state
+            .persons
+            .timeline(project_id, &query, reader, access)
+            .await?,
     ))
+}
+
+/// Whether the caller holds `emails:read` on the project, decided exactly as
+/// a guarded email endpoint would.
+async fn may_read_emails(
+    auth: &AuthContext,
+    project_id: i32,
+    state: &InsightsAppState,
+) -> Result<(), Problem> {
+    project_permission_guard!(auth, EmailsRead, project_id, &state.project_access_checker);
+    Ok(())
+}
+
+/// Likewise for `error_tracking:read`.
+async fn may_read_errors(
+    auth: &AuthContext,
+    project_id: i32,
+    state: &InsightsAppState,
+) -> Result<(), Problem> {
+    project_permission_guard!(
+        auth,
+        ErrorTrackingRead,
+        project_id,
+        &state.project_access_checker
+    );
+    Ok(())
 }
 
 /// Unlink a visitor from its person.

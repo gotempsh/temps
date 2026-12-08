@@ -450,6 +450,7 @@ async fn the_timeline_merges_devices_and_pages_without_gaps_or_repeats() {
             s.project_id,
             &timeline("u-1", None, 100),
             TimelineReader::Api,
+            TimelineAccess::ALL,
         )
         .await
         .expect("timeline");
@@ -484,6 +485,7 @@ async fn the_timeline_merges_devices_and_pages_without_gaps_or_repeats() {
                 s.project_id,
                 &timeline("u-1", cursor.clone(), 2),
                 TimelineReader::Api,
+                TimelineAccess::ALL,
             )
             .await
             .expect("page");
@@ -589,6 +591,7 @@ async fn a_replay_entry_carries_the_record_id_of_its_replay() {
             s.project_id,
             &timeline("u-1", None, 100),
             TimelineReader::Api,
+            TimelineAccess::ALL,
         )
         .await
         .expect("timeline");
@@ -640,6 +643,7 @@ async fn an_assistant_reads_the_timeline_without_the_persons_payments() {
             s.project_id,
             &timeline("u-1", None, 100),
             TimelineReader::Api,
+            TimelineAccess::ALL,
         )
         .await
         .expect("direct");
@@ -655,6 +659,7 @@ async fn an_assistant_reads_the_timeline_without_the_persons_payments() {
             s.project_id,
             &timeline("u-1", None, 100),
             TimelineReader::Assistant,
+            TimelineAccess::ALL,
         )
         .await
         .expect("assistant");
@@ -760,6 +765,7 @@ async fn an_email_the_person_was_copied_on_is_in_their_timeline() {
             s.project_id,
             &timeline("u-1", None, 100),
             TimelineReader::Api,
+            TimelineAccess::ALL,
         )
         .await
         .expect("timeline");
@@ -840,6 +846,7 @@ async fn a_shared_emails_activity_shows_only_the_persons_own_opens_and_clicks() 
             s.project_id,
             &timeline("u-1", None, 100),
             TimelineReader::Api,
+            TimelineAccess::ALL,
         )
         .await
         .expect("timeline");
@@ -866,4 +873,98 @@ async fn a_shared_emails_activity_shows_only_the_persons_own_opens_and_clicks() 
             (TimelineKind::EmailClicked, "Shared".to_string()),
         ]
     );
+}
+
+/// `ApiReader` holds `analytics:read` but neither `emails:read` nor
+/// `error_tracking:read`: the timeline must not carry subjects, clicked links
+/// or exception messages to it.
+#[tokio::test]
+async fn a_caller_without_email_and_error_permissions_gets_neither() {
+    use crate::handlers::test_support::{admin, send, state_on, test_user};
+    let Some(s) = scenario("persons-timeline-permissions").await else {
+        return;
+    };
+    let group: i32 = s
+        .db
+        .query_one(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO error_groups (title, error_type, first_seen, last_seen, total_count, status, ignore_user_count, \
+                                       ignore_forever, resolved_in_next_release, issue_type, project_id, created_at, updated_at) \
+             VALUES ('E', 'E', now(), now(), 1, 'unresolved', 0, false, false, 'error', $1, now(), now()) RETURNING id",
+            [s.project_id.into()],
+        ))
+        .await
+        .expect("group")
+        .expect("row")
+        .try_get("", "id")
+        .expect("id");
+    s.db.execute(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO error_events (error_group_id, project_id, visitor_id, exception_type, exception_value, \
+                                   fingerprint_hash, timestamp, source, created_at) \
+         VALUES ($1, $2, $3, 'E', 'secret exception text', 'f', now() - interval '1 hour', 'custom', now())",
+        [group.into(), s.project_id.into(), s.phone.into()],
+    ))
+    .await
+    .expect("error event");
+    s.db.execute(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO emails (id, project_id, from_address, to_addresses, subject, status, created_at, \
+                             track_opens, track_clicks, open_count, click_count) \
+         VALUES (gen_random_uuid(), $1, 'app@example.com', '[\"ada@example.com\"]'::jsonb, \
+                 'secret subject', 'sent', now() - interval '1 hour', true, true, 0, 0)",
+        [s.project_id.into()],
+    ))
+    .await
+    .expect("email");
+
+    let uri = format!(
+        "/projects/{}/analytics/persons/timeline?user_id=u-1&limit=100",
+        s.project_id
+    );
+    let kinds = |body: &serde_json::Value, key: &str| -> Vec<String> {
+        body[key]
+            .as_array()
+            .expect(key)
+            .iter()
+            .map(|i| i["kind"].as_str().expect("kind").to_string())
+            .collect()
+    };
+    let (status, body) = send(
+        state_on(s.db.clone()),
+        "GET",
+        &uri,
+        Some(admin()),
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    let seen = kinds(&body, "items");
+    assert!(seen.contains(&"error".to_string()), "{body}");
+    assert!(seen.contains(&"email_sent".to_string()), "{body}");
+
+    let api_reader =
+        temps_authz::AuthContext::new_session(test_user(), temps_authz::Role::ApiReader);
+    let (status, body) = send(
+        state_on(s.db.clone()),
+        "GET",
+        &uri,
+        Some(api_reader),
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+    let seen = kinds(&body, "items");
+    assert!(seen.contains(&"page_view".to_string()), "{body}");
+    assert!(
+        !seen.iter().any(|k| k == "error" || k.starts_with("email")),
+        "{body}"
+    );
+    assert!(!body.to_string().contains("secret"), "{body}");
+    let left_out = kinds(&body, "unavailable_sources");
+    for kind in ["error", "email_sent", "email_opened", "email_clicked"] {
+        assert!(left_out.contains(&kind.to_string()), "{kind}: {body}");
+    }
 }

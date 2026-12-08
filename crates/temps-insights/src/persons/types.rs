@@ -284,10 +284,27 @@ pub struct UnavailableSource {
     pub reason: String,
 }
 
+/// The sources that have a permission of their own, as the caller holds them
+/// on the project. One the caller may not read is never queried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimelineAccess {
+    /// `emails:read`: subjects, recipients' opens and clicked links.
+    pub emails: bool,
+    /// `error_tracking:read`: exception types and messages.
+    pub errors: bool,
+}
+
+impl TimelineAccess {
+    pub const ALL: Self = Self {
+        emails: true,
+        errors: true,
+    };
+}
+
 /// Who reads a person's timeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimelineReader {
-    /// A direct API caller with `analytics:read`: every source.
+    /// A direct API caller: every source its permissions allow.
     Api,
     /// An assistant tool call. Payment rows are left out (and listed under
     /// `unavailable_sources`): the revenue tools an assistant may call expose

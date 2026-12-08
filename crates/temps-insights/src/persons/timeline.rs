@@ -33,6 +33,7 @@ pub struct TimelineSources<'a> {
     pub customer_refs: Vec<String>,
     /// Whether payment rows may be read ([`TimelineReader`]).
     pub reader: TimelineReader,
+    pub access: TimelineAccess,
     pub goals: &'a [AnalyticsGoal],
     pub window: TimeWindow,
     pub cursor: Option<&'a Position>,
@@ -183,9 +184,29 @@ pub async fn read_page(s: &TimelineSources<'_>) -> Result<TimelinePage, Insights
     let mut unavailable = Vec::new();
     read_events(s, fetch, &mut entries).await?;
     read_conversions(s, fetch, &mut entries, &mut unavailable).await?;
-    read_errors(s, fetch, &mut entries).await?;
+    if s.access.errors {
+        read_errors(s, fetch, &mut entries).await?;
+    } else {
+        unavailable.push(UnavailableSource {
+            kind: TimelineKind::Error,
+            reason: "Reading errors requires the error_tracking:read permission".into(),
+        });
+    }
     read_replays(s, fetch, &mut entries).await?;
-    read_emails(s, fetch, &mut entries, &mut unavailable).await?;
+    if s.access.emails {
+        read_emails(s, fetch, &mut entries, &mut unavailable).await?;
+    } else {
+        for kind in [
+            TimelineKind::EmailSent,
+            TimelineKind::EmailOpened,
+            TimelineKind::EmailClicked,
+        ] {
+            unavailable.push(UnavailableSource {
+                kind,
+                reason: "Reading emails requires the emails:read permission".into(),
+            });
+        }
+    }
     read_revenue(s, fetch, &mut entries, &mut unavailable).await?;
     Ok(merge(entries, s.limit, unavailable))
 }
