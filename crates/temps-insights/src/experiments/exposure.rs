@@ -272,6 +272,11 @@ impl FlagExposureSink for ExposureRecorder {
 /// start that fails and returns its experiment to a draft either waits for
 /// this insert and then deletes what it wrote, or runs first, so this
 /// insert finds a draft and writes nothing.
+///
+/// Rows are taken in `(experiment, visitor)` order. A conflicting row is
+/// locked even when the time check leaves it as it is, so two writers
+/// taking overlapping visitors in different orders (by time, say) could
+/// each hold one the other waits for, and Postgres would abort one batch.
 pub async fn write_batch(db: &DatabaseConnection, batch: &[ExposureRow]) -> Result<u64, DbErr> {
     if batch.is_empty() {
         return Ok(0);
@@ -294,7 +299,7 @@ pub async fn write_batch(db: &DatabaseConnection, batch: &[ExposureRow]) -> Resu
                       AND (LEAST(x.ends_at, x.stopped_at) IS NULL \
                            OR u.exposed_at < LEAST(x.ends_at, x.stopped_at)) \
                  JOIN visitor v ON v.id = u.visitor_id AND v.project_id = x.project_id \
-                 ORDER BY u.exposed_at \
+                 ORDER BY u.experiment_id, u.visitor_id \
                  FOR SHARE OF x \
                  ON CONFLICT (experiment_id, visitor_id) DO UPDATE \
                      SET variant = EXCLUDED.variant, exposed_at = EXCLUDED.exposed_at \
@@ -324,6 +329,49 @@ fn earliest_per_visitor(batch: &[ExposureRow]) -> Vec<&ExposureRow> {
     earliest.into_values().collect()
 }
 
+/// Attempts at a batch Postgres aborts to break a deadlock or a
+/// serialization conflict, before it is counted as lost.
+const WRITE_ATTEMPTS: u32 = 3;
+
+/// [`write_batch`], again after a short pause when Postgres aborted it to
+/// break a deadlock or serialization conflict (with another writer, a
+/// failed start's cleanup or a person deletion): the batch was rolled back
+/// whole, so writing it again is safe. Any other error is returned at once.
+pub(crate) async fn write_batch_retrying(
+    db: &DatabaseConnection,
+    batch: &[ExposureRow],
+) -> Result<u64, DbErr> {
+    let mut attempt = 1;
+    loop {
+        match write_batch(db, batch).await {
+            Err(e) if attempt < WRITE_ATTEMPTS && is_transaction_abort(&e) => {
+                warn!(
+                    attempt,
+                    rows = batch.len(),
+                    error = %e,
+                    "Experiment exposure batch aborted by the database; writing it again"
+                );
+                tokio::time::sleep(Duration::from_millis(50 * u64::from(attempt))).await;
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// A deadlock (`40P01`) or serialization failure (`40001`): Postgres rolled
+/// the statement back to let another one through.
+fn is_transaction_abort(error: &DbErr) -> bool {
+    use sea_orm::{sqlx::Error as SqlxError, RuntimeErr};
+    match error {
+        DbErr::Exec(RuntimeErr::SqlxError(SqlxError::Database(error)))
+        | DbErr::Query(RuntimeErr::SqlxError(SqlxError::Database(error))) => {
+            matches!(error.code().as_deref(), Some("40P01" | "40001"))
+        }
+        _ => false,
+    }
+}
+
 /// Drain `receiver` into the database until every sender is gone. A batch
 /// that fails to insert is lost and counted in `loss`.
 pub async fn run_writer(
@@ -341,7 +389,7 @@ pub async fn run_writer(
                 Ok(None) | Err(_) => break,
             }
         }
-        match write_batch(db.as_ref(), &batch).await {
+        match write_batch_retrying(db.as_ref(), &batch).await {
             Ok(inserted) => debug!(
                 received = batch.len(),
                 inserted, "Wrote experiment exposures"

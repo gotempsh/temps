@@ -22,7 +22,9 @@ use temps_flags::services::flag_service::{parse_rules, CreateFlag, SetRules};
 use temps_flags::{FlagRule, FlagService, FlagValueType, FlagVariant, RuleServe, VariantWeight};
 use tokio::sync::mpsc;
 
-use super::exposure::{write_batch, ExposureRecorder, ExposureRow, RunningIndex};
+use super::exposure::{
+    write_batch, write_batch_retrying, ExposureRecorder, ExposureRow, RunningIndex,
+};
 use super::safety::{SafetyChecker, TickOutcome};
 use super::service::{EndedBy, ExperimentService, StopIntent};
 use super::types::*;
@@ -1847,6 +1849,175 @@ async fn a_late_batch_with_an_earlier_exposure_keeps_the_earliest() {
         .await
         .expect("late batch");
     assert_eq!(stored().await, ("control".into(), first));
+}
+
+/// A running experiment with two visitors whose exposures are stored, the
+/// first visitor's id lower than the second's.
+async fn two_exposed_visitors(
+    db: &Arc<DatabaseConnection>,
+    slug: &str,
+) -> (i32, i32, i32, chrono::DateTime<Utc>) {
+    use sea_orm::EntityTrait;
+    let real: Arc<dyn super::flags::ExperimentFlags> = Arc::new(FlagService::new(db.clone()));
+    let (project_id, id, _service, _) = running_experiment(db, slug, real).await;
+    let environment = scalar_i32(
+        db,
+        "SELECT id AS n FROM environments WHERE project_id = $1 ORDER BY id LIMIT 1",
+        project_id,
+    )
+    .await;
+    let low = create_visitor(db, project_id, environment, "low", None, None, 1).await;
+    let high = create_visitor(db, project_id, environment, "high", None, None, 1).await;
+    assert!(low < high);
+    let model = temps_entities::experiments::Entity::find_by_id(id)
+        .one(db.as_ref())
+        .await
+        .expect("load")
+        .expect("experiment");
+    let first = model.ends_at.expect("a planned end") - Duration::hours(2);
+    let row = |visitor_id| ExposureRow {
+        experiment_id: id,
+        visitor_id,
+        variant: "control".into(),
+        at: first,
+    };
+    write_batch(db.as_ref(), &[row(low), row(high)])
+        .await
+        .expect("seed exposures");
+    (id, low, high, first)
+}
+
+/// Lock one stored exposure row in `txn`, as another writer would.
+async fn lock_exposure(txn: &sea_orm::DatabaseTransaction, experiment_id: i32, visitor_id: i32) {
+    txn.execute(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "SELECT 1 FROM experiment_exposures \
+         WHERE experiment_id = $1 AND visitor_id = $2 FOR UPDATE",
+        [experiment_id.into(), visitor_id.into()],
+    ))
+    .await
+    .expect("lock exposure");
+}
+
+/// Two writers with overlapping visitors take their rows in the same order,
+/// so neither holds a row the other waits for: no deadlock, no lost batch.
+/// Here another writer holds the lower visitor and then wants the higher
+/// one, while this batch has the higher visitor's exposure first in time.
+#[tokio::test]
+async fn overlapping_exposure_batches_lock_visitors_in_one_order() {
+    use sea_orm::TransactionTrait;
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let (id, low, high, first) = two_exposed_visitors(&db, "lock-order").await;
+
+    let other = db.begin().await.expect("other writer");
+    lock_exposure(&other, id, low).await;
+    let writer = {
+        let db = db.clone();
+        tokio::spawn(async move {
+            let row = |visitor_id, minutes| ExposureRow {
+                experiment_id: id,
+                visitor_id,
+                variant: "test".into(),
+                at: first + Duration::minutes(minutes),
+            };
+            // By time the higher visitor comes first.
+            write_batch(db.as_ref(), &[row(high, 1), row(low, 2)]).await
+        })
+    };
+    // Let the batch reach the lower visitor's row and wait on it.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // Taken in time order, the batch would hold this row now: a deadlock,
+    // and Postgres aborts the batch that has waited longest.
+    let other_result = other
+        .execute(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT 1 FROM experiment_exposures \
+             WHERE experiment_id = $1 AND visitor_id = $2 FOR UPDATE",
+            [id.into(), high.into()],
+        ))
+        .await;
+    if other_result.is_ok() {
+        other.commit().await.expect("other writer commits");
+    }
+    let written = tokio::time::timeout(std::time::Duration::from_secs(15), writer)
+        .await
+        .expect("the batch finishes")
+        .expect("the batch task");
+    assert!(
+        written.is_ok(),
+        "the batch was aborted: {:?}",
+        written.err()
+    );
+    assert!(other_result.is_ok(), "{:?}", other_result.err());
+}
+
+/// A batch Postgres aborts to break a deadlock is written again rather than
+/// lost. Ordering cannot prevent this one: another transaction holds an
+/// exposure the batch needs, then wants the experiment row the batch holds
+/// (as a failed start does when it puts its experiment back).
+#[tokio::test]
+async fn an_exposure_batch_aborted_by_a_deadlock_is_written_again() {
+    use sea_orm::TransactionTrait;
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let (id, low, _high, first) = two_exposed_visitors(&db, "deadlock-retry").await;
+    let environment = scalar_i32(
+        &db,
+        "SELECT environment_id AS n FROM visitor WHERE id = $1",
+        low,
+    )
+    .await;
+    let project_id = scalar_i32(
+        &db,
+        "SELECT project_id AS n FROM visitor WHERE id = $1",
+        low,
+    )
+    .await;
+    let newcomer = create_visitor(&db, project_id, environment, "newcomer", None, None, 1).await;
+
+    let other = db.begin().await.expect("other transaction");
+    lock_exposure(&other, id, low).await;
+    let writer = {
+        let db = db.clone();
+        tokio::spawn(async move {
+            let row = |visitor_id| ExposureRow {
+                experiment_id: id,
+                visitor_id,
+                variant: "test".into(),
+                at: first + Duration::minutes(1),
+            };
+            write_batch_retrying(db.as_ref(), &[row(low), row(newcomer)]).await
+        })
+    };
+    // The batch holds the experiment row (shared) and waits on the exposure.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let other_result = other
+        .execute(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT 1 FROM experiments WHERE id = $1 FOR UPDATE",
+            [id.into()],
+        ))
+        .await;
+    assert!(other_result.is_ok(), "{:?}", other_result.err());
+    other.commit().await.expect("other transaction commits");
+
+    let written = tokio::time::timeout(std::time::Duration::from_secs(15), writer)
+        .await
+        .expect("the batch finishes")
+        .expect("the batch task");
+    assert!(written.is_ok(), "the batch was lost: {:?}", written.err());
+    let stored = scalar_i32(
+        &db,
+        "SELECT COUNT(*)::int AS n FROM experiment_exposures WHERE visitor_id = $1",
+        newcomer,
+    )
+    .await;
+    assert_eq!(stored, 1, "the newcomer in the aborted batch is written");
 }
 
 /// The last batch queued before a stop is written after it, and a
