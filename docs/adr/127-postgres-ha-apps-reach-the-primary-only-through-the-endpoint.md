@@ -1,0 +1,269 @@
+<!--
+SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+SPDX-License-Identifier: MIT OR Apache-2.0
+-->
+
+# ADR-127: PostgreSQL HA apps reach the primary only through the stable endpoint
+
+**Status:** Accepted
+**Date:** 2026-12-08
+
+**Supersedes in part:** [ADR-011](./011-internal-dns-ha-databases.md) (§6: apps
+get the stable primary endpoint, not `<svc>.temps.local` with
+`target_session_attrs=read-write`; ADR-011's "same machinery for Redis Sentinel
+and Mongo ReplicaSet" is left to the ADR that adds the second HA engine, see
+[Later](#later))
+
+## Context
+
+### How a linked app reaches a PostgreSQL HA cluster today
+
+`build_cluster_env_vars` and `cluster_app_env_vars`
+(`crates/temps-providers/src/services/manager/env_vars.rs`) give a linked app:
+
+- `POSTGRES_URL`: a multi-host URL with the node's stable primary endpoint
+  (`temps-node.internal:<port>`, `crates/temps-network/src/primary_endpoint.rs`)
+  **first and every running data member after it**, with
+  `target_session_attrs=read-write` (`crates/temps-providers-postgres/src/app_connection.rs`);
+- `POSTGRES_PRIMARY_URL`, `POSTGRES_HOST`, `POSTGRES_PORT`: the endpoint alone.
+
+That holds only while `primary_endpoint_served_everywhere` is true: the control
+plane (if it runs apps) and **every** active or draining worker report listening
+on the cluster's port, and workers can reach every member the control plane
+runs. If one node does not (Docker in a VM, an agent older than the endpoint, a
+node still starting, network policy enforced on the control plane, a
+control-plane member published on loopback only), every app of that cluster
+gets member addresses instead, and `POSTGRES_PRIMARY_URL` names the member the
+monitor called primary at deploy time, which does not follow a switchover.
+
+### F-ha-21: acknowledged writes lost in a switchover
+
+In multi-node test round 5, pg_auto_failover's monitor raced itself during a
+planned switchover. The old primary stayed writable for the 30 s demote
+timeout, and the standby was promoted without those writes: **10 acknowledged
+writes were lost**. Four of them went through the member list in
+`POSTGRES_URL`, after the endpoint had already stopped forwarding to the old
+primary. `target_session_attrs=read-write` skips only a member whose
+`default_transaction_read_only` is on, and nothing had turned it on.
+
+The cause was the HA layer plus the connection string Temps gave the app, not
+the app. #2323 and #2326 fence the old primary before promotion (a `pg_hba.conf`
+block, `default_transaction_read_only = on`, sessions terminated, catch-up
+checked), and #2344 lifts a fence once its member is a standby or the settled
+primary (F-ha-22, F-ha-23). Round 6 ran **59 switchovers with 0 acknowledged
+writes lost**, including the round-5 trigger.
+
+The member list stays a second way to write, whose safety depends on the fence
+and on a libpq-only client feature. It is also what a node that cannot serve
+the endpoint falls back to for every app of the cluster.
+
+### Two primaries resolve to one
+
+When the monitor shows two primaries (mid-failover), `writable_primary` in
+`crates/temps-providers/src/externalsvc/postgres_role_reconciler.rs` picks the
+lowest node id, and the endpoint and `primary.<svc>.temps.local` follow it
+(`drafts_pick_lowest_nodeid_when_two_primaries_visible`). Either one may be the
+member that is demoting. With no writable primary the forwarder already holds
+new connections for `ForwarderSettings::no_primary_wait` (5 s) and then closes
+them; apps give up connecting after `PGCONNECT_TIMEOUT` (3 s,
+`CONNECT_TIMEOUT_SECS`).
+
+### F-ha-19: an agent restart drops the endpoint's firewall rule
+
+`keep_reachable` (`crates/temps-network/src/primary_endpoint/host_access.rs`)
+builds the host-firewall allow-list from `slot.bound_ports()`, the ports the
+forwarder has bound so far. Right after the agent starts that set is empty, so
+the first pass removes the rules the previous run left; about 5 s later they
+come back. Under a host firewall that drops by default, apps on that node cannot
+reach the primary in between (3–5 s write gaps per agent restart in round 5).
+
+### What managed services do
+
+None of them guess between two primaries or let two copies take writes; all
+accept a short write pause instead. AWS RDS Multi-AZ repoints a DNS name
+(typically 60–120 s; under 35 s for Multi-AZ DB clusters); Aurora fails reads
+and writes until a replica is promoted (under 60 s, often under 30 s); RDS
+Proxy keeps one address and queues requests while there is no writer; Google
+Cloud SQL moves the same IP (about 60 s); Azure Database for PostgreSQL blocks
+application writes before it promotes the standby in a planned failover
+(60–120 s). A Temps switchover takes about 3.5 s.
+
+## Decision
+
+### D1. Apps get the stable endpoint and nothing else
+
+For every deployment, preview, sandbox and command cron linked to a PostgreSQL
+HA cluster, `POSTGRES_URL`, `POSTGRES_PRIMARY_URL`, `POSTGRES_HOST` and
+`POSTGRES_PORT` name the node's endpoint, `temps-node.internal:<cluster port>`,
+and no member. `POSTGRES_URL` keeps `target_session_attrs=read-write` and
+`tcp_user_timeout`, so a target that turned read-only behind the endpoint fails
+the connection instead of handing out a read-only session. The member-snapshot
+form of `POSTGRES_PRIMARY_URL` (`healthy_writable_primary_nodename` at deploy
+time) is removed.
+
+A cluster whose endpoint has no port (no monitor port recorded) gives apps no
+URL and the deploy is refused with that reason, as a cluster with no running
+data member already is.
+
+### D2. No target unless exactly one primary
+
+The endpoint forwards only to a member that the monitor reports as the one
+healthy primary, and that is not fenced. **Zero or several such members give no
+target**: the endpoint holds new connections for `no_primary_wait` (unchanged,
+5 s, longer than the client's own 3 s connect timeout), then closes them, and
+`primary.<svc>.temps.local` is withdrawn until one primary is settled.
+`writable_primary` stops choosing by node id, and the test that pins the old
+choice changes with it.
+
+The forwarder speaks no PostgreSQL, so the app sees a refused or timed-out
+connection, not a message. The explanation goes where the operator looks: when
+a cluster has had no target for more than 30 s, Temps raises a warning alarm on
+the service and the cluster health names why ("two members report primary",
+"the primary is fenced", "no healthy primary").
+
+### D3. Placement instead of fallback
+
+`primary_endpoint_served_everywhere` stops choosing between two URL shapes. It
+becomes a per-node condition: a node is **eligible** for replicas of an app
+linked to a PostgreSQL HA cluster when it serves that cluster's endpoint now
+(`PrimaryEndpointTable::worker_serves` within `WORKER_SERVING_FRESHNESS`, or the
+control plane's own slot without network policy enforced) and can reach the
+cluster's members.
+
+- Placement (`crates/temps-deployments/src/services/workload_placement.rs`)
+  skips ineligible nodes, and the console says why on the node and on the
+  deployment ("does not serve the primary endpoint of `orders`: Docker runs in
+  a VM").
+- A node that is only starting (no report yet) is waited for, within the
+  deploy's existing placement timeout, before it is counted as ineligible.
+- If no node is eligible the deploy fails with the reasons per node and what
+  fixes each (upgrade the agent, open the port, publish the control-plane
+  member beyond loopback). Apps never get member addresses as a fallback.
+
+### D4. Apps deployed before this change keep working
+
+Nothing is redeployed automatically: a redeploy restarts the user's workload,
+which is theirs to schedule. A deployment does not record which variables it was
+given, so the console lists, per cluster, the linked projects whose running
+deployment was created before this change was applied (the time is recorded
+once, when the release that implements D1 first starts). Each row has a
+**"Redeploy to follow switchovers safely"** action. After the change no new
+deployment can get member addresses, so the list only shrinks.
+`warn_linked_apps_holding_member_addresses`
+(`crates/temps-providers/src/services/manager/stale_member_links.rs`) keeps
+naming them in the log after member changes until the list is empty.
+
+### D5. The firewall rule comes from what should be served (F-ha-19)
+
+The agent writes the allow-list from the endpoint list the control plane last
+sent, kept in an on-disk snapshot next to the DNS zone snapshot, not from the
+ports bound so far. On start it applies the snapshot before contacting the
+control plane, so the first pass rewrites exactly what the previous run left.
+The set shrinks only when the control plane sends an authoritative list that
+omits a port. Ports with no listener are refused by the kernel, so keeping one
+open a little longer exposes nothing.
+
+### D6. The bar for any HA engine: the lost-write test
+
+An engine is offered as an HA cluster only when its Docker suite passes the
+lost-write test: a writer opens a new connection per write through exactly what
+an app is given, during repeated switchovers with the engine's known race
+injected where one is known, and no acknowledged write is missing afterwards.
+`a_switchover_the_monitor_races_loses_no_acknowledged_write`
+(`crates/temps-providers/src/externalsvc/postgres_role_reconciler/switchover_docker_tests/lost_writes.rs`)
+is the template. PostgreSQL passes it today; D1 and D2 must keep it passing.
+
+### Load and memory
+
+Nothing here is on a request path. D1 makes variables shorter. D2 removes a
+branch from the reconciler's 5 s tick and adds one timestamp per cluster for the
+alarm. D3 reads the in-memory serving table the control plane already keeps
+(O(nodes)) once per placement. D5 adds a snapshot of a few hundred bytes per
+node, written only when the endpoint list changes.
+
+## Owner decisions (2026-12-08)
+
+1. **When it is unclear which member is primary, writes pause** instead of Temps
+   choosing one (D2). Managed services make the same trade, with longer pauses.
+2. **Nodes that cannot serve the endpoint are skipped**, and a deploy is refused
+   only when no node qualifies (D3). Apps are never given member addresses.
+3. **Existing apps keep working**; the console lists them with "Redeploy to
+   follow switchovers safely". No automatic redeploy (D4).
+4. **PostgreSQL is the only HA engine for now.** Other engines may follow; the
+   lost-write test (D6) is the bar, and their shared design is decided when the
+   first one is built.
+5. **Keep it small.** The broader design reviewed alongside this one (a general
+   address resolver, an engine-neutral role interface, a reserved port range, a
+   separate forwarder process, per-engine connection modes) is deferred, not
+   rejected.
+
+## Later
+
+Not decided here and not scheduled. Each needs its own ADR when there is a
+concrete need:
+
+- **A second HA engine** (Redis with Sentinel, MongoDB replica sets, Garage
+  across nodes). It decides how its apps connect (a stable endpoint, or the
+  driver's own discovery), how members advertise their names (today's MongoDB
+  replica set and Garage advertise `127.0.0.1`), and which parts of the
+  PostgreSQL reconciler and forwarder it can share. It must pass D6 first.
+- **A reserved port range for endpoints**, needed only once an engine without a
+  pg_auto_failover monitor port has an endpoint. Its firewall hint and settings
+  come with it.
+- **The forwarder in its own long-lived process**, so an agent restart or
+  upgrade stops closing forwarded connections.
+- **One address resolver for every kind of caller** (apps, backups, restores,
+  the data browser, crons), which today each pick addresses with their own code.
+- **A PostgreSQL error message from the endpoint** when it has no target,
+  instead of a closed connection.
+
+## Rejected alternatives
+
+- **Keep the member list in `POSTGRES_URL` and rely on the fence.** The fence
+  works today, but the list is a second write path whose safety depends on it
+  and on a libpq-only feature, and it is what every app of a cluster falls back
+  to when one node cannot serve the endpoint.
+- **Keep choosing the lowest node id with two primaries.** It picks the member
+  that is demoting half the time, at the moment a wrong choice loses writes.
+- **Give the endpoint a time-to-live, so a node cut off from the control plane
+  drops its target.** A control-plane outage would become a database outage on
+  every node. Safety against a stale target comes from the engine's demotion and
+  the fence.
+
+## Consequences
+
+### Positive
+
+- The path four of F-ha-21's lost writes took no longer exists.
+- One node that cannot serve the endpoint no longer changes every app's
+  variables; it only stops receiving those apps, and says why.
+- Agent restarts no longer close the firewall to the primary.
+
+### Negative
+
+- Nodes whose Docker runs in a VM (Docker Desktop, Colima, and macOS workers,
+  [ADR-090](./090-macos-workers.md)) can no longer run apps linked to a
+  PostgreSQL HA cluster; an install whose only app nodes are such nodes gets a
+  refused deploy with the reason.
+- A brief ambiguity in the monitor becomes a few seconds of failed connections
+  that used to reach whichever member had the lower id.
+- Apps deployed before the change keep their member list until the user
+  redeploys them.
+
+## Implementation plan
+
+Each step ships with its tests, and the switchover Docker suite (including D6's
+test) passes after each.
+
+1. **No guessing (D2).** `writable_primary` returns `None` for zero or several
+   primaries; the drafts test changes to "two primaries give no target"; the
+   30 s alarm and the cluster-health reason.
+2. **Firewall from desired state (D5).** On-disk snapshot, apply on start,
+   shrink only on an authoritative list. A test starts `keep_reachable` with no
+   bound ports and a snapshot holding one, and asserts that nothing is removed.
+3. **Endpoint-only variables (D1)** and the cut-over time recorded once. The
+   `cluster_app_env_vars` tests assert no member host in any variable.
+4. **Placement (D3).** Per-node eligibility in placement, the reasons on the node
+   and the deployment, the refusal when none qualifies.
+5. **Existing apps (D4).** The per-cluster list and the redeploy action in the
+   console.
