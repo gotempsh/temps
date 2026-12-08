@@ -341,8 +341,9 @@ pub struct SandboxSummary {
     pub owner_user_id: Option<i32>,
     /// That user's name, on a workspace shared with the caller through its
     /// project (`access.shared`), so they can tell whose it is. `None` on the
-    /// caller's own sandboxes, on responses built without a caller, and when
-    /// the creator's user is gone. Filled by the service
+    /// caller's own sandboxes, on responses built without a caller, when the
+    /// creator no longer reaches the project, and when their user is gone.
+    /// Filled by the service
     /// ([`SandboxService::fill_owner_names`]).
     pub owner_name: Option<String>,
     /// How the caller reaches the sandbox, when the service resolved it for a

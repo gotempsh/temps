@@ -35884,8 +35884,9 @@ export type SandboxInner = {
     /**
      * The name of that user, on a workspace shared with the caller through
      * its project (`access.shared`), so a client can say whose it is
-     * (temps-native). Absent on the caller's own sandboxes, and when the
-     * creator's user is gone.
+     * (temps-native). Absent on the caller's own sandboxes, when the
+     * creator no longer has access to the project, and when their user is
+     * gone.
      */
     owner_name?: string | null;
     /**

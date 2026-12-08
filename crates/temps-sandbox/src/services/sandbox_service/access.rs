@@ -183,22 +183,61 @@ impl SandboxAccess {
 
 impl SandboxService {
     /// Name the creator of every workspace in `summaries` that is shared with
-    /// the caller (`access.shared`), in one query for the whole batch. The
-    /// caller may read the workspace through its project, and the project's
-    /// member list already names its creator to them; only the name is read,
-    /// never an email address. A creator whose user is gone stays unnamed. A
-    /// failed read leaves the names out and is logged: the listing still
-    /// answers.
+    /// the caller (`access.shared`), when that creator can still reach the
+    /// workspace's project: the people the project's member list shows, so
+    /// the name tells the caller nothing that list doesn't. A creator who
+    /// lost access to the project, or whose user is gone, stays unnamed. Only
+    /// the name is read, never an email address. One access check per
+    /// project on the page and one query for every name. When access can't
+    /// be checked, or the names can't be read, they are left out and it is
+    /// logged: the listing still answers.
     pub async fn fill_owner_names(&self, summaries: &mut [SandboxSummary]) {
+        // (project, creator) of each shared workspace.
         let shared_owner = |summary: &SandboxSummary| {
             summary
                 .access
                 .as_ref()
                 .filter(|access| access.shared)
-                .and(summary.owner_user_id)
+                .and(summary.project_id.zip(summary.owner_user_id))
         };
+        let mut by_project: std::collections::BTreeMap<i32, Vec<i32>> =
+            std::collections::BTreeMap::new();
+        for (project_id, owner) in summaries.iter().filter_map(shared_owner) {
+            let owners = by_project.entry(project_id).or_default();
+            if !owners.contains(&owner) {
+                owners.push(owner);
+            }
+        }
+        if by_project.is_empty() {
+            return;
+        }
+        // Nothing is shared without a checker; name nobody without one.
+        let Some(checker) = self.project_access.get() else {
+            return;
+        };
+        let mut reachable: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
+        for (project_id, owners) in &by_project {
+            match checker.users_can_access_project(owners, *project_id).await {
+                Ok(access) => reachable.extend(
+                    access
+                        .into_iter()
+                        .filter(|(_, allowed)| *allowed)
+                        .map(|(owner, _)| (*project_id, owner)),
+                ),
+                Err(error) => {
+                    tracing::warn!(
+                        project_id,
+                        owners = owners.len(),
+                        error = %error,
+                        "sandbox listing: could not check whether shared workspaces' creators \
+                         can still reach their project; their names are left out"
+                    );
+                    return;
+                }
+            }
+        }
         let owners: std::collections::HashSet<i32> =
-            summaries.iter().filter_map(shared_owner).collect();
+            reachable.iter().map(|(_, owner)| *owner).collect();
         if owners.is_empty() {
             return;
         }
@@ -215,8 +254,9 @@ impl SandboxService {
             Ok(rows) => {
                 let names: HashMap<i32, String> = rows.into_iter().collect();
                 for summary in summaries.iter_mut() {
-                    summary.owner_name =
-                        shared_owner(summary).and_then(|id| names.get(&id).cloned());
+                    summary.owner_name = shared_owner(summary)
+                        .filter(|pair| reachable.contains(pair))
+                        .and_then(|(_, owner)| names.get(&owner).cloned());
                 }
             }
             Err(error) => tracing::warn!(
@@ -1097,66 +1137,96 @@ mod tests {
         summary
     }
 
-    #[tokio::test]
-    async fn a_shared_workspace_names_its_creator_in_one_read_and_an_own_one_does_not() {
-        let shared = SandboxAccess {
+    /// Which creators can still reach which project; `fail` makes every
+    /// check fail.
+    #[derive(Default)]
+    struct Reaches {
+        allowed: std::collections::HashSet<(i32, i32)>,
+        fail: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl temps_core::ProjectAccessChecker for Reaches {
+        async fn user_can_access_project(
+            &self,
+            user_id: i32,
+            project_id: i32,
+        ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+            if self.fail {
+                return Err(format!("membership of project {project_id} unavailable").into());
+            }
+            Ok(self.allowed.contains(&(user_id, project_id)))
+        }
+    }
+
+    fn shared_with_member() -> SandboxAccess {
+        SandboxAccess {
             acting_user_id: MEMBER,
             shared: true,
             allowed: vec![SandboxAction::Read],
-        };
+        }
+    }
+
+    fn created_by(owner: i32) -> sandboxes::Model {
+        sandboxes::Model {
+            user_id: Some(owner),
+            ..workspace()
+        }
+    }
+
+    fn named(rows: &[(i32, &str)]) -> Vec<BTreeMap<String, sea_orm::Value>> {
+        rows.iter()
+            .map(|(id, name)| {
+                row_values(&[
+                    ("id", sea_orm::Value::Int(Some(*id))),
+                    (
+                        "name",
+                        sea_orm::Value::String(Some(Box::new(name.to_string()))),
+                    ),
+                ])
+            })
+            .collect()
+    }
+
+    fn transaction_log(service: SandboxService, db: Arc<sea_orm::DatabaseConnection>) -> String {
+        drop(service);
+        let log = Arc::try_unwrap(db)
+            .expect("only reference")
+            .into_transaction_log();
+        format!("{log:?}")
+    }
+
+    #[tokio::test]
+    async fn a_shared_workspace_names_only_a_creator_who_still_reaches_its_project() {
         let other_creator = 7;
         let gone_creator = 9;
-        let rows = [
+        let former_member = 10;
+        let mut summaries = [
             // The caller's own.
-            summary_of(
-                &sandboxes::Model {
-                    user_id: Some(MEMBER),
-                    ..workspace()
-                },
-                Some(SandboxAccess::creator(MEMBER)),
-            ),
-            // Two shared by the same creator, one by another, one whose user is gone.
-            summary_of(&workspace(), Some(shared.clone())),
-            summary_of(&workspace(), Some(shared.clone())),
-            summary_of(
-                &sandboxes::Model {
-                    user_id: Some(other_creator),
-                    ..workspace()
-                },
-                Some(shared.clone()),
-            ),
-            summary_of(
-                &sandboxes::Model {
-                    user_id: Some(gone_creator),
-                    ..workspace()
-                },
-                Some(shared),
-            ),
+            summary_of(&created_by(MEMBER), Some(SandboxAccess::creator(MEMBER))),
+            // Two shared by the same creator, one by another.
+            summary_of(&workspace(), Some(shared_with_member())),
+            summary_of(&workspace(), Some(shared_with_member())),
+            summary_of(&created_by(other_creator), Some(shared_with_member())),
+            // A creator whose user is gone, and one who lost the project.
+            summary_of(&created_by(gone_creator), Some(shared_with_member())),
+            summary_of(&created_by(former_member), Some(shared_with_member())),
             // Built without a caller.
             summary_of(&workspace(), None),
         ];
         let db = Arc::new(
             MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results([vec![
-                    row_values(&[
-                        ("id", sea_orm::Value::Int(Some(CREATOR))),
-                        (
-                            "name",
-                            sea_orm::Value::String(Some(Box::new("Ana Ruiz".to_string()))),
-                        ),
-                    ]),
-                    row_values(&[
-                        ("id", sea_orm::Value::Int(Some(other_creator))),
-                        (
-                            "name",
-                            sea_orm::Value::String(Some(Box::new("Ben Ode".to_string()))),
-                        ),
-                    ]),
-                ]])
+                .append_query_results([named(&[(CREATOR, "Ana Ruiz"), (other_creator, "Ben Ode")])])
                 .into_connection(),
         );
         let service = preview_test_service_with_db(db.clone());
-        let mut summaries = rows;
+        service.set_project_access(Arc::new(Reaches {
+            allowed: [CREATOR, other_creator, gone_creator]
+                .into_iter()
+                .map(|owner| (owner, PROJECT))
+                .collect(),
+            fail: false,
+        }));
         service.fill_owner_names(&mut summaries).await;
 
         let names: Vec<Option<&str>> = summaries
@@ -1171,35 +1241,86 @@ mod tests {
                 Some("Ana Ruiz"),
                 Some("Ben Ode"),
                 None,
+                None,
                 None
             ]
         );
-        drop(service);
-        let log = Arc::try_unwrap(db)
-            .expect("only reference")
-            .into_transaction_log();
-        assert_eq!(log.len(), 1, "one read for the whole batch: {log:?}");
-        let sql = format!("{log:?}");
+        let sql = transaction_log(service, db);
+        assert_eq!(
+            sql.matches("SELECT").count(),
+            1,
+            "one read for the whole page: {sql}"
+        );
         assert!(sql.contains("FROM \\\"users\\\""), "{sql}");
         assert!(sql.contains("deleted_at\\\" IS NULL"), "{sql}");
         assert!(!sql.contains("email"), "only names are read: {sql}");
+        assert!(
+            !sql.contains(&format!("Int(Some({former_member}))")),
+            "a creator who lost the project is not even looked up: {sql}"
+        );
     }
 
     #[tokio::test]
     async fn without_a_shared_workspace_no_name_is_read() {
         let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
         let service = preview_test_service_with_db(db.clone());
+        service.set_project_access(Arc::new(Reaches::default()));
         let mut summaries = [
             summary_of(&workspace(), Some(SandboxAccess::creator(CREATOR))),
             summary_of(&workspace(), None),
         ];
         service.fill_owner_names(&mut summaries).await;
         assert!(summaries.iter().all(|summary| summary.owner_name.is_none()));
-        drop(service);
-        let log = Arc::try_unwrap(db)
-            .expect("only reference")
-            .into_transaction_log();
-        assert!(log.is_empty(), "{log:?}");
+        assert_eq!(transaction_log(service, db), "[]");
+    }
+
+    #[tokio::test]
+    async fn when_access_cannot_be_checked_no_name_is_read_or_given() {
+        let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let service = preview_test_service_with_db(db.clone());
+        service.set_project_access(Arc::new(Reaches {
+            fail: true,
+            ..Reaches::default()
+        }));
+        let mut summaries = [summary_of(&workspace(), Some(shared_with_member()))];
+        service.fill_owner_names(&mut summaries).await;
+        assert_eq!(summaries[0].owner_name, None);
+        assert_eq!(transaction_log(service, db), "[]");
+    }
+
+    #[tokio::test]
+    async fn without_an_access_checker_nobody_is_named() {
+        let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let service = preview_test_service_with_db(db.clone());
+        let mut summaries = [summary_of(&workspace(), Some(shared_with_member()))];
+        service.fill_owner_names(&mut summaries).await;
+        assert_eq!(summaries[0].owner_name, None);
+        assert_eq!(transaction_log(service, db), "[]");
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_of_the_names_leaves_them_out_and_the_listing_answers() {
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_errors([sea_orm::DbErr::Custom("connection reset".into())])
+                .into_connection(),
+        );
+        let service = preview_test_service_with_db(db.clone());
+        service.set_project_access(Arc::new(Reaches {
+            allowed: [(CREATOR, PROJECT)].into_iter().collect(),
+            fail: false,
+        }));
+        let mut summaries = [
+            summary_of(&workspace(), Some(shared_with_member())),
+            summary_of(&created_by(MEMBER), Some(SandboxAccess::creator(MEMBER))),
+        ];
+        service.fill_owner_names(&mut summaries).await;
+        assert!(summaries.iter().all(|summary| summary.owner_name.is_none()));
+        assert_eq!(
+            summaries[0].owner_user_id,
+            Some(CREATOR),
+            "the rest is untouched"
+        );
     }
 
     #[tokio::test]

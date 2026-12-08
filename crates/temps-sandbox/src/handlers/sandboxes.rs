@@ -989,8 +989,9 @@ pub struct SandboxInner {
     pub owner_user_id: Option<i32>,
     /// The name of that user, on a workspace shared with the caller through
     /// its project (`access.shared`), so a client can say whose it is
-    /// (temps-native). Absent on the caller's own sandboxes, and when the
-    /// creator's user is gone.
+    /// (temps-native). Absent on the caller's own sandboxes, when the
+    /// creator no longer has access to the project, and when their user is
+    /// gone.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_name: Option<String>,
     /// How the caller reaches the sandbox (temps-native). Present on
