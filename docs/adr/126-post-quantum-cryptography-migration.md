@@ -636,20 +636,17 @@ A client that offers the hybrid gains nothing from a server that does not.
   OpenSSL, which offers the hybrid; on macOS it is Secure Transport, which
   does not. Moving sqlx to rustls on `aws-lc-rs` is a feature change in
   three manifests, to be made with a test that reads the client hello.
-- **Default reqwest clients** use native-tls, because the workspace enables
-  reqwest's `rustls-tls` feature next to its default features and reqwest
-  then keeps native-tls as the default backend; only a client built with
-  `use_rustls_tls()` or a prepared rustls configuration is on rustls. On
-  Linux native-tls is the OpenSSL compiled into the binary, the one Pingora
-  uses, and such a client offers X25519MLKEM768 first; a Linux-only test
-  holds that. On macOS it is the system library and offers P-256, P-384 and
-  P-521 only. Moving every client to rustls would close the macOS gap and
-  leave one TLS stack for outbound HTTPS, but reqwest's `rustls-tls` feature
-  trusts the bundled Mozilla roots instead of the system store, so an
-  installation that reaches a Git server, registry or webhook behind a
-  private CA installed on the host would stop connecting. That change needs
-  `rustls-tls-native-roots` and a test for a host-installed CA, and is not
-  made here.
+- **Default reqwest clients** were on native-tls when this ADR was written:
+  the OpenSSL compiled into the binary on Linux, which offers
+  X25519MLKEM768 first, and the system library on macOS, which offers
+  P-256, P-384 and P-521 only. The workspace has since turned reqwest's
+  default features off and builds it on rustls with
+  `rustls-tls-native-roots`, so every reqwest client, built with
+  `use_rustls_tls()` or not, takes the process-default provider and is
+  covered by D1 on every platform. A test reads the client hello of a
+  default client and holds it to `KX_GROUPS`. A binary that installs no
+  provider gets reqwest's `ring` fallback (see "Binaries that do not
+  link `aws-lc-rs`" below).
 - **Dependencies with a compile-time provider**: `mongodb` (`rustls-tls`
   selects `ring`; `rustls-tls-aws-lc` exists) and `clickhouse` in
   `temps-cloud-client` (`rustls-tls-ring`; `rustls-tls-aws-lc` exists). Each
@@ -687,7 +684,7 @@ Temps components can be opened by breaking a 256-bit curve alone.
 | Two Temps peers negotiate X25519MLKEM768; a `ring` peer still connects on X25519 in either direction | Tests, on the real client and server configurations of the node API, the node agent, and an edge node's public listener |
 | The Pingora listeners negotiate X25519MLKEM768 and still serve a classical-only client | Tests against a real Pingora listener for `temps-proxy` and `temps-edge` |
 | Libraries that take the process default offer the hybrid first | A test that reads the client hello of a reqwest client on rustls. The other libraries were read, not run |
-| A default reqwest client offers the hybrid first on Linux and not on macOS | A Linux-only test that reads its client hello; on macOS the same client was run once and offered P-256, P-384 and P-521 |
+| A default reqwest client, now on rustls, offers the same groups in the same order as one built with `use_rustls_tls()` | A test that reads its client hello, on every platform. On native-tls, before the workspace moved reqwest to rustls, the same client offered the hybrid first on Linux and P-256, P-384 and P-521 on macOS |
 | `aws-lc-rs` accepts everything `ring` does | Compared the two providers' cipher suites, signature algorithms and key loaders in the rustls source |
 | D4's support table and timings | A scratch program against the pinned versions; not part of the repository |
 | PostgreSQL defaults | The sample configuration in the official 17 and 18 images |

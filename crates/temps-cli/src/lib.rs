@@ -1133,72 +1133,75 @@ mod crypto_provider_tests {
         }
     }
 
+    /// The groups the provider `temps` installs at startup offers, in its
+    /// order of preference.
+    fn temps_groups() -> Vec<NamedGroup> {
+        temps_core::tls_provider::KX_GROUPS
+            .iter()
+            .map(|group| group.name())
+            .collect()
+    }
+
+    /// Send one request from `client` to a listener on 127.0.0.1 and return
+    /// the groups its client hello offers.
+    async fn groups_offered_by_client(client: reqwest::Client) -> Vec<NamedGroup> {
+        groups_offered_by(|port| async move {
+            let _ = client
+                .get(format!("https://127.0.0.1:{port}/"))
+                .send()
+                .await;
+        })
+        .await
+    }
+
     /// A reqwest client told to use rustls (`use_rustls_tls()`, as the node
     /// and remote-service clients are) builds its configuration from the
     /// process default, like lettre, bollard, tonic, tungstenite and
     /// instant-acme. With the provider `temps` installs at startup, such a
-    /// request offers the post-quantum hybrid first and the classical groups
-    /// after it (ADR-126).
-    ///
-    /// A reqwest client built without `use_rustls_tls()` does not go through
-    /// rustls at all: it uses the platform's TLS library, which this provider
-    /// does not configure (ADR-126, D8).
+    /// request offers the post-quantum hybrid first and then X25519, so a
+    /// classical-only server keeps the group it has always agreed on
+    /// (ADR-126).
     #[tokio::test]
     async fn outbound_https_over_rustls_offers_the_hybrid_first_and_the_classical_groups_after_it()
     {
         install_crypto_provider();
-        let groups = groups_offered_by(|port| async move {
-            let client = reqwest::Client::builder()
-                .use_rustls_tls()
-                // Straight to the listener, whatever proxy the environment
-                // names.
-                .no_proxy()
-                .timeout(std::time::Duration::from_secs(5))
-                .build()
-                .unwrap();
-            let _ = client
-                .get(format!("https://127.0.0.1:{port}/"))
-                .send()
-                .await;
-        })
-        .await;
+        let client = reqwest::Client::builder()
+            .use_rustls_tls()
+            // Straight to the listener, whatever proxy the environment
+            // names.
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let groups = groups_offered_by_client(client).await;
         assert_eq!(
             groups.first(),
             Some(&NamedGroup::X25519MLKEM768),
             "{groups:?}"
         );
-        assert!(groups.contains(&NamedGroup::X25519), "{groups:?}");
-        assert!(groups.contains(&NamedGroup::secp256r1), "{groups:?}");
+        assert_eq!(groups, temps_groups());
     }
 
     /// A reqwest client built without `use_rustls_tls()`, which is most of
-    /// them, uses the platform's TLS library rather than rustls. On Linux
-    /// that is the OpenSSL compiled into the binary, the same one the public
-    /// listener uses, and its default group list also starts with the
-    /// hybrid. Elsewhere it is the operating system's library, which Temps
-    /// does not configure, so only Linux is asserted (ADR-126, D8).
-    #[cfg(target_os = "linux")]
+    /// them (webhooks, provider APIs, integrations), is on rustls too: the
+    /// workspace turns reqwest's default features off, so it has no OpenSSL
+    /// backend to fall back to, and reqwest builds its configuration from the
+    /// process default. It therefore offers exactly what the rustls client
+    /// above does, on every platform (ADR-126, D8).
     #[tokio::test]
-    async fn outbound_https_over_the_bundled_openssl_offers_the_hybrid_first_and_the_classical_groups_after_it(
-    ) {
-        let groups = groups_offered_by(|port| async move {
-            let client = reqwest::Client::builder()
-                .no_proxy()
-                .timeout(std::time::Duration::from_secs(5))
-                .build()
-                .unwrap();
-            let _ = client
-                .get(format!("https://127.0.0.1:{port}/"))
-                .send()
-                .await;
-        })
-        .await;
+    async fn outbound_https_through_a_default_reqwest_client_offers_the_same_groups() {
+        install_crypto_provider();
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let groups = groups_offered_by_client(client).await;
         assert_eq!(
             groups.first(),
             Some(&NamedGroup::X25519MLKEM768),
             "{groups:?}"
         );
-        assert!(groups.contains(&NamedGroup::X25519), "{groups:?}");
-        assert!(groups.contains(&NamedGroup::secp256r1), "{groups:?}");
+        assert_eq!(groups, temps_groups());
     }
 }

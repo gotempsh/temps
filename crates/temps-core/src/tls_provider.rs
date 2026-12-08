@@ -57,12 +57,8 @@ pub fn crypto_provider() -> Arc<CryptoProvider> {
 /// Make [`crypto_provider`] the process default, which is what
 /// `ClientConfig::builder()` / `ServerConfig::builder()` and the libraries
 /// that build their own rustls configuration (lettre, bollard, tonic,
-/// tungstenite, instant-acme, and a reqwest client built with
-/// `use_rustls_tls()`) use.
-///
-/// A reqwest client built without `use_rustls_tls()` is not among them: it
-/// uses the platform's TLS library (the OpenSSL compiled into the binary on
-/// Linux), which no rustls provider configures.
+/// tungstenite, instant-acme, and every reqwest client, since the workspace
+/// builds reqwest on rustls only) use.
 ///
 /// Idempotent: rustls keeps the first provider installed and refuses the
 /// rest, so later calls change nothing. If something else installed a
