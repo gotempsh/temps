@@ -414,6 +414,78 @@ async fn a_newer_release_reopens_a_group_resolved_by_a_commit_that_never_reporte
     assert_eq!(status_of(db.as_ref(), id).await, "unresolved");
 }
 
+#[tokio::test]
+async fn a_redelivered_push_does_not_resolve_a_group_that_regressed_since() {
+    let test_db = test_db!("redelivered push after a regression");
+    let db = test_db.connection_arc();
+    let project = create_project(db.as_ref()).await;
+    let ingestion = ErrorIngestionService::new(db.clone());
+    let id = ingestion
+        .process_error_event(event(project, "cart total is undefined", Some("old111")))
+        .await
+        .expect("ingest from the old release");
+    let number = group(db.as_ref(), id)
+        .await
+        .short_id_number
+        .expect("numbered");
+    let short = format_short_id(&slug(db.as_ref(), project).await, number);
+    let push = [commit("fix222", &format!("Fixes {short}"))];
+    let workflow = GroupWorkflowService::new(db.clone());
+    let first = workflow
+        .resolve_from_commits(project, Some("main"), "fix222", &push)
+        .await
+        .expect("resolve from the push");
+    assert_eq!(first.len(), 1);
+
+    // The fix release itself reports the error: a regression.
+    ingestion
+        .process_error_event(event(project, "cart total is undefined", Some("fix222")))
+        .await
+        .expect("ingest from the fix release");
+    assert_eq!(status_of(db.as_ref(), id).await, "unresolved");
+
+    // The provider redelivers the same push.
+    let again = workflow
+        .resolve_from_commits(project, Some("main"), "fix222", &push)
+        .await
+        .expect("redelivered push");
+    assert!(
+        again.is_empty(),
+        "the commit was applied already: {again:?}"
+    );
+    assert_eq!(
+        status_of(db.as_ref(), id).await,
+        "unresolved",
+        "the regression stays open"
+    );
+    let resolutions = db
+        .query_one(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM error_group_activity \
+             WHERE error_group_id = $1 AND kind = 'resolved_by_commit'",
+            [id.into()],
+        ))
+        .await
+        .expect("query")
+        .expect("row")
+        .try_get::<i64>("", "n")
+        .expect("n");
+    assert_eq!(resolutions, 1, "one resolution per commit");
+
+    // Another commit naming the group still resolves it.
+    let later = workflow
+        .resolve_from_commits(
+            project,
+            Some("main"),
+            "fix444",
+            &[commit("fix444", &format!("Really fixes {short}"))],
+        )
+        .await
+        .expect("a later fix");
+    assert_eq!(later.len(), 1);
+    assert_eq!(status_of(db.as_ref(), id).await, "resolved");
+}
+
 /// In a push of several commits only the newest is deployed, and its
 /// deployment is usually created before error tracking reads the push. The
 /// fix ships in that deployment, so its events reopen the group.

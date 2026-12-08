@@ -254,6 +254,10 @@ impl GroupWorkflowService {
             })
             .collect();
 
+        // A commit resolves a group once. A redelivered webhook, or a later
+        // push that carries the same commit, must not resolve a group that
+        // has regressed since: its `resolved_by_commit` activity, written in
+        // the same transaction as the resolve, records that it was applied.
         let tx = self.db.begin().await?;
         let rows = tx
             .query_all(Statement::from_sql_and_values(
@@ -266,12 +270,17 @@ impl GroupWorkflowService {
                  FROM unnest($2::int[], $3::text[], $4::text[]) AS refs(n, sha, release) \
                  WHERE g.project_id = $1 AND g.short_id_number = refs.n \
                    AND g.merged_into_group_id IS NULL AND g.status <> 'resolved' \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM error_group_activity a \
+                       WHERE a.error_group_id = g.id AND a.kind = $5 \
+                         AND a.details->>'commit' = refs.sha) \
                  RETURNING g.id, g.short_id_number, refs.sha, refs.release",
                 [
                     project_id.into(),
                     numbers.into(),
                     shas.into(),
                     releases.into(),
+                    ActivityKind::ResolvedByCommit.as_str().into(),
                 ],
             ))
             .await?;
