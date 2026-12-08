@@ -18,9 +18,7 @@ use pingora_core::listeners::tls::TlsSettings;
 use pingora_core::listeners::{L4BufferSettings, ListenerConfig, TlsAccept};
 use pingora_core::protocols::tls::TlsRef;
 use pingora_core::server::configuration::Opt;
-use pingora_openssl::pkey::PKey;
 use pingora_openssl::ssl::NameType;
-use pingora_openssl::x509::X509;
 use pingora_proxy::ProxyServiceBuilder;
 use std::any::Any;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -262,6 +260,24 @@ fn sni_cert_policy(route_table: &CachedPeerTable, sni: &str) -> SniCertPolicy {
     }
 }
 
+/// Hand the connection its certificate chain and key. The objects are
+/// reference counted, so this adds references to the cached ones instead of
+/// copying or parsing anything.
+fn use_identity(
+    ssl: &mut pingora_openssl::ssl::SslRef,
+    identity: &crate::tls_cert_loader::TlsIdentity,
+) -> Result<(), pingora_openssl::error::ErrorStack> {
+    use pingora_openssl::ext;
+    let mut chain = identity.chain.iter();
+    if let Some(leaf) = chain.next() {
+        ext::ssl_use_certificate(ssl, leaf)?;
+    }
+    for cert in chain {
+        ext::ssl_add_chain_cert(ssl, cert)?;
+    }
+    ext::ssl_use_private_key(ssl, &identity.key)
+}
+
 /// Dynamic certificate callback for TLS
 struct DynamicCertLoader {
     cert_loader: Arc<CertificateLoader>,
@@ -281,7 +297,6 @@ struct DynamicCertLoader {
 #[async_trait]
 impl TlsAccept for DynamicCertLoader {
     async fn certificate_callback(&self, ssl_ref: &mut TlsRef) -> () {
-        use pingora_openssl::ext;
         use pingora_openssl::ssl::SslRef;
 
         // TlsRef is a type alias for SslRef when using OpenSSL
@@ -305,50 +320,23 @@ impl TlsAccept for DynamicCertLoader {
             return;
         }
 
-        match self.cert_loader.load_certificate(&sni).await {
-            Ok(Some((certs, key))) => {
-                debug!("Loading {} certificate(s) for {}", certs.len(), sni);
-
-                // Convert rustls certificates to OpenSSL X509
-                for (i, cert_der) in certs.iter().enumerate() {
-                    match X509::from_der(cert_der.as_ref()) {
-                        Ok(cert) => {
-                            if i == 0 {
-                                // First certificate is the leaf certificate
-                                if let Err(e) = ext::ssl_use_certificate(ssl, &cert) {
-                                    debug!("Failed to set certificate for {}: {}", sni, e);
-                                    return;
-                                }
-                            } else {
-                                // Subsequent certificates are chain certificates
-                                if let Err(e) = ext::ssl_add_chain_cert(ssl, &cert) {
-                                    debug!(
-                                        "Failed to add chain certificate {} for {}: {}",
-                                        i, sni, e
-                                    );
-                                    return;
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            debug!("Failed to parse certificate {} for {}: {}", i, sni, e);
-                            return;
-                        }
-                    }
-                }
-
-                // Convert rustls private key to OpenSSL PKey
-                match PKey::private_key_from_der(key.secret_der()) {
-                    Ok(pkey) => {
-                        if let Err(e) = ext::ssl_use_private_key(ssl, &pkey) {
-                            debug!("Failed to set private key for {}: {}", sni, e);
-                            return;
-                        }
-                    }
+        match self.cert_loader.load_cached(&sni).await {
+            Ok(Some(cached)) => {
+                let identity = match cached.openssl_identity() {
+                    Ok(identity) => identity,
                     Err(e) => {
-                        debug!("Failed to parse private key for {}: {}", sni, e);
+                        debug!("Failed to parse the certificate or key for {}: {}", sni, e);
                         return;
                     }
+                };
+                debug!(
+                    "Loading {} certificate(s) for {}",
+                    identity.chain.len(),
+                    sni
+                );
+                if let Err(e) = use_identity(ssl, identity) {
+                    debug!("Failed to set the certificate for {}: {}", sni, e);
+                    return;
                 }
 
                 debug!("Successfully configured TLS for {}", sni);
@@ -1902,3 +1890,6 @@ mod sni_cert_policy_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod tls_identity_tests;
