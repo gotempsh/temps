@@ -431,9 +431,15 @@ export function defaultOption(options: PlanOption[]): PlanOption | undefined {
  * as a list of numbers; text list fields as a list of strings. Blank answers
  * are left out.
  */
+/**
+ * What the user typed for an option's setup fields, by field key. A key can
+ * be there with no value: a field shown and never answered.
+ */
+export type SetupAnswers = Readonly<Partial<Record<string, string>>>
+
 export function applyValues(
   fields: SetupField[],
-  answers: Record<string, string>,
+  answers: SetupAnswers,
   address: string | null | undefined
 ): Record<string, string | number | number[] | string[]> {
   const values: Record<string, string | number | number[] | string[]> = {}
@@ -496,7 +502,7 @@ export function toggleId(value: string | undefined, id: number): string {
 /** The required fields still unanswered, by label. */
 export function missingAnswers(
   fields: SetupField[],
-  answers: Record<string, string>
+  answers: SetupAnswers
 ): string[] {
   return fields
     .filter((f) => f.required && !answers[f.key]?.trim())
@@ -585,7 +591,7 @@ export function planGate(
  */
 export function accessPolicyMissing(
   fields: SetupField[],
-  answers: Record<string, string>
+  answers: SetupAnswers
 ): string | null {
   const asks = fields.some(
     (f) => f.key === 'access_emails' || f.key === 'access_email_domains'
