@@ -165,6 +165,43 @@ pub struct SessionBounceCounts {
     pub bounced_sessions: i64,
 }
 
+/// A half-open window `[start, end)` of the overview summary.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, ToSchema)]
+pub struct OverviewSummaryWindow {
+    #[schema(value_type = String, format = DateTime)]
+    pub start: UtcDateTime,
+    #[schema(value_type = String, format = DateTime)]
+    pub end: UtcDateTime,
+}
+
+/// The overview's headline numbers for one window. Crawlers are excluded.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, ToSchema)]
+pub struct OverviewSummaryCounts {
+    /// Distinct visitors with a page view.
+    pub visitors: i64,
+    /// Distinct sessions with a page view.
+    pub sessions: i64,
+    /// Page view events.
+    pub page_views: i64,
+    /// Sessions that viewed exactly one page, as a percentage of sessions
+    /// (0 to 100). Absent when the window has no session.
+    pub bounce_rate: Option<f64>,
+}
+
+/// Response of `GET /projects/{project_id}/analytics/overview-summary`: a
+/// window and the window of the same length just before it, so each number
+/// can be shown with its change.
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+pub struct OverviewSummaryResponse {
+    pub window: OverviewSummaryWindow,
+    /// `[start - (end - start), start)`.
+    pub previous_window: OverviewSummaryWindow,
+    pub current: OverviewSummaryCounts,
+    pub previous: OverviewSummaryCounts,
+    /// Visitors in `window` who had a page view before it.
+    pub returning_visitors: i64,
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct AggregatedBucketItem {
     pub timestamp: String,

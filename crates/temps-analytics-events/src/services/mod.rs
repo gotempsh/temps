@@ -5,6 +5,7 @@ pub mod ch_backfill;
 pub mod ch_fanout;
 pub mod clickhouse_backend;
 pub mod events_service;
+pub mod overview_summary;
 pub mod queries;
 pub mod traits;
 pub mod user_agent;
@@ -16,6 +17,9 @@ pub use ch_backfill::{
 pub use ch_fanout::{ChFanoutConfig, ChFanoutError, ChFanoutWorker};
 pub use clickhouse_backend::ClickHouseEventsBackend;
 pub use events_service::*;
+pub use overview_summary::{
+    OverviewSummaryError, OverviewSummaryService, MAX_OVERVIEW_SUMMARY_DAYS,
+};
 pub use queries::{
     ActiveVisitorsSpec, AggregatedBucketsSpec, AnalyticsScope, DashboardProjectsSpec,
     EventPageSpec, EventTypeBreakdownSpec, EventsCountSpec, EventsTimelineSpec, HasEventsSpec,

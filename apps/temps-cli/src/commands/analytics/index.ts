@@ -30,6 +30,7 @@ import { registerAnalyticsErrorImpactCommands } from './error-impact.js'
 import { registerAnalyticsAiCostCommands } from './ai-cost.js'
 import { registerAnalyticsIncidentImpactCommands } from './incident-impact.js'
 import { registerAnalyticsWhatChangedCommands } from './what-changed.js'
+import { registerAnalyticsCompareCommands } from './compare.js'
 import { registerAnalyticsRetentionCommands } from './retention.js'
 import { registerAnalyticsSavedCommands } from './saved.js'
 import { registerAnalyticsExportCommands } from './export.js'
@@ -58,6 +59,7 @@ export function registerAnalyticsCommands(program: Command): void {
   registerAnalyticsAiCostCommands(analytics)
   registerAnalyticsIncidentImpactCommands(analytics)
   registerAnalyticsWhatChangedCommands(analytics)
+  registerAnalyticsCompareCommands(analytics)
   registerAnalyticsRetentionCommands(analytics)
   registerAnalyticsSavedCommands(analytics)
   registerAnalyticsExportCommands(analytics)

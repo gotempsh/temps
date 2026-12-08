@@ -60037,6 +60037,115 @@
         ],
         "type": "string"
       },
+      "OverviewSummaryCounts": {
+        "description": "The overview's headline numbers for one window. Crawlers are excluded.",
+        "properties": {
+          "bounce_rate": {
+            "description": "Sessions that viewed exactly one page, as a percentage of sessions\n(0 to 100). Absent when the window has no session.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "page_views": {
+            "description": "Page view events.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "sessions": {
+            "description": "Distinct sessions with a page view.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "visitors": {
+            "description": "Distinct visitors with a page view.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "visitors",
+          "sessions",
+          "page_views"
+        ],
+        "type": "object"
+      },
+      "OverviewSummaryQuery": {
+        "description": "Query parameters of the overview summary.",
+        "properties": {
+          "end_date": {
+            "description": "End of the window (exclusive), ISO 8601. At most 366 days after\n`start_date`.",
+            "type": "string"
+          },
+          "environment_id": {
+            "description": "Only this environment of the project.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "start_date": {
+            "description": "Start of the window (inclusive), ISO 8601.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "start_date",
+          "end_date"
+        ],
+        "type": "object"
+      },
+      "OverviewSummaryResponse": {
+        "description": "Response of `GET /projects/{project_id}/analytics/overview-summary`: a\nwindow and the window of the same length just before it, so each number\ncan be shown with its change.",
+        "properties": {
+          "current": {
+            "$ref": "#/components/schemas/OverviewSummaryCounts"
+          },
+          "previous": {
+            "$ref": "#/components/schemas/OverviewSummaryCounts"
+          },
+          "previous_window": {
+            "$ref": "#/components/schemas/OverviewSummaryWindow",
+            "description": "`[start - (end - start), start)`."
+          },
+          "returning_visitors": {
+            "description": "Visitors in `window` who had a page view before it.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "window": {
+            "$ref": "#/components/schemas/OverviewSummaryWindow"
+          }
+        },
+        "required": [
+          "window",
+          "previous_window",
+          "current",
+          "previous",
+          "returning_visitors"
+        ],
+        "type": "object"
+      },
+      "OverviewSummaryWindow": {
+        "description": "A half-open window `[start, end)` of the overview summary.",
+        "properties": {
+          "end": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "start": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "start",
+          "end"
+        ],
+        "type": "object"
+      },
       "OwnershipRuleList": {
         "description": "The project's ownership rules, in order.",
         "properties": {
@@ -166209,6 +166318,84 @@
         "summary": "Replace an ingest key's value, keeping the same row and scope.",
         "tags": [
           "Analytics Ingest Keys"
+        ]
+      }
+    },
+    "/projects/{project_id}/analytics/overview-summary": {
+      "get": {
+        "operationId": "get_analytics_overview_summary",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Start of the window (inclusive), ISO 8601.",
+            "in": "query",
+            "name": "start_date",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "End of the window (exclusive), ISO 8601. At most 366 days after\n`start_date`.",
+            "in": "query",
+            "name": "end_date",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only this environment of the project.",
+            "in": "query",
+            "name": "environment_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OverviewSummaryResponse"
+                }
+              }
+            },
+            "description": "The window's numbers and the previous window's"
+          },
+          "400": {
+            "description": "The window ends before it starts or is longer than 366 days"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "No analytics:read permission, or no access to the project"
+          },
+          "500": {
+            "description": "A count failed"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Visitors, sessions, page views and bounce rate in a window and in the\nwindow of the same length before it",
+        "tags": [
+          "Events"
         ]
       }
     },

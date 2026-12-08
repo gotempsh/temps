@@ -8,7 +8,7 @@ import { MemoryRouter } from 'react-router'
 import type { ProjectResponse } from '@/api/client'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
-import { LocationsChart } from './LocationsChart'
+import { LocationsPanel } from './LocationsPanel'
 
 installBrowserWindow()
 afterEach(cleanup)
@@ -37,7 +37,7 @@ test('drilling into a country never lists the countries under it while regions l
       }
     >
       <MemoryRouter>
-        <LocationsChart
+        <LocationsPanel
           project={{ id: 7, slug: 'demo' } as ProjectResponse}
           startDate={new Date('2026-01-01T00:00:00Z')}
           endDate={new Date('2026-01-02T00:00:00Z')}
@@ -48,8 +48,8 @@ test('drilling into a country never lists the countries under it while regions l
   )
   fireEvent.click(await screen.findByText('France'))
 
-  // The breadcrumb says France; the country rows must not stay clickable.
-  await screen.findByText('All countries')
+  // The way back names the country list; its rows must not stay clickable.
+  await screen.findByRole('button', { name: 'Back to all countries' })
   expect(screen.queryByText('Germany')).toBeNull()
 
   releaseRegions()

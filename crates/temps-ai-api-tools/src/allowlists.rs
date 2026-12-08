@@ -326,6 +326,8 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "get_active_visitors",
     "get_hourly_visits",
     "get_unique_counts",
+    // The overview's counts and bounce rate with the previous period.
+    "get_analytics_overview_summary",
     "get_aggregated_buckets",
     "get_dashboard_projects_analytics",
     "get_metrics_over_time",
