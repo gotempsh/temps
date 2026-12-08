@@ -988,6 +988,8 @@ async fn test_update_s3_source_resubmitting_stored_values_does_not_probe() {
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results(vec![vec![source.clone()]])
+            // The row again, locked when saving.
+            .append_query_results(vec![vec![source.clone()]])
             .append_query_results(vec![vec![renamed]])
             .into_connection(),
     );
@@ -1033,6 +1035,8 @@ async fn test_update_s3_source_resubmitting_a_legacy_bare_endpoint_does_not_prob
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results(vec![vec![source.clone()]])
+            // The row again, locked when saving.
+            .append_query_results(vec![vec![source.clone()]])
             .append_query_results(vec![vec![renamed]])
             .into_connection(),
     );
@@ -1074,6 +1078,8 @@ async fn test_update_s3_source_keeps_credentials_sent_back_masked() {
     };
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![source.clone()]])
+            // The row again, locked when saving.
             .append_query_results(vec![vec![source.clone()]])
             .append_query_results(vec![vec![renamed]])
             .into_connection(),
@@ -1146,6 +1152,8 @@ async fn update_s3_source_sets_only_the_worker_credentials_policy() {
     };
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![stored.clone()]])
+            // The row again, locked when saving.
             .append_query_results(vec![vec![stored]])
             .append_query_results(vec![vec![updated]])
             .into_connection(),
@@ -1261,6 +1269,8 @@ async fn test_update_s3_source_tls_matching_the_stored_scheme_changes_nothing() 
     };
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![source.clone()]])
+            // The row again, locked when saving.
             .append_query_results(vec![vec![source]])
             .append_query_results(vec![vec![renamed]])
             .into_connection(),
@@ -1294,6 +1304,8 @@ async fn test_update_s3_source_tls_on_an_aws_source_is_ignored() {
     };
     let db = Arc::new(
         MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![source.clone()]])
+            // The row again, locked when saving.
             .append_query_results(vec![vec![source]])
             .append_query_results(vec![vec![renamed]])
             .into_connection(),
@@ -2065,4 +2077,246 @@ fn an_internal_name_that_fails_the_check_says_why_and_what_to_do() {
             "{endpoint:?}"
         );
     }
+}
+
+/// The first dump ever admitted to a source, landing while an edit moving the
+/// source to another bucket is probing it, must not end up in the old bucket
+/// with its row pointing at the new one. The dump's admission is held open
+/// while the edit runs: the edit's save waits on the source row (the
+/// admission's key-share lock), then counts the dump and refuses.
+#[tokio::test]
+async fn a_dump_admitted_while_a_source_moves_stops_the_move() {
+    use crate::test_rustfs::{
+        rustfs_container_request, wait_for_rustfs_ready, RUSTFS_ACCESS_KEY, RUSTFS_S3_PORT,
+        RUSTFS_SECRET_KEY,
+    };
+    use sea_orm::{ConnectionTrait, TransactionTrait};
+    use testcontainers::runners::AsyncRunner;
+
+    let Some((test_db, service)) = real_database_service().await else {
+        return;
+    };
+    let storage = rustfs_container_request()
+        .start()
+        .await
+        .expect("start RustFS");
+    let port = storage
+        .get_host_port_ipv4(RUSTFS_S3_PORT)
+        .await
+        .expect("RustFS port");
+    wait_for_rustfs_ready(port).await.expect("RustFS ready");
+    let service = Arc::new(service);
+    let source = service
+        .create_s3_source(CreateS3SourceRequest {
+            name: "dumps".to_string(),
+            bucket_name: "dumps-before".to_string(),
+            bucket_path: String::new(),
+            access_key_id: SecretString::new(RUSTFS_ACCESS_KEY.to_string()),
+            secret_key: SecretString::new(RUSTFS_SECRET_KEY.to_string()),
+            region: "us-east-1".to_string(),
+            endpoint: Some(format!("http://127.0.0.1:{port}")),
+            use_tls: None,
+            force_path_style: Some(true),
+            is_default: None,
+            backing_service_id: None,
+            worker_credentials: None,
+        })
+        .await
+        .expect("source");
+    test_db
+        .db
+        .execute_unprepared(
+            "INSERT INTO projects (id,name,repo_name,repo_owner,directory,main_branch,preset,slug,\
+             created_at,updated_at) VALUES \
+             (1,'Shop','repo','owner','/','main','nodejs','shop',now(),now());
+             INSERT INTO external_services (id, name, service_type, status, topology, created_at, \
+             updated_at) VALUES (10, 'shared-pg', 'postgres', 'running', 'standalone', now(), now());",
+        )
+        .await
+        .expect("project and service");
+
+    let admission = test_db.db.begin().await.expect("admission transaction");
+    let admission_pid = backend_pid(&admission).await;
+    admission
+        .execute_unprepared(&format!(
+            "INSERT INTO database_backups (project_id, service_id, database_name, engine, format, \
+             status, trigger, s3_source_id) VALUES \
+             (1, 10, 'shop', 'postgres', 'custom', 'pending', 'manual', {})",
+            source.id
+        ))
+        .await
+        .expect("dump admitted (uncommitted)");
+
+    let moving = {
+        let service = service.clone();
+        let id = source.id;
+        tokio::spawn(async move {
+            service
+                .update_s3_source(
+                    id,
+                    crate::handlers::backup_handler::UpdateS3SourceRequest {
+                        name: None,
+                        bucket_name: Some("dumps-after".to_string()),
+                        bucket_path: None,
+                        access_key_id: None,
+                        secret_key: None,
+                        region: None,
+                        endpoint: None,
+                        use_tls: None,
+                        force_path_style: None,
+                        worker_credentials: None,
+                    },
+                )
+                .await
+        })
+    };
+    // The edit has probed the new bucket and waits on the open admission
+    // before the admission commits.
+    wait_until_blocked_by(test_db.db.as_ref(), admission_pid).await;
+    admission.commit().await.expect("dump admission commits");
+
+    let result = moving.await.expect("edit task");
+    assert!(
+        matches!(result, Err(BackupError::Validation(ref message)) if message.contains("1 per-database backup(s)")),
+        "the edit must see the admitted dump and refuse, got {result:?}"
+    );
+    let stored = s3_sources::Entity::find_by_id(source.id)
+        .one(test_db.db.as_ref())
+        .await
+        .expect("source lookup")
+        .expect("source");
+    assert_eq!(
+        stored.bucket_name, "dumps-before",
+        "the source stays where its dump goes"
+    );
+}
+
+/// An edit that leaves the store alone (a rename sending the whole record
+/// back) must not write its stale view of the store over another edit that
+/// moved the source meanwhile: dumps made in the new store would be stranded.
+/// The other edit is held open; this one waits on the source row, then sees
+/// the store changed and saves nothing.
+#[tokio::test]
+async fn an_edit_made_while_another_moved_the_source_saves_nothing() {
+    use sea_orm::{ConnectionTrait, TransactionTrait};
+
+    let Some((test_db, service)) = real_database_service().await else {
+        return;
+    };
+    let service = Arc::new(service);
+    let source = service
+        .persist_verified_s3_source(source_request("renamed"))
+        .await
+        .expect("source");
+
+    let other_edit = test_db.db.begin().await.expect("other edit");
+    let other_pid = backend_pid(&other_edit).await;
+    other_edit
+        .execute_unprepared(&format!(
+            "UPDATE s3_sources SET bucket_name = 'moved-elsewhere' WHERE id = {}",
+            source.id
+        ))
+        .await
+        .expect("move (uncommitted)");
+
+    let renaming = {
+        let service = service.clone();
+        let id = source.id;
+        let bucket = source.bucket_name.clone();
+        tokio::spawn(async move {
+            service
+                .update_s3_source(
+                    id,
+                    crate::handlers::backup_handler::UpdateS3SourceRequest {
+                        name: Some("renamed-again".to_string()),
+                        bucket_name: Some(bucket),
+                        bucket_path: None,
+                        access_key_id: None,
+                        secret_key: None,
+                        region: None,
+                        endpoint: None,
+                        use_tls: None,
+                        force_path_style: None,
+                        worker_credentials: None,
+                    },
+                )
+                .await
+        })
+    };
+    wait_until_blocked_by(test_db.db.as_ref(), other_pid).await;
+    other_edit.commit().await.expect("the move commits");
+
+    let result = renaming.await.expect("edit task");
+    assert!(
+        matches!(result, Err(BackupError::Validation(ref message)) if message.contains("by another edit")),
+        "the stale edit must be refused, got {result:?}"
+    );
+    let stored = s3_sources::Entity::find_by_id(source.id)
+        .one(test_db.db.as_ref())
+        .await
+        .expect("source lookup")
+        .expect("source");
+    assert_eq!(stored.bucket_name, "moved-elsewhere", "the move stands");
+    assert_eq!(stored.name, "renamed", "nothing of the stale edit is saved");
+}
+
+/// An edit that keeps the store (a rename) does not wait for a dump being
+/// admitted to the source: it locks the row with the no-key lock, which a
+/// dump admission's key-share lock does not block.
+#[tokio::test]
+async fn a_rename_does_not_wait_for_a_dump_being_admitted() {
+    use sea_orm::{ConnectionTrait, TransactionTrait};
+
+    let Some((test_db, service)) = real_database_service().await else {
+        return;
+    };
+    let source = service
+        .persist_verified_s3_source(source_request("busy"))
+        .await
+        .expect("source");
+    test_db
+        .db
+        .execute_unprepared(
+            "INSERT INTO projects (id,name,repo_name,repo_owner,directory,main_branch,preset,slug,\
+             created_at,updated_at) VALUES \
+             (1,'Shop','repo','owner','/','main','nodejs','shop',now(),now());
+             INSERT INTO external_services (id, name, service_type, status, topology, created_at, \
+             updated_at) VALUES (10, 'shared-pg', 'postgres', 'running', 'standalone', now(), now());",
+        )
+        .await
+        .expect("project and service");
+    let admission = test_db.db.begin().await.expect("admission transaction");
+    admission
+        .execute_unprepared(&format!(
+            "INSERT INTO database_backups (project_id, service_id, database_name, engine, format, \
+             status, trigger, s3_source_id) VALUES \
+             (1, 10, 'shop', 'postgres', 'custom', 'pending', 'manual', {})",
+            source.id
+        ))
+        .await
+        .expect("dump admitted (uncommitted)");
+
+    let renamed = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        service.update_s3_source(
+            source.id,
+            crate::handlers::backup_handler::UpdateS3SourceRequest {
+                name: Some("busy-renamed".to_string()),
+                bucket_name: None,
+                bucket_path: None,
+                access_key_id: None,
+                secret_key: None,
+                region: None,
+                endpoint: None,
+                use_tls: None,
+                force_path_style: None,
+                worker_credentials: None,
+            },
+        ),
+    )
+    .await
+    .expect("the rename must not wait for the open dump admission")
+    .expect("rename");
+    assert_eq!(renamed.name, "busy-renamed");
+    admission.commit().await.expect("dump admission commits");
 }

@@ -30,8 +30,33 @@ use tokio_util::sync::CancellationToken;
 
 /// How much of a tool's stderr an error keeps: the end, where it explains.
 const STDERR_TAIL: usize = 8 * 1024;
-/// How long a short administrative statement (exists, create, drop) may take.
+/// How long Temps waits for a short administrative statement (exists,
+/// create, drop). Stopping the wait does not stop the statement, so the
+/// database server is told to end it sooner itself: the client gives up
+/// connecting after [`ADMIN_CONNECT_SECS`], and the server ends a statement
+/// that waits for a lock (MariaDB, MySQL) or runs at all (PostgreSQL) longer
+/// than [`ADMIN_STATEMENT_SECS`]. So a restore that fails on this wait does
+/// not leave its `CREATE` or `DROP` running behind it, to create or drop the
+/// database after the restore reported failure. (On MariaDB a statement
+/// holding no lock is not bounded; creating or dropping a database waits for
+/// locks, then only creates or removes its files.)
 const ADMIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// How much of an admin statement's answer is read; a longer one is refused.
+const ADMIN_OUTPUT_LIMIT: usize = 64 * 1024;
+/// How many sessions `end_sessions` lists at a time: 1000 ids of at most 20
+/// digits stay well inside [`ADMIN_OUTPUT_LIMIT`].
+const SESSIONS_PER_ROUND: usize = 1000;
+/// How many times `end_sessions` lists and kills before leaving the rest to
+/// the drop (which waits for them, up to [`ADMIN_STATEMENT_SECS`]).
+const SESSION_ROUNDS: usize = 10;
+/// How long the admin client may take to connect.
+const ADMIN_CONNECT_SECS: u64 = 30;
+/// How long the server lets one admin statement run or wait for a lock.
+const ADMIN_STATEMENT_SECS: u64 = 60;
+const _: () = assert!(
+    ADMIN_CONNECT_SECS + ADMIN_STATEMENT_SECS < ADMIN_TIMEOUT.as_secs(),
+    "the server must end an admin statement before Temps stops waiting for it"
+);
 
 /// The database engines a single database can be dumped from.
 #[derive(
@@ -366,14 +391,34 @@ impl ServerAccess {
                 command.extend(["-c".to_string(), sql.to_string()]);
                 command
             }
+            // `lock_wait_timeout` bounds what can hold a database statement
+            // up on both MariaDB and MySQL: waiting for the locks of
+            // statements still running on that database.
             DatabaseEngine::Mariadb => vec![
                 "sh".to_string(),
                 "-c".to_string(),
-                format!("{MARIADB_TOOLS}exec $client -N -B -uroot -e \"$1\""),
+                format!(
+                    "{MARIADB_TOOLS}exec $client -N -B -uroot \
+                     --connect-timeout={ADMIN_CONNECT_SECS} \
+                     -e \"SET SESSION lock_wait_timeout={ADMIN_STATEMENT_SECS}; $1\""
+                ),
                 "temps-database-admin".to_string(),
                 sql.to_string(),
             ],
         }
+    }
+
+    /// The environment of an admin statement: the credentials, and on
+    /// PostgreSQL the connect and statement bounds (see [`ADMIN_TIMEOUT`]).
+    fn admin_env(&self) -> Vec<String> {
+        let mut env = self.env();
+        if self.engine == DatabaseEngine::Postgres {
+            env.push(format!("PGCONNECT_TIMEOUT={ADMIN_CONNECT_SECS}"));
+            env.push(format!(
+                "PGOPTIONS=-c statement_timeout={ADMIN_STATEMENT_SECS}s"
+            ));
+        }
+        env
     }
 
     pub fn exists_sql(&self, database: &str) -> String {
@@ -411,14 +456,14 @@ impl ServerAccess {
         }
     }
 
-    async fn run_admin(
+    pub(super) async fn run_admin(
         &self,
         docker: &Docker,
         operation: &'static str,
         sql: &str,
     ) -> Result<String, DatabaseDumpError> {
         let command = self.admin_command(sql);
-        let env = self.env();
+        let env = self.admin_env();
         let output = exec_capture(
             docker,
             &self.container,
@@ -430,7 +475,7 @@ impl ServerAccess {
                 ..Default::default()
             },
             ExecCaptureOptions::separate(
-                OutputLimit::Head(64 * 1024),
+                OutputLimit::Head(ADMIN_OUTPUT_LIMIT),
                 OutputLimit::Tail(STDERR_TAIL),
             )
             .timeout(ADMIN_TIMEOUT),
@@ -451,6 +496,17 @@ impl ServerAccess {
                 operation,
                 exit_code,
                 stderr: output.stderr.trim().to_string(),
+            });
+        }
+        // An answer cut short could end mid-value, which would read as a
+        // different, valid one: refuse it rather than act on part of it.
+        if output.stdout_truncated {
+            return Err(DatabaseDumpError::Exec {
+                service_id: self.service_id,
+                container: self.container.clone(),
+                operation,
+                step: "read the statement's answer",
+                reason: format!("it was longer than {ADMIN_OUTPUT_LIMIT} bytes"),
             });
         }
         Ok(output.stdout)
@@ -500,6 +556,69 @@ impl ServerAccess {
         self.run_admin(docker, "Creating the database", &self.create_sql(database))
             .await
             .map(|_| ())
+    }
+
+    /// Up to [`SESSIONS_PER_ROUND`] sessions connected to `database`, other
+    /// than the one asking and those already being killed. Names are matched
+    /// as the server tells databases apart: `PROCESSLIST.DB` compares without
+    /// regard to case, so on a server where `shop` and `Shop` are two
+    /// databases (`lower_case_table_names = 0`) the match is exact; where
+    /// names are compared in lowercase (1 and 2) it stays case-insensitive.
+    pub fn sessions_sql(&self, database: &str) -> String {
+        let name = sql_literal(database);
+        format!(
+            "SELECT ID FROM information_schema.PROCESSLIST WHERE \
+             IF(@@lower_case_table_names = 0, CAST(DB AS BINARY) = CAST({name} AS BINARY), \
+             DB = {name}) \
+             AND ID <> CONNECTION_ID() AND COMMAND <> 'Killed' ORDER BY ID \
+             LIMIT {SESSIONS_PER_ROUND}"
+        )
+    }
+
+    /// End every session connected to `database`, and what it is running,
+    /// before the database is replaced; return how many were ended. On
+    /// PostgreSQL `DROP DATABASE … WITH (FORCE)` does this itself, so this
+    /// is MariaDB's: its drop only waits for statements in flight, and a
+    /// restore client that outlived its Temps (it had already been sent the
+    /// whole dump) would go on writing into the replacement.
+    pub async fn end_sessions(
+        &self,
+        docker: &Docker,
+        database: &str,
+    ) -> Result<usize, DatabaseDumpError> {
+        const OPERATION: &str = "Ending the sessions connected to the database";
+        require_safe_name(database)?;
+        if self.engine != DatabaseEngine::Mariadb {
+            return Ok(0);
+        }
+        // In rounds, so each answer stays short, until none is left (a
+        // killed session is no longer listed) or the rounds run out.
+        let mut ended = 0;
+        for _ in 0..SESSION_ROUNDS {
+            let listed = self
+                .run_admin(docker, OPERATION, &self.sessions_sql(database))
+                .await?;
+            let ids: Vec<u64> = listed
+                .lines()
+                .filter_map(|line| line.trim().parse::<u64>().ok())
+                .collect();
+            if ids.is_empty() {
+                break;
+            }
+            for id in ids {
+                match self
+                    .run_admin(docker, OPERATION, &format!("KILL CONNECTION {id}"))
+                    .await
+                {
+                    Ok(_) => ended += 1,
+                    // ER_NO_SUCH_THREAD: it ended between the list and the kill.
+                    Err(DatabaseDumpError::Failed { ref stderr, .. })
+                        if stderr.contains("ERROR 1094") => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        Ok(ended)
     }
 
     pub async fn drop_database(
