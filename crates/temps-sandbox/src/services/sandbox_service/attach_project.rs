@@ -274,6 +274,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_ai_applications_workspace_is_refused_naming_it() {
+        let row = sandboxes::Model {
+            name: format!("{APPLICATION_WORKSPACE_NAME_PREFIX}app_1"),
+            ..sandbox(None)
+        };
+        let (service, db) =
+            service(MockDatabase::new(DatabaseBackend::Postgres).append_query_results([vec![row]]));
+        match service.attach_project(PUBLIC_ID, CREATOR, PROJECT).await {
+            Err(SandboxError::Validation { message }) => {
+                assert!(message.contains(PUBLIC_ID), "{message}");
+                assert!(message.contains("AI application"), "{message}");
+            }
+            other => panic!("expected Validation, got {other:?}"),
+        }
+        assert!(!statements(service, db).contains("UPDATE"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_is_a_database_error_and_records_nothing() {
+        let (service, db) = service(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![sandbox(None)]])
+                .append_query_results([vec![project(PROJECT)]])
+                .append_exec_errors([sea_orm::DbErr::Custom("simulated failure".into())]),
+        );
+        match service.attach_project(PUBLIC_ID, CREATOR, PROJECT).await {
+            Err(SandboxError::Database(error)) => {
+                assert!(error.to_string().contains("simulated failure"), "{error}");
+            }
+            other => panic!("expected Database, got {other:?}"),
+        }
+        assert!(!statements(service, db).contains("project_attached"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_project_check_is_a_database_error_and_changes_nothing() {
+        let (service, db) = service(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![sandbox(None)]])
+                .append_query_errors([sea_orm::DbErr::Custom("simulated failure".into())]),
+        );
+        match service.attach_project(PUBLIC_ID, CREATOR, PROJECT).await {
+            Err(SandboxError::Database(_)) => {}
+            other => panic!("expected Database, got {other:?}"),
+        }
+        assert!(!statements(service, db).contains("UPDATE"));
+    }
+
+    #[tokio::test]
     async fn losing_a_race_to_another_attach_says_which_project_won() {
         let (service, _db) = service(
             MockDatabase::new(DatabaseBackend::Postgres)
