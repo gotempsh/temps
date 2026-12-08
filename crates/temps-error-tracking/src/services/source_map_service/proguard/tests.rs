@@ -1031,3 +1031,28 @@ async fn a_missing_mark_from_before_an_upload_is_dropped() {
     cache.cache_missing(key, read_at).await;
     assert!(cache.missing.contains_key(&key));
 }
+
+#[tokio::test]
+async fn an_upload_does_not_cache_a_mapping_deleted_after_it_committed() {
+    let cache = ProguardCache::default();
+    let key = (7, uuid::Uuid::new_v4());
+
+    // The upload reads the generation, commits, and a delete removes the row
+    // before the upload fills the cache: its own bump plus the delete's.
+    let before_commit = cache.generation();
+    cache.forget(key.0, key.1).await;
+    cache.changed();
+    cache.cache_stored(key, before_commit, 1, mapping()).await;
+    assert!(
+        cache.mappings.get(&key).await.is_none(),
+        "a mapping deleted after its upload committed must not return to the cache"
+    );
+
+    // An upload that pruned one older mapping and raced with nothing keeps
+    // its entry: those bumps are its own.
+    let before_commit = cache.generation();
+    cache.forget(key.0, uuid::Uuid::new_v4()).await;
+    cache.changed();
+    cache.cache_stored(key, before_commit, 2, mapping()).await;
+    assert!(cache.mappings.get(&key).await.is_some());
+}

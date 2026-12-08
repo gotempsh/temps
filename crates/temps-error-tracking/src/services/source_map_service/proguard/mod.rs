@@ -106,6 +106,22 @@ impl ProguardCache {
         }
     }
 
+    /// Cache a mapping an upload just committed. `before_commit` is the
+    /// generation read before the upload's transaction committed, and
+    /// `own_changes` the bumps the upload made itself since. Any other bump
+    /// may be a delete that removed this row after the commit, so the entry
+    /// is dropped again and the next read loads whatever the database holds.
+    async fn cache_stored(
+        &self,
+        key: (i32, uuid::Uuid),
+        before_commit: u64,
+        own_changes: u64,
+        mapping: Arc<ProguardMapping>,
+    ) {
+        self.cache_loaded(key, before_commit.wrapping_add(own_changes), mapping)
+            .await;
+    }
+
     /// Drop a deleted mapping, so no loader in flight brings it back.
     pub(super) async fn forget(&self, project_id: i32, uuid: uuid::Uuid) {
         self.changed();
@@ -282,17 +298,25 @@ impl SourceMapService {
             .into_iter()
             .map(|row| row.try_get::<uuid::Uuid>("", "uuid"))
             .collect::<Result<Vec<_>, _>>()?;
+        // Read before the commit: a delete of this mapping can only commit
+        // after it, and bumps the generation once it has.
+        let before_commit = self.proguard.generation();
         tx.commit().await?;
         // Mappings pruned past the cap stop deobfuscating here too, not only
         // on a server that never cached them.
+        let own_changes = pruned.len() as u64 + 1;
         for removed in pruned {
             self.proguard.forget(project_id, removed).await;
         }
         self.proguard.changed();
         self.proguard.missing.invalidate(&(project_id, uuid)).await;
         self.proguard
-            .mappings
-            .insert((project_id, uuid), Arc::new(parsed))
+            .cache_stored(
+                (project_id, uuid),
+                before_commit,
+                own_changes,
+                Arc::new(parsed),
+            )
             .await;
         tracing::info!(project_id, %uuid, size, "Stored a ProGuard mapping");
         // The issue list shows the deobfuscated titles without anyone
