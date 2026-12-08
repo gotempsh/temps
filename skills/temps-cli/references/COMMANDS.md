@@ -17427,6 +17427,7 @@ View platform and server information
 - `geo` - Look up the location of an IP address in the server's geolocation database
 - `file` - Print a file from the server's static directory (or save it with -o)
 - `info` - Get platform information
+- `version` - Show which Temps release the server runs
 - `features` - Show which capabilities the server process actually provides
 - `access` - Get access and networking information
 - `reach` - Check whether deployed apps can reach Temps at the address they are given (TEMPS_API_URL). The connection is tried from one container on the control-plane host; apps on worker nodes are not tried
@@ -17497,6 +17498,16 @@ Print a file from the server's static directory (or save it with -o)
 ### `platform info`
 
 Get platform information
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `platform version`
+
+Show which Temps release the server runs
 
 **Options:**
 
