@@ -118,8 +118,8 @@ export function WhatChanged({
   /** The end of the window; tests pin it. */
   now?: number
 }) {
-  const { state, patch } = useUrlState<'metric' | 'window' | 'goal'>()
-  const { metric, window, goalId } = whatChangedParams(state)
+  const { state, patch } = useUrlState<'metric' | 'window' | 'goal' | 'limit'>()
+  const { metric, window, goalId, limit } = whatChangedParams(state)
   const [clock] = useState(() => now ?? Date.now())
   // Whole minutes, so a re-render does not ask for a new window.
   const end = new Date(Math.floor(clock / 60_000) * 60_000)
@@ -139,6 +139,7 @@ export function WhatChanged({
         start: start.toISOString(),
         end: end.toISOString(),
         goal_id: goalId,
+        limit,
       },
     })
   )
@@ -315,6 +316,7 @@ export function WhatChanged({
               metric,
               goal_id: goalId ?? null,
               window_hours: Number(window),
+              limit: limit ?? null,
             }}
           />
         }

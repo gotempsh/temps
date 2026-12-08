@@ -26,16 +26,26 @@ export function whatChangedParams(state: {
   metric?: string
   window?: string
   goal?: string
-}): { metric: ImpactMetric; window: WhatChangedWindow; goalId?: number } {
+  limit?: string
+}): {
+  metric: ImpactMetric
+  window: WhatChangedWindow
+  goalId?: number
+  /** Causes asked for, 1 to 50; the server's default when absent. */
+  limit?: number
+} {
   const metric =
     WHAT_CHANGED_METRICS.find((m) => m.value === state.metric)?.value ??
     'visitors'
   const window =
     WHAT_CHANGED_WINDOWS.find((w) => w.value === state.window)?.value ?? '24'
   const goal = Number(state.goal)
+  const limit = Number(state.limit)
   return {
     metric,
     window,
+    limit:
+      Number.isInteger(limit) && limit >= 1 && limit <= 50 ? limit : undefined,
     goalId:
       metric === 'conversion' && Number.isSafeInteger(goal) && goal > 0
         ? goal

@@ -31,12 +31,26 @@ export function breakdownCustomEventsOnly(dimension: DimensionKey): boolean {
   return DIMENSIONS[dimension].useEventsCount === true
 }
 
-/** Whole days a range spans, within the 1 to 90 a saved breakdown keeps. */
+/**
+ * Whole days a range spans, within the 90 a saved breakdown keeps at most.
+ * `null` for a range under a day, which cannot be saved: kept as one day it
+ * would reopen as a different report.
+ */
 export function breakdownWindowDays(
   start: Date | undefined,
   end: Date | undefined
-): number {
+): number | null {
   if (!start || !end) return 30
-  const days = Math.round((end.getTime() - start.getTime()) / 86_400_000)
-  return Math.min(90, Math.max(1, days))
+  const span = end.getTime() - start.getTime()
+  // A minute of slack: "last 24 hours" need not be exact to the millisecond.
+  if (span < 86_400_000 - 60_000) return null
+  return Math.min(90, Math.max(1, Math.round(span / 86_400_000)))
+}
+
+/** The rows a saved breakdown asked for (`?limit=`), 1 to 100. */
+export function breakdownLimit(value: string | null): number | undefined {
+  const limit = Number(value)
+  return Number.isInteger(limit) && limit >= 1 && limit <= 100
+    ? limit
+    : undefined
 }

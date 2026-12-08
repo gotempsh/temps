@@ -4,6 +4,7 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
+import { MemoryRouter } from 'react-router'
 import type { ProjectResponse } from '@/api/client/types.gen'
 import { installBrowserWindow } from '@/test/dom'
 import { mockApi } from '@/test/fetch-mock'
@@ -38,7 +39,8 @@ afterEach(() => {
 })
 
 async function exported(
-  dimension: DimensionKey
+  dimension: DimensionKey,
+  url = '/'
 ): Promise<URLSearchParams | null> {
   let params = null as URLSearchParams | null
   const api = mockApi({
@@ -51,13 +53,15 @@ async function exported(
   })
   const view = render(
     <QueryClientProvider client={new QueryClient()}>
-      <BreakdownActions
-        project={{ id: 4, slug: 'shop' } as ProjectResponse}
-        dimension={dimension}
-        startDate={new Date('2026-11-30T00:00:00Z')}
-        endDate={new Date('2026-12-07T00:00:00Z')}
-        environmentId={undefined}
-      />
+      <MemoryRouter initialEntries={[url]}>
+        <BreakdownActions
+          project={{ id: 4, slug: 'shop' } as ProjectResponse}
+          dimension={dimension}
+          startDate={new Date('2026-11-30T00:00:00Z')}
+          endDate={new Date('2026-12-07T00:00:00Z')}
+          environmentId={undefined}
+        />
+      </MemoryRouter>
     </QueryClientProvider>
   )
   fireEvent.click(view.getByRole('button', { name: /Export CSV/ }))
@@ -76,4 +80,9 @@ test('a breakdown CSV counts what its page counts', async () => {
   const events = await exported('events')
   expect(events?.get('aggregation_level')).toBe('events')
   expect(events?.get('custom_events_only')).toBe('true')
+})
+
+test('a page opened with a saved row limit exports that many', async () => {
+  const limited = await exported('browsers', '/?limit=5')
+  expect(limited?.get('limit')).toBe('5')
 })

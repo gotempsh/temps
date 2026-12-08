@@ -115,6 +115,7 @@ export function savedInsightHref(
         metric: definition.metric,
         window,
         goal: definition.goal_id,
+        limit: definition.limit,
       })}`
     }
     case 'funnel_drop_off':
@@ -145,6 +146,7 @@ export function savedInsightHref(
         filter: 'custom',
         from: new Date(now - days * DAY).toISOString(),
         to: new Date(now).toISOString(),
+        limit: definition.limit,
         ...environmentParam(definition.environment_id),
       })}`
     }

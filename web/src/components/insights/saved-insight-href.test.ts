@@ -75,6 +75,25 @@ test('a funnel drop-off opens the funnel on its step and window', () => {
   ).toBeNull()
 })
 
+test('a saved row limit travels with the link', () => {
+  expect(
+    href({
+      kind: 'breakdown',
+      group_by: 'browser',
+      aggregation_level: 'visitors',
+      limit: 5,
+    })
+  ).toContain('&limit=5&')
+  expect(
+    href({
+      kind: 'what_changed',
+      metric: 'visitors',
+      window_hours: 24,
+      limit: 3,
+    })
+  ).toContain('&limit=3')
+})
+
 test('a breakdown opens its dimension page over its window', () => {
   expect(
     href({
