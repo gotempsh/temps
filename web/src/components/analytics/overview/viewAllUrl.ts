@@ -1,13 +1,19 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import {
+  ENVIRONMENT_PARAM,
+  LEGACY_ENVIRONMENT_PARAM,
+} from '@/lib/project-environment-selection'
+
 /** The range the overview shows when the URL names none. */
 const DEFAULT_FILTER = '24hours'
 
 /**
  * `path` with the overview's date filter (`filter`, `from`, `to`) carried
- * over from `searchParams` (its default, `24hours`, when it has none),
- * plus any `extra` parameters.
+ * over from `searchParams` (its default, `24hours`, when it has none), its
+ * environment (`env`, or a legacy `environment`), plus any `extra`
+ * parameters.
  */
 export function withAnalyticsRange(
   path: string,
@@ -18,7 +24,15 @@ export function withAnalyticsRange(
   // The overview's own default, written out: a report with another default
   // (conversions shows 30 days) must open on the range the card counted.
   params.set('filter', searchParams.get('filter') ?? DEFAULT_FILTER)
-  for (const key of ['from', 'to']) {
+  // The environment too: one named only in the URL (a shared link) is not
+  // remembered, so without it the report opens on another environment's
+  // traffic than the card counted.
+  for (const key of [
+    'from',
+    'to',
+    ENVIRONMENT_PARAM,
+    LEGACY_ENVIRONMENT_PARAM,
+  ]) {
     const value = searchParams.get(key)
     if (value) params.set(key, value)
   }
@@ -28,8 +42,8 @@ export function withAnalyticsRange(
 }
 
 /**
- * Build the URL for a "View all" dimension page while preserving the current
- * date-filter query params (filter / from / to) from the overview.
+ * Build the URL for a "View all" dimension page while preserving the
+ * overview's date filter and environment (see {@link withAnalyticsRange}).
  */
 export function buildAnalyticsDimensionUrl(
   projectSlug: string,
