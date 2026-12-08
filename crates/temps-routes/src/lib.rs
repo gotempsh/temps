@@ -9,6 +9,7 @@
     )
 )]
 pub mod access_keys;
+pub mod direct_dial;
 pub mod gate;
 pub mod gate_sync;
 pub mod ingress;

@@ -174,6 +174,26 @@ fn connect_failure_retries(failed: &mut Vec<String>, tries: usize, address: Stri
     connect_retry_allowed(tries, address_already_failed)
 }
 
+/// A connect to a container's Docker network address failed although the
+/// watcher verified it. That says nothing about the replica, which its
+/// published port may still reach: forget the address and return that
+/// published port, which the retry dials directly instead of selecting again
+/// (selection could hand it another replica's direct address, and a request
+/// could then try several before reaching a published port). No failure is
+/// counted against the replica. The address is skipped from then on, so this
+/// happens once per address until it is verified again. `None` when the peer
+/// was not a direct address.
+fn retry_after_direct_dial_failure(
+    direct: &mut Option<temps_routes::direct_dial::DirectDialUsed>,
+    failed: &mut Vec<String>,
+    address: &impl std::fmt::Display,
+) -> Option<std::net::SocketAddr> {
+    let direct = direct.take()?;
+    direct.connect_failed();
+    failed.push(address.to_string());
+    Some(direct.published())
+}
+
 /// Serve requests a client pipelines on one HTTP/1.1 connection in order (RFC 9112
 /// §9.3.2), instead of closing the connection and dropping the rest. Only read once
 /// a response is done, so setting it here is in time for the first request. Each
@@ -478,6 +498,13 @@ pub struct ProxyContext {
     /// Whether this request was already replayed on another replica after
     /// its replica's host stopped answering: that happens at most once.
     pub dead_peer_replayed: bool,
+    /// Set while the selected upstream is a local container's Docker network
+    /// address: a failed connect to it falls back to the published port
+    /// without counting against the replica.
+    pub direct_dial: Option<temps_routes::direct_dial::DirectDialUsed>,
+    /// After a failed direct connect: the same replica's published port, which
+    /// the retry dials without selecting a backend again.
+    pub direct_fallback: Option<std::net::SocketAddr>,
     /// Time upstream took to accept the request body (upload diagnostics, Pingora 0.8.0)
     pub upstream_write_pending_time_ms: Option<i32>,
     /// When `upstream_peer` started resolving/connecting the upstream. Basis
@@ -3931,6 +3958,8 @@ impl ProxyHttp for LoadBalancer {
             upstream_connect_tries: 0,
             failed_upstreams: Vec::new(),
             dead_peer_replayed: false,
+            direct_dial: None,
+            direct_fallback: None,
             upstream_write_pending_time_ms: None,
             upstream_start_time: None,
             upstream_response_time_ms: None,
@@ -4704,11 +4733,23 @@ impl ProxyHttp for LoadBalancer {
                 .as_ref()
                 .and_then(|route| route.target.as_ref())
         };
-        let selection = if let Some(ingress_address) = public_surface_address {
+        let selection = if let Some(published) = ctx.direct_fallback.take() {
+            // The retry after a failed connect to a container's Docker network
+            // address: the same replica, through its published port, so the
+            // request is still logged against that replica's container.
+            PeerSelection {
+                in_flight: ctx.replica_in_flight.take(),
+                peer: Box::new(HttpPeer::new(published.to_string(), false, String::new())),
+                container_id: ctx.container_id.clone(),
+                container_name: ctx.container_name.clone(),
+                direct: None,
+            }
+        } else if let Some(ingress_address) = public_surface_address {
             PeerSelection {
                 in_flight: None,
                 peer: Box::new(HttpPeer::new(ingress_address, false, String::new())),
                 container_id: None,
+                direct: None,
                 container_name: None,
             }
         } else if let Some(target) = path_target {
@@ -4752,6 +4793,7 @@ impl ProxyHttp for LoadBalancer {
         };
 
         ctx.replica_in_flight = selection.in_flight;
+        ctx.direct_dial = selection.direct;
         let mut peer = selection.peer;
 
         // The console failed to start: nothing is listening on its address
@@ -4866,7 +4908,9 @@ impl ProxyHttp for LoadBalancer {
     /// replica's host is gone (a pooled connection reused after its node
     /// died, see [`upstream_tcp_keepalive`]) takes the replica out of
     /// rotation and, for an idempotent request whose body can be replayed,
-    /// retries once on another replica.
+    /// retries once on another replica. The same error on a container's
+    /// direct address only stops dialling that address: the request retries
+    /// once on the same replica's published port.
     fn error_while_proxy(
         &self,
         peer: &HttpPeer,
@@ -4875,11 +4919,43 @@ impl ProxyHttp for LoadBalancer {
         ctx: &mut Self::CTX,
         client_reused: bool,
     ) -> Box<Error> {
+        let replayable = session.req_header().method.is_idempotent()
+            && !session.as_ref().retry_buffer_truncated();
+        if ctx.direct_dial.is_some() && outlier::is_dead_peer(&e) {
+            // The container's Docker network address stopped answering, which
+            // says nothing about its published port: the replica stays in
+            // rotation, later requests take the published port until the
+            // address is verified again, and this one retries there once.
+            let mut e = e.more_context(format!("Peer: {}", peer));
+            let published = retry_after_direct_dial_failure(
+                &mut ctx.direct_dial,
+                &mut ctx.failed_upstreams,
+                peer.address(),
+            );
+            let response_started = final_response_started(session.as_ref().response_written());
+            let retry = replayable
+                && !response_started
+                && !ctx.dead_peer_replayed
+                && ctx.upstream_connect_tries < MAX_UPSTREAM_CONNECT_RETRIES;
+            match published {
+                Some(published) if retry => {
+                    ctx.dead_peer_replayed = true;
+                    ctx.upstream_connect_tries += 1;
+                    ctx.direct_fallback = Some(published);
+                    debug!(
+                        "Direct address {} stopped answering, retrying through the published port: {:?}",
+                        peer.address(),
+                        e
+                    );
+                    e.set_retry(true);
+                }
+                _ => e.set_retry(false),
+            }
+            return e;
+        }
         let dead_peer =
             outlier::record_dead_peer(ctx.replica_in_flight.as_ref(), peer.address(), &e).is_some();
         let mut e = e.more_context(format!("Peer: {}", peer));
-        let replayable = session.req_header().method.is_idempotent()
-            && !session.as_ref().retry_buffer_truncated();
         if !replayable {
             e.set_retry(false);
         } else if dead_peer {
@@ -4916,6 +4992,21 @@ impl ProxyHttp for LoadBalancer {
         ctx: &mut Self::CTX,
         mut e: Box<Error>,
     ) -> Box<Error> {
+        if let Some(published) = retry_after_direct_dial_failure(
+            &mut ctx.direct_dial,
+            &mut ctx.failed_upstreams,
+            peer.address(),
+        ) {
+            // The retry is the same replica: it keeps its in-flight slot.
+            ctx.direct_fallback = Some(published);
+            debug!(
+                "Direct connect to container at {} failed, retrying through its published port: {:?}",
+                peer.address(),
+                e
+            );
+            e.set_retry(true);
+            return e;
+        }
         outlier::record_connect_failure(ctx.replica_in_flight.as_ref(), peer.address(), &e);
         ctx.replica_in_flight.take();
         // Retry on connection failure — handles stale pooled connections where

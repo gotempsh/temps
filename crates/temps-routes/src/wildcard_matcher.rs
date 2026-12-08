@@ -159,6 +159,7 @@ mod tests {
             backend: BackendType::Upstream {
                 backends: vec![BackendEntry {
                     compose_service: None,
+                    direct: None,
                     pinned: None,
                     address: addr.to_string(),
                     container_id: None,

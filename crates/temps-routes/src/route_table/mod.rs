@@ -21,6 +21,7 @@
 //! - `*.example.com` does NOT match `sub.api.example.com` ✗
 //! - `*.example.com` does NOT match `example.com` ✗
 
+use crate::direct_dial::{DirectBackend, DirectDialRegistry, DirectDialUsed};
 use crate::wildcard_matcher::WildcardMatcher;
 use arc_swap::ArcSwap;
 use parking_lot::RwLock;
@@ -78,6 +79,7 @@ fn build_backend_entry(
     container: &temps_entities::deployment_containers::Model,
     node_private_address: Option<&str>,
     runtime_context: &RuntimeContext,
+    direct_dial: Option<&DirectDialRegistry>,
 ) -> Option<BackendEntry> {
     if container.node_id.is_some() && node_private_address.is_none() {
         return None;
@@ -91,14 +93,23 @@ fn build_backend_entry(
     {
         return None;
     }
+    let container_port = container.container_port?;
     let address = build_container_backend_addr(
         &container.container_name,
-        container.container_port?,
+        container_port,
         container.host_port,
         node_private_address,
         runtime_context,
     );
     Some(BackendEntry {
+        direct: direct_dial_slot(
+            container,
+            node_private_address,
+            container_port,
+            &address,
+            runtime_context,
+            direct_dial,
+        ),
         compose_service: container.service_name.clone().zip(container.container_port),
         node_id: container.node_id,
         state: Default::default(),
@@ -109,6 +120,37 @@ fn build_backend_entry(
         container_id: Some(container.container_id.clone()),
         container_name: Some(container.container_name.clone()),
         pinned: None,
+    })
+}
+
+/// The direct-dial slot for a container this host runs behind a published
+/// port, which the proxy can also reach on the container's Docker network.
+/// `None` for a container on another node (reached over the node's private
+/// address) and in Docker mode, where `address` already names the container
+/// on a shared network. `published` is the backend's published-port address,
+/// which a request whose direct connect fails retries on.
+fn direct_dial_slot(
+    container: &temps_entities::deployment_containers::Model,
+    node_private_address: Option<&str>,
+    container_port: i32,
+    published: &str,
+    runtime_context: &RuntimeContext,
+    direct_dial: Option<&DirectDialRegistry>,
+) -> Option<DirectBackend> {
+    let registry = direct_dial?;
+    if container.node_id.is_some()
+        || node_private_address.is_some()
+        || runtime_context.execution_environment() != ExecutionEnvironment::Host
+        || container.host_port.is_none()
+        || container.container_id.is_empty()
+    {
+        return None;
+    }
+    let port = u16::try_from(container_port).ok().filter(|p| *p != 0)?;
+    let published = published.parse().ok()?;
+    Some(DirectBackend {
+        slot: registry.slot(&container.container_id, port),
+        published,
     })
 }
 
@@ -188,6 +230,7 @@ fn build_public_compose_backend_entry(
     node_private_address: Option<&str>,
     public_port: &ComposePublicPort,
     runtime_context: &RuntimeContext,
+    direct_dial: Option<&DirectDialRegistry>,
 ) -> Option<BackendEntry> {
     if container.node_id.is_some() && node_private_address.is_none() {
         return None;
@@ -209,6 +252,14 @@ fn build_public_compose_backend_entry(
         runtime_context,
     )?;
     Some(BackendEntry {
+        direct: direct_dial_slot(
+            container,
+            node_private_address,
+            recorded_container_port,
+            &address,
+            runtime_context,
+            direct_dial,
+        ),
         compose_service: Some((public_port.service.clone(), target)),
         node_id: container.node_id,
         state: Default::default(),
@@ -483,6 +534,10 @@ pub struct BackendEntry {
     /// checked addresses held here, never to `address`, which is kept for
     /// display. `None` for every platform backend.
     pub pinned: Option<Arc<PinnedUpstream>>,
+    /// For a container on this host reached through a published port: its
+    /// address on its Docker network, once verified. Requests dial it instead
+    /// of `address` while it holds one (see [`crate::direct_dial`]).
+    pub direct: Option<DirectBackend>,
     /// Compose service and container port, independent of the published dial port.
     pub compose_service: Option<(String, i32)>,
     pub node_id: Option<i32>,
@@ -506,6 +561,11 @@ pub struct BackendSelection {
     /// connecting to `address`.
     pub refused: Option<String>,
     pub in_flight: Option<crate::replica_policy::InFlightGuard>,
+    /// Set when `address` is the container's Docker network address rather
+    /// than its published port. A failed connect reports it, so the next
+    /// request goes through the published port until the address is verified
+    /// again.
+    pub direct: Option<DirectDialUsed>,
 }
 
 /// Backend type for a route
@@ -545,6 +605,7 @@ impl BackendType {
                     return Some(BackendSelection {
                         in_flight: None,
                         refused: None,
+                        direct: None,
                         address: "127.0.0.1:8080".to_string(),
                         container_id: None,
                         container_name: None,
@@ -556,9 +617,14 @@ impl BackendType {
                     crate::replica_policy::reserve_avoiding(backends, cursor, avoid)?;
                 let entry = &backends[index];
 
-                let (address, refused) = match &entry.pinned {
-                    None => (entry.address.clone(), None),
-                    Some(pin) => match pin.pick_avoiding(avoid) {
+                let direct = entry
+                    .direct
+                    .as_ref()
+                    .and_then(|backend| DirectDialUsed::pick(backend, avoid));
+                let (address, refused) = match (&entry.pinned, &direct) {
+                    (_, Some(direct)) => (direct.address().to_string(), None),
+                    (None, None) => (entry.address.clone(), None),
+                    (Some(pin), None) => match pin.pick_avoiding(avoid) {
                         Ok(address) => (address.to_string(), None),
                         Err(reason) => (entry.address.clone(), Some(reason)),
                     },
@@ -569,6 +635,7 @@ impl BackendType {
                     container_id: entry.container_id.clone(),
                     container_name: entry.container_name.clone(),
                     refused,
+                    direct,
                 })
             }
             BackendType::StaticDir { .. } => None,
@@ -648,6 +715,7 @@ impl RouteInfo {
             .unwrap_or_else(|| BackendSelection {
                 in_flight: None,
                 refused: None,
+                direct: None,
                 address: "127.0.0.1:8080".to_string(),
                 container_id: None,
                 container_name: None,
@@ -1623,6 +1691,9 @@ pub struct CachedPeerTable {
     /// from every snapshot this table stores. Created on first use, so an
     /// install that never serves a private address pays nothing.
     private_view: std::sync::OnceLock<Arc<CachedPeerTable>>,
+    /// Where local containers' Docker network addresses are kept; unset
+    /// until the bootstrap starts the watcher that fills it.
+    direct_dial: std::sync::OnceLock<Arc<DirectDialRegistry>>,
 }
 
 impl CachedPeerTable {
@@ -1755,6 +1826,17 @@ impl CachedPeerTable {
             // opt-in, so the safe default is "adopt nothing".
             traefik_discovery_network: RwLock::new(None),
             private_view: std::sync::OnceLock::new(),
+            direct_dial: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Dial local containers on their Docker network once `registry` holds a
+    /// verified address for them, instead of through their published port.
+    /// Call it before the initial route load; routes loaded before it keep
+    /// the published port. Only the first call takes effect.
+    pub fn set_direct_dial(&self, registry: Arc<DirectDialRegistry>) {
+        if self.direct_dial.set(registry).is_err() {
+            warn!("Direct container dialing was already set up for this route table; ignoring the second registry");
         }
     }
 
@@ -3046,6 +3128,7 @@ mod pinned_backend_tests {
                 address: "upstream.example.net:443".to_string(),
                 container_id: None,
                 container_name: None,
+                direct: None,
                 pinned: Some(Arc::new(PinnedUpstream::new(
                     "upstream.example.net",
                     443,
@@ -3110,6 +3193,7 @@ mod backend_avoiding_tests {
             tier: 0,
             capacity: None,
             check_health: false,
+            direct: None,
             pinned: None,
             address: address.to_string(),
             container_id: None,
@@ -3161,6 +3245,67 @@ mod backend_avoiding_tests {
         let first = address(backend.get_backend());
         let second = address(backend.get_backend());
         assert_ne!(first, second);
+    }
+
+    fn one_replica_with_direct_dial(slot: Arc<crate::direct_dial::DirectDial>) -> BackendType {
+        BackendType::Upstream {
+            backends: vec![BackendEntry {
+                compose_service: None,
+                node_id: None,
+                state: Default::default(),
+                tier: 0,
+                capacity: None,
+                check_health: false,
+                direct: Some(DirectBackend {
+                    slot,
+                    published: "127.0.0.1:32768".parse().unwrap(),
+                }),
+                pinned: None,
+                address: "127.0.0.1:32768".to_string(),
+                container_id: Some("aaaaaaaaaaaa".to_string()),
+                container_name: Some("web-1".to_string()),
+            }],
+            round_robin_counter: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    #[test]
+    fn a_verified_direct_address_is_dialled_instead_of_the_published_port() {
+        let slot = Arc::new(crate::direct_dial::DirectDial::default());
+        let backend = one_replica_with_direct_dial(slot.clone());
+
+        let selection = backend.get_backend().unwrap();
+        assert_eq!(selection.address, "127.0.0.1:32768", "nothing verified yet");
+        assert!(selection.direct.is_none());
+
+        slot.set("172.17.0.2:3000".parse().unwrap());
+        let selection = backend.get_backend().unwrap();
+        assert_eq!(selection.address, "172.17.0.2:3000");
+        assert_eq!(selection.container_id.as_deref(), Some("aaaaaaaaaaaa"));
+        let direct = selection.direct.expect("marked as a direct dial");
+        assert_eq!(direct.address().to_string(), "172.17.0.2:3000");
+    }
+
+    #[test]
+    fn a_failed_direct_address_falls_back_to_the_same_replicas_published_port() {
+        let slot = Arc::new(crate::direct_dial::DirectDial::default());
+        slot.set("172.17.0.2:3000".parse().unwrap());
+        let backend = one_replica_with_direct_dial(slot.clone());
+
+        // The retry after a failed connect avoids the direct address...
+        let failed = ["172.17.0.2:3000".to_string()];
+        let retry = backend.get_backend_avoiding(&failed).unwrap();
+        assert_eq!(retry.address, "127.0.0.1:32768");
+        assert!(retry.direct.is_none());
+
+        // ...and the failure clears the slot, so later requests do too.
+        backend
+            .get_backend()
+            .unwrap()
+            .direct
+            .expect("still verified")
+            .connect_failed();
+        assert_eq!(backend.get_backend().unwrap().address, "127.0.0.1:32768");
     }
 }
 
@@ -3413,6 +3558,7 @@ mod tests {
                         tier: 0,
                         capacity: None,
                         check_health: false,
+                        direct: None,
                         pinned: None,
                         address: address.to_string(),
                         container_id: None,
@@ -3602,6 +3748,7 @@ mod tests {
                         tier: 0,
                         capacity: None,
                         check_health: false,
+                        direct: None,
                         pinned: None,
                         address: address.to_string(),
                         container_id: None,
@@ -4209,6 +4356,7 @@ mod tests {
                     tier: 0,
                     capacity: None,
                     check_health: false,
+                    direct: None,
                     pinned: None,
                     address: "127.0.0.1:8080".to_string(),
                     container_id: None,
@@ -4243,6 +4391,7 @@ mod tests {
                     tier: 0,
                     capacity: None,
                     check_health: false,
+                    direct: None,
                     pinned: None,
                     address: "127.0.0.1:8080".to_string(),
                     container_id: None,
@@ -4273,6 +4422,7 @@ mod tests {
                     tier: 0,
                     capacity: None,
                     check_health: false,
+                    direct: None,
                     pinned: None,
                     address: "192.168.1.100:3000".to_string(),
                     container_id: None,
@@ -4307,6 +4457,7 @@ mod tests {
                         tier: 0,
                         capacity: None,
                         check_health: false,
+                        direct: None,
                         pinned: None,
                         address: "127.0.0.1:8080".to_string(),
                         container_id: None,
@@ -4319,6 +4470,7 @@ mod tests {
                         tier: 0,
                         capacity: None,
                         check_health: false,
+                        direct: None,
                         pinned: None,
                         address: "127.0.0.1:8081".to_string(),
                         container_id: None,
@@ -4331,6 +4483,7 @@ mod tests {
                         tier: 0,
                         capacity: None,
                         check_health: false,
+                        direct: None,
                         pinned: None,
                         address: "127.0.0.1:8082".to_string(),
                         container_id: None,
@@ -4384,6 +4537,7 @@ mod tests {
                     tier: 0,
                     capacity: None,
                     check_health: false,
+                    direct: None,
                     pinned: None,
                     address: "127.0.0.1:8080".to_string(),
                     container_id: None,
@@ -4396,6 +4550,7 @@ mod tests {
                     tier: 0,
                     capacity: None,
                     check_health: false,
+                    direct: None,
                     pinned: None,
                     address: "127.0.0.1:8081".to_string(),
                     container_id: None,
@@ -4457,6 +4612,7 @@ mod tests {
                 tier: 0,
                 capacity: None,
                 check_health: false,
+                direct: None,
                 pinned: None,
                 address: "192.168.1.100:3000".to_string(),
                 container_id: None,
@@ -4511,6 +4667,7 @@ mod tests {
                     tier: 0,
                     capacity: None,
                     check_health: false,
+                    direct: None,
                     pinned: None,
                     address: "10.0.0.1:9000".to_string(),
                     container_id: None,
@@ -4824,9 +4981,64 @@ mod tests {
         container.container_port = None;
         container.host_port = Some(31000); // Even stale metadata cannot make a worker routable.
         for runtime in [RuntimeContext::host(), RuntimeContext::docker()] {
-            assert!(build_backend_entry(&container, None, &runtime).is_none());
-            assert!(build_backend_entry(&container, Some("192.0.2.10"), &runtime).is_none());
+            assert!(build_backend_entry(&container, None, &runtime, None).is_none());
+            assert!(build_backend_entry(&container, Some("192.0.2.10"), &runtime, None).is_none());
         }
+    }
+
+    #[test]
+    fn only_a_local_published_container_in_host_mode_gets_a_direct_dial_slot() {
+        let registry = DirectDialRegistry::new();
+        let container = route_test_container(1, None, 3000);
+        let host = RuntimeContext::host();
+
+        let entry = build_backend_entry(&container, None, &host, Some(&registry)).unwrap();
+        assert_eq!(
+            entry.address, "127.0.0.1:10001",
+            "the published port stays the fallback"
+        );
+        let direct = entry.direct.expect("local container in host mode");
+        assert!(Arc::ptr_eq(
+            &direct.slot,
+            &registry.slot("container-1", 3000)
+        ));
+        assert_eq!(direct.published.to_string(), "127.0.0.1:10001");
+
+        // Without a registry (direct dialing not set up) nothing changes.
+        assert!(build_backend_entry(&container, None, &host, None)
+            .unwrap()
+            .direct
+            .is_none());
+        // Docker mode already dials the container on its network by name.
+        let docker =
+            build_backend_entry(&container, None, &RuntimeContext::docker(), Some(&registry));
+        assert!(docker.unwrap().direct.is_none());
+        // A container on another node is reached over that node's address.
+        let mut remote = container.clone();
+        remote.node_id = Some(7);
+        let entry = build_backend_entry(&remote, Some("10.100.0.5"), &host, Some(&registry));
+        assert!(entry.unwrap().direct.is_none());
+
+        let compose = route_test_container(2, Some("web"), 8080);
+        let public_port = ComposePublicPort {
+            service: "web".to_string(),
+            port: 8080,
+            published: None,
+            health_check_path: None,
+        };
+        let entry = build_public_compose_backend_entry(
+            &compose,
+            None,
+            &public_port,
+            &host,
+            Some(&registry),
+        )
+        .unwrap();
+        let direct = entry.direct.expect("public Compose service on this host");
+        assert!(Arc::ptr_eq(
+            &direct.slot,
+            &registry.slot("container-2", 8080)
+        ));
     }
 
     #[test]
@@ -4834,7 +5046,12 @@ mod tests {
         let mut container = route_test_container(1, None, 5432);
         container.host_port = None;
 
-        let entry = build_backend_entry(&container, Some("10.100.0.5"), &RuntimeContext::docker());
+        let entry = build_backend_entry(
+            &container,
+            Some("10.100.0.5"),
+            &RuntimeContext::docker(),
+            None,
+        );
 
         assert!(entry.is_none());
     }
@@ -4844,7 +5061,7 @@ mod tests {
         let mut container = route_test_container(1, None, 3000);
         container.node_id = Some(42);
 
-        assert!(build_backend_entry(&container, None, &RuntimeContext::docker()).is_none());
+        assert!(build_backend_entry(&container, None, &RuntimeContext::docker(), None).is_none());
     }
 
     #[test]
@@ -4863,6 +5080,7 @@ mod tests {
             None,
             &public_port,
             &RuntimeContext::docker(),
+            None,
         )
         .is_none());
     }
@@ -4872,7 +5090,7 @@ mod tests {
         let mut container = route_test_container(1, None, 5432);
         container.host_port = None;
 
-        assert!(build_backend_entry(&container, None, &RuntimeContext::host()).is_none());
+        assert!(build_backend_entry(&container, None, &RuntimeContext::host(), None).is_none());
     }
 
     #[test]
@@ -4880,7 +5098,7 @@ mod tests {
         let mut container = route_test_container(1, None, 3000);
         container.host_port = None;
 
-        let entry = build_backend_entry(&container, None, &RuntimeContext::docker())
+        let entry = build_backend_entry(&container, None, &RuntimeContext::docker(), None)
             .expect("Docker-network-local containers use their internal address");
 
         assert_eq!(entry.address, "container-1:3000");
@@ -5074,7 +5292,7 @@ mod tests {
             ..Default::default()
         };
         let address = |port: u16, runtime: &RuntimeContext| {
-            build_public_compose_backend_entry(&container, None, &route(port), runtime)
+            build_public_compose_backend_entry(&container, None, &route(port), runtime, None)
                 .map(|entry| entry.address)
         };
 

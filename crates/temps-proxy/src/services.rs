@@ -376,6 +376,7 @@ impl UpstreamResolver for UpstreamResolverImpl {
 
                     peer: Box::new(HttpPeer::new(address.clone(), false, "".to_string())),
                     container_id: None,
+                    direct: None,
                     container_name: None,
                 });
             }
@@ -396,6 +397,7 @@ impl UpstreamResolver for UpstreamResolverImpl {
             in_flight: None,
             peer,
             container_id: None,
+            direct: None,
             container_name: None,
         })
     }
@@ -469,6 +471,7 @@ pub(crate) fn peer_for_selection(
         peer: Box::new(HttpPeer::new(selection.address, false, String::new())),
         container_id: selection.container_id,
         container_name: selection.container_name,
+        direct: selection.direct,
     })
 }
 
@@ -478,6 +481,7 @@ fn console_peer(address: &str) -> PeerSelection {
         in_flight: None,
         peer: Box::new(HttpPeer::new(address.to_string(), false, "".to_string())),
         container_id: None,
+        direct: None,
         container_name: None,
     }
 }
@@ -590,6 +594,7 @@ mod public_ingress_tests {
                     tier: 0,
                     capacity: None,
                     check_health: false,
+                    direct: None,
                     pinned: None,
                     address: address.into(),
                     container_id: None,
@@ -897,6 +902,7 @@ mod dns_sync_tests {
             backend: BackendType::Upstream {
                 backends: vec![BackendEntry {
                     compose_service: None,
+                    direct: None,
                     pinned: None,
                     address: "127.0.0.1:18080".into(),
                     container_id: Some("application-container".into()),
@@ -1334,6 +1340,7 @@ mod peer_for_selection_tests {
             container_id: None,
             container_name: None,
             refused: refused.map(str::to_string),
+            direct: None,
         }
     }
 
