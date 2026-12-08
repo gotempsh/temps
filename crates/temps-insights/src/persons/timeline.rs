@@ -166,15 +166,13 @@ const EVENT_RANK: &str = "CASE WHEN e.event_type = 'page_view' THEN 0 \
      WHEN COALESCE(e.event_name, e.event_type) = 'survey_sent' THEN 3 \
      WHEN COALESCE(e.event_name, e.event_type) = 'flag_exposure' THEN 4 ELSE 1 END";
 
-/// Recipient condition on `emails m` for the person's lower-cased addresses,
-/// accepting both `a@b.c` and `Name <a@b.c>`.
+/// Recipient condition on `emails m` for the person's lower-cased addresses
+/// among its To, CC and BCC recipients, accepting both `a@b.c` and
+/// `Name <a@b.c>`, as person deletion matches them.
 fn recipient_condition(binds: &mut Binds, emails: &[String]) -> String {
     let list = binds.push(emails.to_vec());
-    format!(
-        "EXISTS (SELECT 1 FROM jsonb_array_elements_text(m.to_addresses) AS a(addr) \
-         WHERE lower(a.addr) = ANY({list}::text[]) \
-            OR lower(rtrim(split_part(a.addr, '<', 2), '>')) = ANY({list}::text[]))"
-    )
+    let everyone = super::deletion::all_recipients();
+    format!("EXISTS (SELECT 1 FROM {everyone} x WHERE x.r = ANY({list}::text[]))")
 }
 
 type Entries = Vec<(Position, TimelineItem)>;

@@ -708,6 +708,81 @@ async fn an_assistant_reads_the_timeline_without_the_persons_payments() {
 }
 
 #[tokio::test]
+async fn an_email_the_person_was_copied_on_is_in_their_timeline() {
+    let Some(s) = scenario("persons-timeline-cc").await else {
+        return;
+    };
+    for (cc, bcc, subject) in [
+        (
+            serde_json::json!(["Ada <ADA@example.com>"]),
+            serde_json::Value::Null,
+            "Copied",
+        ),
+        (
+            serde_json::Value::Null,
+            serde_json::json!(["ada@example.com"]),
+            "Blind copied",
+        ),
+    ] {
+        let id = s
+            .db
+            .query_one(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "INSERT INTO emails (id, project_id, from_address, to_addresses, cc_addresses, bcc_addresses, \
+                                     subject, status, created_at, track_opens, track_clicks, open_count, click_count) \
+                 VALUES (gen_random_uuid(), $1, 'hello@site.example', '[\"bob@example.com\"]'::jsonb, \
+                         $2, $3, $4, 'sent', now() - interval '2 hours', true, true, 0, 0) \
+                 RETURNING id::text AS id",
+                [
+                    s.project_id.into(),
+                    Some(cc).filter(|v| !v.is_null()).into(),
+                    Some(bcc).filter(|v| !v.is_null()).into(),
+                    subject.into(),
+                ],
+            ))
+            .await
+            .expect("email")
+            .expect("row")
+            .try_get::<String>("", "id")
+            .expect("id");
+        s.db.execute(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "INSERT INTO email_events (email_id, event_type, recipient, link_url, created_at) \
+             VALUES ($1::uuid, 'opened', 'ada@example.com', NULL, now() - interval '1 hour')",
+            [id.into()],
+        ))
+        .await
+        .expect("email event");
+    }
+    let page = s
+        .persons
+        .timeline(
+            s.project_id,
+            &timeline("u-1", None, 100),
+            TimelineReader::Api,
+        )
+        .await
+        .expect("timeline");
+    let mut emails: Vec<(TimelineKind, String)> = page
+        .items
+        .iter()
+        .filter_map(|i| match &i.detail {
+            TimelineDetail::Email { subject, .. } => Some((i.kind, subject.clone())),
+            _ => None,
+        })
+        .collect();
+    emails.sort_by_key(|(kind, subject)| (kind.rank(), subject.clone()));
+    let mut expected = vec![
+        (TimelineKind::EmailSent, "Blind copied".to_string()),
+        (TimelineKind::EmailSent, "Copied".to_string()),
+        (TimelineKind::EmailOpened, "Blind copied".to_string()),
+        (TimelineKind::EmailOpened, "Copied".to_string()),
+    ];
+    expected.sort_by_key(|(kind, subject)| (kind.rank(), subject.clone()));
+    assert_eq!(emails, expected);
+}
+
+#[tokio::test]
 async fn a_shared_emails_activity_shows_only_the_persons_own_opens_and_clicks() {
     let Some(s) = scenario("persons-timeline-shared-email").await else {
         return;
