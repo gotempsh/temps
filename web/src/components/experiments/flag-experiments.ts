@@ -3,7 +3,10 @@
 
 import { useQuery } from '@tanstack/react-query'
 import { listExperimentsOptions } from '@/api/client/@tanstack/react-query.gen'
-import type { ExperimentResponse } from '@/api/client/types.gen'
+import type {
+  ExperimentResponse,
+  FlagResponse,
+} from '@/api/client/types.gen'
 
 /** Each flag's running experiment, by flag key (one can run per flag). */
 export function runningByFlag(
@@ -43,4 +46,13 @@ export function lastReplacing(
         (e.replaced_rules?.length ?? 0) > 0
     )
     .sort((a, b) => (b.stopped_at ?? '').localeCompare(a.stopped_at ?? ''))[0]
+}
+
+/**
+ * The flag's settings in some environment were saved after `at`, so what
+ * a stop set then may no longer be what it serves.
+ */
+export function flagChangedSince(flag: FlagResponse, at: string): boolean {
+  const since = Date.parse(at)
+  return flag.environments.some((e) => Date.parse(e.updated_at) > since)
 }

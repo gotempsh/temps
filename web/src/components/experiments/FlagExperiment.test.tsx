@@ -7,6 +7,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router'
 import { listExperimentsOptions } from '@/api/client/@tanstack/react-query.gen'
 import { ExperimentBadge, FlagExperimentSection } from './FlagExperiment'
+import type { FlagResponse } from '@/api/client/types.gen'
 import { experiment, flag } from './fixtures.test-data'
 
 function render(c: QueryClient, node: React.ReactNode) {
@@ -90,15 +91,33 @@ test('a stop that replaced the rules is called out', () => {
     page_size: 100,
     total: 1,
   })
-  const html = render(
-    c,
-    <FlagExperimentSection
-      projectId={4}
-      projectSlug="shop"
-      flag={flag()}
-      running={undefined}
-    />
-  )
-  expect(html).toContain('replaced this flag’s rules. It now serves control.')
-  expect(html).toContain('View experiment')
+  const section = (environmentUpdatedAt: string) =>
+    render(
+      c,
+      <FlagExperimentSection
+        projectId={4}
+        projectSlug="shop"
+        flag={flag({
+          environments: [
+            {
+              environment_id: 1,
+              enabled: true,
+              rules: [],
+              rules_valid: true,
+              updated_at: environmentUpdatedAt,
+            } as FlagResponse['environments'][number],
+          ],
+        })}
+        running={undefined}
+      />
+    )
+  // Untouched since the stop: it still serves what the stop set.
+  const untouched = section('2026-12-03T10:00:00Z')
+  expect(untouched).toContain('set this flag to serve control.')
+  expect(untouched).toContain('Its rules have not changed since.')
+  expect(untouched).toContain('View experiment')
+  // Edited after: the stop is history, not what the flag serves now.
+  const edited = section('2026-12-04T09:00:00Z')
+  expect(edited).toContain('The flag has been edited since.')
+  expect(edited).not.toContain('now serves control')
 })
