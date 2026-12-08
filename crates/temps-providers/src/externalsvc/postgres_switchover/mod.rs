@@ -98,6 +98,12 @@ pub enum SwitchoverRefusal {
     )]
     NoSettledPrimary { found: String },
 
+    #[error(
+        "'{target}' still carries a read-only fence Temps applied when it was a primary, and it \
+         could not be lifted ({reason}); promoted with it, '{target}' would refuse every write"
+    )]
+    TargetStillFenced { target: String, reason: String },
+
     #[error("'{target}' is '{state}', not a streaming secondary")]
     TargetNotSecondary { target: String, state: String },
 
@@ -456,22 +462,45 @@ pub fn settled_writable(node: &MonitorNode) -> bool {
 }
 
 /// Whether the monitor's `nodes` confirm that `primary`, which Temps fenced,
-/// may take writes again: it is the settled writable primary, and every
-/// other member is a standby (goal `secondary` or `catchingup`), so nothing
-/// is being promoted in its place. The one rule for lifting a fence a
-/// switchover set: anything else, or a monitor that cannot be read, keeps
-/// the fence, because a fence lifted under a promotion that goes ahead lets
-/// the old primary acknowledge writes the new one never gets.
+/// may take writes again: it is the settled writable primary, and no other
+/// member is being promoted in its place ([`not_being_promoted`]). The one
+/// rule for lifting a fence a switchover set: anything else, or a monitor
+/// that cannot be read, keeps the fence, because a fence lifted under a
+/// promotion that goes ahead lets the old primary acknowledge writes the new
+/// one never gets.
+///
+/// Another member still being demoted (goal `draining`, `demoted` or
+/// `demote_timeout`) does not keep it fenced (F-ha-23): after a failover the
+/// old primary keeps that goal for as long as its keeper does not answer,
+/// which a hung or dead keeper never does. The monitor's primary is where
+/// the cluster's writes go either way; what protects them from the old
+/// primary is the write guard fencing the old primary, not keeping the new
+/// one fenced.
 pub fn primary_may_resume_writes(nodes: &[MonitorNode], primary: &str) -> bool {
     nodes
         .iter()
         .any(|n| n.nodename == primary && settled_writable(n))
-        && nodes.iter().filter(|n| n.nodename != primary).all(|n| {
-            matches!(
-                n.goal(),
-                PgAutoFailoverState::Secondary | PgAutoFailoverState::Catchingup
-            )
-        })
+        && nodes
+            .iter()
+            .filter(|n| n.nodename != primary)
+            .all(not_being_promoted)
+}
+
+/// Whether the monitor's goal for `node` keeps it from being promoted: a
+/// standby (`secondary`, `catchingup`), a member being demoted (`draining`,
+/// `demoted`, `demote_timeout`), or one being dropped. Any other goal
+/// (`prepare_promotion`, `stop_replication`, `wait_primary`, `report_lsn`,
+/// maintenance, a state Temps does not know) may end with it promoted.
+fn not_being_promoted(node: &MonitorNode) -> bool {
+    matches!(
+        node.goal(),
+        PgAutoFailoverState::Secondary
+            | PgAutoFailoverState::Catchingup
+            | PgAutoFailoverState::Draining
+            | PgAutoFailoverState::Demoted
+            | PgAutoFailoverState::DemoteTimeout
+            | PgAutoFailoverState::DropNode
+    )
 }
 
 /// Where a promotion stands, from the monitor's view of the old primary and
@@ -966,6 +995,62 @@ mod tests {
             promotion_progress(&nodes, "old", "new"),
             PromotionProgress::Promoted
         );
+    }
+
+    /// F-ha-23: after a failover, an old primary whose keeper hung keeps its
+    /// demotion goal forever (it reports `primary`, its goal `demoted` or
+    /// `demote_timeout`). That must not keep the new primary's fence: the
+    /// monitor's primary takes the cluster's writes either way. A member the
+    /// monitor may still promote does keep it.
+    #[test]
+    fn a_hung_old_primary_does_not_keep_the_new_primarys_fence() {
+        for goal in ["demoted", "demote_timeout", "draining"] {
+            let mut old = node(1, "old", "primary", goal);
+            old.health = 0;
+            old.seconds_since_report = 800;
+            let nodes = vec![old, node(2, "new", "wait_primary", "wait_primary")];
+            assert!(primary_may_resume_writes(&nodes, "new"), "{goal}");
+            // Never the old one: it is not settled writable.
+            assert!(!primary_may_resume_writes(&nodes, "old"), "{goal}");
+        }
+        // Every goal that could end with the other member promoted, or that
+        // Temps does not know, keeps the fence: only `secondary`,
+        // `catchingup`, the demotion goals and `dropped` let it be lifted,
+        // and none of those leads to a promotion without first streaming
+        // from the new primary.
+        for goal in [
+            "prepare_promotion",
+            "stop_replication",
+            "wait_primary",
+            "primary",
+            "single",
+            "report_lsn",
+            "fast_forward",
+            "join_primary",
+            "join_secondary",
+            "wait_standby",
+            "apply_settings",
+            "init",
+            "maintenance",
+            "prepare_maintenance",
+            "wait_maintenance",
+            "a_state_temps_does_not_know",
+        ] {
+            let nodes = vec![
+                node(1, "other", "secondary", goal),
+                node(2, "new", "primary", "primary"),
+            ];
+            assert!(!primary_may_resume_writes(&nodes, "new"), "{goal}");
+            // A hung old primary alongside does not change that.
+            let mut old = node(3, "old", "primary", "demote_timeout");
+            old.health = 0;
+            let nodes = vec![
+                old,
+                node(1, "other", "secondary", goal),
+                node(2, "new", "wait_primary", "wait_primary"),
+            ];
+            assert!(!primary_may_resume_writes(&nodes, "new"), "{goal}");
+        }
     }
 
     #[test]
