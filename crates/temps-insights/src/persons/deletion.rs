@@ -409,13 +409,18 @@ fn distinct(values: impl Iterator<Item = String>) -> Vec<String> {
 /// visitor of another person in the project carries it: two people of one
 /// company can share a billing customer, and a browser can claim anyone's
 /// address. A value also carried by one of the person's devices in a later
-/// batch is decided there, once.
+/// batch is decided there, once; when this batch is where the backend
+/// vouched for it, the vouch is handed to those devices first (see
+/// [`hand_over_vouch`]), so it is not lost with the device that held it.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct TraitErasure {
     erase: Vec<String>,
     /// Values whose records were kept: set by the browser, or shared with
     /// another person.
     kept: i64,
+    /// Values the backend vouched for in this batch that a later device of
+    /// the person carries: decided in that later batch, with this vouch.
+    hand_over: Vec<String>,
 }
 
 impl TraitErasure {
@@ -438,6 +443,9 @@ impl TraitErasure {
         let mut out = Self::default();
         for (value, by_backend) in vouched {
             if later.contains(value) {
+                if by_backend {
+                    out.hand_over.push(value.to_string());
+                }
                 continue;
             }
             if by_backend && !shared.contains(value) {
@@ -447,8 +455,43 @@ impl TraitErasure {
             }
         }
         out.erase.sort_unstable();
+        out.hand_over.sort_unstable();
         out
     }
+}
+
+/// Mark `values` (of `expression` over `visitor v`, the trait `key`) as
+/// vouched for by the backend on the person's devices left for later
+/// batches, in the transaction that deletes the device that carried the
+/// vouch. A later batch then decides the value with that evidence, and a
+/// retry after this commit sees it too. Those devices belong to the
+/// deletion and are deleted with it; only their browser mark changes.
+async fn hand_over_vouch(
+    txn: &DatabaseTransaction,
+    project_id: i32,
+    key: &str,
+    expression: &str,
+    values: &[String],
+    batch: &[i32],
+    person: &[i32],
+) -> Result<(), DbErr> {
+    if values.is_empty() {
+        return Ok(());
+    }
+    let mut b = Binds::default();
+    let sql = format!(
+        "UPDATE visitor v SET trait_sources = v.trait_sources - {key}::text \
+         WHERE v.project_id = {p} AND v.id = ANY({person}::int4[]) AND v.id <> ALL({batch}::int4[]) \
+           AND {expression} = ANY({values}::text[]) \
+           AND (v.trait_sources ->> {key}::text) = 'browser'",
+        key = b.push(key.to_string()),
+        p = b.push(project_id),
+        person = b.push(person.to_vec()),
+        batch = b.push(batch.to_vec()),
+        values = b.push(values.to_vec()),
+    );
+    txn.execute(statement(sql, b)).await?;
+    Ok(())
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -864,6 +907,8 @@ pub struct PersonDeletionService {
     db: Arc<DatabaseConnection>,
     replica: Option<Arc<dyn ReplicaPurge>>,
     decompression_limit: i64,
+    /// Visitors deleted per transaction, at most.
+    batch_visitors: usize,
 }
 
 impl PersonDeletionService {
@@ -881,7 +926,16 @@ impl PersonDeletionService {
             db,
             replica,
             decompression_limit: DECOMPRESSION_LIMIT,
+            batch_visitors: BATCH_VISITORS,
         }
+    }
+
+    /// Delete at most `size` visitors per transaction (tests split one
+    /// person across batches with it).
+    #[cfg(test)]
+    pub(crate) fn with_batch_visitors(mut self, size: usize) -> Self {
+        self.batch_visitors = size.max(1);
+        self
     }
 
     /// Override the per-transaction decompression limit (tests use a tiny
@@ -1324,7 +1378,7 @@ impl PersonDeletionService {
             "Deleting person visitors"
         );
         let mut rest: &[i32] = &targets;
-        let mut size = BATCH_VISITORS;
+        let mut size = self.batch_visitors;
         let mut lifted = false;
         while !rest.is_empty() {
             let take = size.min(rest.len());
@@ -1395,6 +1449,16 @@ impl PersonDeletionService {
         )
         .await?;
         let email = TraitErasure::decide(&emails, &later, &shared);
+        hand_over_vouch(
+            txn,
+            project_id,
+            "email",
+            "lower(v.custom_data ->> 'email')",
+            &email.hand_over,
+            locked,
+            &job.visitor_ids,
+        )
+        .await?;
         let (later, shared) = carried_elsewhere(
             txn,
             project_id,
@@ -1405,6 +1469,16 @@ impl PersonDeletionService {
         )
         .await?;
         let billing = TraitErasure::decide(&refs, &later, &shared);
+        hand_over_vouch(
+            txn,
+            project_id,
+            "customer_ref",
+            "(v.custom_data ->> 'customer_ref')",
+            &billing.hand_over,
+            locked,
+            &job.visitor_ids,
+        )
+        .await?;
         let traits = PersonTraits {
             ai_tags: distinct(
                 rows.iter()
@@ -1739,6 +1813,20 @@ mod tests {
         assert_eq!(
             decided.kept, 2,
             "claimed and shared; later is decided later"
+        );
+        assert_eq!(
+            decided.hand_over,
+            vec!["later"],
+            "the vouch for a value decided later goes with it"
+        );
+        let claimed_later = TraitErasure::decide(
+            &[("later".to_string(), false)],
+            &set(&["later"]),
+            &HashSet::new(),
+        );
+        assert!(
+            claimed_later.hand_over.is_empty(),
+            "only a vouch is handed over, never a browser claim"
         );
     }
 

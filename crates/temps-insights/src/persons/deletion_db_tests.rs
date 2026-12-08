@@ -1692,3 +1692,55 @@ async fn an_unlinked_device_does_not_carry_its_old_owner_s_traits_into_a_deletio
         "Ana's mail and billing are not Bob's to erase"
     );
 }
+
+/// The backend vouched for the person's address and billing customer on
+/// one device; a later device carries the same values as the browser set
+/// them. Deleted one device per batch, the first batch leaves the values to
+/// the later one, and the vouch must go with them: the mail and billing are
+/// erased, not kept on the strength of the browser's claim alone.
+#[tokio::test]
+async fn a_vouch_on_an_earlier_batch_s_device_still_erases_mail_and_billing() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let (p, env) = create_project(&db, "deletion-vouch-across-batches").await;
+    let traits = serde_json::json!({"email": "ada@example.com", "customer_ref": "cus_ada"});
+    // Created first, so deleted in the first batch: the backend's word.
+    let laptop = create_visitor(&db, p, env, "laptop", Some("u-1"), Some(traits.clone()), 3).await;
+    // The same values, set by the browser.
+    let phone = create_visitor(&db, p, env, "phone", Some("u-1"), Some(traits), 3).await;
+    assert!(laptop < phone, "the laptop is deleted first");
+    exec(
+        &db,
+        "UPDATE visitor SET trait_sources = '{\"email\": \"browser\", \"customer_ref\": \"browser\"}'::jsonb \
+         WHERE id = $1",
+        vec![phone.into()],
+    )
+    .await;
+    seed_mail_and_billing(&db, p, "ada@example.com", "cus_ada").await;
+
+    let deletions = PersonDeletionService::new(db.clone(), None).with_batch_visitors(1);
+    let queued = deletions
+        .request(p, &PersonKey::User("u-1".into()), None)
+        .await
+        .expect("request");
+    assert!(deletions.run_once().await.expect("run"));
+    let done = deletions.get(p, queued.id).await.expect("status");
+    assert_eq!(done.status, PersonDeletionStatus::Completed, "{done:?}");
+    assert_eq!(done.visitors_deleted, 2);
+    assert_eq!(
+        (
+            done.emails_deleted,
+            done.revenue_events_anonymized,
+            done.emails_kept,
+            done.customer_refs_kept,
+        ),
+        (1, 1, 0, 0),
+        "{done:?}"
+    );
+    assert_eq!(
+        mail_and_billing_left(&db, p, "ada@example.com", "cus_ada").await,
+        (0, 0, 0, 0)
+    );
+}
