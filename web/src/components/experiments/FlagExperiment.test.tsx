@@ -91,33 +91,40 @@ test('a stop that replaced the rules is called out', () => {
     page_size: 100,
     total: 1,
   })
-  const section = (environmentUpdatedAt: string) =>
+  type Environment = FlagResponse['environments'][number]
+  // What the stop left in the environment it wrote: no rules, the override
+  // on, the control's value, saved a moment after `stopped_at`.
+  const servingControl: Environment = {
+    environment_id: 1,
+    enabled: true,
+    rules: [],
+    rules_valid: true,
+    value: 'control',
+    updated_at: '2026-12-03T10:00:00.004Z',
+  }
+  const section = (environments: Environment[]) =>
     render(
       c,
       <FlagExperimentSection
         projectId={4}
         projectSlug="shop"
-        flag={flag({
-          environments: [
-            {
-              environment_id: 1,
-              enabled: true,
-              rules: [],
-              rules_valid: true,
-              updated_at: environmentUpdatedAt,
-            } as FlagResponse['environments'][number],
-          ],
-        })}
+        flag={flag({ environments })}
         running={undefined}
       />
     )
-  // Untouched since the stop: it still serves what the stop set.
-  const untouched = section('2026-12-03T10:00:00Z')
+  // Untouched since the stop: its own write is not an edit.
+  const untouched = section([servingControl])
   expect(untouched).toContain('set this flag to serve control.')
   expect(untouched).toContain('Its rules have not changed since.')
   expect(untouched).toContain('View experiment')
   // Edited after: the stop is history, not what the flag serves now.
-  const edited = section('2026-12-04T09:00:00Z')
+  const edited = section([
+    {
+      ...servingControl,
+      value: 'new-layout',
+      updated_at: '2026-12-04T09:00:00Z',
+    },
+  ])
   expect(edited).toContain('The flag has been edited since.')
   expect(edited).not.toContain('now serves control')
 })

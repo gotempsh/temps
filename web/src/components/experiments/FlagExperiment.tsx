@@ -8,7 +8,7 @@ import { listExperimentsOptions } from '@/api/client/@tanstack/react-query.gen'
 import type { ExperimentResponse, FlagResponse } from '@/api/client/types.gen'
 import { Button } from '@/components/ui/button'
 import { experimentHref } from './experiment-data'
-import { flagChangedSince, lastReplacing } from './flag-experiments'
+import { flagEditedAfterStop, lastReplacing } from './flag-experiments'
 
 /** The "Experiment running" badge on a flag's row. */
 export function ExperimentBadge({
@@ -88,7 +88,7 @@ export function FlagExperimentSection({
           <span>
             An experiment stopped on {fmtDate(replaced.stopped_at)} and set this
             flag to serve control.{' '}
-            {flagChangedSince(flag, replaced.stopped_at)
+            {flagEditedAfterStop(flag, replaced)
               ? 'The flag has been edited since.'
               : 'Its rules have not changed since.'}{' '}
             <Link

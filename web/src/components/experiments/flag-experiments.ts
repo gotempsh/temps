@@ -46,10 +46,61 @@ export function lastReplacing(
 }
 
 /**
- * The flag's settings in some environment were saved after `at`, so what
- * a stop set then may no longer be what it serves.
+ * Whether the flag was edited after `stopped` set it to serve its control.
+ *
+ * An environment the stop wrote is compared with what the stop left there
+ * (no rules, the override on, the control's value), not by its
+ * `updated_at`: the stop records `stopped_at` before it writes the flag, so
+ * its own writes are always later. An environment it did not write is
+ * edited when it was saved after the stop.
  */
-export function flagChangedSince(flag: FlagResponse, at: string): boolean {
-  const since = Date.parse(at)
-  return flag.environments.some((e) => Date.parse(e.updated_at) > since)
+export function flagEditedAfterStop(
+  flag: FlagResponse,
+  stopped: ExperimentResponse
+): boolean {
+  if (!stopped.stopped_at) return false
+  const since = Date.parse(stopped.stopped_at)
+  const control = flag.variants.find((v) => v.key === stopped.control_variant)
+  const written = new Set(
+    (stopped.replaced_rules ?? []).map((r) => r.environment_id)
+  )
+  for (const id of written) {
+    const env = flag.environments.find((e) => e.environment_id === id)
+    if (!env || !control || !servesOnly(env, control.value)) return true
+  }
+  return flag.environments.some(
+    (e) => !written.has(e.environment_id) && Date.parse(e.updated_at) > since
+  )
+}
+
+/** The environment serves `value` to everyone: no rules, override on. */
+function servesOnly(
+  env: FlagResponse['environments'][number],
+  value: unknown
+): boolean {
+  return (
+    env.enabled &&
+    env.rules_valid &&
+    env.rules.length === 0 &&
+    sameJson(env.value, value)
+  )
+}
+
+function sameJson(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (typeof a !== 'object' || typeof b !== 'object' || !a || !b) return false
+  if (Array.isArray(a) !== Array.isArray(b)) return false
+  const ka = Object.keys(a)
+  const kb = Object.keys(b)
+  return (
+    ka.length === kb.length &&
+    ka.every(
+      (k) =>
+        Object.prototype.hasOwnProperty.call(b, k) &&
+        sameJson(
+          (a as Record<string, unknown>)[k],
+          (b as Record<string, unknown>)[k]
+        )
+    )
+  )
 }
