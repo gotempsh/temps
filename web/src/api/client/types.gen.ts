@@ -29214,6 +29214,25 @@ export type PluginAiCapability = {
     setup_path: string;
 };
 
+/**
+ * The version of the Temps server answering, as `GET /platform/version`
+ * reports it.
+ */
+export type PlatformVersion = {
+    /**
+     * The full build string: the tag, the commit, and when it was built,
+     * e.g. `v0.1.0-beta.67 (1a2b3c4) built 2026-01-25 12:34:56 UTC`.
+     * Diagnostic only; compare `version`, not this.
+     */
+    build: string;
+    /**
+     * The release this server runs, e.g. `v0.1.0-beta.67`: the tag the
+     * update check and `temps upgrade` compare. A build between releases
+     * reports the release it was built after.
+     */
+    version: string;
+};
+
 export type PluginAiToolsResponse = {
     actor_id: string;
     enabled: boolean;
@@ -80240,6 +80259,29 @@ export type GetPublicIpResponses = {
 };
 
 export type GetPublicIpResponse = GetPublicIpResponses[keyof GetPublicIpResponses];
+
+export type GetPlatformVersionData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/platform/version';
+};
+
+export type GetPlatformVersionErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+};
+
+export type GetPlatformVersionResponses = {
+    /**
+     * The version of this server
+     */
+    200: PlatformVersion;
+};
+
+export type GetPlatformVersionResponse = GetPlatformVersionResponses[keyof GetPlatformVersionResponses];
 
 export type ListPresetsData = {
     body?: never;

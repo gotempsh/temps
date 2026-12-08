@@ -79,6 +79,12 @@ impl PlaneBuild {
         }
     }
 
+    /// The build string this was created from, e.g.
+    /// `v0.1.0-beta.67 (1a2b3c4) built 2026-01-25 12:34:56 UTC`.
+    pub fn build(&self) -> &str {
+        &self.version
+    }
+
     /// The running version tag: [`version_tag`] of the build string. This is
     /// the `current_version` the self-update capability reports, which the
     /// console pins its worker commands to.

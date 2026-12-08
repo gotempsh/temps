@@ -61564,6 +61564,26 @@
         ],
         "type": "object"
       },
+      "PlatformVersion": {
+        "description": "The version of the Temps server answering, as `GET /platform/version`\nreports it.",
+        "properties": {
+          "build": {
+            "description": "The full build string: the tag, the commit, and when it was built,\ne.g. `v0.1.0-beta.67 (1a2b3c4) built 2026-01-25 12:34:56 UTC`.\nDiagnostic only; compare `version`, not this.",
+            "example": "v0.1.0-beta.67 (1a2b3c4) built 2026-01-25 12:34:56 UTC",
+            "type": "string"
+          },
+          "version": {
+            "description": "The release this server runs, e.g. `v0.1.0-beta.67`: the tag the\nupdate check and `temps upgrade` compare. A build between releases\nreports the release it was built after.",
+            "example": "v0.1.0-beta.67",
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "build"
+        ],
+        "type": "object"
+      },
       "PluginAiToolsResponse": {
         "properties": {
           "actor_id": {
@@ -154175,6 +154195,36 @@
           }
         ],
         "summary": "Get public IP address of the server",
+        "tags": [
+          "Platform"
+        ]
+      }
+    },
+    "/platform/version": {
+      "get": {
+        "description": "Readable by any authenticated caller, whatever its role or permissions, for\nthe same reason as `/.well-known/temps.json`: a tool checking \"is this\nserver new enough\" must not need a permission that reads instance\nsettings. Unlike that endpoint it never needs a Docker daemon, so it\nanswers in every profile, and it reports the release tag the update check\ncompares rather than the crate version. Always present, whether or not a\nnewer release exists (that is `GET /settings/update-status`).",
+        "operationId": "get_platform_version",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlatformVersion"
+                }
+              }
+            },
+            "description": "The version of this server"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Get the version of the Temps server answering",
         "tags": [
           "Platform"
         ]
