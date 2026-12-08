@@ -953,6 +953,7 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
     (
         "added on main while the assistant branch was open; withheld until it is reviewed for the assistant",
         &[
+            "sandbox_attach_project",
             "add_project_to_group",
             "add_status_page_domain",
             "clear_group_repository",

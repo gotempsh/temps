@@ -19696,6 +19696,7 @@ Manage standalone sandboxes (/v1/sandbox API)
 - `egress` - Show or set where the sandbox may connect to: the internet, nothing, or only listed hosts and CIDRs. Private, loopback and metadata addresses are always refused
 - `recording` - Show or set whether the sandbox records its outbound connections (destination, outcome, bytes; never headers or bodies)
 - `outbound` - List the outbound connections a recording sandbox made, newest first
+- `attach-project` - Attach a project to a sandbox created without one, so it gets the project's databases and services. Once attached, it can't be moved to another project
 - `fs` - Filesystem operations inside a sandbox
 - `snapshots` - Manage sandbox snapshots (ADR-037)
 - `snapshot` - Take a snapshot of a sandbox
@@ -20087,6 +20088,19 @@ List the outbound connections a recording sandbox made, newest first
 | `--page <n>` | Page number (default 1) | - | No |
 | `--per-page <n>` | Records per page (default 20, max 100) | - | No |
 | `--outcome <outcome>` | Only allowed, refused or failed connections | - | No |
+| `--json` | Output as JSON | - | No |
+
+### `sandbox attach-project`
+
+Attach a project to a sandbox created without one, so it gets the project's databases and services. Once attached, it can't be moved to another project
+
+**Usage:** `sandbox attach-project <id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project to attach (default: the linked project) | - | No |
 | `--json` | Output as JSON | - | No |
 
 ### `sandbox fs`

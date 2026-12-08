@@ -76,6 +76,7 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 mod acme;
+mod compression;
 mod edge_rules;
 mod markdown;
 mod outlier;
@@ -466,6 +467,9 @@ pub struct ProxyContext {
     /// passed through unconverted. `None` when compression was off anyway
     /// (streaming requests) or the client sent none.
     pub markdown_fallback_accept_encoding: Option<String>,
+    /// The response is a small body sent uncompressed to a client that
+    /// accepts an encoding: `response_filter` marks it `Vary: Accept-Encoding`.
+    pub vary_on_accept_encoding: bool,
     /// Number of upstream connection attempts (for retry logic)
     pub upstream_connect_tries: usize,
     /// Backends this request failed to connect to, so a retry goes elsewhere.
@@ -3872,10 +3876,15 @@ enum ConsoleFallThrough {
 
 #[async_trait]
 impl ProxyHttp for LoadBalancer {
-    type CTX = ProxyContext;
+    /// Boxed because Pingora keeps the context inline in the future of every
+    /// client connection, several times over across its await points, and
+    /// allocates that future when the connection is accepted. Inline, the
+    /// 2.4 KB context doubled the 7.7 KB an idle connection holds; boxed, it
+    /// is allocated only when a request arrives.
+    type CTX = Box<ProxyContext>;
 
     fn new_ctx(&self) -> Self::CTX {
-        ProxyContext {
+        Box::new(ProxyContext {
             replica_in_flight: None,
             response_modified: false,
             response_compressed: false,
@@ -3918,6 +3927,7 @@ impl ProxyHttp for LoadBalancer {
             wants_markdown: false,
             markdown_buffer: Vec::new(),
             markdown_fallback_accept_encoding: None,
+            vary_on_accept_encoding: false,
             upstream_connect_tries: 0,
             failed_upstreams: Vec::new(),
             dead_peer_replayed: false,
@@ -3939,7 +3949,7 @@ impl ProxyHttp for LoadBalancer {
             status_page_host: false,
             streaming_session: false,
             connection_permit: None,
-        }
+        })
     }
 
     async fn early_request_filter(
@@ -4118,12 +4128,9 @@ impl ProxyHttp for LoadBalancer {
             if !ctx.is_sse && !ctx.is_websocket {
                 ctx.wants_markdown = true;
                 if !compression_disabled {
-                    ctx.markdown_fallback_accept_encoding = session
-                        .req_header()
-                        .headers
-                        .get("accept-encoding")
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_owned);
+                    ctx.markdown_fallback_accept_encoding =
+                        compression::accept_encoding(session.req_header())
+                            .and_then(|value| String::from_utf8(value.into_owned()).ok());
                 }
                 // Don't compress the response ourselves, and ask the upstream
                 // not to either, so the body filter receives raw HTML.
@@ -4152,6 +4159,41 @@ impl ProxyHttp for LoadBalancer {
             self.run_request_stages(session, ctx).await?,
             request_filter::Flow::Answered
         ))
+    }
+
+    /// Runs before Pingora's response compression sees the header: the only
+    /// point where compression can still be turned off for this response, or
+    /// given the encoding and level the proxy prefers.
+    async fn adjust_upstream_modules(
+        &self,
+        session: &mut PingoraSession,
+        upstream_response: &ResponseHeader,
+        _end_of_stream: bool,
+        ctx: &mut Self::CTX,
+    ) -> Result<()>
+    where
+        Self::CTX: Send + Sync,
+    {
+        // Decide from the borrowed request header first; the compression ctx is
+        // changed only after that borrow ends.
+        let accept_encoding = compression::accept_encoding(session.req_header());
+        let send_uncompressed = compression::send_small_body_uncompressed(
+            upstream_response,
+            accept_encoding.as_deref(),
+        );
+        let client = compression::client_encodings(accept_encoding.as_deref());
+        drop(accept_encoding);
+        ctx.vary_on_accept_encoding = compression::skip_compression_for_small_body(
+            &mut session.upstream_compression,
+            upstream_response,
+            send_uncompressed,
+        );
+        compression::choose_client_encoding(
+            &mut session.upstream_compression,
+            client,
+            upstream_response,
+        );
+        Ok(())
     }
 
     async fn upstream_response_filter(
@@ -4325,6 +4367,9 @@ impl ProxyHttp for LoadBalancer {
     where
         Self::CTX: Send + Sync,
     {
+        if ctx.vary_on_accept_encoding {
+            compression::vary_on_accept_encoding(upstream_response);
+        }
         if let Some(version) =
             downstream_response_version(session.req_header().version, upstream_response.version)
         {
