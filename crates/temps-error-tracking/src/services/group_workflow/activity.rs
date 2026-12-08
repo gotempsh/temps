@@ -40,10 +40,16 @@ pub enum ActivityKind {
     IssueLinked,
     /// A linked issue was unlinked; the issue itself is unchanged.
     IssueUnlinked,
+    /// A pushed commit's message ("Fixes SLUG-12") resolved the group.
+    ResolvedByCommit,
+    /// The group had no event for the project's auto-resolve window.
+    AutoResolved,
+    /// An alert rule fired for the group.
+    AlertFired,
 }
 
 impl ActivityKind {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Comment => "comment",
             Self::StatusChanged => "status_changed",
@@ -54,6 +60,9 @@ impl ActivityKind {
             Self::Split => "split",
             Self::IssueLinked => "issue_linked",
             Self::IssueUnlinked => "issue_unlinked",
+            Self::ResolvedByCommit => "resolved_by_commit",
+            Self::AutoResolved => "auto_resolved",
+            Self::AlertFired => "alert_fired",
         }
     }
 
@@ -68,6 +77,9 @@ impl ActivityKind {
             "split" => Self::Split,
             "issue_linked" => Self::IssueLinked,
             "issue_unlinked" => Self::IssueUnlinked,
+            "resolved_by_commit" => Self::ResolvedByCommit,
+            "auto_resolved" => Self::AutoResolved,
+            "alert_fired" => Self::AlertFired,
             _ => return None,
         })
     }
@@ -87,6 +99,7 @@ pub struct ActivityDetails {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bulk: bool,
     /// `regressed`: the release of the event that reopened the group.
+    /// `status_changed`: the release the group was resolved in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release: Option<String>,
     /// `assigned`: the new assignee; `None` when unassigned.
@@ -111,6 +124,27 @@ pub struct ActivityDetails {
     /// `assigned`: the ownership rule pattern that assigned a new group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ownership_rule: Option<String>,
+    /// `resolved_by_commit`: the SHA of the commit whose message resolved
+    /// the group; also the release it was resolved in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// `resolved_by_commit`: the short ID the message named (`SLUG-12`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_id: Option<String>,
+    /// `auto_resolved`: the window, in hours without an event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inactive_hours: Option<i32>,
+    /// `alert_fired`: the rule that fired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<i32>,
+    /// `alert_fired`: the rule's name when it fired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_name: Option<String>,
+    /// `merged`, `unmerged`, `split`: the short ID (`SLUG-12`) of each of
+    /// `group_ids` that still exists, keyed by group ID. Read when listed,
+    /// never stored.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub group_short_ids: std::collections::BTreeMap<i32, String>,
 }
 
 /// One entry of a group's activity log.
@@ -341,10 +375,58 @@ impl GroupWorkflowService {
                 ],
             ))
             .await?;
+        let mut entries: Vec<ActivityEntry> =
+            rows.iter().map(entry_from_row).collect::<Result<_, _>>()?;
+        self.attach_group_short_ids(project_id, &mut entries)
+            .await?;
         Ok(ActivityPage {
-            entries: rows.iter().map(entry_from_row).collect::<Result<_, _>>()?,
+            entries,
             total: total.max(0) as u64,
         })
+    }
+
+    /// Fill `group_short_ids` on the entries that name other groups, in one
+    /// query for the page.
+    async fn attach_group_short_ids(
+        &self,
+        project_id: i32,
+        entries: &mut [ActivityEntry],
+    ) -> Result<(), ErrorTrackingError> {
+        let mut ids: Vec<i32> = entries
+            .iter()
+            .flat_map(|entry| entry.details.group_ids.iter().copied())
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        let rows = self
+            .db
+            .query_all(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT g.id, g.short_id_number, p.slug FROM error_groups g \
+                 JOIN projects p ON p.id = g.project_id \
+                 WHERE g.project_id = $1 AND g.id = ANY($2) AND g.short_id_number IS NOT NULL",
+                [project_id.into(), ids.into()],
+            ))
+            .await?;
+        let mut short_ids = std::collections::HashMap::with_capacity(rows.len());
+        for row in rows {
+            let id: i32 = row.try_get("", "id")?;
+            let number: i32 = row.try_get("", "short_id_number")?;
+            let slug: String = row.try_get("", "slug")?;
+            short_ids.insert(id, super::short_id::format_short_id(&slug, number));
+        }
+        for entry in entries {
+            entry.details.group_short_ids = entry
+                .details
+                .group_ids
+                .iter()
+                .filter_map(|id| short_ids.get(id).map(|short_id| (*id, short_id.clone())))
+                .collect();
+        }
+        Ok(())
     }
 
     async fn comment_author(
@@ -431,6 +513,7 @@ mod tests {
             ActivityKind::Merged,
             ActivityKind::Unmerged,
             ActivityKind::Split,
+            ActivityKind::AlertFired,
         ] {
             assert_eq!(ActivityKind::parse(kind.as_str()), Some(kind));
         }

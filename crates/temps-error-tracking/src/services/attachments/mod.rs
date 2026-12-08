@@ -67,6 +67,20 @@ pub const MAX_SWEEP_BATCHES: usize = 20;
 pub const STALE_RESERVATION: Duration = Duration::from_secs(3600);
 /// Deadline for one blob storage call.
 const STORE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the uploader keeps an envelope's attachments while their event
+/// is still in the error spool. Ingest acknowledges an event before the
+/// digester writes it, so the owner usually appears within a second.
+pub const OWNER_WAIT: Duration = Duration::from_secs(60);
+/// How long attachments may wait while the error spool still holds events
+/// acknowledged before they arrived, one of which may be their owner: a
+/// digester behind by more than [`OWNER_WAIT`], or a database that is down,
+/// delays the owner without making it missing.
+pub const OWNER_WAIT_WHILE_SPOOLED: Duration = Duration::from_secs(15 * 60);
+/// How often attachments waiting for their owner look for it again.
+pub const OWNER_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+/// Envelopes whose attachments may wait for their owner at once. Their
+/// bytes stay counted against the queue's byte budget while they wait.
+pub const OWNER_WAIT_BATCHES: usize = 128;
 /// Deadline for the availability probe of the usage endpoint.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -74,6 +88,15 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 pub const BLOB_PREFIX: &str = ".temps/error-attachments/";
 /// Where blob storage is enabled in the console.
 pub const SETUP_PATH: &str = "/storage";
+
+/// Whether attachments whose owner is not stored yet wait for it: for
+/// [`OWNER_WAIT`], and past it while the error spool still holds events
+/// acknowledged before they arrived, up to [`OWNER_WAIT_WHILE_SPOOLED`],
+/// with at most [`OWNER_WAIT_BATCHES`] envelopes waiting at once.
+fn keep_waiting_for_owner(age: Duration, still_spooled: bool, waiting: usize) -> bool {
+    waiting < OWNER_WAIT_BATCHES
+        && (age < OWNER_WAIT || (still_spooled && age < OWNER_WAIT_WHILE_SPOOLED))
+}
 
 /// The object key of attachment `id`. Each object sits in its own
 /// directory so a prefix delete cannot reach another attachment.
@@ -151,6 +174,14 @@ pub struct AttachmentUsage {
 }
 
 /// What one uploader pass over a batch did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreAttempt {
+    Done(StoreOutcome),
+    /// The event or feedback the batch belongs to is not stored yet.
+    OwnerPending,
+}
+
+/// What one batch's store did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StoreOutcome {
     pub stored: u64,
@@ -213,6 +244,9 @@ pub struct AttachmentService {
     receiver: Mutex<Option<AttachmentReceiver>>,
     stats: Arc<AttachmentStats>,
     store: OnceLock<Arc<dyn PayloadBlobStore>>,
+    /// The error spool, to tell an owner still being digested from one
+    /// that does not exist.
+    spool: OnceLock<crate::services::ingest_spool::ErrorSpool>,
     /// Dropped with the service, which tells the sweeper to stop. The
     /// uploader stops when the queue's sender, also held here, is dropped.
     stop: tokio::sync::watch::Sender<()>,
@@ -273,6 +307,7 @@ impl AttachmentService {
             receiver: Mutex::new(Some(receiver)),
             stats,
             store: OnceLock::new(),
+            spool: OnceLock::new(),
             stop: tokio::sync::watch::channel(()).0,
             deleted_project_cursor: std::sync::atomic::AtomicI32::new(0),
             sweep_cursors: SweepCursors::default(),
@@ -283,6 +318,11 @@ impl AttachmentService {
     /// the usage endpoint says blob storage is missing.
     pub fn set_store(&self, store: Arc<dyn PayloadBlobStore>) {
         let _ = self.store.set(store);
+    }
+
+    /// Wait for owners the error spool has not digested yet.
+    pub fn set_spool(&self, spool: crate::services::ingest_spool::ErrorSpool) {
+        let _ = self.spool.set(spool);
     }
 
     fn store(&self) -> Option<&Arc<dyn PayloadBlobStore>> {
@@ -302,21 +342,66 @@ impl AttachmentService {
         let service = Arc::downgrade(self);
         let uploader_store = store.clone();
         let uploader_task = tokio::spawn(async move {
-            while let Some(queued) = receiver.next().await {
+            // Attachments whose event the spool digester has not written yet.
+            // Each with when it arrived and the spool's mark then.
+            let mut waiting: std::collections::VecDeque<(
+                std::time::Instant,
+                Option<u64>,
+                queue::QueuedBatch,
+            )> = std::collections::VecDeque::new();
+            let mut last_retry = std::time::Instant::now();
+            loop {
+                let arrived = if waiting.is_empty() {
+                    match receiver.next().await {
+                        Some(queued) => Some(queued),
+                        None => break,
+                    }
+                } else {
+                    tokio::select! {
+                        queued = receiver.next() => match queued {
+                            Some(queued) => Some(queued),
+                            None => break,
+                        },
+                        _ = tokio::time::sleep(OWNER_RETRY_INTERVAL) => None,
+                    }
+                };
                 let Some(uploader) = service.upgrade() else {
                     break;
                 };
-                let project_id = queued.batch.project_id;
-                if let Err(error) = uploader
-                    .store_batch(uploader_store.as_ref(), &queued.batch)
-                    .await
-                {
-                    // `store_batch` already counted the files it could not handle.
-                    tracing::warn!(
-                        project_id,
-                        "could not store the attachments of event {} in project {project_id}: {error}",
-                        queued.batch.sdk_event_id
-                    );
+                let mut work = Vec::new();
+                if !waiting.is_empty() && last_retry.elapsed() >= OWNER_RETRY_INTERVAL {
+                    work.extend(waiting.drain(..));
+                    last_retry = std::time::Instant::now();
+                }
+                if let Some(queued) = arrived {
+                    let mark = uploader.spool.get().map(|spool| spool.appended_mark());
+                    work.push((std::time::Instant::now(), mark, queued));
+                }
+                for (since, mark, queued) in work {
+                    let project_id = queued.batch.project_id;
+                    let still_spooled = mark.is_some_and(|mark| {
+                        uploader
+                            .spool
+                            .get()
+                            .is_some_and(|spool| !spool.digested(mark))
+                    });
+                    let defer =
+                        keep_waiting_for_owner(since.elapsed(), still_spooled, waiting.len());
+                    match uploader
+                        .try_store_batch(uploader_store.as_ref(), &queued.batch, defer)
+                        .await
+                    {
+                        Ok(StoreAttempt::OwnerPending) => waiting.push_back((since, mark, queued)),
+                        Ok(StoreAttempt::Done(_)) => {}
+                        Err(error) => {
+                            // `try_store_batch` already counted the files it could not handle.
+                            tracing::warn!(
+                                project_id,
+                                "could not store the attachments of event {} in project {project_id}: {error}",
+                                queued.batch.sdk_event_id
+                            );
+                        }
+                    }
                 }
             }
         });
@@ -475,16 +560,48 @@ impl AttachmentService {
         store: &dyn PayloadBlobStore,
         batch: &AttachmentBatch,
     ) -> Result<StoreOutcome, ErrorTrackingError> {
+        match self.try_store_batch(store, batch, false).await? {
+            StoreAttempt::Done(outcome) => Ok(outcome),
+            // Unreachable with `defer_missing_owner = false`; nothing stored.
+            StoreAttempt::OwnerPending => Ok(StoreOutcome::default()),
+        }
+    }
+
+    /// [`Self::store_batch`], except that with `defer_missing_owner` a batch
+    /// whose event or feedback is not stored yet, or whose owner cannot be
+    /// looked up because the database is unavailable, is handed back
+    /// untouched and uncounted, for the uploader to try again: the error
+    /// spool writes an event after ingest has acknowledged it.
+    pub async fn try_store_batch(
+        &self,
+        store: &dyn PayloadBlobStore,
+        batch: &AttachmentBatch,
+        defer_missing_owner: bool,
+    ) -> Result<StoreAttempt, ErrorTrackingError> {
         let mut outcome = StoreOutcome::default();
         let project_id = batch.project_id;
         let owner = match self.resolve_owner(batch).await {
             Ok(owner) => owner,
+            // A database that is down delays the owner without making it
+            // missing: the batch waits, within the same limits, as for an
+            // owner the spool has not written yet.
+            Err(ErrorTrackingError::Database(error)) if defer_missing_owner => {
+                tracing::warn!(
+                    project_id,
+                    "could not look up the owner of the attachments of event {} in project {project_id}; they wait and are tried again: {error}",
+                    batch.sdk_event_id
+                );
+                return Ok(StoreAttempt::OwnerPending);
+            }
             Err(error) => {
                 outcome.failed = batch.attachments.len() as u64;
                 self.record(outcome);
                 return Err(error);
             }
         };
+        if owner.is_none() && defer_missing_owner {
+            return Ok(StoreAttempt::OwnerPending);
+        }
         let Some((owner, group_id, event_time)) = owner else {
             outcome.without_owner = batch.attachments.len() as u64;
             self.record(outcome);
@@ -493,7 +610,7 @@ impl AttachmentService {
                 "no event or feedback {} stored in project {project_id} under this DSN's scope; its attachments are dropped",
                 batch.sdk_event_id
             );
-            return Ok(outcome);
+            return Ok(StoreAttempt::Done(outcome));
         };
         let mut handled = 0usize;
         let result = async {
@@ -517,7 +634,7 @@ impl AttachmentService {
             outcome.failed += (batch.attachments.len() - handled) as u64;
         }
         self.record(outcome);
-        result.map(|()| outcome)
+        result.map(|()| StoreAttempt::Done(outcome))
     }
 
     /// Reserve, write and mark one file, adding what happened to `outcome`.
@@ -1329,12 +1446,22 @@ impl AttachmentService {
         let probe = format!("{BLOB_PREFIX}probe/none");
         match tokio::time::timeout(PROBE_TIMEOUT, store.get(project_id, &probe, 1)).await {
             Ok(Ok(_)) | Ok(Err(PayloadBlobError::NotFound { .. })) => (true, None),
-            Ok(Err(error)) => (
-                false,
-                Some(format!(
-                    "Blob storage is not answering, so attachments sent by SDKs are dropped: {error}"
-                )),
-            ),
+            Ok(Err(error)) => {
+                // The store's own error names internal services; the log
+                // keeps it, the page says what to do.
+                tracing::warn!(
+                    project_id,
+                    "Blob storage probe for error attachments failed: {}",
+                    error
+                );
+                (
+                    false,
+                    Some(
+                        "Blob storage is not set up or not running, so attachments sent by SDKs are dropped. Enable Blob storage to keep them."
+                            .into(),
+                    ),
+                )
+            }
             Err(_) => (
                 false,
                 Some(format!(

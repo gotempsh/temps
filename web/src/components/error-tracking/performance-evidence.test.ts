@@ -35,6 +35,18 @@ describe('performanceEvidence', () => {
     expect(DETECTOR_ADVICE[evidence!.detector]).toContain('one query')
   })
 
+  it('names no service when the trace named none', () => {
+    const evidence = (service: string) =>
+      performanceEvidence({
+        trace: {
+          extra: { performance: { trace_id: 'a', service } },
+        },
+      })?.service
+    expect(evidence('sentry')).toBe('')
+    expect(evidence('unknown_service:node')).toBe('')
+    expect(evidence('shop-api')).toBe('shop-api')
+  })
+
   it('is null for an ordinary error event', () => {
     expect(performanceEvidence({ trace: { extra: { tags: {} } } })).toBeNull()
     expect(performanceEvidence(null)).toBeNull()

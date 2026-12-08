@@ -12,7 +12,7 @@ use super::*;
 use async_trait::async_trait;
 use temps_core::source_control::{IssueState, RepositoryIssue};
 
-fn github() -> ProjectRepository {
+pub(crate) fn github() -> ProjectRepository {
     ProjectRepository {
         provider: "github".into(),
         repository: "acme/shop".into(),
@@ -88,6 +88,7 @@ fn an_issue_body_has_the_error_its_frames_and_a_link_but_nothing_else() {
         }],
         source_root: None,
         console_url: Some("https://temps.example.test/projects/shop/errors/42".into()),
+        short_id: None,
     };
     let body = issue_body(&source);
     assert!(
@@ -102,6 +103,19 @@ fn an_issue_body_has_the_error_its_frames_and_a_link_but_nothing_else() {
         ),
         "{body}"
     );
+    assert!(!body.contains("Fixes"), "no short ID, no hint: {body}");
+
+    // With a short ID the link names it, and the body says how a commit
+    // resolves the group.
+    let body = issue_body(&IssueSource {
+        short_id: Some("SHOP-12".into()),
+        ..source
+    });
+    assert!(
+        body.contains("[SHOP-12 in Temps](https://temps.example.test/projects/shop/errors/42)"),
+        "{body}"
+    );
+    assert!(body.contains("`Fixes SHOP-12`"), "{body}");
 }
 
 #[test]
@@ -127,6 +141,7 @@ fn an_issue_body_lists_frames_by_repository_path_and_leaves_out_the_rest() {
         ],
         source_root: Some("apps/web".into()),
         console_url: None,
+        short_id: None,
     };
     let body = issue_body(&source);
     assert!(body.contains("`apps/web/src/cart.ts:41`"), "{body}");
@@ -151,11 +166,28 @@ fn an_issue_body_lists_frames_by_repository_path_and_leaves_out_the_rest() {
 pub(crate) struct FakeRepository {
     pub repository: Mutex<Option<ProjectRepository>>,
     pub opened: Mutex<Vec<(String, String)>>,
+    /// The labels each issue was opened with.
+    pub labels: Mutex<Vec<Vec<String>>>,
+    /// `create_issue` fails with a provider error this many more times.
+    pub provider_failures: std::sync::atomic::AtomicUsize,
     pub states: Mutex<HashMap<i64, IssueState>>,
     pub commit_calls: Mutex<Vec<(String, Option<String>)>>,
     pub refuse: AtomicBool,
     /// When set, `create_issue` says it was called and waits for this.
     pub hold: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// `create_issue` opens the issue, then answers as if the answer was
+    /// lost (a timeout after the provider applied it).
+    pub lose_create_answer: AtomicBool,
+    /// `find_issue_with_marker` finds nothing, as when the provider has not
+    /// finished applying a create it timed out on.
+    pub hide_from_search: AtomicBool,
+    /// `create_issue` answers as if the answer was lost but opens nothing
+    /// (a timeout on a request the provider never applied).
+    pub fail_create_ambiguously: AtomicBool,
+    /// `find_issue_with_marker` fails, as when the provider is down.
+    pub fail_search: AtomicBool,
+    /// Calls to `create_issue` that reached the provider.
+    pub create_calls: std::sync::atomic::AtomicUsize,
     pub entered: tokio::sync::Notify,
 }
 
@@ -181,12 +213,29 @@ impl ProjectSourceControl for FakeRepository {
         project_id: i32,
         title: &str,
         body: &str,
+        labels: &[String],
     ) -> Result<RepositoryIssue, SourceControlError> {
         let hold = self.hold.lock().expect("lock").clone();
         if let Some(hold) = hold {
             self.entered.notify_one();
             hold.notified().await;
         }
+        if self
+            .provider_failures
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Err(SourceControlError::Provider {
+                project_id,
+                provider: "github".into(),
+                repository: "acme/shop".into(),
+                operation: "create an issue",
+                reason: "502 Bad Gateway".into(),
+            });
+        }
+        self.create_calls.fetch_add(1, Ordering::SeqCst);
         if self.refuse.load(Ordering::SeqCst) {
             return Err(SourceControlError::Forbidden {
                 project_id,
@@ -196,15 +245,68 @@ impl ProjectSourceControl for FakeRepository {
                 status: 403,
             });
         }
+        if self.fail_create_ambiguously.load(Ordering::SeqCst) {
+            return Err(SourceControlError::Ambiguous {
+                project_id,
+                provider: "github".into(),
+                repository: "acme/shop".into(),
+                operation: "create an issue",
+                reason: "operation timed out".into(),
+            });
+        }
+        self.labels.lock().expect("lock").push(labels.to_vec());
         let mut opened = self.opened.lock().expect("lock");
         opened.push((title.to_string(), body.to_string()));
         let number = opened.len() as i64;
+        if self.lose_create_answer.load(Ordering::SeqCst) {
+            return Err(SourceControlError::Ambiguous {
+                project_id,
+                provider: "github".into(),
+                repository: "acme/shop".into(),
+                operation: "create an issue",
+                reason: "operation timed out".into(),
+            });
+        }
         Ok(RepositoryIssue {
             number,
             url: format!("https://github.com/acme/shop/issues/{number}"),
             title: title.to_string(),
             state: IssueState::Open,
         })
+    }
+
+    async fn find_issue_with_marker(
+        &self,
+        _project_id: i32,
+        marker: &str,
+    ) -> Result<Option<RepositoryIssue>, SourceControlError> {
+        if self.fail_search.load(Ordering::SeqCst) {
+            return Err(SourceControlError::Provider {
+                project_id: _project_id,
+                provider: "github".into(),
+                repository: "acme/shop".into(),
+                operation: "search issues",
+                reason: "503 Service Unavailable".into(),
+            });
+        }
+        if self.hide_from_search.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let opened = self.opened.lock().expect("lock");
+        Ok(opened
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, (_, body))| body.contains(marker))
+            .map(|(index, (title, _))| {
+                let number = index as i64 + 1;
+                RepositoryIssue {
+                    number,
+                    url: format!("https://github.com/acme/shop/issues/{number}"),
+                    title: title.clone(),
+                    state: IssueState::Open,
+                }
+            }))
     }
 
     async fn issue(
@@ -475,6 +577,846 @@ mod database {
             2,
             "{activity:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn issues_follow_the_project_template() {
+        let test_db = test_db!("issue template");
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let group = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        let service = service(&db);
+        let fake = FakeRepository::on(github());
+        service.set_source_control(fake.clone());
+
+        assert_eq!(
+            service.issue_template(project).await.expect("template"),
+            template::IssueTemplate::default()
+        );
+        let saved = service
+            .set_issue_template(
+                project,
+                template::IssueTemplate {
+                    title_prefix: Some(" [prod] ".into()),
+                    labels: vec!["bug".into(), "from-temps".into()],
+                    body_footer: Some("Triage in the weekly review.".into()),
+                },
+            )
+            .await
+            .expect("save");
+        assert_eq!(saved.title_prefix.as_deref(), Some("[prod]"));
+        assert_eq!(service.issue_template(project).await.expect("read"), saved);
+        let missing = service
+            .set_issue_template(project + 1000, template::IssueTemplate::default())
+            .await
+            .expect_err("no such project");
+        assert!(
+            matches!(missing, ErrorTrackingError::ProjectNotFound { project_id } if project_id == project + 1000)
+        );
+
+        service
+            .create_issue(project, group, Some("Cart total fails"), None, None)
+            .await
+            .expect("opened");
+        let opened = fake.opened.lock().expect("lock").clone();
+        assert_eq!(opened[0].0, "[prod] Cart total fails");
+        // The footer ends the visible body; only the hidden marker follows.
+        assert!(
+            opened[0].1.ends_with(&format!(
+                "---\n\nTriage in the weekly review.\n\n{}\n",
+                issue_marker(project, group)
+            )),
+            "{}",
+            opened[0].1
+        );
+        assert_eq!(
+            fake.labels.lock().expect("lock")[0],
+            ["bug".to_string(), "from-temps".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lost_answer_after_the_issue_was_opened_links_that_issue() {
+        let test_db = test_db!("ambiguous issue");
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let group = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        let service = Arc::new(service(&db));
+        let fake = FakeRepository::on(github());
+        fake.lose_create_answer.store(true, Ordering::SeqCst);
+        service.set_source_control(fake.clone());
+
+        let (automation, rx) = automation::IssueAutomation::new(8);
+        let mut worker = automation::IssueAutomationWorker::new(
+            rx,
+            service.clone(),
+            db.clone(),
+            automation.stats(),
+        )
+        .with_retry(
+            temps_core::retry::RetryConfig::new(3)
+                .with_base_delay(std::time::Duration::from_millis(1)),
+        );
+        assert!(automation.offer(automation::AutoIssueJob {
+            project_id: project,
+            group_id: group,
+        }));
+        worker.drain().await;
+
+        // One POST, and the issue it opened is linked.
+        assert_eq!(fake.create_calls.load(Ordering::SeqCst), 1);
+        let opened = fake.opened.lock().expect("lock").clone();
+        assert_eq!(opened.len(), 1);
+        assert!(
+            opened[0].1.contains(&issue_marker(project, group)),
+            "the body carries the marker: {}",
+            opened[0].1
+        );
+        let links = service.list_links(project, group).await.expect("links");
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].url, "https://github.com/acme/shop/issues/1");
+        assert_eq!(automation.stats().opened.load(Ordering::SeqCst), 1);
+        let claims = db
+            .query_one(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT count(*) AS n FROM error_group_issue_claims",
+            ))
+            .await
+            .expect("count")
+            .expect("row")
+            .try_get::<i64>("", "n")
+            .expect("n");
+        assert_eq!(claims, 0, "the claim is released with the link");
+    }
+
+    #[tokio::test]
+    async fn a_restart_while_opening_an_issue_does_not_open_a_second_one() {
+        let test_db = test_db!("issue claim after restart");
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let group = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        // The state a crash leaves: the claim is written and the provider
+        // opened the issue, but the process died before linking it.
+        db.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO error_group_issue_claims (project_id, error_group_id) VALUES ($1, $2)",
+            [project.into(), group.into()],
+        ))
+        .await
+        .expect("claim");
+        let fake = FakeRepository::on(github());
+        fake.opened.lock().expect("lock").push((
+            "TypeError".into(),
+            body_with_marker("details", &issue_marker(project, group)),
+        ));
+
+        // A fresh server (no in-memory state) is asked again.
+        let service = service(&db);
+        service.set_source_control(fake.clone());
+        assert!(
+            service
+                .issue_opening(project, group)
+                .await
+                .expect("opening"),
+            "the claim says an issue is being opened"
+        );
+        let outcome = service
+            .auto_open_issue(project, group, None)
+            .await
+            .expect("linked");
+        assert!(
+            matches!(outcome, automation::AutoIssueOutcome::Opened(ref link) if link.number == Some(1)),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            fake.create_calls.load(Ordering::SeqCst),
+            0,
+            "nothing posted"
+        );
+        assert_eq!(fake.opened.lock().expect("lock").len(), 1);
+        assert!(
+            !service
+                .issue_opening(project, group)
+                .await
+                .expect("opening"),
+            "linked, it is no longer being opened"
+        );
+    }
+
+    #[test]
+    fn a_group_marker_is_not_part_of_another_groups() {
+        let body = body_with_marker("details", &issue_marker(4, 123));
+        assert!(body.contains(&issue_marker(4, 123)));
+        assert!(!body.contains(&issue_marker(4, 12)));
+        assert!(!body.contains(&issue_marker(4, 23)));
+        assert!(!body.contains(&issue_marker(41, 23)));
+    }
+
+    #[tokio::test]
+    async fn recovery_does_not_link_the_issue_of_a_group_with_a_longer_id() {
+        let test_db = test_db!("issue claim recovery by marker");
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let group = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        // An earlier attempt for this group stopped before opening its
+        // issue; the repository has the issue of a group whose id starts
+        // with this one's.
+        db.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO error_group_issue_claims (project_id, error_group_id, claimed_at) \
+             VALUES ($1, $2, now() - interval '1 hour')",
+            [project.into(), group.into()],
+        ))
+        .await
+        .expect("claim");
+        let longer: i32 = format!("{group}3").parse().expect("an id");
+        let fake = FakeRepository::on(github());
+        fake.opened.lock().expect("lock").push((
+            "RangeError".into(),
+            body_with_marker("details", &issue_marker(project, longer)),
+        ));
+        let service = service(&db);
+        service.set_source_control(fake.clone());
+        let outcome = service
+            .auto_open_issue(project, group, None)
+            .await
+            .expect("opened");
+        assert!(
+            matches!(outcome, automation::AutoIssueOutcome::Opened(ref link) if link.number == Some(2)),
+            "the group gets its own issue, not the other group's: {outcome:?}"
+        );
+        assert_eq!(fake.create_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Two servers that find the same claim stale: one takes it over and
+    /// opens the issue, the other leaves it to that one.
+    #[tokio::test]
+    async fn one_of_two_servers_takes_over_a_stale_claim() {
+        let test_db = test_db!("stale issue claim takeover");
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let group = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        db.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO error_group_issue_claims (project_id, error_group_id, claimed_at) \
+             VALUES ($1, $2, now() - interval '1 hour')",
+            [project.into(), group.into()],
+        ))
+        .await
+        .expect("claim");
+        let (first, second) = (service(&db), service(&db));
+        let (a, b) = tokio::join!(
+            first.take_over_claim(project, group),
+            second.take_over_claim(project, group)
+        );
+        let won = [a.expect("take over"), b.expect("take over")];
+        assert_eq!(won.iter().filter(|won| **won).count(), 1, "{won:?}");
+        // Fresh now: nobody else takes it.
+        assert!(!first
+            .take_over_claim(project, group)
+            .await
+            .expect("take over"));
+        // A released claim is taken.
+        first.release_claim(project, group).await;
+        assert!(second
+            .take_over_claim(project, group)
+            .await
+            .expect("take over"));
+    }
+
+    #[tokio::test]
+    async fn a_fresh_claim_without_an_issue_is_left_to_its_holder() {
+        let test_db = test_db!("fresh issue claim");
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let group = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        db.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO error_group_issue_claims (project_id, error_group_id) VALUES ($1, $2)",
+            [project.into(), group.into()],
+        ))
+        .await
+        .expect("claim");
+        let fake = FakeRepository::on(github());
+        let service = service(&db);
+        service.set_source_control(fake.clone());
+        // Another server may be opening it right now: skipped, not posted.
+        let outcome = service
+            .auto_open_issue(project, group, None)
+            .await
+            .expect("skipped");
+        assert_eq!(outcome, automation::AutoIssueOutcome::Skipped);
+        assert_eq!(fake.create_calls.load(Ordering::SeqCst), 0);
+
+        // Once stale, the claim is taken over and the issue opened.
+        db.execute(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "UPDATE error_group_issue_claims SET claimed_at = now() - interval '1 hour'",
+        ))
+        .await
+        .expect("age");
+        let outcome = service
+            .auto_open_issue(project, group, None)
+            .await
+            .expect("opened");
+        assert!(matches!(outcome, automation::AutoIssueOutcome::Opened(_)));
+        assert_eq!(fake.create_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// The provider timed out on a create it went on to apply, and the
+    /// immediate search ran before the issue was listed: the claim stays,
+    /// so the retry finds and links that issue instead of opening another.
+    #[tokio::test]
+    async fn a_create_that_times_out_before_its_issue_is_listed_is_not_repeated() {
+        let test_db = test_db!("ambiguous create, issue listed later");
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let group = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        let service = service(&db);
+        let fake = FakeRepository::on(github());
+        fake.lose_create_answer.store(true, Ordering::SeqCst);
+        fake.hide_from_search.store(true, Ordering::SeqCst);
+        service.set_source_control(fake.clone());
+
+        let first = service.create_issue(project, group, None, None, None).await;
+        assert!(
+            matches!(
+                first,
+                Err(ErrorTrackingError::SourceControl {
+                    source: SourceControlError::Ambiguous { .. },
+                    ..
+                })
+            ),
+            "{first:?}"
+        );
+
+        // The provider has finished; the user asks again.
+        fake.lose_create_answer.store(false, Ordering::SeqCst);
+        fake.hide_from_search.store(false, Ordering::SeqCst);
+        let link = service
+            .create_issue(project, group, None, None, None)
+            .await
+            .expect("linked");
+        assert_eq!(link.number, Some(1));
+        assert_eq!(fake.create_calls.load(Ordering::SeqCst), 1, "one POST");
+        assert_eq!(fake.opened.lock().expect("lock").len(), 1);
+    }
+
+    /// Another server linked its issue and released its claim between this
+    /// one's link check and its claim: the link is seen with the claim
+    /// held, and no second issue is opened.
+    #[tokio::test]
+    async fn a_link_stored_while_the_claim_is_taken_opens_no_second_issue() {
+        let test_db = test_db!("issue linked before the claim");
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let group = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        // Taking the claim is the moment the other server's link lands.
+        db.execute_unprepared(
+            "CREATE FUNCTION other_server_links() RETURNS trigger AS $$ BEGIN \
+               INSERT INTO error_group_issue_links \
+                 (project_id, error_group_id, provider, repository, number, url, title, state) \
+               VALUES (NEW.project_id, NEW.error_group_id, 'github', 'acme/shop', 7, \
+                       'https://github.com/acme/shop/issues/7', 'TypeError', 'open'); \
+               RETURN NEW; END $$ LANGUAGE plpgsql; \
+             CREATE TRIGGER other_server_links AFTER INSERT ON error_group_issue_claims \
+               FOR EACH ROW EXECUTE FUNCTION other_server_links();",
+        )
+        .await
+        .expect("trigger");
+        let service = service(&db);
+        let fake = FakeRepository::on(github());
+        service.set_source_control(fake.clone());
+
+        let outcome = service.create_issue(project, group, None, None, None).await;
+        assert!(
+            matches!(
+                outcome,
+                Err(ErrorTrackingError::IssueAlreadyLinked { ref url, .. })
+                    if url == "https://github.com/acme/shop/issues/7"
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            fake.create_calls.load(Ordering::SeqCst),
+            0,
+            "nothing posted"
+        );
+        let claims = db
+            .query_one(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT count(*) AS n FROM error_group_issue_claims",
+            ))
+            .await
+            .expect("count")
+            .expect("row")
+            .try_get::<i64>("", "n")
+            .expect("n");
+        assert_eq!(claims, 0, "the claim is released");
+    }
+
+    /// The claims left on opening issues, as `(project, group)`.
+    async fn issue_claims(db: &DatabaseConnection) -> Vec<(i32, i32)> {
+        db.query_all(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT project_id, error_group_id FROM error_group_issue_claims ORDER BY 1, 2",
+        ))
+        .await
+        .expect("claims")
+        .iter()
+        .map(|row| {
+            (
+                row.try_get("", "project_id").expect("project"),
+                row.try_get("", "error_group_id").expect("group"),
+            )
+        })
+        .collect()
+    }
+
+    /// Make every claim older than the stale window.
+    async fn age_claims(db: &DatabaseConnection) {
+        db.execute_unprepared(
+            "UPDATE error_group_issue_claims SET claimed_at = now() - interval '11 minutes'",
+        )
+        .await
+        .expect("age claims");
+    }
+
+    /// A rule's worker, retrying fast.
+    fn automation_worker(
+        service: &Arc<SourceControlService>,
+        db: &Arc<DatabaseConnection>,
+    ) -> (
+        automation::IssueAutomation,
+        automation::IssueAutomationWorker,
+    ) {
+        let (automation, rx) = automation::IssueAutomation::new(8);
+        let worker = automation::IssueAutomationWorker::new(
+            rx,
+            service.clone(),
+            db.clone(),
+            automation.stats(),
+        )
+        .with_retry(
+            temps_core::retry::RetryConfig::new(3)
+                .with_base_delay(std::time::Duration::from_millis(1)),
+        );
+        (automation, worker)
+    }
+
+    /// A rule's create timed out after the provider applied it, and the
+    /// provider had not listed the issue yet: the job ends with the claim
+    /// kept. The recovery pass leaves the fresh claim alone, and once it is
+    /// stale links the issue the lost attempt opened, without a second
+    /// create.
+    #[tokio::test]
+    async fn the_recovery_pass_links_an_issue_whose_create_answer_was_lost() {
+        let test_db = test_db!("recover a lost create answer");
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let group = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        let service = Arc::new(service(&db));
+        let fake = FakeRepository::on(github());
+        fake.lose_create_answer.store(true, Ordering::SeqCst);
+        fake.hide_from_search.store(true, Ordering::SeqCst);
+        service.set_source_control(fake.clone());
+        let (automation, mut worker) = automation_worker(&service, &db);
+
+        assert!(automation.offer(automation::AutoIssueJob {
+            project_id: project,
+            group_id: group,
+        }));
+        worker.drain().await;
+        assert_eq!(fake.create_calls.load(Ordering::SeqCst), 1, "not retried");
+        assert!(service
+            .list_links(project, group)
+            .await
+            .expect("links")
+            .is_empty());
+        assert_eq!(issue_claims(db.as_ref()).await, vec![(project, group)]);
+
+        // The provider lists the issue now, but the claim is still fresh.
+        fake.lose_create_answer.store(false, Ordering::SeqCst);
+        fake.hide_from_search.store(false, Ordering::SeqCst);
+        worker.recover_claims().await;
+        assert!(service
+            .list_links(project, group)
+            .await
+            .expect("links")
+            .is_empty());
+        assert_eq!(issue_claims(db.as_ref()).await, vec![(project, group)]);
+
+        age_claims(db.as_ref()).await;
+        worker.recover_claims().await;
+        let links = service.list_links(project, group).await.expect("links");
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].url, "https://github.com/acme/shop/issues/1");
+        assert_eq!(
+            fake.create_calls.load(Ordering::SeqCst),
+            1,
+            "no second create"
+        );
+        assert_eq!(fake.opened.lock().expect("lock").len(), 1);
+        assert!(issue_claims(db.as_ref()).await.is_empty());
+
+        // A later pass has nothing left to do.
+        worker.recover_claims().await;
+        assert_eq!(fake.create_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            service
+                .list_links(project, group)
+                .await
+                .expect("links")
+                .len(),
+            1
+        );
+    }
+
+    /// A rule's create timed out and the provider never applied it: no
+    /// issue exists. Once the claim is stale the recovery pass opens the
+    /// issue, once, and a later pass opens nothing more.
+    #[tokio::test]
+    async fn the_recovery_pass_opens_an_issue_whose_create_really_failed() {
+        let test_db = test_db!("recover a failed create");
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let group = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        let service = Arc::new(service(&db));
+        let fake = FakeRepository::on(github());
+        fake.fail_create_ambiguously.store(true, Ordering::SeqCst);
+        service.set_source_control(fake.clone());
+        let (automation, mut worker) = automation_worker(&service, &db);
+
+        assert!(automation.offer(automation::AutoIssueJob {
+            project_id: project,
+            group_id: group,
+        }));
+        worker.drain().await;
+        assert!(fake.opened.lock().expect("lock").is_empty());
+        assert_eq!(issue_claims(db.as_ref()).await, vec![(project, group)]);
+
+        fake.fail_create_ambiguously.store(false, Ordering::SeqCst);
+        worker.recover_claims().await;
+        assert_eq!(
+            fake.create_calls.load(Ordering::SeqCst),
+            1,
+            "fresh claim: no create"
+        );
+
+        age_claims(db.as_ref()).await;
+        worker.recover_claims().await;
+        worker.recover_claims().await;
+        assert_eq!(fake.create_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(fake.opened.lock().expect("lock").len(), 1, "one issue");
+        let links = service.list_links(project, group).await.expect("links");
+        assert_eq!(links.len(), 1);
+        assert!(issue_claims(db.as_ref()).await.is_empty());
+    }
+
+    /// A group already linked to a closed issue, and a person opens another
+    /// whose answer is lost before the provider lists it. The recovery pass
+    /// must not drop that claim because some link exists: it looks for the
+    /// issue the attempt opened and links it, so the person's retry finds
+    /// it instead of opening a second one.
+    #[tokio::test]
+    async fn the_recovery_pass_links_a_second_issue_opened_on_a_linked_group() {
+        let test_db = test_db!("recover a claim on a linked group");
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let group = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        db.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO error_group_issue_links \
+               (project_id, error_group_id, provider, repository, number, url, title, state) \
+             VALUES ($1, $2, 'github', 'acme/shop', 7, \
+                     'https://github.com/acme/shop/issues/7', 'TypeError', 'closed')",
+            [project.into(), group.into()],
+        ))
+        .await
+        .expect("closed link");
+        let service = Arc::new(service(&db));
+        let fake = FakeRepository::on(github());
+        fake.lose_create_answer.store(true, Ordering::SeqCst);
+        fake.hide_from_search.store(true, Ordering::SeqCst);
+        service.set_source_control(fake.clone());
+        let (_automation, worker) = automation_worker(&service, &db);
+
+        let first = service
+            .create_issue(project, group, None, Some(1), None)
+            .await;
+        assert!(
+            matches!(
+                first,
+                Err(ErrorTrackingError::SourceControl {
+                    source: SourceControlError::Ambiguous { .. },
+                    ..
+                })
+            ),
+            "{first:?}"
+        );
+        assert_eq!(issue_claims(db.as_ref()).await, vec![(project, group)]);
+
+        // The provider lists the issue by the time the claim is stale.
+        fake.lose_create_answer.store(false, Ordering::SeqCst);
+        fake.hide_from_search.store(false, Ordering::SeqCst);
+        age_claims(db.as_ref()).await;
+        worker.recover_claims().await;
+        let urls: Vec<String> = service
+            .list_links(project, group)
+            .await
+            .expect("links")
+            .into_iter()
+            .map(|link| link.url)
+            .collect();
+        assert!(
+            urls.contains(&"https://github.com/acme/shop/issues/1".to_string()),
+            "the issue the lost attempt opened is linked: {urls:?}"
+        );
+        assert!(issue_claims(db.as_ref()).await.is_empty());
+
+        // The person asks again: the issue is there, nothing is posted.
+        let retry = service
+            .create_issue(project, group, None, Some(1), None)
+            .await;
+        assert!(
+            matches!(retry, Err(ErrorTrackingError::IssueAlreadyLinked { .. })),
+            "{retry:?}"
+        );
+        assert_eq!(fake.create_calls.load(Ordering::SeqCst), 1, "one create");
+        assert_eq!(fake.opened.lock().expect("lock").len(), 1, "no duplicate");
+    }
+
+    /// A stale claim on a linked group whose marker search fails stays,
+    /// fresh, so nothing is opened before the issue is looked for again.
+    #[tokio::test]
+    async fn a_failed_search_keeps_a_stale_claim_on_a_linked_group() {
+        let test_db = test_db!("keep a claim when the search fails");
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let group = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        db.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO error_group_issue_links \
+               (project_id, error_group_id, provider, repository, number, url, title, state) \
+             VALUES ($1, $2, 'github', 'acme/shop', 7, \
+                     'https://github.com/acme/shop/issues/7', 'TypeError', 'closed')",
+            [project.into(), group.into()],
+        ))
+        .await
+        .expect("closed link");
+        db.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO error_group_issue_claims (project_id, error_group_id, claimed_at) \
+             VALUES ($1, $2, now() - interval '1 hour')",
+            [project.into(), group.into()],
+        ))
+        .await
+        .expect("claim");
+        let service = Arc::new(service(&db));
+        let fake = FakeRepository::on(github());
+        fake.fail_search.store(true, Ordering::SeqCst);
+        service.set_source_control(fake.clone());
+        let (_automation, worker) = automation_worker(&service, &db);
+
+        worker.recover_claims().await;
+        assert_eq!(issue_claims(db.as_ref()).await, vec![(project, group)]);
+        assert!(
+            service
+                .claims_to_recover(automation::CLAIM_RECOVERY_BATCH)
+                .await
+                .expect("claims")
+                .is_empty(),
+            "the kept claim is fresh"
+        );
+        assert_eq!(fake.create_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// A stale claim on a group that has an issue linked is dropped, and one
+    /// whose recovery fails is deferred, not retried on every pass.
+    #[tokio::test]
+    async fn the_recovery_pass_drops_finished_claims_and_defers_failed_ones() {
+        let test_db = test_db!("recovery pass bookkeeping");
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let linked = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        let refused = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        let service = Arc::new(service(&db));
+        let fake = FakeRepository::on(github());
+        service.set_source_control(fake.clone());
+        let (_automation, worker) = automation_worker(&service, &db);
+        db.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO error_group_issue_links \
+               (project_id, error_group_id, provider, repository, number, url, title, state) \
+             VALUES ($1, $2, 'github', 'acme/shop', 7, \
+                     'https://github.com/acme/shop/issues/7', 'TypeError', 'closed')",
+            [project.into(), linked.into()],
+        ))
+        .await
+        .expect("link");
+        db.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO error_group_issue_claims (project_id, error_group_id, claimed_at) \
+             VALUES ($1, $2, now() - interval '1 hour'), ($1, $3, now() - interval '1 hour')",
+            [project.into(), linked.into(), refused.into()],
+        ))
+        .await
+        .expect("claims");
+        // The repository was disconnected: the attempt fails before it
+        // reaches the claim.
+        *fake.repository.lock().expect("lock") = None;
+
+        worker.recover_claims().await;
+        assert_eq!(
+            issue_claims(db.as_ref()).await,
+            vec![(project, refused)],
+            "the linked group's claim is dropped; the failed one stays"
+        );
+        assert_eq!(fake.create_calls.load(Ordering::SeqCst), 0);
+        // Deferred: fresh again, so later passes skip it until it is stale.
+        let fresh: bool = db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT claimed_at > now() - interval '1 minute' AS fresh \
+                 FROM error_group_issue_claims WHERE error_group_id = $1",
+                [refused.into()],
+            ))
+            .await
+            .expect("claim")
+            .expect("row")
+            .try_get("", "fresh")
+            .expect("fresh");
+        assert!(fresh, "the failed claim is deferred");
+        assert!(service
+            .claims_to_recover(automation::CLAIM_RECOVERY_BATCH)
+            .await
+            .expect("claims")
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_rule_opens_one_issue_per_group_however_often_it_fires() {
+        let test_db = test_db!("automatic issues");
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let group = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        let service = Arc::new(service(&db));
+        let fake = FakeRepository::on(github());
+        service.set_source_control(fake.clone());
+
+        let (automation, rx) = automation::IssueAutomation::new(8);
+        let mut worker = automation::IssueAutomationWorker::new(
+            rx,
+            service.clone(),
+            db.clone(),
+            automation.stats(),
+        );
+        for _ in 0..3 {
+            assert!(automation.offer(automation::AutoIssueJob {
+                project_id: project,
+                group_id: group,
+            }));
+        }
+        worker.drain().await;
+        assert_eq!(fake.opened.lock().expect("lock").len(), 1);
+        let stats = automation.stats();
+        assert_eq!(stats.opened.load(Ordering::SeqCst), 1);
+        assert_eq!(stats.skipped.load(Ordering::SeqCst), 2);
+
+        // Closed in the repository, the group still had its issue: a rule
+        // does not open another.
+        fake.states
+            .lock()
+            .expect("lock")
+            .insert(1, IssueState::Closed);
+        service
+            .refresh_links(project, group)
+            .await
+            .expect("refresh");
+        assert_eq!(
+            service
+                .auto_open_issue(project, group, None)
+                .await
+                .expect("skipped"),
+            automation::AutoIssueOutcome::Skipped
+        );
+        assert_eq!(fake.opened.lock().expect("lock").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_automatic_issue_retries_a_failing_provider_but_not_a_refusal() {
+        let test_db = test_db!("automatic issue retries");
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let flaky = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        let refused = create_group(
+            db.as_ref(),
+            project,
+            GroupSpec {
+                title: "RangeError: refused",
+                ..GroupSpec::default()
+            },
+        )
+        .await;
+        let service = Arc::new(service(&db));
+        let fake = FakeRepository::on(github());
+        service.set_source_control(fake.clone());
+        let (automation, rx) = automation::IssueAutomation::new(8);
+        let mut worker = automation::IssueAutomationWorker::new(
+            rx,
+            service.clone(),
+            db.clone(),
+            automation.stats(),
+        )
+        .with_retry(
+            temps_core::retry::RetryConfig::new(3)
+                .with_base_delay(std::time::Duration::from_millis(1))
+                .with_max_delay(std::time::Duration::from_millis(5)),
+        );
+
+        // Two 502s, then it opens.
+        fake.provider_failures.store(2, Ordering::SeqCst);
+        automation.offer(automation::AutoIssueJob {
+            project_id: project,
+            group_id: flaky,
+        });
+        worker.drain().await;
+        assert_eq!(fake.provider_failures.load(Ordering::SeqCst), 0);
+        assert_eq!(fake.opened.lock().expect("lock").len(), 1);
+
+        // A refusal is tried once.
+        fake.refuse.store(true, Ordering::SeqCst);
+        fake.provider_failures.store(0, Ordering::SeqCst);
+        automation.offer(automation::AutoIssueJob {
+            project_id: project,
+            group_id: refused,
+        });
+        worker.drain().await;
+        let stats = automation.stats();
+        assert_eq!(stats.opened.load(Ordering::SeqCst), 1);
+        assert_eq!(stats.failed.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.opened.lock().expect("lock").len(), 1);
+        assert!(!automation::is_retryable(
+            &ErrorTrackingError::SourceControl {
+                project_id: project,
+                source: SourceControlError::NotConnected {
+                    project_id: project
+                },
+            }
+        ));
+    }
+
+    #[test]
+    fn a_full_queue_drops_and_counts_the_job() {
+        let (automation, _rx) = automation::IssueAutomation::new(1);
+        let job = automation::AutoIssueJob {
+            project_id: 1,
+            group_id: 2,
+        };
+        assert!(automation.offer(job));
+        assert!(!automation.offer(job));
+        assert_eq!(automation.stats().dropped.load(Ordering::SeqCst), 1);
+        assert_eq!(automation.stats().queued.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -979,6 +1921,63 @@ mod database {
         }
     }
 
+    /// An ingested event that fires a rule with `open_issue` opens one
+    /// issue; an event below the rule's level does not.
+    #[tokio::test]
+    async fn an_ingested_error_that_fires_an_open_issue_rule_opens_an_issue() {
+        let test_db = test_db!("rule-opened issues on ingest");
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let tracking = ErrorTrackingService::new(db.clone());
+        let fake = FakeRepository::on(github());
+        tracking.source_control.set_source_control(fake.clone());
+        let mut worker = tracking
+            .take_issue_automation_worker()
+            .expect("the worker is taken once");
+        assert!(tracking.take_issue_automation_worker().is_none());
+        tracking
+            .alerts
+            .create_rule(
+                project,
+                "Open an issue".into(),
+                "new_issue".into(),
+                json!({}),
+                None,
+                None,
+                "High".into(),
+                30,
+                true,
+                crate::services::error_alert_service::RuleActions {
+                    open_issue: true,
+                    min_event_count: None,
+                    min_level: Some("error".into()),
+                },
+            )
+            .await
+            .expect("rule");
+
+        let mut warning = sentry_event(project, "slowCheckout", "src/checkout.ts");
+        if let Some(event) = warning.raw_sentry_event.as_mut() {
+            event["level"] = json!("warning");
+        }
+        tracking
+            .process_error_event_with_receipt(warning)
+            .await
+            .expect("ingest warning");
+        tracking
+            .process_error_event_with_receipt(sentry_event(project, "chargeCard", "src/pay.ts"))
+            .await
+            .expect("ingest error");
+        worker.drain().await;
+
+        let opened = fake.opened.lock().expect("lock").clone();
+        assert_eq!(opened.len(), 1, "{opened:?}");
+        assert!(opened[0].1.contains("chargeCard"), "{}", opened[0].1);
+        let stats = tracking.issue_automation_stats();
+        assert_eq!(stats.queued.load(Ordering::SeqCst), 1);
+        assert_eq!(stats.opened.load(Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn ownership_rules_assign_new_groups_by_their_innermost_frame() {
         let test_db = test_db!("ownership rules");
@@ -1062,5 +2061,51 @@ mod database {
         assert!(rules.is_empty());
         assert_eq!(previous.len(), 2);
         assert!(!ownership.may_have_rules(project));
+    }
+
+    #[tokio::test]
+    async fn a_search_that_finds_the_groups_earlier_issue_does_not_link_it_again() {
+        let test_db = test_db!("earlier issue found by marker");
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let group = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        let service = service(&db);
+        let fake = FakeRepository::on(github());
+        service.set_source_control(fake.clone());
+        service
+            .create_issue(project, group, Some("Cart total fails"), None, None)
+            .await
+            .expect("first issue");
+        // Someone closed it; the group gets a new issue, and the answer to
+        // opening it is lost before the provider lists it.
+        db.execute(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE error_group_issue_links SET state = 'closed' WHERE error_group_id = $1",
+            [group.into()],
+        ))
+        .await
+        .expect("close");
+        fake.fail_create_ambiguously.store(true, Ordering::SeqCst);
+
+        let error = service
+            .create_issue(project, group, Some("Cart total fails again"), None, None)
+            .await
+            .expect_err("the new issue is not found yet");
+        assert!(
+            matches!(error, ErrorTrackingError::SourceControl { .. }),
+            "the search found only the earlier issue, which is not this attempt's: {error:?}"
+        );
+        // The claim is kept for the next attempt, which does not take the
+        // earlier issue for this attempt's either.
+        let again = service
+            .create_issue(project, group, Some("Cart total fails again"), None, None)
+            .await
+            .expect_err("still being opened");
+        assert!(
+            matches!(again, ErrorTrackingError::IssueCreationInProgress { group_id } if group_id == group),
+            "{again:?}"
+        );
+        let links = service.list_links(project, group).await.expect("links");
+        assert_eq!(links.len(), 1, "only the earlier issue is linked");
     }
 }

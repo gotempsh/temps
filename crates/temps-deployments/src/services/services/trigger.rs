@@ -115,6 +115,7 @@ impl DeploymentService {
             // re-inferring the target from the branch.
             target_environment_id: Some(environment_id),
             recovery_of_deployment_id: options.recovery_of_deployment_id,
+            commits: Vec::new(),
         };
 
         tracing::debug!(

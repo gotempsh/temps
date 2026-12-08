@@ -662,6 +662,9 @@ pub struct AppSettingsResponse {
     /// Backup executor concurrency. No sensitive content.
     pub backup_executor: temps_config::BackupExecutorSettings,
 
+    /// Caps of the durable error-event spool. No sensitive content.
+    pub error_ingest: temps_config::ErrorIngestSettings,
+
     /// The storage backend the runtime is **actually** using for metrics,
     /// after reconciling the `monitoring.store` toggle with the server's
     /// `TEMPS_CLICKHOUSE_*` configuration. When `monitoring.store` is
@@ -1390,6 +1393,7 @@ impl From<AppSettings> for AppSettingsResponse {
             geo: GeoSettingsMasked::from(settings.geo),
             otel_ingest: OtelIngestSettingsMasked::from(settings.otel_ingest),
             backup_executor: settings.backup_executor,
+            error_ingest: settings.error_ingest,
             insecure_tls: settings.insecure_tls,
             trusted_private_networks: settings.trusted_private_networks,
             setup_complete: settings.setup_complete,
@@ -3674,6 +3678,33 @@ fn validate_otel_ingest_settings(otel: &temps_config::OtelIngestSettings) -> Res
     Ok(())
 }
 
+/// Refuse error spool caps that would leave ingest with no room to accept an
+/// event or no digester to write one. The bounds match
+/// [`temps_config::ErrorIngestSettings::clamped`].
+fn validate_error_ingest_settings(
+    settings: &temps_config::ErrorIngestSettings,
+) -> Result<(), Problem> {
+    if settings == &settings.clamped() {
+        return Ok(());
+    }
+    Err(ErrorBuilder::new(StatusCode::BAD_REQUEST)
+        .title("Invalid Error Ingest Settings")
+        .detail(format!(
+            "error_ingest is out of range (spool_max_bytes >= 1048576 (got {}), \
+             spool_max_inflight_bytes >= 65536 (got {}), batch_events 1-5000 (got {}), \
+             batch_max_age_ms 50-60000 (got {}), concurrency 1-32 (got {}), max_attempts 1-100 \
+             (got {}))",
+            settings.spool_max_bytes,
+            settings.spool_max_inflight_bytes,
+            settings.batch_events,
+            settings.batch_max_age_ms,
+            settings.concurrency,
+            settings.max_attempts
+        ))
+        .value("field", "error_ingest")
+        .build())
+}
+
 fn validate_backup_executor_settings(
     backup: &temps_config::BackupExecutorSettings,
 ) -> Result<(), Problem> {
@@ -4066,6 +4097,7 @@ async fn update_settings(
     validate_geo_settings(&settings.geo)?;
     validate_otel_ingest_settings(&settings.otel_ingest)?;
     validate_backup_executor_settings(&settings.backup_executor)?;
+    validate_error_ingest_settings(&settings.error_ingest)?;
     normalize_trusted_private_networks(&mut settings.trusted_private_networks)?;
 
     settings.external_url = sanitize_optional_url("External", settings.external_url)?;
@@ -5594,6 +5626,14 @@ mod tests {
         );
         let backup = temps_config::BackupExecutorSettings { max_concurrent: 0 };
         assert!(validate_backup_executor_settings(&backup).is_err());
+        assert!(
+            validate_error_ingest_settings(&temps_config::ErrorIngestSettings::default()).is_ok()
+        );
+        let error_ingest = temps_config::ErrorIngestSettings {
+            concurrency: 0,
+            ..Default::default()
+        };
+        assert!(validate_error_ingest_settings(&error_ingest).is_err());
         let backup = temps_config::BackupExecutorSettings { max_concurrent: 65 };
         assert!(validate_backup_executor_settings(&backup).is_err());
         assert!(

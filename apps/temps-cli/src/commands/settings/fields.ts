@@ -33,6 +33,7 @@ export const SETTING_FIELDS = {
   docker_registry: 'Docker registry deployments push to',
   edge_target: 'Edge target generated DNS records point at',
   environment_hostname_template: 'Hostname label of a new environment, from {project} and {env}',
+  error_ingest: 'Durable error event spool: size caps and digest concurrency',
   expose_platform_identity: 'Identify the platform in proxy responses',
   external_url: 'Public URL of this Temps console',
   geo: 'Geolocation database refresh policy and MaxMind credential',

@@ -3,7 +3,7 @@
 
 import { describe, expect, test } from 'bun:test'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { MemoryRouter } from 'react-router'
+import { MemoryRouter, Route, Routes } from 'react-router'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 
 import type { AttachmentUsage, AttachmentView } from '@/api/client/types.gen'
@@ -75,10 +75,27 @@ describe('AttachmentItems', () => {
         setup_path: '/storage',
       }),
     })
+    expect(html).toContain('Files sent with this event are not kept.')
     expect(html).toContain('No blob storage is set up')
-    expect(html).toContain('addAttachment')
     expect(html).toContain('href="/storage"')
-    expect(html).toContain('Enable Blob storage')
+    expect(html).toContain('Set up Blob storage')
+    expect(html).not.toContain('role="alert"')
+  })
+
+  test('a file dropped over quota is not reported as no file sent', () => {
+    const full = render({
+      items: [],
+      usage: usage({ used_bytes: 268_435_456, dropped_over_quota: 3 }),
+    })
+    expect(full).toContain(
+      'The attachment quota is full, so files sent with it are dropped over quota.'
+    )
+    expect(full).not.toContain('No files were sent')
+    const almost = render({
+      items: [],
+      usage: usage({ used_bytes: 250_000_000, dropped_over_quota: 1 }),
+    })
+    expect(almost).toContain('dropped over quota')
   })
 
   test('shows images inline and offers every file as a download', () => {
@@ -131,6 +148,48 @@ describe('AttachmentItems', () => {
       usage: usage(),
     })
     expect(html).toMatch(/<button[^>]*disabled=""[^>]*>Retrying…<\/button>/)
+  })
+
+  test('at 90% of the quota it warns that new files are dropped', () => {
+    const html = render({
+      items: [],
+      usage: usage({ used_bytes: 250_000_000, quota_bytes: 268_435_456 }),
+    })
+    expect(html).toContain(
+      'The attachment quota is almost full; new files are dropped.'
+    )
+    expect(
+      render({ items: [], usage: usage({ used_bytes: 1_000 }) })
+    ).not.toContain('almost full')
+  })
+
+  test('on a project page the quota warning links to the quota setting', () => {
+    // Project pages mount under `/projects/:slug/*`, as in App.tsx.
+    const html = renderToStaticMarkup(
+      <MemoryRouter initialEntries={['/projects/shop/errors/9/event/4']}>
+        <Routes>
+          <Route
+            path="/projects/:slug/*"
+            element={
+              <AttachmentItems
+                projectId={3}
+                ownerLabel="event"
+                items={[]}
+                isPending={false}
+                error={null}
+                onRetry={() => {}}
+                usage={usage({ used_bytes: 250_000_000 })}
+                onDelete={() => {}}
+              />
+            }
+          />
+        </Routes>
+      </MemoryRouter>
+    )
+    expect(html).toContain(
+      'href="/projects/shop/errors/attachments#setting-error-attachment-quota"'
+    )
+    expect(html).toContain('Change quota')
   })
 
   test('with storage and no files it explains how an SDK sends one', () => {
