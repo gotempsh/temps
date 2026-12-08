@@ -854,7 +854,9 @@ impl ServeCommand {
         // Set before the initial route load so the first routes carry it.
         // Only with a daemon on this machine: a remote daemon's container
         // addresses would be dialled here, where they could reach a local
-        // service instead of the container.
+        // service instead of the container. The watcher further requires the
+        // daemon to share this host's kernel, which rules out a VM behind a
+        // local socket.
         let docker_endpoint = crate::docker_context::docker_endpoint();
         let runs_local_workloads = self.profile.local_workloads_enabled()
             && runtime_context.execution_environment() == temps_core::ExecutionEnvironment::Host;

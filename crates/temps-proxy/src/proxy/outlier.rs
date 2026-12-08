@@ -33,7 +33,7 @@ fn connect_failure_kind(error: &Error) -> Option<ConnectFailureKind> {
 /// replica. A slow application is not one either: the proxy's own read
 /// timeout is `ReadTimedout`, and a closed or reset connection is a live
 /// host answering.
-fn is_dead_peer(error: &Error) -> bool {
+pub(super) fn is_dead_peer(error: &Error) -> bool {
     if error.esource() != &ErrorSource::Upstream
         || !matches!(error.etype(), ErrorType::ReadError | ErrorType::WriteError)
     {

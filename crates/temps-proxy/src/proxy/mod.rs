@@ -4908,7 +4908,9 @@ impl ProxyHttp for LoadBalancer {
     /// replica's host is gone (a pooled connection reused after its node
     /// died, see [`upstream_tcp_keepalive`]) takes the replica out of
     /// rotation and, for an idempotent request whose body can be replayed,
-    /// retries once on another replica.
+    /// retries once on another replica. The same error on a container's
+    /// direct address only stops dialling that address: the request retries
+    /// once on the same replica's published port.
     fn error_while_proxy(
         &self,
         peer: &HttpPeer,
@@ -4917,18 +4919,43 @@ impl ProxyHttp for LoadBalancer {
         ctx: &mut Self::CTX,
         client_reused: bool,
     ) -> Box<Error> {
-        let dead_peer =
-            outlier::record_dead_peer(ctx.replica_in_flight.as_ref(), peer.address(), &e).is_some();
-        if dead_peer {
-            // The container behind a direct address is gone; later requests
-            // take its published port until the address is verified again.
-            if let Some(direct) = ctx.direct_dial.take() {
-                direct.connect_failed();
-            }
-        }
-        let mut e = e.more_context(format!("Peer: {}", peer));
         let replayable = session.req_header().method.is_idempotent()
             && !session.as_ref().retry_buffer_truncated();
+        if ctx.direct_dial.is_some() && outlier::is_dead_peer(&e) {
+            // The container's Docker network address stopped answering, which
+            // says nothing about its published port: the replica stays in
+            // rotation, later requests take the published port until the
+            // address is verified again, and this one retries there once.
+            let mut e = e.more_context(format!("Peer: {}", peer));
+            let published = retry_after_direct_dial_failure(
+                &mut ctx.direct_dial,
+                &mut ctx.failed_upstreams,
+                peer.address(),
+            );
+            let response_started = final_response_started(session.as_ref().response_written());
+            let retry = replayable
+                && !response_started
+                && !ctx.dead_peer_replayed
+                && ctx.upstream_connect_tries < MAX_UPSTREAM_CONNECT_RETRIES;
+            match published {
+                Some(published) if retry => {
+                    ctx.dead_peer_replayed = true;
+                    ctx.upstream_connect_tries += 1;
+                    ctx.direct_fallback = Some(published);
+                    debug!(
+                        "Direct address {} stopped answering, retrying through the published port: {:?}",
+                        peer.address(),
+                        e
+                    );
+                    e.set_retry(true);
+                }
+                _ => e.set_retry(false),
+            }
+            return e;
+        }
+        let dead_peer =
+            outlier::record_dead_peer(ctx.replica_in_flight.as_ref(), peer.address(), &e).is_some();
+        let mut e = e.more_context(format!("Peer: {}", peer));
         if !replayable {
             e.set_retry(false);
         } else if dead_peer {

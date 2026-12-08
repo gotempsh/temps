@@ -247,6 +247,26 @@ fn events_options(now: std::time::SystemTime) -> EventsOptions {
     }
 }
 
+/// A host as Docker's `info` and this process each describe it.
+#[derive(Debug)]
+struct HostIdentity {
+    name: Option<String>,
+    kernel: Option<String>,
+}
+
+impl HostIdentity {
+    /// The same hostname and kernel release: the daemon shares this kernel.
+    /// A VM or another machine has its own hostname, and anything unknown
+    /// counts as different.
+    fn is_same_host(&self, other: &HostIdentity) -> bool {
+        let same = |a: &Option<String>, b: &Option<String>| match (a, b) {
+            (Some(a), Some(b)) => !a.is_empty() && a == b,
+            _ => false,
+        };
+        same(&self.name, &other.name) && same(&self.kernel, &other.kernel)
+    }
+}
+
 /// Fills the route table's direct-dial slots from this host's Docker daemon.
 pub struct DirectDialWatcher {
     docker: Arc<Docker>,
@@ -265,6 +285,9 @@ impl DirectDialWatcher {
     }
 
     async fn run(self) {
+        if !self.daemon_runs_here().await {
+            return;
+        }
         loop {
             self.watch().await;
             // Docker may have stopped a container and reused its address while
@@ -273,6 +296,41 @@ impl DirectDialWatcher {
             self.registry.clear_all();
             tokio::time::sleep(EVENTS_RECONNECT_BACKOFF).await;
         }
+    }
+
+    /// Whether the daemon runs its containers in this host's kernel, so their
+    /// network addresses are this host's. A local socket is not enough:
+    /// Docker Desktop and Colima expose one but run containers in a VM, whose
+    /// addresses can overlap a host or VPN address with a listener on the
+    /// same port. Waits while the daemon cannot be asked; `false` leaves
+    /// every request on the published ports for the life of the process.
+    async fn daemon_runs_here(&self) -> bool {
+        let info = loop {
+            match self.docker.info().await {
+                Ok(info) => break info,
+                Err(e) => {
+                    debug!(error = %e, "Docker did not answer; asking again before dialing containers directly");
+                    tokio::time::sleep(EVENTS_RECONNECT_BACKOFF).await;
+                }
+            }
+        };
+        let daemon = HostIdentity {
+            name: info.name,
+            kernel: info.kernel_version,
+        };
+        let local = HostIdentity {
+            name: sysinfo::System::host_name().ok(),
+            kernel: sysinfo::System::kernel_version().ok(),
+        };
+        let runs_here = cfg!(target_os = "linux") && daemon.is_same_host(&local);
+        if !runs_here {
+            info!(
+                daemon_host = daemon.name.as_deref().unwrap_or("unknown"),
+                daemon_kernel = daemon.kernel.as_deref().unwrap_or("unknown"),
+                "Reaching containers through their published ports: Docker runs them outside this host's kernel (in a VM or on another machine)"
+            );
+        }
+        runs_here
     }
 
     /// Follow Docker's events, verifying slots as they change, until the
@@ -391,6 +449,27 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    fn host(name: Option<&str>, kernel: Option<&str>) -> HostIdentity {
+        HostIdentity {
+            name: name.map(str::to_string),
+            kernel: kernel.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn only_a_daemon_in_this_hosts_kernel_counts_as_local() {
+        let local = host(Some("node-1"), Some("6.8.0-48-generic"));
+        assert!(host(Some("node-1"), Some("6.8.0-48-generic")).is_same_host(&local));
+        // A VM behind a local socket: its own hostname and kernel.
+        assert!(!host(Some("docker-desktop"), Some("6.10.14-linuxkit")).is_same_host(&local));
+        assert!(!host(Some("colima"), Some("6.8.0-48-generic")).is_same_host(&local));
+        assert!(!host(Some("node-1"), Some("6.1.0-13-amd64")).is_same_host(&local));
+        // Unknown is not the same.
+        assert!(!host(None, Some("6.8.0-48-generic")).is_same_host(&local));
+        assert!(!host(Some("node-1"), None).is_same_host(&local));
+        assert!(!host(Some(""), Some("")).is_same_host(&host(Some(""), Some(""))));
     }
 
     #[test]

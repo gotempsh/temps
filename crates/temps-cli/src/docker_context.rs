@@ -54,9 +54,11 @@ pub struct DockerEndpoint {
 
 impl DockerEndpoint {
     /// Whether the daemon is reached through a socket on this machine
-    /// (`unix://` or `npipe://`), so the containers it reports run here. A
-    /// `tcp://`, `http(s)://` or `ssh://` endpoint may be another host, whose
-    /// container addresses mean something else from this one.
+    /// (`unix://` or `npipe://`). A `tcp://`, `http(s)://` or `ssh://`
+    /// endpoint may be another host. A local socket does not prove the
+    /// containers run here either (Docker Desktop and Colima keep them in a
+    /// VM); the direct-dial watcher also checks that the daemon shares this
+    /// host's kernel before dialling any container address.
     pub fn is_local_socket(&self) -> bool {
         self.host.starts_with("unix://") || self.host.starts_with("npipe://")
     }
