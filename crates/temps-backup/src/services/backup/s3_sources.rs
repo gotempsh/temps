@@ -605,6 +605,20 @@ impl BackupService {
             )));
         }
 
+        // Per-database dumps live in this source too; deleting it would leave
+        // them undownloadable and their objects out of retention's reach.
+        let database_backup_count = temps_entities::database_backups::Entity::find()
+            .filter(temps_entities::database_backups::Column::S3SourceId.eq(id))
+            .count(&txn)
+            .await?;
+        if database_backup_count > 0 {
+            return Err(BackupError::Validation(format!(
+                "Cannot delete S3 source '{}': still holds {} per-database backup(s); delete \
+                 them from their projects first",
+                source.name, database_backup_count
+            )));
+        }
+
         // `is_default` as of the lock: a concurrent set-default may have moved
         // it since the read above.
         let was_default = current.is_default;
@@ -767,6 +781,40 @@ impl BackupService {
                 },
             )
         };
+        // Where the objects are, as opposed to how this instance signs in.
+        let endpoint_changed = endpoint_change.as_ref().is_some_and(|endpoint| {
+            endpoint
+                .as_deref()
+                .filter(|endpoint| !endpoint.trim().is_empty())
+                .map(temps_core::s3_endpoint::endpoint_url)
+                != current.endpoint_url()
+        });
+        let store_changed = differs(&request.bucket_name, &current.bucket_name)
+            || differs(&request.region, &current.region)
+            || endpoint_changed
+            || request
+                .force_path_style
+                .is_some_and(|path_style| current.force_path_style != Some(path_style));
+        // A per-database dump records its key, not its store: moving the
+        // source elsewhere would send the dump's download, restore and
+        // delete to a store that does not hold it, and a delete there
+        // "succeeds" while the dump stays behind untracked. Credential
+        // rotations stay allowed.
+        if store_changed {
+            let database_backup_count = temps_entities::database_backups::Entity::find()
+                .filter(temps_entities::database_backups::Column::S3SourceId.eq(id))
+                .count(self.db.as_ref())
+                .await?;
+            if database_backup_count > 0 {
+                return Err(BackupError::Validation(format!(
+                    "Cannot point S3 source '{}' at another bucket, endpoint, region or \
+                     addressing style: it holds {} per-database backup(s) in bucket '{}'; \
+                     delete them from their projects first, or add the new destination as a \
+                     new source",
+                    current.name, database_backup_count, current.bucket_name
+                )));
+            }
+        }
         let connection_changed = differs(&request.bucket_name, &current.bucket_name)
             || credential_changed(
                 request.access_key_id.as_ref().map(SecretString::expose),

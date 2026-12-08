@@ -4,6 +4,7 @@
 pub(crate) mod audit;
 pub(crate) mod authz;
 pub(crate) mod backup_handler;
+pub(crate) mod database_backup;
 pub(crate) mod pg_upgrade_handler;
 pub(crate) mod restore_handler;
 #[cfg(test)]
@@ -12,4 +13,5 @@ pub(crate) mod types;
 
 // Re-export commonly used types and functions
 pub use backup_handler::configure_routes;
+pub use database_backup::DatabaseBackupAppState;
 pub use types::{create_backup_app_state, BackupAppState};
