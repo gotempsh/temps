@@ -36,11 +36,12 @@ impl Write for CountedReads {
     }
 }
 
+const RECORDS: usize = 20;
+
 /// The reads a server makes of its socket to receive `RECORDS` records, each
 /// sent and answered before the next, with `configure` applied to its
 /// context.
 fn reads_for_records(configure: impl FnOnce(&mut SslContextBuilder)) -> usize {
-    const RECORDS: usize = 20;
     const RECORD_BYTES: usize = 1200;
 
     let certificate = rcgen::generate_simple_self_signed(vec!["app.example.com".into()]).unwrap();
@@ -65,6 +66,9 @@ fn reads_for_records(configure: impl FnOnce(&mut SslContextBuilder)) -> usize {
     let serve = std::thread::spawn(move || {
         let mut stream = server.accept(counted).unwrap();
         let after_handshake = reads.load(Ordering::Relaxed);
+        // The client sends no record before this arrives, so none can be read
+        // together with the end of the handshake and go uncounted.
+        stream.write_all(b"go").unwrap();
         let mut request = [0_u8; RECORD_BYTES];
         for _ in 0..RECORDS {
             stream.read_exact(&mut request).unwrap();
@@ -83,6 +87,8 @@ fn reads_for_records(configure: impl FnOnce(&mut SslContextBuilder)) -> usize {
         .connect(client_io)
         .unwrap();
     let mut answer = [0_u8; 2];
+    stream.read_exact(&mut answer).unwrap();
+    assert_eq!(&answer, b"go");
     for _ in 0..RECORDS {
         // One write is one record, and the answer is read before the next,
         // so the server never finds two records waiting.
@@ -92,19 +98,19 @@ fn reads_for_records(configure: impl FnOnce(&mut SslContextBuilder)) -> usize {
     }
     let reads = serve.join().unwrap();
     drop(stream);
-    reads / RECORDS
+    reads
 }
 
 /// TLS listeners have no read buffer of their own, so what OpenSSL asks the
 /// socket for is what the kernel is asked for.
 #[test]
 fn a_tls_record_costs_one_read_of_the_socket() {
-    assert_eq!(reads_for_records(read_records_in_one_recv), 1);
+    assert_eq!(reads_for_records(read_records_in_one_recv), RECORDS);
 }
 
 /// What the setting replaces: without it OpenSSL reads the record header,
 /// then the body.
 #[test]
 fn without_read_ahead_a_tls_record_costs_two_reads() {
-    assert_eq!(reads_for_records(|_| {}), 2);
+    assert_eq!(reads_for_records(|_| {}), 2 * RECORDS);
 }
