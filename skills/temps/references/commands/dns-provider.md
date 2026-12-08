@@ -70,6 +70,7 @@ Create a new DNS provider
 | `--subscription-id <id>` | Azure subscription ID | - | No |
 | `--resource-group <name>` | Azure resource group | - | No |
 | `--management-url <url>` | pebble-challtestsrv management API URL (local ACME test server only) | - | No |
+| `--record-scope <domains>` | Only manage records under these domains, comma-separated (e.g. apps.example.com). Default: whole zones | - | No |
 | `-y, --yes` | Skip confirmation prompts (for automation) | - | No |
 
 ### `dns-provider show`
@@ -97,6 +98,7 @@ Update a DNS provider
 | `--api-key <key>` | New API key/token (prefer --api-key-stdin to keep it out of shell history) (a secret: agents use `--api-key-stdin`, never this flag) | - | No |
 | `--api-key-stdin` | Read the new API key/token from stdin | - | No |
 | `--active <boolean>` | Set active status (true/false) | - | No |
+| `--record-scope <domains>` | Only manage records under these domains, comma-separated (e.g. apps.example.com); "" removes the limit | - | No |
 
 ### `dns-provider remove` (alias: `rm`)
 

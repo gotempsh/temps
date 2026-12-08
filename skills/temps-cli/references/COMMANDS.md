@@ -1879,6 +1879,7 @@ Manage custom domains
 - `orders` (`order`) - Manage ACME orders for SSL certificate provisioning
 - `dns-challenge` - Setup DNS challenge records automatically using a DNS provider
 - `http-debug` - Debug HTTP-01 challenge for a domain
+- `address-record` - Show, or create with --create, the A record an HTTP-01 challenge needs, through the DNS provider that manages the zone
 - `get-by-host` - Get domain details by hostname
 - `get-on-demand-cert-status` - Get on-demand TLS certificate status for a hostname
 - `list-on-demand-certs` - List on-demand TLS certificate attempts
@@ -2058,6 +2059,19 @@ Debug HTTP-01 challenge for a domain
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `-d, --domain <domain>` | Domain name | - | Yes |
+| `--json` | Output in JSON format | - | No |
+
+### `domains address-record`
+
+Show, or create with --create, the A record an HTTP-01 challenge needs, through the DNS provider that manages the zone
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-d, --domain <domain>` | Domain name | - | Yes |
+| `--create` | Create the record (never overwrites a record Temps does not own) | - | No |
+| `--proxied` | Proxy the record through the provider (default: DNS only, which HTTP-01 needs) | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `domains get-by-host`
@@ -13900,6 +13914,7 @@ Create a new DNS provider
 | `--subscription-id <id>` | Azure subscription ID | - | No |
 | `--resource-group <name>` | Azure resource group | - | No |
 | `--management-url <url>` | pebble-challtestsrv management API URL (local ACME test server only) | - | No |
+| `--record-scope <domains>` | Only manage records under these domains, comma-separated (e.g. apps.example.com). Default: whole zones | - | No |
 | `-y, --yes` | Skip confirmation prompts (for automation) | - | No |
 
 ### `dns-provider show`
@@ -13927,6 +13942,7 @@ Update a DNS provider
 | `--api-key <key>` | New API key/token (prefer --api-key-stdin to keep it out of shell history) (a secret: agents use `--api-key-stdin`, never this flag) | - | No |
 | `--api-key-stdin` | Read the new API key/token from stdin | - | No |
 | `--active <boolean>` | Set active status (true/false) | - | No |
+| `--record-scope <domains>` | Only manage records under these domains, comma-separated (e.g. apps.example.com); "" removes the limit | - | No |
 
 ### `dns-provider remove` (alias: `rm`)
 
