@@ -126,6 +126,18 @@ Two code paths build these variables, and both change:
     becomes "the sandbox's host serves this cluster's endpoint", wherever the
     members run, and `containers` returns no member: the sandbox reaches the
     endpoint, not the members' containers, so none is attached to its network.
+  - *Revoking access on unlink.* Unlinking revokes access today by taking the
+    member containers off the sandbox's private network
+    (`unlink_services` → `rebuild_network`), which also drops its open
+    connections. With no member attached, that removes nothing, so endpoint
+    access is scoped to the link instead: linking adds a firewall rule admitting
+    that sandbox's network to that cluster's endpoint port, and unlinking (one
+    service or the whole project) removes the rule, closes the endpoint's
+    forwarded connections that came from that network, and terminates the
+    sandbox role's sessions on the cluster and sets it `NOLOGIN`, so a
+    connection opened before the unlink, or credentials the sandbox copied,
+    stop working at once. Relinking re-enables the role. A sandbox with no link
+    to the cluster never has a rule to its endpoint.
   - *The URL's parameters.* The sandbox `POSTGRES_URL` carries no query string
     today, on purpose (`a_cluster_url_names_only_the_writable_member` asserts
     it), and the variables are resolved again on every command, so a change
@@ -134,9 +146,17 @@ Two code paths build these variables, and both change:
     unknown URL parameters to the server as settings (some asyncpg versions do)
     would fail every connection with `unrecognized configuration parameter`.
     The sandbox URL stays a plain single-host URL naming the endpoint, and it
-    relies on the endpoint for the read-write guarantee: the endpoint forwards
-    only to the one unfenced primary (D2), and the fence makes a stepping-down
-    primary refuse writes. A cluster-linked app's URL already carries both
+    relies on the endpoint and the fence so that no write lands on the wrong
+    copy: the endpoint forwards only to the one unfenced primary (D2), and the
+    fence makes a stepping-down primary refuse writes. That is not a promise of
+    a read-write session. A worker cut off from the control plane keeps its
+    last target (an endpoint time-to-live is a rejected alternative below), so if a switchover happens during
+    the outage, its endpoint can forward a sandbox to the member that is now a
+    standby. The sandbox then gets a read-only session, and its writes fail
+    with PostgreSQL's read-only error until the worker reconnects and learns
+    the new target. Writes fail loudly; none is lost. An app's
+    `target_session_attrs=read-write` turns the same case into a failed
+    connection instead. A cluster-linked app's URL already carries both
     parameters today; D1 keeps them and changes only the hosts.
 
 A cluster whose endpoint has no port (no monitor port recorded) gives apps no
@@ -325,11 +345,14 @@ test) passes after each.
    `PostgresSandboxAccess::issue`, the cut-over time recorded once, the sandbox
    runtime's `temps-node.internal` mapping and firewall rule, the sandbox
    refusal on a host that does not serve the endpoint, and the sandbox link
-   gate keyed on the endpoint instead of local members. Tests assert no member
+   gate keyed on the endpoint instead of local members, and the link-scoped
+   endpoint rule with its revocation on unlink. Tests assert no member
    host in any variable from either path; the sandbox URL still has no query
    string; a cluster whose members all run on other nodes can be linked from a
    sandbox host that serves its endpoint, and is refused with the reason from
-   one that does not; and the lost-write test's writer switches to the app's
+   one that does not; unlinking a sandbox whose only link is an HA cluster
+   removes its endpoint rule and ends a connection it had open; and the
+   lost-write test's writer switches to the app's
    URL through the endpoint (D6).
 5. **Existing apps (D4).** The per-cluster list and the redeploy action in the
    console.
