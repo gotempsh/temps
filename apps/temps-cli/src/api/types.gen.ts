@@ -15887,6 +15887,49 @@ export type EnvironmentInfo = {
 export type EnvironmentIngressMode = 'legacy' | 'shadow' | 'enforce';
 
 /**
+ * Whether one long-lived (non-preview) environment of a project serves a
+ * deployment now, and which one.
+ */
+export type EnvironmentLiveStatus = {
+    /**
+     * The environment's current deployment, live or not. `null` when it has
+     * never had one, or it was removed.
+     */
+    deployment_id?: number | null;
+    /**
+     * State of `deployment_id` (`completed`, `deployed`, `paused`,
+     * `stopped`, ...).
+     */
+    deployment_state?: string | null;
+    environment_id: number;
+    environment_name: string;
+    environment_slug: string;
+    /**
+     * When the current deployment became ready to serve (its `ready_at`,
+     * else when its deploy finished). A redeploy, rollback or promotion
+     * makes a new current deployment, so this is when what is online last
+     * changed.
+     */
+    live_since?: string | null;
+    /**
+     * The environment's current deployment is live (`deployed` or
+     * `completed`). An environment asleep on demand is still online: the
+     * next request wakes it.
+     */
+    online: boolean;
+    /**
+     * The environment Temps treats as the project's production: the one
+     * named `production`, else the oldest. Exactly one per project.
+     */
+    production: boolean;
+    /**
+     * On-demand environment whose containers are stopped for inactivity;
+     * they start on the next request.
+     */
+    sleeping: boolean;
+};
+
+/**
  * Everything about one environment's addresses.
  */
 export type EnvironmentReachability = {
@@ -30551,6 +30594,15 @@ export type ProjectResponse = {
      * Enable automatic preview environment creation for each branch
      */
     enable_preview_environments: boolean;
+    /**
+     * Each long-lived (non-preview) environment, production first, with
+     * whether it serves a deployment now and since when, so a list can say
+     * which projects are online without a call per project.
+     *
+     * Populated on the project list (`GET /projects`) only; absent on the
+     * single-project responses, where the environments endpoints say more.
+     */
+    environment_status?: Array<EnvironmentLiveStatus> | null;
     /**
      * Opt-in to native error-tracking source context (false = off). When on,
      * Temps stores uploaded source files and shows source code in stack traces.

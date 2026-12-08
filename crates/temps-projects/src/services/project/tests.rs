@@ -9672,3 +9672,56 @@ async fn create_project_records_the_signed_in_creator() {
         .expect("the starter project's creator is recorded");
     assert_eq!(creator.user_id, writer.auth.user_id());
 }
+
+/// The project list says which environments are online; the single-project
+/// responses, which never compute it, leave the field out rather than
+/// claiming an empty list.
+#[test]
+fn only_the_project_list_carries_environment_status() {
+    let detail = crate::handlers::ProjectResponse::map_from_project(
+        ProjectService::map_db_project_to_project(project_for_hosting_lock_test("listed")),
+    );
+    let detail = serde_json::to_value(detail).unwrap();
+    assert!(detail.get("environment_status").is_none(), "{detail}");
+
+    let listed = crate::handlers::ProjectResponse::map_from_project(
+        ProjectService::map_db_project_to_project(project_for_hosting_lock_test("listed")),
+    )
+    .with_environment_status(vec![EnvironmentLiveStatus {
+        environment_id: 3,
+        environment_slug: "production".to_string(),
+        environment_name: "production".to_string(),
+        production: true,
+        online: true,
+        sleeping: false,
+        deployment_id: Some(30),
+        deployment_state: Some("completed".to_string()),
+        live_since: Some(
+            chrono::DateTime::parse_from_rfc3339("2026-12-08T09:00:00Z")
+                .unwrap()
+                .with_timezone(&chrono::Utc),
+        ),
+    }]);
+    let listed = serde_json::to_value(listed).unwrap();
+    assert_eq!(
+        listed["environment_status"],
+        serde_json::json!([{
+            "environment_id": 3,
+            "environment_slug": "production",
+            "environment_name": "production",
+            "production": true,
+            "online": true,
+            "sleeping": false,
+            "deployment_id": 30,
+            "deployment_state": "completed",
+            "live_since": "2026-12-08T09:00:00Z",
+        }])
+    );
+
+    let never_deployed = crate::handlers::ProjectResponse::map_from_project(
+        ProjectService::map_db_project_to_project(project_for_hosting_lock_test("listed")),
+    )
+    .with_environment_status(Vec::new());
+    let never_deployed = serde_json::to_value(never_deployed).unwrap();
+    assert_eq!(never_deployed["environment_status"], serde_json::json!([]));
+}
