@@ -100,6 +100,30 @@ describe('the experiment form', () => {
     expect(values.funnelId).toBe('5')
     expect(values.exposurePercent).toBe(25)
   })
+
+  test('a fractional exposure survives editing the draft', () => {
+    for (const [rate, percent] of [
+      [0.015, 1.5],
+      [0.004, 0.4],
+    ]) {
+      const draft = experiment({
+        status: 'draft',
+        primary_goal_id: 1,
+        exposure_sample_rate: rate,
+      })
+      const values = experimentDefaults(draft)
+      expect(values.exposurePercent).toBe(percent)
+      expect(experimentSchema.safeParse(values).success).toBe(true)
+      // Left alone, it is not resent; changed, it is.
+      expect(toUpdateRequest(values, draft)).not.toHaveProperty(
+        'exposure_sample_rate'
+      )
+      expect(
+        toUpdateRequest({ ...values, exposurePercent: 10 }, draft)
+          .exposure_sample_rate
+      ).toBe(0.1)
+    }
+  })
 })
 
 describe('experiment facts', () => {

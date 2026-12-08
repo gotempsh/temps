@@ -31,7 +31,7 @@ export const experimentSchema = z
       .max(5, 'At most five secondary goals'),
     exposurePercent: z
       .number({ error: 'Enter a percentage' })
-      .min(1, 'At least 1%')
+      .gt(0, 'More than 0%')
       .max(100, 'At most 100%'),
     plannedDays: z
       .number({ error: 'Enter a number of days' })
@@ -63,6 +63,12 @@ export function experimentFlags(flags: FlagResponse[]): FlagResponse[] {
   return flags.filter((flag) => !flag.archived_at && flag.variants.length >= 2)
 }
 
+/** A stored share as the percentage shown: 0.015 is 1.5, not 2. */
+function toPercent(rate: number): number {
+  // 12 digits drops float noise (0.07 * 100 = 7.000000000000001).
+  return Number((rate * 100).toPrecision(12))
+}
+
 /** A new form, or the draft being edited; `flagKey` from `?flag=`. */
 export function experimentDefaults(
   experiment?: ExperimentResponse,
@@ -83,7 +89,7 @@ export function experimentDefaults(
         ? String(experiment.primary_funnel_id)
         : '',
       secondaryGoalIds: experiment.secondary_goal_ids.map(String),
-      exposurePercent: Math.round(experiment.exposure_sample_rate * 100),
+      exposurePercent: toPercent(experiment.exposure_sample_rate),
       plannedDays: experiment.planned_days,
     }
   const keys = flag?.variants.map((v) => v.key) ?? []
@@ -125,12 +131,26 @@ export function toCreateRequest(
 /**
  * The update request for a draft; the flag cannot change. A cleared
  * hypothesis is sent as `""`, which clears it: `null` would keep the old one.
+ * An exposure left as `current` shows it is not sent, so it stays exactly as
+ * stored.
  */
 export function toUpdateRequest(
-  values: ExperimentFormValues
+  values: ExperimentFormValues,
+  current?: ExperimentResponse
 ): UpdateExperimentRequest {
-  const { flag_key: _flag, ...rest } = toCreateRequest(values)
-  return { ...rest, hypothesis: values.hypothesis }
+  const {
+    flag_key: _flag,
+    exposure_sample_rate,
+    ...rest
+  } = toCreateRequest(values)
+  const unchanged =
+    current &&
+    values.exposurePercent === toPercent(current.exposure_sample_rate)
+  return {
+    ...rest,
+    hypothesis: values.hypothesis,
+    ...(unchanged ? {} : { exposure_sample_rate }),
+  }
 }
 
 /**

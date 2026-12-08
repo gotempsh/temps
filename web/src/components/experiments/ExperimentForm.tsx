@@ -116,7 +116,7 @@ function ExperimentFormBody({
       saved = experiment
         ? await update.mutateAsync({
             path: { project_id: project.id, experiment_id: experiment.id },
-            body: toUpdateRequest(values),
+            body: toUpdateRequest(values, experiment),
           })
         : await create.mutateAsync({
             path: { project_id: project.id },
@@ -378,8 +378,9 @@ function ExperimentFormBody({
           {(props) => (
             <Input
               type="number"
-              min={1}
+              min={0}
               max={100}
+              step="any"
               {...props}
               {...form.register('exposurePercent', { valueAsNumber: true })}
             />
