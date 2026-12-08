@@ -35162,6 +35162,13 @@ export type SandboxInner = {
      */
     node_name: string;
     /**
+     * The name of that user, on a workspace shared with the caller through
+     * its project (`access.shared`), so a client can say whose it is
+     * (temps-native). Absent on the caller's own sandboxes, and when the
+     * creator's user is gone.
+     */
+    owner_name?: string | null;
+    /**
      * The Temps user who created the sandbox (temps-native). A workspace
      * shared through its project shows its creator here, not the caller.
      */

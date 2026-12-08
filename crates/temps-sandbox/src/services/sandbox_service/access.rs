@@ -51,13 +51,13 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QuerySelect};
 use serde::Serialize;
 use temps_auth::permissions::Permission;
 use temps_core::{AuditContext, AuditOperation};
-use temps_entities::sandboxes;
+use temps_entities::{sandboxes, users};
 
-use super::SandboxService;
+use super::{SandboxService, SandboxSummary};
 use crate::error::SandboxError;
 use crate::services::public_id;
 
@@ -177,6 +177,53 @@ impl SandboxAccess {
             acting_user_id: user_id,
             shared: false,
             allowed: SandboxAction::ALL.to_vec(),
+        }
+    }
+}
+
+impl SandboxService {
+    /// Name the creator of every workspace in `summaries` that is shared with
+    /// the caller (`access.shared`), in one query for the whole batch. The
+    /// caller may read the workspace through its project, and the project's
+    /// member list already names its creator to them; only the name is read,
+    /// never an email address. A creator whose user is gone stays unnamed. A
+    /// failed read leaves the names out and is logged: the listing still
+    /// answers.
+    pub async fn fill_owner_names(&self, summaries: &mut [SandboxSummary]) {
+        let shared_owner = |summary: &SandboxSummary| {
+            summary
+                .access
+                .as_ref()
+                .filter(|access| access.shared)
+                .and(summary.owner_user_id)
+        };
+        let owners: std::collections::HashSet<i32> =
+            summaries.iter().filter_map(shared_owner).collect();
+        if owners.is_empty() {
+            return;
+        }
+        let found: Result<Vec<(i32, String)>, sea_orm::DbErr> = users::Entity::find()
+            .select_only()
+            .column(users::Column::Id)
+            .column(users::Column::Name)
+            .filter(users::Column::Id.is_in(owners.iter().copied()))
+            .filter(users::Column::DeletedAt.is_null())
+            .into_tuple()
+            .all(self.db.as_ref())
+            .await;
+        match found {
+            Ok(rows) => {
+                let names: HashMap<i32, String> = rows.into_iter().collect();
+                for summary in summaries.iter_mut() {
+                    summary.owner_name =
+                        shared_owner(summary).and_then(|id| names.get(&id).cloned());
+                }
+            }
+            Err(error) => tracing::warn!(
+                owners = owners.len(),
+                error = %error,
+                "sandbox listing: could not read the names of shared workspaces' creators"
+            ),
         }
     }
 }
@@ -1042,6 +1089,117 @@ mod tests {
         row.iter()
             .map(|(key, value)| (key.to_string(), value.clone()))
             .collect()
+    }
+
+    fn summary_of(row: &sandboxes::Model, access: Option<SandboxAccess>) -> SandboxSummary {
+        let mut summary = SandboxSummary::from(row);
+        summary.access = access;
+        summary
+    }
+
+    #[tokio::test]
+    async fn a_shared_workspace_names_its_creator_in_one_read_and_an_own_one_does_not() {
+        let shared = SandboxAccess {
+            acting_user_id: MEMBER,
+            shared: true,
+            allowed: vec![SandboxAction::Read],
+        };
+        let other_creator = 7;
+        let gone_creator = 9;
+        let rows = [
+            // The caller's own.
+            summary_of(
+                &sandboxes::Model {
+                    user_id: Some(MEMBER),
+                    ..workspace()
+                },
+                Some(SandboxAccess::creator(MEMBER)),
+            ),
+            // Two shared by the same creator, one by another, one whose user is gone.
+            summary_of(&workspace(), Some(shared.clone())),
+            summary_of(&workspace(), Some(shared.clone())),
+            summary_of(
+                &sandboxes::Model {
+                    user_id: Some(other_creator),
+                    ..workspace()
+                },
+                Some(shared.clone()),
+            ),
+            summary_of(
+                &sandboxes::Model {
+                    user_id: Some(gone_creator),
+                    ..workspace()
+                },
+                Some(shared),
+            ),
+            // Built without a caller.
+            summary_of(&workspace(), None),
+        ];
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![
+                    row_values(&[
+                        ("id", sea_orm::Value::Int(Some(CREATOR))),
+                        (
+                            "name",
+                            sea_orm::Value::String(Some(Box::new("Ana Ruiz".to_string()))),
+                        ),
+                    ]),
+                    row_values(&[
+                        ("id", sea_orm::Value::Int(Some(other_creator))),
+                        (
+                            "name",
+                            sea_orm::Value::String(Some(Box::new("Ben Ode".to_string()))),
+                        ),
+                    ]),
+                ]])
+                .into_connection(),
+        );
+        let service = preview_test_service_with_db(db.clone());
+        let mut summaries = rows;
+        service.fill_owner_names(&mut summaries).await;
+
+        let names: Vec<Option<&str>> = summaries
+            .iter()
+            .map(|summary| summary.owner_name.as_deref())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                None,
+                Some("Ana Ruiz"),
+                Some("Ana Ruiz"),
+                Some("Ben Ode"),
+                None,
+                None
+            ]
+        );
+        drop(service);
+        let log = Arc::try_unwrap(db)
+            .expect("only reference")
+            .into_transaction_log();
+        assert_eq!(log.len(), 1, "one read for the whole batch: {log:?}");
+        let sql = format!("{log:?}");
+        assert!(sql.contains("FROM \\\"users\\\""), "{sql}");
+        assert!(sql.contains("deleted_at\\\" IS NULL"), "{sql}");
+        assert!(!sql.contains("email"), "only names are read: {sql}");
+    }
+
+    #[tokio::test]
+    async fn without_a_shared_workspace_no_name_is_read() {
+        let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let service = preview_test_service_with_db(db.clone());
+        let mut summaries = [
+            summary_of(&workspace(), Some(SandboxAccess::creator(CREATOR))),
+            summary_of(&workspace(), None),
+        ];
+        service.fill_owner_names(&mut summaries).await;
+        assert!(summaries.iter().all(|summary| summary.owner_name.is_none()));
+        drop(service);
+        let log = Arc::try_unwrap(db)
+            .expect("only reference")
+            .into_transaction_log();
+        assert!(log.is_empty(), "{log:?}");
     }
 
     #[tokio::test]
