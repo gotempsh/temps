@@ -13072,6 +13072,7 @@ dependencies = [
  "temps-entities",
  "temps-migrations",
  "temps-providers",
+ "temps-teams",
  "temps-test-containers",
  "temps-test-utils",
  "temps-workload",

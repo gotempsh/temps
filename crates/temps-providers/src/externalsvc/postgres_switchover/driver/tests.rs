@@ -8,7 +8,9 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use super::*;
-use crate::externalsvc::postgres_switchover::fence::{is_fence_script, is_unfence_script};
+use crate::externalsvc::postgres_switchover::fence::{
+    is_fence_script, is_standby_lift_script, is_unfence_script,
+};
 
 /// A command that never reached the monitor or the member.
 fn not_started(reason: &str) -> CommandError {
@@ -94,6 +96,7 @@ struct Scripted {
     fence: Mutex<VecDeque<Result<ScriptOutput, CommandError>>>,
     catch_up: Mutex<VecDeque<Result<ScriptOutput, CommandError>>>,
     unfence: Mutex<VecDeque<Result<ScriptOutput, CommandError>>>,
+    standby_lift: Mutex<VecDeque<Result<ScriptOutput, CommandError>>>,
     promotion: Mutex<VecDeque<Result<bool, CommandError>>>,
     calls: Mutex<Vec<String>>,
     /// How long each monitor read takes to answer.
@@ -116,6 +119,7 @@ impl Scripted {
             fence: Mutex::new([ok("temps-fence:2:0/30000100\n")].into()),
             catch_up: Mutex::new([ok("temps-catchup:t:0/30000100\n")].into()),
             unfence: Mutex::new([ok("temps-unfenced\n")].into()),
+            standby_lift: Mutex::new([ok("temps-standby:unfenced\n")].into()),
             promotion: Mutex::new([Ok(true)].into()),
             calls: Mutex::new(Vec::new()),
             monitor_delay: Mutex::new(Duration::ZERO),
@@ -153,6 +157,8 @@ impl SwitchoverHost for Scripted {
             ("fence", &self.fence)
         } else if is_unfence_script(script) {
             ("unfence", &self.unfence)
+        } else if is_standby_lift_script(script) {
+            ("lift-standby", &self.standby_lift)
         } else if script.contains("pg_stat_replication") {
             ("catch-up", &self.catch_up)
         } else {
@@ -183,6 +189,7 @@ fn fast() -> SwitchoverTimings {
         poll: Duration::from_millis(1),
         promotion: Duration::from_millis(50),
         promotion_outcome_settles: Duration::ZERO,
+        rejoin: Duration::from_millis(50),
     }
 }
 
@@ -198,6 +205,7 @@ async fn a_switchover_fences_waits_for_the_target_then_promotes() {
         host.calls(),
         [
             "monitor",
+            "lift-standby:pg-2",
             "fence:pg-1",
             "monitor",
             "catch-up:pg-1",
@@ -241,6 +249,7 @@ async fn a_target_that_loses_its_candidacy_during_the_catch_up_is_not_promoted()
         calls,
         [
             "monitor",
+            "lift-standby:pg-2",
             "fence:pg-1",
             "monitor",
             "catch-up:pg-1",
@@ -309,6 +318,7 @@ async fn a_primary_leaving_synchronous_mode_during_the_fence_aborts_and_unfences
         host.calls(),
         [
             "monitor",
+            "lift-standby:pg-2",
             "fence:pg-1",
             "monitor",
             "monitor",
@@ -435,7 +445,10 @@ async fn a_failed_fence_is_kept_while_the_monitor_cannot_be_read() {
         ),
         "{error}"
     );
-    assert_eq!(host.calls(), ["monitor", "fence:pg-1", "monitor"]);
+    assert_eq!(
+        host.calls(),
+        ["monitor", "lift-standby:pg-2", "fence:pg-1", "monitor"]
+    );
 }
 
 #[tokio::test]
@@ -458,7 +471,13 @@ async fn a_failed_fence_is_lifted() {
     );
     assert_eq!(
         host.calls(),
-        ["monitor", "fence:pg-1", "monitor", "unfence:pg-1"]
+        [
+            "monitor",
+            "lift-standby:pg-2",
+            "fence:pg-1",
+            "monitor",
+            "unfence:pg-1"
+        ]
     );
 }
 
@@ -668,7 +687,7 @@ async fn a_fence_that_never_ran_leaves_the_primary_untouched() {
         ),
         "{error}"
     );
-    assert_eq!(host.calls(), ["monitor", "fence:pg-1"]);
+    assert_eq!(host.calls(), ["monitor", "lift-standby:pg-2", "fence:pg-1"]);
 }
 
 /// A fence that did not answer within its bound may still be applying: an
@@ -693,7 +712,7 @@ async fn a_fence_whose_answer_was_lost_is_kept_rather_than_raced() {
         matches!(&primary_after, PrimaryAfterFailure::KeptReadOnly { reason } if reason.contains("may still be applying")),
         "{primary_after:?}"
     );
-    assert_eq!(host.calls(), ["monitor", "fence:pg-1"]);
+    assert_eq!(host.calls(), ["monitor", "lift-standby:pg-2", "fence:pg-1"]);
 }
 
 #[tokio::test]
@@ -831,4 +850,141 @@ async fn a_stuck_old_primary_is_fenced_again_and_never_lifted() {
         "{calls:?}"
     );
     assert!(!calls.iter().any(|c| c.starts_with("unfence")), "{calls:?}");
+}
+
+/// F-ha-22: a target still carrying the fence of a switchover that demoted
+/// it is unfenced during the preflight, before the primary is touched, so
+/// it takes writes the moment it is promoted.
+#[tokio::test]
+async fn an_earlier_fence_on_the_target_is_lifted_before_the_primary_is_fenced() {
+    let host = Scripted::new(vec![protected()]);
+    *host.standby_lift.lock().unwrap() = [ok("temps-standby:lifted\n")].into();
+    start(&host).await.expect("started");
+    assert_eq!(
+        host.calls(),
+        [
+            "monitor",
+            "lift-standby:pg-2",
+            "fence:pg-1",
+            "monitor",
+            "catch-up:pg-1",
+            "monitor",
+            "promote:default/pg-2"
+        ]
+    );
+}
+
+/// A target whose earlier fence could not be lifted (or that is not in
+/// recovery) is not promoted: it would refuse every write. The primary has
+/// not been touched yet.
+#[tokio::test]
+async fn a_target_whose_earlier_fence_cannot_be_lifted_is_refused_before_the_primary_is_touched() {
+    for answer in [
+        Err(not_started("the member's agent is unreachable")),
+        ok("temps-standby:primary\n"),
+        ok("temps-standby:newer\n"),
+    ] {
+        let host = Scripted::new(vec![protected()]);
+        *host.standby_lift.lock().unwrap() = [answer.clone()].into();
+        let error = start(&host).await.expect_err("refused");
+        assert!(
+            matches!(
+                error,
+                SwitchoverError::Refused(SwitchoverRefusal::TargetStillFenced { ref target, .. })
+                    if target == "pg-2"
+            ),
+            "{answer:?}: {error}"
+        );
+        assert_eq!(host.calls(), ["monitor", "lift-standby:pg-2"], "{answer:?}");
+    }
+}
+
+fn back_as_standby_rows() -> Vec<MonitorNode> {
+    vec![
+        node(1, "pg-1", "catchingup", "catchingup"),
+        node(2, "pg-2", "wait_primary", "wait_primary"),
+    ]
+}
+
+/// F-ha-22: once the promotion is done, the old primary's fence is lifted
+/// as soon as the monitor shows it back as a standby, not before: while
+/// it is still being demoted, nothing is run in it.
+#[tokio::test]
+async fn the_old_primary_fence_is_lifted_once_the_monitor_shows_it_back_as_a_standby() {
+    let host = Scripted::new(vec![promoted(), back_as_standby_rows()]);
+    *host.standby_lift.lock().unwrap() = [ok("temps-standby:lifted\n")].into();
+    let timings = SwitchoverTimings {
+        rejoin: Duration::from_secs(5),
+        ..fast()
+    };
+    let end = lift_fence_once_standby(&host, "pg-1", &timings).await;
+    assert_eq!(end, OldPrimaryFence::Lifted);
+    assert_eq!(host.calls(), ["monitor", "monitor", "lift-standby:pg-1"]);
+}
+
+/// A lift that fails (PostgreSQL restarting as a standby) is tried again;
+/// one that finds the member promoted again since leaves its fence to the
+/// write guard; one that finds no fence reports that.
+#[tokio::test]
+async fn the_old_primary_lift_retries_failures_and_never_lifts_a_primary() {
+    let timings = SwitchoverTimings {
+        rejoin: Duration::from_secs(5),
+        ..fast()
+    };
+    let host = Scripted::new(vec![back_as_standby_rows()]);
+    *host.standby_lift.lock().unwrap() = [
+        Ok(ScriptOutput {
+            exit_code: 2,
+            stdout: String::new(),
+            stderr: "the database system is starting up".to_string(),
+        }),
+        ok("temps-standby:lifted\n"),
+    ]
+    .into();
+    assert_eq!(
+        lift_fence_once_standby(&host, "pg-1", &timings).await,
+        OldPrimaryFence::Lifted
+    );
+    assert_eq!(
+        host.calls(),
+        [
+            "monitor",
+            "lift-standby:pg-1",
+            "monitor",
+            "lift-standby:pg-1"
+        ]
+    );
+
+    for (answer, expected) in [
+        ("temps-standby:primary\n", OldPrimaryFence::NotStandby),
+        ("temps-standby:unfenced\n", OldPrimaryFence::NoFence),
+        ("temps-standby:newer\n", OldPrimaryFence::Newer),
+    ] {
+        let host = Scripted::new(vec![back_as_standby_rows()]);
+        *host.standby_lift.lock().unwrap() = [ok(answer)].into();
+        assert_eq!(
+            lift_fence_once_standby(&host, "pg-1", &timings).await,
+            expected,
+            "{answer:?}"
+        );
+        assert_eq!(host.calls(), ["monitor", "lift-standby:pg-1"]);
+    }
+}
+
+/// An old primary the monitor never shows back as a standby keeps its
+/// fence, and the outcome says why; nothing is run in it.
+#[tokio::test(start_paused = true)]
+async fn an_old_primary_that_never_comes_back_keeps_its_fence_and_says_why() {
+    let host = Scripted::new(vec![promoted()]);
+    let end = lift_fence_once_standby(&host, "pg-1", &fast()).await;
+    let OldPrimaryFence::Kept { reason } = &end else {
+        panic!("{end:?}");
+    };
+    assert!(reason.contains("pg-1 demoted -> catchingup"), "{reason}");
+    assert!(
+        host.calls().iter().all(|c| c == "monitor"),
+        "{:?}",
+        host.calls()
+    );
+    assert!(end.describe("pg-1").contains("refuses app connections"));
 }

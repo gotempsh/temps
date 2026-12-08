@@ -15,12 +15,10 @@ use axum::http::HeaderName;
 use pingora::server::RunArgs;
 use pingora_core::apps::HttpServerOptions;
 use pingora_core::listeners::tls::TlsSettings;
-use pingora_core::listeners::TlsAccept;
+use pingora_core::listeners::{L4BufferSettings, ListenerConfig, TlsAccept};
 use pingora_core::protocols::tls::TlsRef;
 use pingora_core::server::configuration::Opt;
-use pingora_openssl::pkey::PKey;
 use pingora_openssl::ssl::NameType;
-use pingora_openssl::x509::X509;
 use pingora_proxy::ProxyServiceBuilder;
 use std::any::Any;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,6 +37,50 @@ use std::pin::Pin;
 /// The settings cache has a five-second TTL in proxy processes. Polling every
 /// two seconds bounds the delay after an admin save without querying on traffic.
 const FORWARDED_IP_TRUST_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Bytes a downstream connection buffers before writing to the socket.
+///
+/// Pingora's default is 1,460 (one MSS). The response header goes into that
+/// buffer, and a body longer than what is left flushes the header on its
+/// own, so every response over about 1.2 KB cost two sends to the client.
+/// At 4 KiB the header and a small body leave in one send. A larger body
+/// bypasses the buffer exactly as before, and a body written in small
+/// pieces is flushed by Pingora at the end of the response, as before.
+/// Cost: 2.6 KB more per open connection than Pingora's default.
+const DOWNSTREAM_WRITE_BUFFER: usize = 4 * 1024;
+
+/// Bytes a plain-HTTP client connection buffers in front of its reads: none.
+///
+/// Pingora's default gives every connection a 64 KiB read buffer, allocated
+/// at accept and held for the connection's life, idle or not: 64 GB for a
+/// million keep-alive connections. Over plain HTTP it buys little. Pingora
+/// reads request headers and bodies into its own buffers, and a read larger
+/// than the buffer bypasses it anyway, so without one a read goes straight
+/// into Pingora's buffer, one copy fewer.
+const DOWNSTREAM_PLAIN_READ_BUFFER: usize = 0;
+
+/// Bytes a TLS client connection buffers in front of its reads: one record.
+///
+/// OpenSSL reads a record's 5-byte header and then its body. Buffered, both
+/// usually come from one `recv`; unbuffered, every record costs two. A
+/// record carries at most 16 KiB of data, so 16 KiB keeps that saving for a
+/// quarter of Pingora's default.
+const DOWNSTREAM_TLS_READ_BUFFER: usize = 16 * 1024;
+
+/// Buffering for a client-facing listener.
+fn downstream_l4_buffer(tls: bool) -> L4BufferSettings {
+    let read = if tls {
+        DOWNSTREAM_TLS_READ_BUFFER
+    } else {
+        DOWNSTREAM_PLAIN_READ_BUFFER
+    };
+    L4BufferSettings::new(read, DOWNSTREAM_WRITE_BUFFER)
+}
+
+/// A plain TCP client-facing listener.
+fn downstream_tcp_listener(address: &str) -> ListenerConfig {
+    ListenerConfig::tcp(address).l4_buffer(downstream_l4_buffer(false))
+}
 
 /// Apply setup's TLS ownership before accepting requests. External proxies
 /// reach the origin over HTTP even when the public origin is HTTPS. Reuse the
@@ -218,6 +260,24 @@ fn sni_cert_policy(route_table: &CachedPeerTable, sni: &str) -> SniCertPolicy {
     }
 }
 
+/// Hand the connection its certificate chain and key. The objects are
+/// reference counted, so this adds references to the cached ones instead of
+/// copying or parsing anything.
+fn use_identity(
+    ssl: &mut pingora_openssl::ssl::SslRef,
+    identity: &crate::tls_cert_loader::TlsIdentity,
+) -> Result<(), pingora_openssl::error::ErrorStack> {
+    use pingora_openssl::ext;
+    let mut chain = identity.chain.iter();
+    if let Some(leaf) = chain.next() {
+        ext::ssl_use_certificate(ssl, leaf)?;
+    }
+    for cert in chain {
+        ext::ssl_add_chain_cert(ssl, cert)?;
+    }
+    ext::ssl_use_private_key(ssl, &identity.key)
+}
+
 /// Dynamic certificate callback for TLS
 struct DynamicCertLoader {
     cert_loader: Arc<CertificateLoader>,
@@ -237,7 +297,6 @@ struct DynamicCertLoader {
 #[async_trait]
 impl TlsAccept for DynamicCertLoader {
     async fn certificate_callback(&self, ssl_ref: &mut TlsRef) -> () {
-        use pingora_openssl::ext;
         use pingora_openssl::ssl::SslRef;
 
         // TlsRef is a type alias for SslRef when using OpenSSL
@@ -261,50 +320,23 @@ impl TlsAccept for DynamicCertLoader {
             return;
         }
 
-        match self.cert_loader.load_certificate(&sni).await {
-            Ok(Some((certs, key))) => {
-                debug!("Loading {} certificate(s) for {}", certs.len(), sni);
-
-                // Convert rustls certificates to OpenSSL X509
-                for (i, cert_der) in certs.iter().enumerate() {
-                    match X509::from_der(cert_der.as_ref()) {
-                        Ok(cert) => {
-                            if i == 0 {
-                                // First certificate is the leaf certificate
-                                if let Err(e) = ext::ssl_use_certificate(ssl, &cert) {
-                                    debug!("Failed to set certificate for {}: {}", sni, e);
-                                    return;
-                                }
-                            } else {
-                                // Subsequent certificates are chain certificates
-                                if let Err(e) = ext::ssl_add_chain_cert(ssl, &cert) {
-                                    debug!(
-                                        "Failed to add chain certificate {} for {}: {}",
-                                        i, sni, e
-                                    );
-                                    return;
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            debug!("Failed to parse certificate {} for {}: {}", i, sni, e);
-                            return;
-                        }
-                    }
-                }
-
-                // Convert rustls private key to OpenSSL PKey
-                match PKey::private_key_from_der(key.secret_der()) {
-                    Ok(pkey) => {
-                        if let Err(e) = ext::ssl_use_private_key(ssl, &pkey) {
-                            debug!("Failed to set private key for {}: {}", sni, e);
-                            return;
-                        }
-                    }
+        match self.cert_loader.load_cached(&sni).await {
+            Ok(Some(cached)) => {
+                let identity = match cached.openssl_identity() {
+                    Ok(identity) => identity,
                     Err(e) => {
-                        debug!("Failed to parse private key for {}: {}", sni, e);
+                        debug!("Failed to parse the certificate or key for {}: {}", sni, e);
                         return;
                     }
+                };
+                debug!(
+                    "Loading {} certificate(s) for {}",
+                    identity.chain.len(),
+                    sni
+                );
+                if let Err(e) = use_identity(ssl, identity) {
+                    debug!("Failed to set the certificate for {}: {}", sni, e);
+                    return;
                 }
 
                 debug!("Successfully configured TLS for {}", sni);
@@ -909,7 +941,7 @@ pub fn setup_proxy_server(
         .server_options(server_options)
         .build();
 
-    proxy_service.add_tcp(&proxy_config.address);
+    proxy_service.add_listener(downstream_tcp_listener(&proxy_config.address));
     // ADR-107 D3: the control plane's tunnel origin. Pingora cannot add a
     // listener once it runs, so it is bound now whether or not a tunnel runs
     // here yet.
@@ -918,7 +950,7 @@ pub fn setup_proxy_server(
             &proxy_config,
             temps_core::tunnel_origin::tunnel_origin_candidates(),
         )) {
-            proxy_service.add_tcp(&address.to_string());
+            proxy_service.add_listener(downstream_tcp_listener(&address.to_string()));
             origin.mark_bound(address.port());
             info!(%address, "Tunnel origin listener configured for the control plane's tunnels");
         }
@@ -954,7 +986,11 @@ pub fn setup_proxy_server(
         // Enable HTTP/2 via ALPN (Application-Layer Protocol Negotiation)
         tls_settings.enable_h2();
 
-        proxy_service.add_tls_with_settings(tls_address, None, tls_settings);
+        proxy_service.add_listener(
+            ListenerConfig::tcp(tls_address)
+                .tls(tls_settings)
+                .l4_buffer(downstream_l4_buffer(true)),
+        );
         // Runs only on TLS endpoints: Pingora calls it before the handshake.
         proxy_service.endpoints().set_pre_tls_callback(ja4_hook);
         debug!(
@@ -1583,6 +1619,71 @@ mod preflight_bind_tests {
         );
     }
 
+    /// A response header plus a small body must fit the write buffer, so
+    /// they reach the client in one send rather than two.
+    #[test]
+    fn a_header_and_a_small_body_fit_one_downstream_write() {
+        let header = 400;
+        let small_body = 2_500;
+        for tls in [false, true] {
+            assert!(downstream_l4_buffer(tls).write_capacity() >= header + small_body);
+        }
+    }
+
+    /// An idle connection holds no read buffer over plain HTTP and one TLS
+    /// record's worth over TLS, instead of Pingora's 64 KiB on every one.
+    #[test]
+    fn idle_connections_hold_at_most_one_tls_record_of_read_buffer() {
+        assert_eq!(downstream_l4_buffer(false).read_capacity(), 0);
+        assert_eq!(downstream_l4_buffer(true).read_capacity(), 16 * 1024);
+        assert!(
+            downstream_l4_buffer(true).read_capacity()
+                < L4BufferSettings::default().read_capacity()
+        );
+    }
+
+    /// Pingora allocates the future that serves a request when the
+    /// connection is accepted, and holds it while the connection sits idle.
+    /// The proxy context lives inside that future unless it is boxed, which
+    /// doubled what every idle connection held.
+    #[tokio::test]
+    async fn an_idle_connection_holds_no_request_context() {
+        use pingora_core::apps::HttpServerApp;
+        use pingora_core::protocols::http::ServerSession;
+        use pingora_core::upstreams::peer::HttpPeer;
+        use pingora_proxy::{ProxyHttp, Session};
+
+        struct SameContext;
+        #[async_trait]
+        impl ProxyHttp for SameContext {
+            type CTX = <crate::proxy::LoadBalancer as ProxyHttp>::CTX;
+            fn new_ctx(&self) -> Self::CTX {
+                unreachable!("the request future is measured, never polled")
+            }
+            async fn upstream_peer(
+                &self,
+                _: &mut Session,
+                _: &mut Self::CTX,
+            ) -> pingora_core::Result<Box<HttpPeer>> {
+                unreachable!("the request future is measured, never polled")
+            }
+        }
+
+        let conf = Arc::new(pingora_core::server::configuration::ServerConf::default());
+        let proxy = Arc::new(pingora_proxy::http_proxy(&conf, SameContext));
+        let (_shutdown_tx, shutdown) = tokio::sync::watch::channel(false);
+        let session = ServerSession::new_http1(Box::new(std::io::Cursor::new(Vec::<u8>::new())));
+        let request = proxy.process_new_http(session, &shutdown);
+
+        let held = std::mem::size_of_val(&*request);
+        assert!(
+            held <= 8 * 1024,
+            "an idle connection holds a {held}-byte request future; \
+             a {}-byte context inline would add to it",
+            std::mem::size_of::<crate::proxy::ProxyContext>()
+        );
+    }
+
     #[test]
     fn check_address_bindable_succeeds_on_free_port() {
         // Bind to an OS-assigned ephemeral port, then release it immediately so
@@ -1789,3 +1890,6 @@ mod sni_cert_policy_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod tls_identity_tests;

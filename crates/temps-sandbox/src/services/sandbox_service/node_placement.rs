@@ -601,10 +601,11 @@ impl SandboxService {
     /// Replace the `node-<id>` placeholders from `From<&Model>` with real
     /// node names (one query for the whole batch), mark creates still in
     /// progress, and fill in when the stopped-sandbox retention will destroy
-    /// each sandbox.
+    /// each sandbox, and who created each one shared with the caller.
     pub async fn fill_node_names(&self, summaries: &mut [SandboxSummary]) {
         self.mark_creates_in_progress(summaries);
         self.fill_retention_deadlines(summaries).await;
+        self.fill_owner_names(summaries).await;
         let ids: std::collections::HashSet<i32> =
             summaries.iter().filter_map(|s| s.node_id).collect();
         if ids.is_empty() {

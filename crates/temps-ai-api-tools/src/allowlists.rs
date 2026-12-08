@@ -316,6 +316,15 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // What the latest PostgreSQL restore brought back: database and user
     // names, and which linked project reads each. Names only, no secrets.
     "get_restored_databases",
+    // One database on a shared server: the project's databases, their
+    // dumps, restores and schedules. Names, statuses and sizes; no storage
+    // key or credential.
+    "list_project_databases",
+    "list_database_backups",
+    "get_database_backup",
+    "list_database_restores",
+    "get_database_restore",
+    "list_database_backup_schedules",
     // ── Audit trail ──
     "list_audit_logs",
     "get_audit_log",
@@ -678,6 +687,9 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // ── Platform info + update status ──
     // OS type, architecture, and supported platform strings — no secrets.
     "get_platform_info",
+    // The running release tag and build string, so the assistant can say
+    // which version answers. No secrets.
+    "get_platform_version",
     // Which subsystems this process actually provides (serve profile plus a
     // boolean per capability). No secrets, and it is what lets the assistant
     // answer "why can't I create a database here?" with the real reason
@@ -1301,6 +1313,13 @@ pub const AI_WRITE_ALLOWLIST: &[&str] = &[
     "cancel_schedule_run",
     "detach_schedule_service",
     "delete_backup_schedule",
+    // Backing up one database of a shared server, and its schedule. They
+    // take a service id, a database name, a cron expression and a retention;
+    // never a credential. Restoring and deleting a dump stay in the console.
+    "create_database_backup",
+    "create_database_backup_schedule",
+    "update_database_backup_schedule",
+    "delete_database_backup_schedule",
     // ── Domains and certificates ──
     // Registering a domain, ordering and finalizing its certificate and
     // pointing a project at it. DNS provider credentials are stored on

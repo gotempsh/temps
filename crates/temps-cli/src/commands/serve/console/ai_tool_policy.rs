@@ -113,6 +113,10 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "cleanup_expired_backups",
             "delete_access_provider",
             "delete_backup",
+            // One database's dump: deleting it loses the copy, and a restore
+            // can replace a live database when asked to overwrite.
+            "delete_database_backup",
+            "restore_database_backup",
             "delete_connection",
             "delete_delivery_profile",
             "delete_dns_provider",
@@ -540,6 +544,7 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "deploy_from_uploaded_source",
             "download_application_workspace_file",
             "download_autofix_patch",
+            "download_database_backup",
             "download_global_skill_archive",
             "download_global_workspace_file",
             "download_object",

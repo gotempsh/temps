@@ -154,9 +154,22 @@ impl TempsPlugin for InfraPlugin {
                     })?,
             );
 
+            // The build `temps serve` registers before any plugin runs. A host
+            // that registers none (tests, embedded contexts) reports this
+            // crate's version instead.
+            let version = crate::types::PlatformVersion::from_build(
+                context
+                    .get_service::<temps_core::worker_install::PlaneBuild>()
+                    .as_deref()
+                    .map(temps_core::worker_install::PlaneBuild::build)
+                    .unwrap_or_default(),
+            );
+
             // Create PlatformInfoService
             let platform_info_service = Arc::new(
-                PlatformInfoService::with_handle(Arc::new(docker_handle)).with_features(features),
+                PlatformInfoService::with_handle(Arc::new(docker_handle))
+                    .with_features(features)
+                    .with_version(version),
             );
             context.register_service(platform_info_service.clone());
 
@@ -321,6 +334,38 @@ mod tests {
         assert!(matches!(error, PluginError::InitializationFailed(message)
             if message.contains("mode lookup unavailable")));
         assert!(context.get_service::<InfraState>().is_none());
+    }
+
+    /// `GET /platform/version` reports the build `temps serve` registered,
+    /// and this crate's version when nothing was registered.
+    #[tokio::test]
+    async fn the_reported_version_is_the_registered_build() {
+        let context = control_plane_context(mode_database(false));
+        context.register_service(Arc::new(temps_core::worker_install::PlaneBuild::new(
+            "v0.1.0-beta.67 (1a2b3c4) built 2026-01-25 12:34:56 UTC",
+        )));
+        InfraPlugin::new()
+            .register_services(&context)
+            .await
+            .unwrap();
+        let state = context.require_service::<InfraState>();
+        let version = state.platform_info_service().version();
+        assert_eq!(version.version, "v0.1.0-beta.67");
+        assert_eq!(
+            version.build,
+            "v0.1.0-beta.67 (1a2b3c4) built 2026-01-25 12:34:56 UTC"
+        );
+
+        let context = control_plane_context(mode_database(false));
+        InfraPlugin::new()
+            .register_services(&context)
+            .await
+            .unwrap();
+        let state = context.require_service::<InfraState>();
+        assert_eq!(
+            state.platform_info_service().version().version,
+            format!("v{}", env!("CARGO_PKG_VERSION"))
+        );
     }
 
     #[tokio::test]
