@@ -217,7 +217,7 @@ Session recording is configured **on the main provider** via `enableSessionRecor
 </TempsAnalyticsProvider>
 ```
 
-Consent must control the recorder that is actually mounted: derive `enableSessionRecording` from the stored consent and remount the provider when it changes, as in the [consent example](react-analytics-session-recording.md#consent-controls-the-mounted-recorder). A separate `SessionRecordingProvider` + `useSessionRecordingControl` also exist, but the control hook owns state apart from the mounted recorder, so its `disable()` is not a consent boundary. Their **real** APIs (`defaultEnabled`/`persistPreference`, and `{ isEnabled, enable, disable, toggle }`) are documented in the same file — they are NOT `enabled`/`maskAllInputs`/`startRecording`.
+Where consent is required, do not drive it through `enableSessionRecording`: a preference the SDK saved earlier overrides the prop. Leave the provider's recording off and mount `<SessionRecorder>` only after consent, as in the [consent example](react-analytics-session-recording.md#consent-controls-the-mounted-recorder). `SessionRecordingProvider` and `useSessionRecordingControl` also exist, but neither stops a running recorder, so they are not a consent boundary.
 
 ## Verification Checklist
 
