@@ -15,7 +15,14 @@
 //! A trigger fills the three ordering columns on insert, from the version
 //! string and the project's deployments, so every path that registers a
 //! release (event ingest, sessions, the deployment sync of "resolve in the
-//! next release") gets them; existing rows are filled here.
+//! next release") gets them. Existing rows are filled after the migration
+//! commits, by `temps_migrations::backfill_error_release_order` in committed
+//! batches, so no statement rewrites every release while `ALTER TABLE` still
+//! holds its exclusive lock. A release first seen before the first
+//! deployment of its commit also takes that deployment's time and id there,
+//! before it is marked as ordered by it. Until its batch runs, a row
+//! compares by the time it was first seen, and "resolve in the next
+//! release" adopts the deployment order of the releases it reads.
 //! `error_release_cmp(a, b)` returns -1, 0 or 1.
 //!
 //! `semver` is `{major, minor, patch, 1}` for a release and
@@ -124,17 +131,17 @@ impl MigrationTrait for Migration {
                      END
                  $$;
 
-                 -- A release first seen before the first deployment of its
-                 -- commit takes that deployment's time before it is marked
-                 -- as ordered by it: once marked, nothing adopts it again.
-                 UPDATE error_releases f SET (released_at, deployment_id) = (
-                     SELECT d.created_at, d.id FROM deployments d
-                     WHERE d.project_id = f.project_id AND d.commit_sha = f.version
-                     ORDER BY d.created_at, d.id LIMIT 1)
-                 WHERE EXISTS (SELECT 1 FROM deployments d
-                               WHERE d.project_id = f.project_id AND d.commit_sha = f.version);
-
-                 UPDATE error_releases SET version = version;"#,
+                 -- Existing rows are rewritten after the migration commits,
+                 -- in committed batches up to the newest row now present
+                 -- (temps_migrations::backfill_error_release_order).
+                 CREATE TABLE IF NOT EXISTS error_release_order_backfill (
+                     singleton boolean PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+                     last_id integer NOT NULL,
+                     cursor_id integer NOT NULL DEFAULT 0
+                 );
+                 INSERT INTO error_release_order_backfill (last_id)
+                     SELECT MAX(id) FROM error_releases HAVING MAX(id) IS NOT NULL
+                     ON CONFLICT DO NOTHING;"#,
             )
             .await?;
         Ok(())
@@ -144,7 +151,8 @@ impl MigrationTrait for Migration {
         manager
             .get_connection()
             .execute_unprepared(
-                "DROP FUNCTION IF EXISTS error_release_cmp(error_releases, error_releases);
+                "DROP TABLE IF EXISTS error_release_order_backfill;
+                 DROP FUNCTION IF EXISTS error_release_cmp(error_releases, error_releases);
                  DROP FUNCTION IF EXISTS error_release_pre_cmp(text, text);
                  DROP TRIGGER IF EXISTS error_release_order_columns ON error_releases;
                  DROP FUNCTION IF EXISTS error_release_order_columns();

@@ -12256,6 +12256,31 @@ async fn test_error_group_short_ids_backfill_in_first_seen_order_and_keep_counti
     db.execute_unprepared(&group(blog, "only", 3)).await?;
 
     Migrator::up(&db, Some(1)).await?;
+    // The migration adds the columns and the trigger only: existing groups
+    // are numbered afterwards, in committed batches.
+    let unnumbered: i64 = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM error_groups WHERE short_id_number IS NULL".to_string(),
+        ))
+        .await?
+        .expect("count")
+        .try_get("", "n")?;
+    assert_eq!(unnumbered, 4, "the migration rewrites no existing group");
+    // A group created before the backfill runs takes the counter's number;
+    // the backfill continues after it instead of reusing it.
+    db.execute_unprepared(&group(blog, "between", 0)).await?;
+    temps_migrations::backfill_error_group_short_ids(&db).await?;
+    let marker_left: bool = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT to_regclass('error_group_short_id_backfill') IS NOT NULL AS present"
+                .to_string(),
+        ))
+        .await?
+        .expect("marker")
+        .try_get("", "present")?;
+    assert!(!marker_left, "a finished backfill removes its marker");
     let numbers = || {
         db.query_all(sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Postgres,
@@ -12283,7 +12308,8 @@ async fn test_error_group_short_ids_backfill_in_first_seen_order_and_keep_counti
     assert_eq!(
         read(numbers().await?)?,
         expected(&[
-            ("blog", "only", 1),
+            ("blog", "between", 1),
+            ("blog", "only", 2),
             ("shop", "oldest", 1),
             ("shop", "middle", 2),
             ("shop", "newest", 3),
@@ -12297,16 +12323,7 @@ async fn test_error_group_short_ids_backfill_in_first_seen_order_and_keep_counti
         .await?;
     let after = read(numbers().await?)?;
     assert!(after.contains(&("shop".to_string(), "after upgrade".to_string(), 4)));
-    assert!(after.contains(&("blog".to_string(), "after upgrade".to_string(), 2)));
-    // The unique index refuses a duplicate number in one project.
-    assert!(db
-        .execute_unprepared(&format!(
-            "INSERT INTO error_groups (title, error_type, first_seen, last_seen, total_count, \
-             status, project_id, created_at, updated_at, short_id_number) \
-             VALUES ('dup', 'TypeError', now(), now(), 1, 'unresolved', {shop}, now(), now(), 2)"
-        ))
-        .await
-        .is_err());
+    assert!(after.contains(&("blog".to_string(), "after upgrade".to_string(), 3)));
 
     // Only the target was applied above, so one step reverts exactly it.
     Migrator::down(&db, Some(1)).await?;
@@ -12323,8 +12340,9 @@ async fn test_error_group_short_ids_backfill_in_first_seen_order_and_keep_counti
         .await?;
 
     Migrator::up(&db, None).await?;
+    temps_migrations::backfill_error_group_short_ids(&db).await?;
     let renumbered = read(numbers().await?)?;
-    assert_eq!(renumbered.len(), 7);
+    assert_eq!(renumbered.len(), 8);
     assert!(renumbered.contains(&("shop".to_string(), "after downgrade".to_string(), 5)));
     Ok(())
 }
@@ -12404,6 +12422,20 @@ async fn test_error_release_order_backfill_takes_the_deployment_time_of_a_deploy
     .await?;
 
     Migrator::up(&db, Some(1)).await?;
+    let untouched: bool = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT NOT ordered_by_deployment AND semver IS NULL AS untouched \
+             FROM error_releases WHERE version = 'abc1234'"
+                .to_string(),
+        ))
+        .await?
+        .expect("release exists")
+        .try_get("", "untouched")?;
+    assert!(untouched, "the migration rewrites no existing release");
+    temps_migrations::backfill_error_release_order(&db).await?;
+    // Run again, as on the next boot: the finished backfill left no marker.
+    temps_migrations::backfill_error_release_order(&db).await?;
     let row = db
         .query_one(sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Postgres,
@@ -12491,6 +12523,7 @@ async fn test_error_release_order_backfills_semver_and_compares_releases() -> an
     }
 
     Migrator::up(&db, Some(1)).await?;
+    temps_migrations::backfill_error_release_order(&db).await?;
     let parsed = db
         .query_all(sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Postgres,

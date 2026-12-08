@@ -12,22 +12,27 @@
 //!   with one upsert, so every path that creates a group (ingest, split,
 //!   tests) gets one, and two concurrent creations in the same project wait
 //!   on the counter row instead of reading the same maximum.
-//! - Existing groups are numbered per project in `first_seen` order, one
-//!   project per statement, and each counter starts after its project's
-//!   highest number.
+//! - Existing groups are numbered per project in `first_seen` order after the
+//!   migration commits, by `temps_migrations::backfill_error_group_short_ids`
+//!   in committed batches, so no statement rewrites every group while
+//!   `ALTER TABLE` still holds its exclusive lock. Each batch locks the
+//!   project's counter row first, the same row the trigger takes, so a group
+//!   created meanwhile and a backfilled one never share a number. The
+//!   one-row `error_group_short_id_backfill` table marks the work as pending
+//!   and is dropped when it is done, so a later boot checks one row.
 //! - `error_groups.resolved_in_release`: the release (a commit SHA, for a
 //!   git deployment) a commit message ("Fixes SLUG-12") resolved the group
 //!   in. Only an event from that release or a newer one reopens it.
-//! - A unique index on `(project_id, short_id_number)` backs the counter.
-//!   `error_groups` holds one row per issue, not per event, and migrations
-//!   run before ingest starts, so the build blocks nothing.
+//! - The unique index on `(project_id, short_id_number)` is built
+//!   concurrently after boot (`temps_schema`'s post-migration indexes), not
+//!   here, where its build would block writes to `error_groups`.
 //!
 //! `down` drops the trigger, the counters and both columns: the numbers can be
 //! recomputed from `first_seen`, but numbers already quoted in commits would
 //! change, so a downgrade loses them.
 
 use sea_orm_migration::prelude::*;
-use sea_orm_migration::sea_orm::{ConnectionTrait, DbBackend, Statement};
+use sea_orm_migration::sea_orm::ConnectionTrait;
 
 #[derive(DeriveMigrationName)]
 pub struct Migration;
@@ -57,47 +62,15 @@ impl MigrationTrait for Migration {
              END $$;
              DROP TRIGGER IF EXISTS error_group_assign_short_id ON error_groups;
              CREATE TRIGGER error_group_assign_short_id BEFORE INSERT ON error_groups
-                 FOR EACH ROW EXECUTE FUNCTION error_group_assign_short_id();",
+                 FOR EACH ROW EXECUTE FUNCTION error_group_assign_short_id();
+             CREATE TABLE IF NOT EXISTS error_group_short_id_backfill (
+                 singleton boolean PRIMARY KEY DEFAULT TRUE CHECK (singleton)
+             );
+             INSERT INTO error_group_short_id_backfill (singleton) VALUES (TRUE)
+                 ON CONFLICT DO NOTHING;",
         )
         .await?;
 
-        // Backfill one project at a time, so no statement touches more than
-        // one project's groups.
-        let projects = db
-            .query_all(Statement::from_string(
-                DbBackend::Postgres,
-                "SELECT DISTINCT project_id FROM error_groups WHERE short_id_number IS NULL",
-            ))
-            .await?;
-        for row in projects {
-            let project_id: i32 = row.try_get("", "project_id")?;
-            db.execute(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                "UPDATE error_groups g SET short_id_number = numbered.n + offset_by.base \
-                 FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY first_seen, id) AS n \
-                       FROM error_groups WHERE project_id = $1 AND short_id_number IS NULL) numbered, \
-                      (SELECT COALESCE(MAX(short_id_number), 0) AS base \
-                       FROM error_groups WHERE project_id = $1) offset_by \
-                 WHERE g.id = numbered.id",
-                [project_id.into()],
-            ))
-            .await?;
-            db.execute(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                "INSERT INTO error_group_short_id_counters (project_id, last_number) \
-                 SELECT $1, COALESCE(MAX(short_id_number), 0) FROM error_groups WHERE project_id = $1 \
-                 ON CONFLICT (project_id) DO UPDATE \
-                 SET last_number = GREATEST(error_group_short_id_counters.last_number, EXCLUDED.last_number)",
-                [project_id.into()],
-            ))
-            .await?;
-        }
-
-        db.execute_unprepared(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_error_groups_project_short_id \
-             ON error_groups (project_id, short_id_number)",
-        )
-        .await?;
         Ok(())
     }
 
@@ -109,6 +82,7 @@ impl MigrationTrait for Migration {
                  DROP FUNCTION IF EXISTS error_group_assign_short_id();
                  DROP INDEX IF EXISTS idx_error_groups_project_short_id;
                  DROP TABLE IF EXISTS error_group_short_id_counters;
+                 DROP TABLE IF EXISTS error_group_short_id_backfill;
                  ALTER TABLE error_groups DROP COLUMN IF EXISTS short_id_number;
                  ALTER TABLE error_groups DROP COLUMN IF EXISTS resolved_in_release;",
             )

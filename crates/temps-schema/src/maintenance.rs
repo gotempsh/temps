@@ -46,6 +46,9 @@ struct ReferenceIndex {
     /// migrations: `error_events` and `proxy_logs` are hypertables
     /// (`m20250101_000001_initial_schema`), the other tables are not.
     hypertable: bool,
+    /// A unique index. Only a plain table's index can be unique here: a
+    /// hypertable's unique index must include its time column.
+    unique: bool,
 }
 
 const REFERENCE_INDEXES: &[ReferenceIndex] = &[
@@ -56,6 +59,7 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
         key: None,
         partial: false,
         hypertable: false,
+        unique: false,
     },
     ReferenceIndex {
         name: "idx_error_events_ip_geolocation",
@@ -64,6 +68,7 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
         key: None,
         partial: true,
         hypertable: true,
+        unique: false,
     },
     ReferenceIndex {
         name: "idx_proxy_logs_ip_geolocation",
@@ -72,6 +77,7 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
         key: None,
         partial: true,
         hypertable: true,
+        unique: false,
     },
     ReferenceIndex {
         name: "idx_visitor_ip_address",
@@ -80,6 +86,7 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
         key: None,
         partial: true,
         hypertable: false,
+        unique: false,
     },
     ReferenceIndex {
         name: "idx_performance_metrics_ip_address",
@@ -88,6 +95,7 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
         key: None,
         partial: true,
         hypertable: false,
+        unique: false,
     },
     ReferenceIndex {
         name: "idx_audit_logs_ip_address",
@@ -96,6 +104,7 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
         key: None,
         partial: true,
         hypertable: false,
+        unique: false,
     },
     // Not an IP reference: the deleted-project image cleanup and the nightly
     // sweep of orphaned images ask which deployments still name a given
@@ -108,6 +117,7 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
         key: None,
         partial: true,
         hypertable: false,
+        unique: false,
     },
     // Not an IP reference either: the visitors list filters by the user id
     // `identify` sets (ADR 109 D4), and finding a person's other devices asks
@@ -120,6 +130,7 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
         key: None,
         partial: true,
         hypertable: false,
+        unique: false,
     },
     // Not an IP reference either: records the platform observes about a
     // workload (its recorded outbound connections) are read by the workload,
@@ -134,6 +145,22 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
         key: Some("workload_kind, workload_id, timestamp DESC"),
         partial: true,
         hypertable: true,
+        unique: false,
+    },
+    // Error groups are looked up by their short ID (`SHOP-12`), and the
+    // number is unique per project. The insert trigger hands numbers out
+    // from a per-project counter, so the index only backs what the counter
+    // already guarantees; building it inside the migration would block
+    // writes to error_groups for the whole scan
+    // (`m20261209_000001_error_group_short_ids`).
+    ReferenceIndex {
+        name: "idx_error_groups_project_short_id",
+        table: "error_groups",
+        column: "short_id_number",
+        key: Some("project_id, short_id_number"),
+        partial: false,
+        hypertable: false,
+        unique: true,
     },
 ];
 
@@ -155,7 +182,8 @@ impl ReferenceIndex {
             )
         } else {
             format!(
-                "CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} ON {table} ({key}){predicate}",
+                "CREATE {unique}INDEX CONCURRENTLY IF NOT EXISTS {name} ON {table} ({key}){predicate}",
+                unique = if self.unique { "UNIQUE " } else { "" },
                 name = self.name,
                 table = self.table,
                 key = self.key.unwrap_or(self.column),
@@ -1516,10 +1544,12 @@ mod tests {
     fn plain_table_reference_indexes_build_concurrently() {
         for index in REFERENCE_INDEXES.iter().filter(|i| !i.hypertable) {
             let sql = index.create_sql();
-            assert!(
-                sql.starts_with("CREATE INDEX CONCURRENTLY IF NOT EXISTS "),
-                "{sql}"
-            );
+            let create = if index.unique {
+                "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS "
+            } else {
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS "
+            };
+            assert!(sql.starts_with(create), "{sql}");
             assert!(!sql.contains("transaction_per_chunk"), "{sql}");
             assert!(
                 index
@@ -1602,6 +1632,19 @@ mod tests {
     }
 
     #[test]
+    fn error_group_short_ids_are_unique_per_project_once_numbered() {
+        let index = REFERENCE_INDEXES
+            .iter()
+            .find(|index| index.name == "idx_error_groups_project_short_id")
+            .expect("the short ID index is built after boot");
+        assert_eq!(
+            index.create_sql(),
+            "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_error_groups_project_short_id \
+             ON error_groups (project_id, short_id_number)"
+        );
+    }
+
+    #[test]
     fn visitors_are_indexed_by_user_id_for_identity_lookups() {
         let index = REFERENCE_INDEXES
             .iter()
@@ -1619,7 +1662,13 @@ mod tests {
         for index in REFERENCE_INDEXES {
             let sql = index.create_sql();
             let partial = sql.contains(&format!("WHERE {} IS NOT NULL", index.column));
-            assert_eq!(partial, index.column != "last_seen", "{sql}");
+            // A unique index covers every row: a partial one would let a
+            // number repeat among the rows it leaves out.
+            assert_eq!(
+                partial,
+                index.column != "last_seen" && !index.unique,
+                "{sql}"
+            );
             assert!(sql.contains("IF NOT EXISTS"), "{sql}");
         }
         let mut names: Vec<_> = REFERENCE_INDEXES.iter().map(|i| i.name).collect();
