@@ -171,6 +171,12 @@ impl ExportService {
                 "event_name must be 1 to 200 characters",
             ));
         }
+        if query.after_id.is_some() && query.start.is_none() {
+            return Err(InsightsError::validation(
+                project_id,
+                "after_id resumes at a timestamp: pass it with start",
+            ));
+        }
         self.ensure_project(project_id).await?;
         let slot = ExportSlot::acquire(&self.running, project_id, self.limits).ok_or(
             InsightsError::Busy {
@@ -185,7 +191,7 @@ impl ExportService {
             end: window.end,
             event_name: query.event_name.clone(),
             include_crawlers: query.include_crawlers.unwrap_or(false),
-            after: None,
+            after: query.after_id.map(|id| (window.start, id)),
             limit: page_rows(0, max_rows),
         };
         let dependency = |operation: &str, e: temps_analytics_events::services::EventsError| {
@@ -461,8 +467,8 @@ impl EventStream {
 fn write_truncation(out: &mut String, max_rows: u64, last: Option<(DateTime<Utc>, i64)>) {
     let resume = match last {
         Some((timestamp, id)) => format!(
-            "; export again with start={} and skip ids up to {id} at that timestamp",
-            timestamp.to_rfc3339_opts(SecondsFormat::Millis, true)
+            "; export again with start={}&after_id={id}",
+            timestamp.to_rfc3339_opts(SecondsFormat::AutoSi, true)
         ),
         None => String::new(),
     };

@@ -532,7 +532,7 @@ its method and a stable hash, never by its path.
   `max_rows + 1` (`AnalyticsEvents::count_event_pages`, both backends), so
   an export `max_rows` cuts short says so: `X-Temps-Export-Truncated: true`
   and a last row whose first cell starts with `#truncated` and names the
-  timestamp and id to resume after. Query strings, full URLs and user
+  `start` and `after_id` to resume with. Query strings, full URLs and user
   agents are not exported, and text a spreadsheet would run as a formula
   (leading `=`, `+`, `-`, `@`, tab, carriage return or line feed) is
   prefixed with `'`. Breakdowns (at most 100 values)

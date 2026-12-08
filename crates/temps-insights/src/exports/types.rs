@@ -33,6 +33,10 @@ pub struct EventExportQuery {
     pub include_crawlers: Option<bool>,
     /// Stop after this many events, 1 to 1,000,000. Default 1,000,000.
     pub max_rows: Option<u64>,
+    /// Resume a truncated export: skip events at exactly `start` whose id is
+    /// at or below this one. Needs `start`; both come from the `#truncated`
+    /// row.
+    pub after_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize, IntoParams)]

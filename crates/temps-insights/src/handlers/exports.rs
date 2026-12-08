@@ -84,8 +84,8 @@ fn csv_response(export: CsvExport) -> Response {
 /// days (default the last 30) and at most `max_rows` events (default and
 /// most 1,000,000). When `max_rows` leaves matching events out, the
 /// `X-Temps-Export-Truncated` header is `true` and the last row's first
-/// cell starts with `#truncated` and names the timestamp and id to resume
-/// from; otherwise the header is `false`. Columns: id,
+/// cell starts with `#truncated` and names the `start` and `after_id` to
+/// resume with; otherwise the header is `false`. Columns: id,
 /// timestamp, environment_id, session_id, visitor_id, event_type,
 /// event_name, pathname, page_title, referrer_hostname, channel,
 /// utm_source, utm_medium, utm_campaign, browser, operating_system,
@@ -106,7 +106,7 @@ fn csv_response(export: CsvExport) -> Response {
     responses(
         (status = 200, description = "The events, as CSV", content_type = "text/csv", body = String,
             headers(("X-Temps-Export-Truncated" = String, description = "`true` when max_rows left matching events out (the last row is then a `#truncated` marker), else `false`"))),
-        (status = 400, description = "Invalid window, max_rows or event_name"),
+        (status = 400, description = "Invalid window, max_rows or event_name, or after_id without start"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Insufficient permissions (requires analytics:read; deployment tokens are refused)"),
         (status = 404, description = "Project not found"),

@@ -2892,7 +2892,8 @@ impl crate::services::traits::AnalyticsEvents for AnalyticsEventsService {
                   AND ($4::int IS NULL OR e.environment_id = $4)
                   AND ($5::text IS NULL OR e.event_name = $5)
                   AND ($6 OR e.is_crawler = false)
-                LIMIT $7
+                  AND ($7::timestamptz IS NULL OR (e.timestamp, e.id) > ($7::timestamptz, $8::bigint))
+                LIMIT $9
             ) capped
             "#,
             vec![
@@ -2902,6 +2903,8 @@ impl crate::services::traits::AnalyticsEvents for AnalyticsEventsService {
                 q.scope.environment_id.into(),
                 q.event_name.clone().into(),
                 q.include_crawlers.into(),
+                q.after.map(|(at, _)| at).into(),
+                q.after.map(|(_, id)| id).unwrap_or(0).into(),
                 cap.into(),
             ],
         ))

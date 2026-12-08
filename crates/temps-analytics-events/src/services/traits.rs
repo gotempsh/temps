@@ -122,7 +122,7 @@ pub trait AnalyticsEvents: Send + Sync {
     async fn query_event_page(&self, q: EventPageSpec) -> Result<Vec<ExportEvent>, EventsError>;
 
     /// How many events [`query_event_page`](Self::query_event_page) would
-    /// export for `q` from its start (ignoring `after` and `limit`),
+    /// export for `q` from its start or `after` cursor (ignoring `limit`),
     /// counting no further than `cap`: an export asks for `max_rows + 1` to
     /// know whether `max_rows` cuts it.
     async fn count_event_pages(&self, q: EventPageSpec, cap: u64) -> Result<u64, EventsError>;

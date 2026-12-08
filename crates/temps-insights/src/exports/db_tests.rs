@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use chrono::{Duration, Utc};
 use futures_util::StreamExt;
-use sea_orm::{ActiveModelTrait, DatabaseConnection, Set};
+use sea_orm::{ActiveModelTrait, ConnectionTrait, DatabaseConnection, Set};
 use temps_analytics_events::services::AnalyticsEventsService;
 use temps_analytics_funnels::services::FunnelService;
 use temps_entities::{funnel_steps, funnels};
@@ -33,6 +33,7 @@ fn events_query(max_rows: Option<u64>) -> EventExportQuery {
         environment_id: None,
         include_crawlers: None,
         max_rows,
+        after_id: None,
     }
 }
 
@@ -107,7 +108,7 @@ async fn events_stream_oldest_first_and_stop_at_max_rows() {
     let second_id = lines[2].split(',').next().expect("id");
     assert!(
         lines[3].starts_with(&format!("\"{TRUNCATED_MARKER}: stopped at max_rows=2"))
-            && lines[3].contains(&format!("skip ids up to {second_id} ")),
+            && lines[3].contains(&format!("&after_id={second_id}")),
         "the marker names where to resume: {}",
         lines[3]
     );
@@ -321,4 +322,83 @@ async fn a_client_that_stops_reading_loses_its_export_slot() {
     let error = first.expect_err("a stalled export is cut off");
     assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
     assert!(body.next().await.is_none());
+}
+
+/// A truncated export resumes from its `#truncated` row even when the next
+/// event is in the same millisecond: nothing is repeated or skipped.
+#[tokio::test]
+async fn a_truncated_export_resumes_within_one_millisecond() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db: Arc<DatabaseConnection> = test_db.connection_arc();
+    let (project_id, env) = create_project(db.as_ref(), "export-resume").await;
+    let visitor = create_visitor(db.as_ref(), project_id, env, "v-1", None, None, 1).await;
+    for path in ["/first", "/second"] {
+        create_event(
+            db.as_ref(),
+            project_id,
+            env,
+            visitor,
+            "page_view",
+            None,
+            path,
+            "Firefox",
+            1,
+        )
+        .await;
+    }
+    // Both in one millisecond, with the microseconds PostgreSQL keeps.
+    db.execute(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "UPDATE events SET timestamp = date_trunc('milliseconds', now() - interval '1 hour') \
+             + interval '250 microseconds' WHERE project_id = $1",
+        [project_id.into()],
+    ))
+    .await
+    .expect("same instant");
+    let service = service(&db);
+    let first = service
+        .events(project_id, &events_query(Some(1)), Utc::now())
+        .await
+        .expect("first");
+    assert_eq!(first.truncated, Some(true));
+    let first = text(first).await;
+    assert!(first.contains("/first"), "{first}");
+    let marker = first.lines().last().expect("marker");
+    let (start, after_id) = marker
+        .split_once("start=")
+        .and_then(|(_, rest)| rest.trim_end_matches([',', '"']).split_once("&after_id="))
+        .expect("resume parameters");
+
+    let rest = service
+        .events(
+            project_id,
+            &EventExportQuery {
+                start: Some(start.parse().expect("start")),
+                after_id: Some(after_id.parse().expect("after_id")),
+                ..events_query(Some(1))
+            },
+            Utc::now(),
+        )
+        .await
+        .expect("resume");
+    assert_eq!(rest.truncated, Some(false), "one event is left");
+    let rest = text(rest).await;
+    assert_eq!(rest.lines().count(), 2, "{rest}");
+    assert!(rest.contains("/second"), "{rest}");
+
+    let error = service
+        .events(
+            project_id,
+            &EventExportQuery {
+                after_id: Some(1),
+                ..events_query(None)
+            },
+            Utc::now(),
+        )
+        .await
+        .err()
+        .expect("after_id needs start");
+    assert!(error.to_string().contains("start"), "{error}");
 }

@@ -1106,6 +1106,10 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
         cap: u64,
     ) -> Result<u64, EventsError> {
         q.validate().map_err(EventsError::Validation)?;
+        let (after_flag, after_ms, after_id) = match q.after {
+            Some((at, id)) => (1i32, to_unix_milli(at), id),
+            None => (0, 0, 0),
+        };
         let count = self
             .client
             .query(
@@ -1115,6 +1119,7 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
                        AND timestamp < fromUnixTimestamp64Milli(?) \
                        AND (? = 0 OR environment_id = ?) AND (? = 0 OR event_name = ?) \
                        AND (? = 1 OR is_crawler = 0) \
+                       AND (? = 0 OR (timestamp, event_id) > (fromUnixTimestamp64Milli(?), ?)) \
                      LIMIT ? \
                  )",
             )
@@ -1126,6 +1131,9 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
             .bind(i32::from(q.event_name.is_some()))
             .bind(q.event_name.clone().unwrap_or_default())
             .bind(i32::from(q.include_crawlers))
+            .bind(after_flag)
+            .bind(after_ms)
+            .bind(after_id)
             .bind(cap)
             .fetch_one::<u64>()
             .await
@@ -3314,6 +3322,41 @@ mod tests {
             .await
             .expect("split retention");
         assert_retention_reads_one_environment(&split);
+    }
+
+    /// A resumed export counts and reads only what follows its `(timestamp,
+    /// id)` cursor, within one millisecond too.
+    #[tokio::test]
+    async fn ch_event_pages_resume_within_one_millisecond() {
+        use crate::services::queries::EventPageSpec;
+        let Some((backend, client, _container)) = setup_clickhouse().await else {
+            println!("SKIPPED: ClickHouse container unavailable — this test asserted NOTHING");
+            return;
+        };
+        let now = Utc::now();
+        let at = (now - Duration::hours(1)).timestamp_millis();
+        let rows = [
+            make_row(1, 55, "s", Some(1), "page_view", "page_view", at),
+            make_row(2, 55, "s", Some(1), "page_view", "page_view", at),
+        ];
+        insert_rows(&client, &rows).await;
+        let start = chrono::DateTime::from_timestamp_millis(at).expect("timestamp");
+        let resumed = EventPageSpec {
+            scope: AnalyticsScope::project(55),
+            start,
+            end: now,
+            event_name: None,
+            include_crawlers: false,
+            after: Some((start, 1)),
+            limit: 1,
+        };
+        let count = backend
+            .count_event_pages(resumed.clone(), 10)
+            .await
+            .expect("count");
+        assert_eq!(count, 1);
+        let page = backend.query_event_page(resumed).await.expect("page");
+        assert_eq!(page.iter().map(|e| e.id).collect::<Vec<_>>(), vec![2]);
     }
 
     /// Same seed and expectations as
