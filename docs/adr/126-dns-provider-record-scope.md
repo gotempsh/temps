@@ -1,0 +1,49 @@
+<!--
+SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+SPDX-License-Identifier: MIT OR Apache-2.0
+-->
+
+# ADR-126: A DNS provider can be limited to part of its zones
+
+**Status:** Accepted
+**Date:** 2026-12-08
+
+Related: ADR-031 (managed DNS records and Cloudflare's proxied mode), ADR-069 (make it reachable).
+
+## Context
+
+An operator with `example.com` at Cloudflare wants Temps to publish apps as `<name>.apps.example.com`, and wants a guarantee that Temps never adds, changes or removes any other record in `example.com`, even though the Cloudflare token can edit the whole zone.
+
+Temps had no way to say that. A managed domain must be a zone apex: verifying `apps.example.com` fails with "the provider hosts it in zone 'example.com'; manage 'example.com' instead", because record names are computed relative to the managed domain and a sub-zone origin would make them wrong. Managing `example.com` then lets every writer (deployment and generated hostnames, reachability, tunnels, ACME DNS-01, email DNS, domain delivery, the record editor) touch any name in it.
+
+## Decision
+
+### D1. The scope is a column on the provider
+
+`dns_providers.record_scope` (`text[]`, nullable) lists the domains the provider may touch; each admits itself and every name under it. NULL, the default for every existing provider, keeps whole zones. It is set when a provider is added or edited, in the console and through `POST`/`PUT /dns-providers`, and the audit log records the value it was set to.
+
+It is on the provider, not on the managed domain, because the provider (its token) is what can write: one rule per credential holds for every zone that credential reaches, including zones added later. The managed domain stays the real zone (`example.com`), so zone lookups, record names and ACME challenge names are unchanged.
+
+### D2. Enforced where provider clients are made
+
+`DnsProviderService::create_provider_instance` wraps the client of a scoped provider in `ScopedDnsProvider`. Every DNS read and write in Temps goes through a client made there, so no caller can forget the check.
+
+- A create, update, upsert, delete or remove of a record whose name is not in the scope fails with `DnsError::OutsideRecordScope`, naming the operation, the record, the zone, the provider and the scope, before the provider is called. An update or delete by record ID reads the record first, so a record outside the scope cannot be changed or moved through its ID.
+- "Under" is by whole labels, ASCII case-insensitive and ignoring a trailing dot: `apps.example.com` admits `apps.example.com`, `*.apps.example.com` and `_acme-challenge.myapp.apps.example.com`, and refuses `example.com`, `evilapps.example.com` and `apps.example.com.attacker.test`.
+- Ownership registry records (`_temps-owned-a.<name>`) sit under the name they mark, so an in-scope record's marker is in scope too.
+
+### D3. Records outside the scope are not read either
+
+Listing a zone returns only the records in the scope, and asking for one record by a name outside it fails like a write does. Temps then never shows, compares against or decides from records it may not manage: the record editor lists the scope only, and a planner never reports "a record someone else created is already there" for a name it could not change anyway.
+
+### D4. The planner offers what the scope allows
+
+- An address in the scope is in the zone: "Straight to …" writes its record (DNS-01 certificate), and a new tunnel publishes its CNAME. Suggested addresses are `<project>.<scope entry>`.
+- An address in the zone but outside the scope counts as unmanaged: only "a DNS record you add" is offered, with a warning saying which provider limits it and to what. When that option is not available either, the plan is blocked with the same reason.
+- "Straight to …" asks whether the record is proxied when the zone's provider can proxy it, defaulting to the zone's setting. Cloudflare's free certificate covers one level below the zone only and ADR-031 refuses a deeper proxied record, so for `myapp.apps.example.com` the record is DNS only and the plan says why. Proxying such names needs Advanced Certificate Manager, which Temps does not detect.
+
+## Consequences
+
+- Writers outside the scope now fail loudly instead of writing: a preview domain or generated hostnames configured outside the scope report the refusal on their sync. The operator moves them under the scope or widens it.
+- An update or delete by ID costs one extra zone listing on a scoped provider; the control plane does these rarely.
+- Rolling back to a binary without the column ignores the scope (writes anywhere in the zone again); the column stays and applies again after upgrading.

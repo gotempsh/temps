@@ -26,7 +26,8 @@ use crate::errors::DnsError;
 use crate::providers::{
     AzureProvider, BunnyProvider, CloudflareCredentials, CloudflareProvider, DigitalOceanProvider,
     DnsProvider, DnsProviderType, GcpProvider, ManualDnsProvider, NamecheapProvider,
-    PebbleDnsProvider, PowerDnsProvider, ProviderCredentials, Route53Provider,
+    PebbleDnsProvider, PowerDnsProvider, ProviderCredentials, RecordScope, Route53Provider,
+    ScopedDnsProvider,
 };
 use crate::services::hostname_sync::{self, ConflictDecisions, HostnameModeResult};
 use temps_config::AppSettings;
@@ -49,6 +50,9 @@ pub struct CreateProviderRequest {
     pub provider_type: DnsProviderType,
     pub credentials: ProviderCredentials,
     pub description: Option<String>,
+    /// The names the provider may touch, as typed (see [`RecordScope`]);
+    /// empty for whole zones.
+    pub record_scope: Vec<String>,
 }
 
 /// Request to update an existing DNS provider
@@ -58,6 +62,9 @@ pub struct UpdateProviderRequest {
     pub credentials: Option<ProviderCredentials>,
     pub description: Option<String>,
     pub is_active: Option<bool>,
+    /// `None` leaves the record scope as it is; an empty list removes it
+    /// (whole zones again); entries set it (see [`RecordScope`]).
+    pub record_scope: Option<Vec<String>>,
 }
 
 /// Request to add a domain to be managed by a provider
@@ -133,6 +140,8 @@ impl DnsProviderService {
             request.name, request.provider_type
         );
 
+        let record_scope = RecordScope::parse(&request.record_scope)?;
+
         // Serialize credentials to JSON
         let credentials_json = serde_json::to_string(&request.credentials)?;
 
@@ -148,6 +157,7 @@ impl DnsProviderService {
             credentials: Set(encrypted_credentials),
             is_active: Set(true),
             description: Set(request.description),
+            record_scope: Set(record_scope.map(|scope| scope.entries().to_vec())),
             ..Default::default()
         };
 
@@ -353,6 +363,12 @@ impl DnsProviderService {
         id: i32,
         request: UpdateProviderRequest,
     ) -> Result<dns_providers::Model, DnsError> {
+        // Validated before anything is locked or written.
+        let record_scope = request
+            .record_scope
+            .as_deref()
+            .map(RecordScope::parse)
+            .transpose()?;
         let transaction = self.db.begin().await?;
         let provider = Self::lock_provider(&transaction, id).await?;
         if request.is_active == Some(false) && provider.is_active {
@@ -380,6 +396,10 @@ impl DnsProviderService {
 
         if let Some(is_active) = request.is_active {
             active_model.is_active = Set(is_active);
+        }
+
+        if let Some(scope) = record_scope {
+            active_model.record_scope = Set(scope.map(|scope| scope.entries().to_vec()));
         }
 
         let result = active_model.update(&transaction).await?;
@@ -566,7 +586,27 @@ impl DnsProviderService {
         }
     }
 
+    /// The provider's client, limited to its record scope when it has one
+    /// (see [`ScopedDnsProvider`]). Every DNS read and write Temps makes
+    /// goes through a client built here, so the scope holds for all of them.
     pub fn create_provider_instance(
+        &self,
+        provider: &dns_providers::Model,
+    ) -> Result<Box<dyn DnsProvider>, DnsError> {
+        let instance = self.create_unscoped_instance(provider)?;
+        Ok(
+            match RecordScope::from_stored(provider.record_scope.as_deref()) {
+                Some(scope) => Box::new(ScopedDnsProvider::new(
+                    instance,
+                    scope,
+                    provider.name.clone(),
+                )),
+                None => instance,
+            },
+        )
+    }
+
+    fn create_unscoped_instance(
         &self,
         provider: &dns_providers::Model,
     ) -> Result<Box<dyn DnsProvider>, DnsError> {
@@ -1057,7 +1097,7 @@ impl DnsProviderService {
             None
         } else {
             Some(format!(
-                "Managed domain '{managed}' is not a DNS zone apex at provider {provider_id}: the provider hosts it in zone '{zone}'. Manage '{zone}' instead"
+                "Managed domain '{managed}' is not a DNS zone apex at provider {provider_id}: the provider hosts it in zone '{zone}'. Manage '{zone}' instead; to keep Temps to '{managed}', set the provider's \"Only manage records under\" to '{managed}'"
             ))
         }
     }
@@ -1883,9 +1923,128 @@ mod upstream_tests {
             description: None,
             last_used_at: None,
             last_error: None,
+            record_scope: None,
             created_at: now,
             updated_at: now,
         }
+    }
+
+    fn manual_provider(
+        record_scope: Option<Vec<String>>,
+    ) -> (DnsProviderService, dns_providers::Model) {
+        let encryption = Arc::new(EncryptionService::new_from_password("test"));
+        let credentials = encryption.encrypt_string("{}").expect("encrypt");
+        let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let service = DnsProviderService::new(db, encryption);
+        let provider = dns_providers::Model {
+            provider_type: "manual".to_string(),
+            credentials,
+            record_scope,
+            ..dns_provider(5, "Manual (example)", true)
+        };
+        (service, provider)
+    }
+
+    fn txt(name: &str) -> crate::providers::DnsRecordRequest {
+        crate::providers::DnsRecordRequest {
+            name: name.to_string(),
+            content: crate::providers::DnsRecordContent::TXT {
+                content: "challenge".to_string(),
+            },
+            ttl: Some(60),
+            proxied: false,
+        }
+    }
+
+    /// The scope is applied where every client is made: a write outside it
+    /// is refused before the provider is asked, one inside reaches it (the
+    /// manual provider then says it writes nothing).
+    #[tokio::test]
+    async fn clients_of_a_scoped_provider_refuse_writes_outside_the_scope() {
+        let (service, provider) = manual_provider(Some(vec!["apps.example.com".to_string()]));
+        let client = service.create_provider_instance(&provider).expect("client");
+        let refused = client
+            .create_record("example.com", txt("_acme-challenge.www"))
+            .await
+            .expect_err("outside the scope");
+        match refused {
+            DnsError::OutsideRecordScope {
+                name,
+                provider,
+                scope,
+                ..
+            } => {
+                assert_eq!(name, "_acme-challenge.www.example.com");
+                assert_eq!(provider, "Manual (example)");
+                assert_eq!(scope, "apps.example.com");
+            }
+            other => panic!("expected OutsideRecordScope, got {other:?}"),
+        }
+        let inside = client
+            .create_record("example.com", txt("_acme-challenge.myapp.apps"))
+            .await
+            .expect_err("the manual provider writes nothing");
+        assert!(
+            !matches!(inside, DnsError::OutsideRecordScope { .. }),
+            "{inside:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn clients_of_an_unscoped_provider_are_not_limited() {
+        for scope in [None, Some(Vec::new())] {
+            let (service, provider) = manual_provider(scope);
+            let client = service.create_provider_instance(&provider).expect("client");
+            let error = client
+                .create_record("example.com", txt("www"))
+                .await
+                .expect_err("the manual provider writes nothing");
+            assert!(
+                !matches!(error, DnsError::OutsideRecordScope { .. }),
+                "{error:?}"
+            );
+        }
+    }
+
+    /// A bad scope is refused before the provider row is touched: the mock
+    /// database has no results, so any query would fail differently.
+    #[tokio::test]
+    async fn a_scope_that_is_not_a_domain_is_refused_before_any_write() {
+        let (service, _) = manual_provider(None);
+        let error = service
+            .update(
+                5,
+                UpdateProviderRequest {
+                    name: None,
+                    credentials: None,
+                    description: None,
+                    is_active: None,
+                    record_scope: Some(vec!["*.apps.example.com".to_string()]),
+                },
+            )
+            .await
+            .expect_err("refused");
+        assert!(
+            matches!(&error, DnsError::Validation(m) if m.contains("*.apps.example.com")),
+            "{error:?}"
+        );
+        let error = service
+            .create(CreateProviderRequest {
+                name: "scoped".to_string(),
+                provider_type: DnsProviderType::Manual,
+                credentials: ProviderCredentials::Cloudflare(CloudflareCredentials {
+                    api_token: "not-used".to_string(),
+                    account_id: None,
+                }),
+                description: None,
+                record_scope: vec!["apps".to_string()],
+            })
+            .await
+            .expect_err("refused");
+        assert!(
+            matches!(&error, DnsError::Validation(m) if m.contains("'apps'")),
+            "{error:?}"
+        );
     }
 
     #[test]
@@ -2225,6 +2384,11 @@ mod upstream_tests {
         assert!(error.contains("'app.example.com'"), "{error}");
         assert!(error.contains("provider 7"), "{error}");
         assert!(error.contains("'example.com'"), "{error}");
+        // It points at the record scope, which is how a subdomain is managed.
+        assert!(
+            error.contains("\"Only manage records under\" to 'app.example.com'"),
+            "{error}"
+        );
     }
 
     /// Adopt and skip decisions only resolve the conflicts of a DNS sync. An
@@ -2515,6 +2679,7 @@ mod upstream_tests {
             credentials: None,
             description: None,
             is_active: Some(false),
+            record_scope: None,
         }
     }
 

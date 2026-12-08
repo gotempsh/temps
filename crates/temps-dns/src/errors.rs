@@ -176,6 +176,20 @@ pub enum DnsError {
     #[error("DNS provider '{provider}' does not support proxied records; disable proxying for this record or use a provider with proxy support (e.g. Cloudflare)")]
     ProxyNotSupportedByProvider { provider: String },
 
+    /// A record outside the provider's record scope ("delegated
+    /// subdomain"): Temps refused to touch it, before calling the provider.
+    #[error("DNS provider '{provider}' may only manage records under {scope}; refusing to {operation} '{name}' in zone {zone}. Use a hostname under {scope}, or widen the provider's record scope under Settings → DNS providers")]
+    OutsideRecordScope {
+        /// `create`, `update`, `write`, `delete` or `read`.
+        operation: &'static str,
+        /// The record's fully qualified name.
+        name: String,
+        zone: String,
+        provider: String,
+        /// The scope's entries, comma-separated.
+        scope: String,
+    },
+
     /// A domain delivery apply found its DNS provider or managed zone gone,
     /// deactivated, unverified, or no longer auto-managed when it went to
     /// reserve the binding.

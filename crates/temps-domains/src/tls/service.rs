@@ -1868,6 +1868,7 @@ mod tests {
                     provider_type: DnsProviderType::Pebble,
                     credentials: ProviderCredentials::Pebble(PebbleCredentials { management_url }),
                     description: None,
+                    record_scope: Vec::new(),
                 })
                 .await
                 .expect("create provider");
@@ -2398,6 +2399,7 @@ mod tests {
                     account_id: None,
                 }),
                 description: None,
+                record_scope: Vec::new(),
             })
             .await
             .expect("create provider");
@@ -2591,6 +2593,7 @@ mod tests {
                     management_url: dns_server.uri(),
                 }),
                 description: None,
+                record_scope: Vec::new(),
             })
             .await
             .expect("create provider");

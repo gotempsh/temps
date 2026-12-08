@@ -80,6 +80,11 @@ pub const FIELD_TOKEN: &str = "cloudflare_api_token";
 /// What a tunnel address answers besides HTTPS (ADR 070): an
 /// [`HttpPolicy`] value.
 pub const FIELD_HTTP_POLICY: &str = "http_policy";
+/// Whether the record Temps writes for a direct address is proxied by the
+/// zone's provider (Cloudflare's orange cloud): `proxied` or `dns_only`.
+pub const FIELD_DNS_PROXY: &str = "dns_proxy";
+const DNS_PROXIED: &str = "proxied";
+const DNS_ONLY: &str = "dns_only";
 /// The teams that may sign in to a signed-in address (ADR 065 D7).
 pub const FIELD_GATE_TEAMS: &str = "gate_teams";
 /// The users that may sign in to a signed-in address (ADR 065 D7).
@@ -158,12 +163,50 @@ pub struct ZoneFact {
     /// Records Temps writes in the zone are proxied by the provider
     /// (Cloudflare's orange cloud) unless a write says otherwise (ADR 031).
     pub proxied_by_default: bool,
+    /// The names the zone's provider may touch, when the operator limited
+    /// it to part of the zone (a delegated subdomain such as
+    /// `apps.example.com` in `example.com`); `None`: the whole zone.
+    pub record_scope: Option<temps_dns::RecordScope>,
 }
 
 impl ZoneFact {
     /// Whether the zone's provider can proxy a record (Cloudflare).
     pub fn can_proxy(&self) -> bool {
         self.provider_type == "cloudflare"
+    }
+
+    fn name(&self) -> String {
+        self.domain.trim_end_matches('.').to_ascii_lowercase()
+    }
+
+    /// Whether `address` is the zone or under it, by whole labels.
+    fn contains(&self, address: &str) -> bool {
+        let zone = self.name();
+        address == zone || address.ends_with(&format!(".{zone}"))
+    }
+
+    /// Whether Temps may write `address`'s records in this zone: it is in
+    /// the zone and in the provider's record scope, if it has one.
+    pub fn admits(&self, address: &str) -> bool {
+        self.contains(address)
+            && self
+                .record_scope
+                .as_ref()
+                .is_none_or(|scope| scope.covers(address))
+    }
+
+    /// The domains addresses are suggested under: the zone, or the scope's
+    /// entries inside it when the provider is limited to part of the zone.
+    pub fn suggestion_domains(&self) -> Vec<String> {
+        match &self.record_scope {
+            None => vec![self.name()],
+            Some(scope) => scope
+                .entries()
+                .iter()
+                .filter(|entry| self.contains(entry))
+                .cloned()
+                .collect(),
+        }
     }
 }
 
@@ -791,15 +834,44 @@ pub fn new_tunnel_confirmation(facts: &PlanFacts, host: &str) -> Option<String> 
     }
 }
 
-/// The managed zone an address is in: the most specific one.
+/// The managed zone an address is in, the most specific one, when Temps
+/// may write the address's records there: a zone whose provider is limited
+/// to a record scope that leaves the address out does not count (see
+/// [`zone_scoped_out`]).
 pub fn zone_for<'a>(address: &str, zones: &'a [ZoneFact]) -> Option<&'a ZoneFact> {
     zones
         .iter()
-        .filter(|z| {
-            let zone = z.domain.trim_end_matches('.').to_ascii_lowercase();
-            address == zone || address.ends_with(&format!(".{zone}"))
-        })
+        .filter(|z| z.admits(address))
         .max_by_key(|z| z.domain.len())
+}
+
+/// The managed zone `address` is in whose provider may not write it, being
+/// limited to a record scope that leaves it out, when no zone admits it.
+/// Temps cannot point such an address at anything through DNS: the user
+/// adds its record, or picks an address in the scope.
+pub fn zone_scoped_out<'a>(address: &str, zones: &'a [ZoneFact]) -> Option<&'a ZoneFact> {
+    if zone_for(address, zones).is_some() {
+        return None;
+    }
+    zones
+        .iter()
+        .filter(|z| z.contains(address) && !z.admits(address))
+        .max_by_key(|z| z.domain.len())
+}
+
+/// Why Temps cannot write `shown`'s records in `zone`.
+pub fn scoped_out_reason(zone: &ZoneFact, shown: &str) -> String {
+    let scope = zone
+        .record_scope
+        .as_ref()
+        .map(|s| s.describe())
+        .unwrap_or_default();
+    format!(
+        "{} manages {} but may only write records under {scope}, so Temps cannot write          {shown}'s DNS record. Use an address under {scope}, or widen what {} may manage          under DNS providers.",
+        zone.provider_name,
+        zone.name(),
+        zone.provider_name
+    )
 }
 
 /// The zone for an address no provider manages yet: its last two labels.
@@ -882,7 +954,7 @@ pub fn suggest_address(facts: &PlanFacts) -> Option<String> {
         .zones
         .iter()
         .filter(|z| z.verified)
-        .map(|z| z.domain.trim_end_matches('.').to_ascii_lowercase());
+        .flat_map(ZoneFact::suggestion_domains);
     usable_tunnels
         .chain(zones)
         .map(|domain| format!("{label}.{domain}"))
@@ -1100,14 +1172,115 @@ pub fn direct_for(facts: &PlanFacts, kind: PlanOptionKind) -> Option<&DirectIngr
 }
 
 /// How the record a direct option writes is served, for its step label.
-fn proxy_state(zone: &ZoneFact) -> String {
-    match (zone.can_proxy(), zone.proxied_by_default) {
-        (true, true) => format!("(proxied by {}, as the zone's default)", zone.provider_name),
-        (true, false) => format!(
-            "(DNS only: {}'s proxy off, as the zone's default)",
-            zone.provider_name
-        ),
-        (false, _) => "(DNS only)".to_string(),
+/// How the record Temps writes for `host` in `zone` is served, as a step
+/// says it. `proxied` is what the write asks for.
+fn proxy_state(zone: &ZoneFact, host: &str, proxied: bool) -> String {
+    let provider = &zone.provider_name;
+    let default = if proxied == zone.proxied_by_default {
+        ", as the zone's default"
+    } else {
+        ""
+    };
+    if !zone.can_proxy() {
+        "(DNS only)".to_string()
+    } else if below_free_certificate(host, &zone.name()) {
+        format!("(DNS only: {provider}'s free certificate does not cover it proxied)")
+    } else if proxied {
+        format!("(proxied by {provider}{default})")
+    } else {
+        format!("(DNS only: {provider}'s proxy off{default})")
+    }
+}
+
+/// Whether the record Temps writes for `host` in `zone` may be proxied, and
+/// whether it is by default. Cloudflare's free certificate covers one level
+/// below the zone only, so a deeper proxied record fails TLS at its edge
+/// and the write is refused (ADR 031); such a record is DNS only.
+fn dns_proxy_choices(zone: &ZoneFact, host: &str) -> (bool, bool) {
+    if !zone.can_proxy() || below_free_certificate(host, &zone.name()) {
+        (false, false)
+    } else {
+        (true, zone.proxied_by_default)
+    }
+}
+
+/// The choice between a proxied and a DNS-only record for `host`, the
+/// zone's default first.
+fn dns_proxy_field(zone: &ZoneFact, host: &str, ip: std::net::IpAddr, default: bool) -> SetupField {
+    let provider = &zone.provider_name;
+    let proxied = FieldChoice {
+        value: DNS_PROXIED.to_string(),
+        label: format!("Proxied through {provider}"),
+        help: Some(format!(
+            "{host} resolves to {provider}'s addresses: visitors connect to {provider}, which \
+             forwards to {ip}, so the server's address stays out of DNS."
+        )),
+    };
+    let dns_only = FieldChoice {
+        value: DNS_ONLY.to_string(),
+        label: "DNS only".to_string(),
+        help: Some(format!(
+            "{host} resolves to {ip}: visitors connect to the server directly."
+        )),
+    };
+    SetupField {
+        key: FIELD_DNS_PROXY.to_string(),
+        label: "How the record is served".to_string(),
+        help: Some(format!(
+            "Left unanswered: {}, as {} is set to.",
+            if default { "proxied" } else { "DNS only" },
+            zone.name()
+        )),
+        kind: FieldKind::Choice {
+            choices: if default {
+                vec![proxied, dns_only]
+            } else {
+                vec![dns_only, proxied]
+            },
+        },
+        required: false,
+        placeholder: Some(if default { DNS_PROXIED } else { DNS_ONLY }.to_string()),
+    }
+}
+
+/// Whether the record an applied `option` writes is proxied: the answer,
+/// else the default the plan showed. `None` for an option that writes no
+/// record through a zone; `Some(false)` when the option offers no choice
+/// (the provider cannot proxy, or the host is below its free certificate);
+/// `Err` for an answer the option does not offer.
+pub fn chosen_dns_proxy(option: &PlanOption, answer: Option<&str>) -> Result<Option<bool>, String> {
+    if option.kind != PlanOptionKind::DirectManagedDns {
+        return Ok(None);
+    }
+    let Some(field) = option.fields.iter().find(|f| f.key == FIELD_DNS_PROXY) else {
+        return Ok(Some(false));
+    };
+    let value = answer
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .or(field.placeholder.as_deref())
+        .unwrap_or_default();
+    match value {
+        DNS_PROXIED => Ok(Some(true)),
+        DNS_ONLY => Ok(Some(false)),
+        other => Err(format!(
+            "`{other}` is not one of the choices for how the record is served: \
+             `{DNS_PROXIED}`, `{DNS_ONLY}`."
+        )),
+    }
+}
+
+/// Say in the DNS record step how the record is served, once the choice is
+/// known at apply.
+pub fn place_dns_proxy_note(steps: &mut [PlanStep], zone: &ZoneFact, host: &str, proxied: bool) {
+    for step in steps
+        .iter_mut()
+        .filter(|s| s.kind == StepKind::SetDnsRecord)
+    {
+        if let Some(at) = step.label.rfind(" (") {
+            step.label.truncate(at);
+        }
+        step.label = format!("{} {}", step.label, proxy_state(zone, host, proxied));
     }
 }
 
@@ -1122,7 +1295,8 @@ fn dns_only_warning(
     ip: std::net::IpAddr,
     zone: &ZoneFact,
 ) -> Option<String> {
-    if !zone.can_proxy() || zone.proxied_by_default {
+    let (offered, proxied) = dns_proxy_choices(zone, shown);
+    if !offered || proxied {
         return None;
     }
     let console_behind_proxy = facts.control_plane_hosts.iter().flatten().any(|h| {
@@ -1694,9 +1868,21 @@ pub fn plan(facts: &PlanFacts, providers: &ProviderRegistry) -> ReachabilityPlan
     }
     if let (Some(direct), Some(zone), None) = (managed_direct, managed_zone, &dns_blocked) {
         let ip = direct.ips[0];
+        let (proxy_offered, proxied) = dns_proxy_choices(zone, &shown);
         let mut warnings = Vec::new();
         if let Some(warning) = dns_only_warning(facts, &shown, ip, zone) {
             warnings.push(warning);
+        }
+        if zone.can_proxy() && !proxy_offered && zone.proxied_by_default {
+            warnings.push(format!(
+                "{} proxies {}'s records by default, but its free certificate covers one level \
+                 below {} only: proxied, {shown} would fail TLS at {}'s edge, so its record is \
+                 DNS only and visitors connect straight to {ip}.",
+                zone.provider_name,
+                zone.name(),
+                zone.name(),
+                zone.provider_name
+            ));
         }
         if let PlannedRecord::Present { record } = &existing {
             if record.content != ip.to_string() {
@@ -1721,7 +1907,11 @@ pub fn plan(facts: &PlanFacts, providers: &ProviderRegistry) -> ReachabilityPlan
                 step(StepKind::AttachDomain, attach_label.clone()),
                 step(
                     StepKind::SetDnsRecord,
-                    format!("{} {}", dns_label(ip, zone), proxy_state(zone)),
+                    format!(
+                        "{} {}",
+                        dns_label(ip, zone),
+                        proxy_state(zone, &shown, proxied)
+                    ),
                 ),
                 step(
                     StepKind::IssueCertificate,
@@ -1732,7 +1922,11 @@ pub fn plan(facts: &PlanFacts, providers: &ProviderRegistry) -> ReachabilityPlan
                 ),
                 step(StepKind::CheckReachability, format!("Check {shown}")),
             ],
-            fields: with_address(Vec::new()),
+            fields: with_address(if proxy_offered {
+                vec![dns_proxy_field(zone, &shown, ip, proxied)]
+            } else {
+                Vec::new()
+            }),
             warnings,
             confirmation: None,
         });
@@ -1893,6 +2087,30 @@ pub fn plan(facts: &PlanFacts, providers: &ProviderRegistry) -> ReachabilityPlan
             warnings: Vec::new(),
             confirmation: None,
         });
+    }
+
+    // A provider limited to a record scope that leaves the address out
+    // can write none of its records: only the record the user adds is left,
+    // and it says why.
+    if let Some(zone) = address
+        .as_deref()
+        .and_then(|host| zone_scoped_out(host, &facts.zones))
+    {
+        let reason = scoped_out_reason(zone, &shown);
+        drafts.retain(|d| d.kind == PlanOptionKind::DirectManualDns);
+        for draft in &mut drafts {
+            draft.warnings.push(reason.clone());
+        }
+        blocked_reasons.insert(
+            0,
+            PlanBlocked {
+                reason,
+                action: Some(
+                    ReachAction::new(ActionKind::OpenIngress, "Open DNS providers")
+                        .with_href(DNS_PROVIDERS_PATH),
+                ),
+            },
+        );
     }
 
     if let Some(warning) = &made_public {
@@ -2942,6 +3160,7 @@ mod tests {
             verified: true,
             auto_manage: true,
             proxied_by_default: false,
+            record_scope: None,
         }
     }
 
@@ -5866,5 +6085,200 @@ mod tests {
             ..base()
         });
         assert_eq!(signed_in.gate, Some(GateKind::Temps));
+    }
+
+    /// `example.com` at Cloudflare, with the provider limited to
+    /// `apps.example.com` (a delegated subdomain).
+    fn scoped_zone(proxied_by_default: bool) -> ZoneFact {
+        ZoneFact {
+            record_scope: temps_dns::RecordScope::parse(&["apps.example.com"])
+                .expect("valid scope"),
+            proxied_by_default,
+            ..zone("example.com", "cloudflare")
+        }
+    }
+
+    fn scoped_facts(requested: Option<&str>, takes_port_80: bool) -> PlanFacts {
+        PlanFacts {
+            directs: vec![direct(takes_port_80)],
+            zones: vec![scoped_zone(false)],
+            cloudflare_accounts: vec![NamedId {
+                id: 3,
+                name: "cf".into(),
+            }],
+            tunnel_workers: vec![worker()],
+            requested: requested.map(Into::into),
+            ..base()
+        }
+    }
+
+    #[test]
+    fn a_zone_admits_only_names_in_its_providers_scope() {
+        let zones = vec![scoped_zone(false)];
+        for inside in ["apps.example.com", "myapp.apps.example.com"] {
+            assert!(zone_for(inside, &zones).is_some(), "{inside}");
+            assert!(zone_scoped_out(inside, &zones).is_none(), "{inside}");
+        }
+        for outside in [
+            "example.com",
+            "myapp.example.com",
+            "myapp.evilapps.example.com",
+        ] {
+            assert!(zone_for(outside, &zones).is_none(), "{outside}");
+            assert_eq!(
+                zone_scoped_out(outside, &zones).map(|z| z.domain.as_str()),
+                Some("example.com"),
+                "{outside}"
+            );
+        }
+        // Not in the zone at all: neither.
+        assert!(zone_for("apps.example.com.attacker.test", &zones).is_none());
+        assert!(zone_scoped_out("apps.example.com.attacker.test", &zones).is_none());
+    }
+
+    #[test]
+    fn a_scoped_provider_writes_the_record_for_an_address_in_its_scope() {
+        let planned = plan(&scoped_facts(Some("myapp.apps.example.com"), true));
+        // Temps writes the record (directly, or the tunnel's CNAME): no
+        // "record you add".
+        assert_eq!(
+            kinds(&planned),
+            vec![PlanOptionKind::DirectManagedDns, PlanOptionKind::NewTunnel]
+        );
+        let direct = &planned.options[0];
+        assert_eq!(direct.title, "Straight to edge-1");
+        assert!(direct.steps.iter().any(|s| s.kind == StepKind::SetDnsRecord
+            && s.label
+                .contains("Point myapp.apps.example.com at 203.0.113.5 in example.com")));
+        // The tunnel's DNS lives in the provider's real zone.
+        assert!(planned.options[1]
+            .steps
+            .iter()
+            .any(|s| s.label == "Let Temps manage DNS for example.com"));
+    }
+
+    #[test]
+    fn a_scoped_provider_suggests_addresses_in_its_scope() {
+        let planned = plan(&scoped_facts(None, true));
+        assert_eq!(planned.address.as_deref(), Some("myapp.apps.example.com"));
+    }
+
+    #[test]
+    fn an_address_outside_the_scope_falls_back_to_a_record_the_user_adds() {
+        for host in ["myapp.example.com", "myapp.evilapps.example.com"] {
+            let planned = plan(&scoped_facts(Some(host), true));
+            assert_eq!(
+                kinds(&planned),
+                vec![PlanOptionKind::DirectManualDns],
+                "{host}: no option may write a record outside the scope"
+            );
+            let warning = planned.options[0].warnings.join(" ");
+            assert!(
+                warning.contains(
+                    "cf manages example.com but may only write records under apps.example.com"
+                ),
+                "{warning}"
+            );
+            assert!(warning.contains(host), "{warning}");
+        }
+        // Without a direct ingress for HTTP-01 nothing is left, and the
+        // plan says why first.
+        let planned = plan(&scoped_facts(Some("myapp.example.com"), false));
+        assert!(planned.options.is_empty());
+        let blocked = planned.blocked.expect("blocked");
+        assert!(
+            blocked
+                .reason
+                .contains("may only write records under apps.example.com"),
+            "{}",
+            blocked.reason
+        );
+    }
+
+    fn direct_option(planned: &ReachabilityPlan) -> &PlanOption {
+        planned
+            .options
+            .iter()
+            .find(|o| o.kind == PlanOptionKind::DirectManagedDns)
+            .expect("the direct option with managed DNS")
+    }
+
+    #[test]
+    fn the_record_temps_writes_is_proxied_as_the_user_chooses() {
+        let facts = PlanFacts {
+            directs: vec![direct(true)],
+            zones: vec![ZoneFact {
+                proxied_by_default: true,
+                ..zone("example.com", "cloudflare")
+            }],
+            requested: Some("myapp.example.com".into()),
+            ..base()
+        };
+        let planned = plan(&facts);
+        let option = direct_option(&planned);
+        let field = option
+            .fields
+            .iter()
+            .find(|f| f.key == FIELD_DNS_PROXY)
+            .expect("the proxy choice");
+        assert_eq!(field.placeholder.as_deref(), Some("proxied"));
+        assert!(!field.required);
+        assert_eq!(chosen_dns_proxy(option, None), Ok(Some(true)));
+        assert_eq!(chosen_dns_proxy(option, Some("")), Ok(Some(true)));
+        assert_eq!(chosen_dns_proxy(option, Some("dns_only")), Ok(Some(false)));
+        assert!(chosen_dns_proxy(option, Some("orange")).is_err());
+        assert!(option
+            .steps
+            .iter()
+            .any(|s| s.label.ends_with("(proxied by cf, as the zone's default)")));
+
+        // Applied DNS only, the step says so.
+        let mut steps = option.steps.clone();
+        place_dns_proxy_note(&mut steps, &facts.zones[0], "myapp.example.com", false);
+        assert!(steps.iter().any(|s| s.kind == StepKind::SetDnsRecord
+            && s.label == "Point myapp.example.com at 203.0.113.5 in example.com (DNS only: cf's proxy off)"));
+
+        // A provider that cannot proxy asks nothing and writes DNS only.
+        let facts = PlanFacts {
+            zones: vec![zone("example.com", "route53")],
+            ..facts
+        };
+        let planned = plan(&facts);
+        let option = direct_option(&planned);
+        assert!(option.fields.iter().all(|f| f.key != FIELD_DNS_PROXY));
+        assert_eq!(chosen_dns_proxy(option, None), Ok(Some(false)));
+    }
+
+    #[test]
+    fn a_record_below_the_free_certificate_is_dns_only_and_says_why() {
+        let facts = PlanFacts {
+            zones: vec![scoped_zone(true)],
+            ..scoped_facts(Some("myapp.apps.example.com"), true)
+        };
+        let planned = plan(&facts);
+        let option = direct_option(&planned);
+        assert!(option.fields.iter().all(|f| f.key != FIELD_DNS_PROXY));
+        assert_eq!(chosen_dns_proxy(option, None), Ok(Some(false)));
+        assert!(option.steps.iter().any(|s| s.kind == StepKind::SetDnsRecord
+            && s.label
+                .ends_with("(DNS only: cf's free certificate does not cover it proxied)")));
+        let warnings = option.warnings.join(" ");
+        assert!(
+            warnings.contains("free certificate covers one level below example.com only"),
+            "{warnings}"
+        );
+        // The "turn proxying on" advice would not work here.
+        assert!(!warnings.contains("turn on"), "{warnings}");
+    }
+
+    #[test]
+    fn options_other_than_the_direct_one_answer_no_proxy_choice() {
+        let planned = plan(&scoped_facts(Some("myapp.apps.example.com"), true));
+        let tunnel = planned
+            .options
+            .iter()
+            .find(|o| o.kind == PlanOptionKind::NewTunnel)
+            .expect("tunnel");
+        assert_eq!(chosen_dns_proxy(tunnel, Some("proxied")), Ok(None));
     }
 }

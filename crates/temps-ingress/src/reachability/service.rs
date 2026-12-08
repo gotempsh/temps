@@ -76,12 +76,12 @@ use super::plan::{
     access_choice, access_policy_answer, AccessChoice, AccessProviderFact, FIELD_ACCESS_PROVIDER,
 };
 use super::plan::{
-    address_for_audience, choice, chosen_http_policy, direct_for, environment_hosts_tunnel,
-    fingerprint, gate_allow_answer, guess_zone, place_http_policy_steps, plan, planned_record,
-    private_worker, record_type_of, records_to_read, tunnel_domain_for, tunnel_route,
-    unique_tunnel_name, zone_for, NamedId, PlanFacts, PrivateWorkerFact, ServeEntryFact,
-    ServiceSeen, TailnetWorkerFact, ZoneFact, FIELD_ADDRESS, FIELD_DNS_PROVIDER, FIELD_HTTP_POLICY,
-    FIELD_TOKEN,
+    address_for_audience, choice, chosen_dns_proxy, chosen_http_policy, direct_for,
+    environment_hosts_tunnel, fingerprint, gate_allow_answer, guess_zone, place_dns_proxy_note,
+    place_http_policy_steps, plan, planned_record, private_worker, record_type_of, records_to_read,
+    tunnel_domain_for, tunnel_route, unique_tunnel_name, zone_for, NamedId, PlanFacts,
+    PrivateWorkerFact, ServeEntryFact, ServiceSeen, TailnetWorkerFact, ZoneFact, FIELD_ADDRESS,
+    FIELD_DNS_PROVIDER, FIELD_DNS_PROXY, FIELD_HTTP_POLICY, FIELD_TOKEN,
 };
 use super::run::{
     created, decide, execute, reconcile_journal, resume, undo, AccessRun, NewTunnel, ProviderRun,
@@ -1497,6 +1497,7 @@ impl ReachabilityService {
                 verified: z.verified,
                 auto_manage: z.auto_manage,
                 proxied_by_default: z.proxied_by_default,
+                record_scope: temps_dns::RecordScope::from_stored(provider.record_scope.as_deref()),
             }));
         }
         let cloudflare_accounts = providers
@@ -2360,10 +2361,16 @@ impl ReachabilityService {
                     // The zone's DNS provider writes the challenge: no port
                     // 80, and a proxied record is fine.
                     input.certificate_challenge = Some("dns-01".to_string());
-                    // The record is served as the plan said: the zone's
-                    // proxy default where its provider can proxy (ADR 031).
-                    input.dns_proxied = zone_for(&address, &facts.zones)
-                        .map(|zone| zone.can_proxy() && zone.proxied_by_default);
+                    // The record is served as the user chose, else as the
+                    // plan said: the zone's proxy default where its
+                    // provider can proxy the host (ADR 031).
+                    input.dns_proxied = chosen_dns_proxy(option, text(FIELD_DNS_PROXY).as_deref())
+                        .map_err(ReachabilityError::Validation)?;
+                    if let (Some(zone), Some(proxied)) =
+                        (zone_for(&address, &facts.zones), input.dns_proxied)
+                    {
+                        place_dns_proxy_note(&mut input.steps, zone, &address, proxied);
+                    }
                 }
             }
             PlanOptionKind::TunnelEnvironmentHosts => {
@@ -3540,6 +3547,7 @@ impl RunOps for LiveOps {
                 provider_type: DnsProviderType::Cloudflare,
                 credentials,
                 description: Some("Added by Make it reachable".to_string()),
+                record_scope: Vec::new(),
             })
             .await
             .map_err(text)?;

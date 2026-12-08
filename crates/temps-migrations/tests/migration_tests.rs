@@ -12987,3 +12987,95 @@ async fn test_create_database_backups_migration_up_down_up() -> anyhow::Result<(
     assert!(table_exists(&db, "database_backups").await?);
     Ok(())
 }
+
+/// A DNS provider that existed before `record_scope` keeps managing its
+/// whole zones (NULL); a scope round-trips; down drops only the column.
+#[tokio::test]
+async fn test_dns_provider_record_scope_migration_up_and_down() -> anyhow::Result<()> {
+    if external_db_configured() {
+        println!("Skipping DNS record scope migration test: external database configured");
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!("Skipping DNS record scope migration test: Docker unavailable: {error}");
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let name = "m20261208_000001_dns_provider_record_scope";
+    let before = Migrator::migrations().len() as u32 - steps_back_to(name);
+    Migrator::up(&db, Some(before)).await?;
+    db.execute_unprepared(
+        "INSERT INTO dns_providers (id, name, provider_type, credentials, is_active, created_at, updated_at) \
+         VALUES (7301, 'existing', 'cloudflare', 'encrypted', true, now(), now())",
+    )
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    assert_eq!(
+        provider_record_scope(&db, 7301).await?,
+        None,
+        "existing providers keep whole zones"
+    );
+    db.execute_unprepared(
+        "UPDATE dns_providers SET record_scope = ARRAY['apps.example.com'] WHERE id = 7301",
+    )
+    .await?;
+    assert_eq!(
+        provider_record_scope(&db, 7301).await?,
+        Some(vec!["apps.example.com".to_string()])
+    );
+
+    Migrator::down(&db, Some(1)).await?;
+    let columns = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT column_name FROM information_schema.columns WHERE table_name = 'dns_providers' AND column_name = 'record_scope'".to_string(),
+        ))
+        .await?;
+    assert!(columns.is_empty(), "down must remove record_scope");
+    let survivors = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT id FROM dns_providers WHERE id = 7301".to_string(),
+        ))
+        .await?;
+    assert_eq!(survivors.len(), 1, "down must keep the provider");
+    Ok(())
+}
+
+async fn provider_record_scope(
+    db: &DatabaseConnection,
+    id: i32,
+) -> Result<Option<Vec<String>>, sea_orm::DbErr> {
+    let row = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            format!("SELECT record_scope FROM dns_providers WHERE id = {id}"),
+        ))
+        .await?
+        .expect("the provider row");
+    row.try_get::<Option<Vec<String>>>("", "record_scope")
+}

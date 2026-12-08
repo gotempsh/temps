@@ -101,6 +101,14 @@ import {
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { useForm } from 'react-hook-form'
+import { RecordScopeField } from '@/components/dns/RecordScopeField'
+import {
+  describeRecordScope,
+  formatRecordScope,
+  parseRecordScope,
+  recordScopeSchema,
+  sameRecordScope,
+} from '@/lib/record-scope'
 import { Link, useNavigate, useParams } from 'react-router'
 import { toast } from 'sonner'
 import { z } from 'zod'
@@ -147,6 +155,7 @@ const editFormSchema = z.object({
   name: z.string().min(1, 'Name is required'),
   description: z.string().optional(),
   is_active: z.boolean(),
+  record_scope: recordScopeSchema,
 })
 
 type EditFormData = z.infer<typeof editFormSchema>
@@ -180,10 +189,17 @@ function providerVerdict(provider: {
 }
 
 function providerFacts(
-  provider: { provider_type: string; is_active: boolean; created_at: string },
+  provider: {
+    provider_type: string
+    is_active: boolean
+    created_at: string
+    record_scope?: string[]
+  },
   managedDomainsCount: number | undefined,
-  zonesCount: number | undefined
+  zonesCount: number | undefined,
+  onEditScope: () => void
 ): DetailFact[] {
+  const scoped = (provider.record_scope ?? []).length > 0
   return [
     {
       label: 'Type',
@@ -197,6 +213,21 @@ function providerFacts(
     {
       label: 'Managed zones',
       value: managedDomainsCount !== undefined ? managedDomainsCount : '—',
+    },
+    {
+      label: 'Temps may change',
+      value: (
+        <span className="[overflow-wrap:anywhere]">
+          {describeRecordScope(provider.record_scope)}{' '}
+          <button
+            type="button"
+            className="text-primary underline-offset-4 hover:underline"
+            onClick={onEditScope}
+          >
+            {scoped ? 'Change' : 'Limit to a subdomain'}
+          </button>
+        </span>
+      ),
     },
     {
       label: 'Available zones',
@@ -314,10 +345,16 @@ export default function DnsProviderDetail() {
   // Mutations
   const updateProviderMut = useMutation({
     mutationFn: async (data: Partial<EditFormData>) => {
+      const scope = parseRecordScope(data.record_scope).entries
       const body: UpdateDnsProviderRequest = {
         name: data.name,
         description: data.description,
         is_active: data.is_active,
+        // Sent only when it changed, so an edit of the name is not audited
+        // as a change of what the provider may touch.
+        record_scope: sameRecordScope(scope, provider?.record_scope)
+          ? undefined
+          : scope,
       }
       const response = await updateProvider({ path: { id: providerId }, body })
       return requireDeliveryData(response)
@@ -613,6 +650,7 @@ export default function DnsProviderDetail() {
       name: provider?.name || '',
       description: provider?.description || '',
       is_active: provider?.is_active ?? true,
+      record_scope: formatRecordScope(provider?.record_scope),
     },
   })
 
@@ -632,6 +670,7 @@ export default function DnsProviderDetail() {
         name: provider.name,
         description: provider.description || '',
         is_active: provider.is_active,
+        record_scope: formatRecordScope(provider.record_scope),
       })
     }
   }, [provider, editForm])
@@ -717,7 +756,8 @@ export default function DnsProviderDetail() {
         facts={providerFacts(
           provider,
           managedDomains?.length,
-          zones?.zones.length
+          zones?.zones.length,
+          () => setIsEditDialogOpen(true)
         )}
         main={
           <>
@@ -1221,6 +1261,8 @@ export default function DnsProviderDetail() {
                   </FormItem>
                 )}
               />
+
+              <RecordScopeField control={editForm.control} />
 
               <FormField
                 control={editForm.control}

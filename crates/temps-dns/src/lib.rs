@@ -64,7 +64,7 @@ pub use providers::{
     BunnyCredentials, BunnyProvider, CloudflareCredentials, CloudflareProvider, DnsProvider,
     DnsProviderCapabilities, DnsProviderType, DnsRecord, DnsRecordContent, DnsRecordRequest,
     DnsRecordType, DnsZone, ManualDnsProvider, NamecheapCredentials, NamecheapProvider,
-    PebbleCredentials, PebbleDnsProvider, ProviderCredentials,
+    PebbleCredentials, PebbleDnsProvider, ProviderCredentials, RecordScope, ScopedDnsProvider,
 };
 pub use proxy_sync::{proxy_dns_sync_router, start_proxy_dns_sync_service, ProxyDnsSyncError};
 pub use services::observability::{DnsObservabilityError, DnsObservabilityService};

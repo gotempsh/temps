@@ -19404,6 +19404,16 @@
           "provider_type": {
             "$ref": "#/components/schemas/DnsProviderType",
             "description": "Provider type"
+          },
+          "record_scope": {
+            "description": "Limit what Temps may touch through this provider to these domains\nand the names under them (\"delegated subdomain\"). Empty or absent:\nevery record in the zones it manages.",
+            "example": [
+              "apps.example.com"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -28028,6 +28038,16 @@
           "provider_type": {
             "type": "string"
           },
+          "record_scope": {
+            "description": "The domains Temps may touch through this provider, each with the\nnames under it. Empty: every record in the zones it manages.",
+            "example": [
+              "apps.example.com"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "updated_at": {
             "type": "string"
           }
@@ -28039,6 +28059,7 @@
           "credentials",
           "is_active",
           "flat_hostnames_supported",
+          "record_scope",
           "created_at",
           "updated_at"
         ],
@@ -91020,6 +91041,19 @@
             "description": "New name",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "record_scope": {
+            "description": "New record scope: the domains Temps may touch through this provider,\neach with the names under it. An empty list removes the limit;\nabsent leaves it as it is.",
+            "example": [
+              "apps.example.com"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
               "null"
             ]
           }

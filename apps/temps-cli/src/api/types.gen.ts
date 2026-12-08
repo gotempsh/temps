@@ -9341,6 +9341,12 @@ export type CreateDnsProviderRequest = {
      * Provider type
      */
     provider_type: DnsProviderType;
+    /**
+     * Limit what Temps may touch through this provider to these domains
+     * and the names under them ("delegated subdomain"). Empty or absent:
+     * every record in the zones it manages.
+     */
+    record_scope?: Array<string>;
 };
 
 export type CreateDomainRequest = {
@@ -13554,6 +13560,11 @@ export type DnsProviderResponse = {
     last_used_at?: string | null;
     name: string;
     provider_type: string;
+    /**
+     * The domains Temps may touch through this provider, each with the
+     * names under it. Empty: every record in the zones it manages.
+     */
+    record_scope: Array<string>;
     updated_at: string;
 };
 
@@ -42992,6 +43003,12 @@ export type UpdateDnsProviderRequest = {
      * New name
      */
     name?: string | null;
+    /**
+     * New record scope: the domains Temps may touch through this provider,
+     * each with the names under it. An empty list removes the limit;
+     * absent leaves it as it is.
+     */
+    record_scope?: Array<string> | null;
 };
 
 /**
