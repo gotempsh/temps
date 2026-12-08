@@ -71,9 +71,11 @@ function readConsent(): boolean | null {
   }
 }
 
-function writeConsent(value: boolean) {
+// Returns whether the choice was saved.
+function writeConsent(value: boolean): boolean {
   try {
     localStorage.setItem(CONSENT_KEY, String(value));
+    return true;
   } catch {
     try {
       // Removing works on full storage, so an old "true" cannot come back.
@@ -81,6 +83,7 @@ function writeConsent(value: boolean) {
     } catch {
       // Storage is blocked: nothing was saved and nothing can be read.
     }
+    return false;
   }
 }
 
@@ -119,8 +122,10 @@ function ConsentedRecording() {
   }, []);
 
   const decide = (value: boolean) => {
-    writeConsent(value);
-    setConsent(value); // applies even when the choice could not be saved
+    // A "no" always applies. A "yes" applies only once saved: other tabs learn
+    // of a withdrawal through the saved key, so they could not stop without it.
+    const saved = writeConsent(value);
+    setConsent(value && saved);
   };
 
   return (
