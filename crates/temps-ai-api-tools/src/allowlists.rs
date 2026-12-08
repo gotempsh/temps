@@ -670,6 +670,9 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // ── Platform info + update status ──
     // OS type, architecture, and supported platform strings — no secrets.
     "get_platform_info",
+    // The running release tag and build string, so the assistant can say
+    // which version answers. No secrets.
+    "get_platform_version",
     // Which subsystems this process actually provides (serve profile plus a
     // boolean per capability). No secrets, and it is what lets the assistant
     // answer "why can't I create a database here?" with the real reason
