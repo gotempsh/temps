@@ -53,6 +53,27 @@ impl NotificationService for Notifications {
     }
 }
 
+/// A notification service whose sends all fail.
+struct Undeliverable;
+
+#[async_trait]
+impl NotificationService for Undeliverable {
+    async fn send_email(&self, _message: EmailMessage) -> Result<(), NotificationError> {
+        Ok(())
+    }
+
+    async fn send_notification(
+        &self,
+        _notification: NotificationData,
+    ) -> Result<(), NotificationError> {
+        Err(NotificationError::SendError("smtp unreachable".into()))
+    }
+
+    async fn is_configured(&self) -> Result<bool, NotificationError> {
+        Ok(true)
+    }
+}
+
 /// Move what the recorder queued into the table, as the writer would.
 async fn drain(db: &DatabaseConnection, receiver: &mut mpsc::Receiver<ExposureRow>) -> u64 {
     let mut batch = Vec::new();
@@ -325,6 +346,18 @@ async fn an_experiment_runs_reports_and_stops_itself_on_a_breach() {
         .await
         .expect("read")
         .expect("experiment");
+    // A warning that failed to send is not recorded as sent: the checks
+    // below still send it.
+    let mut failed = TickOutcome::default();
+    SafetyChecker::new(
+        service.clone(),
+        Arc::new(Undeliverable),
+        Arc::new(NoopAuditLogger),
+    )
+    .check_one(&stale, now, &mut failed)
+    .await
+    .expect("check");
+    assert!(failed.notified.is_empty());
     let other = SafetyChecker::new(
         service.clone(),
         notifications.clone(),

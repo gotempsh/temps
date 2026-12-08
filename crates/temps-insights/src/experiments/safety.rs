@@ -317,7 +317,13 @@ impl SafetyChecker {
         self
     }
 
-    async fn notify(&self, title: String, message: String, metadata: HashMap<String, String>) {
+    /// Send a safety notification; whether it went out.
+    async fn notify(
+        &self,
+        title: String,
+        message: String,
+        metadata: HashMap<String, String>,
+    ) -> bool {
         let notification = NotificationData {
             id: format!("experiment-safety-{}", Utc::now().timestamp_millis()),
             title,
@@ -329,8 +335,12 @@ impl SafetyChecker {
             metadata,
             bypass_throttling: false,
         };
-        if let Err(e) = self.notifications.send_notification(notification).await {
-            warn!(error = %e, "Failed to send an experiment safety notification");
+        match self.notifications.send_notification(notification).await {
+            Ok(()) => true,
+            Err(e) => {
+                warn!(error = %e, "Failed to send an experiment safety notification");
+                false
+            }
         }
     }
 
@@ -558,6 +568,32 @@ impl SafetyChecker {
         Ok(result.rows_affected() == 1)
     }
 
+    /// Give back the claim taken at `now` after its warning failed to send,
+    /// so a later check sends it.
+    async fn release_breach_notice(
+        &self,
+        model: &experiments::Model,
+        now: DateTime<Utc>,
+    ) -> Result<(), InsightsError> {
+        let mut b = Binds::default();
+        let sql = format!(
+            "UPDATE experiments SET breach_notified_at = NULL \
+             WHERE id = {id} AND project_id = {p} AND breach_notified_at = {now}",
+            id = b.push(model.id),
+            p = b.push(model.project_id),
+            now = b.push(now),
+        );
+        self.service
+            .db
+            .execute(statement(sql, b))
+            .await
+            .map_err(InsightsError::db(
+                model.project_id,
+                format!("clear the notified mark of experiment {}", model.id),
+            ))?;
+        Ok(())
+    }
+
     pub(super) async fn check_one(
         &self,
         model: &experiments::Model,
@@ -636,15 +672,20 @@ impl SafetyChecker {
         } else if model.breach_notified_at.is_none() && self.claim_breach_notice(model, now).await?
         {
             metadata.insert("action".into(), "notified".into());
-            self.notify(
-                format!("Experiment '{}' failed a safety check", model.name),
-                format!(
-                    "{summary}. Automatic stop is off for this project, so the experiment keeps running."
-                ),
-                metadata,
-            )
-            .await;
-            outcome.notified.push(experiment_id);
+            let sent = self
+                .notify(
+                    format!("Experiment '{}' failed a safety check", model.name),
+                    format!(
+                        "{summary}. Automatic stop is off for this project, so the experiment keeps running."
+                    ),
+                    metadata,
+                )
+                .await;
+            if sent {
+                outcome.notified.push(experiment_id);
+            } else {
+                self.release_breach_notice(model, now).await?;
+            }
         }
         Ok(())
     }
