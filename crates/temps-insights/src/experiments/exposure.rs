@@ -312,6 +312,10 @@ impl FlagExposureSink for ExposureRecorder {
 /// this insert and then deletes what it wrote, or runs first, so this
 /// insert finds a draft and writes nothing.
 ///
+/// Each row also locks its visitor (`FOR KEY SHARE`): a person deletion
+/// removing it meanwhile is waited for and the row is then skipped, instead
+/// of the foreign key failing the whole batch.
+///
 /// Rows are taken in `(experiment, visitor)` order. A conflicting row is
 /// locked even when the time check leaves it as it is, so two writers
 /// taking overlapping visitors in different orders (by time, say) could
@@ -339,7 +343,7 @@ pub async fn write_batch(db: &DatabaseConnection, batch: &[ExposureRow]) -> Resu
                            OR u.exposed_at < LEAST(x.ends_at, x.stopped_at)) \
                  JOIN visitor v ON v.id = u.visitor_id AND v.project_id = x.project_id \
                  ORDER BY u.experiment_id, u.visitor_id \
-                 FOR SHARE OF x \
+                 FOR SHARE OF x FOR KEY SHARE OF v \
                  ON CONFLICT (experiment_id, visitor_id) DO UPDATE \
                      SET variant = EXCLUDED.variant, exposed_at = EXCLUDED.exposed_at \
                      WHERE EXCLUDED.exposed_at < experiment_exposures.exposed_at"

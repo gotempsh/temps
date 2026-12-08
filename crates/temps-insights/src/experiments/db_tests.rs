@@ -2038,6 +2038,49 @@ async fn overlapping_exposure_batches_lock_visitors_in_one_order() {
     assert!(other_result.is_ok(), "{:?}", other_result.err());
 }
 
+/// A visitor deleted while its batch is being written is skipped, and the
+/// rest of the batch lands: the foreign key does not fail it whole.
+#[tokio::test]
+async fn a_visitor_deleted_mid_write_does_not_lose_the_batch() {
+    use sea_orm::TransactionTrait;
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let (id, low, high, first) = two_exposed_visitors(&db, "deleted-mid-write").await;
+
+    let deletion = db.begin().await.expect("deletion");
+    deletion
+        .execute(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "DELETE FROM visitor WHERE id = $1",
+            [low.into()],
+        ))
+        .await
+        .expect("delete visitor");
+    let writer = {
+        let db = db.clone();
+        tokio::spawn(async move {
+            // Earlier than the stored exposures, so a written row shows.
+            let row = |visitor_id| ExposureRow {
+                experiment_id: id,
+                visitor_id,
+                variant: "test".into(),
+                at: first - Duration::minutes(5),
+            };
+            write_batch(db.as_ref(), &[row(low), row(high)]).await
+        })
+    };
+    // Let the batch reach the visitor being deleted and wait on it.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    deletion.commit().await.expect("deletion commits");
+    let written = tokio::time::timeout(std::time::Duration::from_secs(15), writer)
+        .await
+        .expect("the batch finishes")
+        .expect("the batch task");
+    assert_eq!(written.expect("the rest is written"), 1);
+}
+
 /// A batch Postgres aborts to break a deadlock is written again rather than
 /// lost. Ordering cannot prevent this one: another transaction holds an
 /// exposure the batch needs, then wants the experiment row the batch holds
