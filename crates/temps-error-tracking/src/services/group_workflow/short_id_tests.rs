@@ -523,6 +523,84 @@ async fn a_short_id_search_ranks_its_group_first() {
     assert_eq!(groups[0].short_id, Some(short));
 }
 
+/// A group merged into another is hidden from the list, but its exact short
+/// ID still finds it: an old "Fixes SHOP-12" link and `errors unmerge
+/// --group-id SHOP-12` name exactly that group.
+#[tokio::test]
+async fn a_merged_groups_short_id_still_finds_it_and_nothing_else_lists_it() {
+    let test_db = test_db!("merged group by short id");
+    let db = test_db.connection_arc();
+    let project = create_project(db.as_ref()).await;
+    let slug = slug(db.as_ref(), project).await;
+    let target = create_group(
+        db.as_ref(),
+        project,
+        GroupSpec {
+            title: "PaymentFailed: card declined",
+            ..GroupSpec::default()
+        },
+    )
+    .await;
+    let source = create_group(
+        db.as_ref(),
+        project,
+        GroupSpec {
+            title: "PaymentFailed: card declined",
+            ..GroupSpec::default()
+        },
+    )
+    .await;
+    GroupWorkflowService::new(db.clone())
+        .merge_groups(project, target, vec![source])
+        .await
+        .expect("merge succeeds");
+    let short = group(db.as_ref(), source)
+        .await
+        .short_id_number
+        .map(|number| format_short_id(&slug, number))
+        .expect("the merged group has a short id");
+
+    let crud = crate::services::error_crud_service::ErrorCRUDService::new(db.clone());
+    let search = |text: &str| crate::services::types::GroupListRefinement {
+        search: Some(text.to_string()),
+        ..Default::default()
+    };
+    let list = |refine: crate::services::types::GroupListRefinement| {
+        let crud = &crud;
+        async move {
+            crud.list_error_groups(
+                project,
+                None,
+                Some(5),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &refine,
+            )
+            .await
+            .expect("list")
+            .0
+            .into_iter()
+            .map(|g| g.id)
+            .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(
+        list(search(&short)).await,
+        vec![source],
+        "its short ID finds it"
+    );
+    assert_eq!(
+        list(search("card declined")).await,
+        vec![target],
+        "a text search still shows only the surviving group"
+    );
+    assert_eq!(list(Default::default()).await, vec![target]);
+}
+
 #[tokio::test]
 async fn activity_and_events_name_groups_by_short_id() {
     let test_db = test_db!("short IDs in activity");

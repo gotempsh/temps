@@ -257,10 +257,14 @@ impl ErrorCRUDService {
 
         // A group merged into another one is not its own issue any more: it
         // keeps its events and count so an unmerge is exact, but the list
-        // shows the surviving group (ADR 111, D1.2).
-        let mut query = error_groups::Entity::find()
-            .filter(error_groups::Column::ProjectId.eq(project_id))
-            .filter(error_groups::Column::MergedIntoGroupId.is_null());
+        // shows the surviving group (ADR 111, D1.2). A search for a group's
+        // exact short ID is the exception below: it finds that group even
+        // when it is merged, so "Fixes SHOP-12" and `errors unmerge
+        // --group-id SHOP-12` still reach it.
+        let mut query =
+            error_groups::Entity::find().filter(error_groups::Column::ProjectId.eq(project_id));
+        let mut visible =
+            sea_orm::Condition::any().add(error_groups::Column::MergedIntoGroupId.is_null());
 
         // Apply filters
         if let Some(status) = status_filter.as_deref() {
@@ -312,10 +316,12 @@ impl ErrorCRUDService {
                     )
                 };
                 any = any.add(exact());
+                visible = visible.add(exact());
                 query = query.order_by_desc(exact());
             }
             query = query.filter(any);
         }
+        query = query.filter(visible);
 
         // Apply time-range filter: restrict to groups that have at least one event in the window.
         // The inner query is always time-bounded to keep hypertable lookups safe.
