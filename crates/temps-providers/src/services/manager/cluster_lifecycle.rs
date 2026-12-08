@@ -265,15 +265,17 @@ impl ExternalServiceManager {
         tokio::spawn({
             let endpoints = primary_endpoints.clone();
             let shutdown = shutdown.clone();
-            let supervised = supervise_role_reconciler(
+            let fence: Arc<dyn crate::externalsvc::postgres_role_reconciler::MemberFence> =
+                Arc::new(self.clone());
+            let deps = crate::externalsvc::postgres_role_reconciler::ReconcilerDeps {
                 db,
                 encryption,
                 registry,
-                primary_endpoints,
-                service_id,
-                service_name,
-                shutdown.clone(),
-            );
+                endpoints: primary_endpoints,
+                fence,
+            };
+            let supervised =
+                supervise_role_reconciler(deps, service_id, service_name, shutdown.clone());
             async move {
                 supervised.await;
                 release_primary_endpoint(&reconcilers, &endpoints, service_id, &shutdown).await;
@@ -1231,10 +1233,7 @@ impl ExternalServiceManager {
 /// Run the reconciler of `service_id` until it is stopped, restarting it
 /// after a panic.
 fn supervise_role_reconciler(
-    db: Arc<sea_orm::DatabaseConnection>,
-    encryption: Arc<temps_core::EncryptionService>,
-    registry: Arc<temps_dns::DnsRegistry>,
-    primary_endpoints: Arc<temps_network::primary_endpoint::PrimaryEndpointTable>,
+    deps: crate::externalsvc::postgres_role_reconciler::ReconcilerDeps,
     service_id: i32,
     service_name: String,
     shutdown: Arc<crate::externalsvc::postgres_role_reconciler::ReconcilerShutdown>,
@@ -1253,10 +1252,7 @@ fn supervise_role_reconciler(
     async move {
         let mut crash_times: Vec<std::time::Instant> = Vec::new();
         loop {
-            let task_db = db.clone();
-            let task_encryption = encryption.clone();
-            let task_registry = registry.clone();
-            let task_endpoints = primary_endpoints.clone();
+            let task_deps = deps.clone();
             let task_name = service_name.clone();
             let task_shutdown = shutdown.clone();
             // Wrap the future in AssertUnwindSafe + catch_unwind so
@@ -1265,10 +1261,7 @@ fn supervise_role_reconciler(
             use futures::future::FutureExt;
             let result =
                 std::panic::AssertUnwindSafe(crate::externalsvc::postgres_role_reconciler::run(
-                    task_db,
-                    task_encryption,
-                    task_registry,
-                    task_endpoints,
+                    task_deps,
                     service_id,
                     task_name,
                     task_shutdown,

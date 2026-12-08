@@ -983,9 +983,21 @@ async fn list_models(
     RequireAuth(auth): RequireAuth,
     State(app_state): State<Arc<AiGatewayAppState>>,
 ) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, AiGatewayRead);
+    // Operators (`ai_gateway:read`) see the whole catalog. A caller that may
+    // only run models (`ai_gateway:execute`, as every deployment token that
+    // uses the gateway holds) sees what its project may use, so an app can
+    // pick a model without operator rights.
+    let catalog = if auth.has_permission(&temps_authz::Permission::AiGatewayRead) {
+        app_state.provider_model_service.list_active_catalog().await
+    } else {
+        permission_guard!(auth, AiGatewayExecute);
+        app_state
+            .provider_model_service
+            .list_catalog_for_project(auth.project_id())
+            .await
+    };
 
-    match app_state.provider_model_service.list_active_catalog().await {
+    match catalog {
         Ok(models) => Ok((
             StatusCode::OK,
             Json(ModelListResponse {
@@ -1269,6 +1281,58 @@ mod tests {
         let ctx = extract_ai_context(&HeaderMap::new()).attributed_to(&auth);
         assert_eq!(ctx.project_id, Some(7));
         assert_eq!(ctx.token_id, Some(11));
+    }
+
+    /// The token a workspace attached to a project gets (a deployed
+    /// container's permissions, no deployment) may call the gateway, is
+    /// attributed to its project and its own token, and is held to its
+    /// project's limits.
+    #[tokio::test]
+    async fn a_workspace_token_uses_the_gateway_within_its_projects_limits() {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+        let limits = temps_entities::ai_gateway_config::Model {
+            id: 1,
+            scope: "project:7".to_string(),
+            allowed_models: None,
+            max_requests_per_minute: Some(1),
+            max_cost_per_month_microcents: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            provider_type: "gateway".to_string(),
+            agent_cli_provider_id: None,
+            interactive_bridge_enabled: false,
+            summary_provider_id: None,
+            summary_model: None,
+            summary_thinking_level: None,
+        };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![limits]])
+            .into_connection();
+        let state = crate::handlers::types::test_app_state(
+            Arc::new(db),
+            Arc::new(temps_core::NoopAuditLogger),
+        );
+        let auth = temps_authz::AuthContext::new_deployment_token(
+            7,
+            Some(3),
+            None,
+            11,
+            "Workspace sbx_example".to_string(),
+            vec![temps_entities::deployment_tokens::DeploymentTokenPermission::FullAccess],
+        );
+
+        assert!(auth.has_permission(&temps_authz::Permission::AiGatewayExecute));
+        let ctx = extract_ai_context(&HeaderMap::new()).attributed_to(&auth);
+        assert_eq!((ctx.project_id, ctx.token_id), (Some(7), Some(11)));
+        enforce_project_limits(&state, &auth, false)
+            .await
+            .expect("within the project's limit");
+        match enforce_project_limits(&state, &auth, false).await {
+            Err(AiGatewayError::RateLimited {
+                project_id, limit, ..
+            }) => assert_eq!((project_id, limit), (7, 1)),
+            other => panic!("expected the project's rate limit, got {other:?}"),
+        }
     }
 
     #[test]
@@ -2235,3 +2299,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod list_models_tests;

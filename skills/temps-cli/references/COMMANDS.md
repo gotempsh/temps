@@ -3939,6 +3939,7 @@ Manage backup schedules and backups
 - `detach-schedule-service` - Detach a single external service from a backup schedule
 - `cancel` - Cancel a single in-flight backup
 - `list-children` - List the external-service child backups that belong to a parent backup
+- `database` - Back up, restore and download one project's own database on a shared server
 
 ### `backups schedules` (alias: `schedule`)
 
@@ -4459,6 +4460,233 @@ List the external-service child backups that belong to a parent backup
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `backups database`
+
+Back up, restore and download one project's own database on a shared server
+
+**Subcommands:**
+
+- `list` - List the project's databases and whether backup storage is configured
+- `backups` - List the project's database dumps, newest first
+- `backup` - Back up one of the project's databases now
+- `show` - Show one database dump
+- `delete` - Delete a database dump and its stored file
+- `download` - Download a database dump (pg_restore custom format, or gzipped SQL for MariaDB/MySQL)
+- `restore` - Restore a dump into a new database on the same server (replacing one only with --overwrite)
+- `restores` - List the project's database restores, newest first
+- `restore-status` - Show one database restore
+- `schedules` - Schedules commands
+
+#### `backups database list`
+
+List the project's databases and whether backup storage is configured
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `backups database backups`
+
+List the project's database dumps, newest first
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--service-id <n>` | Only dumps of databases on this service | - | No |
+| `--database <value>` | Only this database's dumps | - | No |
+| `--page <n>` | Page number (1-based) | - | No |
+| `--page-size <n>` | Rows per page, 1 to 100 (default 20) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `backups database backup`
+
+Back up one of the project's databases now
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--service-id <n>` | The database server (external service) the database is on [required] | - | No |
+| `--database <value>` | The database to back up, as listed by `temps backups database list` [required] | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `backups database show`
+
+Show one database dump
+
+**Usage:** `backups database show <backup-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `backups database delete`
+
+Delete a database dump and its stored file
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `backups database delete <backup-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `-y, --yes` | Do not ask for confirmation | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `backups database download`
+
+Download a database dump (pg_restore custom format, or gzipped SQL for MariaDB/MySQL)
+
+**Usage:** `backups database download <backup-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `-o, --output <path>` | Where to write the reply (default: stdout) | `-` | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `backups database restore`
+
+Restore a dump into a new database on the same server (replacing one only with --overwrite)
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `backups database restore <backup-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--target-database <value>` | Database to restore into; default '<database>_restored_<timestamp>' | - | No |
+| `--overwrite` | Replace the target if it exists (only the project's own, unshared database) | - | No |
+| `--no-overwrite` | Set overwrite to false | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `backups database restores`
+
+List the project's database restores, newest first
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--page <n>` | Page number (1-based) | - | No |
+| `--page-size <n>` | Rows per page, 1 to 100 (default 20) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `backups database restore-status`
+
+Show one database restore
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `backups database restore-status <restore-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+#### `backups database schedules`
+
+Schedules commands
+
+**Subcommands:**
+
+- `list` - List the schedules that back up the project's databases
+- `create` - Back up one of the project's databases on a schedule
+- `update` - Change a database backup schedule
+- `delete` - Stop backing up a database on a schedule (its dumps are kept until they expire)
+
+##### `backups database schedules list`
+
+List the schedules that back up the project's databases
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--page <n>` | Page number (1-based) | - | No |
+| `--page-size <n>` | Rows per page, 1 to 100 (default 20) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+##### `backups database schedules create`
+
+Back up one of the project's databases on a schedule
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--service-id <n>` | The database server (external service) the database is on [required] | - | No |
+| `--database <value>` | The database to back up [required] | - | No |
+| `--cron-expression <value>` | Cron with a leading seconds field, at most hourly, e.g. '0 0 3 * * *' [required] | - | No |
+| `--retention-days <n>` | Days to keep each dump (1 to 3650) [required] | - | No |
+| `--enabled` | Start enabled (default true) | - | No |
+| `--no-enabled` | Set enabled to false | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+##### `backups database schedules update`
+
+Change a database backup schedule
+
+**Usage:** `backups database schedules update <schedule-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--cron-expression <value>` | New cron expression (leading seconds field, at most hourly) | - | No |
+| `--retention-days <n>` | New retention in days (1 to 3650) | - | No |
+| `--enabled` | Enable or disable the schedule | - | No |
+| `--no-enabled` | Set enabled to false | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+##### `backups database schedules delete`
+
+Stop backing up a database on a schedule (its dumps are kept until they expire)
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `backups database schedules delete <schedule-id> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `-y, --yes` | Do not ask for confirmation | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ## `runtime-logs` (alias: `rlogs`)
@@ -5084,7 +5312,7 @@ Manage external services (databases, caches, storage)
 - `add-cluster-member` - Begin adding a single new member to a running cluster
 - `remove-cluster-member` - Remove a single member from a running cluster
 - `get-cluster-member` - Get a single cluster member's current state
-- `promote-cluster-member` - Promote a replica to primary by triggering a pg_auto_failover failover
+- `promote-cluster-member` - Switch the primary over to a replica: refused unless the primary replicates synchronously and the replica is caught up; the old primary is made read-only first. Returns the switchover status (202)
 - `migrate-s3` - Copy every bucket of another managed S3 service into this one
 - `reveal-parameter` - Reveal one sensitive service parameter
 - `get-preview-environment-variables-masked` - Get environment variables preview with masked sensitive values
@@ -5996,7 +6224,7 @@ Get a single cluster member's current state
 
 ### `services promote-cluster-member`
 
-Promote a replica to primary by triggering a pg_auto_failover failover
+Switch the primary over to a replica: refused unless the primary replicates synchronously and the replica is caught up; the old primary is made read-only first. Returns the switchover status (202)
 
 **Usage:** `services promote-cluster-member <id> <member-id> [options]`
 
@@ -7292,6 +7520,12 @@ Manage which teams can reach a project
 - `show` (`get`) - Show a team's grant on a project
 - `set-role` - Change the role of a team's existing grant on a project
 - `revoke` - Revoke a team's access to a project
+- `me` - Show your role and permissions on a project
+- `people` - List everyone who can reach a project, and how
+- `lookup` - Find someone to share a project with, by exact email or name
+- `share` - Give one person access to a project (user id, email or exact name)
+- `change` - Change a person's role on a project
+- `unshare` - Take away a person's direct access to a project
 
 ### `access list` (alias: `ls`)
 
@@ -7352,6 +7586,86 @@ Revoke a team's access to a project
 **Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Usage:** `access revoke <team> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `-y, --yes` | Skip confirmation | - | No |
+
+### `access me`
+
+Show your role and permissions on a project
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `access people`
+
+List everyone who can reach a project, and how
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--page <page>` | Page number | `1` | No |
+| `--page-size <size>` | Results per page (max 100) | `20` | No |
+| `--json` | Output in JSON format | - | No |
+
+### `access lookup`
+
+Find someone to share a project with, by exact email or name
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--email <email>` | Their email address | - | No |
+| `--name <name>` | Their exact display name | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `access share`
+
+Give one person access to a project (user id, email or exact name)
+
+**Usage:** `access share <person> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `-r, --role <role>` | Their role on the project (owner\|admin\|deployer\|viewer) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `access change`
+
+Change a person's role on a project
+
+**Usage:** `access change <person> [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `-r, --role <role>` | New role (owner\|admin\|deployer\|viewer) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `access unshare`
+
+Take away a person's direct access to a project
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
+**Usage:** `access unshare <person> [options]`
 
 **Options:**
 
@@ -17113,6 +17427,7 @@ View platform and server information
 - `geo` - Look up the location of an IP address in the server's geolocation database
 - `file` - Print a file from the server's static directory (or save it with -o)
 - `info` - Get platform information
+- `version` - Show the version of the Temps server you are signed in to
 - `features` - Show which capabilities the server process actually provides
 - `access` - Get access and networking information
 - `reach` - Check whether deployed apps can reach Temps at the address they are given (TEMPS_API_URL). The connection is tried from one container on the control-plane host; apps on worker nodes are not tried
@@ -17183,6 +17498,16 @@ Print a file from the server's static directory (or save it with -o)
 ### `platform info`
 
 Get platform information
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `platform version`
+
+Show the version of the Temps server you are signed in to
 
 **Options:**
 

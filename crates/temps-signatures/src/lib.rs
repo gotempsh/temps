@@ -12,6 +12,8 @@
 //! holds when any of its needles appears in the request, lowercased, as sent
 //! and after one and two rounds of percent-decoding (scanners double-encode).
 
+mod index;
+
 #[derive(Debug, PartialEq)]
 pub struct Signature {
     pub id: &'static str,
@@ -625,16 +627,21 @@ pub fn match_parts(
 }
 
 fn first_match(request: &str, eligible: impl Fn(&Signature) -> bool) -> Option<&'static Signature> {
+    let index = &*index::INDEX;
+    let mut found = index.empty_set();
     let raw = request.to_ascii_lowercase();
-    let once = percent_decode(&raw).to_ascii_lowercase();
-    let twice = percent_decode(&once).to_ascii_lowercase();
-    let hay = [raw.as_str(), once.as_str(), twice.as_str()];
-    SIGNATURES.iter().filter(|s| eligible(s)).find(|s| {
-        s.all.iter().all(|any| {
-            any.iter()
-                .any(|needle| hay.iter().any(|h| h.contains(needle)))
-        })
-    })
+    index.find_all(raw.as_bytes(), &mut found);
+    // Decoding text without a `%` returns it unchanged, so most requests
+    // are scanned once rather than three times.
+    if raw.contains('%') {
+        let once = percent_decode(&raw).to_ascii_lowercase();
+        index.find_all(once.as_bytes(), &mut found);
+        if once.contains('%') {
+            let twice = percent_decode(&once).to_ascii_lowercase();
+            index.find_all(twice.as_bytes(), &mut found);
+        }
+    }
+    index.first_satisfied(&found, eligible)
 }
 
 #[cfg(test)]
@@ -745,6 +752,83 @@ mod tests {
             match_parts("POST", "/?__proto__", &[("next-action", "x")]).map(|sig| sig.id),
             Some("react2shell")
         );
+    }
+
+    /// The table as it used to be matched: every needle searched for in the
+    /// raw, once- and twice-decoded request.
+    fn reference(request: &str) -> Option<&'static str> {
+        let raw = request.to_ascii_lowercase();
+        let once = percent_decode(&raw).to_ascii_lowercase();
+        let twice = percent_decode(&once).to_ascii_lowercase();
+        let hay = [raw.as_str(), once.as_str(), twice.as_str()];
+        SIGNATURES
+            .iter()
+            .find(|s| {
+                s.all.iter().all(|any| {
+                    any.iter()
+                        .any(|needle| hay.iter().any(|h| h.contains(needle)))
+                })
+            })
+            .map(|s| s.id)
+    }
+
+    /// For every needle of every condition, a request built from it (and the
+    /// first needle of the other conditions) matches exactly what the plain
+    /// substring search matched, plain, percent-encoded and double-encoded.
+    #[test]
+    fn the_index_matches_what_a_substring_search_matched() {
+        let encode = |text: &str| -> String {
+            text.bytes()
+                .map(|b| {
+                    if b.is_ascii_alphanumeric() {
+                        (b as char).to_string()
+                    } else {
+                        format!("%{b:02X}")
+                    }
+                })
+                .collect()
+        };
+        let mut requests = Vec::new();
+        for signature in SIGNATURES {
+            for (at, any) in signature.all.iter().enumerate() {
+                for needle in *any {
+                    let payload: Vec<&str> = signature
+                        .all
+                        .iter()
+                        .enumerate()
+                        .map(|(i, other)| if i == at { *needle } else { other[0] })
+                        .collect();
+                    let payload = payload.join("x");
+                    requests.push(format!("GET /{payload} HTTP/1.1\r\nHost: a\r\n\r\n"));
+                    requests.push(format!("GET /?q={} HTTP/1.1\r\n\r\n", encode(&payload)));
+                    requests.push(format!(
+                        "GET /?q={} HTTP/1.1\r\n\r\n",
+                        encode(&payload).replace('%', "%25")
+                    ));
+                    requests.push(format!(
+                        "GET / HTTP/1.1\r\nUser-Agent: {}\r\n\r\n",
+                        payload.to_ascii_uppercase()
+                    ));
+                }
+            }
+        }
+        requests.extend(
+            [
+                "",
+                "G",
+                "GET / HTTP/1.1\r\n\r\n",
+                "GET /%zz%2 HTTP/1.1\r\n\r\n",
+                "GET /api/users?page=2&sort=name HTTP/1.1\r\nHost: example.test\r\n\r\n",
+            ]
+            .map(String::from),
+        );
+        for request in &requests {
+            assert_eq!(
+                match_request(request.as_bytes()).map(|s| s.id),
+                reference(request),
+                "{request}"
+            );
+        }
     }
 
     #[test]

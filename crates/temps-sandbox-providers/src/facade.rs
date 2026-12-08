@@ -321,6 +321,17 @@ impl SandboxProvider for DriverSandboxProvider {
         self.product.default_resource_limits(backend)
     }
 
+    /// Asks the backend `create` would place the sandbox on, not the one
+    /// requested: a restricted egress policy with no backend named can land
+    /// on a driver other than the host default. `None` when no driver would
+    /// take it, as `create` would then refuse it.
+    fn temps_api_url(&self, config: &SandboxCreateConfig) -> Option<String> {
+        let plan = self.plan_create(config).ok()?;
+        let mut placed = config.clone();
+        placed.backend = Some(plan.backend);
+        self.product.temps_api_url(&placed)
+    }
+
     async fn service_access(
         &self,
         handle: &SandboxHandle,
@@ -931,8 +942,18 @@ pub(crate) mod tests {
         }
     }
 
+    /// What a fake answers as the Temps API route of a sandbox on its own
+    /// backend; any other backend has none.
+    pub(crate) fn fake_temps_api_url(backend: SandboxBackend) -> String {
+        format!("http://{backend}.relay.test/.temps/api")
+    }
+
     #[async_trait]
     impl SandboxProvider for FakeBackend {
+        fn temps_api_url(&self, config: &SandboxCreateConfig) -> Option<String> {
+            (config.backend == Some(self.backend)).then(|| fake_temps_api_url(self.backend))
+        }
+
         async fn host_capacity(
             &self,
             _: Option<i32>,
@@ -1244,6 +1265,31 @@ pub(crate) mod tests {
             "{:?}",
             handle.conditions
         );
+    }
+
+    /// The Temps API route is the one of the backend `create` would place the
+    /// sandbox on: a restricted policy with no backend named lands on Docker
+    /// even where Firecracker is the default, and gets Docker's route.
+    #[test]
+    fn the_temps_api_url_is_the_placed_backends() {
+        let (provider, ..) = facade(SandboxBackend::Firecracker);
+        let mut cfg = config("abc");
+        cfg.egress_policy = restricted_policy();
+        assert_eq!(
+            provider.temps_api_url(&cfg),
+            Some(fake_temps_api_url(SandboxBackend::Docker))
+        );
+
+        // Unrestricted, it lands on the default, Firecracker, which has no
+        // route of its own: the caller gives it the workload API address.
+        let open = config("abc");
+        assert_eq!(provider.temps_api_url(&open), None);
+
+        // A placement `create` would refuse has no route.
+        let mut refused = config("abc");
+        refused.egress_policy = restricted_policy();
+        refused.backend = Some(SandboxBackend::Firecracker);
+        assert_eq!(provider.temps_api_url(&refused), None);
     }
 
     #[tokio::test]

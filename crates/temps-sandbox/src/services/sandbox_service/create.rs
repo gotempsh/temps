@@ -495,6 +495,21 @@ impl SandboxService {
             backend,
         };
 
+        // A workspace attached to a project reaches the Temps API as the
+        // project's deployed containers do. The token is the sandbox's own,
+        // bound to this row, so it is revoked with it on every failure path
+        // below (each marks the row destroyed).
+        let temps_api = self
+            .temps_api_environment(temps_api::TempsApiRequest {
+                row: &row,
+                user_id,
+                lifecycle,
+                token_permissions: &req.temps_api_token_permissions,
+                config: &config,
+            })
+            .await;
+        config.env_vars.extend(temps_api);
+
         if managed_application_id.is_some() {
             if let Err(error) = self.apply_application_limits(&mut config).await {
                 // No provider create was attempted. Only the new row belongs to

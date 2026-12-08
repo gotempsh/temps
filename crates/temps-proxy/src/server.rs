@@ -15,7 +15,7 @@ use axum::http::HeaderName;
 use pingora::server::RunArgs;
 use pingora_core::apps::HttpServerOptions;
 use pingora_core::listeners::tls::TlsSettings;
-use pingora_core::listeners::TlsAccept;
+use pingora_core::listeners::{L4BufferSettings, ListenerConfig, TlsAccept};
 use pingora_core::protocols::tls::TlsRef;
 use pingora_core::server::configuration::Opt;
 use pingora_openssl::pkey::PKey;
@@ -39,6 +39,27 @@ use std::pin::Pin;
 /// The settings cache has a five-second TTL in proxy processes. Polling every
 /// two seconds bounds the delay after an admin save without querying on traffic.
 const FORWARDED_IP_TRUST_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Bytes a downstream connection buffers before writing to the socket.
+///
+/// Pingora's default is 1,460 (one MSS). The response header goes into that
+/// buffer, and a body longer than what is left flushes the header on its
+/// own, so every response over about 1.2 KB cost two sends to the client.
+/// At 4 KiB the header and a small body leave in one send. A larger body
+/// bypasses the buffer exactly as before, and a body written in small
+/// pieces is flushed by Pingora at the end of the response, as before.
+/// Cost: 2.6 KB more per open connection, next to the 64 KiB read buffer.
+const DOWNSTREAM_WRITE_BUFFER: usize = 4 * 1024;
+
+/// Buffering for client-facing listeners, plain and TLS.
+fn downstream_l4_buffer() -> L4BufferSettings {
+    L4BufferSettings::default().write(DOWNSTREAM_WRITE_BUFFER)
+}
+
+/// A plain TCP client-facing listener.
+fn downstream_tcp_listener(address: &str) -> ListenerConfig {
+    ListenerConfig::tcp(address).l4_buffer(downstream_l4_buffer())
+}
 
 /// Apply setup's TLS ownership before accepting requests. External proxies
 /// reach the origin over HTTP even when the public origin is HTTPS. Reuse the
@@ -909,7 +930,7 @@ pub fn setup_proxy_server(
         .server_options(server_options)
         .build();
 
-    proxy_service.add_tcp(&proxy_config.address);
+    proxy_service.add_listener(downstream_tcp_listener(&proxy_config.address));
     // ADR-107 D3: the control plane's tunnel origin. Pingora cannot add a
     // listener once it runs, so it is bound now whether or not a tunnel runs
     // here yet.
@@ -918,7 +939,7 @@ pub fn setup_proxy_server(
             &proxy_config,
             temps_core::tunnel_origin::tunnel_origin_candidates(),
         )) {
-            proxy_service.add_tcp(&address.to_string());
+            proxy_service.add_listener(downstream_tcp_listener(&address.to_string()));
             origin.mark_bound(address.port());
             info!(%address, "Tunnel origin listener configured for the control plane's tunnels");
         }
@@ -954,7 +975,11 @@ pub fn setup_proxy_server(
         // Enable HTTP/2 via ALPN (Application-Layer Protocol Negotiation)
         tls_settings.enable_h2();
 
-        proxy_service.add_tls_with_settings(tls_address, None, tls_settings);
+        proxy_service.add_listener(
+            ListenerConfig::tcp(tls_address)
+                .tls(tls_settings)
+                .l4_buffer(downstream_l4_buffer()),
+        );
         // Runs only on TLS endpoints: Pingora calls it before the handshake.
         proxy_service.endpoints().set_pre_tls_callback(ja4_hook);
         debug!(
@@ -1580,6 +1605,21 @@ mod preflight_bind_tests {
             weak.upgrade().is_none(),
             "once the LoadBalancer's Arc is dropped, the next loop iteration's \
              weak upgrade must fail so the background task exits"
+        );
+    }
+
+    /// A response header plus a small body must fit the write buffer, so
+    /// they reach the client in one send rather than two; the read side
+    /// keeps Pingora's default.
+    #[test]
+    fn a_header_and_a_small_body_fit_one_downstream_write() {
+        let settings = downstream_l4_buffer();
+        let header = 400;
+        let small_body = 2_500;
+        assert!(settings.write_capacity() >= header + small_body);
+        assert_eq!(
+            settings.read_capacity(),
+            L4BufferSettings::default().read_capacity()
         );
     }
 

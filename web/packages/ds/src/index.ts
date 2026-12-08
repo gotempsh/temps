@@ -56,6 +56,7 @@ export {
   type UrlState,
   type UrlStateValue,
 } from './url-state'
+export * from './filter-bar'
 export { notify } from './notify'
 export * from './fmt'
 

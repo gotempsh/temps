@@ -51,12 +51,16 @@ const CONTAINER_STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from
 /// exercises.
 const MIGRATION_EXTERNAL_SERVICE_CREATOR: &str = "m20260830_000001_add_external_service_creator";
 
-/// How many `Migrator::down` steps reach `name`, inclusive.
+/// How many migrations are registered from `name` onwards, inclusive: the
+/// `Migrator::down` steps that reach it on a fully migrated database, and
+/// what to subtract from the registered count to stop just before it.
 ///
 /// A reversibility test that hardcodes `Some(1)` is only correct until the next
 /// migration is appended, and then it fails by rolling back something unrelated
 /// — which looks like the migration under test is broken. Deriving the count
 /// from the registered list keeps the assertion about the migration it names.
+/// To roll back, use [`roll_back_through`], which also fits a database
+/// migrated only part-way.
 fn steps_back_to(name: &str) -> u32 {
     let migrations = Migrator::migrations();
     let position = migrations
@@ -69,6 +73,30 @@ fn steps_back_to(name: &str) -> u32 {
             )
         });
     (migrations.len() - position) as u32
+}
+
+/// Roll `db` back to just before migration `name`: undo it and every
+/// migration applied after it, counting what `db` has actually applied. A
+/// test that migrated only up to `name` rolls back exactly that far, however
+/// many migrations are registered after it; [`steps_back_to`] counts from
+/// the newest registered one, so it fits only a fully migrated database.
+async fn roll_back_through(db: &DatabaseConnection, name: &str) -> Result<(), sea_orm::DbErr> {
+    let position = Migrator::migrations()
+        .iter()
+        .position(|migration| migration.name() == name)
+        .unwrap_or_else(|| {
+            panic!(
+                "migration `{name}` is not registered in `Migrator`; update this test's constant \
+                 if it was renamed"
+            )
+        });
+    let applied = Migrator::get_applied_migrations(db).await?.len();
+    assert!(
+        applied > position,
+        "migration `{name}` is not applied ({applied} migrations are), so there is nothing to \
+         roll back through"
+    );
+    Migrator::down(db, Some((applied - position) as u32)).await
 }
 
 #[tokio::test]
@@ -110,12 +138,9 @@ async fn test_bunny_delivery_downgrade_preserves_active_profiles() -> anyhow::Re
     )
     .await?;
 
-    let error = Migrator::down(
-        &db,
-        Some(steps_back_to("m20260929_000001_add_bunny_delivery")),
-    )
-    .await
-    .expect_err("downgrade must refuse to discard an active Bunny profile");
+    let error = roll_back_through(&db, "m20260929_000001_add_bunny_delivery")
+        .await
+        .expect_err("downgrade must refuse to discard an active Bunny profile");
     assert!(error
         .to_string()
         .contains("remove their bindings and profiles first"));
@@ -507,7 +532,7 @@ async fn test_source_built_service_release_migration_relaxes_identity_constraint
     // Down restores the original rule and clears the snapshots it forbids,
     // keeping the services themselves and their provenance. Everything
     // registered after the target is reverted with it.
-    Migrator::down(&db, Some(steps_back_to(target))).await?;
+    roll_back_through(&db, target).await?;
     let rows = db
         .query_all(sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Postgres,
@@ -1834,7 +1859,7 @@ async fn test_scoped_dns_refresh_migration_bumps_the_generation_once() -> anyhow
     Migrator::up(&db, Some(1)).await?;
     assert_eq!(dns_generation(&db).await?, 42);
 
-    Migrator::down(&db, Some(steps_back_to(target))).await?;
+    roll_back_through(&db, target).await?;
     assert_eq!(dns_generation(&db).await?, 42, "down never lowers it");
 
     Ok(())
@@ -2437,11 +2462,7 @@ async fn test_secure_sns_migration_upgrades_applied_global_suppression_schema() 
 
     // Registry order is authoritative. Older-named migrations can be appended
     // after a shipped migration, so lexical version comparisons are unsafe.
-    Migrator::down(
-        &db,
-        Some(steps_back_to("m20260714_000001_secure_sns_email_events")),
-    )
-    .await?;
+    roll_back_through(&db, "m20260714_000001_secure_sns_email_events").await?;
 
     let rollback_counts = db
         .query_one(sea_orm::Statement::from_string(
@@ -4443,7 +4464,7 @@ async fn test_feature_flags_migration_is_reversible() -> anyhow::Result<()> {
     // Roll back exactly through the feature-flag migration in registry order.
     // Older-named migrations may be appended later to preserve upgrade order.
     let target = "m20260802_000002_create_feature_flags";
-    Migrator::down(&db, Some(steps_back_to(target))).await?;
+    roll_back_through(&db, target).await?;
     assert_eq!(
         feature_flag_table_count(&db).await?,
         0,
@@ -7035,7 +7056,7 @@ async fn test_node_mesh_migrations_down_and_reup() -> anyhow::Result<()> {
         "the control plane and a node cannot both be the hub"
     );
 
-    Migrator::down(&db, Some(steps_back_to("m20260928_000001_wireguard_mesh"))).await?;
+    roll_back_through(&db, "m20260928_000001_wireguard_mesh").await?;
     for table in tables {
         assert!(!exists(table).await?, "{table} after down");
     }
@@ -7353,7 +7374,7 @@ async fn test_project_deployment_counters_migration_up_and_down() -> anyhow::Res
         "cascades with the project"
     );
 
-    Migrator::down(&db, Some(steps_back_to(target))).await?;
+    roll_back_through(&db, target).await?;
     assert!(!table_exists(&db, "project_deployment_counters").await?);
 
     Ok(())
@@ -7875,7 +7896,7 @@ async fn test_sandbox_service_access_migration_constraints_and_downgrade() -> an
             .unwrap();
         assert_eq!(row.try_get::<i64>("", "count")?, 1, "{table}");
     }
-    let error = Migrator::down(&db, Some(steps_back_to(name)))
+    let error = roll_back_through(&db, name)
         .await
         .expect_err("populated tables must not be discarded");
     assert!(error
@@ -7885,7 +7906,7 @@ async fn test_sandbox_service_access_migration_constraints_and_downgrade() -> an
     // Project deletion owns the intent rows; no broker binding exists to orphan.
     db.execute_unprepared("DELETE FROM projects WHERE id IN (9201,9202)")
         .await?;
-    Migrator::down(&db, Some(steps_back_to(name))).await?;
+    roll_back_through(&db, name).await?;
     assert!(!table_exists(&db, "sandbox_access_services").await?);
     assert!(!table_exists(&db, "sandbox_service_grants").await?);
     migration.down(&manager).await?;
@@ -8353,7 +8374,7 @@ async fn plugin_ai_tools_default_off_and_reversible() -> anyhow::Result<()> {
     .await?;
     let approval_columns = db.query_all(sea_orm::Statement::from_string(sea_orm::DatabaseBackend::Postgres, "SELECT column_name FROM information_schema.columns WHERE table_name='ai_pending_actions' AND column_name='plugin_revision' AND is_nullable='YES'")).await?;
     assert_eq!(approval_columns.len(), 1);
-    Migrator::down(&db, Some(steps_back_to(target))).await?;
+    roll_back_through(&db, target).await?;
     migration.down(&SchemaManager::new(&db)).await?;
     let approval_columns = db.query_all(sea_orm::Statement::from_string(sea_orm::DatabaseBackend::Postgres, "SELECT column_name FROM information_schema.columns WHERE table_name='ai_pending_actions' AND column_name='plugin_revision'")).await?;
     assert!(approval_columns.is_empty());
@@ -8449,7 +8470,7 @@ async fn plugin_isolation_keeps_installed_plugins_as_processes_and_is_reversible
         "only the two known isolation values can be stored"
     );
 
-    Migrator::down(&db, Some(steps_back_to(target))).await?;
+    roll_back_through(&db, target).await?;
     migration.down(&SchemaManager::new(&db)).await?;
     let columns = db.query_all(sea_orm::Statement::from_string(sea_orm::DatabaseBackend::Postgres,"SELECT column_name FROM information_schema.columns WHERE table_name='external_plugin_actors' AND column_name='isolation'")).await?;
     assert!(columns.is_empty());
@@ -8713,7 +8734,7 @@ async fn test_oidc_cloud_sessions_confirmed_at_migration_up_and_down() -> anyhow
     .await?;
     assert!(confirmed(&db).await?);
 
-    Migrator::down(&db, Some(steps_back_to(name))).await?;
+    roll_back_through(&db, name).await?;
     let columns = db
         .query_all(sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Postgres,
@@ -8801,7 +8822,7 @@ async fn test_restore_runs_worker_phases_migration_up_and_down() -> anyhow::Resu
         );
     }
 
-    Migrator::down(&db, Some(steps_back_to(name))).await?;
+    roll_back_through(&db, name).await?;
     assert_eq!(
         phase_check(&db).await?,
         previous,
@@ -8924,7 +8945,7 @@ async fn test_managed_service_tls_migration_up_and_down() -> anyhow::Result<()> 
         .expect("count row");
     assert_eq!(rows.try_get::<i32>("", "count")?, 0);
 
-    Migrator::down(&db, Some(steps_back_to(target))).await?;
+    roll_back_through(&db, target).await?;
     assert!(!table_exists(&db, "external_service_tls").await?);
     assert!(!table_exists(&db, "managed_service_certificate_authorities").await?);
     Ok(())
@@ -8986,7 +9007,7 @@ async fn test_restore_runs_restored_login_migration_up_and_down() -> anyhow::Res
     Migrator::up(&db, Some(1)).await?;
     assert!(has_column(&db).await?, "added by the migration");
 
-    Migrator::down(&db, Some(steps_back_to(name))).await?;
+    roll_back_through(&db, name).await?;
     assert!(!has_column(&db).await?, "dropped by down");
     Ok(())
 }
@@ -9053,7 +9074,7 @@ async fn test_restore_runs_restored_inventory_migration_up_and_down() -> anyhow:
         "added by the migration"
     );
 
-    Migrator::down(&db, Some(steps_back_to(name))).await?;
+    roll_back_through(&db, name).await?;
     assert_eq!(column_type(&db).await?, None, "dropped by down");
     Ok(())
 }
@@ -9141,7 +9162,7 @@ async fn test_dns_environment_subdomain_alias_migration_up_and_down() -> anyhow:
         "the owner kinds stay a closed set"
     );
 
-    Migrator::down(&db, Some(steps_back_to(name))).await?;
+    roll_back_through(&db, name).await?;
     let count = |table: &'static str, kind: &'static str| {
         let db = &db;
         async move {
@@ -9257,7 +9278,7 @@ async fn test_image_ownership_identity_migration_up_and_down() -> anyhow::Result
         "an empty install ID is refused"
     );
 
-    Migrator::down(&db, Some(steps_back_to(name))).await?;
+    roll_back_through(&db, name).await?;
     assert!(!table_exists(&db).await?, "dropped by down");
     Ok(())
 }
@@ -9371,7 +9392,7 @@ async fn test_deleted_project_images_migration_up_and_down() -> anyhow::Result<(
         .await?;
     assert_eq!(recorded(&db).await?, [(9802, false), (9803, false)]);
 
-    Migrator::down(&db, Some(steps_back_to(name))).await?;
+    roll_back_through(&db, name).await?;
     assert!(!table_exists(&db).await?, "dropped by down");
     db.execute_unprepared("DELETE FROM projects WHERE id = 9804")
         .await?;
@@ -10182,7 +10203,7 @@ async fn test_login_throttle_guards_migration_up_and_down() -> anyhow::Result<()
         .expect("guard count");
     assert_eq!(orphans.try_get::<i64>("", "guards")?, 0);
 
-    Migrator::down(db, Some(steps_back_to(LOGIN_THROTTLE_MIGRATION))).await?;
+    roll_back_through(db, LOGIN_THROTTLE_MIGRATION).await?;
     assert!(!table_exists(db, "user_login_guards").await?);
 
     // `ScratchDatabase`'s `Drop` removes the database, on this path and
@@ -10293,7 +10314,7 @@ async fn test_hash_credentials_at_rest_migration_up_and_down() -> anyhow::Result
     assert!(user.try_get::<bool>("", "expiry_cleared")?);
 
     // Rolling back cannot restore a token from a digest, so it revokes.
-    Migrator::down(db, Some(steps_back_to(HASH_CREDENTIALS_MIGRATION))).await?;
+    roll_back_through(db, HASH_CREDENTIALS_MIGRATION).await?;
     let after_down = db
         .query_one(sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Postgres,
@@ -10367,7 +10388,7 @@ async fn test_ai_usage_logs_price_known_is_nullable_and_reversible() -> anyhow::
     .await?;
     // An existing database with a usage row, one migration short.
     Migrator::up(&db, None).await?;
-    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    roll_back_through(&db, MIGRATION).await?;
     assert!(
         price_known_column(&db).await?.is_none(),
         "column exists before the migration"
@@ -10395,7 +10416,7 @@ async fn test_ai_usage_logs_price_known_is_nullable_and_reversible() -> anyhow::
         .expect("count row");
     assert_eq!(existing.try_get::<i32>("", "count")?, 1);
 
-    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    roll_back_through(&db, MIGRATION).await?;
     assert!(
         price_known_column(&db).await?.is_none(),
         "down leaves the column in place"
@@ -10468,7 +10489,7 @@ async fn test_domains_on_demand_failure_streak_defaults_to_zero_and_is_reversibl
     .await?;
     // An existing database with a failing on-demand domain, one migration short.
     Migrator::up(&db, None).await?;
-    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    roll_back_through(&db, MIGRATION).await?;
     assert!(
         domain_on_demand_streak_columns(&db).await?.is_empty(),
         "columns exist before the migration"
@@ -10516,7 +10537,7 @@ async fn test_domains_on_demand_failure_streak_defaults_to_zero_and_is_reversibl
         .expect("count row");
     assert_eq!(existing.try_get::<i32>("", "count")?, 1);
 
-    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    roll_back_through(&db, MIGRATION).await?;
     assert!(
         domain_on_demand_streak_columns(&db).await?.is_empty(),
         "down leaves the columns in place"
@@ -10585,7 +10606,7 @@ async fn test_domains_failure_cause_is_nullable_and_reversible() -> anyhow::Resu
     .await?;
     // An existing database with a failed domain, one migration short.
     Migrator::up(&db, None).await?;
-    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    roll_back_through(&db, MIGRATION).await?;
     assert!(
         domain_failure_cause_column(&db).await?.is_none(),
         "column exists before the migration"
@@ -10612,7 +10633,7 @@ async fn test_domains_failure_cause_is_nullable_and_reversible() -> anyhow::Resu
         .expect("count row");
     assert_eq!(existing.try_get::<i32>("", "count")?, 1);
 
-    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    roll_back_through(&db, MIGRATION).await?;
     assert!(
         domain_failure_cause_column(&db).await?.is_none(),
         "down leaves the column in place"
@@ -10712,7 +10733,7 @@ async fn test_image_user_columns_on_deployments_up_and_down() -> anyhow::Result<
         Some(("text".to_string(), "YES".to_string(), None))
     );
 
-    Migrator::down(&db, Some(steps_back_to(TARGET))).await?;
+    roll_back_through(&db, TARGET).await?;
     assert_eq!(deployments_column(&db, "runs_as_root").await?, None);
     assert_eq!(deployments_column(&db, "image_user").await?, None);
 
@@ -10752,7 +10773,7 @@ async fn watch_delivery_recovery_migration_preserves_existing_receipts() -> anyh
         let row = db.query_one(Statement::from_string(DatabaseBackend::Postgres,
             "SELECT received_at IS NOT NULL AS retained FROM plugin_watch_events WHERE event_id='replay'")).await?.expect("existing receipt");
         assert!(row.try_get::<bool>("", "retained")?);
-        Migrator::down(&db, Some(steps_back_to(target))).await?;
+        roll_back_through(&db, target).await?;
         assert!(!column_exists(&db, "plugin_watch_deliveries", "wake_message_id").await?);
     }
     Migrator::up(&db, None).await?;
@@ -10766,7 +10787,7 @@ async fn watch_delivery_recovery_migration_preserves_existing_receipts() -> anyh
         INSERT INTO plugin_watch_deliveries(watch_id,event_id,wake_message_id)
         SELECT id,'prepared',9911 FROM plugin_chat_watches WHERE conversation_id=9911;
     "#).await?;
-    let error = Migrator::down(&db, Some(steps_back_to(target)))
+    let error = roll_back_through(&db, target)
         .await
         .expect_err("prepared wake must survive rollback");
     assert!(error
@@ -10784,7 +10805,7 @@ async fn watch_delivery_recovery_migration_preserves_existing_receipts() -> anyh
         "UPDATE plugin_watch_deliveries SET status='skipped' WHERE event_id='prepared'",
     )
     .await?;
-    Migrator::down(&db, Some(steps_back_to(target))).await?;
+    roll_back_through(&db, target).await?;
     Ok(())
 }
 
@@ -10854,7 +10875,7 @@ async fn test_visitor_activity_cooldown_is_nullable_and_reversible() -> anyhow::
     ))
     .await?;
     Migrator::up(&db, None).await?;
-    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    roll_back_through(&db, MIGRATION).await?;
     assert!(visitor_activity_cooldown_column(&db).await?.is_none());
     db.execute_unprepared(
         "INSERT INTO projects (id, name, slug, repo_name, repo_owner, directory, main_branch, preset, created_at, updated_at) \
@@ -10879,7 +10900,7 @@ async fn test_visitor_activity_cooldown_is_nullable_and_reversible() -> anyhow::
         .expect("count row");
     assert_eq!(unblocked.try_get::<i32>("", "count")?, 1);
 
-    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    roll_back_through(&db, MIGRATION).await?;
     assert!(visitor_activity_cooldown_column(&db).await?.is_none());
     let kept = db
         .query_one(sea_orm::Statement::from_string(
@@ -10933,7 +10954,7 @@ async fn test_ai_model_catalog_tables_default_bound_and_reverse() -> anyhow::Res
     ))
     .await?;
     Migrator::up(&db, None).await?;
-    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    roll_back_through(&db, MIGRATION).await?;
     for table in [
         "ai_model_catalog_settings",
         "ai_model_catalog_entries",
@@ -10997,7 +11018,7 @@ async fn test_ai_model_catalog_tables_default_bound_and_reverse() -> anyhow::Res
     )
     .await?;
 
-    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    roll_back_through(&db, MIGRATION).await?;
     for table in [
         "ai_model_catalog_settings",
         "ai_model_catalog_entries",
@@ -11049,7 +11070,7 @@ async fn test_visitor_environment_zero_becomes_null_and_reverses() -> anyhow::Re
     ))
     .await?;
     Migrator::up(&db, None).await?;
-    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    roll_back_through(&db, MIGRATION).await?;
     assert_eq!(
         visitor_environment_nullable(&db).await?,
         "NO",
@@ -11079,7 +11100,7 @@ async fn test_visitor_environment_zero_becomes_null_and_reverses() -> anyhow::Re
     )
     .await?;
 
-    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    roll_back_through(&db, MIGRATION).await?;
     assert_eq!(visitor_environment_nullable(&db).await?, "NO");
     assert_eq!(
         visitor_environments(&db).await?,
@@ -11195,7 +11216,7 @@ async fn test_sandbox_egress_recording_defaults_off_and_reverses() -> anyhow::Re
     ))
     .await?;
     Migrator::up(&db, None).await?;
-    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    roll_back_through(&db, MIGRATION).await?;
     assert!(sandbox_egress_recording_column(&db).await?.is_none());
     db.execute_unprepared(
         "INSERT INTO users (id, name, email) VALUES (7101, 'Test user', 'user@example.com'); \
@@ -11225,7 +11246,7 @@ async fn test_sandbox_egress_recording_defaults_off_and_reverses() -> anyhow::Re
         "existing sandboxes stay off"
     );
 
-    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    roll_back_through(&db, MIGRATION).await?;
     assert!(sandbox_egress_recording_column(&db).await?.is_none());
     let kept = db
         .query_one(sea_orm::Statement::from_string(
@@ -11280,7 +11301,7 @@ async fn test_environment_egress_recording_defaults_off_and_reverses() -> anyhow
     ))
     .await?;
     Migrator::up(&db, None).await?;
-    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    roll_back_through(&db, MIGRATION).await?;
     assert!(egress_recording_column(&db, "environments")
         .await?
         .is_none());
@@ -11318,7 +11339,7 @@ async fn test_environment_egress_recording_defaults_off_and_reverses() -> anyhow
         "existing environments stay off"
     );
 
-    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    roll_back_through(&db, MIGRATION).await?;
     assert!(egress_recording_column(&db, "environments")
         .await?
         .is_none());
@@ -11416,7 +11437,7 @@ async fn test_network_policy_revision_inputs_bump_and_reverse() -> anyhow::Resul
         .await?;
     assert!(network_policy_revision(&db).await? > before, "an address");
 
-    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    roll_back_through(&db, MIGRATION).await?;
     assert!(network_policy_revision_triggers(&db).await?.is_empty());
     let after_down = network_policy_revision(&db).await?;
     db.execute_unprepared("UPDATE nodes SET private_address = '10.201.0.11'")
@@ -11464,7 +11485,7 @@ async fn test_network_policy_mode_off_is_accepted_and_reverses() -> anyhow::Resu
     ))
     .await?;
     Migrator::up(&db, None).await?;
-    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    roll_back_through(&db, MIGRATION).await?;
     db.execute_unprepared(
         "INSERT INTO nodes (name, token_hash, address, private_address) \
          VALUES ('worker-1', 'x', 'https://10.201.0.9:3100', '10.201.0.9')",
@@ -11497,7 +11518,7 @@ async fn test_network_policy_mode_off_is_accepted_and_reverses() -> anyhow::Resu
         .await
         .is_err());
 
-    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    roll_back_through(&db, MIGRATION).await?;
     for table in ["nodes", "control_plane_node_settings"] {
         let row = db
             .query_one(sea_orm::Statement::from_string(
@@ -11560,7 +11581,7 @@ async fn test_otel_log_events_workload_owner_is_added_and_reverses() -> anyhow::
     ))
     .await?;
     Migrator::up(&db, None).await?;
-    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    roll_back_through(&db, MIGRATION).await?;
     // A workload log row written before the column exists.
     db.execute_unprepared(
         "INSERT INTO otel_log_events (project_id, service_name, timestamp, \
@@ -11659,7 +11680,7 @@ async fn test_otel_log_events_workload_owner_is_added_and_reverses() -> anyhow::
     // Down never deletes telemetry on its own: while records without a
     // project exist it refuses, saying how to proceed, and the schema and
     // every record stay.
-    let refused = Migrator::down(&db, Some(steps_back_to(MIGRATION)))
+    let refused = roll_back_through(&db, MIGRATION)
         .await
         .expect_err("down refuses while records without a project exist");
     assert!(
@@ -11762,7 +11783,7 @@ async fn test_status_monitor_interval_changes_table_up_and_down() -> anyhow::Res
     ))
     .await?;
     Migrator::up(&db, None).await?;
-    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    roll_back_through(&db, MIGRATION).await?;
     assert!(
         !table_exists(&db, TABLE).await?,
         "{TABLE} before the migration"
@@ -11806,7 +11827,7 @@ async fn test_status_monitor_interval_changes_table_up_and_down() -> anyhow::Res
         "rows go with their monitor"
     );
 
-    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    roll_back_through(&db, MIGRATION).await?;
     assert!(!table_exists(&db, TABLE).await?, "{TABLE} after down");
     Ok(())
 }
@@ -11854,7 +11875,7 @@ async fn test_ai_model_catalog_capabilities_become_unknown_and_reverse() -> anyh
     ))
     .await?;
     Migrator::up(&db, None).await?;
-    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    roll_back_through(&db, MIGRATION).await?;
     db.execute_unprepared(
         "INSERT INTO ai_model_catalog_entries \
          (provider, model_id, display_name, supports_tools, source_url, fetched_at) \
@@ -11910,7 +11931,7 @@ async fn test_ai_model_catalog_capabilities_become_unknown_and_reverse() -> anyh
         "supports_tools stays NOT NULL for the previous binary"
     );
 
-    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    roll_back_through(&db, MIGRATION).await?;
     for column in ["tools_stated", "vision_stated", "reasoning_stated"] {
         assert!(
             !column_exists(&db, "ai_model_catalog_entries", column).await?,
@@ -11962,7 +11983,7 @@ async fn test_status_monitor_accepted_statuses_default_and_reverse() -> anyhow::
     ))
     .await?;
     Migrator::up(&db, None).await?;
-    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    roll_back_through(&db, MIGRATION).await?;
     for (table, column) in [
         ("status_monitors", "accepted_statuses"),
         ("status_checks", "http_status"),
@@ -12018,7 +12039,7 @@ async fn test_status_monitor_accepted_statuses_default_and_reverse() -> anyhow::
         "a target monitor has check_spec.expected_status"
     );
 
-    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    roll_back_through(&db, MIGRATION).await?;
     for (table, column) in [
         ("status_monitors", "accepted_statuses"),
         ("status_checks", "http_status"),
@@ -12099,7 +12120,7 @@ async fn test_external_services_claim_token_is_nullable_and_reverses() -> anyhow
     ))
     .await?;
     Migrator::up(&db, None).await?;
-    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    roll_back_through(&db, MIGRATION).await?;
     assert!(external_services_column(&db, "claim_token")
         .await?
         .is_none());
@@ -12144,7 +12165,7 @@ async fn test_external_services_claim_token_is_nullable_and_reverses() -> anyhow
     )
     .await?;
 
-    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    roll_back_through(&db, MIGRATION).await?;
     assert!(external_services_column(&db, "claim_token")
         .await?
         .is_none());
@@ -12202,7 +12223,7 @@ async fn test_sandbox_retention_clock_starts_at_the_upgrade_and_reverses() -> an
     ))
     .await?;
     Migrator::up(&db, None).await?;
-    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    roll_back_through(&db, MIGRATION).await?;
     assert!(!table_exists(&db, "sandbox_retention_clock").await?);
 
     let before = database_clock(&db).await?;
@@ -12230,7 +12251,7 @@ async fn test_sandbox_retention_clock_starts_at_the_upgrade_and_reverses() -> an
         "a second row is refused"
     );
 
-    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    roll_back_through(&db, MIGRATION).await?;
     assert!(!table_exists(&db, "sandbox_retention_clock").await?);
     Ok(())
 }
@@ -12476,11 +12497,134 @@ async fn test_orphaned_service_containers_migration_up_down_up() -> anyhow::Resu
         .await?;
     assert_eq!(orphaned_container_count(&db).await?, 0);
 
-    Migrator::down(&db, Some(steps_back_to(target))).await?;
+    roll_back_through(&db, target).await?;
     assert!(!table_exists_in_db(&db, "orphaned_service_containers").await?);
     Migrator::up(&db, Some(1)).await?;
     assert!(table_exists_in_db(&db, "orphaned_service_containers").await?);
     Ok(())
+}
+
+/// A deployment token can belong to a sandbox: marking the sandbox
+/// destroyed revokes its tokens and no other, deleting it removes them,
+/// and `down` drops the column and the trigger.
+#[tokio::test]
+async fn test_deployment_tokens_follow_their_sandbox_and_reverse() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261206_000004_link_deployment_tokens_to_sandboxes";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping sandbox deployment token migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    Migrator::up(&db, None).await?;
+    assert!(column_exists(&db, "deployment_tokens", "sandbox_id").await?);
+
+    db.execute_unprepared(
+        "INSERT INTO projects (id,name,repo_name,repo_owner,directory,main_branch,preset,slug,\
+         created_at,updated_at) VALUES (9601,'Token test','repo','owner','/','main','nodejs',\
+         'token-test',now(),now());
+         INSERT INTO sandboxes (id,public_id,name,project_id,status) VALUES \
+         (9601,'sbx_token_one','one',9601,'running'),(9602,'sbx_token_two','two',9601,'running');
+         INSERT INTO deployment_tokens (id,project_id,name,token_hash,token_prefix,permissions,\
+         is_active,sandbox_id,created_at,updated_at) VALUES \
+         (9601,9601,'Workspace one','h1','dt_one','[\"*\"]',true,9601,now(),now()),\
+         (9602,9601,'Workspace two','h2','dt_two','[\"*\"]',true,9602,now(),now()),\
+         (9603,9601,'Deploy','h3','dt_dep','[\"*\"]',true,NULL,now(),now());",
+    )
+    .await?;
+
+    db.execute_unprepared("UPDATE sandboxes SET status = 'paused' WHERE id = 9601")
+        .await?;
+    assert_eq!(active_unexpired_tokens(&db).await?, vec![9601, 9602, 9603]);
+    db.execute_unprepared("UPDATE sandboxes SET status = 'destroyed' WHERE id = 9601")
+        .await?;
+    assert_eq!(
+        active_unexpired_tokens(&db).await?,
+        vec![9602, 9603],
+        "only the destroyed sandbox's token is revoked"
+    );
+    db.execute_unprepared("DELETE FROM sandboxes WHERE id = 9602")
+        .await?;
+    let remaining = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS count FROM deployment_tokens WHERE id = 9602",
+        ))
+        .await?
+        .expect("count row");
+    assert_eq!(remaining.try_get::<i64>("", "count")?, 0);
+
+    // A workspace still running when the migration is rolled back.
+    db.execute_unprepared(
+        "INSERT INTO sandboxes (id,public_id,name,project_id,status) \
+         VALUES (9604,'sbx_token_four','four',9601,'running');
+         INSERT INTO deployment_tokens (id,project_id,name,token_hash,token_prefix,permissions,\
+         is_active,sandbox_id,created_at,updated_at) VALUES \
+         (9604,9601,'Workspace four','h4','dt_four','[\"*\"]',true,9604,now(),now());",
+    )
+    .await?;
+    assert_eq!(active_unexpired_tokens(&db).await?, vec![9603, 9604]);
+
+    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    assert!(!column_exists(&db, "deployment_tokens", "sandbox_id").await?);
+    assert_eq!(
+        active_unexpired_tokens(&db).await?,
+        vec![9603],
+        "a live workspace's token is revoked before it loses its owner; a deployment's is kept"
+    );
+    db.execute_unprepared(
+        "INSERT INTO sandboxes (id,public_id,name,project_id,status) \
+         VALUES (9603,'sbx_token_three','three',9601,'running');
+         UPDATE sandboxes SET status = 'destroyed' WHERE id = 9603;",
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!("no trigger is left behind: {error}"))?;
+    assert_eq!(active_unexpired_tokens(&db).await?, vec![9603]);
+
+    Migrator::up(&db, None).await?;
+    assert!(column_exists(&db, "deployment_tokens", "sandbox_id").await?);
+    Ok(())
+}
+
+/// The ids of the deployment tokens neither revoked nor expired.
+async fn active_unexpired_tokens(db: &DatabaseConnection) -> anyhow::Result<Vec<i32>> {
+    let rows = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT id FROM deployment_tokens WHERE is_active AND expires_at IS NULL ORDER BY id",
+        ))
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|row| row.try_get::<i32>("", "id"))
+        .collect::<Result<Vec<_>, _>>()?)
 }
 
 /// F-ha-18: `service_members.monitor_dropped_at` is added nullable, so a
@@ -12532,9 +12676,314 @@ async fn test_service_member_monitor_dropped_at_migration_up_down_up() -> anyhow
     db.execute_unprepared("UPDATE service_members SET monitor_dropped_at = now()")
         .await?;
 
-    Migrator::down(&db, Some(steps_back_to(target))).await?;
+    roll_back_through(&db, target).await?;
     assert!(!column_exists(&db, "service_members", "monitor_dropped_at").await?);
     Migrator::up(&db, Some(1)).await?;
     assert!(column_exists(&db, "service_members", "monitor_dropped_at").await?);
+    Ok(())
+}
+
+/// `teams.project_id` and `project_creators`: existing teams stay ordinary,
+/// creators are backfilled from the earliest `PROJECT_CREATED` audit row of
+/// a live project and user (a malformed payload is skipped, not fatal), and
+/// `down` drops both without touching the teams.
+#[tokio::test]
+async fn test_project_direct_access_migration_up_down_up() -> anyhow::Result<()> {
+    let container = start_pg_container!("test_project_direct_access_migration_up_down_up");
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+
+    let target = "m20261207_000002_project_direct_access";
+    let pre_target_count = Migrator::migrations()
+        .iter()
+        .position(|m| m.name() == target)
+        .unwrap_or_else(|| panic!("migration {target} not registered"));
+    Migrator::up(&db, Some(pre_target_count as u32)).await?;
+    assert!(!column_exists(&db, "teams", "project_id").await?);
+
+    db.execute_unprepared(
+        "INSERT INTO users (id, name, email, created_at, updated_at) VALUES \
+           (9701, 'First', 'first@example.test', now(), now()), \
+           (9702, 'Second', 'second@example.test', now(), now()); \
+         INSERT INTO projects (id, name, repo_name, repo_owner, directory, main_branch, preset, \
+           slug, created_at, updated_at) VALUES \
+           (9711, 'One', 'repo', 'owner', '/', 'main', 'nodejs', 'one', now(), now()), \
+           (9712, 'Two', 'repo', 'owner', '/', 'main', 'nodejs', 'two', now(), now()), \
+           (9713, 'Three', 'repo', 'owner', '/', 'main', 'nodejs', 'three', now(), now()); \
+         INSERT INTO audit_logs (user_id, user_agent, operation_type, audit_date, created_at, data) \
+         VALUES \
+           (9701, 'test', 'PROJECT_CREATED', now() - interval '2 days', now() - interval '2 days', \
+            '{\"context\":{\"user_id\":9701},\"project_id\":9711,\"project_name\":\"One\"}'), \
+           (9702, 'test', 'PROJECT_CREATED', now() - interval '1 day', now() - interval '1 day', \
+            '{\"context\":{\"user_id\":9702},\"project_id\":9711}'), \
+           (9702, 'test', 'PROJECT_CREATED', now(), now(), \
+            '{\"context\":{\"user_id\":9702},\"project_id\":9712}'), \
+           (9701, 'test', 'PROJECT_CREATED', now(), now(), 'not json'), \
+           (9701, 'test', 'PROJECT_CREATED', now(), now(), '{\"project_id\":999999}'), \
+           (9701, 'test', 'PROJECT_UPDATED', now(), now(), '{\"project_id\":9713}'); \
+         INSERT INTO teams (id, name, slug, created_by, created_at, updated_at) VALUES \
+           (9721, 'Ops', 'ops-direct-access-test', 9701, now(), now()), \
+           (9722, 'Lookalike', 'project-9712-direct-access', 9701, now(), now());",
+    )
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    assert!(column_exists(&db, "teams", "project_id").await?);
+    let creators: Vec<(i32, i32)> = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT project_id, user_id FROM project_creators ORDER BY project_id".to_string(),
+        ))
+        .await?
+        .iter()
+        .map(|row| {
+            Ok((
+                row.try_get::<i32>("", "project_id")?,
+                row.try_get::<i32>("", "user_id")?,
+            ))
+        })
+        .collect::<Result<_, sea_orm::DbErr>>()?;
+    assert_eq!(
+        creators,
+        vec![(9711, 9701), (9712, 9702)],
+        "the earliest creation row wins; updates, unknown projects and bad payloads are skipped"
+    );
+    let team = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT project_id FROM teams WHERE id = 9721".to_string(),
+        ))
+        .await?
+        .expect("team row");
+    assert_eq!(team.try_get::<Option<i32>>("", "project_id")?, None);
+
+    // One direct-access team per project.
+    db.execute_unprepared(
+        "INSERT INTO teams (id, name, slug, description, created_by, project_id, created_at, \
+           updated_at) \
+         VALUES (9723, 'One (direct access)', 'project-9711-direct-access', \
+           'People given access to project ''one'' directly by its owners. Managed from the \
+            project''s access settings.', 9701, 9711, now(), now()); \
+         INSERT INTO project_team_access (project_id, team_id, role, granted_by, created_at, \
+           updated_at) VALUES (9711, 9723, 'owner', 9701, now(), now());",
+    )
+    .await?;
+    assert!(db
+        .execute_unprepared(
+            "INSERT INTO teams (name, slug, created_by, project_id, created_at, updated_at) \
+             VALUES ('Again', 'again-9711', 9701, 9711, now(), now())",
+        )
+        .await
+        .is_err());
+
+    roll_back_through(&db, target).await?;
+    assert!(!column_exists(&db, "teams", "project_id").await?);
+    let creators_table = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT to_regclass('project_creators') IS NULL AS gone".to_string(),
+        ))
+        .await?
+        .expect("one row");
+    assert!(creators_table.try_get::<bool>("", "gone")?);
+    let teams_left = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM teams WHERE id = 9721 OR slug = 'project-9711-direct-access'"
+                .to_string(),
+        ))
+        .await?
+        .expect("one row");
+    assert_eq!(
+        teams_left.try_get::<i64>("", "n")?,
+        2,
+        "teams survive the rollback"
+    );
+
+    Migrator::up(&db, Some(1)).await?;
+    assert!(column_exists(&db, "teams", "project_id").await?);
+    // The direct-access team is bound to its project again, so its members
+    // stay manageable; ordinary teams, even one with a lookalike slug, are not.
+    let bound: Vec<(i32, Option<i32>)> = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT id, project_id FROM teams WHERE id IN (9721, 9722, 9723) ORDER BY id"
+                .to_string(),
+        ))
+        .await?
+        .iter()
+        .map(|row| {
+            Ok((
+                row.try_get::<i32>("", "id")?,
+                row.try_get::<Option<i32>>("", "project_id")?,
+            ))
+        })
+        .collect::<Result<_, sea_orm::DbErr>>()?;
+    assert_eq!(bound, vec![(9721, None), (9722, None), (9723, Some(9711))]);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// m20261207_000003 — database_backups, database_backup_schedules, database_restores
+// ---------------------------------------------------------------------------
+
+/// Per-database backups: the three tables are created, only one backup per
+/// database (and one restore per target database) may be active at a time,
+/// a project's rows go with it, and `down` removes the tables.
+#[tokio::test]
+async fn test_create_database_backups_migration_up_down_up() -> anyhow::Result<()> {
+    let container = start_pg_container!("test_create_database_backups_migration_up_down_up");
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+
+    let target = "m20261207_000003_create_database_backups";
+    let pre_target_count = Migrator::migrations()
+        .iter()
+        .position(|m| m.name() == target)
+        .unwrap_or_else(|| panic!("migration {target} not registered"));
+    Migrator::up(&db, Some(pre_target_count as u32)).await?;
+    for table in [
+        "database_backups",
+        "database_backup_schedules",
+        "database_restores",
+    ] {
+        assert!(!table_exists(&db, table).await?, "{table} before up");
+    }
+
+    Migrator::up(&db, Some(1)).await?;
+    for table in [
+        "database_backups",
+        "database_backup_schedules",
+        "database_restores",
+    ] {
+        assert!(table_exists(&db, table).await?, "{table} after up");
+    }
+
+    db.execute_unprepared(
+        "INSERT INTO projects (id,name,repo_name,repo_owner,directory,main_branch,preset,slug,\
+         created_at,updated_at) VALUES (9701,'Shop','repo','owner','/','main','nodejs',\
+         'shop',now(),now());
+         INSERT INTO external_services (id, name, service_type, status, topology, created_at, \
+         updated_at) VALUES (9701, 'shared-pg', 'postgres', 'running', 'standalone', now(), now());
+         INSERT INTO database_backup_schedules (id, project_id, service_id, database_name, \
+         cron_expression, retention_days) VALUES (9701, 9701, 9701, 'shop', '0 0 3 * * *', 14);
+         INSERT INTO database_backups (project_id, service_id, database_name, engine, format, \
+         status, trigger, schedule_id) VALUES \
+         (9701, 9701, 'shop', 'postgres', 'pg_custom', 'running', 'scheduled', 9701), \
+         (9701, 9701, 'shop', 'postgres', 'pg_custom', 'completed', 'manual', NULL);",
+    )
+    .await?;
+    assert!(
+        db.execute_unprepared(
+            "INSERT INTO database_backups (project_id, service_id, database_name, engine, format, \
+             status, trigger) VALUES (9701, 9701, 'shop', 'postgres', 'pg_custom', 'pending', \
+             'manual')",
+        )
+        .await
+        .is_err(),
+        "a second active backup of the same database is refused"
+    );
+    db.execute_unprepared(
+        "INSERT INTO database_backups (project_id, service_id, database_name, engine, format, \
+         status, trigger) VALUES (9701, 9701, 'other', 'postgres', 'pg_custom', 'pending', \
+         'manual');
+         INSERT INTO database_restores (project_id, service_id, source_database, \
+         target_database, status) VALUES (9701, 9701, 'shop', 'shop_restored', 'running');",
+    )
+    .await?;
+    assert!(
+        db.execute_unprepared(
+            "INSERT INTO database_restores (project_id, service_id, source_database, \
+             target_database, status) VALUES (9701, 9701, 'shop', 'shop_restored', 'pending')",
+        )
+        .await
+        .is_err(),
+        "a second active restore into the same database is refused"
+    );
+    assert!(
+        db.execute_unprepared(
+            "INSERT INTO database_backup_schedules (project_id, service_id, database_name, \
+             cron_expression, retention_days) VALUES (9701, 9701, 'shop', '0 0 4 * * *', 7)",
+        )
+        .await
+        .is_err(),
+        "one schedule per project and database"
+    );
+    let row = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT cardinality(authorized_project_ids) AS n FROM database_backup_schedules \
+             WHERE id = 9701"
+                .to_string(),
+        ))
+        .await?
+        .expect("the schedule exists");
+    assert_eq!(
+        row.try_get::<i32>("", "n")?,
+        0,
+        "a schedule authorizes no other project by default"
+    );
+    let row = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT pg_get_indexdef('database_backups_deleting_idx'::regclass) AS def".to_string(),
+        ))
+        .await?
+        .expect("the abandoned-delete index exists");
+    let definition = row.try_get::<String>("", "def")?;
+    assert!(
+        definition.contains("(deletion_claimed_at)")
+            && definition.contains("WHERE ((status)::text = 'deleting'::text)"),
+        "retention finds abandoned deletes through a partial index: {definition}"
+    );
+
+    db.execute_unprepared("DELETE FROM database_backup_schedules WHERE id = 9701")
+        .await?;
+    let row = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM database_backups WHERE schedule_id IS NULL".to_string(),
+        ))
+        .await?
+        .expect("count returns one row");
+    assert_eq!(
+        row.try_get::<i64>("", "n")?,
+        3,
+        "deleting a schedule keeps its backups"
+    );
+
+    db.execute_unprepared("DELETE FROM projects WHERE id = 9701")
+        .await?;
+    let row = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT (SELECT count(*) FROM database_backups) + \
+             (SELECT count(*) FROM database_restores) AS n"
+                .to_string(),
+        ))
+        .await?
+        .expect("count returns one row");
+    assert_eq!(
+        row.try_get::<i64>("", "n")?,
+        0,
+        "a project's rows go with it"
+    );
+
+    roll_back_through(&db, target).await?;
+    for table in [
+        "database_backups",
+        "database_backup_schedules",
+        "database_restores",
+    ] {
+        assert!(!table_exists(&db, table).await?, "{table} after down");
+    }
+    Migrator::up(&db, Some(1)).await?;
+    assert!(table_exists(&db, "database_backups").await?);
     Ok(())
 }

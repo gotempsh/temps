@@ -113,6 +113,10 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "cleanup_expired_backups",
             "delete_access_provider",
             "delete_backup",
+            // One database's dump: deleting it loses the copy, and a restore
+            // can replace a live database when asked to overwrite.
+            "delete_database_backup",
+            "restore_database_backup",
             "delete_connection",
             "delete_delivery_profile",
             "delete_dns_provider",
@@ -453,6 +457,10 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
         &["set_egress_recording", "set_environment_egress_recording"],
     ),
     (
+        "answers whether an email or name belongs to an account; an exact-match lookup for a person sharing a project, which a prompt injection could turn into account enumeration",
+        &["lookup_project_user"],
+    ),
+    (
         "changes who can access the platform; a prompt injection could escalate privilege",
         &[
             "add_team_member",
@@ -467,13 +475,16 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "delete_project_shield_entry",
             "delete_rule",
             "delete_team",
+            "grant_direct_access",
             "grant_project_access",
             "reject_shield_proposal",
             "remove_team_member",
+            "revoke_direct_access",
             "revoke_project_access",
             "set_egress_policy",
             "set_profile",
             "update_compose_security",
+            "update_direct_access",
             "update_ingress_settings",
             "update_ip_access_control",
             "update_project_access",
@@ -533,6 +544,7 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "deploy_from_uploaded_source",
             "download_application_workspace_file",
             "download_autofix_patch",
+            "download_database_backup",
             "download_global_skill_archive",
             "download_global_workspace_file",
             "download_object",

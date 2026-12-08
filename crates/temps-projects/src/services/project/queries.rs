@@ -582,7 +582,7 @@ impl ProjectService {
     /// `map_db_project_row_to_project` (joined read) or `map_written_project`
     /// (mutation), so a new endpoint cannot quietly answer with "no provider"
     /// for a connected project.
-    fn map_db_project_to_project(db_project: projects::Model) -> Project {
+    pub(super) fn map_db_project_to_project(db_project: projects::Model) -> Project {
         // Extract deployment config fields
         let deployment_config = db_project.deployment_config.clone();
 

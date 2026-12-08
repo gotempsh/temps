@@ -1114,7 +1114,7 @@ async fn a_primary_that_takes_no_writes_while_its_keeper_reports_is_failed_over_
         .expect("connect to the monitor");
         let accepted = tokio::time::timeout(
             Duration::from_secs(30),
-            crate::services::request_promotion(&client, &n2),
+            crate::externalsvc::postgres_switchover::request_promotion(&client, "default", &n2),
         )
         .await
         .expect("the monitor answers the request without waiting for the failover")
@@ -1385,3 +1385,6 @@ async fn a_partitioned_primary_left_registered_rejoins_as_a_standby_when_its_hos
         std::panic::resume_unwind(panic);
     }
 }
+mod fence_lifted;
+mod lost_writes;
+mod rejoin;

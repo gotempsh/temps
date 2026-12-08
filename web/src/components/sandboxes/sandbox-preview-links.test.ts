@@ -48,9 +48,24 @@ describe('previewLinkBlockedReason', () => {
     hasPassword: true,
     destroyed: false,
     running: true,
+    canWrite: true,
+    shared: false,
   }
   test('is null when a link can be created', () => {
     expect(previewLinkBlockedReason(ok)).toBeNull()
+  })
+  test('a collaborator without a password is sent to the creator', () => {
+    const reason = previewLinkBlockedReason({
+      ...ok,
+      shared: true,
+      hasPassword: false,
+    })
+    expect(reason).toContain('not behind a password')
+    // It never claims the creator has no password: one may be stored while
+    // another access mode is on.
+    expect(reason).not.toContain('has not set')
+    // With a password set, a collaborator who may write can create links.
+    expect(previewLinkBlockedReason({ ...ok, shared: true })).toBeNull()
   })
   test('names the missing prerequisite', () => {
     expect(previewLinkBlockedReason({ ...ok, hasPassword: false })).toContain(
@@ -65,6 +80,14 @@ describe('previewLinkBlockedReason', () => {
     expect(previewLinkBlockedReason({ ...ok, configured: false })).toContain(
       'not configured'
     )
+  })
+  test('a viewer without write access is told why, not handed a form', () => {
+    const reason = previewLinkBlockedReason({ ...ok, canWrite: false })
+    expect(reason).toContain('write access')
+    // The role, not a missing password, is what blocks a viewer.
+    expect(
+      previewLinkBlockedReason({ ...ok, canWrite: false, hasPassword: false })
+    ).toBe(reason)
   })
 })
 

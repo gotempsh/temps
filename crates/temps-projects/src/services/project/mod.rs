@@ -11,6 +11,7 @@
 //! - `naming`: display-name validation, slug generation and renames
 //! - `guards`: reserved-slug claims, Docker-socket grants and tenant ceilings
 //! - `queries`: project reads, search, pagination and statistics
+//! - `live_status`: whether each listed project serves a deployment now
 //! - `project_settings`: project, deployment and Compose-security settings updates
 //! - `git_settings`: Git source updates
 //! - `source_directory`: project root-directory validation
@@ -65,6 +66,7 @@ mod delivery;
 mod git_settings;
 mod guards;
 mod hosting;
+mod live_status;
 mod naming;
 mod pipeline;
 mod presets;
@@ -78,6 +80,7 @@ mod webhooks;
 use super::{compose_security, data_purge, types};
 use delivery::{chosen_delivery_provider, delivery_provider_label};
 use git_settings::would_desync_git_url;
+pub use live_status::EnvironmentLiveStatus;
 use naming::{slugify, validate_project_name};
 use presets::{
     apply_resolved_preset, compose_public_ports, fold_top_level_build_settings_onto_stored,

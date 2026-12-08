@@ -11,6 +11,7 @@ pub mod image_preparation;
 pub mod placement;
 pub mod preview_access;
 pub mod sandboxes;
+pub(crate) mod shared_streams;
 pub mod snapshots;
 pub mod terminal;
 pub mod version_header;
@@ -138,6 +139,8 @@ pub struct SandboxAppState {
         sandboxes::CreateSandboxBody,
         sandboxes::SourceBody,
         sandboxes::SandboxResponse,
+        sandboxes::SandboxAccessResponse,
+        crate::services::sandbox_service::SandboxAction,
         sandboxes::ListSandboxesResponse,
         sandboxes::ExtendTimeoutBody,
         sandboxes::ExecBody,

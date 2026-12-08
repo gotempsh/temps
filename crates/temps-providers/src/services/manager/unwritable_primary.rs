@@ -26,6 +26,9 @@
 //! monitor reports a transition, an ambiguous primary, or no standby that
 //! is in sync.
 
+use crate::externalsvc::postgres_switchover::{
+    primary_allows_promotion, promotion_is_safe, request_promotion, SwitchoverRefusal,
+};
 use crate::services::cluster_state::{
     is_role_data_member, is_role_monitor, keeper_reports, reports_writer_state, unwritable_primary,
 };
@@ -74,24 +77,6 @@ pub const MAX_CONCURRENT_FAILOVER_REQUESTS: usize = 2;
 
 /// The pg_auto_failover formation Temps registers every cluster in.
 const FORMATION: &str = "default";
-
-/// Ask the monitor `client` is connected to to fail over to `nodename`:
-/// what `pg_autoctl perform promotion` asks, without waiting for the
-/// promotion to finish. The monitor refuses a member that is not a stable
-/// standby, or a group in the middle of a transition. `Ok(false)` when it
-/// had nothing to do (the member is already the primary).
-pub(crate) async fn request_promotion(
-    client: &tokio_postgres::Client,
-    nodename: &str,
-) -> Result<bool, tokio_postgres::Error> {
-    let row = client
-        .query_one(
-            "SELECT pgautofailover.perform_promotion($1::text, $2::text)",
-            &[&FORMATION, &nodename],
-        )
-        .await?;
-    row.try_get(0)
-}
 
 /// What one monitor report says about a cluster's primary taking writes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,16 +186,12 @@ pub(crate) fn unwritable_primary_verdict_among(
             moving.nodename, moving.reported_state, moving.goal_state
         ));
     }
-    // F-ha-21: only a primary that last reported `primary` waited for its
-    // synchronous standby before acknowledging a commit. One in
-    // `wait_primary` (or `single`) acknowledged writes the standby may not
-    // have, which a failover would lose.
-    if primary.reported_state != "primary" {
-        return hold(format!(
-            "it last reported {}, not primary: it may have acknowledged writes without a \
-             synchronous standby, which a failover would lose",
-            primary.reported_state
-        ));
+    // F-ha-21: the checks every promotion Temps asks for passes, shared
+    // with the planned switchover. Only a primary that last reported
+    // `primary` waited for its synchronous standby before acknowledging a
+    // commit (`wait_primary` and `single` acknowledge without one).
+    if let Err(refusal) = primary_allows_promotion(primary) {
+        return hold(refusal.to_string());
     }
     let Some(primary_lsn) = primary.reported_lsn else {
         return hold(
@@ -219,25 +200,32 @@ pub(crate) fn unwritable_primary_verdict_among(
                 .to_string(),
         );
     };
-    let candidates: Vec<&ClusterMemberHealth> = report
+    // Each standby through the shared check: a healthy, settled,
+    // promotable secondary in the replication quorum whose keeper reports,
+    // at or past the primary's last reported position.
+    let checked: Vec<(&ClusterMemberHealth, Result<(), SwitchoverRefusal>)> = report
         .members
         .iter()
-        .filter(|m| {
-            m.nodename != primary.nodename
-                && m.reported_state == "secondary"
-                && m.goal_state == "secondary"
-                && m.health == 1
-                && keeper_reports(m)
-                && m.candidate_priority > 0
-                && m.replication_quorum
-        })
+        .filter(|m| m.nodename != primary.nodename)
+        .map(|m| (m, promotion_is_safe(primary, m, 0)))
+        .collect();
+    if checked.is_empty() {
+        return hold("the cluster has no standby to fail over to".to_string());
+    }
+    let candidates: Vec<&ClusterMemberHealth> = checked
+        .iter()
+        .filter(|(_, safe)| safe.is_ok())
+        .map(|(m, _)| *m)
         .collect();
     if candidates.is_empty() {
-        return hold(
-            "no standby is a healthy, promotable secondary in the replication quorum, so a \
-             failover could lose committed writes"
-                .to_string(),
-        );
+        return hold(format!(
+            "no standby can take over without losing a committed write: {}",
+            checked
+                .iter()
+                .filter_map(|(_, safe)| safe.as_ref().err().map(ToString::to_string))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
     }
     // Every standby that can acknowledge a commit (one in the replication
     // quorum, whatever its health) must have reported a position: one
@@ -1292,7 +1280,7 @@ impl ExternalServiceManager {
                     &temps_allows_promoting(&locked_members),
                 )
                 .map_err(not_eligible)?;
-                match request_promotion(&client, standby).await {
+                match request_promotion(&client, FORMATION, standby).await {
                     Ok(true) => Ok(()),
                     Ok(false) => Err(rejected(format!("{standby} is already the primary"))),
                     Err(e) => Err(rejected(super::health::format_pg_error(&e))),

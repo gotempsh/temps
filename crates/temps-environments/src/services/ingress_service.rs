@@ -96,6 +96,9 @@ pub struct SandboxLoginTarget {
     pub public_id: String,
     pub owner_user_id: Option<i32>,
     pub project_id: Option<i32>,
+    /// The project whose explicit team grants may open this sandbox to users
+    /// other than its creator (a project workspace), or `None`.
+    pub shared_through_project: Option<i32>,
 }
 
 impl SandboxLoginTarget {
@@ -409,6 +412,7 @@ impl IngressService {
             });
         }
         Ok(SandboxLoginTarget {
+            shared_through_project: sandbox.project_shared_workspace(),
             sandbox_id: sandbox.id,
             public_id: sandbox.public_id,
             owner_user_id: sandbox.user_id,
@@ -554,6 +558,7 @@ mod tests {
                 public_id: "sbx_0123456789abcdef".into(),
                 owner_user_id: Some(4),
                 project_id: Some(3),
+                shared_through_project: None,
             }
         );
     }
@@ -643,6 +648,7 @@ mod tests {
             public_id: "sbx_0123456789abcdef".into(),
             owner_user_id: Some(4),
             project_id: None,
+            shared_through_project: None,
         };
         assert!(target.owns_preview_host("ws-0123456789abcdef-3000.preview.example.test"));
         for host in [
