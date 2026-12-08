@@ -33,6 +33,8 @@ export function overviewHighlights({
   rangeHours,
   channels,
   countries,
+  channelTotal,
+  countryTotal,
 }: {
   summary: OverviewSummaryResponse | undefined
   comparison: string
@@ -41,6 +43,9 @@ export function overviewHighlights({
   rangeHours: number
   channels: { value: string; count: number }[]
   countries: { value: string; count: number }[]
+  /** Each breakdown's count over every value, not only the rows listed. */
+  channelTotal?: number
+  countryTotal?: number
 }): Insight[] {
   const found: Insight[] = []
   if (summary) {
@@ -61,12 +66,14 @@ export function overviewHighlights({
   found.push(
     ...deriveBreakdownInsights({
       rows: channels,
+      total: channelTotal,
       singular: 'channel',
       plural: 'channels',
       flavor: 'acquisition',
     }).slice(0, 1),
     ...deriveBreakdownInsights({
       rows: countries,
+      total: countryTotal,
       singular: 'country',
       plural: 'countries',
       flavor: 'geo',

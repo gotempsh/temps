@@ -95,6 +95,24 @@ test('never more than three', () => {
   expect(MAX_HIGHLIGHTS).toBe(3)
 })
 
+test('a share is of every country, not only the ten listed', () => {
+  // 20 countries of 10 visitors each; the breakdown returns ten of them.
+  const found = overviewHighlights({
+    summary: undefined,
+    comparison,
+    hourly: [],
+    metric: 'visitors',
+    rangeHours: 24,
+    channels: [],
+    countries: Array.from({ length: 10 }, (_, i) => ({
+      value: `Country ${i}`,
+      count: 10,
+    })),
+    countryTotal: 200,
+  })
+  expect(found[0].value).toBe('5.0%')
+})
+
 function renderLine({
   filter = '24hours',
   data = summary(138, 100),

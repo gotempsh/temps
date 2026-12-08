@@ -66,6 +66,8 @@ export function OverviewHighlights({
       })),
     [countriesQuery.data]
   )
+  const channelTotal = channelsQuery.data?.total
+  const countryTotal = countriesQuery.data?.total
   const rangeHours =
     startDate && endDate
       ? (endDate.getTime() - startDate.getTime()) / 3_600_000
@@ -81,8 +83,20 @@ export function OverviewHighlights({
         rangeHours,
         channels,
         countries,
+        channelTotal,
+        countryTotal,
       }),
-    [summary, comparison, hourly, metric, rangeHours, channels, countries]
+    [
+      summary,
+      comparison,
+      hourly,
+      metric,
+      rangeHours,
+      channels,
+      countries,
+      channelTotal,
+      countryTotal,
+    ]
   )
 
   if (insights.length === 0) return null

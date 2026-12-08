@@ -49,6 +49,11 @@ export interface BreakdownInsightInput {
   flavor: BreakdownFlavor
   /** What the counts measure, e.g. "visitors". */
   unitLabel?: string
+  /**
+   * The count over every value, when `rows` holds only the largest ones.
+   * Shares are of this; without it, of the rows given.
+   */
+  total?: number
 }
 
 export function deriveBreakdownInsights({
@@ -57,12 +62,16 @@ export function deriveBreakdownInsights({
   plural,
   flavor,
   unitLabel = 'visitors',
+  total: allValues = 0,
 }: BreakdownInsightInput): Insight[] {
   const sorted = rows
     .filter((r) => r.count > 0)
     .slice()
     .sort((a, b) => b.count - a.count)
-  const total = sorted.reduce((sum, r) => sum + r.count, 0)
+  const total = Math.max(
+    allValues,
+    sorted.reduce((sum, r) => sum + r.count, 0)
+  )
   if (total < MIN_BREAKDOWN_TOTAL || sorted.length === 0) return []
 
   const insights: Insight[] = []
