@@ -31,7 +31,7 @@ export function OpenIssueField({
   projectSlug: string | undefined
   checked: boolean
   onCheckedChange: (checked: boolean) => void
-  /** Keeps the form's input before following the repository link. */
+  /** Keeps the form's input before following a link out of the form. */
   onLeave: () => void
 }) {
   const status = useQuery({
@@ -45,6 +45,7 @@ export function OpenIssueField({
     <Link
       className="underline"
       to={`/projects/${projectSlug}/errors/automation`}
+      onClick={onLeave}
     >
       issue template
     </Link>
