@@ -14,6 +14,7 @@ import { registerAlarmsEndpoints } from './alarms/endpoints.js'
 import { registerAnalyticsEndpoints } from './analytics/endpoints.js'
 import { registerApikeysEndpoints } from './apikeys/endpoints.js'
 import { registerBackupsEndpoints } from './backups/endpoints.js'
+import { registerDatabaseBackupEndpoints } from './backups/database-endpoints.js'
 import { registerCloudEndpoints } from './cloud/endpoints.js'
 import { registerContainersEndpoints } from './containers/endpoints.js'
 import { registerCustomDomainsEndpoints } from './custom-domains/endpoints.js'
@@ -57,6 +58,7 @@ export function registerEndpointCommands(program: Command): void {
   registerAnalyticsEndpoints(program)
   registerApikeysEndpoints(program)
   registerBackupsEndpoints(program)
+  registerDatabaseBackupEndpoints(program)
   registerCloudEndpoints(program)
   registerContainersEndpoints(program)
   registerCustomDomainsEndpoints(program)
