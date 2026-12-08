@@ -13,6 +13,7 @@ import { resolveAnalyticsProject } from './project.js'
 import { exportBreakdownCsv, exportEventsCsv, exportFunnelCsv } from '../../api/sdk.gen.js'
 import type { AggregationLevel, PropertyColumn } from '../../api/types.gen.js'
 import { success } from '../../ui/output.js'
+import { writeStream } from '../../lib/stream-output.js'
 import { parsePositive } from './persons.js'
 
 export const MAX_EXPORT_ROWS = 1_000_000
@@ -50,13 +51,8 @@ async function save(
   options: ExportOptions,
 ): Promise<void> {
   if (result.error || !result.response?.ok) throw new Error(getErrorMessage(result.error))
-  const body = new Response(result.data as ReadableStream | null)
-  if (options.output) {
-    const bytes = await Bun.write(options.output, body)
-    success(`Wrote ${bytes} bytes to ${options.output}`)
-  } else {
-    await Bun.write(Bun.stdout, body)
-  }
+  const bytes = await writeStream(result.data as ReadableStream<Uint8Array> | null, options.output)
+  if (options.output) success(`Wrote ${bytes} bytes to ${options.output}`)
 }
 
 function environment(options: ExportOptions): number | undefined {
