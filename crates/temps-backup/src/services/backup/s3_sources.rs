@@ -696,7 +696,7 @@ impl BackupService {
         id: i32,
         request: crate::handlers::backup_handler::UpdateS3SourceRequest,
     ) -> Result<S3Source, BackupError> {
-        use sea_orm::{ActiveModelTrait, EntityTrait, Set};
+        use sea_orm::{ActiveModelTrait, EntityTrait, Set, TransactionTrait};
 
         let current = temps_entities::s3_sources::Entity::find_by_id(id)
             .one(self.db.as_ref())
@@ -795,25 +795,13 @@ impl BackupService {
             || request
                 .force_path_style
                 .is_some_and(|path_style| current.force_path_style != Some(path_style));
-        // A per-database dump records its key, not its store: moving the
-        // source elsewhere would send the dump's download, restore and
-        // delete to a store that does not hold it, and a delete there
-        // "succeeds" while the dump stays behind untracked. Credential
-        // rotations stay allowed.
+        // A source holding per-database dumps cannot move to another store
+        // (credential rotations stay allowed). Checked here, before the
+        // destination probe, to refuse early, and again under the source
+        // row's lock when saving: a dump admitted during the probe would
+        // otherwise upload to the old store.
         if store_changed {
-            let database_backup_count = temps_entities::database_backups::Entity::find()
-                .filter(temps_entities::database_backups::Column::S3SourceId.eq(id))
-                .count(self.db.as_ref())
-                .await?;
-            if database_backup_count > 0 {
-                return Err(BackupError::Validation(format!(
-                    "Cannot point S3 source '{}' at another bucket, endpoint, region or \
-                     addressing style: it holds {} per-database backup(s) in bucket '{}'; \
-                     delete them from their projects first, or add the new destination as a \
-                     new source",
-                    current.name, database_backup_count, current.bucket_name
-                )));
-            }
+            refuse_moving_database_backups(self.db.as_ref(), &current).await?;
         }
         let connection_changed = differs(&request.bucket_name, &current.bucket_name)
             || credential_changed(
@@ -917,9 +905,50 @@ impl BackupService {
 
         active.updated_at = Set(chrono::Utc::now());
 
-        let updated = active.update(self.db.as_ref()).await?;
+        // Admitting a dump inserts a `database_backups` row referencing this
+        // source, which takes a key-share lock on its row. Locking the row
+        // for update makes the recount and the save one step: a dump admitted
+        // before it is counted and refuses the move; one admitted after waits
+        // for the commit, then reads the new store when it runs.
+        let txn = self.db.begin().await?;
+        if store_changed {
+            let locked = temps_entities::s3_sources::Entity::find_by_id(id)
+                .lock_exclusive()
+                .one(&txn)
+                .await?
+                .ok_or_else(|| s3_source_not_found(id))?;
+            refuse_moving_database_backups(&txn, &locked).await?;
+        }
+        let updated = active.update(&txn).await?;
+        txn.commit().await?;
         Ok(updated)
     }
+}
+
+/// Refuse to move `source` to another store while it holds per-database
+/// dumps (pending and running ones included: a dump's row is inserted when it
+/// is admitted). A dump records its key, not its store: moving the source
+/// would send the dump's download, restore and delete to a store that does
+/// not hold it, and a delete there "succeeds" while the dump stays behind
+/// untracked.
+async fn refuse_moving_database_backups<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    source: &temps_entities::s3_sources::Model,
+) -> Result<(), BackupError> {
+    let database_backup_count = temps_entities::database_backups::Entity::find()
+        .filter(temps_entities::database_backups::Column::S3SourceId.eq(source.id))
+        .count(db)
+        .await?;
+    if database_backup_count > 0 {
+        return Err(BackupError::Validation(format!(
+            "Cannot point S3 source '{}' at another bucket, endpoint, region or \
+             addressing style: it holds {} per-database backup(s) in bucket '{}'; \
+             delete them from their projects first, or add the new destination as a \
+             new source",
+            source.name, database_backup_count, source.bucket_name
+        )));
+    }
+    Ok(())
 }
 
 /// What deleting an S3 source did.

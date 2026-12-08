@@ -842,6 +842,87 @@ mod real_servers {
         }
     }
 
+    /// Start `sql` on `database` in a session of its own, in the
+    /// background, and wait until the server shows that session.
+    async fn hold(docker: &bollard::Docker, access: &ServerAccess, database: &str, sql: &str) {
+        let command = match access.engine {
+            DatabaseEngine::Postgres => vec![
+                "psql".to_string(),
+                "-X".to_string(),
+                "-U".to_string(),
+                access.user.clone(),
+                "-d".to_string(),
+                database.to_string(),
+                "-c".to_string(),
+                sql.to_string(),
+            ],
+            DatabaseEngine::Mariadb => vec![
+                "mariadb".to_string(),
+                "-uroot".to_string(),
+                database.to_string(),
+                "-e".to_string(),
+                sql.to_string(),
+            ],
+        };
+        let exec = docker
+            .create_exec(
+                &access.container,
+                CreateExecOptions {
+                    cmd: Some(command),
+                    env: Some(vec![
+                        format!("PGPASSWORD={}", access.password),
+                        format!("MYSQL_PWD={}", access.password),
+                    ]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create exec");
+        docker
+            .start_exec(
+                &exec.id,
+                Some(bollard::exec::StartExecOptions {
+                    detach: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("start the held session");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        while sessions_on(docker, access, database).await == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the held session never showed up"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+
+    /// How many sessions are connected to `database`, other than the one asking.
+    async fn sessions_on(docker: &bollard::Docker, access: &ServerAccess, database: &str) -> usize {
+        let (from, sql) = match access.engine {
+            DatabaseEngine::Postgres => (
+                "postgres",
+                format!(
+                    "SELECT count(*) FROM pg_stat_activity WHERE datname = '{database}' \
+                     AND pid <> pg_backend_pid();"
+                ),
+            ),
+            DatabaseEngine::Mariadb => (
+                "mysql",
+                format!(
+                    "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE DB = '{database}' \
+                     AND ID <> CONNECTION_ID();"
+                ),
+            ),
+        };
+        query(docker, access, from, &sql)
+            .await
+            .trim()
+            .parse()
+            .expect("a count")
+    }
+
     /// What the dump holds, as text.
     async fn dump_as_text(
         docker: &bollard::Docker,
@@ -894,6 +975,21 @@ mod real_servers {
         client: &aws_sdk_s3::Client,
     ) {
         wait_until_ready(docker, &mut access).await;
+        // The server itself bounds every admin statement, so one Temps
+        // stopped waiting for has ended too (`ADMIN_TIMEOUT`).
+        let (bound_sql, bound) = match access.engine {
+            DatabaseEngine::Postgres => ("SHOW statement_timeout", "1min"),
+            DatabaseEngine::Mariadb => ("SELECT @@SESSION.lock_wait_timeout", "60"),
+        };
+        let said = access
+            .run_admin(docker, "Reading the admin bound", bound_sql)
+            .await
+            .expect("read the admin bound");
+        assert_eq!(
+            said.trim(),
+            bound,
+            "admin statements are bounded by the server"
+        );
         access
             .create_database(docker, "shop")
             .await
@@ -1006,11 +1102,30 @@ mod real_servers {
         let blog = query(docker, &access, "blog", "SELECT title FROM posts;").await;
         assert_eq!(blog.trim(), BLOG_MARKER, "blog survives an unreadable dump");
 
-        // Replacing, when asked, swaps in the dump's data.
+        // Replacing, when asked, swaps in the dump's data. A session still
+        // working in the target (the client of a restore a restart cut off,
+        // say) is ended first, not waited for and not left writing into the
+        // replacement.
         query(docker, &access, "shop_restored", "DELETE FROM orders;").await;
-        restore_into(&access, docker, client, BUCKET, &key, "shop_restored", true)
-            .await
-            .expect("replace shop_restored");
+        // Sleeps once (orders is empty now), holding the table open: on
+        // MariaDB that alone makes a plain `DROP DATABASE` wait for it.
+        let holding = match access.engine {
+            DatabaseEngine::Postgres => "SELECT pg_sleep(600), count(*) FROM orders",
+            DatabaseEngine::Mariadb => "SELECT SLEEP(600), COUNT(*) FROM orders",
+        };
+        hold(docker, &access, "shop_restored", holding).await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(45),
+            restore_into(&access, docker, client, BUCKET, &key, "shop_restored", true),
+        )
+        .await
+        .expect("replacing ends the session in the target rather than waiting for it")
+        .expect("replace shop_restored");
+        assert_eq!(
+            sessions_on(docker, &access, "shop_restored").await,
+            0,
+            "nothing is left connected to the replaced database"
+        );
         let replaced = query(docker, &access, "shop_restored", "SELECT item FROM orders;").await;
         assert_eq!(replaced.trim(), SHOP_MARKER);
     }

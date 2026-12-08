@@ -1355,13 +1355,15 @@ pub(crate) async fn restore_into(
 ) -> Result<()> {
     // Open the dump first: if it cannot be read, the target is untouched.
     let body = engine::open_dump(client, bucket, key).await?;
-    // On PostgreSQL, replacing a database also cuts off anything still
-    // connected to it, such as the client of a restore a restart interrupted
-    // after it had sent the whole dump: `DROP DATABASE … WITH (FORCE)`
-    // terminates those connections. MariaDB's `DROP DATABASE` only waits for
-    // statements in flight and does not end their sessions. Without
-    // `replace`, an existing target is refused before this point.
+    // Replacing a database first cuts off anything still connected to it,
+    // such as the client of a restore a restart interrupted after it had
+    // sent the whole dump, so nothing writes into the replacement: on
+    // PostgreSQL `DROP DATABASE … WITH (FORCE)` terminates those sessions,
+    // on MariaDB `end_sessions` kills them first, since its drop only waits
+    // for statements in flight. Without `replace`, an existing target is
+    // refused before this point.
     if replace {
+        access.end_sessions(docker, target).await?;
         access.drop_database(docker, target).await?;
     }
     access.create_database(docker, target).await?;

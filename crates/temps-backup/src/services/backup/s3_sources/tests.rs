@@ -2066,3 +2066,115 @@ fn an_internal_name_that_fails_the_check_says_why_and_what_to_do() {
         );
     }
 }
+
+/// The first dump ever admitted to a source, landing while an edit moving the
+/// source to another bucket is probing it, must not end up in the old bucket
+/// with its row pointing at the new one. The dump's admission is held open
+/// while the edit runs: the edit's save waits on the source row (the
+/// admission's key-share lock), then counts the dump and refuses.
+#[tokio::test]
+async fn a_dump_admitted_while_a_source_moves_stops_the_move() {
+    use crate::test_rustfs::{
+        rustfs_container_request, wait_for_rustfs_ready, RUSTFS_ACCESS_KEY, RUSTFS_S3_PORT,
+        RUSTFS_SECRET_KEY,
+    };
+    use sea_orm::{ConnectionTrait, TransactionTrait};
+    use testcontainers::runners::AsyncRunner;
+
+    let Some((test_db, service)) = real_database_service().await else {
+        return;
+    };
+    let storage = rustfs_container_request()
+        .start()
+        .await
+        .expect("start RustFS");
+    let port = storage
+        .get_host_port_ipv4(RUSTFS_S3_PORT)
+        .await
+        .expect("RustFS port");
+    wait_for_rustfs_ready(port).await.expect("RustFS ready");
+    let service = Arc::new(service);
+    let source = service
+        .create_s3_source(CreateS3SourceRequest {
+            name: "dumps".to_string(),
+            bucket_name: "dumps-before".to_string(),
+            bucket_path: String::new(),
+            access_key_id: SecretString::new(RUSTFS_ACCESS_KEY.to_string()),
+            secret_key: SecretString::new(RUSTFS_SECRET_KEY.to_string()),
+            region: "us-east-1".to_string(),
+            endpoint: Some(format!("http://127.0.0.1:{port}")),
+            use_tls: None,
+            force_path_style: Some(true),
+            is_default: None,
+            backing_service_id: None,
+            worker_credentials: None,
+        })
+        .await
+        .expect("source");
+    test_db
+        .db
+        .execute_unprepared(
+            "INSERT INTO projects (id,name,repo_name,repo_owner,directory,main_branch,preset,slug,\
+             created_at,updated_at) VALUES \
+             (1,'Shop','repo','owner','/','main','nodejs','shop',now(),now());
+             INSERT INTO external_services (id, name, service_type, status, topology, created_at, \
+             updated_at) VALUES (10, 'shared-pg', 'postgres', 'running', 'standalone', now(), now());",
+        )
+        .await
+        .expect("project and service");
+
+    let admission = test_db.db.begin().await.expect("admission transaction");
+    let admission_pid = backend_pid(&admission).await;
+    admission
+        .execute_unprepared(&format!(
+            "INSERT INTO database_backups (project_id, service_id, database_name, engine, format, \
+             status, trigger, s3_source_id) VALUES \
+             (1, 10, 'shop', 'postgres', 'custom', 'pending', 'manual', {})",
+            source.id
+        ))
+        .await
+        .expect("dump admitted (uncommitted)");
+
+    let moving = {
+        let service = service.clone();
+        let id = source.id;
+        tokio::spawn(async move {
+            service
+                .update_s3_source(
+                    id,
+                    crate::handlers::backup_handler::UpdateS3SourceRequest {
+                        name: None,
+                        bucket_name: Some("dumps-after".to_string()),
+                        bucket_path: None,
+                        access_key_id: None,
+                        secret_key: None,
+                        region: None,
+                        endpoint: None,
+                        use_tls: None,
+                        force_path_style: None,
+                        worker_credentials: None,
+                    },
+                )
+                .await
+        })
+    };
+    // The edit has probed the new bucket and waits on the open admission
+    // before the admission commits.
+    wait_until_blocked_by(test_db.db.as_ref(), admission_pid).await;
+    admission.commit().await.expect("dump admission commits");
+
+    let result = moving.await.expect("edit task");
+    assert!(
+        matches!(result, Err(BackupError::Validation(ref message)) if message.contains("1 per-database backup(s)")),
+        "the edit must see the admitted dump and refuse, got {result:?}"
+    );
+    let stored = s3_sources::Entity::find_by_id(source.id)
+        .one(test_db.db.as_ref())
+        .await
+        .expect("source lookup")
+        .expect("source");
+    assert_eq!(
+        stored.bucket_name, "dumps-before",
+        "the source stays where its dump goes"
+    );
+}
