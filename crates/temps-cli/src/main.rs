@@ -39,7 +39,13 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 /// - `background_thread`, `dirty_decay_ms:1000`, `muzzy_decay_ms:0`: return
 ///   freed pages to the OS within a second, from a background thread, instead
 ///   of waiting for a later allocation to trigger it.
-/// - `tcache_max:4096`: per-thread caches keep only small sizes.
+/// - `tcache_max`: the largest block a thread keeps in its own cache, 4 KiB
+///   where jemalloc serves Rust code only. Where it is also `malloc` (glibc
+///   Linux) the limit is 32 KiB: OpenSSL takes a buffer of about 17 KB
+///   whenever a connection has a TLS record to read or write and gives it
+///   back when done, and above the limit each of those locks an arena.
+///   Measured with 1,000 TLS keep-alive connections, 4 KiB cost about 5% of
+///   the requests per second; 32 KiB holds about 2 MB more after the load.
 ///
 /// The environment variable (`MALLOC_CONF`, see above) is applied after
 /// these, so it can still override them (heap profiling). Linux only:
@@ -47,9 +53,14 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 ///
 /// jemalloc looks this symbol up by name, and the name carries the `_rjem_`
 /// prefix exactly where its `malloc` does: everywhere but glibc Linux.
-#[cfg(target_os = "linux")]
-#[cfg_attr(target_env = "gnu", export_name = "malloc_conf")]
-#[cfg_attr(not(target_env = "gnu"), export_name = "_rjem_malloc_conf")]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[export_name = "malloc_conf"]
+pub static MALLOC_CONF: &[u8; 87] =
+    b"narenas:4,background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0,tcache_max:32768\0";
+
+/// The settings above where jemalloc serves Rust code only.
+#[cfg(all(target_os = "linux", not(target_env = "gnu")))]
+#[export_name = "_rjem_malloc_conf"]
 pub static MALLOC_CONF: &[u8; 86] =
     b"narenas:4,background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0,tcache_max:4096\0";
 
@@ -136,7 +147,12 @@ mod tests {
         assert!(option::<bool>(c"opt.background_thread"));
         assert_eq!(option::<isize>(c"opt.dirty_decay_ms"), 1000);
         assert_eq!(option::<isize>(c"opt.muzzy_decay_ms"), 0);
-        assert_eq!(option::<usize>(c"opt.tcache_max"), 4096);
+        let tcache_max = if cfg!(target_env = "gnu") {
+            32768
+        } else {
+            4096
+        };
+        assert_eq!(option::<usize>(c"opt.tcache_max"), tcache_max);
     }
 
     /// What C code allocates with `malloc` is served by jemalloc, not by
