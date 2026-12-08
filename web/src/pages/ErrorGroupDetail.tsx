@@ -76,7 +76,6 @@ import {
   AlertCircle,
   AlertTriangle,
   ArrowLeft,
-  Check,
   EyeOff,
   Home,
   List,
@@ -419,22 +418,27 @@ export function ErrorGroupDetail({ project }: { project: ProjectResponse }) {
               currentUserId={currentUser?.id}
             />
 
-            {/* Desktop: full action buttons */}
+            {/* Every way to resolve, at every width: on a phone the label
+                collapses to its icon, and the release choices and the
+                commit line stay in its menu. */}
+            {(errorGroup as any).status !== 'resolved' && (
+              <ResolveMenu
+                onResolve={(target) =>
+                  updateStatus('resolved', undefined, target)
+                }
+                disabled={statusMutation.isPending}
+                compactLabel
+                shortId={errorGroup.short_id}
+                repositorySetupHref={
+                  project.git_provider_connection_id == null
+                    ? `/projects/${project.slug}/settings/git`
+                    : null
+                }
+              />
+            )}
+
+            {/* Desktop: the other actions as buttons */}
             <div className="hidden items-center gap-2 sm:flex">
-              {(errorGroup as any).status !== 'resolved' && (
-                <ResolveMenu
-                  onResolve={(target) =>
-                    updateStatus('resolved', undefined, target)
-                  }
-                  disabled={statusMutation.isPending}
-                  shortId={errorGroup.short_id}
-                  repositorySetupHref={
-                    project.git_provider_connection_id == null
-                      ? `/projects/${project.slug}/settings/git`
-                      : null
-                  }
-                />
-              )}
               {(errorGroup as any).status !== 'resolved' && (
                 <IgnoreMenu
                   onIgnore={(conditions) => updateStatus('ignored', conditions)}
@@ -469,24 +473,6 @@ export function ErrorGroupDetail({ project }: { project: ProjectResponse }) {
                   </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
-                  {(errorGroup as any).status !== 'resolved' && (
-                    <DropdownMenuItem onClick={() => updateStatus('resolved')}>
-                      <Check className="mr-2 h-4 w-4" />
-                      Resolve
-                    </DropdownMenuItem>
-                  )}
-                  {(errorGroup as any).status !== 'resolved' && (
-                    <DropdownMenuItem
-                      onClick={() =>
-                        updateStatus('resolved', undefined, {
-                          kind: 'next_release',
-                        })
-                      }
-                    >
-                      <Check className="mr-2 h-4 w-4" />
-                      Resolve in next release
-                    </DropdownMenuItem>
-                  )}
                   {(errorGroup as any).status !== 'resolved' &&
                     IGNORE_PRESETS.map(({ preset, label }) => (
                       <DropdownMenuItem

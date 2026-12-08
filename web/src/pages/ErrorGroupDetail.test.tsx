@@ -314,3 +314,35 @@ test('the events list scrolls with the page, so its cards fit a phone', async ()
   // line, which cut the cards off at 390px.
   expect(card.closest('[data-radix-scroll-area-viewport]')).toBeNull()
 })
+
+test('a phone keeps every way to resolve, including the release choices', async () => {
+  mockApi({
+    'GET /projects/7/error-groups/206': () =>
+      jsonResponse({
+        id: 206,
+        short_id: 'EXAMPLE-206',
+        title: 'Synthetic failure',
+        status: 'unresolved',
+        total_count: 4,
+        first_seen: '2026-10-20T10:00:00Z',
+        last_seen: '2026-11-01T10:00:00Z',
+        assigned_to: null,
+      }),
+  })
+  const view = renderGroup(206)
+  const actions = within(
+    await view.findByRole('group', { name: 'Error actions' })
+  )
+  // The release choices sit behind this trigger. Nothing between it and the
+  // action group may be hidden below the `sm` breakpoint.
+  const more = actions.getByRole('button', {
+    name: 'More ways to close the group',
+  })
+  for (
+    let node: HTMLElement | null = more;
+    node && node.getAttribute('role') !== 'group';
+    node = node.parentElement
+  ) {
+    expect(node.className.split(/\s+/)).not.toContain('hidden')
+  }
+})
