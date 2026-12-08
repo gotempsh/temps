@@ -16,7 +16,7 @@ use chrono::{DateTime, Duration, Utc};
 use sea_orm::{DatabaseConnection, FromQueryResult};
 
 use super::types::*;
-use crate::common::{console, statement, Binds};
+use crate::common::{console, statement, Binds, PAYMENT_EVENT_TYPE};
 use crate::error::InsightsError;
 use crate::impact::service::Unavailable;
 use crate::impact::{ChangeKind, ImpactService};
@@ -516,9 +516,10 @@ impl IncidentImpactService {
              FROM (VALUES {values}) AS w(start_at, end_at, idx) \
              JOIN revenue_events r ON r.project_id = {p} \
                   AND r.occurred_at >= w.start_at AND r.occurred_at < w.end_at \
-             WHERE r.amount_minor > 0 AND r.currency IS NOT NULL \
+             WHERE r.event_type = {payment} AND r.amount_minor > 0 AND r.currency IS NOT NULL \
              GROUP BY w.idx, UPPER(r.currency)",
-            values = values.join(", ")
+            values = values.join(", "),
+            payment = b.push(PAYMENT_EVENT_TYPE),
         );
         let rows = RevenueRow::find_by_statement(statement(sql, b))
             .all(self.db.as_ref())

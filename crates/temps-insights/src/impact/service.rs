@@ -30,7 +30,7 @@ use temps_analytics_funnels::goals::{
 
 use super::stats::{self, Difference};
 use super::types::*;
-use crate::common::{console, statement, Binds};
+use crate::common::{console, statement, Binds, PAYMENT_EVENT_TYPE};
 use crate::error::InsightsError;
 
 pub const DEFAULT_WINDOW_HOURS: i64 = 24;
@@ -959,11 +959,12 @@ impl ImpactService {
         let sql = format!(
             "SELECT currency FROM revenue_events \
              WHERE project_id = {} AND occurred_at >= {} AND occurred_at < {} \
-               AND amount_minor > 0 AND currency IS NOT NULL \
+               AND event_type = {} AND amount_minor > 0 AND currency IS NOT NULL \
              GROUP BY currency ORDER BY COUNT(*) DESC, currency LIMIT 1",
             b.push(project_id),
             b.push(start),
-            b.push(end)
+            b.push(end),
+            b.push(PAYMENT_EVENT_TYPE)
         );
         Ok(CurrencyRow::find_by_statement(statement(sql, b))
             .one(self.db.as_ref())
@@ -987,11 +988,12 @@ impl ImpactService {
                     SUM((amount_minor::float8) * (amount_minor::float8)) AS total_squares \
              FROM revenue_events \
              WHERE project_id = {} AND currency = {} AND occurred_at >= {} AND occurred_at < {} \
-               AND amount_minor > 0",
+               AND event_type = {} AND amount_minor > 0",
             b.push(project_id),
             b.push(currency.to_string()),
             b.push(window.0),
-            b.push(window.1)
+            b.push(window.1),
+            b.push(PAYMENT_EVENT_TYPE)
         );
         Ok(RevenueRow::find_by_statement(statement(sql, b))
             .one(self.db.as_ref())

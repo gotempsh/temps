@@ -37,13 +37,35 @@ async fn payment(
     hours_ago: i64,
     n: u32,
 ) {
+    revenue_event(
+        db,
+        project_id,
+        integration_id,
+        "charge.succeeded",
+        1_000,
+        hours_ago,
+        n,
+    )
+    .await;
+}
+
+/// A stored revenue row of any type, in USD.
+async fn revenue_event(
+    db: &DatabaseConnection,
+    project_id: i32,
+    integration_id: i32,
+    event_type: &str,
+    amount_minor: i64,
+    hours_ago: i64,
+    n: u32,
+) {
     revenue_events::ActiveModel {
         project_id: Set(project_id),
         integration_id: Set(integration_id),
         provider: Set("stripe".into()),
-        provider_event_id: Set(format!("evt_{hours_ago}_{n}")),
-        event_type: Set("charge.succeeded".into()),
-        amount_minor: Set(Some(1_000)),
+        provider_event_id: Set(format!("evt_{event_type}_{hours_ago}_{n}")),
+        event_type: Set(event_type.into()),
+        amount_minor: Set(Some(amount_minor)),
         currency: Set(Some("usd".into())),
         occurred_at: Set(Utc::now() - Duration::hours(hours_ago)),
         payload: Set(serde_json::json!({})),
@@ -141,6 +163,24 @@ async fn an_outage_is_measured_against_the_same_hours_of_earlier_weeks() {
         .await;
     }
     payment(db.as_ref(), project_id, integration, 2, 0).await;
+    // The same payment as an invoice and its derived MRR row, and a refund
+    // stored with a positive amount: none of them is more revenue.
+    for (event_type, amount) in [
+        ("invoice.paid", 1_000),
+        ("mrr.realized", 1_000),
+        ("charge.refunded", 500),
+    ] {
+        revenue_event(
+            db.as_ref(),
+            project_id,
+            integration,
+            event_type,
+            amount,
+            2,
+            0,
+        )
+        .await;
+    }
     for k in 1..=4_i64 {
         let hours_ago = 2 + 168 * k;
         for visitor in &visitors[..(30 + 5 * k) as usize] {

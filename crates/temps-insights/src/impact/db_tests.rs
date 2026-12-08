@@ -14,7 +14,7 @@ use temps_analytics_funnels::goals::{AnalyticsGoalInput, AnalyticsGoalKind, Anal
 use temps_core::analytics_series::{
     AnalyticsSeriesKind, AnalyticsSeriesScope, AnalyticsSeriesSource,
 };
-use temps_entities::deployments;
+use temps_entities::{deployments, revenue_events, revenue_integrations};
 
 use super::series::AnalyticsSeriesProvider;
 use super::service::{ImpactService, RequestTraffic, RequestWindow};
@@ -66,6 +66,112 @@ async fn create_deployment(
     .await
     .expect("deployment")
     .id
+}
+
+/// Revenue around a deployment sums payments only: an invoice and its
+/// derived MRR row repeat a payment, and a refund is stored with a positive
+/// amount. The main currency is the one most payments were made in.
+#[tokio::test]
+async fn deployment_revenue_counts_each_payment_once() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let (project_id, environment_id) = create_project(db.as_ref(), "impact-revenue").await;
+    let now = Utc::now();
+    let ready_at = now - Duration::hours(30);
+    create_deployment(
+        db.as_ref(),
+        project_id,
+        environment_id,
+        ready_at,
+        "feat: pricing",
+    )
+    .await;
+    let integration = revenue_integrations::ActiveModel {
+        project_id: Set(project_id),
+        provider: Set("stripe".into()),
+        webhook_path_token: Set("token-impact".into()),
+        webhook_signing_secret_encrypted: Set("sealed".into()),
+        status: Set("active".into()),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .expect("integration")
+    .id;
+    let mut n = 0;
+    let mut event = |event_type: &'static str, amount: i64, currency: &'static str| {
+        n += 1;
+        revenue_events::ActiveModel {
+            project_id: Set(project_id),
+            integration_id: Set(integration),
+            provider: Set("stripe".into()),
+            provider_event_id: Set(format!("evt_{n}")),
+            event_type: Set(event_type.into()),
+            amount_minor: Set(Some(amount)),
+            currency: Set(Some(currency.into())),
+            occurred_at: Set(ready_at + Duration::hours(2)),
+            payload: Set(serde_json::json!({})),
+            created_at: Set(now),
+            ..Default::default()
+        }
+    };
+    let rows = vec![
+        // One payment in USD, with its invoice, its MRR row and a refund.
+        event("charge.succeeded", 1_200, "usd"),
+        event("invoice.paid", 1_200, "usd"),
+        event("mrr.realized", 1_200, "usd"),
+        event("charge.refunded", 600, "usd"),
+        // More rows in EUR, none of them a payment.
+        event("invoice.paid", 900, "eur"),
+        event("mrr.realized", 900, "eur"),
+        event("invoice.paid", 900, "eur"),
+        event("mrr.realized", 900, "eur"),
+        event("charge.refunded", 900, "eur"),
+    ];
+    for row in rows {
+        row.insert(db.as_ref()).await.expect("revenue event");
+    }
+
+    let impact = ImpactService::new(
+        db.clone(),
+        Arc::new(AnalyticsGoalService::new(db.clone())),
+        Arc::new(AnalyticsEventsService::new(db.clone())),
+        Arc::new(PivotTraffic { pivot: ready_at }),
+    );
+    let list = impact
+        .list_deployment_impacts(
+            project_id,
+            &DeploymentImpactListQuery {
+                metric: Some(ImpactMetric::Revenue),
+                goal_id: None,
+                environment_id: None,
+                window_hours: Some(24),
+                page: None,
+                page_size: None,
+            },
+            now,
+        )
+        .await
+        .expect("list");
+    let deployment = &list.deployments[0];
+    let comparison = deployment
+        .comparison
+        .as_ref()
+        .unwrap_or_else(|| panic!("revenue is measurable: {:?}", deployment.unavailable_reason));
+    assert!(
+        comparison
+            .currency
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case("usd")),
+        "{:?}",
+        comparison.currency
+    );
+    assert_eq!(comparison.after.sample_size, 1, "one payment");
+    assert_eq!(comparison.after.value, Some(1_200.0 / 24.0));
 }
 
 #[tokio::test]

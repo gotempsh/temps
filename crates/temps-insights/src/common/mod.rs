@@ -12,6 +12,13 @@ pub mod window;
 pub use storage::StorageProfile;
 pub use window::{normalize_page, TimeWindow};
 
+/// The `revenue_events` type of a payment, the only rows revenue sums count.
+/// Stripe also stores `invoice.paid` and the derived `mrr.realized` for the
+/// same money, and `charge.refunded` with a positive amount; counting those
+/// would count a payment two or three times and a refund as revenue. The
+/// console's revenue reports read cash the same way.
+pub(crate) const PAYMENT_EVENT_TYPE: &str = "charge.succeeded";
+
 /// Positional parameters of one raw statement.
 #[derive(Debug, Default, Clone)]
 pub struct Binds {
