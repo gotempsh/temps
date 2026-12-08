@@ -8,6 +8,11 @@
 //! members still need to see what their app uses and what it may use, without
 //! seeing any other project: `GET /projects/{project_id}/ai/usage` answers
 //! that for one project, to anybody who may read it.
+//!
+//! It is for the project's people (sessions and API keys), not its apps:
+//! deployment tokens hold no `projects:read` and are refused, even for their
+//! own project. Letting an app read its own spend would be a change to what
+//! deployment tokens may do, made deliberately and on its own.
 
 use axum::{
     extract::{Path, Query, State},
@@ -276,6 +281,20 @@ mod tests {
     async fn another_projects_deployment_token_is_refused() {
         let token = AuthContext::new_deployment_token(
             PROJECT + 1,
+            None,
+            None,
+            3,
+            "app".to_string(),
+            vec![DeploymentTokenPermission::FullAccess],
+        );
+        let (status, body) = get(app(disconnected(), Some(token)), "/projects/42/ai/usage").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_deployment_token_is_refused_even_for_its_own_project() {
+        let token = AuthContext::new_deployment_token(
+            PROJECT,
             None,
             None,
             3,
