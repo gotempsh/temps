@@ -99,16 +99,20 @@ export function SaveInsightDialog({
   const busy = create.isPending || update.isPending
   const submit = form.handleSubmit((values) => {
     setFormError(null)
-    const description = values.description || null
     if (existing) {
+      // An update reads null as "unchanged"; "" clears the description.
       update.mutate({
         path: { project_id: projectId, saved_insight_id: existing.id },
-        body: { name: values.name, description },
+        body: { name: values.name, description: values.description },
       })
     } else if (definition) {
       create.mutate({
         path: { project_id: projectId },
-        body: { name: values.name, description, definition },
+        body: {
+          name: values.name,
+          description: values.description || null,
+          definition,
+        },
       })
     }
   })
