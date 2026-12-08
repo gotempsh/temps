@@ -859,6 +859,7 @@ impl BackupService {
                 .await?;
         }
 
+        let read_store = store_of(&current);
         let mut active = current.into_active_model();
 
         if let Some(name) = request.name {
@@ -905,24 +906,49 @@ impl BackupService {
 
         active.updated_at = Set(chrono::Utc::now());
 
-        // Admitting a dump inserts a `database_backups` row referencing this
-        // source, which takes a key-share lock on its row. Locking the row
-        // for update makes the recount and the save one step: a dump admitted
-        // before it is counted and refuses the move; one admitted after waits
-        // for the commit, then reads the new store when it runs.
+        // The save is checked under the source row's lock, as one step:
+        // - Another edit may have moved the source to another store while
+        //   this one was being checked. Writing this one's view of the store
+        //   over it (an edit form sends every field back) would strand the
+        //   dumps made there since, so it is refused.
+        // - Admitting a dump inserts a `database_backups` row referencing the
+        //   source, which takes a key-share lock on its row. A dump admitted
+        //   before the lock is counted and refuses a move; one admitted after
+        //   waits for the commit, then reads the new store when it runs.
         let txn = self.db.begin().await?;
+        let locked = temps_entities::s3_sources::Entity::find_by_id(id)
+            .lock_exclusive()
+            .one(&txn)
+            .await?
+            .ok_or_else(|| s3_source_not_found(id))?;
+        if store_of(&locked) != read_store {
+            return Err(BackupError::Validation(format!(
+                "S3 source '{}' was pointed at another bucket, endpoint, region or addressing \
+                 style by another edit while this one was being checked, so nothing was saved; \
+                 reload it and save again",
+                locked.name
+            )));
+        }
         if store_changed {
-            let locked = temps_entities::s3_sources::Entity::find_by_id(id)
-                .lock_exclusive()
-                .one(&txn)
-                .await?
-                .ok_or_else(|| s3_source_not_found(id))?;
             refuse_moving_database_backups(&txn, &locked).await?;
         }
         let updated = active.update(&txn).await?;
         txn.commit().await?;
         Ok(updated)
     }
+}
+
+/// Where a source's objects are: its bucket, region, endpoint as clients
+/// reach it, and addressing style.
+fn store_of(
+    source: &temps_entities::s3_sources::Model,
+) -> (String, String, Option<String>, Option<bool>) {
+    (
+        source.bucket_name.clone(),
+        source.region.clone(),
+        source.endpoint_url(),
+        source.force_path_style,
+    )
 }
 
 /// Refuse to move `source` to another store while it holds per-database

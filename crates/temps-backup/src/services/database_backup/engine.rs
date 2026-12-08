@@ -41,6 +41,14 @@ const STDERR_TAIL: usize = 8 * 1024;
 /// holding no lock is not bounded; creating or dropping a database waits for
 /// locks, then only creates or removes its files.)
 const ADMIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// How much of an admin statement's answer is read; a longer one is refused.
+const ADMIN_OUTPUT_LIMIT: usize = 64 * 1024;
+/// How many sessions `end_sessions` lists at a time: 1000 ids of at most 20
+/// digits stay well inside [`ADMIN_OUTPUT_LIMIT`].
+const SESSIONS_PER_ROUND: usize = 1000;
+/// How many times `end_sessions` lists and kills before leaving the rest to
+/// the drop (which waits for them, up to [`ADMIN_STATEMENT_SECS`]).
+const SESSION_ROUNDS: usize = 10;
 /// How long the admin client may take to connect.
 const ADMIN_CONNECT_SECS: u64 = 30;
 /// How long the server lets one admin statement run or wait for a lock.
@@ -467,7 +475,7 @@ impl ServerAccess {
                 ..Default::default()
             },
             ExecCaptureOptions::separate(
-                OutputLimit::Head(64 * 1024),
+                OutputLimit::Head(ADMIN_OUTPUT_LIMIT),
                 OutputLimit::Tail(STDERR_TAIL),
             )
             .timeout(ADMIN_TIMEOUT),
@@ -488,6 +496,17 @@ impl ServerAccess {
                 operation,
                 exit_code,
                 stderr: output.stderr.trim().to_string(),
+            });
+        }
+        // An answer cut short could end mid-value, which would read as a
+        // different, valid one: refuse it rather than act on part of it.
+        if output.stdout_truncated {
+            return Err(DatabaseDumpError::Exec {
+                service_id: self.service_id,
+                container: self.container.clone(),
+                operation,
+                step: "read the statement's answer",
+                reason: format!("it was longer than {ADMIN_OUTPUT_LIMIT} bytes"),
             });
         }
         Ok(output.stdout)
@@ -539,10 +558,13 @@ impl ServerAccess {
             .map(|_| ())
     }
 
-    /// The sessions connected to `database`, other than the one asking.
+    /// Up to [`SESSIONS_PER_ROUND`] sessions connected to `database`, other
+    /// than the one asking and those already being killed.
     pub fn sessions_sql(&self, database: &str) -> String {
         format!(
-            "SELECT ID FROM information_schema.PROCESSLIST WHERE DB = {} AND ID <> CONNECTION_ID()",
+            "SELECT ID FROM information_schema.PROCESSLIST WHERE DB = {} \
+             AND ID <> CONNECTION_ID() AND COMMAND <> 'Killed' ORDER BY ID \
+             LIMIT {SESSIONS_PER_ROUND}",
             sql_literal(database)
         )
     }
@@ -563,23 +585,31 @@ impl ServerAccess {
         if self.engine != DatabaseEngine::Mariadb {
             return Ok(0);
         }
-        let listed = self
-            .run_admin(docker, OPERATION, &self.sessions_sql(database))
-            .await?;
+        // In rounds, so each answer stays short, until none is left (a
+        // killed session is no longer listed) or the rounds run out.
         let mut ended = 0;
-        for id in listed
-            .lines()
-            .filter_map(|line| line.trim().parse::<u64>().ok())
-        {
-            match self
-                .run_admin(docker, OPERATION, &format!("KILL CONNECTION {id}"))
-                .await
-            {
-                Ok(_) => ended += 1,
-                // ER_NO_SUCH_THREAD: it ended between the list and the kill.
-                Err(DatabaseDumpError::Failed { ref stderr, .. })
-                    if stderr.contains("ERROR 1094") => {}
-                Err(error) => return Err(error),
+        for _ in 0..SESSION_ROUNDS {
+            let listed = self
+                .run_admin(docker, OPERATION, &self.sessions_sql(database))
+                .await?;
+            let ids: Vec<u64> = listed
+                .lines()
+                .filter_map(|line| line.trim().parse::<u64>().ok())
+                .collect();
+            if ids.is_empty() {
+                break;
+            }
+            for id in ids {
+                match self
+                    .run_admin(docker, OPERATION, &format!("KILL CONNECTION {id}"))
+                    .await
+                {
+                    Ok(_) => ended += 1,
+                    // ER_NO_SUCH_THREAD: it ended between the list and the kill.
+                    Err(DatabaseDumpError::Failed { ref stderr, .. })
+                        if stderr.contains("ERROR 1094") => {}
+                    Err(error) => return Err(error),
+                }
             }
         }
         Ok(ended)
