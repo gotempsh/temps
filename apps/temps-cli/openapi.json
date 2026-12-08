@@ -25252,7 +25252,7 @@
             ]
           },
           "stopTimeoutSeconds": {
-            "description": "How long, in seconds, a deployment's containers get to finish\nin-flight work after SIGTERM before they are killed, whenever Temps\nstops them: once a new deployment (a redeploy or rollback) has gone\nlive, and on a stop, pause, restart or teardown. Raise it for long\nrequests or jobs (uploads, exports, builds, streaming responses,\nWebSockets).\nAn override is 1 to 3600 seconds. Absent on a project means the\nplatform default of 10 seconds; absent on an environment means it\ninherits the project's value, else the platform default.",
+            "description": "How long, in seconds, a deployment's containers get to finish\nin-flight work after their stop signal (SIGTERM unless the image sets\n`STOPSIGNAL`) before they are killed: once a new deployment (a\nredeploy or rollback) has gone live, and when a user stops, restarts,\npauses or tears them down. Idle sleep, the paused-deployment sweep and\nthe cleanup of a deployment that never went live keep the 10-second\ndefault. Raise it for long requests or jobs (uploads, exports, builds,\nstreaming responses, WebSockets).\nAn override is 1 to 3600 seconds. Absent on a project means the\nplatform default of 10 seconds; absent on an environment means it\ninherits the project's value, else the platform default.",
             "format": "int32",
             "type": [
               "integer",
@@ -90748,7 +90748,7 @@
             ]
           },
           "stopTimeoutSeconds": {
-            "description": "How long, in seconds (1-3600), a deployment's containers get to finish\nin-flight work after SIGTERM before they are killed: the previous\ndeployment once a new one is live, and any deployment Temps stops,\npauses, restarts or tears down. Absent leaves the current value\nunchanged; the platform default is 10 seconds.",
+            "description": "How long, in seconds (1-3600), a deployment's containers get to finish\nin-flight work after their stop signal (SIGTERM unless the image sets\n`STOPSIGNAL`) before they are killed: the previous deployment once a\nnew one is live, and a deployment a user stops, restarts, pauses or\ntears down. Idle sleep and cleanup of a deployment that never went\nlive keep 10 seconds. Absent leaves the current value unchanged; the\nplatform default is 10 seconds.",
             "format": "int32",
             "type": [
               "integer",
@@ -91222,7 +91222,7 @@
             ]
           },
           "stop_timeout_seconds": {
-            "description": "Override how long, in seconds (1-3600), this environment's containers\nget to finish in-flight work after SIGTERM before they are killed: the\nprevious deployment once a new one is live, and any deployment Temps\nstops, pauses, restarts or tears down. Absent leaves the current value\nunchanged. Send JSON `null` to clear the override (inherit the project\nvalue, else 10 seconds).",
+            "description": "Override how long, in seconds (1-3600), this environment's containers\nget to finish in-flight work after their stop signal (SIGTERM unless\nthe image sets `STOPSIGNAL`) before they are killed: the previous\ndeployment once a new one is live, and a deployment a user stops,\nrestarts, pauses or tears down. Idle sleep and cleanup of a deployment\nthat never went live keep 10 seconds. Absent leaves the current value\nunchanged. Send JSON `null` to clear the override (inherit the project\nvalue, else 10 seconds).",
             "format": "int32",
             "type": [
               "integer",

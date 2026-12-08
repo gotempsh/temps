@@ -623,11 +623,12 @@ export function DeployDefaultsCard({
                     </FormControl>
                     <FormDescription className="text-muted-foreground">
                       How long a deployment gets to finish in-flight work after
-                      it receives SIGTERM, before it is killed: when a new
-                      deployment or a rollback replaces it, and when you stop,
-                      pause or restart it. Raise it for workers that drain
-                      queues, builds or long requests on shutdown. Default{' '}
-                      {DEFAULT_STOP_TIMEOUT_SECONDS}.
+                      its stop signal (SIGTERM unless the image sets
+                      STOPSIGNAL), before it is killed: when a new deployment or
+                      a rollback replaces it, and when you stop, restart, pause
+                      or tear it down. Idle sleep keeps the default. Raise it
+                      for workers that drain queues, builds or long requests on
+                      shutdown. Default {DEFAULT_STOP_TIMEOUT_SECONDS}.
                     </FormDescription>
                     <FormMessage />
                   </FormItem>

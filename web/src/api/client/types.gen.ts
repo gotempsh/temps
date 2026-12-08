@@ -12469,11 +12469,13 @@ export type DeploymentConfig = {
     sseIdleTimeoutSeconds?: number | null;
     /**
      * How long, in seconds, a deployment's containers get to finish
-     * in-flight work after SIGTERM before they are killed, whenever Temps
-     * stops them: once a new deployment (a redeploy or rollback) has gone
-     * live, and on a stop, pause, restart or teardown. Raise it for long
-     * requests or jobs (uploads, exports, builds, streaming responses,
-     * WebSockets).
+     * in-flight work after their stop signal (SIGTERM unless the image sets
+     * `STOPSIGNAL`) before they are killed: once a new deployment (a
+     * redeploy or rollback) has gone live, and when a user stops, restarts,
+     * pauses or tears them down. Idle sleep, the paused-deployment sweep and
+     * the cleanup of a deployment that never went live keep the 10-second
+     * default. Raise it for long requests or jobs (uploads, exports, builds,
+     * streaming responses, WebSockets).
      * An override is 1 to 3600 seconds. Absent on a project means the
      * platform default of 10 seconds; absent on an environment means it
      * inherits the project's value, else the platform default.
@@ -43635,10 +43637,12 @@ export type UpdateDeploymentConfigRequest = {
     sseIdleTimeoutSeconds?: number | null;
     /**
      * How long, in seconds (1-3600), a deployment's containers get to finish
-     * in-flight work after SIGTERM before they are killed: the previous
-     * deployment once a new one is live, and any deployment Temps stops,
-     * pauses, restarts or tears down. Absent leaves the current value
-     * unchanged; the platform default is 10 seconds.
+     * in-flight work after their stop signal (SIGTERM unless the image sets
+     * `STOPSIGNAL`) before they are killed: the previous deployment once a
+     * new one is live, and a deployment a user stops, restarts, pauses or
+     * tears down. Idle sleep and cleanup of a deployment that never went
+     * live keep 10 seconds. Absent leaves the current value unchanged; the
+     * platform default is 10 seconds.
      */
     stopTimeoutSeconds?: number | null;
     /**
@@ -43880,9 +43884,11 @@ export type UpdateEnvironmentSettingsRequest = {
     sse_idle_timeout_seconds?: number | null;
     /**
      * Override how long, in seconds (1-3600), this environment's containers
-     * get to finish in-flight work after SIGTERM before they are killed: the
-     * previous deployment once a new one is live, and any deployment Temps
-     * stops, pauses, restarts or tears down. Absent leaves the current value
+     * get to finish in-flight work after their stop signal (SIGTERM unless
+     * the image sets `STOPSIGNAL`) before they are killed: the previous
+     * deployment once a new one is live, and a deployment a user stops,
+     * restarts, pauses or tears down. Idle sleep and cleanup of a deployment
+     * that never went live keep 10 seconds. Absent leaves the current value
      * unchanged. Send JSON `null` to clear the override (inherit the project
      * value, else 10 seconds).
      */
