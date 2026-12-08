@@ -65,9 +65,13 @@ impl TimeWindow {
     }
 }
 
-/// Clamp `page` (1-based) and `page_size` (1..=100, default 20).
+/// The last page whose offset, `(page - 1) * page_size`, still fits in the
+/// `i64` a database `OFFSET` takes at the largest page size.
+pub const MAX_PAGE: u64 = i64::MAX as u64 / MAX_PAGE_SIZE;
+
+/// Clamp `page` (1..=[`MAX_PAGE`]) and `page_size` (1..=100, default 20).
 pub fn normalize_page(page: Option<u64>, page_size: Option<u64>) -> (u64, u64) {
-    let page = page.unwrap_or(1).max(1);
+    let page = page.unwrap_or(1).clamp(1, MAX_PAGE);
     let page_size = page_size
         .unwrap_or(DEFAULT_PAGE_SIZE)
         .clamp(1, MAX_PAGE_SIZE);
@@ -77,6 +81,16 @@ pub fn normalize_page(page: Option<u64>, page_size: Option<u64>) -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_huge_page_still_has_an_offset_the_database_accepts() {
+        for size in [1, MAX_PAGE_SIZE] {
+            let (page, page_size) = normalize_page(Some(u64::MAX), Some(size));
+            let offset = (page - 1).checked_mul(page_size).expect("no overflow");
+            assert!(i64::try_from(offset).is_ok(), "{offset}");
+        }
+        assert_eq!(normalize_page(Some(0), None), (1, DEFAULT_PAGE_SIZE));
+    }
 
     fn now() -> DateTime<Utc> {
         DateTime::parse_from_rfc3339("2026-06-01T12:00:00Z")
