@@ -9,6 +9,12 @@
  * holds the tree's rules, apart from how it is drawn.
  */
 
+import { usesRuntimeHealth } from '@/components/dashboard/project-card-health'
+import {
+  reachNote,
+  reachStatus,
+  type ReachSummaryInput,
+} from '@/lib/reach-summary'
 import { resolveConsoleScope } from '@/lib/console-scope'
 import { resolveServerLocation } from '@/lib/server-navigation'
 import { orderProjectList, type Deployed } from '@/lib/project-order'
@@ -76,6 +82,14 @@ export function locateInTree(pathname: string): TreeLocation {
 export interface TreeState {
   tone: 'ok' | 'warn' | 'bad' | 'idle'
   label: string
+  /** Said in words even though it is not trouble ("This computer only"). */
+  said?: boolean
+  /**
+   * Whether visitors can get to it, when that is not simply yes. A second
+   * status in its own colour: an app is "Up · not reachable", never one
+   * merged verdict.
+   */
+  reach?: { tone: 'warn' | 'bad'; label: string }
 }
 
 const state = (tone: TreeState['tone'], label: string): TreeState => ({
@@ -84,15 +98,34 @@ const state = (tone: TreeState['tone'], label: string): TreeState => ({
 })
 
 /**
- * A service's state from its uptime monitors. A service nothing checks has
- * none: the tree does not claim it is healthy. One with no address to check
- * (a private worker) is read from the health checks its worker reports.
+ * A service's state from its uptime monitors, and beside it whether visitors
+ * can get to it when they cannot, or not everywhere. A service nothing checks
+ * has none: the tree does not claim it is healthy. One with no address to
+ * check (a private worker) or no port (a background worker) is read from the
+ * health checks reported for its containers.
  */
 export function serviceState(
   status: string | undefined,
+  runtimeStatus?: string | null,
+  reachable?: ReachSummaryInput | null
+): TreeState | undefined {
+  const answers = answersState(status, runtimeStatus)
+  // Nothing deployed has nothing to reach; a background worker has no
+  // address. An app that only opens on this computer is said on its
+  // Domains row, not on every row of a local install.
+  if (!answers || status === 'not_deployed' || status === 'not_applicable')
+    return answers
+  const note = reachNote(reachable)
+  if (!note || note.tone === 'idle' || note.tone === 'ok') return answers
+  return { ...answers, reach: { tone: note.tone, label: note.label } }
+}
+
+/** Whether the app answers: "Up", "Down", or what its containers report. */
+function answersState(
+  status: string | undefined,
   runtimeStatus?: string | null
 ): TreeState | undefined {
-  if (status === 'no_address')
+  if (usesRuntimeHealth(status))
     switch (runtimeStatus) {
       case 'healthy':
         return state('ok', 'Healthy')
@@ -103,7 +136,7 @@ export function serviceState(
     }
   switch (status) {
     case 'operational':
-      return state('ok', 'Healthy')
+      return state('ok', 'Up')
     case 'degraded':
       return state('warn', 'Degraded')
     case 'down':
@@ -115,6 +148,40 @@ export function serviceState(
   }
 }
 
+/**
+ * What a service's Domains row says: whether visitors can get to it, or that
+ * it only opens on this computer. `undefined` until reachability judged it.
+ */
+export function reachRowState(
+  reach: ReachSummaryInput | null | undefined
+): TreeState | undefined {
+  const status = reachStatus(reach)
+  if (!status) return undefined
+  return status.tone === 'idle'
+    ? { tone: 'idle', label: status.label, said: true }
+    : state(status.tone, status.label)
+}
+
+/**
+ * What a service's Domains row says, from both things it knows: whether
+ * visitors can get in, and the state of each domain. A broken route is said
+ * first. A domain in trouble that reachability does not judge (a redirect
+ * domain not pointed yet, a certificate whose renewal failed) is still said,
+ * counted, rather than hidden behind "Reachable".
+ */
+export function domainsRowState(
+  reach: ReachSummaryInput | null | undefined,
+  domains: readonly (TreeState | undefined)[]
+): TreeState | undefined {
+  const route = reachRowState(reach)
+  const counted = countedState(domains, 'Active')
+  const inTrouble = (candidate: TreeState | undefined) =>
+    candidate?.tone === 'warn' || candidate?.tone === 'bad'
+  if (inTrouble(route)) return route
+  if (inTrouble(counted)) return counted
+  return route ?? counted
+}
+
 export function databaseState(status: string): TreeState | undefined {
   switch (status) {
     case 'running':
@@ -124,6 +191,8 @@ export function databaseState(status: string): TreeState | undefined {
     case 'error':
     case 'failed':
       return state('bad', 'Failed')
+    case 'unavailable':
+      return state('bad', 'Node lost')
     case 'pending':
     case 'initializing':
     case 'creating':
@@ -194,10 +263,33 @@ export function worstState(
     )
       worst = candidate
   }
-  if (!worst || worst.tone === 'ok' || worst.tone === 'idle') return worst
+  if (!worst) return worst
+  const reach = worstReach(states)
+  const { reach: _own, ...answers } = worst
+  if (worst.tone === 'ok' || worst.tone === 'idle')
+    return reach ? { ...answers, reach } : answers
   const same = states.filter((candidate) => candidate?.label === worst.label)
+  const counted =
+    same.length > 1
+      ? state(worst.tone, `${same.length} ${worst.label.toLowerCase()}`)
+      : answers
+  return reach ? { ...counted, reach } : counted
+}
+
+/**
+ * The reach trouble a folded project says for its services, counted like
+ * the rest ("2 not reachable"): a route that broke under a service that is
+ * up must still show without opening the project.
+ */
+function worstReach(
+  states: readonly (TreeState | undefined)[]
+): TreeState['reach'] {
+  const notes = states.flatMap((candidate) => candidate?.reach ?? [])
+  const worst = notes.find((note) => note.tone === 'bad') ?? notes[0]
+  if (!worst) return undefined
+  const same = notes.filter((note) => note.label === worst.label)
   return same.length > 1
-    ? state(worst.tone, `${same.length} ${worst.label.toLowerCase()}`)
+    ? { tone: worst.tone, label: `${same.length} ${worst.label}` }
     : worst
 }
 

@@ -255,6 +255,9 @@ async fn test_nodejs_three_stage_deployment() {
         .repo_name("nodejs-app".to_string())
         .git_provider_connection_id(1)
         .branch_ref("main".to_string())
+        .scratch_root(temps_deployments::scratch::DeploymentScratchRoot::new(
+            &std::env::temp_dir(),
+        ))
         .build(git_manager.clone())
         .expect("Should create download job");
 

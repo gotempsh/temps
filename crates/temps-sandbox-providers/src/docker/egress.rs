@@ -15,9 +15,8 @@ pub(super) fn sandbox_container_environment(
         for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
             environment.insert(key.to_string(), proxy.clone());
         }
-        let no_proxy = "localhost,127.0.0.1,::1,temps-sandbox-egress-proxy";
-        environment.insert("NO_PROXY".to_string(), no_proxy.to_string());
-        environment.insert("no_proxy".to_string(), no_proxy.to_string());
+        environment.insert("NO_PROXY".to_string(), SANDBOX_NO_PROXY.to_string());
+        environment.insert("no_proxy".to_string(), SANDBOX_NO_PROXY.to_string());
     }
 
     let mut entries = environment
@@ -488,13 +487,9 @@ pub(super) fn recovered_container_matches_egress_policy(
     ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"]
         .into_iter()
         .all(|key| container_has_environment_value(container, key, &proxy))
-        && ["NO_PROXY", "no_proxy"].into_iter().all(|key| {
-            container_has_environment_value(
-                container,
-                key,
-                "localhost,127.0.0.1,::1,temps-sandbox-egress-proxy",
-            )
-        })
+        && ["NO_PROXY", "no_proxy"]
+            .into_iter()
+            .all(|key| container_has_environment_value(container, key, SANDBOX_NO_PROXY))
 }
 
 pub(super) fn sandbox_mcp_relay_url(
@@ -521,6 +516,12 @@ pub const SANDBOX_EGRESS_NETWORK: &str = "temps-sandbox-egress-v1";
 const SANDBOX_EGRESS_PROXY_PREFIX: &str = "temps-sandbox-egress-proxy-v2-";
 pub(super) const SANDBOX_EGRESS_PROXY_ALIAS: &str = "temps-sandbox-egress-proxy";
 pub(super) const SANDBOX_EGRESS_PROXY_PORT: u16 = 3128;
+/// The hosts a sandbox on a managed network dials without its egress proxy:
+/// loopback and the proxy itself. Everything else goes through the proxy,
+/// which applies the sandbox's egress policy. Runtime variables that put a
+/// linked data service on the sandbox's data network extend this list with
+/// that service's containers, never replace it.
+pub const SANDBOX_NO_PROXY: &str = "localhost,127.0.0.1,::1,temps-sandbox-egress-proxy";
 const SANDBOX_CONTROL_PLANE_URL_ENV: &str = "TEMPS_CONTROL_PLANE_URL";
 pub(super) const SANDBOX_HOST_GATEWAY: &str = "host.docker.internal:host-gateway";
 /// A direct, capability-only route exposed by the per-sandbox egress proxy.
@@ -554,6 +555,15 @@ pub const SANDBOX_EGRESS_RECORDING_LABEL: &str = "sh.temps.sandbox-egress-record
 
 pub(super) const SANDBOX_MCP_RELAY_BASE_URL: &str =
     "http://temps-sandbox-egress-proxy:3128/.temps/mcp";
+
+/// A sandbox's `TEMPS_API_URL`: the Temps API (`<control plane>/api`)
+/// through the sandbox's own egress proxy. The sandbox has no other route
+/// to the control plane, whose internal address the proxy refuses as
+/// private. Like the model relay it is in `NO_PROXY` and works whatever the
+/// egress policy. The proxy relays only requests that authenticate with a
+/// deployment token (`Authorization: Bearer dt_...`), and drops cookies, so
+/// it reaches nothing a deployment token cannot.
+pub const SANDBOX_TEMPS_API_BASE_URL: &str = "http://temps-sandbox-egress-proxy:3128/.temps/api";
 
 /// Small CONNECT/HTTP forward proxy used as the sandbox's only internet
 /// route. It applies the sandbox's egress policy (`TEMPS_SANDBOX_EGRESS_POLICY`,
@@ -792,6 +802,8 @@ function denialExplanation(reason) {
       return `the name did not resolve within ${LOOKUP_DEADLINE_MS / 1000} seconds`;
     case "local_name":
       return "names under .local and localhost only mean something on this host and are never reachable from a sandbox; a project's internal address has the form http://<environment>.<project>.temps.local/ or http://<environment subdomain>.temps.local/";
+    case "temps_api":
+      return "the Temps API at $TEMPS_API_URL relays only requests under it that authenticate with the sandbox's deployment token: send the header Authorization: Bearer $TEMPS_API_TOKEN";
     case "internal_port":
       return "a project's internal address is served over plain http on port 80 only: drop the port";
     case "internal_connect":
@@ -922,6 +934,27 @@ function mcpTarget(request) {
   const target = new URL(controlPlane.toString());
   target.pathname = `${basePath}/api/ai/sandbox-tools/${match[1]}/mcp`;
   target.search = "";
+  return target;
+}
+
+// The Temps API relay: `/.temps/api/<path>` on this proxy is
+// `<control plane>/api/<path>`, for a request that authenticates with a
+// deployment token and nothing else. Its cookies are dropped, so a request
+// whose token is refused is never answered as a session instead.
+function tempsApiTarget(request) {
+  const incoming = new URL(request.url, `http://${request.headers.host || proxyAuthority}`);
+  if (incoming.host !== proxyAuthority) return null;
+  const match = incoming.pathname.match(/^\/\.temps\/api(\/[^\0]*)$/);
+  if (!match || match[1] === "/") return null;
+  const authorization = request.headers.authorization;
+  if (typeof authorization !== "string" ||
+      !/^Bearer dt_[A-Za-z0-9]{16,128}$/.test(authorization)) {
+    return null;
+  }
+  const basePath = controlPlane.pathname.replace(/\/$/, "");
+  const target = new URL(controlPlane.toString());
+  target.pathname = `${basePath}/api${match[1]}`;
+  target.search = incoming.search;
   return target;
 }
 
@@ -1137,6 +1170,14 @@ async function handleRequest(request, response) {
     }
     if (incoming.host === proxyAuthority && incoming.pathname.startsWith("/.temps/git/")) {
       await forwardGitRelay(request, response);
+      return;
+    }
+    if (incoming.host === proxyAuthority &&
+        (incoming.pathname === "/.temps/api" || incoming.pathname.startsWith("/.temps/api/"))) {
+      const target = tempsApiTarget(request);
+      if (!target) throw new Denied("temps_api", "the Temps API", 403);
+      delete request.headers.cookie;
+      await forward(request, response, target, true);
       return;
     }
     const target = new URL(request.url);

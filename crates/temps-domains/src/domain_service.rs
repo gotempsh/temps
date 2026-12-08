@@ -312,12 +312,7 @@ const ON_DEMAND_STREAK_GAP_HOURS: i64 = 48;
 /// `*.example.com`). Mirrors the proxy certificate loader's `wildcard_for` so
 /// coverage decisions here match what a handshake would be served.
 fn wildcard_parent(host: &str) -> Option<String> {
-    let (_, parent) = host.split_once('.')?;
-    if parent.is_empty() {
-        None
-    } else {
-        Some(format!("*.{parent}"))
-    }
+    domains::wildcard_covering(host)
 }
 
 pub struct DomainService {
@@ -332,6 +327,12 @@ pub struct DomainService {
     /// (without touching the CA) when it has no DNS records. See
     /// [`Self::with_dns_preflight`].
     dns_preflight: bool,
+    /// Whether a published DNS-01 record is visible yet; public resolvers
+    /// unless replaced with [`Self::with_dns01_propagation`].
+    dns01_propagation: Arc<dyn Dns01PropagationCheck>,
+    /// DNS-01 automation for orders console requests create; set with
+    /// [`Self::with_dns01_automation`].
+    dns01_wiring: Option<dns01::Dns01Wiring>,
 }
 
 /// How a challenge operation finds its `domains` row.
@@ -366,6 +367,8 @@ impl DomainService {
             encryption_service,
             telemetry: Arc::new(NoopTelemetryReporter),
             dns_preflight: false,
+            dns01_propagation: Arc::new(dns01::PublicResolvers),
+            dns01_wiring: None,
         }
     }
 
@@ -1037,7 +1040,7 @@ impl DomainService {
         domain_id: i32,
         user_email: &str,
     ) -> Result<domains::Model, DomainServiceError> {
-        self.complete_challenge_with(DomainLookup::Id(domain_id), user_email, true)
+        self.complete_challenge_with(DomainLookup::Id(domain_id), user_email, true, None)
             .await
     }
 
@@ -1064,7 +1067,7 @@ impl DomainService {
         domain_name: &str,
         user_email: &str,
     ) -> Result<domains::Model, DomainServiceError> {
-        self.complete_challenge_with(DomainLookup::Name(domain_name), user_email, true)
+        self.complete_challenge_with(DomainLookup::Name(domain_name), user_email, true, None)
             .await
     }
 
@@ -1076,15 +1079,19 @@ impl DomainService {
         domain_name: &str,
         user_email: &str,
     ) -> Result<domains::Model, DomainServiceError> {
-        self.complete_challenge_with(DomainLookup::Name(domain_name), user_email, false)
+        self.complete_challenge_with(DomainLookup::Name(domain_name), user_email, false, None)
             .await
     }
 
+    /// With `expected_order_url`, only the order at that URL is submitted:
+    /// one that replaced it meanwhile has its own TXT values, which may not
+    /// be visible yet.
     async fn complete_challenge_with(
         &self,
         target: DomainLookup<'_>,
         user_email: &str,
         report_telemetry: bool,
+        expected_order_url: Option<&str>,
     ) -> Result<domains::Model, DomainServiceError> {
         debug!(
             "Completing challenge for domain: {} with email: {}",
@@ -1110,6 +1117,14 @@ impl DomainService {
                 format!("No ACME order found for domain: {}. Please create an order first using POST /domains/{}/order",
                     domain_name, domain.id)
             ))?;
+        if let Some(expected) = expected_order_url.filter(|expected| *expected != order.order_url) {
+            return Err(DomainServiceError::Challenge(format!(
+                "The ACME order {expected} for {domain_name} (domain ID {domain_id}) was replaced \
+                 by {} before Let's Encrypt was asked to validate it, so Temps left the newer \
+                 order alone. Try again once it has finished.",
+                order.order_url
+            )));
+        }
         let retain_order_for_dns_cleanup = has_pending_dns_cleanup(order.authorizations.as_ref());
 
         // An order we already recorded as invalidated by the ACME server must
@@ -1807,6 +1822,7 @@ impl DomainService {
                     transition = "on_demand_issuing->on_demand_failed",
                     outcome = "failed",
                     error_category = %category,
+                    failure_cause = %crate::failure_cause::failure_cause_label(&error_chain),
                     error_chain = %error_chain,
                     backoff_until = ?backoff_until,
                     duration_ms,
@@ -2167,9 +2183,7 @@ impl DomainService {
         active.last_error = Set(Some(error_chain.to_string()));
         active.last_error_type = Set(Some(category.to_string()));
         active.failure_cause = Set(Some(
-            crate::failure_cause::classify(error_chain)
-                .as_str()
-                .to_string(),
+            crate::failure_cause::failure_cause_label(error_chain).to_string(),
         ));
         active.on_demand_backoff_until = Set(Some(backoff_until));
         active.on_demand_failure_streak = Set(previous.saturating_add(1));
@@ -2541,6 +2555,14 @@ fn parse_retry_after(detail: &str) -> Option<DateTime<Utc>> {
 }
 
 mod dns01;
+mod dns01_provider;
+#[cfg(test)]
+mod dns01_renewal_e2e;
+
+pub use dns01::{
+    Dns01Automation, Dns01ManualReason, Dns01Outcome, Dns01Policy, Dns01PropagationCheck,
+    Dns01ProviderSource,
+};
 
 #[cfg(test)]
 mod tests {
@@ -4101,6 +4123,64 @@ mod tests {
         assert_eq!(cleanup_receipt_of(&current), Some(receipt));
     }
 
+    /// A DNS-01 run submits the order whose records it saw propagate; one
+    /// that replaced it in between has other TXT values and is left alone.
+    #[tokio::test]
+    async fn test_completion_bound_to_an_order_never_submits_its_replacement() {
+        let provider = ScriptedProvider::new(CompletionMode::Succeed);
+        let Some((service, repository, _db, _guard)) = scripted_service(provider.clone()).await
+        else {
+            return;
+        };
+        let name = "bound-order.example.com";
+        let created = service.create_domain(name, "dns-01").await.unwrap();
+        service
+            .request_challenge(name, "ops@example.com")
+            .await
+            .unwrap();
+        let propagated = repository
+            .find_acme_order_by_domain(created.id)
+            .await
+            .unwrap()
+            .expect("the order exists")
+            .order_url;
+        service
+            .request_challenge(name, "ops@example.com")
+            .await
+            .unwrap();
+
+        let error = service
+            .complete_challenge_with(
+                DomainLookup::Name(name),
+                "ops@example.com",
+                false,
+                Some(&propagated),
+            )
+            .await
+            .expect_err("the replacement must not be submitted");
+        assert!(error.to_string().contains("replaced"), "{error}");
+        assert!(error.to_string().contains(&propagated), "{error}");
+        assert_eq!(provider.completions(), 0);
+
+        let current = repository
+            .find_acme_order_by_domain(created.id)
+            .await
+            .unwrap()
+            .expect("the replacement exists")
+            .order_url;
+        assert_ne!(current, propagated);
+        service
+            .complete_challenge_with(
+                DomainLookup::Name(name),
+                "ops@example.com",
+                false,
+                Some(&current),
+            )
+            .await
+            .expect("the expected order completes");
+        assert_eq!(provider.completions(), 1);
+    }
+
     /// If the CA call that replaces an order fails, the old order — and the
     /// receipt of the records published for it — must still be there.
     #[tokio::test]
@@ -4866,7 +4946,7 @@ mod tests {
     // test database cannot be reached. It is NOT #[ignore].
 
     /// Verify Docker is available and return the Bollard client.
-    async fn docker_available() -> Option<bollard::Docker> {
+    pub(super) async fn docker_available() -> Option<bollard::Docker> {
         let docker = bollard::Docker::connect_with_defaults().ok()?;
         docker.ping().await.ok()?;
         Some(docker)
@@ -4987,7 +5067,7 @@ mod tests {
     /// points its DNS resolver at `dns_addr` (challtestsrv inside the same
     /// Docker network isn't accessible without a shared network, so we use
     /// the challtestsrv container's mapped host port via 127.0.0.1).
-    fn pebble_config_json(http_port: u16) -> Vec<u8> {
+    pub(super) fn pebble_config_json(http_port: u16) -> Vec<u8> {
         serde_json::json!({
             "pebble": {
                 "listenAddress": "0.0.0.0:14000",
@@ -5022,7 +5102,10 @@ mod tests {
     ///
     /// The Docker API returns a tar archive containing the file; we unpack it
     /// to extract the raw PEM bytes.
-    async fn fetch_pebble_ca_from_docker(docker: &bollard::Docker, container_id: &str) -> Vec<u8> {
+    pub(super) async fn fetch_pebble_ca_from_docker(
+        docker: &bollard::Docker,
+        container_id: &str,
+    ) -> Vec<u8> {
         use bollard::query_parameters::DownloadFromContainerOptionsBuilder;
         use futures_util::StreamExt;
 
@@ -5897,7 +5980,7 @@ mod tests {
     /// Alternative Name list contains the exact DNS name `expected` (e.g. the
     /// wildcard `*.test.example.com`). Panics on parse failure or if the SAN is
     /// missing — proving the issued certificate really covers the wildcard.
-    fn verify_cert_has_san(cert_pem: &str, expected: &str) {
+    pub(super) fn verify_cert_has_san(cert_pem: &str, expected: &str) {
         use x509_parser::extensions::GeneralName;
 
         let (_, leaf_pem) = x509_parser::pem::parse_x509_pem(cert_pem.as_bytes())
@@ -6041,7 +6124,7 @@ mod tests {
     /// Parse `cert_pem` (may be a chain) and verify the leaf certificate is
     /// signed by the CA in `ca_pem`.  Panics if the cert cannot be parsed or
     /// does not chain to the given CA.
-    fn verify_cert_chains_to_ca(cert_pem: &str, ca_pem: &[u8]) {
+    pub(super) fn verify_cert_chains_to_ca(cert_pem: &str, ca_pem: &[u8]) {
         // Parse the CA cert.
         let (_, ca_pem_parsed) =
             x509_parser::pem::parse_x509_pem(ca_pem).expect("Failed to parse Pebble CA PEM");

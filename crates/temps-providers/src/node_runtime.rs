@@ -206,10 +206,11 @@ impl NodeServiceRuntime for ProvidersNodeRuntime {
         &self,
         request: PostgresClusterWalgBackupRequest,
         docker: Arc<Docker>,
+        cancel: tokio_util::sync::CancellationToken,
     ) -> Result<PostgresWalgBackupResult, NodeServiceError> {
         Ok(
             externalsvc::postgres_cluster_walg_backup::cluster_walg_base_backup_on_node(
-                request, docker,
+                request, docker, cancel,
             )
             .await,
         )
@@ -515,6 +516,7 @@ mod tests {
                 "seeded-secret-1".into(),
             ]),
             resource_limits: None,
+            overlay: None,
         };
         let process = DatabaseProcess::from_remote_params(DatabaseEngine::Redis, &params);
         DatabaseWorkloadPlan::admit(

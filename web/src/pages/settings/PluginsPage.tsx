@@ -52,12 +52,16 @@ import {
 } from 'lucide-react'
 import { createElement, useEffect, useState } from 'react'
 import { resolvePluginIcon } from '@/lib/pluginIcons'
-import { Link } from 'react-router'
+import { Link, useNavigate } from 'react-router'
 import { toast } from 'sonner'
-import type { PluginImageChoice } from '@/components/plugins/PluginImageForm'
+import {
+  ADD_PLUGIN_URL,
+  offeredImageState,
+  pluginPermissionsUrl,
+  pluginUpdateUrl,
+} from '@/lib/add-plugin-navigation'
 import { RepositoryCatalog } from '@/components/plugins/RepositoryCatalog'
 import { PluginNavigationHint } from '@/components/plugins/PluginNavigationHint'
-import { PluginPermissionsDialog } from '@/components/plugins/PluginPermissionsDialog'
 import {
   PluginDisabledNote,
   PluginEnableButton,
@@ -65,11 +69,9 @@ import {
 } from '@/components/plugins/PluginControls'
 import {
   PluginPinnedBuild,
-  PluginUpdateDialog,
   PluginUpdateNotice,
 } from '@/components/plugins/PluginUpdates'
 import {
-  AddServicePluginDialog,
   PluginOwnStorage,
   PluginTierBadge,
   RetiredPluginNotice,
@@ -91,15 +93,8 @@ export function PluginsPage() {
   const services = usePluginServices(canManagePlugins)
   const serviceOf = (name: string) =>
     services.data?.plugins.find((plugin) => plugin.name === name)
-  const [addingService, setAddingService] = useState(false)
-  // The image a catalogue listing offers, to add the plugin from.
-  const [offeredImage, setOfferedImage] = useState<
-    PluginImageChoice | undefined
-  >()
   const [uninstallName, setUninstallName] = useState<string | null>(null)
-  const [permissionsName, setPermissionsName] = useState<string | null>(null)
-  // The plugin whose waiting update is being reviewed.
-  const [updateName, setUpdateName] = useState<string | null>(null)
+  const navigate = useNavigate()
   const [reloadFailures, setReloadFailures] = useState<ReloadFailureResponse[]>(
     []
   )
@@ -182,34 +177,6 @@ export function PluginsPage() {
 
   return (
     <div className="w-full min-w-0 space-y-6">
-      <PluginPermissionsDialog
-        name={permissionsName}
-        open={canManagePlugins && permissionsName !== null}
-        onOpenChange={(open) => {
-          if (!open) setPermissionsName(null)
-        }}
-        onSensitiveError={handleSensitiveActionError}
-      />
-      <PluginUpdateDialog
-        plugin={updateName === null ? undefined : serviceOf(updateName)}
-        open={canManagePlugins && updateName !== null}
-        onOpenChange={(open) => {
-          if (!open) setUpdateName(null)
-        }}
-        onSensitiveError={handleSensitiveActionError}
-        // What an update newly asks for is off until it is chosen.
-        onApproved={(name, asksForMore) => {
-          if (asksForMore) setPermissionsName(name)
-        }}
-      />
-      <AddServicePluginDialog
-        open={canManagePlugins && addingService}
-        onOpenChange={setAddingService}
-        services={services.data}
-        image={offeredImage}
-        onSensitiveError={handleSensitiveActionError}
-        onAdded={setPermissionsName}
-      />
       {canManagePlugins && verificationDialog}
       <ConfirmDeleteDialog
         open={canManagePlugins && uninstallName !== null}
@@ -235,14 +202,10 @@ export function PluginsPage() {
         description="Extend Temps with tools for your deployments."
         actions={
           canManagePlugins && (
-            <Button
-              disabled={managementPending}
-              onClick={() => {
-                setOfferedImage(undefined)
-                setAddingService(true)
-              }}
-            >
-              <Plus className="mr-2 size-4" /> Add plugin
+            <Button asChild>
+              <Link to={ADD_PLUGIN_URL}>
+                <Plus className="mr-2 size-4" /> Add plugin
+              </Link>
             </Button>
           )
         }
@@ -258,7 +221,7 @@ export function PluginsPage() {
         <PluginUpdateNotice
           services={services.data}
           disabled={managementPending}
-          onReview={setUpdateName}
+          onReview={(name) => navigate(pluginUpdateUrl(name))}
         />
       )}
       <Tabs value={tab} onValueChange={setTab} className="space-y-6">
@@ -298,10 +261,10 @@ export function PluginsPage() {
             addedNames={plugins.map((plugin) => plugin.name)}
             onAdd={
               canManagePlugins
-                ? (choice) => {
-                    setOfferedImage(choice)
-                    setAddingService(true)
-                  }
+                ? (choice) =>
+                    navigate(ADD_PLUGIN_URL, {
+                      state: offeredImageState(choice),
+                    })
                 : undefined
             }
           />
@@ -437,13 +400,17 @@ export function PluginsPage() {
                           </DropdownMenuTrigger>
                           <DropdownMenuContent align="end">
                             <DropdownMenuItem
-                              onSelect={() => setPermissionsName(plugin.name)}
+                              onSelect={() =>
+                                navigate(pluginPermissionsUrl(plugin.name))
+                              }
                             >
                               <Shield className="mr-2 size-4" /> Permissions
                             </DropdownMenuItem>
                             {serviceOf(plugin.name)?.pending_update && (
                               <DropdownMenuItem
-                                onSelect={() => setUpdateName(plugin.name)}
+                                onSelect={() =>
+                                  navigate(pluginUpdateUrl(plugin.name))
+                                }
                               >
                                 <GitCompareArrows className="mr-2 size-4" />{' '}
                                 Review update

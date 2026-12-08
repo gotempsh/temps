@@ -12,19 +12,21 @@ import {
   ShieldCheck,
 } from 'lucide-react'
 import { type PluginPermissionRequirement } from '@/lib/plugin-grants'
-import { useId } from 'react'
+import { useId, useState } from 'react'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import {
   pluginPermissionLabels,
   pluginPermissionValues,
+  withPermissionScope,
+  type PluginApiPermissionRequest,
   type PluginGrantsValues,
 } from '@/lib/plugin-grants'
-import {
-  PluginWriteScopeFields,
-  type WriteScopeService,
-} from './PluginWriteScope'
+import { PluginApiAccess } from './PluginApiAccess'
+import { PluginPermissionReach } from './PluginPermissionReach'
+import type { PluginServiceList } from './PluginServicePicker'
+import { PluginWriteScopeFields } from './PluginWriteScope'
 
 export function PluginGrantFields({
   value,
@@ -32,13 +34,11 @@ export function PluginGrantFields({
   disabled,
   requested,
   requirements,
+  apiRequests = [],
+  limitable = [],
   services = [],
-  servicesLoading,
-  servicesFailed,
-  servicesTotal,
-  servicesSearch,
   onServicesSearch,
-  serviceNames,
+  ...listed
 }: {
   value: PluginGrantsValues
   onChange: (value: PluginGrantsValues) => void
@@ -46,16 +46,28 @@ export function PluginGrantFields({
   /** What the plugin's manifest asks for. Only that can be allowed. */
   requested?: PluginGrantsValues['permissions']
   requirements?: PluginPermissionRequirement[] | null
-  /** The services a permission to change can be limited to. */
-  services?: WriteScopeService[]
-  servicesLoading?: boolean
-  servicesFailed?: boolean
-  servicesTotal?: number
-  servicesSearch?: string
-  onServicesSearch?: (search: string) => void
-  serviceNames?: Record<number, string>
-}) {
+  /** The data its manifest asks to read, with what for. */
+  apiRequests?: readonly PluginApiPermissionRequest[]
+  /** The entries of `requested` that can be limited to some services. */
+  limitable?: PluginGrantsValues['permissions']
+} & Partial<PluginServiceList>) {
   const id = useId()
+  // The names of the services chosen here, kept while their list is closed.
+  const [picked, setPicked] = useState<Record<number, string>>({})
+  const list: PluginServiceList = {
+    services,
+    onServicesSearch,
+    ...listed,
+    serviceNames: { ...listed.serviceNames, ...picked },
+    onPick: (service) =>
+      setPicked((names) => ({ ...names, [service.id]: service.name })),
+  }
+  // One list of services is open at a time, and each opens unfiltered.
+  const [choosing, setChoosing] = useState<string | null>(null)
+  function choose(permission: string | null) {
+    setChoosing(permission)
+    onServicesSearch?.('')
+  }
   const icons = {
     ai_generate: Sparkles,
     projects_read: Folder,
@@ -76,7 +88,7 @@ export function PluginGrantFields({
           (p) => requested.includes(p) || value.permissions.includes(p)
         )
       : pluginPermissionValues
-  const asksNothing = visible.length === 0
+  const asksNothing = visible.length === 0 && apiRequests.length === 0
   return (
     <div className="space-y-4">
       <p className="text-sm text-muted-foreground">
@@ -93,7 +105,11 @@ export function PluginGrantFields({
           No host API permissions requested.
         </p>
       )}
-      <div className={asksNothing ? 'hidden' : 'divide-y rounded-lg border'}>
+      <div
+        className={
+          visible.length === 0 ? 'hidden' : 'divide-y rounded-lg border'
+        }
+      >
         {visible.map((permission) => {
           const requirement = requirements?.find(
             (r) => r.permission === permission
@@ -147,23 +163,54 @@ export function PluginGrantFields({
                   {!declared &&
                     ' No longer requested by this plugin; once removed it cannot be allowed again.'}
                 </p>
+                {value.permissions.includes(permission) &&
+                  limitable.includes(permission) && (
+                    <PluginPermissionReach
+                      label={text.label}
+                      reach={
+                        value.permission_projects.find(
+                          (scope) => scope.permission === permission
+                        )?.project_ids ?? null
+                      }
+                      onChange={(reach) =>
+                        onChange({
+                          ...value,
+                          permission_projects: withPermissionScope(
+                            value.permission_projects,
+                            permission,
+                            // Every service is no limit at all.
+                            reach ?? undefined
+                          ),
+                        })
+                      }
+                      canTurnOff={false}
+                      canLimit
+                      disabled={disabled}
+                      choosing={choosing === permission}
+                      onChoosing={(open) => choose(open ? permission : null)}
+                      list={list}
+                    />
+                  )}
               </div>
             </div>
           )
         })}
       </div>
+      <PluginApiAccess
+        requests={apiRequests}
+        value={value.api_permissions}
+        onChange={(api_permissions) => onChange({ ...value, api_permissions })}
+        disabled={disabled}
+        choosing={choosing}
+        onChoosing={choose}
+        list={list}
+      />
       {value.permissions.includes('api_write') && (
         <PluginWriteScopeFields
           value={value}
           onChange={onChange}
           disabled={disabled}
-          services={services}
-          servicesLoading={servicesLoading}
-          servicesFailed={servicesFailed}
-          servicesTotal={servicesTotal}
-          servicesSearch={servicesSearch}
-          onServicesSearch={onServicesSearch}
-          serviceNames={serviceNames}
+          {...list}
         />
       )}
       {value.permissions.includes('ai_generate') && (

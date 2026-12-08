@@ -16,11 +16,13 @@ use temps_entities::{external_services, nodes};
 // use crate::routes::types::external_services::EnvironmentVariableInfo;
 use temps_core::EncryptionService;
 
-mod cluster_state;
+pub(crate) mod cluster_state;
+pub(crate) use cluster_state::FAILOVER_WITHOUT_WRITER;
 mod cluster_topology;
 mod engine_selection;
 mod healthcheck_defaults;
 mod manager;
+pub(crate) mod primary_endpoint_policy;
 pub use manager::{
     cpu_utilization_percent, ContainerStatsBaseline, CpuLimit, PolledContainerStats,
     CPU_LIMIT_REFRESH,
@@ -31,6 +33,8 @@ mod service_metadata;
 mod test_support;
 #[cfg(test)]
 pub(crate) use test_support::environment_preview_project;
+#[cfg(all(test, feature = "docker-tests"))]
+pub(crate) use test_support::LocalClusterHealth;
 mod transactions;
 mod types;
 
@@ -42,14 +46,48 @@ pub use manager::link_env_aliases::{
     apply_env_aliases, stored_env_aliases, validate_env_aliases, MAX_LINK_ENV_ALIASES,
 };
 pub(crate) use manager::record_wal_outcome;
+pub use manager::FinishedMemberRemovals;
+pub use manager::{
+    abandoned_cluster_claim, member_restart_delay, member_watch_decision, AbandonedClaim,
+    ClusterMemberWatchReport, DownMember, MemberContainerState, MemberRestartBackoff,
+    MemberRestartOutcome, MemberWatchDecision, RestartGate, MEMBER_EXITED_STATUS,
+    MEMBER_REMOVING_STATUS, MEMBER_RESTART_BASE_DELAY, MEMBER_RESTART_CLAIM_STATUS,
+    MEMBER_RESTART_MAX_DELAY, MEMBER_RESTART_STABLE_AFTER,
+};
+pub use manager::{
+    decision_still_holds, unwritable_primary_verdict, FormationState, UnwritablePrimaryEpisodes,
+    UnwritablePrimaryFailover, UnwritablePrimaryFailoverAudit, UnwritablePrimaryFailoverError,
+    UnwritablePrimaryVerdict, UNWRITABLE_PRIMARY_FAILOVER_AFTER,
+    UNWRITABLE_PRIMARY_FAILOVER_TIMEOUT, UNWRITABLE_PRIMARY_RETRY_AFTER,
+};
+#[cfg(all(test, feature = "docker-tests"))]
+pub(crate) use manager::{
+    members_to_drop, monitor_has_live_writer, monitor_report_from_rows, MONITOR_NODES_QUERY,
+};
+pub use manager::{routes_to, OverlayRestoreNetwork};
 pub use manager::{
     service_overrides, HealthcheckApplied, HealthcheckCapability, ServiceHealthcheck,
     ServiceHealthcheckUpdate,
 };
 pub use manager::{ArchiveTargetTestError, ArchiveTargetTestOutcome};
 pub use manager::{
+    BackupUploadContainer, ContainerS3Endpoint, ManagedS3SourceDefaults, ServiceContainerProbe,
+};
+pub use manager::{ClusterDnsAction, ClusterDnsReadiness, ServiceClusterDnsStatus};
+pub use manager::{
+    ClusterMemberRemoval, LostNode, OrphanedServiceContainer, RestoredLostServices,
+    ServiceDeletion, ServiceOnLostNode, LOST_NODE_ALARM_REASON, LOST_NODE_RECOVERY_HEARTBEAT_SECS,
+    MEMBER_STATUS_UNREACHABLE, SERVICE_STATUS_UNAVAILABLE,
+};
+pub use manager::{FencedMemberStatus, SwitchoverPhase, SwitchoverRegistry, SwitchoverStatus};
+pub use manager::{
     InventoryError, InventoryRole, LinkedDatabase, LinkedEnvironment, PostgresInventory,
     ServiceLinkedDatabases, MAX_INVENTORY_ENTRIES,
+};
+pub use manager::{LostClusterMember, LostMemberSweep};
+pub use manager::{LostMemberRetirementStopped, RetiredClusterMember};
+pub use manager::{
+    MemberAddressError, StandaloneAddressFollower, CONTROL_PLANE_MEMBER_FOLLOW_INTERVAL,
 };
 pub use manager::{WalHealthReading, WalHealthUnchecked, WalProbeOutcome};
 #[cfg(test)]
@@ -163,6 +201,15 @@ pub struct ExternalServiceManager {
     /// containers, so pollers caching a container's CPU limit
     /// (`stats_poll`) re-read it on their next tick. Shared by every clone.
     cpu_limits_epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// Where each cluster's role reconciler records the member the monitor
+    /// reports writable, for the nodes' stable primary endpoints
+    /// ([`temps_network::primary_endpoint`]). Each constructor makes its own;
+    /// the plugin replaces it with the process's shared one, which the
+    /// control plane's forwarder and the node API read.
+    primary_endpoints: Arc<temps_network::primary_endpoint::PrimaryEndpointTable>,
+    /// Each cluster's last switchover and the members Temps fenced (F-ha-21),
+    /// for the cluster health report. Shared by every clone.
+    switchovers: Arc<SwitchoverRegistry>,
 }
 
 impl ExternalServiceManager {
@@ -201,6 +248,8 @@ impl ExternalServiceManager {
             cluster_dns_slot: Arc::new(std::sync::RwLock::new(None)),
             worker_credentials,
             cpu_limits_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            primary_endpoints: Arc::default(),
+            switchovers: Arc::default(),
         }
     }
 
@@ -228,6 +277,8 @@ impl ExternalServiceManager {
             cluster_dns_slot: Arc::new(std::sync::RwLock::new(None)),
             worker_credentials,
             cpu_limits_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            primary_endpoints: Arc::default(),
+            switchovers: Arc::default(),
         }
     }
 
@@ -237,6 +288,15 @@ impl ExternalServiceManager {
         scoper: Arc<crate::worker_s3_scope::WorkerCredentialScoper>,
     ) -> Self {
         self.worker_credentials = scoper;
+        self
+    }
+
+    /// Record cluster primaries in `table`, the process's shared one.
+    pub fn with_primary_endpoints(
+        mut self,
+        table: Arc<temps_network::primary_endpoint::PrimaryEndpointTable>,
+    ) -> Self {
+        self.primary_endpoints = table;
         self
     }
 

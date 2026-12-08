@@ -41,7 +41,7 @@ pub(super) fn make_test_schedule(
 /// A service over a mock database whose Docker client is never dialled:
 /// these tests exercise authorization and validation only, so they must
 /// not depend on a local Docker socket being present.
-pub(super) fn make_scope_test_service(db: Arc<DatabaseConnection>) -> BackupService {
+pub(in crate::services) fn make_scope_test_service(db: Arc<DatabaseConnection>) -> BackupService {
     let docker = Docker::connect_with_http("http://127.0.0.1:9", 1, bollard::API_DEFAULT_VERSION)
         .expect("building an HTTP Docker client does not connect");
     let external_service_manager = Arc::new(temps_providers::ExternalServiceManager::new(
@@ -152,12 +152,15 @@ pub(super) fn create_mock_alarm_service() -> Arc<AlarmService> {
     ))
 }
 
+/// Key of [`create_mock_external_service_manager`].
+pub(super) const MANAGER_KEY: &str =
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
 pub(super) fn create_mock_external_service_manager(
     db: Arc<sea_orm::DatabaseConnection>,
 ) -> Arc<temps_providers::ExternalServiceManager> {
     // Create a mock encryption service with a test key
-    let test_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    let encryption_service = Arc::new(EncryptionService::new(test_key).unwrap());
+    let encryption_service = Arc::new(EncryptionService::new(MANAGER_KEY).unwrap());
 
     // Create Docker connection
     let docker = Docker::connect_with_local_defaults().unwrap();

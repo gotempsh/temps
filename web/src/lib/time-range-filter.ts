@@ -48,3 +48,12 @@ export function serializeTimeRange(value: DateTimeRangeValue): string {
       ? '24h'
       : value.preset
 }
+
+/** How an empty state names a range: "the last hour", "the last 6 hours". */
+export function rangePhrase(value: string): string {
+  const match = /^(\d+)(m|h|d)$/.exec(value)
+  if (!match) return 'the selected range'
+  const n = Number(match[1])
+  const unit = { m: 'minute', h: 'hour', d: 'day' }[match[2] as 'm' | 'h' | 'd']
+  return n === 1 ? `the last ${unit}` : `the last ${n} ${unit}s`
+}

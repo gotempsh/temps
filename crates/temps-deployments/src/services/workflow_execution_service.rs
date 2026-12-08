@@ -1681,6 +1681,24 @@ impl WorkflowExecutionService {
         })
     }
 
+    /// Record `deployment_id` as failed with `reason`, and publish the
+    /// `DeploymentFailed` event every other failure publishes: webhooks,
+    /// pull-request comments and the failover recovery alarm all react to
+    /// it. For failures before the workflow runs (planning, job creation),
+    /// which used to update the row only.
+    pub async fn mark_deployment_failed(
+        &self,
+        deployment_id: i32,
+        reason: String,
+    ) -> Result<(), WorkflowExecutionError> {
+        self.update_deployment_status_with_reason(
+            deployment_id,
+            temps_entities::types::PipelineStatus::Failed,
+            Some(reason),
+        )
+        .await
+    }
+
     async fn update_deployment_status_with_reason(
         &self,
         deployment_id: i32,
@@ -2409,7 +2427,7 @@ impl WorkflowExecutionService {
         let stop_grace = if previous_deployments.is_empty() {
             std::time::Duration::ZERO
         } else {
-            crate::jobs::mark_deployment_complete::superseded_stop_grace(
+            crate::jobs::mark_deployment_complete::environment_stop_grace(
                 self.db.as_ref(),
                 environment_id,
             )
@@ -5206,6 +5224,101 @@ mod tests {
         Ok(())
     }
 
+    struct NoNotifications;
+
+    #[async_trait]
+    impl temps_core::notifications::NotificationService for NoNotifications {
+        async fn send_notification(
+            &self,
+            _notification: temps_core::notifications::NotificationData,
+        ) -> Result<(), temps_core::notifications::NotificationError> {
+            Ok(())
+        }
+        async fn send_email(
+            &self,
+            _message: temps_core::notifications::EmailMessage,
+        ) -> Result<(), temps_core::notifications::NotificationError> {
+            Ok(())
+        }
+        async fn is_configured(
+            &self,
+        ) -> Result<bool, temps_core::notifications::NotificationError> {
+            Ok(false)
+        }
+    }
+
+    /// A failover recovery that fails before its workflow runs (planning, job
+    /// creation) publishes `DeploymentFailed`, so the failover recovery alarm
+    /// is raised for it like for any other failure.
+    #[tokio::test]
+    async fn a_recovery_failed_before_its_workflow_publishes_the_event_its_alarm_needs(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if !temps_test_utils::docker_available().await {
+            println!("Docker not available, skipping");
+            return Ok(());
+        }
+        let test_db = TestDatabase::with_migrations().await?;
+        let db = test_db.connection_arc();
+        let (_project, _environment, deployment) = create_test_data(&db).await?;
+        let mut recovery: deployments::ActiveModel = deployment.clone().into();
+        recovery.context_vars = Set(Some(serde_json::json!({
+            "trigger": "failover_recovery",
+            "source": "git",
+            "recovery_of_deployment_id": 9999,
+        })));
+        recovery.update(db.as_ref()).await?;
+
+        let (queue, _receiver) = temps_queue::BroadcastQueueService::create_broadcast_channel(100);
+        let queue = Arc::new(queue) as Arc<dyn temps_core::JobQueue>;
+        let mut events = queue.subscribe();
+        let service = service_with_docker_handle(db.clone(), disabled_docker_handle()).await?;
+        let service = WorkflowExecutionService {
+            queue: queue.clone(),
+            ..service
+        };
+
+        service
+            .mark_deployment_failed(
+                deployment.id,
+                "Failed to create jobs: no node can run this deployment".to_string(),
+            )
+            .await?;
+
+        let event = loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await?? {
+                temps_core::Job::DeploymentFailed(event) => break event,
+                _ => continue,
+            }
+        };
+        assert_eq!(event.deployment_id, deployment.id);
+
+        let alarm_service = Arc::new(temps_monitoring::AlarmService::new(
+            db.clone(),
+            Arc::new(NoNotifications),
+            queue.clone(),
+        ));
+        let raised = crate::services::FailoverRecoveryAlarms::new(db.clone(), alarm_service)
+            .on_deployment_failed(&event)
+            .await?;
+        assert!(raised, "a failed recovery raises its alarm");
+
+        let alarm = temps_entities::alarms::Entity::find()
+            .filter(temps_entities::alarms::Column::DeploymentId.eq(deployment.id))
+            .one(db.as_ref())
+            .await?
+            .expect("the alarm row");
+        assert_eq!(alarm.alarm_type, "deployment_failed");
+        assert!(
+            alarm
+                .message
+                .as_deref()
+                .is_some_and(|message| message.contains("no node can run this deployment")),
+            "{:?}",
+            alarm.message
+        );
+        Ok(())
+    }
+
     /// Telemetry reporter that records every event so tests can assert which
     /// deploy-funnel events fired.
     #[derive(Default)]
@@ -6705,6 +6818,7 @@ mod tests {
             overlay_ready_cidr: None,
             overlay_remediation: None,
             overlay_network_name: None,
+            reported_labels: None,
             overlay_vxlan_vni: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),

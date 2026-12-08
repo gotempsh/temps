@@ -4,6 +4,7 @@
 import { describe, expect, test } from 'bun:test'
 import {
   CONTROL_PLANE_PLACEMENT,
+  placementFieldView,
   placementNodeId,
   standalonePlacement,
 } from './service-placement'
@@ -72,5 +73,51 @@ describe('standalonePlacement', () => {
       expect(placement.value).toBe(CONTROL_PLANE_PLACEMENT)
       expect(placementNodeId(placement.value)).toBeNull()
     }
+  })
+})
+
+describe('placementFieldView', () => {
+  const workersOnly = (chosen: string | null, workerIds: number[]) =>
+    standalonePlacement(chosen, false, workerIds)
+  const withControlPlane = (chosen: string | null, workerIds: number[]) =>
+    standalonePlacement(chosen, true, workerIds)
+
+  test('hides the picker when the control plane is the only, valid choice', () => {
+    expect(placementFieldView(withControlPlane(null, []), 0, 'loaded')).toBe(
+      'hidden'
+    )
+  })
+
+  // A worker picked and then gone, with only the control plane left: the
+  // picker stays so the user can pick it, instead of a disabled submit
+  // with nothing to change.
+  test('keeps the picker when the chosen worker is gone and only the control plane is left', () => {
+    const placement = withControlPlane('7', [])
+    expect(placement.chosenUnavailable).toBe(true)
+    expect(placementFieldView(placement, 0, 'loaded')).toBe('picker')
+  })
+
+  test('never reports "no machine" before the worker list has loaded', () => {
+    expect(placementFieldView(workersOnly(null, []), 0, 'pending')).toBe(
+      'loading'
+    )
+    expect(placementFieldView(workersOnly(null, []), 0, 'error')).toBe(
+      'load-error'
+    )
+  })
+
+  test('reports "no machine" once the list loaded without a worker', () => {
+    expect(placementFieldView(workersOnly(null, []), 0, 'loaded')).toBe(
+      'no-target'
+    )
+  })
+
+  test('shows the picker when there are workers to choose from', () => {
+    expect(placementFieldView(workersOnly(null, [3]), 1, 'loaded')).toBe(
+      'picker'
+    )
+    expect(placementFieldView(withControlPlane(null, [3]), 1, 'loaded')).toBe(
+      'picker'
+    )
   })
 })

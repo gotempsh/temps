@@ -199,6 +199,11 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // the assistant explain why a container is checked as often as it is.
     "get_service_healthcheck",
     "get_healthcheck_defaults",
+    // Whether a service's container resolves overlay addresses, and if not
+    // why and what fixes it: a state, a sentence naming the service and its
+    // node, and the container's name. Read from `docker inspect`, nothing
+    // sensitive. Lets the assistant explain a refused backup.
+    "get_service_cluster_dns",
     // ── Agentic follow-up reads: what a change did, and what to do next ──
     "list_container_history",
     "tail_deployment_job_logs",
@@ -294,6 +299,15 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // What the latest PostgreSQL restore brought back: database and user
     // names, and which linked project reads each. Names only, no secrets.
     "get_restored_databases",
+    // One database on a shared server: the project's databases, their
+    // dumps, restores and schedules. Names, statuses and sizes; no storage
+    // key or credential.
+    "list_project_databases",
+    "list_database_backups",
+    "get_database_backup",
+    "list_database_restores",
+    "get_database_restore",
+    "list_database_backup_schedules",
     // ── Audit trail ──
     "list_audit_logs",
     "get_audit_log",
@@ -656,6 +670,9 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     // ── Platform info + update status ──
     // OS type, architecture, and supported platform strings — no secrets.
     "get_platform_info",
+    // The running release tag and build string, so the assistant can say
+    // which version answers. No secrets.
+    "get_platform_version",
     // Which subsystems this process actually provides (serve profile plus a
     // boolean per capability). No secrets, and it is what lets the assistant
     // answer "why can't I create a database here?" with the real reason
@@ -741,6 +758,10 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "list_project_access",
     // One grant of the list above: team, role and timestamps, no secrets.
     "get_project_access",
+    // Who can reach a project: names (never emails), roles and teams.
+    "list_project_people",
+    // The caller's own role and permissions on a project.
+    "get_my_project_access",
     // ── Agent secrets + AI provider status ──
     // Agent secrets always return value masked as "***" in responses.
     "list_secrets",
@@ -1275,6 +1296,13 @@ pub const AI_WRITE_ALLOWLIST: &[&str] = &[
     "cancel_schedule_run",
     "detach_schedule_service",
     "delete_backup_schedule",
+    // Backing up one database of a shared server, and its schedule. They
+    // take a service id, a database name, a cron expression and a retention;
+    // never a credential. Restoring and deleting a dump stay in the console.
+    "create_database_backup",
+    "create_database_backup_schedule",
+    "update_database_backup_schedule",
+    "delete_database_backup_schedule",
     // ── Domains and certificates ──
     // Registering a domain, ordering and finalizing its certificate and
     // pointing a project at it. DNS provider credentials are stored on
@@ -1447,6 +1475,11 @@ pub const AI_WRITE_ALLOWLIST: &[&str] = &[
     "import_email_domain",
     "setup_dns",
     "verify_domain",
+    // A project's own sender domain: a domain name and a provider id, no
+    // credential. The handlers need `email_domains:create` / `:write` on that
+    // project and audit the write, as the instance routes above do.
+    "create_project_email_domain",
+    "verify_project_email_domain",
     "authorize_email_domain_project",
     "revoke_email_domain_project",
     "test_provider",

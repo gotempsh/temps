@@ -40,8 +40,11 @@ use serde::{Deserialize, Serialize};
 
 pub use temps_wireguard::vm::{DockerEndpoint, SIDECAR_CONTAINER};
 
+pub mod edge;
+mod loopback_relay;
 mod probe_dialer;
-pub use probe_dialer::{probe_exec_args, SidecarProbeDialer};
+pub use loopback_relay::{LoopbackRelayError, LoopbackRelays};
+pub use probe_dialer::{probe_exec_args, relay_exec_args, SidecarProbeDialer};
 
 /// File in the agent data directory holding [`MacWorker`].
 pub const CONFIG_FILE: &str = "mac-worker.json";
@@ -194,6 +197,11 @@ pub struct MacWorker {
     pub agent_port: u16,
     /// The VM-loopback port the agent calls the control plane through.
     pub egress_port: u16,
+    /// A Linux `temps` build the edge container runs instead of the release
+    /// of the agent's own version (ADR-123 §3): for a build that is not a
+    /// release. Set with `temps agent --edge-binary`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_binary: Option<PathBuf>,
 }
 
 impl MacWorker {
@@ -362,6 +370,16 @@ pub enum MacWorkerError {
         reason: String,
     },
     #[error(
+        "a {kind} named {name} exists in the Docker app's VM but was not created by Temps (it \
+         has no {ROLE_LABEL}=edge label); rename or remove it so the edge can start"
+    )]
+    ForeignEdgeResource {
+        kind: &'static str,
+        name: &'static str,
+    },
+    #[error("the edge's Linux binary {path}: {reason}")]
+    EdgeBinary { path: PathBuf, reason: String },
+    #[error(
         "a container named {SIDECAR_CONTAINER} exists in the Docker app's VM but was not created \
          by Temps (it has no {ROLE_LABEL} label); rename or remove it, then run this again"
     )]
@@ -386,6 +404,19 @@ pub fn probe_dialer() -> std::sync::Arc<dyn temps_runtime_health::ProbeDialer> {
     }
 }
 
+/// The loopback relays external-service operations connect through on a
+/// Mac worker (see [`LoopbackRelays`]); `None` anywhere else, where a
+/// service's published address is reachable directly.
+pub fn loopback_relays() -> Option<&'static LoopbackRelays> {
+    static RELAYS: std::sync::OnceLock<LoopbackRelays> = std::sync::OnceLock::new();
+    let (_, endpoint) = RUNNING.get()?;
+    Some(RELAYS.get_or_init(|| {
+        LoopbackRelays::new(std::sync::Arc::new(SidecarProbeDialer::for_relay(
+            endpoint.clone(),
+        )))
+    }))
+}
+
 /// What the heartbeat reports under `AGENT_HOST_KEY`: `None` unless this
 /// agent runs as a Mac worker.
 pub fn heartbeat_host() -> Option<serde_json::Value> {
@@ -402,6 +433,17 @@ pub fn docker(
     args: &[String],
     stdin: Option<&[u8]>,
 ) -> Result<std::process::Output, MacWorkerError> {
+    docker_within(endpoint, args, stdin, DOCKER_TIMEOUT)
+}
+
+/// [`docker`] with its own time limit, for a call that legitimately takes
+/// longer (building an image).
+pub fn docker_within(
+    endpoint: &DockerEndpoint,
+    args: &[String],
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<std::process::Output, MacWorkerError> {
     let operation = args.first().cloned().unwrap_or_default();
     let failed = |reason: String| MacWorkerError::Docker {
         operation: operation.clone(),
@@ -410,9 +452,9 @@ pub fn docker(
     };
     let mut command = Command::new(&endpoint.cli);
     command.arg("--host").arg(&endpoint.host).args(args);
-    temps_wireguard::vm::output_within(command, stdin, DOCKER_TIMEOUT)
+    temps_wireguard::vm::output_within(command, stdin, timeout)
         .map_err(|error| failed(format!("cannot run {}: {error}", endpoint.cli)))?
-        .ok_or_else(|| failed(format!("no answer within {}s", DOCKER_TIMEOUT.as_secs())))
+        .ok_or_else(|| failed(format!("no answer within {}s", timeout.as_secs())))
 }
 
 fn docker_ok(
@@ -733,6 +775,7 @@ mod tests {
             node_api_port: 3443,
             agent_port: 3100,
             egress_port: DEFAULT_EGRESS_PORT,
+            edge_binary: None,
         }
     }
 

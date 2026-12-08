@@ -19,6 +19,7 @@ Manage email domains for transactional email
 - `dns-records` - Get DNS records for an email domain
 - `setup-dns` - Setup DNS records using a configured DNS provider
 - `verify` - Verify an email domain DNS configuration
+- `register` - Register a new sender domain for one project and grant it to that project only (works with a project-scoped API key); it sends nothing until verified
 - `projects` - List projects authorized to send through an email domain
 - `authorize-project` - Authorize a project to send through an email domain
 - `revoke-project` - Revoke a project's permission to send through an email domain
@@ -73,6 +74,8 @@ Show email domain details
 
 Remove an email domain
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Options:**
 
 | Flag | Description | Default | Required |
@@ -124,6 +127,19 @@ Verify an email domain DNS configuration
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--id <id>` | Email domain ID | - | Yes |
+| `--project-id <id>` | Verify a domain granted to this project through the project route (works with a project-scoped API key) | - | No |
+
+### `email-domains register`
+
+Register a new sender domain for one project and grant it to that project only (works with a project-scoped API key); it sends nothing until verified
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--project-id <id>` | Project ID | - | Yes |
+| `-d, --domain <domain>` | Domain name (e.g., mail.example.com) | - | Yes |
+| `--provider-id <id>` | Email provider ID (optional when exactly one active provider exists) | - | No |
 
 ### `email-domains projects`
 
@@ -150,6 +166,8 @@ Authorize a project to send through an email domain
 ### `email-domains revoke-project`
 
 Revoke a project's permission to send through an email domain
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Options:**
 

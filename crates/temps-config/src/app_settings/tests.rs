@@ -1057,6 +1057,48 @@ fn legacy_preview_gateway_settings_default_to_enabled() {
 }
 
 #[test]
+fn preview_gateway_choice_survives_a_malformed_sibling_section() {
+    // An administrator's "off" must not read as the default (on) because an
+    // unrelated field does not parse.
+    let disabled = AppSettings::from_json(serde_json::json!({
+        "preview_gateway": { "enabled": false, "host_port": 18090 },
+        "trusted_proxy_cidrs": 42
+    }));
+    assert!(!disabled.preview_gateway.enabled);
+    assert_eq!(disabled.preview_gateway.host_port, 18090);
+
+    let enabled = AppSettings::from_json(serde_json::json!({
+        "preview_gateway": { "enabled": true },
+        "trusted_proxy_cidrs": 42
+    }));
+    assert!(enabled.preview_gateway.enabled);
+
+    // An absent or unreadable section is the default, as the gateway's own
+    // start-up reads it.
+    for section in [None, Some(serde_json::json!({ "enabled": "sometimes" }))] {
+        let mut stored = serde_json::json!({ "trusted_proxy_cidrs": 42 });
+        if let Some(section) = section {
+            stored["preview_gateway"] = section;
+        }
+        assert_eq!(
+            AppSettings::from_json(stored).preview_gateway.enabled,
+            PreviewGatewaySettings::default().enabled
+        );
+    }
+}
+
+#[test]
+fn preview_gateway_keeps_an_explicit_choice() {
+    for enabled in [true, false] {
+        let stored = serde_json::json!({ "preview_gateway": { "enabled": enabled } });
+        assert_eq!(
+            AppSettings::from_json(stored).preview_gateway.enabled,
+            enabled
+        );
+    }
+}
+
+#[test]
 fn on_demand_tls_round_trips_through_json() {
     let mut s = AppSettings::default();
     s.on_demand_tls.enabled = true;

@@ -4,7 +4,7 @@
 //! Can deployed containers reach this Temps instance?
 //!
 //! Every deployment is given `TEMPS_API_URL`, and its telemetry and error
-//! reports go to the same address. When containers cannot reach it, apps
+//! reports go to the same address unless a public ingress URL is set. When containers cannot reach it, apps
 //! keep serving traffic and everything they send to Temps is lost in
 //! silence. This module checks it two ways and raises one instance-wide
 //! alarm (`control_plane_unreachable`):

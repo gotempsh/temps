@@ -504,6 +504,7 @@ fn blocker(
     crate::services::CrossNodeServiceBlocker {
         service_id: 7,
         service_name: "orders-db".to_string(),
+        node_id: Some(4),
         fqdn: Some("orders-db.temps.local".to_string()),
         detail: reason.detail("orders-db"),
         remedy: reason.remedy().to_string(),
@@ -515,7 +516,7 @@ fn blocker(
 /// so a remote deployment proceeds exactly as before.
 #[test]
 fn no_blockers_never_fails_a_remote_replica() {
-    assert!(cross_node_unreachable_error("worker-1", &[]).is_none());
+    assert!(cross_node_unreachable_error("worker-1", Some(1), &[]).is_none());
     assert!(DeploymentJobConfig::default()
         .cross_node_service_blockers
         .is_empty());
@@ -528,6 +529,7 @@ fn no_blockers_never_fails_a_remote_replica() {
 fn blocked_remote_replica_fails_with_an_actionable_message() {
     let error = cross_node_unreachable_error(
         "worker-1",
+        Some(1),
         &[blocker(
             temps_providers::CrossNodeBlockReason::ClusterDnsDisabled,
         )],
@@ -553,6 +555,7 @@ fn blocked_remote_replica_fails_with_an_actionable_message() {
 fn every_blocked_service_is_named_in_the_failure() {
     let error = cross_node_unreachable_error(
         "worker-2",
+        Some(2),
         &[
             blocker(temps_providers::CrossNodeBlockReason::ClusterDnsDisabled),
             crate::services::CrossNodeServiceBlocker {
@@ -568,6 +571,68 @@ fn every_blocked_service_is_named_in_the_failure() {
     assert!(message.contains("2 linked service(s)"), "{message}");
     assert!(message.contains("orders-db"), "{message}");
     assert!(message.contains("cache"), "{message}");
+}
+
+/// A blocked service only cuts off replicas on *other* nodes: on its own
+/// node the replica reaches it by container name.
+#[test]
+fn blockers_only_apply_to_replicas_on_other_nodes() {
+    let on_node_4 = blocker(temps_providers::CrossNodeBlockReason::DnsRecordMissing);
+    assert!(
+        cross_node_unreachable_error("worker-4", Some(4), std::slice::from_ref(&on_node_4))
+            .is_none()
+    );
+
+    let error = cross_node_unreachable_error("worker-5", Some(5), std::slice::from_ref(&on_node_4))
+        .expect("a replica on another node is still cut off");
+    assert!(error.to_string().contains("worker-5"), "{error}");
+
+    // A service on the control plane (`node_id: None`) is remote to every
+    // worker, as is a blocker from a job config written before `node_id`.
+    let on_control_plane = crate::services::CrossNodeServiceBlocker {
+        node_id: None,
+        ..on_node_4.clone()
+    };
+    assert!(cross_node_unreachable_error("worker-4", Some(4), &[on_control_plane]).is_some());
+
+    // Only the services that are actually remote are reported.
+    let cache_on_node_5 = crate::services::CrossNodeServiceBlocker {
+        service_id: 9,
+        service_name: "cache".to_string(),
+        node_id: Some(5),
+        detail: temps_providers::CrossNodeBlockReason::DnsRecordMissing.detail("cache"),
+        setup_path: temps_providers::CrossNodeBlockReason::DnsRecordMissing.setup_path(9),
+        ..on_node_4.clone()
+    };
+    let error = cross_node_unreachable_error("worker-4", Some(4), &[on_node_4, cache_on_node_5])
+        .expect("the cache on node 5 is remote");
+    let message = error.to_string();
+    assert!(message.contains("1 linked service(s)"), "{message}");
+    assert!(message.contains("'cache' (id 9)"), "{message}");
+    assert!(!message.contains("(id 7)"), "{message}");
+}
+
+/// A replica on the control plane is cut off from a blocked service that
+/// runs on a worker (its container name resolves only on that worker), but
+/// still reaches one on the control plane by container name.
+#[test]
+fn a_control_plane_replica_is_blocked_only_by_services_on_workers() {
+    let on_worker = blocker(temps_providers::CrossNodeBlockReason::DnsRecordMissing);
+    let error =
+        cross_node_unreachable_error("control-plane", None, std::slice::from_ref(&on_worker))
+            .expect("a service on a worker is out of the control plane's reach");
+    let message = error.to_string();
+    assert!(message.contains("control-plane"), "{message}");
+    assert!(message.contains("'orders-db' (id 7)"), "{message}");
+
+    // A service on the control plane, or a blocker from a job config
+    // written before `node_id`, never blocks a control-plane replica.
+    let on_control_plane = crate::services::CrossNodeServiceBlocker {
+        node_id: None,
+        ..on_worker
+    };
+    assert!(cross_node_unreachable_error("control-plane", None, &[on_control_plane]).is_none());
+    assert!(cross_node_unreachable_error("control-plane", None, &[]).is_none());
 }
 
 #[test]
@@ -2509,6 +2574,7 @@ async fn test_node_scheduling_round_robin_across_nodes() {
             overlay_ready_cidr: None,
             overlay_remediation: None,
             overlay_network_name: None,
+            reported_labels: None,
             overlay_vxlan_vni: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
@@ -2601,6 +2667,7 @@ async fn test_node_scheduling_with_target_nodes_filter() {
             overlay_ready_cidr: None,
             overlay_remediation: None,
             overlay_network_name: None,
+            reported_labels: None,
             overlay_vxlan_vni: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
@@ -2694,6 +2761,7 @@ async fn test_node_scheduling_target_nodes_no_match_fails_closed() {
         overlay_ready_cidr: None,
         overlay_remediation: None,
         overlay_network_name: None,
+        reported_labels: None,
         overlay_vxlan_vni: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
@@ -2896,6 +2964,7 @@ async fn test_get_node_token_success() {
         overlay_ready_cidr: None,
         overlay_remediation: None,
         overlay_network_name: None,
+        reported_labels: None,
         overlay_vxlan_vni: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
@@ -2987,6 +3056,7 @@ async fn test_get_node_token_no_encrypted_token() {
         overlay_ready_cidr: None,
         overlay_remediation: None,
         overlay_network_name: None,
+        reported_labels: None,
         overlay_vxlan_vni: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
@@ -3416,6 +3486,184 @@ async fn ensure_image_on_remote_uses_save_and_stream_for_local_build() {
         save_image_called.load(Ordering::SeqCst),
         "expected the local image builder's save_image to be called for a local build"
     );
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Save {
+    Succeeds,
+    Fails,
+    Hangs,
+}
+
+/// Writes an archive, reports where, and then ends as told.
+struct SavingImageBuilder {
+    save: Save,
+    saved_to: tokio::sync::mpsc::Sender<PathBuf>,
+}
+
+#[async_trait]
+impl temps_deployer::ImageBuilder for SavingImageBuilder {
+    async fn build_image(
+        &self,
+        _request: temps_deployer::BuildRequest,
+    ) -> Result<temps_deployer::BuildResult, temps_deployer::BuilderError> {
+        unimplemented!("not used")
+    }
+
+    async fn build_image_with_callback(
+        &self,
+        _request: temps_deployer::BuildRequestWithCallback,
+    ) -> Result<temps_deployer::BuildResult, temps_deployer::BuilderError> {
+        unimplemented!("not used")
+    }
+
+    async fn import_image(
+        &self,
+        _image_path: PathBuf,
+        _tag: &str,
+    ) -> Result<String, temps_deployer::BuilderError> {
+        unimplemented!("not used")
+    }
+
+    async fn save_image(
+        &self,
+        image_name: &str,
+        output_path: &std::path::Path,
+    ) -> Result<(), temps_deployer::BuilderError> {
+        write_saved_image_archive(output_path, image_name, "blobs/sha256/local")
+            .map_err(temps_deployer::BuilderError::IoError)?;
+        self.saved_to.send(output_path.to_path_buf()).await.unwrap();
+        match self.save {
+            Save::Succeeds => Ok(()),
+            Save::Fails => Err(temps_deployer::BuilderError::Other(
+                "daemon went away".to_string(),
+            )),
+            Save::Hangs => std::future::pending().await,
+        }
+    }
+
+    async fn extract_from_image(
+        &self,
+        _image_name: &str,
+        _source_path: &str,
+        _destination_path: &std::path::Path,
+    ) -> Result<(), temps_deployer::BuilderError> {
+        unimplemented!("not used")
+    }
+
+    async fn list_images(&self) -> Result<Vec<String>, temps_deployer::BuilderError> {
+        unimplemented!("not used")
+    }
+
+    async fn remove_image(&self, _image_name: &str) -> Result<(), temps_deployer::BuilderError> {
+        unimplemented!("not used")
+    }
+
+    async fn inspect_image(
+        &self,
+        image_name: &str,
+    ) -> Result<temps_deployer::ImageInfo, temps_deployer::BuilderError> {
+        Err(temps_deployer::BuilderError::ImageNotFound(
+            image_name.to_string(),
+        ))
+    }
+
+    fn get_native_platform(&self) -> String {
+        "linux/amd64".to_string()
+    }
+}
+
+/// The archive of an image can be several gigabytes: it is written to disk
+/// under the data directory, and goes however the transfer ends.
+#[tokio::test]
+async fn the_archive_of_a_transferred_image_never_outlives_the_transfer() {
+    for save in [Save::Succeeds, Save::Fails, Save::Hangs] {
+        let agent_url = spawn_sequenced_agent(1, |_| {
+            (
+                "200 OK",
+                r#"{"success":true,"data":"sha256:imported"}"#.to_string(),
+            )
+        })
+        .await;
+        let remote = Arc::new(
+            temps_deployer::remote::RemoteNodeDeployer::new(
+                agent_url,
+                "token".to_string(),
+                "worker-1".to_string(),
+            )
+            .unwrap()
+            .with_platform(Some("linux/amd64".to_string())),
+        );
+        let data = tempfile::tempdir().unwrap();
+        let (saved_to, mut saved) = tokio::sync::mpsc::channel(1);
+        let mut job = job_with_target(Arc::new(TrackingMockContainerDeployer::new()))
+            .with_config_service(config_service_in(data.path()));
+        job.image_builder = Some(Arc::new(SavingImageBuilder { save, saved_to }));
+        let context = crate::test_utils::create_test_context("wf-transfer".to_string(), 1, 1, 1);
+
+        let transfer = tokio::spawn(async move {
+            job.transfer_image_via_import("myapp:latest", None, &remote, "worker-1", &context)
+                .await
+        });
+        let archive = saved.recv().await.expect("the image was saved");
+
+        let scratch = data
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join(crate::scratch::SCRATCH_DIR_NAME);
+        assert!(archive.starts_with(&scratch), "{}", archive.display());
+        if save == Save::Hangs {
+            transfer.abort();
+        }
+        match (save, transfer.await) {
+            (Save::Succeeds, Ok(Ok(()))) | (Save::Fails, Ok(Err(_))) => {}
+            (Save::Hangs, Err(error)) if error.is_cancelled() => {}
+            (_, other) => panic!("{save:?}: {other:?}"),
+        }
+        let left = || std::fs::read_dir(&scratch).unwrap().count();
+        for _ in 0..200 {
+            if left() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(left(), 0, "{save:?}");
+    }
+}
+
+fn config_service_in(data_dir: &std::path::Path) -> Arc<temps_config::ConfigService> {
+    let server_config = Arc::new(temps_config::ServerConfig {
+        address: "127.0.0.1:3000".to_string(),
+        database_url: "postgres://test".to_string(),
+        tls_address: None,
+        console_address: "127.0.0.1:0".to_string(),
+        console_admin_address: None,
+        console_ingress_address: None,
+        admin_allowed_ips: Vec::new(),
+        admin_allowed_hosts: Vec::new(),
+        admin_trust_forwarded_for: false,
+        docker_extra_networks: Vec::new(),
+        data_dir: data_dir.to_path_buf(),
+        auth_secret: "test-secret".to_string(),
+        encryption_key: "test-key".to_string(),
+        api_base_url: "/api".to_string(),
+        postgres_max_connections: None,
+        postgres_min_connections: None,
+        postgres_connect_timeout_secs: None,
+        postgres_acquire_timeout_secs: None,
+        postgres_idle_timeout_secs: None,
+        postgres_max_lifetime_secs: None,
+        clickhouse_url: None,
+        clickhouse_database: None,
+        clickhouse_user: None,
+        clickhouse_password: None,
+    });
+    let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection();
+    Arc::new(temps_config::ConfigService::new(
+        server_config,
+        Arc::new(db),
+    ))
 }
 
 const UPLOADED_IMAGE: &str = "temps.internal/project-1/environment-2/upload-0f3c9a:immutable";

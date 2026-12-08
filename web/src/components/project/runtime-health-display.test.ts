@@ -18,6 +18,7 @@ function monitor(
   return {
     id,
     is_managed: managed,
+    accepted_statuses: [],
     environment_id: environment,
     project_id: 1,
     name: 'Monitor',

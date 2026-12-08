@@ -2,7 +2,7 @@
 
 > Auto-generated documentation for the Temps CLI.
 >
-> Generated on: 2026-11-30
+> Generated on: 2026-12-08
 
 ## Installation
 
@@ -381,6 +381,7 @@ Create a new service (git-based or manual deployment); add it to a project with 
 | `--no-is-public-repo` | Set is_public_repo to false | - | No |
 | `--is-web-app` | The app serves HTTP (false for a worker with no port) | - | No |
 | `--no-is-web-app` | Set is_web_app to false | - | No |
+| `--managed-services <json>` | Managed services to create with the project and link to it; on a failure what was created is removed, and an error names anything that could not be, e.g. [{"name":"shop-db","service_type":"postgres","env_aliases":{"DATABASE_URL":"POSTGRES_URL"}}] (JSON) | - | No |
 | `--performance-metrics-enabled` | Collect web performance metrics | - | No |
 | `--no-performance-metrics-enabled` | Set performance_metrics_enabled to false | - | No |
 | `--storage-service-env-aliases <json>` | Variable aliases per linked storage service, keyed by service id: app name to injected name, e.g. {"12":{"DATABASE_URL":"POSTGRES_URL"}} (JSON) | - | No |
@@ -616,7 +617,7 @@ Delete a service
 
 ## `drop <path>`
 
-Detect and deploy a local source directory or ZIP without Git
+Detect and deploy a local source directory or ZIP without Git (a directory honours .gitignore and .tempsignore; a ZIP is uploaded as it is)
 
 **Options:**
 
@@ -2545,6 +2546,7 @@ Manage external services (databases, caches, storage)
 - `remove` (`rm`) - Remove a service
 - `start` - Start a stopped service
 - `stop` - Stop a running service
+- `retry` - Retry creating a cluster service whose creation failed
 - `types` - List available service types
 - `projects` - List projects linked to a service
 - `update` - Update a service
@@ -2644,6 +2646,17 @@ Stop a running service
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--id <id>` | Service ID | - | Yes |
+
+### `services retry`
+
+Retry creating a cluster service whose creation failed
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--id <id>` | Service ID | - | Yes |
+| `--member <role[@node]>` | Members to create instead of the original ones: monitor, primary or replica, optionally on a node id (repeatable) | `` | No |
 
 ### `services types`
 
@@ -3376,6 +3389,7 @@ View platform and server information
 - `geo` - Look up the location of an IP address in the server's geolocation database
 - `file` - Print a file from the server's static directory (or save it with -o)
 - `info` - Get platform information
+- `version` - Show the version of the Temps server you are signed in to
 - `features` - Show which capabilities the server process actually provides
 - `access` - Get access and networking information
 - `reach` - Check whether deployed apps can reach Temps at the address they are given (TEMPS_API_URL). The connection is tried from one container on the control-plane host; apps on worker nodes are not tried
@@ -3442,6 +3456,16 @@ Print a file from the server's static directory (or save it with -o)
 ### `platform info`
 
 Get platform information
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `platform version`
+
+Show the version of the Temps server you are signed in to
 
 **Options:**
 
@@ -3835,6 +3859,7 @@ Create a new monitor for a project
 | `-i, --interval <seconds>` | Check interval in seconds (60, 300, 600, 900, 1800) | - | No |
 | `--check-path <path>` | HTTP health-check path (must start with "/", e.g. /api/healthz). Defaults to "/" for HTTP monitors. | - | No |
 | `--environment-id <id>` | Environment ID (default: 0 for production) | - | No |
+| `--accepted-statuses <codes>` | HTTP codes counted as healthy, e.g. 200 or 2xx,3xx or 200-299,401 (default: any response below 500) | - | No |
 | `-y, --yes` | Skip confirmation prompts (for automation) | - | No |
 
 ### `monitors add-target`
@@ -5127,7 +5152,7 @@ Inspect or replace a plugin's host API permissions and AI limits
 **Subcommands:**
 
 - `get` - Show what a plugin asks for, what it is allowed, and what it can reach
-- `set` - Replace all host grants; --clear revokes all permissions immediately
+- `set` - Replace a plugin's grants; --api and --limit alone keep the rest, and --clear revokes everything immediately
 
 #### `plugin grants get <name>`
 
@@ -5135,18 +5160,20 @@ Show what a plugin asks for, what it is allowed, and what it can reach
 
 #### `plugin grants set <name>`
 
-Replace all host grants; --clear revokes all permissions immediately
+Replace a plugin's grants; --api and --limit alone keep the rest, and --clear revokes everything immediately
 
 **Options:**
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
 | `--grant <permissions...>` | Complete list of permissions to grant | - | No |
+| `--api <permissions...>` | Complete list of platform permissions to read with, each for every service or for some: vulnerability_scans:read=7,9. Omitted: as they are | - | No |
+| `--limit <permissions...>` | Complete list of host permissions limited to some services: deployments_read=7,9. Omitted: as they are | - | No |
 | `--ai-daily-calls <count>` | Daily AI call limit (0–10000) | - | No |
 | `--ai-max-tokens <count>` | Maximum AI output tokens per call (1–4096) | - | No |
 | `--write <areas...>` | With api_write: what may change (projects, environments, deployments). Omitted: nothing | - | No |
 | `--write-project <ids...>` | With api_write: the only services that may change. Omitted: every service | - | No |
-| `--clear` | Revoke all host permissions | - | No |
+| `--clear` | Revoke everything the plugin was granted | - | No |
 
 ### `plugin services`
 

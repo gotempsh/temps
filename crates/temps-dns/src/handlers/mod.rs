@@ -1595,6 +1595,7 @@ async fn queue_route_reload(state: &DnsAppState) -> Result<(), temps_core::Queue
         .send(Job::ForceRouteReload(ForceRouteReloadJob {
             environment_id: None,
             deployment_id: None,
+            request_id: None,
         }))
         .await
 }

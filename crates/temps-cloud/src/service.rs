@@ -347,6 +347,7 @@ impl CloudService {
     pub async fn apply_console_oidc_bootstrap_file(
         &self,
         path: &std::path::Path,
+        route_table: &dyn temps_core::route_table::RouteTableRefresher,
     ) -> Result<
         crate::console_oidc_bootstrap::ConsoleOidcBootstrapOutcome,
         crate::console_oidc_bootstrap::ConsoleOidcBootstrapError,
@@ -358,11 +359,20 @@ impl CloudService {
             .await?;
         if let crate::console_oidc_bootstrap::ConsoleOidcBootstrapOutcome::Applied {
             telemetry,
+            external_url,
             ..
         } = &mut outcome
         {
             if *telemetry == crate::console_oidc_bootstrap::TelemetryConsent::Requested {
                 *telemetry = self.apply_bootstrap_telemetry_consent().await;
+            }
+            if let crate::SuppliedExternalUrl::Requested { url } = external_url {
+                *external_url = crate::bootstrap_external_url::apply_supplied_external_url(
+                    &self.config,
+                    route_table,
+                    url,
+                )
+                .await;
             }
         }
         Ok(outcome)
@@ -1670,14 +1680,21 @@ impl CloudService {
             .filter(temps_entities::backups::Column::S3SourceId.eq(source.id))
             .count(self.db.as_ref())
             .await?;
-        if schedule_count > 0 || backup_count > 0 {
+        // Per-database dumps keep only their key: without the source they
+        // could no longer be downloaded, restored or deleted from storage.
+        let database_backup_count = temps_entities::database_backups::Entity::find()
+            .filter(temps_entities::database_backups::Column::S3SourceId.eq(source.id))
+            .count(self.db.as_ref())
+            .await?;
+        if schedule_count > 0 || backup_count > 0 || database_backup_count > 0 {
             tracing::warn!(
                 s3_source_id = source.id,
                 schedule_count,
                 backup_count,
-                "Cloud-managed S3 source is still referenced by backup schedules or records; \
-                 leaving it in place on disconnect instead of cascading away backup history. \
-                 Remove the schedules, then delete the source manually."
+                database_backup_count,
+                "Cloud-managed S3 source is still referenced by backup schedules, backup \
+                 records or per-database dumps; leaving it in place on disconnect instead of \
+                 cascading away backup history. Remove them, then delete the source manually."
             );
             return Ok(false);
         }
@@ -2208,6 +2225,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disconnect_keeps_a_managed_source_that_holds_per_database_dumps() {
+        let count_row = |count: i64| {
+            let mut row = std::collections::BTreeMap::new();
+            row.insert("num_items".to_string(), sea_orm::Value::BigInt(Some(count)));
+            row
+        };
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![managed_row(4, "temps-cloud-tenant-abc")]])
+                // No schedules, no whole-server backups, two per-database dumps.
+                .append_query_results(vec![vec![count_row(0)]])
+                .append_query_results(vec![vec![count_row(0)]])
+                .append_query_results(vec![vec![count_row(2)]])
+                .into_connection(),
+        );
+        let service = test_cloud_service(db.clone());
+
+        let removed = service
+            .remove_managed_backup_source()
+            .await
+            .expect("the lookups succeed");
+
+        assert!(!removed, "the source still holds per-database dumps");
+        drop(service);
+        let db = Arc::try_unwrap(db).expect("service must release the mock database");
+        assert!(
+            !db.into_transaction_log()
+                .iter()
+                .flat_map(|transaction| transaction.statements())
+                .any(|statement| statement.sql.starts_with("DELETE")),
+            "the source must not be deleted"
+        );
+    }
+
+    #[tokio::test]
     async fn upsert_rotates_in_place_when_the_bucket_is_unchanged() {
         let existing = managed_row(1, "temps-cloud-tenant-abc");
         let updated = managed_row(1, "temps-cloud-tenant-abc");
@@ -2635,6 +2687,40 @@ mod tests {
         )));
     }
 
+    /// A route table that serves no application.
+    struct NoApplications;
+
+    #[async_trait::async_trait]
+    impl temps_core::route_table::RouteTableRefresher for NoApplications {
+        async fn refresh_routes(&self) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(0)
+        }
+
+        async fn application_serving_host(
+            &self,
+            _host: &str,
+        ) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(None)
+        }
+    }
+
+    /// A route table that serves one application, at this host.
+    struct ServesApplication(&'static str);
+
+    #[async_trait::async_trait]
+    impl temps_core::route_table::RouteTableRefresher for ServesApplication {
+        async fn refresh_routes(&self) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(1)
+        }
+
+        async fn application_serving_host(
+            &self,
+            host: &str,
+        ) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
+            Ok((host == self.0).then(|| "a deployed application".to_string()))
+        }
+    }
+
     const BOOTSTRAP_FILE: &str = r#"{"issuer":"https://cloud.example.com","client_id":"bootstrap-client","client_secret":"shh"}"#;
 
     /// ADR-045 Amendment 1: on a hosted plane the file is the consent. With
@@ -2656,7 +2742,7 @@ mod tests {
         std::fs::write(&path, BOOTSTRAP_FILE).expect("fixture");
 
         let outcome = service
-            .apply_console_oidc_bootstrap_file(&path)
+            .apply_console_oidc_bootstrap_file(&path, &NoApplications)
             .await
             .expect("the bootstrap must succeed on an unlinked, switched-off instance");
 
@@ -2703,7 +2789,7 @@ mod tests {
         .expect("fixture");
 
         let outcome = service
-            .apply_console_oidc_bootstrap_file(&path)
+            .apply_console_oidc_bootstrap_file(&path, &NoApplications)
             .await
             .expect("the bootstrap must succeed");
 
@@ -2736,7 +2822,7 @@ mod tests {
         std::fs::write(&path, BOOTSTRAP_FILE).expect("fixture");
 
         let outcome = service
-            .apply_console_oidc_bootstrap_file(&path)
+            .apply_console_oidc_bootstrap_file(&path, &NoApplications)
             .await
             .expect("the bootstrap must succeed");
 
@@ -2748,6 +2834,154 @@ mod tests {
             }
         ));
         assert!(!service.feature_switches().telemetry);
+    }
+
+    /// The address in the file becomes `external_url`, after console access.
+    #[tokio::test]
+    async fn bootstrap_file_naming_an_address_sets_the_external_url() {
+        let row = bootstrap_settings_row();
+        let none = Vec::<temps_entities::project_custom_domains::Model>::new;
+        // Console access is already on, so only the address is written: the
+        // row, the hostname-claim lock and its four checks, the row written,
+        // and the cache reload.
+        let settings_db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![row.clone()]])
+                .append_query_results([none(), none(), none(), none()])
+                .append_query_results([vec![row.clone()], vec![row]])
+                .append_exec_results(vec![
+                    sea_orm::MockExecResult {
+                        last_insert_id: 1,
+                        rows_affected: 1,
+                    };
+                    2
+                ])
+                .into_connection(),
+        );
+        let service = test_cloud_service(settings_db.clone());
+        attach_oidc(&service, oidc_db_accepting_a_first_upsert());
+        service.console_access_tx.send_replace(true);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(crate::CONSOLE_OIDC_BOOTSTRAP_FILENAME);
+        std::fs::write(
+            &path,
+            r#"{"issuer":"https://cloud.example.com","client_id":"bootstrap-client","client_secret":"shh","external_url":"https://plane.console.example.com"}"#,
+        )
+        .expect("fixture");
+
+        let outcome = service
+            .apply_console_oidc_bootstrap_file(&path, &NoApplications)
+            .await
+            .expect("the bootstrap must succeed");
+
+        let crate::console_oidc_bootstrap::ConsoleOidcBootstrapOutcome::Applied {
+            external_url,
+            ..
+        } = outcome
+        else {
+            panic!("expected Applied");
+        };
+        assert_eq!(
+            external_url,
+            crate::SuppliedExternalUrl::Applied {
+                previous: None,
+                url: "https://plane.console.example.com".to_string()
+            }
+        );
+        assert!(!path.exists(), "the file is consumed");
+    }
+
+    /// The route table is asked about the address's host, and one it serves
+    /// an application under is not taken. The sign-in half still applies.
+    #[tokio::test]
+    async fn bootstrap_file_naming_an_applications_address_leaves_it_alone() {
+        // Only the row is read: nothing is written.
+        let settings_db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![bootstrap_settings_row()]])
+                .into_connection(),
+        );
+        let service = test_cloud_service(settings_db);
+        attach_oidc(&service, oidc_db_accepting_a_first_upsert());
+        service.console_access_tx.send_replace(true);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(crate::CONSOLE_OIDC_BOOTSTRAP_FILENAME);
+        std::fs::write(
+            &path,
+            r#"{"issuer":"https://cloud.example.com","client_id":"bootstrap-client","client_secret":"shh","external_url":"https://plane.console.example.com"}"#,
+        )
+        .expect("fixture");
+
+        let outcome = service
+            .apply_console_oidc_bootstrap_file(
+                &path,
+                &ServesApplication("plane.console.example.com"),
+            )
+            .await
+            .expect("the bootstrap must succeed");
+
+        let crate::console_oidc_bootstrap::ConsoleOidcBootstrapOutcome::Applied {
+            external_url,
+            ..
+        } = outcome
+        else {
+            panic!("expected Applied");
+        };
+        assert_eq!(
+            external_url,
+            crate::SuppliedExternalUrl::HostnameInUse {
+                hostname: "plane.console.example.com".to_string(),
+                claimed_by: "a deployed application".to_string(),
+            }
+        );
+        assert!(!path.exists(), "the file is consumed");
+    }
+
+    /// An address that cannot be used, or saved, never costs the sign-in.
+    #[tokio::test]
+    async fn bootstrap_file_with_an_unusable_address_still_provisions_sign_in() {
+        for (url, saved) in [
+            ("http://plane.console.example.com", false),
+            ("https://plane.console.example.com", true),
+        ] {
+            // No settings query is queued: reaching the row fails.
+            let service = test_cloud_service(settings_db_accepting_consent_writes(0));
+            attach_oidc(&service, oidc_db_accepting_a_first_upsert());
+            service.console_access_tx.send_replace(true);
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join(crate::CONSOLE_OIDC_BOOTSTRAP_FILENAME);
+            std::fs::write(
+                &path,
+                format!(
+                    r#"{{"issuer":"https://cloud.example.com","client_id":"bootstrap-client","client_secret":"shh","external_url":"{url}"}}"#
+                ),
+            )
+            .expect("fixture");
+
+            let outcome = service
+                .apply_console_oidc_bootstrap_file(&path, &NoApplications)
+                .await
+                .expect("the bootstrap must succeed");
+
+            let crate::console_oidc_bootstrap::ConsoleOidcBootstrapOutcome::Applied {
+                external_url,
+                ..
+            } = outcome
+            else {
+                panic!("expected Applied");
+            };
+            assert_eq!(
+                matches!(external_url, crate::SuppliedExternalUrl::Failed { .. }),
+                saved,
+                "{external_url:?}"
+            );
+            assert_eq!(
+                matches!(external_url, crate::SuppliedExternalUrl::Refused { .. }),
+                !saved,
+                "{external_url:?}"
+            );
+            assert!(!path.exists(), "the file is consumed");
+        }
     }
 
     #[tokio::test]
@@ -2762,7 +2996,7 @@ mod tests {
         std::fs::write(&path, BOOTSTRAP_FILE).expect("fixture");
 
         let outcome = service
-            .apply_console_oidc_bootstrap_file(&path)
+            .apply_console_oidc_bootstrap_file(&path, &NoApplications)
             .await
             .expect("bootstrap on an already-enabled instance must succeed");
 
@@ -2797,7 +3031,7 @@ mod tests {
         let path = dir.path().join(crate::CONSOLE_OIDC_BOOTSTRAP_FILENAME);
 
         let outcome = service
-            .apply_console_oidc_bootstrap_file(&path)
+            .apply_console_oidc_bootstrap_file(&path, &NoApplications)
             .await
             .expect("a missing file is not an error");
 
@@ -2836,7 +3070,7 @@ mod tests {
         std::fs::write(&path, BOOTSTRAP_FILE).expect("fixture");
 
         let error = service
-            .apply_console_oidc_bootstrap_file(&path)
+            .apply_console_oidc_bootstrap_file(&path, &NoApplications)
             .await
             .expect_err("a failing upsert must fail the bootstrap");
 
@@ -2872,7 +3106,7 @@ mod tests {
         std::fs::write(&path, BOOTSTRAP_FILE).expect("fixture");
 
         let error = service
-            .apply_console_oidc_bootstrap_file(&path)
+            .apply_console_oidc_bootstrap_file(&path, &NoApplications)
             .await
             .expect_err("a failing consent write must fail the bootstrap");
 
@@ -2918,7 +3152,7 @@ mod tests {
         std::fs::write(&path, BOOTSTRAP_FILE).expect("fixture");
 
         let error = service
-            .apply_console_oidc_bootstrap_file(&path)
+            .apply_console_oidc_bootstrap_file(&path, &NoApplications)
             .await
             .expect_err("a failing consent write must fail the bootstrap");
 
@@ -3105,7 +3339,7 @@ mod tests {
         let path = write_bootstrap_file(&dir);
 
         let outcome = service
-            .apply_console_oidc_bootstrap_file(&path)
+            .apply_console_oidc_bootstrap_file(&path, &NoApplications)
             .await
             .expect("bootstrap against a real database");
 
@@ -3154,7 +3388,7 @@ mod tests {
         let service = real_service(db.clone());
         let dir = tempfile::tempdir().expect("tempdir");
         service
-            .apply_console_oidc_bootstrap_file(&write_bootstrap_file(&dir))
+            .apply_console_oidc_bootstrap_file(&write_bootstrap_file(&dir), &NoApplications)
             .await
             .expect("bootstrap");
 
@@ -3209,7 +3443,7 @@ mod tests {
         let path = write_bootstrap_file(&dir);
 
         let error = service
-            .apply_console_oidc_bootstrap_file(&path)
+            .apply_console_oidc_bootstrap_file(&path, &NoApplications)
             .await
             .expect_err("a shadowing provider must fail the bootstrap");
 
@@ -3237,7 +3471,7 @@ mod tests {
         let service = real_service(db.clone());
         let dir = tempfile::tempdir().expect("tempdir");
         service
-            .apply_console_oidc_bootstrap_file(&write_bootstrap_file(&dir))
+            .apply_console_oidc_bootstrap_file(&write_bootstrap_file(&dir), &NoApplications)
             .await
             .expect("bootstrap");
         assert_eq!(managed_provider_count(&db).await, 1);
@@ -3288,7 +3522,7 @@ mod tests {
             let path = write_bootstrap_file(&dir);
 
             let (bootstrap, disable) = tokio::join!(
-                service.apply_console_oidc_bootstrap_file(&path),
+                service.apply_console_oidc_bootstrap_file(&path, &NoApplications),
                 service.patch_feature_switches(
                     None,
                     None,

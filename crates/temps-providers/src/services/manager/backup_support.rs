@@ -11,6 +11,22 @@ use std::collections::BTreeSet;
 use temps_entities::external_services;
 use tracing::debug;
 
+/// Why continuous archiving cannot be set up for `service`, when it cannot:
+/// an HA cluster's members archive nothing. Its backups are WAL-G base
+/// backups that carry their own WAL, restorable to the end of a backup, not
+/// to a point in between; turning archiving on would need every member's
+/// `archive_command`, its credentials on each node and a rolling restart,
+/// which Temps does not manage for clusters.
+pub fn cluster_archive_unsupported(service: &external_services::Model) -> Option<String> {
+    (service.topology == "cluster").then(|| {
+        "it is an HA cluster, whose members do not archive WAL continuously, so it has no \
+         archive source to re-point and no point-in-time recovery. Its backups carry the WAL \
+         they need and restore to the end of a backup; schedule them as often as the recovery \
+         point you need (a backup schedule never turns archiving on)"
+            .to_string()
+    })
+}
+
 impl ExternalServiceManager {
     /// Stop every restore helper container that may still be writing into
     /// the service `service_name` (see [`crate::externalsvc::restore_helper`]).
@@ -299,6 +315,14 @@ impl ExternalServiceManager {
             });
         }
 
+        if let Some(reason) = cluster_archive_unsupported(&service) {
+            return Err(ExternalServiceError::ContinuousArchiveUnsupported {
+                service_id,
+                name: service.name.clone(),
+                reason,
+            });
+        }
+
         let s3_source = temps_entities::s3_sources::Entity::find_by_id(new_s3_source_id)
             .one(self.db.as_ref())
             .await
@@ -365,12 +389,18 @@ impl ExternalServiceManager {
                     reason: e.to_string(),
                 })?;
 
+            // Archiving runs in the database's container, which reaches a
+            // managed object store on another host by its overlay name.
+            let container_reach = self
+                .container_s3_endpoint(&s3_source, service.node_id)
+                .await?;
+            let container_endpoint = container_reach.endpoint(s3_source.endpoint.as_deref());
             let s3_credentials = crate::S3Credentials {
                 access_key_id: access_key,
                 secret_key,
                 session_token,
                 region: s3_source.region.clone(),
-                endpoint: s3_source.endpoint.clone(),
+                endpoint: container_endpoint.clone(),
                 bucket_name: s3_source.bucket_name.clone(),
                 bucket_path: s3_source.bucket_path.clone(),
                 force_path_style: s3_source.effective_path_style(true).force_path_style,
@@ -433,9 +463,13 @@ impl ExternalServiceManager {
                 if let Some(warning) = scoped.warning(&s3_source.name, node_id) {
                     tracing::warn!(service_id, node_id, "{warning}");
                 }
+                let mut destination = scoped.destination;
+                if container_reach.is_overlay() {
+                    destination.endpoint = container_endpoint.clone();
+                }
                 self.walg_archive_worker_postgres(
                     service_id,
-                    scoped.destination,
+                    destination,
                     s3_credentials.bucket_path.clone(),
                 )
                 .await?;
@@ -643,6 +677,8 @@ mod tests {
             healthcheck_start_period_secs: None,
             healthcheck_timeout_secs: None,
             healthcheck_retries: None,
+            claim_token: None,
+            claim_heartbeat_at: None,
         }
     }
 
@@ -693,6 +729,46 @@ mod tests {
             ),
             "expected InvalidServiceType(100), got {err:?}"
         );
+    }
+
+    /// Reported: re-pointing an HA cluster's archive source answered 500.
+    /// It is refused with a typed error saying why, before anything is read
+    /// or changed (the mock holds only the service row).
+    #[tokio::test]
+    async fn repoint_refuses_an_ha_cluster_with_a_typed_error() {
+        let mut service = repoint_test_service(100, "postgres");
+        service.topology = "cluster".to_string();
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![service]])
+                .into_connection(),
+        );
+        let manager = mock_service_manager_with_db(db);
+
+        let err = manager
+            .repoint_continuous_archive_source(100, 5)
+            .await
+            .expect_err("a cluster has no archive to re-point");
+
+        let ExternalServiceError::ContinuousArchiveUnsupported {
+            service_id, reason, ..
+        } = &err
+        else {
+            panic!("expected ContinuousArchiveUnsupported, got {err:?}");
+        };
+        assert_eq!(*service_id, 100);
+        assert!(reason.contains("HA cluster"), "{reason}");
+        assert!(reason.contains("point-in-time"), "{reason}");
+        assert!(err.to_string().contains("test-postgres-100"), "{err}");
+    }
+
+    #[test]
+    fn only_a_cluster_is_refused_continuous_archiving() {
+        let standalone = repoint_test_service(1, "postgres");
+        assert!(cluster_archive_unsupported(&standalone).is_none());
+        let mut cluster = standalone;
+        cluster.topology = "cluster".to_string();
+        assert!(cluster_archive_unsupported(&cluster).is_some());
     }
 
     #[tokio::test]

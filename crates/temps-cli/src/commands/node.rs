@@ -176,7 +176,7 @@ fn make_client() -> anyhow::Result<reqwest::Client> {
     // internet. Skipping verification here would let a MitM steal the
     // user's session token. The server-side opt-in (AppSettings.insecure_tls)
     // does NOT apply to CLI binaries.
-    reqwest::Client::builder()
+    temps_core::http_client::client_builder()
         .build()
         .map_err(|e| anyhow::anyhow!("Failed to build HTTP client for the control-plane API: {e}"))
 }

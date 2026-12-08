@@ -244,6 +244,11 @@ fn error_response(error: ShieldSyncError) -> (StatusCode, String) {
     };
     if status.is_server_error() {
         error!(%error, "Shield sync request failed");
+    } else if matches!(error, ShieldSyncError::NoPublicTraffic { .. }) {
+        // Expected: an agent asks once at startup, before its routes tell it
+        // the node serves no public traffic (and an older agent keeps
+        // asking), so it is no warning.
+        debug!(%error, "Shield sync request refused");
     } else {
         warn!(%error, "Shield sync request refused");
     }
@@ -692,6 +697,7 @@ mod tests {
                         tier: 0,
                         capacity: None,
                         check_health: false,
+                        direct: None,
                         pinned: None,
                         address: "192.0.2.7:32000".to_string(),
                         container_id: None,

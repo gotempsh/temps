@@ -4,15 +4,70 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+/// The version of the Temps server answering, as `GET /platform/version`
+/// reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PlatformVersion {
+    /// The release this server runs, e.g. `v0.1.0-beta.67`: the tag the
+    /// update check and `temps upgrade` compare. A build between releases
+    /// reports the release it was built after.
+    #[schema(example = "v0.1.0-beta.67")]
+    pub version: String,
+    /// The full build string: the tag, the commit, and when it was built,
+    /// e.g. `v0.1.0-beta.67 (1a2b3c4) built 2026-01-25 12:34:56 UTC`.
+    /// Diagnostic only; compare `version`, not this.
+    #[schema(example = "v0.1.0-beta.67 (1a2b3c4) built 2026-01-25 12:34:56 UTC")]
+    pub build: String,
+}
+
+impl PlatformVersion {
+    /// The version a `TEMPS_VERSION` build string describes. An empty build
+    /// string (a host that registered no build, such as a test or embedded
+    /// context) reports this crate's version for both fields, so the answer
+    /// is never empty.
+    pub fn from_build(build: &str) -> Self {
+        let build = build.trim();
+        if build.is_empty() {
+            let crate_version = format!("v{}", env!("CARGO_PKG_VERSION"));
+            return Self {
+                version: crate_version.clone(),
+                build: crate_version,
+            };
+        }
+        Self {
+            version: temps_core::worker_install::version_tag(build),
+            build: build.to_string(),
+        }
+    }
+}
+
 /// Platform compatibility information
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct PlatformInfo {
+    /// Version of the Temps server answering (e.g., "0.1.0-beta.67"), so a
+    /// client can check "is this server new enough" with any key.
+    pub version: String,
     /// Operating system type (e.g., "linux", "windows", "darwin")
     pub os_type: String,
     /// System architecture (e.g., "x86_64", "aarch64")
     pub architecture: String,
     /// List of supported platforms in "os/arch" format (e.g., ["linux/amd64"])
     pub platforms: Vec<String>,
+}
+
+impl PlatformInfo {
+    /// The compatibility answer for a Docker daemon reporting `os_type` and
+    /// `architecture`, stamped with this server's version.
+    pub fn for_daemon(os_type: String, architecture: String) -> Self {
+        // Construct platform string in the format "os/arch"
+        let platform = format!("{}/{}", os_type.to_lowercase(), architecture.to_lowercase());
+        Self {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            os_type,
+            architecture,
+            platforms: vec![platform],
+        }
+    }
 }
 
 /// Which capabilities this server process actually provides.

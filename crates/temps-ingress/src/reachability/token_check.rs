@@ -155,6 +155,28 @@ impl TokenCheckResult {
             _ => None,
         }
     }
+
+    /// Why a new tunnel must not start on the saved token of the Cloudflare
+    /// DNS provider `provider_name`, when Cloudflare said it lacks the
+    /// tunnel permission; `None` otherwise. Unlike [`Self::refusal`] this
+    /// reads only that permission: a saved DNS token may reach other zones
+    /// on purpose, and an answer that proves nothing (Cloudflare
+    /// unreachable, an unexpected reply) leaves the run to report what
+    /// Cloudflare says when it creates the tunnel.
+    pub fn saved_token_tunnel_refusal(&self, provider_name: &str) -> Option<String> {
+        let missing = self.permissions.iter().any(|p| {
+            p.permission == TokenPermission::TunnelEdit && p.state == PermissionState::Missing
+        });
+        missing.then(|| {
+            format!(
+                "The saved token of the Cloudflare DNS provider '{provider_name}' lacks {}, which \
+                 creating a tunnel needs. Edit the token in Cloudflare to add it, or replace \
+                 the token under DNS providers, then try again; or choose the option that takes \
+                 a new token.",
+                TokenPermission::TunnelEdit.label()
+            )
+        })
+    }
 }
 
 /// One Cloudflare answer, as far as the check reads it.
@@ -786,6 +808,59 @@ mod tests {
             refusal.contains("Account · Cloudflare Tunnel · Edit"),
             "{refusal}"
         );
+    }
+
+    // A DNS-only token saved as a DNS provider: creating a tunnel with it
+    // would fail at Cloudflare, so the run is refused up front, naming the
+    // permission and where to fix the token.
+    #[test]
+    fn a_saved_token_without_the_tunnel_permission_is_refused_for_a_tunnel() {
+        let result = assemble(
+            &answer(200, VERIFY_OK),
+            Some(&answer(200, ZONES_THREE)),
+            Some(&answer(403, NOT_AUTHORIZED)),
+            Some(&answer(400, DNS_INVALID_CONTENT)),
+            Some("example.com"),
+        );
+        let refusal = result
+            .saved_token_tunnel_refusal("orders-dns")
+            .expect("refused");
+        assert!(refusal.contains("'orders-dns'"), "{refusal}");
+        assert!(
+            refusal.contains("Account · Cloudflare Tunnel · Edit"),
+            "{refusal}"
+        );
+        assert!(refusal.contains("DNS providers"), "{refusal}");
+    }
+
+    #[test]
+    fn a_saved_token_is_refused_only_for_a_missing_tunnel_permission() {
+        // It may reach other zones: that is not a reason here.
+        let wide = assemble(
+            &answer(200, VERIFY_OK),
+            Some(&answer(200, ZONES_THREE)),
+            Some(&answer(400, TUNNEL_INVALID_NAME)),
+            Some(&answer(400, DNS_INVALID_CONTENT)),
+            Some("example.com"),
+        );
+        assert!(wide.refusal().is_some());
+        assert_eq!(wide.saved_token_tunnel_refusal("orders-dns"), None);
+        // An answer that proves nothing leaves the run to report Cloudflare's.
+        let unproven = assemble(
+            &answer(200, VERIFY_OK),
+            Some(&answer(200, ZONES_ONE)),
+            Some(&answer(502, SERVER_ERROR)),
+            Some(&answer(400, DNS_INVALID_CONTENT)),
+            Some("example.com"),
+        );
+        assert_eq!(
+            state(&unproven, TokenPermission::TunnelEdit),
+            PermissionState::Unverified
+        );
+        assert_eq!(unproven.saved_token_tunnel_refusal("orders-dns"), None);
+        // So does a check that never got past Cloudflare.
+        let rejected = assemble(&answer(401, VERIFY_INVALID), None, None, None, None);
+        assert_eq!(rejected.saved_token_tunnel_refusal("orders-dns"), None);
     }
 
     #[test]

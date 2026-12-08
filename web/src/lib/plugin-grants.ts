@@ -24,6 +24,25 @@ export type PluginWriteAreaValue = (typeof pluginWriteAreaValues)[number]
 /** How many services a permission to change can be limited to. */
 export const MAX_WRITE_SERVICES = 100
 
+/** How many services one permission to read can be limited to. */
+export const MAX_READ_SERVICES = 1000
+
+/** A permission and the services it reaches; `null` is every service. */
+const pluginPermissionScopeSchema = z.object({
+  permission: z.string().min(1),
+  project_ids: z
+    .array(z.number().int().positive())
+    .max(
+      MAX_READ_SERVICES,
+      `A permission can be limited to at most ${MAX_READ_SERVICES} services.`
+    )
+    .nullable(),
+})
+
+export type PluginPermissionScopeValue = z.infer<
+  typeof pluginPermissionScopeSchema
+>
+
 const AI_CALLS_MESSAGE = 'Choose 0 to 10,000 AI calls per day.'
 const AI_TOKENS_MESSAGE = 'Choose 1 to 4,096 output tokens per call.'
 
@@ -54,8 +73,30 @@ export const pluginGrantsSchema = z
         `Changes can be limited to at most ${MAX_WRITE_SERVICES} services.`
       )
       .nullable(),
+    /** The platform permissions it may read with, and where. */
+    api_permissions: z.array(pluginPermissionScopeSchema),
+    /** Where entries of `permissions` are limited to some services. */
+    permission_projects: z.array(pluginPermissionScopeSchema),
   })
   .superRefine((value, context) => {
+    for (const { permission, project_ids } of value.api_permissions)
+      if (project_ids?.length === 0)
+        context.addIssue({
+          code: 'custom',
+          path: ['api_permissions'],
+          message: `Choose at least one service for “${pluginApiPermissionLabel(permission)}”, or turn it off.`,
+        })
+    for (const { permission, project_ids } of value.permission_projects)
+      if (
+        project_ids?.length === 0 &&
+        isPluginPermission(permission) &&
+        value.permissions.includes(permission)
+      )
+        context.addIssue({
+          code: 'custom',
+          path: ['permission_projects'],
+          message: `Choose at least one service for “${pluginPermissionLabels[permission].label}”, or let it reach every service.`,
+        })
     if (!value.permissions.includes('api_write')) return
     if (value.write_project_ids?.length === 0)
       context.addIssue({
@@ -75,19 +116,84 @@ export function emptyPluginGrants(): PluginGrantsValues {
     ai_max_output_tokens: 1024,
     write_areas: [],
     write_project_ids: null,
+    api_permissions: [],
+    permission_projects: [],
   }
 }
 
+type PluginPermissionValue = (typeof pluginPermissionValues)[number]
+
+function isPluginPermission(name: string): name is PluginPermissionValue {
+  return (pluginPermissionValues as readonly string[]).includes(name)
+}
+
 /**
- * What is sent to the server: where a plugin may change things only means
- * something together with the permission to change, so it is dropped
- * without it.
+ * A platform permission as a person reads it: `vulnerability_scans:read` is
+ * "Read vulnerability scans". The name of one that is not a plain read stays
+ * as it is.
+ */
+export function pluginApiPermissionLabel(permission: string): string {
+  const area = /^([a-z][a-z0-9_]*):read$/.exec(permission)?.[1]
+  return area ? `Read ${area.replace(/_/g, ' ')}` : permission
+}
+
+/** A platform permission a plugin asks for, and whether it can be given. */
+export type PluginApiPermissionRequest = {
+  permission: string
+  /** What the plugin says it needs it for. */
+  reason: string
+  kind: 'per_project' | 'whole_installation' | 'never' | 'unknown'
+  unavailable_reason?: string | null
+}
+
+/** What is granted of what a plugin asks for, as the form holds it. */
+export function grantedApiPermissions(
+  requests: readonly (PluginApiPermissionRequest & {
+    granted: boolean
+    project_ids?: number[] | null
+  })[]
+): PluginPermissionScopeValue[] {
+  return requests
+    .filter((request) => request.granted)
+    .map(({ permission, project_ids }) => ({
+      permission,
+      project_ids: project_ids ?? null,
+    }))
+}
+
+/** `scopes` with `permission` reaching `projects`; `undefined` takes it out. */
+export function withPermissionScope(
+  scopes: readonly PluginPermissionScopeValue[],
+  permission: string,
+  projects: number[] | null | undefined
+): PluginPermissionScopeValue[] {
+  const entry =
+    projects === undefined ? [] : [{ permission, project_ids: projects }]
+  return scopes.some((scope) => scope.permission === permission)
+    ? scopes.flatMap((scope) =>
+        scope.permission === permission ? entry : [scope]
+      )
+    : [...scopes, ...entry]
+}
+
+/**
+ * What is sent to the server: where a plugin may do something only means
+ * something together with the permission to do it, so it is dropped without
+ * it.
  */
 export function pluginGrantsBody(
   values: PluginGrantsValues
 ): PluginGrantsValues {
-  if (values.permissions.includes('api_write')) return values
-  return { ...values, write_areas: [], write_project_ids: null }
+  const body = {
+    ...values,
+    permission_projects: values.permission_projects.filter(
+      ({ permission }) =>
+        isPluginPermission(permission) &&
+        values.permissions.includes(permission)
+    ),
+  }
+  if (values.permissions.includes('api_write')) return body
+  return { ...body, write_areas: [], write_project_ids: null }
 }
 
 /** Every message of a failed validation, in the order the form shows them. */
@@ -139,15 +245,15 @@ export const pluginPermissionLabels = {
   },
   projects_read: {
     label: 'Read services',
-    description: 'Read service metadata across this instance.',
+    description: 'Read service metadata.',
   },
   environments_read: {
     label: 'Read environments',
-    description: 'Read environment metadata across this instance.',
+    description: 'Read environment metadata.',
   },
   deployments_read: {
     label: 'Read deployments',
-    description: 'Read deployment metadata across this instance.',
+    description: 'Read deployment metadata.',
   },
   api_read: {
     label: 'Read supported API resources',
@@ -156,8 +262,7 @@ export const pluginPermissionLabels = {
   },
   events_read: {
     label: 'Receive platform events',
-    description:
-      'Receive subscribed service, deployment, and domain events across this instance.',
+    description: 'Receive subscribed service, deployment, and domain events.',
   },
   api_write: {
     label: 'Change things in Temps',

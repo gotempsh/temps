@@ -290,21 +290,50 @@ impl PluginEventListener {
         }
 
         for target in &targets {
-            // Try the WebSocket channel first (faster, already connected)
-            if manager
-                .send_event_via_channel(&target.plugin, &target.actor, event)
-                .await
-            {
-                debug!(
-                    plugin = %target.plugin,
-                    event_type = %event.event_type,
-                    event_id = %event.id,
-                    "Event delivered to plugin via channel"
-                );
-                continue;
-            }
-            Self::deliver_over_http(manager, target, event).await;
+            Self::deliver_to_target(manager, target, event).await;
         }
+    }
+
+    /// Deliver `event` to one plugin it was listed for, if it is still
+    /// granted it. Returns whether the plugin took it.
+    ///
+    /// The grant is read again here, not only when the plugins were listed:
+    /// the event may have waited behind slower plugins for as long as their
+    /// deliveries took, and a grant taken away meanwhile applies to it, by
+    /// either way in.
+    pub(crate) async fn deliver_to_target(
+        manager: &Arc<ExternalPluginManager>,
+        target: &EventTarget,
+        event: &PluginEvent,
+    ) -> bool {
+        if manager
+            .event_recipient(&target.plugin, event)
+            .await
+            .as_deref()
+            != Some(target.actor.as_str())
+        {
+            debug!(
+                plugin = %target.plugin,
+                event_type = %event.event_type,
+                event_id = %event.id,
+                "Event not delivered: the plugin is no longer granted it"
+            );
+            return false;
+        }
+        // Try the WebSocket channel first (faster, already connected)
+        if manager
+            .send_event_via_channel(&target.plugin, &target.actor, event)
+            .await
+        {
+            debug!(
+                plugin = %target.plugin,
+                event_type = %event.event_type,
+                event_id = %event.id,
+                "Event delivered to plugin via channel"
+            );
+            return true;
+        }
+        Self::deliver_over_http(manager, target, event).await
     }
 
     /// Deliver `event` to a plugin with `POST /_events`, when its channel
@@ -379,7 +408,10 @@ impl PluginEventListener {
                 // as the service takes to start, so it happens off this loop;
                 // other plugins get the event without waiting for it.
                 if !manager.is_running(&manifest.name).await {
-                    if manager.stopped_service_takes_events(&manifest.name).await {
+                    if manager
+                        .stopped_service_takes_event(&manifest.name, event.project_id)
+                        .await
+                    {
                         // A bounded number wait; see
                         // `MAX_EVENTS_WAITING_FOR_START`.
                         match manager.event_wait_slot() {
@@ -404,7 +436,7 @@ impl PluginEventListener {
                     }
                     continue;
                 }
-                let Some(actor) = manager.event_recipient(&manifest.name, event_type).await else {
+                let Some(actor) = manager.event_recipient(&manifest.name, event).await else {
                     warn!(plugin = %manifest.name, event_type = %event_type, "Plugin event delivery denied by current host grant");
                     continue;
                 };
@@ -430,6 +462,26 @@ impl PluginEventListener {
         plugin: String,
         event: PluginEvent,
     ) -> bool {
+        // Read again just before starting it: the grant may have changed
+        // since the event was matched, and a service is not started for an
+        // event it would not be given. Another event of the same burst may
+        // have started it already: it is then delivered to like any running
+        // plugin, whose grant is read again below. Stopped is read first,
+        // because attaching a plugin lists it as running before it stops
+        // listing it as stopped.
+        if !manager
+            .stopped_service_takes_event(&plugin, event.project_id)
+            .await
+            && !manager.is_running(&plugin).await
+        {
+            debug!(
+                plugin = %plugin,
+                event_type = %event.event_type,
+                event_id = %event.id,
+                "Event dropped: the plugin is no longer granted it, so it is not started for it"
+            );
+            return false;
+        }
         if let Err(reason) = manager.revive_service(&plugin).await {
             warn!(
                 plugin = %plugin,
@@ -440,7 +492,7 @@ impl PluginEventListener {
             );
             return false;
         }
-        let Some(actor) = manager.event_recipient(&plugin, &event.event_type).await else {
+        let Some(actor) = manager.event_recipient(&plugin, &event).await else {
             warn!(plugin = %plugin, event_type = %event.event_type, "Plugin event delivery denied by current host grant");
             return false;
         };

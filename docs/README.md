@@ -19,6 +19,7 @@ The documentation uses MDX (Markdown + JSX) and is pulled into the
 
 - [Background workers and deployment health probes](deploy/docker-containers/page.mdx#background-workers)
 - [Docker Compose security exceptions](features/compose-security-policies.md)
+- [Docker Compose volumes](features/compose-volumes.md)
 
 ## Architecture proposals
 

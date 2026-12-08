@@ -4,6 +4,7 @@
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use temps_core::UtcDateTime;
+use temps_uptime_probe::spec::AcceptedStatuses;
 use thiserror::Error;
 use utoipa::ToSchema;
 
@@ -131,6 +132,31 @@ pub enum StatusPageError {
     },
 }
 
+/// The status codes an environment monitor accepts, as stored. A monitor
+/// without its own list takes the default, any response below 500.
+///
+/// Validated when written; a row that no longer parses falls back to the
+/// default rather than failing every check of its monitor.
+pub(crate) fn stored_accepted_statuses(
+    monitor_id: i32,
+    stored: Option<&serde_json::Value>,
+) -> AcceptedStatuses {
+    let Some(stored) = stored else {
+        return AcceptedStatuses::default();
+    };
+    serde_json::from_value::<Vec<String>>(stored.clone())
+        .map_err(|error| error.to_string())
+        .and_then(|patterns| AcceptedStatuses::parse(&patterns).map_err(|error| error.to_string()))
+        .unwrap_or_else(|error| {
+            tracing::warn!(
+                monitor_id,
+                %error,
+                "Stored accepted_statuses of a monitor are invalid; using the default"
+            );
+            AcceptedStatuses::default()
+        })
+}
+
 /// Validate a status-monitor `check_path` to prevent URL/header injection
 /// when constructing the probe URL (Fix #25).
 ///
@@ -240,6 +266,12 @@ pub struct CreateMonitorRequest {
     pub check_interval_seconds: Option<i32>,
     #[serde(default)]
     pub check_path: Option<String>,
+    /// Status codes that count as healthy: codes (`"401"`), classes (`"2xx"`)
+    /// and inclusive ranges (`"200-299"`), at most 10. Omitted or empty means
+    /// the default, any response below 500.
+    #[serde(default)]
+    #[schema(example = json!(["2xx", "401"]))]
+    pub accepted_statuses: Option<Vec<String>>,
 }
 
 /// Fields to change on a monitor. Every field is optional, a field left out
@@ -261,6 +293,30 @@ pub struct UpdateMonitorRequest {
     #[serde(default)]
     #[schema(example = "/health")]
     pub check_path: Option<String>,
+    /// Status codes that count as healthy: codes (`"401"`), classes (`"2xx"`)
+    /// and inclusive ranges (`"200-299"`), at most 10. Replaces the stored
+    /// list; an empty list goes back to the default, any response below 500.
+    /// Only for an environment monitor: a monitor of a target outside Temps
+    /// sets `check.expected_status`.
+    #[serde(default)]
+    #[schema(example = json!(["2xx", "401"]))]
+    pub accepted_statuses: Option<Vec<String>>,
+}
+
+/// Parse the status codes a monitor accepts into what is stored: canonical
+/// patterns, or `None` for the default.
+pub fn validate_accepted_statuses(
+    patterns: &[String],
+) -> Result<Option<Vec<String>>, StatusPageError> {
+    let accepted = AcceptedStatuses::parse(patterns)
+        .map_err(|error| StatusPageError::Validation(error.to_string()))?;
+    Ok((!accepted.is_default()).then(|| {
+        accepted
+            .patterns()
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }))
 }
 
 /// Longest monitor name accepted, matching the `status_monitors.name` column.
@@ -326,6 +382,10 @@ pub struct MonitorResponse {
     pub name: String,
     pub monitor_type: String,
     pub check_path: Option<String>,
+    /// Status codes an environment monitor counts as healthy. Empty means the
+    /// default, any response below 500; always empty for a monitor of a
+    /// target outside Temps, which has `check.expected_status`.
+    pub accepted_statuses: Vec<String>,
     pub monitor_url: String, // The URL being monitored (constructed from environment)
     /// `environment` for a monitor of a Temps environment, otherwise the
     /// check run against `check.target` (ADR 108 D3, D4).
@@ -362,7 +422,13 @@ pub struct StatusCheckResponse {
     pub response_time_ms: Option<i32>,
     #[schema(value_type = String, format = "date-time")]
     pub checked_at: UtcDateTime,
+    /// Why the check has this status. Also set on an operational check that
+    /// has something to say, such as the non-2xx status it accepted.
     pub error_message: Option<String>,
+    /// The status code the application answered with. `null` when it did not
+    /// answer, when Temps answered in its place, and for checks from before
+    /// it was recorded.
+    pub http_status: Option<i16>,
     #[schema(value_type = String, format = "date-time")]
     pub created_at: UtcDateTime,
 }
@@ -495,12 +561,23 @@ pub struct UptimeDataPoint {
     pub status: String,
     pub response_time_ms: Option<i32>,
     pub error_message: Option<String>,
+    /// The status code the application answered with, when it did.
+    pub http_status: Option<i16>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct CurrentStatusResponse {
     pub monitor_id: i32,
-    pub current_status: String, // "operational", "degraded", "down", or "unknown"
+    /// Status of the latest check: "operational", "degraded",
+    /// "partial_outage", "major_outage" or "no_address". "unknown" when there
+    /// is no check, or when the latest one could not verify the application;
+    /// `last_check_message` then says why.
+    pub current_status: String,
+    /// Why the latest check has its status, for every status. `null` when
+    /// there is nothing to say, such as a 200.
+    pub last_check_message: Option<String>,
+    /// The status code the application answered the latest check with.
+    pub last_check_http_status: Option<i16>,
     /// Share of the window's *monitored* time the endpoint was operational,
     /// weighted by time rather than by check count. Stretches no check covered
     /// (Temps or its scheduler was down, the deployment was paused, ...) are
@@ -532,12 +609,30 @@ pub struct ProjectMonitorHealth {
     pub project_id: i32,
     /// Overall status: "operational", "degraded", "down", "not_deployed"
     /// (monitors exist but the environment has no deployment to check yet),
-    /// or "no_monitors"
+    /// "no_address" (nobody can reach the environment yet), "not_applicable"
+    /// (it runs a background worker with no port, so there is no uptime check
+    /// to run), "unknown" (the latest check of every checked monitor could not
+    /// verify the application, so it is neither up nor down), or "no_monitors"
     pub status: String,
-    /// Worker runtime health when external uptime has no address to check.
+    /// Runtime health of the containers when no uptime check runs
+    /// ("no_address" or "not_applicable") and something observes them.
     pub runtime_status: Option<String>,
     /// Short, credential-free explanation of the worker observation.
     pub runtime_reason: Option<String>,
+    /// Whether visitors can get to the environment, which `status` does not
+    /// say. `status` rolls up the project's uptime monitors: a monitor Temps
+    /// manages asks this server's own proxy whether the app answers (an app
+    /// on a worker is asked at its address instead, when that address is
+    /// public or not settled yet), and a monitor created by hand asks the
+    /// address it was given. An app can be up and not reachable (DNS, a
+    /// tunnel, a certificate). For an address whose TLS ends at this
+    /// server, a missing or expired certificate is not reachable, and one
+    /// that is being issued is still being checked (`unknown` when it is
+    /// the only address). `None` when there is nothing to say: reachability
+    /// has not judged the environment recently, the environment has no
+    /// address to judge, or the project has no active monitor.
+    #[serde(default)]
+    pub reachable: Option<temps_core::environment_address::ReachSummary>,
 }
 
 // Time-bucketed aggregated data
@@ -602,6 +697,11 @@ impl From<temps_entities::status_monitors::Model> for MonitorResponse {
             environment_id: model.environment_id,
             name: model.name,
             monitor_type: model.monitor_type,
+            accepted_statuses: stored_accepted_statuses(model.id, model.accepted_statuses.as_ref())
+                .patterns()
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
             check_path: model.check_path,
             // Environment monitors get theirs from the service layer.
             monitor_url: model.target.clone().unwrap_or_default(),
@@ -641,6 +741,7 @@ impl From<temps_entities::status_checks::Model> for StatusCheckResponse {
             response_time_ms: model.response_time_ms,
             checked_at: model.checked_at,
             error_message: model.error_message,
+            http_status: model.http_status,
             created_at: model.created_at,
         }
     }

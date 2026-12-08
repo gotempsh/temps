@@ -91,6 +91,19 @@ export const PLATFORM_SETTINGS_INDEX: readonly Pick<
     ],
   },
   {
+    anchor: settingAnchor('stopped-sandbox-retention'),
+    title: 'Destroy stopped sandboxes after a retention period',
+    page: '/sandboxes/settings',
+    keywords: [
+      'retention',
+      'cleanup',
+      'stopped sandboxes',
+      'ephemeral',
+      'disk space',
+      'destroy',
+    ],
+  },
+  {
     anchor: settingAnchor('response-branding'),
     title: 'Show Temps branding in responses',
     page: '/settings/security',

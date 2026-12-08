@@ -78,6 +78,8 @@ Create a network policy rule
 
 Delete a network policy rule (link rules are removed by unlinking instead)
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `network-policy rules rm <ruleId> [options]`
 
 **Options:**

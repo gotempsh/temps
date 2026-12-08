@@ -3,6 +3,7 @@
 
 //! WAL-G backup and restore of PostgreSQL clusters.
 
+use super::cluster_superuser::SuperuserGate;
 use crate::services::*;
 use chrono::Utc;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
@@ -592,6 +593,28 @@ impl ExternalServiceManager {
             .await
     }
 
+    /// Stop the WAL-G base backup of cluster `service_id` started under
+    /// `backup_uuid` on node `node_id` (its primary's), for a backup
+    /// cancelled on the control plane: the node stops the script in the
+    /// member's container and frees its slot.
+    pub async fn cancel_walg_backup_worker_postgres_cluster(
+        &self,
+        service_id: i32,
+        node_id: i32,
+        backup_uuid: &str,
+    ) -> Result<crate::remote_service_client::PostgresWalgBackupCancel, ExternalServiceError> {
+        let service = self.get_service(service_id).await?;
+        self.get_remote_client(node_id)
+            .await?
+            .postgres_walg_backup_cancel(
+                &crate::remote_service_client::PostgresWalgBackupOutcomeRequest {
+                    service: service.name,
+                    backup_uuid: backup_uuid.to_string(),
+                },
+            )
+            .await
+    }
+
     /// Restore a Postgres HA cluster from a WAL-G backup.
     ///
     /// **In-place destructive** restore: every existing data node is
@@ -800,7 +823,14 @@ impl ExternalServiceManager {
         // then pg_autoctl create will register it as the new primary.
         // Replicas pull a fresh basebackup from the new primary as
         // part of their own pg_autoctl create.
-        if let Err(e) = self.initialize_cluster(service.id, &member_specs).await {
+        // Best effort on the superuser gate: the restored data is on the
+        // primary's volume, and a cluster failed here invites a Retry, which
+        // rebuilds members from scratch. The health check re-applies the
+        // password instead.
+        if let Err(e) = self
+            .initialize_cluster_with_gate(service.id, &member_specs, SuperuserGate::BestEffort)
+            .await
+        {
             return Err(ExternalServiceError::InitializationFailed {
                 id: service.id,
                 reason: format!("Cluster rebuild after restore failed: {}", e),
@@ -1256,6 +1286,8 @@ mod tests {
             compute_ip: None,
             provisioning_step: None,
             provisioning_error: None,
+            monitor_dropped_at: None,
+            created_at: chrono::Utc::now(),
             live_state: None,
         };
         let through_member = manager

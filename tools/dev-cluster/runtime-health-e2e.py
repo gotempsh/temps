@@ -250,11 +250,17 @@ def main():
             assert summary["coverage"]["availability_percent"] == 100, json.dumps(summary["coverage"])
             execute("control-plane", "bash", "-c", "test ! -S /var/run/docker.sock && ! pgrep -x dockerd && ! command -v docker")
             if args.scenario == "all":
+                # The health endpoint answers 503 while /www/health is missing.
+                # A 4xx would count as healthy, so removing a static file could
+                # not fail the probe.
                 for number in (1, 2):
                     execute(f"worker-{number}", "docker", "build", "-t", "localhost:5000/runtime-http:test", "-", data=
-                            'FROM busybox:1.37.0\nRUN mkdir /www && chmod 777 /www && echo healthy > /www/health\nUSER 65534:65534\nEXPOSE 8080\nCMD ["httpd", "-f", "-p", "8080", "-h", "/www"]\n', timeout=180)
+                            'FROM busybox:1.37.0\nRUN mkdir -p /www/cgi-bin && chmod 777 /www && echo healthy > /www/health\n'
+                            "RUN printf '%s\\n' '#!/bin/sh' '[ -e /www/health ] || echo \"Status: 503 Service Unavailable\"' "
+                            "'echo \"Content-Type: text/plain\"' 'echo' > /www/cgi-bin/health && chmod 755 /www/cgi-bin/health\n"
+                            'USER 65534:65534\nEXPOSE 8080\nCMD ["httpd", "-f", "-p", "8080", "-h", "/www"]\n', timeout=180)
                 api(path + "/settings", {"exposed_port": 8080, "health": {
-                    "type": "http", "path": "/health", "interval": 2, "timeout": 2, "retries": 2}}, "PUT")
+                    "type": "http", "path": "/cgi-bin/health", "interval": 2, "timeout": 2, "retries": 2}}, "PUT")
                 web = api(path + "/deploy/image", {"image_ref": "localhost:5000/runtime-http:test"})
                 completed = wait("remote HTTP deployment completes", lambda: api(f"/projects/{project_id}/deployments/{web['id']}"),
                                  lambda row: row["status"] in ("completed", "failed", "cancelled"))

@@ -6,7 +6,7 @@
 
 /** The fields of each object-valued instance settings section, from `AppSettings`. */
 export const SECTION_FIELDS: Readonly<Record<string, readonly string[]>> = {
-  agent_sandbox: ['allowed_node_ids', 'api_key_encrypted', 'auth_type', 'cpu_limit', 'custom_image', 'default_provider', 'enabled', 'max_cpu_limit', 'max_memory_limit_mb', 'max_pids_limit', 'max_sandboxes_per_user', 'memory_limit_mb', 'network_mode', 'providers', 'runtime', 'sandbox_backend'],
+  agent_sandbox: ['allowed_node_ids', 'api_key_encrypted', 'auth_type', 'cpu_limit', 'custom_image', 'default_provider', 'enabled', 'max_cpu_limit', 'max_memory_limit_mb', 'max_pids_limit', 'max_sandboxes_per_user', 'memory_limit_mb', 'network_mode', 'providers', 'runtime', 'sandbox_backend', 'stopped_sandbox_retention_days'],
   ai_chat_limits: ['turn_timeout_secs'],
   ai_config: ['config_repo', 'config_repo_allowlist', 'config_repo_branch'],
   ai_workspace_file_limits: ['max_download_size_mb', 'max_file_size_mb', 'max_files_per_upload', 'max_image_preview_size_mb', 'max_text_preview_kb', 'max_upload_size_mb', 'max_workspace_entries', 'max_workspace_size_mb'],
@@ -15,7 +15,7 @@ export const SECTION_FIELDS: Readonly<Record<string, readonly string[]>> = {
   blob: ['container_name'],
   build_limits: ['build_cache_max_gb', 'build_cache_max_unused_days', 'cpu_limit_cores', 'max_concurrent', 'memory_limit_mb'],
   clickhouse: ['compression'],
-  cloud: ['backend_url', 'backups_enabled', 'console_access_enabled', 'notifications_enabled', 'telemetry_bulk_anomaly_factor', 'telemetry_bulk_rate_limit_spans_per_sec', 'telemetry_consent_bootstrapped', 'telemetry_enabled', 'telemetry_outbox_max_bytes'],
+  cloud: ['backend_url', 'backups_enabled', 'console_access_enabled', 'notifications_enabled', 'supplied_external_url', 'telemetry_bulk_anomaly_factor', 'telemetry_bulk_rate_limit_spans_per_sec', 'telemetry_consent_bootstrapped', 'telemetry_enabled', 'telemetry_outbox_max_bytes'],
   cluster_dns: ['enabled', 'operator_chosen'],
   connection_limits: ['default_max_concurrent_connections'],
   container_logs: ['cache_mb', 'head_buffer_mb', 'ingest_kib_per_sec', 'ingest_lines_per_sec', 'max_file', 'max_size', 'service_max_file', 'service_max_size'],
@@ -43,4 +43,5 @@ export const SECTION_FIELDS: Readonly<Record<string, readonly string[]>> = {
   self_update: ['channel', 'enabled'],
   shield: ['share_observations'],
   tenant_resource_ceilings: ['allow_unlimited_request_timeouts', 'max_concurrent_connections', 'max_memory_limit_mb'],
+  unrouted_hosts: ['allowed_hosts', 'block'],
 }

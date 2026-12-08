@@ -63,8 +63,8 @@ export function targetNodesHint(
 }
 
 /**
- * The command, run on the worker, that changes its role (ADR-091): labels
- * are set by the node itself, so the console can only say how. A dedicated
+ * The command, run on the worker, that changes its role (ADR-091); the
+ * console approves the change once the worker asks for it (ADR-124). A dedicated
  * or builder node is shown how to go back to an ordinary worker; any other
  * node how to become dedicated.
  */

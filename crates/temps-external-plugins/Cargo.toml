@@ -50,6 +50,7 @@ temps-test-utils = { path = "../temps-test-utils" }
 tracing-subscriber = { workspace = true }
 temps-migrations = { path = "../temps-migrations" }
 temps-plugin-sdk = { path = "../temps-plugin-sdk" }
+temps-vulnerability-scanner = { path = "../temps-vulnerability-scanner" }
 
 [lints]
 workspace = true

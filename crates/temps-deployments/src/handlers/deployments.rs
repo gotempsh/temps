@@ -8,6 +8,7 @@ use super::audit::{
     DeploymentPausedAudit, DeploymentPromotedAudit, DeploymentResumedAudit,
     DeploymentRollbackAudit, DeploymentTeardownAudit, EnvironmentTeardownAudit,
 };
+use super::lifecycle_task::run_to_completion;
 use super::types::AppState;
 use axum::Router;
 use axum::{
@@ -1033,23 +1034,31 @@ pub async fn pause_deployment(
     );
     info!("Pausing deployment: {:?}", deployment_id);
 
-    state
-        .deployment_service
-        .pause_deployment(project_id, deployment_id)
-        .await?;
+    let operation = format!("pause of deployment {deployment_id}");
+    let task_state = state.clone();
+    let user_id = auth.user_id();
+    run_to_completion(operation, async move {
+        let state = task_state;
+        state
+            .deployment_service
+            .pause_deployment(project_id, deployment_id)
+            .await?;
 
-    let audit = DeploymentPausedAudit {
-        context: AuditContext {
-            user_id: auth.user_id(),
-            ip_address: Some(metadata.ip_address.clone()),
-            user_agent: metadata.user_agent.clone(),
-        },
-        project_id,
-        deployment_id,
-    };
-    if let Err(e) = state.audit_service.create_audit_log(&audit).await {
-        error!("Failed to create audit log: {}", e);
-    }
+        let audit = DeploymentPausedAudit {
+            context: AuditContext {
+                user_id,
+                ip_address: Some(metadata.ip_address.clone()),
+                user_agent: metadata.user_agent.clone(),
+            },
+            project_id,
+            deployment_id,
+        };
+        if let Err(e) = state.audit_service.create_audit_log(&audit).await {
+            error!("Failed to create audit log: {}", e);
+        }
+        Ok(())
+    })
+    .await?;
 
     let response = DeploymentStateResponse {
         id: deployment_id,
@@ -1215,27 +1224,35 @@ pub async fn teardown_deployment(
         deployment_id, project_id
     );
 
-    state
-        .deployment_service
-        .teardown_deployment(project_id, deployment_id)
-        .await
-        .map_err(|e| {
-            error!("Error tearing down deployment: {:?}", e);
-            Problem::from(e)
-        })?;
+    let operation = format!("teardown of deployment {deployment_id}");
+    let task_state = state.clone();
+    let user_id = auth.user_id();
+    run_to_completion(operation, async move {
+        let state = task_state;
+        state
+            .deployment_service
+            .teardown_deployment(project_id, deployment_id)
+            .await
+            .map_err(|e| {
+                error!("Error tearing down deployment: {:?}", e);
+                Problem::from(e)
+            })?;
 
-    let audit = DeploymentTeardownAudit {
-        context: AuditContext {
-            user_id: auth.user_id(),
-            ip_address: Some(metadata.ip_address.clone()),
-            user_agent: metadata.user_agent.clone(),
-        },
-        project_id,
-        deployment_id,
-    };
-    if let Err(e) = state.audit_service.create_audit_log(&audit).await {
-        error!("Failed to create audit log: {}", e);
-    }
+        let audit = DeploymentTeardownAudit {
+            context: AuditContext {
+                user_id,
+                ip_address: Some(metadata.ip_address.clone()),
+                user_agent: metadata.user_agent.clone(),
+            },
+            project_id,
+            deployment_id,
+        };
+        if let Err(e) = state.audit_service.create_audit_log(&audit).await {
+            error!("Failed to create audit log: {}", e);
+        }
+        Ok(())
+    })
+    .await?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1283,27 +1300,35 @@ pub async fn teardown_environment(
         env_id, project_id
     );
 
-    state
-        .deployment_service
-        .teardown_environment(project_id, env_id)
-        .await
-        .map_err(|e| {
-            error!("Error tearing down environment: {:?}", e);
-            Problem::from(e)
-        })?;
+    let operation = format!("teardown of environment {env_id}");
+    let task_state = state.clone();
+    let user_id = auth.user_id();
+    run_to_completion(operation, async move {
+        let state = task_state;
+        state
+            .deployment_service
+            .teardown_environment(project_id, env_id)
+            .await
+            .map_err(|e| {
+                error!("Error tearing down environment: {:?}", e);
+                Problem::from(e)
+            })?;
 
-    let audit = EnvironmentTeardownAudit {
-        context: AuditContext {
-            user_id: auth.user_id(),
-            ip_address: Some(metadata.ip_address.clone()),
-            user_agent: metadata.user_agent.clone(),
-        },
-        project_id,
-        environment_id: env_id,
-    };
-    if let Err(e) = state.audit_service.create_audit_log(&audit).await {
-        error!("Failed to create audit log: {}", e);
-    }
+        let audit = EnvironmentTeardownAudit {
+            context: AuditContext {
+                user_id,
+                ip_address: Some(metadata.ip_address.clone()),
+                user_agent: metadata.user_agent.clone(),
+            },
+            project_id,
+            environment_id: env_id,
+        };
+        if let Err(e) = state.audit_service.create_audit_log(&audit).await {
+            error!("Failed to create audit log: {}", e);
+        }
+        Ok(())
+    })
+    .await?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2490,25 +2515,35 @@ pub async fn stop_container(
     );
     project_scope_guard!(auth, project_id);
 
-    state
-        .deployment_service
-        .stop_container(project_id, environment_id, container_id.clone())
-        .await?;
+    let operation = format!("stop of container {container_id}");
+    let task_state = state.clone();
+    let user_id = auth.user_id();
+    let task_container_id = container_id.clone();
+    run_to_completion(operation, async move {
+        let state = task_state;
+        let container_id = task_container_id;
+        state
+            .deployment_service
+            .stop_container(project_id, environment_id, container_id.clone())
+            .await?;
 
-    let audit = ContainerActionAudit {
-        context: AuditContext {
-            user_id: auth.user_id(),
-            ip_address: Some(metadata.ip_address.clone()),
-            user_agent: metadata.user_agent.clone(),
-        },
-        project_id,
-        environment_id,
-        container_id: container_id.clone(),
-        action: "stop".to_string(),
-    };
-    if let Err(e) = state.audit_service.create_audit_log(&audit).await {
-        error!("Failed to create audit log: {}", e);
-    }
+        let audit = ContainerActionAudit {
+            context: AuditContext {
+                user_id,
+                ip_address: Some(metadata.ip_address.clone()),
+                user_agent: metadata.user_agent.clone(),
+            },
+            project_id,
+            environment_id,
+            container_id: container_id.clone(),
+            action: "stop".to_string(),
+        };
+        if let Err(e) = state.audit_service.create_audit_log(&audit).await {
+            error!("Failed to create audit log: {}", e);
+        }
+        Ok(())
+    })
+    .await?;
 
     let response = crate::handlers::types::ContainerActionResponse {
         container_id: container_id.clone(),
@@ -2622,25 +2657,35 @@ pub async fn restart_container(
     );
     project_scope_guard!(auth, project_id);
 
-    state
-        .deployment_service
-        .restart_container(project_id, environment_id, container_id.clone())
-        .await?;
+    let operation = format!("restart of container {container_id}");
+    let task_state = state.clone();
+    let user_id = auth.user_id();
+    let task_container_id = container_id.clone();
+    run_to_completion(operation, async move {
+        let state = task_state;
+        let container_id = task_container_id;
+        state
+            .deployment_service
+            .restart_container(project_id, environment_id, container_id.clone())
+            .await?;
 
-    let audit = ContainerActionAudit {
-        context: AuditContext {
-            user_id: auth.user_id(),
-            ip_address: Some(metadata.ip_address.clone()),
-            user_agent: metadata.user_agent.clone(),
-        },
-        project_id,
-        environment_id,
-        container_id: container_id.clone(),
-        action: "restart".to_string(),
-    };
-    if let Err(e) = state.audit_service.create_audit_log(&audit).await {
-        error!("Failed to create audit log: {}", e);
-    }
+        let audit = ContainerActionAudit {
+            context: AuditContext {
+                user_id,
+                ip_address: Some(metadata.ip_address.clone()),
+                user_agent: metadata.user_agent.clone(),
+            },
+            project_id,
+            environment_id,
+            container_id: container_id.clone(),
+            action: "restart".to_string(),
+        };
+        if let Err(e) = state.audit_service.create_audit_log(&audit).await {
+            error!("Failed to create audit log: {}", e);
+        }
+        Ok(())
+    })
+    .await?;
 
     let response = crate::handlers::types::ContainerActionResponse {
         container_id: container_id.clone(),
@@ -5476,7 +5521,7 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         // Test GET /projects/{id}/last-deployment
-        let client = reqwest::Client::new();
+        let client = temps_core::http_client::client();
         let response = client
             .get(format!(
                 "http://{}/projects/{}/last-deployment",
@@ -5560,7 +5605,7 @@ pub(crate) mod tests {
         });
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let client = reqwest::Client::new();
+        let client = temps_core::http_client::client();
 
         // Exists but empty -> 200 with an explicit null.
         let response = client
@@ -5980,7 +6025,7 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         // Test GET /projects/{id}/deployments
-        let client = reqwest::Client::new();
+        let client = temps_core::http_client::client();
         let response = client
             .get(format!(
                 "http://{}/projects/{}/deployments",
@@ -6085,7 +6130,7 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         // Test GET /projects/{project_id}/deployments/{deployment_id}
-        let client = reqwest::Client::new();
+        let client = temps_core::http_client::client();
         let response = client
             .get(format!(
                 "http://{}/projects/{}/deployments/{}",
@@ -6294,7 +6339,7 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         // Test GET /projects/{project_id}/deployments/{deployment_id}/jobs
-        let client = reqwest::Client::new();
+        let client = temps_core::http_client::client();
         let response = client
             .get(format!(
                 "http://{}/projects/{}/deployments/{}/jobs",
@@ -6483,7 +6528,7 @@ pub(crate) mod tests {
 
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let client = reqwest::Client::new();
+        let client = temps_core::http_client::client();
 
         // Test POST /projects/{project_id}/deployments/{deployment_id}/pause
         let response = client
@@ -6611,7 +6656,7 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         // Test POST /projects/{project_id}/deployments/{deployment_id}/cancel
-        let client = reqwest::Client::new();
+        let client = temps_core::http_client::client();
         let response = client
             .post(format!(
                 "http://{}/projects/{}/deployments/{}/cancel",
@@ -6741,7 +6786,7 @@ pub(crate) mod tests {
 
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        let client = reqwest::Client::new();
+        let client = temps_core::http_client::client();
 
         let cancel_response = client
             .post(format!(
@@ -6863,7 +6908,7 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         // Test DELETE /projects/{project_id}/deployments/{deployment_id}/teardown
-        let client = reqwest::Client::new();
+        let client = temps_core::http_client::client();
         let response = client
             .delete(format!(
                 "http://{}/projects/{}/deployments/{}/teardown",
@@ -6957,7 +7002,7 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         // Test DELETE /projects/{project_id}/environments/{env_id}/teardown
-        let client = reqwest::Client::new();
+        let client = temps_core::http_client::client();
         let response = client
             .delete(format!(
                 "http://{}/projects/{}/environments/{}/teardown",

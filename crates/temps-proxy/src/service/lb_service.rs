@@ -348,6 +348,10 @@ impl LbService {
         let txn = self.db.begin().await?;
         let inserted = async {
             temps_entities::status_page_domains::lock_hostname_claim(&txn, &domain).await?;
+            // Again now the lock is held: the console or the ingress may have
+            // taken the name since the check above.
+            let settings = temps_config::ConfigService::settings_on(&txn).await?;
+            Self::check_hostname_policy(&settings, &domain)?;
             if temps_entities::status_page_domains::attached_hostname_conflict(&txn, &domain)
                 .await?
             {

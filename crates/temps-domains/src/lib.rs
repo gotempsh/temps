@@ -31,7 +31,10 @@ pub use handlers::{
 };
 
 // Export domain service
-pub use domain_service::{ChallengeData, DomainService, DomainServiceError};
+pub use domain_service::{
+    ChallengeData, Dns01Automation, Dns01ManualReason, Dns01Outcome, Dns01Policy,
+    Dns01PropagationCheck, Dns01ProviderSource, DomainService, DomainServiceError,
+};
 pub use failure_cause::CertFailureCause;
 
 // Keep the old TlsService available temporarily for backward compatibility

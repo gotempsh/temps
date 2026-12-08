@@ -50,7 +50,7 @@ jobs:
   cargo-audit:
     name: Rust Dependency Audit (cargo-audit)
     env:
-      AUDIT_IGNORE: RUSTSEC-2025-0134,RUSTSEC-2023-0071,RUSTSEC-2024-0388,RUSTSEC-2026-0253,RUSTSEC-2024-0449,RUSTSEC-2025-0141,RUSTSEC-2026-0387,RUSTSEC-2026-0440,RUSTSEC-2026-0543,RUSTSEC-2026-0555
+      AUDIT_IGNORE: RUSTSEC-2025-0134,RUSTSEC-2023-0071,RUSTSEC-2024-0388,RUSTSEC-2026-0253,RUSTSEC-2024-0449,RUSTSEC-2025-0141,RUSTSEC-2026-0387,RUSTSEC-2026-0440,RUSTSEC-2026-0543,RUSTSEC-2026-0555,RUSTSEC-2026-0620,RUSTSEC-2026-0374
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -137,47 +137,43 @@ jobs:
       #   chrono is the workspace-wide date type and is required by sea-orm;
       #   chrono-tz comes with it for timezone handling. Neither has a
       #   maintained drop-in replacement yet. Drop both once one exists.
+      # - RUSTSEC-2026-0374 (basic-toml 0.1.10): archived by its author; no
+      #   vulnerability reported. No workspace crate uses it. Its only
+      #   dependent is i18n-config, whose only dependents are the
+      #   i18n-embed-fl and i18n-embed-impl proc-macros. They read age's own
+      #   i18n.toml while compiling age (microsandbox's `local` feature ->
+      #   age), so basic-toml runs inside the compiler and is not linked into
+      #   any Temps binary. Checked 2026-12-07: every i18n-config release
+      #   since 0.4.7 uses basic-toml, every i18n-embed-fl/-impl release
+      #   requires `i18n-config ^0.4.7`, and every age release (through
+      #   0.13.0) uses those, so no upgrade drops it. A temps-core guard test
+      #   fails if basic-toml or i18n-config gains another dependent. Drop
+      #   this entry once i18n-config moves to the `toml` crate.
       #
-      # The three below are vulnerability/unsoundness advisories (not "unmaintained"
+      # The four below are vulnerability/unsoundness advisories (not "unmaintained"
       # notices). A version bump here cannot clear any of them: either no fix is
       # released, or an upstream crate still requires the affected copy.
       # See also the RSA reachability analysis under Dependency Overrides in Cargo.toml.
-      # - RUSTSEC-2023-0071 (rsa, Marvin Attack). Locked paths and how each
-      #   uses RSA:
-      #   rsa 0.9.10:
-      #   * jsonwebtoken 10 <- octocrab (temps-git, temps-deployments).
-      #   * direct in temps-dns (providers/gcp.rs sign_rs256): GCP Cloud DNS
-      #     service-account JWT *signing*.
-      #   * openidconnect <- temps-auth: OIDC id_token signature
-      #     *verification* (public-key op).
-      #   * direct in temps-email-tracking (sns.rs verify_pkcs1v15): AWS SNS
-      #     message signature *verification* only (public key from the SNS
-      #     signing cert).
-      #   * sqlx-mysql <- sqlx (built because the workspace sqlx enables the
-      #     `mysql` feature): caching_sha2/sha256_password auth on non-TLS
-      #     connections RSA-OAEP *encrypts* the password to the server's
-      #     public key -- encryption, never decryption.
-      #   * dev-dependency only: temps-traefik-discovery (cert_validator.rs test
-      #     module generates throwaway RSA keys) and the
-      #     examples/google-indexing-plugin test module (keygen).
-      #   rsa 0.10.0:
-      #   * jsonwebtoken 12 direct in temps-git, temps-core, temps-ci-tokens
-      #     and examples/google-indexing-plugin: GitHub App and plugin RS256
-      #     JWT *signing* (temps-git github.rs, github_provider.rs,
-      #     git_provider_manager.rs) and RS256 JWT *verification*
-      #     (temps-core gate_access.rs, temps-ci-tokens ci_dispatch.rs).
-      #   * russh/ssh-key <- temps-nodes for SSH node enrollment, where RSA is
-      #     only used for host-key/user-key signatures and verification -- no
-      #     RSA decryption path exists in SSH2.
-      #   Marvin Attack is a chosen-ciphertext *decryption* oracle attack;
-      #   no workspace code calls RSA decryption (no Pkcs1v15Encrypt/Oaep
-      #   decrypt on any input; every `.decrypt(` in the workspace is the
-      #   AES-GCM EncryptionService/CookieCrypto). Uses are signing,
-      #   verification, client-side encryption, and test keygen. The
-      #   signing timing side-channel has not been independently assessed;
-      #   network latency alone does not prove it unobservable. This exception
-      #   requires maintainer risk review. No fixed `rsa` release exists upstream
-      #   yet -- tracked for a ring/aws-lc-rs-backed signing migration.
+      # - RUSTSEC-2023-0071 (rsa, Marvin Attack; fixed in rsa 0.10.0). Every
+      #   workspace crate uses rsa 0.10.0 directly, as do jsonwebtoken 12 and
+      #   russh/ssh-key. rsa 0.9.10 stays in Cargo.lock only because two
+      #   upstream crates have no release that accepts 0.10, and neither runs
+      #   an RSA private-key operation:
+      #   * openidconnect 4.1.0 <- temps-auth. Its latest release requires
+      #     rsa ^0.9.2 (the rsa 0.10 upgrade is open upstream, unreleased).
+      #     Temps uses it to *verify* OIDC id_token signatures with the IdP's
+      #     public keys; its private signing key type (CoreRsaPrivateSigningKey)
+      #     is used only in temps-auth's test module.
+      #   * sqlx-mysql 0.8.6 <- sqlx 0.8 (the workspace sqlx enables `mysql`).
+      #     caching_sha2/sha256_password auth on non-TLS connections RSA-OAEP
+      #     *encrypts* the password to the server's public key -- encryption,
+      #     never decryption. sqlx 0.9 uses rsa 0.10, but moving needs the
+      #     sea-orm 1 -> 2 migration: temps-schema and temps-workflows hand
+      #     sea-orm's sqlx 0.8 pool to sqlx code.
+      #   Marvin recovers a private key by timing private-key operations
+      #   (decryption, and signing in the same code path); no rsa 0.9 path
+      #   performs one. Drop this entry once openidconnect releases rsa 0.10
+      #   support and sqlx moves to 0.9.
       # - RUSTSEC-2026-0253 (lru 0.16.4): the locked aws-sdk-s3 uses this
       #   series for S3ExpressIdentityCache. Its key has no custom Drop,
       #   and the cache uses get_or_insert_mut. Moving S3 to lru 0.18
@@ -187,13 +183,26 @@ jobs:
       #   Cargo.lock has 0.7.11 for the copy that russh/rsa pulls in. The 0.5.5
       #   copy is required by elliptic-curve 0.13 and aws-sigv4 1.5.1.
       #   Drop this entry once all consumers support the fixed series.
+      # - RUSTSEC-2026-0620 (curve25519-dalek: wrong scalar multiplication on
+      #   the AVX-512 backend; fixed in >= 5.1.0). Every other copy is 5.1.0.
+      #   The 4.1.3 copy comes from microsandbox (its `local` feature needs
+      #   `age`) -> age -> x25519-dalek 2; every released age (0.11.5, 0.12.1)
+      #   still requires curve25519-dalek ^4, which has no fixed release.
+      #   Upstream's advisory scopes 4.0.0-4.1.3 to builds with a *nightly*
+      #   rustc on an AVX-512 CPU: the crate's build script sets `cfg(nightly)`
+      #   only for nightly, and the AVX-512 backend is compiled only under it.
+      #   rust-toolchain.toml pins a stable release, so Temps binaries contain
+      #   the serial/AVX2 backends only. A temps-core guard test fails if the
+      #   toolchain stops being a stable release, if anything but age reaches
+      #   the 4.x copy, or if an affected 5.x copy returns. Drop this entry once
+      #   age moves to x25519-dalek 3 / curve25519-dalek 5.1.
       # Remove an entry once its upstream is fixed/replaced.
       # Install a checksum-verified release binary before audit-check runs.
       # audit-check otherwise compiles cargo-audit from a newly-resolved
       # dependency graph, which can fail independently of this repository's
       # Cargo.lock (for example, when an upstream build-only crate is broken).
       - name: Install cargo-audit
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
         with:
           tool: cargo-audit@0.22.2
           fallback: none
@@ -242,7 +251,7 @@ jobs:
           toolchain: 1.99.1
 
       - name: Install cargo-deny
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
         with:
           tool: cargo-deny@0.20.2
           fallback: none

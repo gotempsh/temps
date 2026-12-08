@@ -51,7 +51,7 @@ impl From<RestoreError> for Problem {
             RestoreError::BackupDeleting { .. } => problemdetails::new(StatusCode::CONFLICT)
                 .with_title("Backup deletion in progress")
                 .with_detail(error.to_string()),
-            RestoreError::BackupNotRestorable { .. } => problemdetails::new(StatusCode::CONFLICT)
+            RestoreError::BackupNotRestorable { .. } | RestoreError::BackupIncomplete { .. } => problemdetails::new(StatusCode::CONFLICT)
                 .with_title("Backup Not Restorable")
                 .with_detail(error.to_string()),
             RestoreError::CrossServiceRestoreNotConfirmed { .. } => {
@@ -146,6 +146,11 @@ impl From<RestoreError> for Problem {
             RestoreError::StagedRestoreStillRunning { restore_run_id, .. } => problemdetails::new(StatusCode::CONFLICT)
                 .with_title("Restore download still active")
                 .with_detail(format!("The staged download for restore run {restore_run_id} could not be confirmed stopped.")),
+            RestoreError::NewServiceHelpersNotStopped { restore_run_id, ref service_name, .. } => problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Restore helper still active")
+                .with_detail(format!(
+                    "Restore run {restore_run_id} failed and a helper writing into the new service '{service_name}' could not be confirmed stopped; the service is kept until it is."
+                )),
             RestoreError::Encryption { .. } => restore_internal_problem("Could not read or protect restore settings", &error),
             RestoreError::ExternalService { .. } => restore_internal_problem("Database service restore failed", &error),
             RestoreError::Internal { .. } => restore_internal_problem("Restore worker state is inconsistent", &error),
@@ -433,7 +438,7 @@ async fn filter_accessible_restore_runs(
     )
     .await?;
 
-    let caller_is_admin = auth.is_admin() || auth.has_role(&temps_auth::Role::PlatformAdmin);
+    let caller_is_admin = auth.bypasses_project_membership();
     let project_aware = auth.project_id().is_some() || app_state.project_access_checker.is_some();
 
     Ok(runs
@@ -489,7 +494,7 @@ fn restore_source_visible(
 // `service_id`, no project scoping" gap.
 use crate::handlers::authz::{
     accessible_service_ids, require_service_access, require_services_access,
-    visible_linked_projects,
+    require_whole_services_access, visible_linked_projects,
 };
 
 #[utoipa::path(
@@ -582,10 +587,12 @@ async fn start_restore(
             }
         }
     };
-    require_service_access(
+    // A restore writes into the target: on a server shared by several
+    // projects, every one of them.
+    require_whole_services_access(
         &app_state,
         &auth,
-        id,
+        &[id],
         target_permission,
         "target service",
         "restore",
@@ -917,7 +924,9 @@ async fn require_restore_source_access(
                     ));
             }
 
-            require_services_access(
+            // Every project linked to a source: a backup of a server shared
+            // by several projects holds all of their data.
+            require_whole_services_access(
                 app_state,
                 auth,
                 &source_service_ids,
@@ -1200,6 +1209,8 @@ mod tests {
                 healthcheck_start_period_secs: None,
                 healthcheck_timeout_secs: None,
                 healthcheck_retries: None,
+                claim_token: None,
+                claim_heartbeat_at: None,
             }
         }
 
@@ -1536,6 +1547,26 @@ mod tests {
         }
         .into();
         assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn a_kept_new_service_is_a_conflict_naming_the_run_and_service() {
+        let problem: Problem = RestoreError::NewServiceHelpersNotStopped {
+            restore_run_id: 3,
+            service_name: "orders-copy".into(),
+            source: temps_providers::externalsvc::restore_helper::RestoreFenceError::List {
+                target_container: "postgres-orders-copy".into(),
+                reason: "docker unreachable".into(),
+            },
+            failure: Box::new(RestoreError::Internal {
+                reason: "exec failed".into(),
+            }),
+        }
+        .into();
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("Restore run 3"), "{detail}");
+        assert!(detail.contains("'orders-copy'"), "{detail}");
     }
 
     #[test]

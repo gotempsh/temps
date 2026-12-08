@@ -20,6 +20,7 @@ use thiserror::Error;
 use temps_auth::oidc_service::ManagedCloudOidcConfig;
 use temps_cloud_client::CloudFeatureSwitches;
 
+use crate::bootstrap_external_url::{supplied_external_url, SuppliedExternalUrl};
 use crate::service::CloudServiceError;
 
 /// Filename Temps Cloud writes under the instance's `TEMPS_DATA_DIR`.
@@ -245,6 +246,7 @@ pub enum ConsoleOidcBootstrapOutcome {
         client_id: String,
         consent: ConsoleAccessConsent,
         telemetry: TelemetryConsent,
+        external_url: SuppliedExternalUrl,
     },
 }
 
@@ -309,6 +311,8 @@ where
         TelemetryConsent::NotRequested
     };
 
+    let external_url = supplied_external_url(&bytes);
+
     let consent = apply(config)
         .await
         .map_err(|failure| ConsoleOidcBootstrapError::Apply {
@@ -332,6 +336,7 @@ where
         client_id,
         consent,
         telemetry,
+        external_url,
     })
 }
 
@@ -464,6 +469,7 @@ mod tests {
                 client_id: "abc123".to_string(),
                 consent: ConsoleAccessConsent::AlreadyEnabled,
                 telemetry: TelemetryConsent::NotRequested,
+                external_url: SuppliedExternalUrl::NotSupplied,
             }
         );
         assert!(

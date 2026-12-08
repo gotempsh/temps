@@ -555,10 +555,12 @@ pub(super) async fn run_pg_dumpall_sidecar(
         cmd: Some(vec!["86400".to_string()]),
         env: Some(vec![password_env.clone()]),
         user: Some("root".to_string()),
-        host_config: Some(bollard::models::HostConfig {
-            oom_score_adj: Some(-500),
-            ..Default::default()
-        }),
+        host_config: Some(temps_docker_util::helper_limits::with_helper_memory_limit(
+            bollard::models::HostConfig {
+                oom_score_adj: Some(-500),
+                ..Default::default()
+            },
+        )),
         networking_config: Some(bollard::models::NetworkingConfig {
             endpoints_config: Some(std::collections::HashMap::from([(
                 spec.network.to_string(),
@@ -602,14 +604,21 @@ pub(super) async fn run_pg_dumpall_sidecar(
 
         // pg_dumpall dumps the entire cluster (all DBs, roles, tablespaces);
         // `--database` is just the bootstrap connection target.
-        let pg_dump_shell_cmd = format!(
-            "mkdir -p /backup && pg_dumpall --clean --if-exists --no-password --host={} --port={} --username={} --database={} 2>{} | gzip > {}",
+        let dump = format!(
+            "pg_dumpall --clean --if-exists --no-password --host={} --port={} --username={} --database={} 2>{}",
             shell_escape(spec.host),
             shell_escape(spec.port),
             shell_escape(spec.username),
             shell_escape(spec.database),
             container_stderr_path,
-            container_backup_path,
+        );
+        let pg_dump_shell_cmd = format!(
+            "mkdir -p /backup || exit 1\n{}",
+            temps_docker_util::dump_script::gzip_output_script(
+                &dump,
+                &container_backup_path,
+                "/tmp/temps-dump.status",
+            )
         );
 
         let exec_result = crate::externalsvc::exec_util::run_exec(
@@ -886,6 +895,27 @@ mod tests {
             )
             .await
             .map_err(|e| e.to_string())?;
+
+            // A dump that fails is an error: gzip alone would still succeed.
+            let failed = run_pg_dumpall_sidecar(
+                &docker,
+                &PgDumpallSidecar {
+                    image: IMAGE,
+                    network,
+                    host: &address,
+                    port: POSTGRES_INTERNAL_PORT,
+                    username: "postgres",
+                    password: "wrong-password",
+                    database: "postgres",
+                },
+                host_dir.path(),
+            )
+            .await;
+            match failed {
+                Err(PgDumpallSidecarError::Export { diagnostics, .. })
+                    if diagnostics.contains("could not connect") => {}
+                other => return Err(format!("a refused dump must fail: {other:?}")),
+            }
 
             let compressed = std::fs::read(&dump).map_err(|e| e.to_string())?;
             let mut sql = String::new();

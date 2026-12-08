@@ -115,6 +115,45 @@ fn a_caller_from_another_project_without_a_grant_is_refused() {
     );
 }
 
+/// ADR-104 D10 (F-app-3): with workers, a replica on the control plane is
+/// answered with the control plane's own proxy, which must admit it for its
+/// project even though the route's other replicas run on workers, and must
+/// still refuse another project's replica on the control plane without a
+/// grant.
+#[test]
+fn with_workers_a_control_plane_replica_is_admitted_for_its_project_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let replicas = |host: &str, project_id: i32, environment_id: i32, prefix: &str| {
+        let mut route = dto(host, project_id, environment_id, &format!("{prefix}-cp"));
+        // Two replicas on workers, reached over the overlay.
+        for (index, address) in ["10.205.0.5:3000", "10.206.0.5:3000"].iter().enumerate() {
+            route.backends.push(RouteBackendDto {
+                address: address.to_string(),
+                container_id: Some(format!("{prefix}-worker-{index}")),
+                container_name: None,
+            });
+        }
+        route
+    };
+    let routes = vec![
+        replicas(API_HOST, API_PROJECT, API_ENV, "api"),
+        replicas(WORKER_HOST, WORKER_PROJECT, WORKER_ENV, "worker"),
+    ];
+    let store = RouteStore::new(snapshot_path(dir.path()));
+    store.apply_snapshot(9, routes.into_iter().map(route_entry).collect());
+
+    assert_eq!(
+        decision(&store, "api-cp", API_HOST),
+        AccessDecision::SameProject {
+            caller_project_id: API_PROJECT
+        }
+    );
+    assert_eq!(
+        decision(&store, "worker-cp", API_HOST),
+        AccessDecision::Denied(DenyReason::NotGranted)
+    );
+}
+
 #[test]
 fn a_grant_admits_the_caller_project_on_the_target_only() {
     let (_dir, store) = store_with(&[grant(
@@ -219,4 +258,54 @@ async fn a_supervisor_that_stops_in_time_is_left_to_finish() {
     });
     assert!(!finish_or_abort(&mut task, Duration::from_secs(10)).await);
     assert!(task.is_finished());
+}
+
+fn addresses(list: &[&str]) -> Vec<String> {
+    list.iter().map(|address| address.to_string()).collect()
+}
+
+/// Issue #2251: the public proxy on `0.0.0.0:80` owns the gateway's port 80,
+/// so the internal proxy must never fall back to it. Otherwise, on a host
+/// where the redirect cannot be installed, it binds `<gateway>:80` first and
+/// the public proxy can no longer bind `0.0.0.0:80`.
+#[test]
+fn a_public_proxy_on_port_80_of_every_address_keeps_the_fallback_off_it() {
+    let gateway: IpAddr = "172.20.0.1".parse().unwrap();
+    for public in [
+        &["0.0.0.0:80", "0.0.0.0:443"][..],
+        &["[::]:80"],
+        &["172.20.0.1:80"],
+        &[" 0.0.0.0:80 "],
+        // Not an IP literal: what it resolves to is unknown, so port 80 is
+        // assumed to cover the gateway.
+        &["localhost:80"],
+        // TLS configured on port 80 holds it just the same.
+        &["127.0.0.1:8080", "0.0.0.0:80"],
+    ] {
+        let fallback = direct_fallback(gateway, &addresses(public));
+        assert!(
+            matches!(&fallback, DirectFallback::Reserved { holder } if holder.ends_with(":80")),
+            "{public:?}: {fallback:?}"
+        );
+    }
+}
+
+/// A public proxy that leaves the gateway's port 80 free keeps the fallback,
+/// as on a worker.
+#[test]
+fn a_public_proxy_elsewhere_keeps_the_fallback() {
+    let gateway: IpAddr = "172.20.0.1".parse().unwrap();
+    for public in [
+        &["127.0.0.1:80"][..],
+        &["0.0.0.0:8080", "0.0.0.0:8443"],
+        &["192.168.1.10:80"],
+        &["localhost:8080"],
+        &[],
+    ] {
+        assert_eq!(
+            direct_fallback(gateway, &addresses(public)),
+            DirectFallback::Allowed,
+            "{public:?}"
+        );
+    }
 }

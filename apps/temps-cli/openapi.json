@@ -2954,6 +2954,18 @@
               "string",
               "null"
             ]
+          },
+          "stopped_sandbox_retention_days": {
+            "default": null,
+            "description": "Days an *ephemeral* sandbox may stay stopped before Temps destroys it,\ncounted from when it stopped (idle expiry, or a pause through\n`POST /v1/sandboxes/{id}/pause`; `POST /v1/sandboxes/{id}/stop`\ndestroys a sandbox at once). A sandbox paused before its idle deadline\nis also kept until that deadline is this many days old, so it can stay\nstopped longer than the period. An ephemeral sandbox cannot be used\nwhile stopped, only resumed, so one left stopped keeps its container,\nvolumes and work directory for nothing. Workspace sandboxes, AI\napplication workspaces and agent-run sandboxes are never destroyed by\nthis. Omitted from a settings save, the stored value is kept; `null`\nmeans the default of 7 days; `0` keeps stopped sandboxes forever.",
+            "example": 7,
+            "format": "int32",
+            "maximum": 3650,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -3038,6 +3050,16 @@
           },
           "sandbox_backend": {
             "type": "string"
+          },
+          "stopped_sandbox_retention_days": {
+            "description": "Days a stopped ephemeral sandbox is kept before it is destroyed;\n`null` = the default (7), `0` = keep stopped sandboxes forever.\nWorkspace sandboxes are never destroyed by this.",
+            "format": "int32",
+            "maximum": 3650,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
@@ -5614,7 +5636,8 @@
               "network_mode": "full",
               "providers": {},
               "runtime": "node",
-              "sandbox_backend": null
+              "sandbox_backend": null,
+              "stopped_sandbox_retention_days": null
             }
           },
           "ai_chat_limits": {
@@ -5708,6 +5731,7 @@
               "backups_enabled": false,
               "console_access_enabled": false,
               "notifications_enabled": false,
+              "supplied_external_url": null,
               "telemetry_bulk_anomaly_factor": null,
               "telemetry_bulk_rate_limit_spans_per_sec": null,
               "telemetry_consent_bootstrapped": false,
@@ -6132,6 +6156,14 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "unrouted_hosts": {
+            "$ref": "#/components/schemas/UnroutedHostSettings",
+            "default": {
+              "allowed_hosts": [],
+              "block": true
+            },
+            "description": "What a hostname under `preview_domain` that no application uses\nanswers: a 404, or the console for the hosts listed here."
           }
         },
         "type": "object"
@@ -6375,11 +6407,16 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "unrouted_hosts": {
+            "$ref": "#/components/schemas/UnroutedHostSettings",
+            "description": "What a hostname under `preview_domain` that no application uses\nanswers, and the hostnames that still reach Temps."
           }
         },
         "required": [
           "plugin_installation_reporting_enabled",
           "preview_domain",
+          "unrouted_hosts",
           "cloudflare_new_projects",
           "bunny_new_projects",
           "proxy_port",
@@ -7165,6 +7202,33 @@
         ],
         "type": "object"
       },
+      "ApproveNodeLabelsRequest": {
+        "properties": {
+          "labels": {
+            "description": "The node's `reported_labels` as they were shown. The approval is refused\nwhen the node asks for anything else by now."
+          }
+        },
+        "required": [
+          "labels"
+        ],
+        "type": "object"
+      },
+      "ApproveNodeLabelsResponse": {
+        "properties": {
+          "labels": {
+            "description": "The labels the node has now."
+          },
+          "node_id": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "node_id",
+          "labels"
+        ],
+        "type": "object"
+      },
       "ApproveSandboxService": {
         "additionalProperties": false,
         "properties": {
@@ -7512,6 +7576,21 @@
         },
         "required": [
           "mount_path"
+        ],
+        "type": "object"
+      },
+      "AttachSandboxProjectBody": {
+        "additionalProperties": false,
+        "description": "Request body for `PUT /v1/sandboxes/{id}/project`.",
+        "properties": {
+          "project_id": {
+            "description": "The project to attach. The caller needs access to it.",
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "project_id"
         ],
         "type": "object"
       },
@@ -8855,6 +8934,26 @@
         ],
         "type": "object"
       },
+      "AutomaticPlacement": {
+        "description": "Whether a sandbox created without a node could be placed right now, and\nwhy not. Shown on the placement settings so an allow-list that leaves\nautomatic placement nowhere to go (only dedicated workers, say) is caught\nwhen it is saved rather than on the next create.",
+        "properties": {
+          "available": {
+            "description": "A create that names no node would find a node.",
+            "type": "boolean"
+          },
+          "reason": {
+            "description": "Why it would not, phrased as the create would fail; `null` when\n`available`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "available"
+        ],
+        "type": "object"
+      },
       "AvailableAiProviderDto": {
         "properties": {
           "auth_source": {
@@ -9399,6 +9498,32 @@
           "tags",
           "target_all_services",
           "include_control_plane"
+        ],
+        "type": "object"
+      },
+      "BackupStorageStatus": {
+        "description": "Whether this Temps can keep backups. Needs no administrator to read.",
+        "properties": {
+          "configured": {
+            "type": "boolean"
+          },
+          "reason": {
+            "description": "What is missing, when not configured.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "setup_path": {
+            "description": "Where an administrator configures it, when not configured.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "configured"
         ],
         "type": "object"
       },
@@ -13249,6 +13374,14 @@
             "description": "Explicit consent to send notifications through managed providers.",
             "type": "boolean"
           },
+          "supplied_external_url": {
+            "default": null,
+            "description": "The `external_url` Temps Cloud last supplied to a control plane it\nhosts (ADR-045). While `external_url` still holds it, Cloud may replace\nit; a value the operator chose is never touched. Written only by\n`ConfigService::apply_cloud_external_url`. `None` on a self-hosted\ninstance.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "telemetry_bulk_anomaly_factor": {
             "default": null,
             "description": "ADR-042 §6.3: how far a project's shipped bytes may exceed its pre-send\nestimate before the bulk activation stops that project.\n\n`None` — the default — resolves to\n[`DEFAULT_CLOUD_TELEMETRY_BULK_ANOMALY_FACTOR`]. The guard exists because\nan estimate that is wrong by an order of magnitude means a bug, and *a\nbug that costs money should stop* rather than run away with a customer's\negress spend on a path that has no human confirm behind it.\n\nAn operator setting on the singleton `settings` row rather than an\nenvironment variable, per CLAUDE.md: the right multiple depends on how\nheterogeneous that instance's spans actually are, which only the operator\nrunning it can know, and they must be able to widen it — or narrow it —\nwithout restarting the binary mid-activation.\n\nBelow `1.0` every project would pause on its first chunk, and above\n[`MAX_CLOUD_TELEMETRY_BULK_ANOMALY_FACTOR`] the guard stops being a\ntuning knob and becomes an off switch. The settings write path rejects\nvalues outside that range, and the effective value is clamped on read\nbesides; see [`CloudSettings::effective_bulk_anomaly_factor`].\n\nThe schema bounds below are documentation for a client; they are not\nwhat enforces this. The server validates the range on write.",
@@ -13598,6 +13731,25 @@
         ],
         "type": "object"
       },
+      "ClusterDnsAction": {
+        "description": "What the operator can do about a container that cannot resolve overlay\nnames. Nothing is done on their behalf.",
+        "enum": [
+          "recreate_container",
+          "stop_and_start_service"
+        ],
+        "type": "string"
+      },
+      "ClusterDnsReadiness": {
+        "description": "Whether a service's container resolves overlay names.",
+        "enum": [
+          "disabled",
+          "not_needed",
+          "ready",
+          "created_before_cluster_dns",
+          "unknown"
+        ],
+        "type": "string"
+      },
       "ClusterDnsResolversResponse": {
         "description": "`GET /cluster/dns/resolvers`.",
         "properties": {
@@ -13713,6 +13865,13 @@
             "example": "2025-10-12T12:15:47.609192Z",
             "type": "string"
           },
+          "fenced_members": {
+            "description": "Members Temps made read-only because the failover monitor is demoting\nthem while they still reported a writable state, so they could take\nno write the new primary would lose.",
+            "items": {
+              "$ref": "#/components/schemas/FencedMemberStatus"
+            },
+            "type": "array"
+          },
           "members": {
             "items": {
               "$ref": "#/components/schemas/ClusterMemberHealthResponse"
@@ -13734,6 +13893,17 @@
           "protection": {
             "$ref": "#/components/schemas/ClusterProtectionResponse",
             "description": "Whether a standby could take over if the primary failed now. A new\ncluster accepts SQL before its first standby is `secondary`; until\nthen this is `not_protected`."
+          },
+          "switchover": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SwitchoverStatus",
+                "description": "The cluster's last planned switchover (Promote), while this process\nremembers it: its phase and what it left the old primary as."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -19013,6 +19183,54 @@
         ],
         "type": "object"
       },
+      "CreateDatabaseBackupRequest": {
+        "description": "Which database to back up now.",
+        "properties": {
+          "database": {
+            "description": "The database's name, as `GET /projects/{project_id}/databases` lists it.",
+            "type": "string"
+          },
+          "service_id": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "service_id",
+          "database"
+        ],
+        "type": "object"
+      },
+      "CreateDatabaseBackupScheduleRequest": {
+        "properties": {
+          "cron_expression": {
+            "description": "Six fields, seconds first, in UTC, at most hourly (`0 0 3 * * *`).",
+            "type": "string"
+          },
+          "database": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "retention_days": {
+            "description": "Days each scheduled dump is kept, 1 to 3650.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "service_id": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "service_id",
+          "database",
+          "cron_expression",
+          "retention_days"
+        ],
+        "type": "object"
+      },
       "CreateDeliveryProfileRequest": {
         "properties": {
           "bunny_api_key": {
@@ -19975,13 +20193,19 @@
             "type": "string"
           },
           "signing_secret": {
-            "$ref": "#/components/schemas/SecretString",
-            "description": "Signing secret from the provider's dashboard."
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SecretString",
+                "description": "Signing secret from the provider's dashboard. Leave it out to get the\nwebhook URL first: the integration is created as `awaiting_secret`\nand refuses every delivery until the secret is set with\n`update-secret`. Surrounding whitespace is removed; an empty value is\nrejected."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
-          "provider",
-          "signing_secret"
+          "provider"
         ],
         "type": "object"
       },
@@ -20287,6 +20511,20 @@
       },
       "CreateMonitorRequest": {
         "properties": {
+          "accepted_statuses": {
+            "description": "Status codes that count as healthy: codes (`\"401\"`), classes (`\"2xx\"`)\nand inclusive ranges (`\"200-299\"`), at most 10. Omitted or empty means\nthe default, any response below 500.",
+            "example": [
+              "2xx",
+              "401"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "check_interval_seconds": {
             "description": "How often to probe, in seconds. Defaults to 60 when omitted.\n\n**Clamped, not rejected**: values below 30 are stored as 30 and\nnon-positive values as 60, and the created monitor comes back with the\nclamped value — so the response always reports the interval the\nscheduler will actually use.",
             "format": "int32",
@@ -20653,6 +20891,28 @@
         ],
         "type": "object"
       },
+      "CreateProjectEmailDomainRequest": {
+        "description": "Request body for registering a new sender domain for one project.",
+        "properties": {
+          "domain": {
+            "description": "Domain name, registered for this project only (e.g., \"updates.example.com\")",
+            "example": "updates.example.com",
+            "type": "string"
+          },
+          "provider_id": {
+            "description": "Provider that registers the domain. Optional when exactly one active\nprovider is configured.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "domain"
+        ],
+        "type": "object"
+      },
       "CreateProjectFromTemplateRequest": {
         "description": "Request to create a project from a template\n\nSupports three deploy modes:\n  * **Native image service mode** — curated service templates deploy a\n    digest-pinned container image and retain their template release identity,\n    runtime configuration, and managed-service bindings.\n  * **Fork mode** — when `git_provider_connection_id` is set, the template\n    repo is cloned into a new repository under the user's Git account and the\n    project tracks that fork (git-push deploys, automatic deploy on push).\n  * **One-click public-repo mode** — when `git_provider_connection_id` is\n    omitted, the project deploys directly from the template's public source\n    repository (no fork, no Git account required). This is the activation\n    path: a brand-new user with no Git provider connected can still deploy a\n    demo in one click. `repository_name` / `repository_owner` are ignored in\n    this mode, and automatic-deploy-on-push is unavailable (there is no fork\n    to receive webhooks).",
         "properties": {
@@ -20880,6 +21140,48 @@
         ],
         "type": "object"
       },
+      "CreateProjectManagedService": {
+        "description": "A managed service (a database, a cache, object storage) to create with a\nnew project and link to it, so one request sets up the project and what\nit needs. If any part of the request fails, the project and every service\nit created are removed.",
+        "properties": {
+          "env_aliases": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Variable aliases for the service's link: app name → injected name,\nsuch as `{\"DATABASE_URL\": \"POSTGRES_URL\"}`.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "name": {
+            "description": "Name of the new service; no other service may have it.",
+            "example": "shop-db",
+            "type": "string"
+          },
+          "parameters": {
+            "additionalProperties": {},
+            "description": "Service-type-specific configuration, as for\n`POST /external-services`. Read\n`GET /external-services/types/{service_type}/parameters` for the\nschema; credentials it marks as generated may be left out.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "service_type": {
+            "$ref": "#/components/schemas/CreatableServiceTypeRoute"
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "service_type"
+        ],
+        "type": "object"
+      },
       "CreateProjectRequest": {
         "properties": {
           "automatic_deploy": {
@@ -20988,6 +21290,13 @@
           },
           "main_branch": {
             "type": "string"
+          },
+          "managed_services": {
+            "description": "Managed services to create with the project and link to it, in one\nrequest: if a service fails to start, or a variable or link cannot be\nwritten, the project and every service created for it are removed. If\na removal fails as well, the error names each project or service left\nbehind, to delete before retrying. Needs `external_services:create` and\n`external_services:write`. Standalone services on this server only;\ncreate a cluster or a service on a worker node on its own and link it\nwith `storage_service_ids`. Only accepted on creation.",
+            "items": {
+              "$ref": "#/components/schemas/CreateProjectManagedService"
+            },
+            "type": "array"
           },
           "name": {
             "type": "string"
@@ -21254,10 +21563,10 @@
         "properties": {
           "access_key_id": {
             "$ref": "#/components/schemas/SecretString",
-            "description": "Access key ID of the bucket's credentials, for example `AKIA...` on AWS."
+            "description": "Access key ID of the bucket's credentials, for example `AKIA...` on AWS.\nRequired, except with `backing_service_id`: left out together with\n`secret_key`, the managed service's own keys are used."
           },
           "backing_service_id": {
-            "description": "Managed RustFS/S3 service that supplies this destination. When set,\nschedules using this source can never target that service itself.",
+            "description": "Managed RustFS/S3 service that supplies this destination. When set,\nschedules using this source can never target that service itself,\nand a missing endpoint, region and key pair are taken from it.",
             "format": "int32",
             "type": [
               "integer",
@@ -21271,7 +21580,7 @@
             "type": "string"
           },
           "endpoint": {
-            "description": "Optional endpoint for S3-compatible services like MinIO or RustFS,\nwith or without a scheme. Stored with an explicit scheme: without\none, `use_tls` decides it (plain `http://` when that is unset too).",
+            "description": "Optional endpoint for S3-compatible services like MinIO or RustFS,\nwith or without a scheme. Stored with an explicit scheme: without\none, `use_tls` decides it (plain `http://` when that is unset too).\nWith `backing_service_id` and no endpoint, the address the control\nplane reaches the managed service at is used; backups that run in a\ncontainer reach it by its internal name instead, unless both run on the control plane.",
             "example": "http://minio.example.com:9000",
             "type": [
               "string",
@@ -21298,11 +21607,12 @@
             "type": "string"
           },
           "region": {
+            "description": "Region of the bucket. Required, except with `backing_service_id`,\nwhere it defaults to `us-east-1` (what Temps-managed stores answer to).",
             "type": "string"
           },
           "secret_key": {
             "$ref": "#/components/schemas/SecretString",
-            "description": "Secret access key that goes with the access key ID. Shown once by the\nprovider; stored encrypted and never returned."
+            "description": "Secret access key that goes with the access key ID. Shown once by the\nprovider; stored encrypted and never returned. Left out with\n`access_key_id` when `backing_service_id` supplies them."
           },
           "use_tls": {
             "description": "Whether the endpoint is reached over TLS. Only needed for an endpoint\nentered without a scheme; one that conflicts with the endpoint's\nscheme is rejected.",
@@ -21327,10 +21637,7 @@
         "required": [
           "name",
           "bucket_name",
-          "bucket_path",
-          "access_key_id",
-          "secret_key",
-          "region"
+          "bucket_path"
         ],
         "type": "object"
       },
@@ -22883,6 +23190,7 @@
             ]
           },
           "current_status": {
+            "description": "Status of the latest check: \"operational\", \"degraded\",\n\"partial_outage\", \"major_outage\" or \"no_address\". \"unknown\" when there\nis no check, or when the latest one could not verify the application;\n`last_check_message` then says why.",
             "type": "string"
           },
           "downtime_seconds": {
@@ -22903,6 +23211,21 @@
           },
           "last_check_at": {
             "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_check_http_status": {
+            "description": "The status code the application answered the latest check with.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "last_check_message": {
+            "description": "Why the latest check has its status, for every status. `null` when\nthere is nothing to say, such as a 200.",
             "type": [
               "string",
               "null"
@@ -23651,6 +23974,242 @@
         ],
         "type": "object"
       },
+      "DatabaseBackupListResponse": {
+        "properties": {
+          "backups": {
+            "items": {
+              "$ref": "#/components/schemas/DatabaseBackupResponse"
+            },
+            "type": "array"
+          },
+          "page": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "backups",
+          "total",
+          "page",
+          "page_size"
+        ],
+        "type": "object"
+      },
+      "DatabaseBackupResponse": {
+        "description": "One dump of one database.",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_by": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "database": {
+            "type": "string"
+          },
+          "engine": {
+            "description": "`postgres` or `mariadb`.",
+            "type": "string"
+          },
+          "error_message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expires_at": {
+            "description": "When the schedule's retention deletes it; `None` for a manual backup,\nkept until deleted.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "finished_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "format": {
+            "description": "`pg_custom` (`pg_dump -Fc`, restore with `pg_restore`) or `sql_gzip`\n(gzipped SQL).",
+            "type": "string"
+          },
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "schedule_id": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "service_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "size_bytes": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "description": "`pending`, `running`, `completed`, `failed`, or `deleting` while its\nstored dump is being deleted. A `deleting` dump is never restored or\ndownloaded. A delete that did not finish (interrupted, or storage did\nnot answer) is retried by retention, or by deleting the dump again,\nonce an hour has passed since it started; until then deleting it\nagain returns 409. It stays `deleting` while its storage cannot be\nreached.",
+            "type": "string"
+          },
+          "trigger": {
+            "description": "`manual` or `scheduled`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "project_id",
+          "service_id",
+          "database",
+          "engine",
+          "format",
+          "status",
+          "trigger",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "DatabaseBackupScheduleListResponse": {
+        "properties": {
+          "page": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "schedules": {
+            "items": {
+              "$ref": "#/components/schemas/DatabaseBackupScheduleResponse"
+            },
+            "type": "array"
+          },
+          "total": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schedules",
+          "total",
+          "page",
+          "page_size"
+        ],
+        "type": "object"
+      },
+      "DatabaseBackupScheduleResponse": {
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_by": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "cron_expression": {
+            "description": "Six fields, seconds first, in UTC (`0 0 3 * * *`: daily at 03:00).",
+            "type": "string"
+          },
+          "database": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "last_run_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "next_run_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "retention_days": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "service_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "project_id",
+          "service_id",
+          "database",
+          "cron_expression",
+          "retention_days",
+          "enabled",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
       "DatabaseChoice": {
         "description": "A managed database for the template: one that exists, or a new one.",
         "oneOf": [
@@ -23697,6 +24256,14 @@
             "type": "object"
           }
         ]
+      },
+      "DatabaseEngine": {
+        "description": "The database engines a single database can be dumped from.",
+        "enum": [
+          "postgres",
+          "mariadb"
+        ],
+        "type": "string"
       },
       "DatabaseMetricsResponse": {
         "description": "Response for the per-database metrics breakdown.",
@@ -23802,6 +24369,119 @@
           "custom"
         ],
         "type": "string"
+      },
+      "DatabaseRestoreListResponse": {
+        "properties": {
+          "page": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "restores": {
+            "items": {
+              "$ref": "#/components/schemas/DatabaseRestoreResponse"
+            },
+            "type": "array"
+          },
+          "total": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "restores",
+          "total",
+          "page",
+          "page_size"
+        ],
+        "type": "object"
+      },
+      "DatabaseRestoreResponse": {
+        "description": "One dump loaded into a database on the same server.",
+        "properties": {
+          "backup_id": {
+            "description": "`None` once the dump was deleted.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_by": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "error_message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "finished_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "overwrite": {
+            "description": "An existing database was replaced.",
+            "type": "boolean"
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "service_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "source_database": {
+            "type": "string"
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "description": "`pending`, `running`, `completed` or `failed`.",
+            "type": "string"
+          },
+          "target_database": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "project_id",
+          "service_id",
+          "source_database",
+          "target_database",
+          "overwrite",
+          "status",
+          "created_at"
+        ],
+        "type": "object"
       },
       "DatacenterDetectionStatus": {
         "description": "Whether datacenter traffic can be detected on this instance at all.",
@@ -24587,7 +25267,7 @@
             ]
           },
           "stopTimeoutSeconds": {
-            "description": "How long, in seconds, a superseded deployment's containers get to\nfinish in-flight work after SIGTERM before they are killed, once a new\ndeployment has gone live. Raise it for long requests (uploads,\nexports, streaming responses, WebSockets).\nAn override is 1 to 3600 seconds. Absent on a project means the\nplatform default of 10 seconds; absent on an environment means it\ninherits the project's value, else the platform default.",
+            "description": "How long, in seconds, a deployment's containers get to finish\nin-flight work after their stop signal (SIGTERM unless the image sets\n`STOPSIGNAL`) before they are killed: once a new deployment (a\nredeploy or rollback) has gone live, and when a user stops, restarts,\npauses or tears them down. Idle sleep, the paused-deployment sweep and\nthe cleanup of a deployment that never went live keep the 10-second\ndefault; deleting the project removes its containers without waiting.\nRaise it for long requests or jobs (uploads, exports, builds,\nstreaming responses, WebSockets).\nAn override is 1 to 3600 seconds. Absent on a project means the\nplatform default of 10 seconds; absent on an environment means it\ninherits the project's value, else the platform default.",
             "format": "int32",
             "type": [
               "integer",
@@ -25027,6 +25707,7 @@
           "build_node_unreachable",
           "static_deploy_failed",
           "entrypoint_needs_capability",
+          "compose_volumes_in_checkout",
           "unknown"
         ],
         "type": "string"
@@ -26160,6 +26841,50 @@
             "type": "boolean"
           }
         },
+        "type": "object"
+      },
+      "DirectAccessResponse": {
+        "description": "One person's direct access to a project.",
+        "properties": {
+          "created_at": {
+            "example": "2026-12-07T12:15:47.609192Z",
+            "format": "date-time",
+            "type": "string"
+          },
+          "granted_by": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProjectUserSummary",
+                "description": "Who gave them access; `None` if that user no longer exists."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "role": {
+            "$ref": "#/components/schemas/TeamRole"
+          },
+          "updated_at": {
+            "example": "2026-12-07T12:15:47.609192Z",
+            "format": "date-time",
+            "type": "string"
+          },
+          "user": {
+            "$ref": "#/components/schemas/ProjectUserSummary"
+          }
+        },
+        "required": [
+          "project_id",
+          "user",
+          "role",
+          "created_at",
+          "updated_at"
+        ],
         "type": "object"
       },
       "Direction": {
@@ -29514,6 +30239,13 @@
           },
           "status": {
             "type": "string"
+          },
+          "warnings": {
+            "description": "What the operator should know about how workloads moved: a replacement\nthat shares a node with another replica because the configured\nreplicas cannot all run on separate eligible nodes (anti-affinity is a\npreference), or a redeploy whose image platforms could not be verified.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -29529,12 +30261,19 @@
         "description": "Progress of a node drain operation.",
         "properties": {
           "can_remove": {
-            "description": "Can the node be safely removed?",
+            "description": "Can the node be safely removed? Never while it hosts sandboxes or\nmanaged services (`hosted_services`).",
             "type": "boolean"
           },
           "drain_complete": {
             "description": "Whether the source node is empty and safe to remove. Replacement\ndeployments may still be converging asynchronously on other nodes.",
             "type": "boolean"
+          },
+          "hosted_services": {
+            "description": "Managed services and cluster members still on the node. Draining does\nnot move them; each has to be moved or deleted before the node can be\nremoved.",
+            "items": {
+              "$ref": "#/components/schemas/HostedServiceResponse"
+            },
+            "type": "array"
           },
           "message": {
             "type": "string"
@@ -32480,6 +33219,65 @@
         ],
         "type": "string"
       },
+      "EnvironmentLiveStatus": {
+        "description": "Whether one long-lived (non-preview) environment of a project serves a\ndeployment now, and which one.",
+        "properties": {
+          "deployment_id": {
+            "description": "The environment's current deployment, live or not. `null` when it has\nnever had one, or it was removed.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "deployment_state": {
+            "description": "State of `deployment_id` (`completed`, `deployed`, `paused`,\n`stopped`, ...).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "environment_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "environment_name": {
+            "type": "string"
+          },
+          "environment_slug": {
+            "type": "string"
+          },
+          "live_since": {
+            "description": "When the current deployment became ready to serve (its `ready_at`,\nelse when its deploy finished). A redeploy, rollback or promotion\nmakes a new current deployment, so this is usually when what is\nonline last changed. When a failed readiness check puts the previous\ndeployment back, that deployment keeps its original time, which can\npredate its return.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "online": {
+            "description": "The environment's current deployment is live (`deployed` or\n`completed`). An environment asleep on demand is still online: the\nnext request wakes it.",
+            "type": "boolean"
+          },
+          "production": {
+            "description": "The environment Temps treats as the project's production: the one\nnamed `production`, else the oldest. Exactly one per project.",
+            "type": "boolean"
+          },
+          "sleeping": {
+            "description": "The environment's stored on-demand sleep flag: when set, its\ncontainers were stopped for inactivity and start on the next request.\nIt can be set with nothing to wake (no current deployment), so read it\ntogether with `online`.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "environment_id",
+          "environment_slug",
+          "environment_name",
+          "production",
+          "online",
+          "sleeping"
+        ],
+        "type": "object"
+      },
       "EnvironmentReachability": {
         "description": "Everything about one environment's addresses.",
         "properties": {
@@ -35331,6 +36129,38 @@
         ],
         "type": "object"
       },
+      "ExcludedDomain": {
+        "description": "A domain found next to the imported workload that is **not** planned for\nits project, because it serves a different workload or because what it\nserves could not be determined. Also lists the paths of a planned domain\nthat another workload serves.",
+        "properties": {
+          "belongs_to": {
+            "description": "The workload it routes to on the source platform, when known",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "domain": {
+            "description": "Full domain name",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why it is not planned for this project",
+            "type": "string"
+          },
+          "what_to_do": {
+            "description": "What to do about it, unless it simply moves with the workload it\nbelongs to",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "domain",
+          "reason"
+        ],
+        "type": "object"
+      },
       "ExecBody": {
         "additionalProperties": false,
         "properties": {
@@ -35424,6 +36254,14 @@
           "session_id": {
             "description": "Session ID from plan creation",
             "type": "string"
+          },
+          "start": {
+            "default": true,
+            "description": "Whether to start the application once it is imported. Defaults to\n`true`. With `false` everything else in the plan still happens\n(project, environment, variables, services, domains, and the data that\ncan be copied), but no application container starts, and automatic\ndeploys are off until someone turns them on.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         },
         "required": [
@@ -36462,6 +37300,27 @@
         ],
         "type": "object"
       },
+      "FencedMemberStatus": {
+        "description": "A member Temps made read-only because the monitor is demoting it while\nit still reports a writable state.",
+        "properties": {
+          "member": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "since": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "member",
+          "reason",
+          "since"
+        ],
+        "type": "object"
+      },
       "FieldChoice": {
         "description": "One answer a [`FieldKind::Choice`] field offers.",
         "properties": {
@@ -36851,7 +37710,8 @@
         "enum": [
           "plain_http_served",
           "plain_http_not_chosen",
-          "plain_http_allowed"
+          "plain_http_allowed",
+          "certificate_expiring"
         ],
         "type": "string"
       },
@@ -40785,6 +41645,25 @@
         ],
         "type": "object"
       },
+      "GrantDirectAccessRequest": {
+        "additionalProperties": false,
+        "description": "Give one person access to a project.",
+        "properties": {
+          "role": {
+            "$ref": "#/components/schemas/TeamRole",
+            "description": "No higher than the caller's own role on the project."
+          },
+          "user_id": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "user_id",
+          "role"
+        ],
+        "type": "object"
+      },
       "GrantEnforcement": {
         "description": "Observed worker enforcement, independent of the requested authorization.",
         "enum": [
@@ -42195,7 +43074,7 @@
             ]
           },
           "labels": {
-            "description": "Updated node labels for scheduling (allows runtime label changes)."
+            "description": "The node's scheduling labels. Others than its own are only a request\n(ADR-124)."
           },
           "occupied_ranges": {
             "description": "The node's occupied IPv4 ranges (ADR 056), sent when they change.",
@@ -42228,6 +43107,17 @@
               "null"
             ]
           },
+          "overlay_addresses_observed": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ObservationStamp",
+                "description": "When the agent listed `overlay_addresses`, in its own order of\nobservations. A retry of a heartbeat carries the stamp it was first\nsent with. Absent from older agents, whose reports are followed in\narrival order."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "overlay_vxlan_vni": {
             "description": "The VXLAN network ID this node's overlay follows (ADR 062): that of\nthe last peer list it acted on. Absent from older agents, which run\nevery overlay on 42.",
             "format": "int32",
@@ -42256,6 +43146,17 @@
             "description": "Whether the instance reports in this heartbeat (ADR-055 §7) were\nrecorded. `false` when it carried none, when recording them failed,\nor when this process runs no node state stream: the node must keep\nresending them until a heartbeat answers `true`. The heartbeat itself\nstill succeeds, so a failed ingest never costs the node its liveness.\nAbsent from older servers, which agents read as `false`.",
             "type": "boolean"
           },
+          "labels_pending": {
+            "description": "Whether the labels in this heartbeat are not the node's own: they are\nused only once an operator approves them (ADR-124). Absent from older\nservers, which apply what a heartbeat reports.",
+            "type": "boolean"
+          },
+          "labels_refused": {
+            "description": "Why the labels in this heartbeat are not kept for approval. Absent when\nthey are.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "message": {
             "type": "string"
           },
@@ -42266,7 +43167,8 @@
         "required": [
           "status",
           "message",
-          "instances_accepted"
+          "instances_accepted",
+          "labels_pending"
         ],
         "type": "object"
       },
@@ -42559,6 +43461,47 @@
           "eligible",
           "keep_prepared",
           "stale_images"
+        ],
+        "type": "object"
+      },
+      "HostedServiceResponse": {
+        "description": "A managed service on a node, or a member of one, that draining does not\nmove: the node cannot be removed while any remain (F-node-2).",
+        "properties": {
+          "description": {
+            "description": "One line naming it, e.g. `postgres 'orders' (id 4) member\n'orders-node-2' (replica)`.",
+            "type": "string"
+          },
+          "member": {
+            "description": "The cluster member's container on the node; absent for a service that\nruns on the node as a whole.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "member_role": {
+            "description": "The member's role in its cluster (`primary`, `replica`, `monitor`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "service_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "service_name": {
+            "type": "string"
+          },
+          "service_type": {
+            "description": "`postgres`, `redis`, ...",
+            "type": "string"
+          }
+        },
+        "required": [
+          "service_id",
+          "service_name",
+          "service_type",
+          "description"
         ],
         "type": "object"
       },
@@ -43788,6 +44731,7 @@
           "pending",
           "inprogress",
           "completed",
+          "imported-not-started",
           "failed"
         ],
         "type": "string"
@@ -43992,7 +44936,7 @@
         "description": "Complete import plan describing all operations to onboard a workload.\n\nThe plan is generated from a snapshot and presented to the user for review\nbefore any resources are created. Users can modify individual items\n(skip services, change actions) before approving execution.",
         "properties": {
           "additional_deployments": {
-            "description": "Additional deployments (workers, cron jobs, etc.)",
+            "description": "Configuration of the sibling workloads found next to the imported one.\n\nInformational only: executing the plan deploys `deployment` (unless it\nis executed with `start: false`) and nothing from this list. [`Self::not_imported`] names each sibling and says how\nto move it. Kept for clients that already read it.",
             "items": {
               "$ref": "#/components/schemas/DeploymentConfiguration"
             },
@@ -44011,7 +44955,7 @@
           },
           "deployment": {
             "$ref": "#/components/schemas/DeploymentConfiguration",
-            "description": "Primary deployment configuration"
+            "description": "Primary deployment configuration. Its variables are copied either way;\nit is deployed unless the plan is executed with `start: false`"
           },
           "domains": {
             "description": "Custom domains to migrate",
@@ -44024,9 +44968,23 @@
             "$ref": "#/components/schemas/EnvironmentConfiguration",
             "description": "Environment configuration"
           },
+          "excluded_domains": {
+            "description": "Domains found on the source that are not planned for this project",
+            "items": {
+              "$ref": "#/components/schemas/ExcludedDomain"
+            },
+            "type": "array"
+          },
           "metadata": {
             "$ref": "#/components/schemas/PlanMetadata",
             "description": "Plan metadata"
+          },
+          "not_imported": {
+            "description": "Sibling workloads that are not imported, by name",
+            "items": {
+              "$ref": "#/components/schemas/NotImportedWorkload"
+            },
+            "type": "array"
           },
           "project": {
             "$ref": "#/components/schemas/ProjectConfiguration",
@@ -44046,6 +45004,13 @@
           "source_id": {
             "description": "Source workload / project ID in the source system",
             "type": "string"
+          },
+          "start_notice": {
+            "description": "What starting the application means, shown before execution. Executing\nwithout starting it (`start: false`) avoids it.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "steps": {
             "description": "Ordered list of migration steps that will be executed.\n\nThis is the human-readable execution plan. Each step describes what\nwill happen, what risks are involved, and what the user should verify.\nSteps are executed in order. If a step fails, execution stops and\nalready-created resources are reported for manual cleanup.",
@@ -45801,6 +46766,7 @@
             "type": "string"
           },
           "has_secret": {
+            "description": "Whether a signing secret is stored. The secret itself is never\nreturned.",
             "type": "boolean"
           },
           "id": {
@@ -45822,6 +46788,7 @@
             "type": "string"
           },
           "status": {
+            "description": "`awaiting_secret` (created without a signing secret; every delivery\nis refused until one is set), `pending` (no event received yet),\n`active` or `disabled`.",
             "type": "string"
           },
           "webhook_path": {
@@ -48248,6 +49215,29 @@
           "presets",
           "total"
         ],
+        "type": "object"
+      },
+      "ListProjectPeopleQuery": {
+        "properties": {
+          "page": {
+            "description": "1-indexed page.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "page_size": {
+            "description": "Default 20, max 100.",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "ListProviderDomainsResponse": {
@@ -52529,6 +53519,13 @@
       },
       "MonitorResponse": {
         "properties": {
+          "accepted_statuses": {
+            "description": "Status codes an environment monitor counts as healthy. Empty means the\ndefault, any response below 500; always empty for a monitor of a\ntarget outside Temps, which has `check.expected_status`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "check": {
             "oneOf": [
               {
@@ -52623,6 +53620,7 @@
           "project_id",
           "name",
           "monitor_type",
+          "accepted_statuses",
           "monitor_url",
           "check_kind",
           "probe_from_nodes",
@@ -53060,6 +54058,58 @@
         "required": [
           "accepts_mail",
           "records"
+        ],
+        "type": "object"
+      },
+      "MyProjectAccessResponse": {
+        "description": "What the caller may do on a project.",
+        "properties": {
+          "can_manage_access": {
+            "description": "Whether they may give, change and take away people's access.",
+            "type": "boolean"
+          },
+          "is_creator": {
+            "description": "Whether they created the project.",
+            "type": "boolean"
+          },
+          "is_instance_admin": {
+            "description": "Instance administrators are not limited by project roles.",
+            "type": "boolean"
+          },
+          "permissions": {
+            "description": "Every project permission the caller holds here: what their instance\nrole allows, narrowed by their project role when the project is\nrestricted. This is what the API enforces.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "restricted": {
+            "description": "Whether the project has any grant. An unrestricted project is open\nto everyone under their instance role.",
+            "type": "boolean"
+          },
+          "role": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TeamRole",
+                "description": "The role the caller holds on the project through its grants, or\n`owner` as the creator of an unrestricted project. `None` when they\nhold none (they may still act on an unrestricted project, or as an\ninstance administrator; see `permissions`)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "project_id",
+          "restricted",
+          "permissions",
+          "can_manage_access",
+          "is_creator",
+          "is_instance_admin"
         ],
         "type": "object"
       },
@@ -54030,6 +55080,16 @@
           "created_at": {
             "type": "string"
           },
+          "hosted_services": {
+            "description": "Managed services and cluster members on this node (F-node-2).\nDraining does not move them: a node with any cannot be removed. `None`\nfor the control plane, or when they could not be read.",
+            "items": {
+              "$ref": "#/components/schemas/HostedServiceResponse"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "id": {
             "format": "int32",
             "type": "integer"
@@ -54132,6 +55192,9 @@
               "integer",
               "null"
             ]
+          },
+          "reported_labels": {
+            "description": "Labels the node asks for instead of `labels`, unused until they are\napproved (`POST /internal/nodes/{node_id}/labels/approve`). `None` when\nit asks for none."
           },
           "role": {
             "type": "string"
@@ -54948,6 +56011,36 @@
         ],
         "type": "object"
       },
+      "NotImportedWorkload": {
+        "description": "A workload next to the imported one on the source platform that executing\nthe plan does **not** create.",
+        "properties": {
+          "how_to_move": {
+            "description": "What to do to move it",
+            "type": "string"
+          },
+          "name": {
+            "description": "Name on the source platform",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why it is not imported",
+            "type": "string"
+          },
+          "workload_id": {
+            "description": "Workload ID to pick in a second import, when the source lists this\nworkload on its own",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "reason",
+          "how_to_move"
+        ],
+        "type": "object"
+      },
       "NotificationDeliveryCoverageResponse": {
         "description": "Whether a notification of one severity would reach anyone, with the\nconsole page that fixes it when it would not.",
         "properties": {
@@ -55481,6 +56574,26 @@
             "type": "integer"
           }
         },
+        "type": "object"
+      },
+      "ObservationStamp": {
+        "description": "When, in the reporting agent process's own order, an overlay address\nwas observed: two stamps of one agent process (`boot`) are ordered by\n`seq`, and a stamp from another process counts as the newer one.",
+        "properties": {
+          "boot": {
+            "description": "The agent process that observed it, chosen at random when it starts.",
+            "type": "string"
+          },
+          "seq": {
+            "description": "The observation's place among that process's observations.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "boot",
+          "seq"
+        ],
         "type": "object"
       },
       "OccupiedRangeReport": {
@@ -60409,6 +61522,12 @@
             "description": "Can take a new sandbox right now (allowed and active).",
             "type": "boolean"
           },
+          "hosted_sandboxes": {
+            "description": "Every sandbox the node holds that is not destroyed: running, stopped\nand starting.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "id": {
             "description": "Node id; `0` for the control plane.",
             "format": "int32",
@@ -60418,7 +61537,8 @@
             "type": "boolean"
           },
           "live_sandboxes": {
-            "description": "Sandboxes currently hosted on the node (not destroyed).",
+            "deprecated": true,
+            "description": "Deprecated: the same number as `hosted_sandboxes`. It counts stopped\nsandboxes too, which the name did not say; read `running_sandboxes`\nand `stopped_sandboxes` instead.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"
@@ -60433,9 +61553,31 @@
               "null"
             ]
           },
+          "running_sandboxes": {
+            "description": "Sandboxes on the node whose compute is running.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "starting_sandboxes": {
+            "description": "Sandboxes on the node still being created: the image is being pulled\nor the container started. Their rows already say `running`, so they\nare counted here instead of in `running_sandboxes`.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "status": {
             "description": "Node status (`active`, `offline`, `draining`, …). Always `active`\nfor the control plane.",
             "type": "string"
+          },
+          "stopped_sandboxes": {
+            "description": "Sandboxes on the node that are stopped: they keep their files and\nplacement and can be resumed, but use no CPU or memory.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "takes_unrequested_sandboxes": {
+            "description": "Whether the node would take a sandbox created without a node, were it\nallowed: `false` for a dedicated worker, a control plane that runs no\nworkloads, and a node that cannot take sandboxes right now (offline,\nbuild-only, being evicted). Lets a client tell, before saving an\nallow-list, whether sandboxes created without a node would fail.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -60445,6 +61587,9 @@
           "status",
           "allowed",
           "eligible",
+          "running_sandboxes",
+          "stopped_sandboxes",
+          "hosted_sandboxes",
           "live_sandboxes"
         ],
         "type": "object"
@@ -60910,12 +62055,37 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "version": {
+            "description": "Version of the Temps server answering (e.g., \"0.1.0-beta.67\"), so a\nclient can check \"is this server new enough\" with any key.",
+            "type": "string"
           }
         },
         "required": [
+          "version",
           "os_type",
           "architecture",
           "platforms"
+        ],
+        "type": "object"
+      },
+      "PlatformVersion": {
+        "description": "The version of the Temps server answering, as `GET /platform/version`\nreports it.",
+        "properties": {
+          "build": {
+            "description": "The full build string: the tag, the commit, and when it was built,\ne.g. `v0.1.0-beta.67 (1a2b3c4) built 2026-01-25 12:34:56 UTC`.\nDiagnostic only; compare `version`, not this.",
+            "example": "v0.1.0-beta.67 (1a2b3c4) built 2026-01-25 12:34:56 UTC",
+            "type": "string"
+          },
+          "version": {
+            "description": "The release this server runs, e.g. `v0.1.0-beta.67`: the tag the\nupdate check and `temps upgrade` compare. A build between releases\nreports the release it was built after.",
+            "example": "v0.1.0-beta.67",
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "build"
         ],
         "type": "object"
       },
@@ -61685,6 +62855,90 @@
         ],
         "type": "object"
       },
+      "PrimaryEndpointResponse": {
+        "description": "One cluster's stable primary endpoint as a worker serves it.",
+        "properties": {
+          "listen_port": {
+            "description": "The fixed port the endpoint listens on, on every node.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "service_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "upstream": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PrimaryUpstreamResponse",
+                "description": "`null` while the cluster has no writable primary."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "service_id",
+          "listen_port"
+        ],
+        "type": "object"
+      },
+      "PrimaryEndpointsResponse": {
+        "properties": {
+          "endpoints": {
+            "items": {
+              "$ref": "#/components/schemas/PrimaryEndpointResponse"
+            },
+            "type": "array"
+          },
+          "loaded": {
+            "description": "`false` until the control plane has started every cluster's\nreconciler since it started: the worker changes nothing meanwhile.",
+            "type": "boolean"
+          },
+          "pending": {
+            "description": "Clusters whose primary is not known yet: the worker keeps the\nendpoint it has for each.",
+            "items": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "loaded",
+          "endpoints",
+          "pending"
+        ],
+        "type": "object"
+      },
+      "PrimaryUpstreamResponse": {
+        "description": "Where one cluster's connections go from a worker.",
+        "properties": {
+          "host": {
+            "description": "The address a worker dials: the member's node address.",
+            "type": "string"
+          },
+          "member": {
+            "description": "The primary member's container name.",
+            "type": "string"
+          },
+          "port": {
+            "description": "The member's published port.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "member",
+          "host",
+          "port"
+        ],
+        "type": "object"
+      },
       "PrincipalKind": {
         "description": "What a `tailnet_users` entry names (ADR 065 D6).",
         "enum": [
@@ -62078,6 +63332,60 @@
         ],
         "type": "object"
       },
+      "ProjectAiUsageQuery": {
+        "properties": {
+          "from": {
+            "description": "ISO 8601 start time (defaults to 24h ago)",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "to": {
+            "description": "ISO 8601 end time (defaults to now)",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ProjectAiUsageResponse": {
+        "description": "What one project's apps used through the AI gateway, and the limits that\napply to it.",
+        "properties": {
+          "from": {
+            "description": "Start of the window `usage` covers.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/ProjectLimitsResponse",
+            "description": "The project's limits as stored and as enforced, and its spend so far\nthis UTC month."
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "to": {
+            "description": "End of the window `usage` covers.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/UsageSummary",
+            "description": "Requests made with the project's deployment tokens in the window."
+          }
+        },
+        "required": [
+          "project_id",
+          "from",
+          "to",
+          "usage",
+          "limits"
+        ],
+        "type": "object"
+      },
       "ProjectAnalyticsSettingsResponse": {
         "description": "Analytics traffic settings for a project.",
         "properties": {
@@ -62409,6 +63717,90 @@
           "unique_visitors",
           "previous_unique_visitors",
           "hourly_visits"
+        ],
+        "type": "object"
+      },
+      "ProjectDatabaseResponse": {
+        "description": "One database the project reads from a server it is linked to.",
+        "properties": {
+          "database": {
+            "description": "The database's name on the server.",
+            "type": "string"
+          },
+          "engine": {
+            "$ref": "#/components/schemas/DatabaseEngine"
+          },
+          "environment_id": {
+            "description": "Set when the link gives each environment its own database.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "environment_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "service_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "service_name": {
+            "type": "string"
+          },
+          "service_type": {
+            "description": "`postgres` or `mariadb`.",
+            "type": "string"
+          },
+          "shared_with_project_ids": {
+            "description": "Other projects whose link gives them this same database. Backing it\nup, restoring over it or scheduling it needs the permission in each.",
+            "items": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "supported": {
+            "description": "Whether this database can be backed up on its own here.",
+            "type": "boolean"
+          },
+          "unsupported_reason": {
+            "description": "Why not, when `supported` is false.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "service_id",
+          "service_name",
+          "service_type",
+          "engine",
+          "database",
+          "shared_with_project_ids",
+          "supported"
+        ],
+        "type": "object"
+      },
+      "ProjectDatabasesResponse": {
+        "properties": {
+          "databases": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectDatabaseResponse"
+            },
+            "type": "array"
+          },
+          "storage": {
+            "$ref": "#/components/schemas/BackupStorageStatus"
+          }
+        },
+        "required": [
+          "databases",
+          "storage"
         ],
         "type": "object"
       },
@@ -62976,6 +64368,17 @@
             "format": "int32",
             "type": "integer"
           },
+          "reachable": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReachSummary",
+                "description": "Whether visitors can get to the environment, which `status` does not\nsay. `status` rolls up the project's uptime monitors: a monitor Temps\nmanages asks this server's own proxy whether the app answers (an app\non a worker is asked at its address instead, when that address is\npublic or not settled yet), and a monitor created by hand asks the\naddress it was given. An app can be up and not reachable (DNS, a\ntunnel, a certificate). For an address whose TLS ends at this\nserver, a missing or expired certificate is not reachable, and one\nthat is being issued is still being checked (`unknown` when it is\nthe only address). `None` when there is nothing to say: reachability\nhas not judged the environment recently, the environment has no\naddress to judge, or the project has no active monitor."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "runtime_reason": {
             "description": "Short, credential-free explanation of the worker observation.",
             "type": [
@@ -62984,14 +64387,14 @@
             ]
           },
           "runtime_status": {
-            "description": "Worker runtime health when external uptime has no address to check.",
+            "description": "Runtime health of the containers when no uptime check runs\n(\"no_address\" or \"not_applicable\") and something observes them.",
             "type": [
               "string",
               "null"
             ]
           },
           "status": {
-            "description": "Overall status: \"operational\", \"degraded\", \"down\", \"not_deployed\"\n(monitors exist but the environment has no deployment to check yet),\nor \"no_monitors\"",
+            "description": "Overall status: \"operational\", \"degraded\", \"down\", \"not_deployed\"\n(monitors exist but the environment has no deployment to check yet),\n\"no_address\" (nobody can reach the environment yet), \"not_applicable\"\n(it runs a background worker with no port, so there is no uptime check\nto run), \"unknown\" (the latest check of every checked monitor could not\nverify the application, so it is neither up nor down), or \"no_monitors\"",
             "type": "string"
           }
         },
@@ -63008,6 +64411,149 @@
           "created"
         ],
         "type": "string"
+      },
+      "ProjectPeopleResponse": {
+        "description": "Who can reach a project.",
+        "properties": {
+          "created_by": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProjectUserSummary",
+                "description": "Who created the project, when Temps knows it."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "page": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "people": {
+            "description": "Newest access first.",
+            "items": {
+              "$ref": "#/components/schemas/ProjectPersonResponse"
+            },
+            "type": "array"
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "restricted": {
+            "description": "`false` while the project has no grant: then everyone on this Temps\nmay reach it under their instance role, and `people` is empty.",
+            "type": "boolean"
+          },
+          "total": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "project_id",
+          "restricted",
+          "people",
+          "total",
+          "page",
+          "page_size"
+        ],
+        "type": "object"
+      },
+      "ProjectPersonResponse": {
+        "description": "Someone who can reach a project, and how.",
+        "properties": {
+          "direct_role": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TeamRole",
+                "description": "Their direct access, changed and removed through\n`/projects/{project_id}/access/users/{user_id}`. `None` when they\nreach the project only through teams."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "granted_by": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProjectUserSummary",
+                "description": "Who gave them direct access."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "role": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TeamRole",
+                "description": "The highest fixed role whose permissions they hold on the project,\nthrough every grant together, as the access checker resolves them\n(a permission plugin's custom role included). `None` when that is\nless than any fixed role. Their stored direct role, for editing, is\n`direct_role`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "since": {
+            "description": "When they first had access.",
+            "example": "2026-12-07T12:15:47.609192Z",
+            "format": "date-time",
+            "type": "string"
+          },
+          "teams": {
+            "description": "Teams (other than direct access) through which they reach it.",
+            "items": {
+              "$ref": "#/components/schemas/ProjectPersonTeam"
+            },
+            "type": "array"
+          },
+          "user": {
+            "$ref": "#/components/schemas/ProjectUserSummary"
+          }
+        },
+        "required": [
+          "user",
+          "teams",
+          "since"
+        ],
+        "type": "object"
+      },
+      "ProjectPersonTeam": {
+        "description": "A team through which someone reaches a project.",
+        "properties": {
+          "role": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TeamRole",
+                "description": "The role this team gives them on the project: the highest fixed role\nwhose permissions they hold through it (their role in the team,\ncapped by the team's grant, or what a permission plugin resolves\ntheir membership to). `None` when a plugin's custom role gives less\nthan any fixed role."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "team_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "team_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "team_id",
+          "team_name"
+        ],
+        "type": "object"
       },
       "ProjectPresetResponse": {
         "properties": {
@@ -63163,6 +64709,16 @@
           "enable_preview_environments": {
             "description": "Enable automatic preview environment creation for each branch",
             "type": "boolean"
+          },
+          "environment_status": {
+            "description": "Each long-lived (non-preview) environment, production first, with\nwhether it serves a deployment now and since when, so a list can say\nwhich projects are online without a call per project.\n\nPopulated on the project list (`GET /projects`) only; absent on the\nsingle-project responses, where the environments endpoints say more.",
+            "items": {
+              "$ref": "#/components/schemas/EnvironmentLiveStatus"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "error_source_context_enabled": {
             "description": "Opt-in to native error-tracking source context (false = off). When on,\nTemps stores uploaded source files and shows source code in stack traces.",
@@ -63844,6 +65400,24 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "ProjectUserSummary": {
+        "description": "The few things anyone who may see or share a project learns about a\nperson: never their email or anything about their account.",
+        "properties": {
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "name": {
+            "description": "Display name.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
         "type": "object"
       },
       "ProjectsHealthResponse": {
@@ -66971,6 +68545,53 @@
         ],
         "type": "string"
       },
+      "ReachSummary": {
+        "description": "\"Can a visitor get to it?\", beside \"does the app answer?\" (the uptime\nmonitor). Counted over the addresses visitors could use: an address that\nonly opens on this computer is left out once the environment has another.",
+        "properties": {
+          "reachable": {
+            "description": "How many of `total` are reachable.",
+            "example": 1,
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "description": "What reachability said about one address: the first that is not\nreachable when there is one, otherwise the first Temps is still\nchecking or cannot tell about, and for `local_only` the first address\nof the environment. `None` when every address is reachable. A\ncertificate is part of it: for an address this server serves over\nHTTPS itself, one that is missing or expired is the reason.",
+            "example": "No DNS record for myapp.example.com exists yet.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/ReachSummaryState"
+          },
+          "total": {
+            "description": "How many addresses were counted.",
+            "example": 2,
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "state",
+          "reachable",
+          "total"
+        ],
+        "type": "object"
+      },
+      "ReachSummaryState": {
+        "description": "Whether visitors can get to an environment, over all its addresses.",
+        "enum": [
+          "reachable",
+          "partly_reachable",
+          "not_reachable",
+          "local_only",
+          "unknown"
+        ],
+        "type": "string"
+      },
       "ReachWay": {
         "description": "How traffic gets in.",
         "enum": [
@@ -68172,6 +69793,10 @@
             "description": "Channel that was queried.",
             "type": "string"
           },
+          "comparison": {
+            "$ref": "#/components/schemas/ReleaseComparison",
+            "description": "How `latest_version` relates to the running build. `update_available`\nis false for three different reasons, which must not all read as \"up\nto date\"."
+          },
           "current_version": {
             "description": "Version tag of the running binary.",
             "type": "string"
@@ -68198,9 +69823,20 @@
         "required": [
           "channel",
           "current_version",
-          "update_available"
+          "update_available",
+          "comparison"
         ],
         "type": "object"
+      },
+      "ReleaseComparison": {
+        "description": "How the newest release on a channel relates to the running build.",
+        "enum": [
+          "up_to_date",
+          "update_available",
+          "ahead_of_channel",
+          "undetermined"
+        ],
+        "type": "string"
       },
       "ReleaseDeployment": {
         "description": "The deployment a release was first shipped by, when Temps deployed it.",
@@ -68612,6 +70248,13 @@
             "description": "Environments (and project defaults) whose target nodes listed the\nremoved node. Its ID was taken out of each; `target_nodes` holds the\nnodes they still target.",
             "items": {
               "$ref": "#/components/schemas/NodePlacementReference"
+            },
+            "type": "array"
+          },
+          "retired_members": {
+            "description": "Cluster members of managed services that ran on the node, retired with\nit when it was removed as gone (`force=true` on an unreachable node,\nF-node-8): dropped from their cluster's monitor and deleted. Add a\nmember on another node to restore each cluster's redundancy.",
+            "items": {
+              "type": "string"
             },
             "type": "array"
           }
@@ -70021,6 +71664,23 @@
             "type": "object"
           }
         ]
+      },
+      "RestoreDatabaseBackupRequest": {
+        "description": "Where to restore a dump. By default into a new database named\n`<database>_restored_<YYYYMMDDHHMMSS>`; an existing database is never\nreplaced unless `overwrite` is true.",
+        "properties": {
+          "overwrite": {
+            "description": "Replace `target_database` if it exists. Allowed only for one of this\nproject's own databases that no other project shares; its current\ndata is lost.",
+            "type": "boolean"
+          },
+          "target_database": {
+            "description": "The database to restore into, on the server the dump came from.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
       },
       "RestorePlan": {
         "description": "Preview of a restore operation. Answers \"what will happen if I click\nstart?\" with engine-level specificity so the user can confirm before\ncommitting to a destructive action.",
@@ -72170,6 +73830,15 @@
             "minimum": 0,
             "type": "integer"
           },
+          "expected_status": {
+            "description": "Status an HTTP probe expects. `None` unless `kind` is `http`.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "failure_threshold": {
             "format": "int32",
             "minimum": 0,
@@ -72182,6 +73851,13 @@
           },
           "kind": {
             "type": "string"
+          },
+          "path": {
+            "description": "Path an HTTP probe requests, without its query string (a query can\ncarry a token, so it is never returned). `None` unless `kind` is `http`.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "recovery_threshold": {
             "format": "int32",
@@ -72271,21 +73947,41 @@
         ],
         "type": "object"
       },
+      "S3ConnectionCheckOrigin": {
+        "description": "Where an S3 connection test ran.",
+        "enum": [
+          "control_plane",
+          "service_container"
+        ],
+        "type": "string"
+      },
       "S3ConnectionTestResponse": {
         "description": "Response body for an S3 connection test.",
         "properties": {
+          "checked_from": {
+            "$ref": "#/components/schemas/S3ConnectionCheckOrigin",
+            "description": "Where the connection was checked from."
+          },
           "message": {
-            "description": "Human-readable message (success confirmation or error detail).",
+            "description": "Human-readable message (success confirmation or error detail),\nsaying where the connection was checked from.",
             "type": "string"
           },
           "ok": {
-            "description": "Whether the connection and credentials worked.",
+            "description": "Whether the connection and credentials worked, from everywhere that\nwas checked.",
             "type": "boolean"
+          },
+          "service_endpoint": {
+            "description": "With `service_id`: the endpoint that service's backups use, which is\nthe managed store's internal name unless both run on the control plane.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
           "ok",
-          "message"
+          "message",
+          "checked_from"
         ],
         "type": "object"
       },
@@ -72478,6 +74174,37 @@
           "methods"
         ],
         "type": "object"
+      },
+      "SandboxAccessResponse": {
+        "description": "How the caller reaches a sandbox.",
+        "properties": {
+          "actions": {
+            "description": "What the caller may do with this credential: `read` (see it, read\nfiles and logs, open its preview), `write` (write files, pause,\nresume, restart, extend, snapshot, mint an expiring preview link),\n`exec` (run commands, open a terminal) and `manage` (destroy it).\nBoth what the sandbox allows the caller (the creator: all four; a\nproject member: what their project role allows) and what the\ncredential's scopes allow, so a read-only API key reports `read` only.\nTaking a snapshot needs the `sandboxes:write` scope itself: a key\nthat reports `write` through the older `projects:write` scope alone\ncan do everything else `write` lists, but not snapshot.",
+            "items": {
+              "$ref": "#/components/schemas/SandboxAction"
+            },
+            "type": "array"
+          },
+          "shared": {
+            "description": "`false` for the sandbox's creator. `true` when the caller is someone\nelse who reaches this workspace through a team grant on its project.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "shared",
+          "actions"
+        ],
+        "type": "object"
+      },
+      "SandboxAction": {
+        "description": "What a caller wants to do with a sandbox. Ordered from least to most\nprivileged only for display; each action has its own permission set.",
+        "enum": [
+          "read",
+          "write",
+          "exec",
+          "manage"
+        ],
+        "type": "string"
       },
       "SandboxBackend": {
         "description": "Which isolation backend a sandbox runs on (ADR-029, ADR-050). Docker\ncontainers, Firecracker microVMs and microsandbox (libkrun) microVMs\ncoexist on the same host behind the same `SandboxProvider` seam;\n`routing::RoutingSandboxProvider` dispatches between them. `Local` is the\ndev-only fork-exec fallback.",
@@ -72724,7 +74451,7 @@
             "description": "Optional structured context (shape depends on `event_type`)."
           },
           "event_type": {
-            "description": "Machine-readable operation (`created`, `stopped`, `resumed`,\n`restarted`, `timeout_extended`, `resized`, `preview_password_set`,\n`preview_password_cleared`, `preview_share_link_created`, `source_seeded`,\n`destroyed`).",
+            "description": "Machine-readable operation (`created`, `stopped`, `resumed`,\n`restarted`, `timeout_extended`, `resized`, `preview_password_set`,\n`preview_password_cleared`, `preview_share_link_created`, `source_seeded`,\n`destroyed`, `destroyed_by_retention`). `destroyed_by_retention` is the\nstopped-sandbox retention pass, not a user; its detail carries\n`stopped_at` and `idle_deadline`.",
             "type": "string"
           }
         },
@@ -72849,6 +74576,17 @@
       "SandboxInner": {
         "description": "Inner `sandbox` object in `@vercel/sandbox` responses. Strict shape —\nthe SDK's zod validator rejects missing required fields.",
         "properties": {
+          "access": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SandboxAccessResponse",
+                "description": "How the caller reaches the sandbox (temps-native). Present on\n`GET /v1/sandboxes` and `GET /v1/sandboxes/{id}`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "agent_run_id": {
             "description": "Agent run this sandbox executes (autofixer / workflow agent).\n`None` for sandboxes created via this API.",
             "format": "int32",
@@ -72925,6 +74663,21 @@
             "description": "Name of the hosting node; `\"control-plane\"` for control-plane\nsandboxes.",
             "type": "string"
           },
+          "owner_name": {
+            "description": "The name of that user, on a workspace shared with the caller through\nits project (`access.shared`), so a client can say whose it is\n(temps-native). Absent on the caller's own sandboxes, when the\ncreator no longer has access to the project, and when their user is\ngone.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "owner_user_id": {
+            "description": "The Temps user who created the sandbox (temps-native). A workspace\nshared through its project shows its creator here, not the caller.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "preview_access": {
             "$ref": "#/components/schemas/SandboxPreviewAccess",
             "description": "Who may open the preview URLs: `temps_login` (a signed-in Temps user\nwho may read this sandbox; the default), `password` (whoever knows the\npreview password) or `public` (anyone)."
@@ -72960,6 +74713,14 @@
             "description": "Creation time as Unix epoch milliseconds.",
             "format": "int64",
             "type": "integer"
+          },
+          "retention_destroys_at": {
+            "description": "When this sandbox becomes eligible to be destroyed, with its files,\nbecause it has stayed stopped for the stopped-sandbox retention\nperiod (`agent_sandbox.stopped_sandbox_retention_days`) and was not\nresumed (temps-native, ISO 8601). It is destroyed on a retention pass\nafter that time: passes run every 15 minutes and take at most 25\nsandboxes each, and a worker that does not answer delays it further.\n`null` when the retention will not destroy it (it is running, a\nworkspace, an agent run's or an AI application workspace, or the\nretention is set to 0), and also when the date could not be worked\nout because the retention setting or its start could not be read; in\nthat case `null` does not mean the sandbox is kept.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "runtime": {
             "type": "string"
@@ -73149,6 +74910,10 @@
               "null"
             ]
           },
+          "automatic_placement": {
+            "$ref": "#/components/schemas/AutomaticPlacement",
+            "description": "Whether a sandbox created without a node can be placed under this\nallow-list. `available: false` with a reason when, for example, every\nallowed node is a dedicated worker that only takes sandboxes that\nrequest it: such a save is kept, since creates that name a node still\nwork, but every create without one fails."
+          },
           "nodes": {
             "description": "Every node (control plane first) with its placement state.",
             "items": {
@@ -73158,7 +74923,8 @@
           }
         },
         "required": [
-          "nodes"
+          "nodes",
+          "automatic_placement"
         ],
         "type": "object"
       },
@@ -73170,6 +74936,29 @@
           "public"
         ],
         "type": "string"
+      },
+      "SandboxProjectResponse": {
+        "description": "The sandbox's project after the call.",
+        "properties": {
+          "changed": {
+            "description": "`false` when the sandbox already had this project: nothing changed.",
+            "type": "boolean"
+          },
+          "id": {
+            "description": "Sandbox public id (`sbx_...`).",
+            "type": "string"
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "project_id",
+          "changed"
+        ],
+        "type": "object"
       },
       "SandboxResourceHints": {
         "properties": {
@@ -76041,6 +77830,80 @@
           "supported",
           "credential_labels",
           "credential_help"
+        ],
+        "type": "object"
+      },
+      "ServiceClusterDnsStatus": {
+        "description": "Whether service `service_id`'s container can use cluster DNS, and if not,\nwhy and what to do.",
+        "properties": {
+          "action": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ClusterDnsAction",
+                "description": "What fixes it, when something the operator can do does."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "checked_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "cluster_dns_enabled": {
+            "description": "`AppSettings.cluster_dns.enabled`.",
+            "type": "boolean"
+          },
+          "cluster_dns_ready": {
+            "description": "Whether the container resolves `*.temps.local`.",
+            "type": "boolean"
+          },
+          "container_name": {
+            "description": "The container that was inspected; `None` when none was.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "node_id": {
+            "description": "The worker the service runs on; `None` for the control plane.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "node_name": {
+            "description": "The node's name, or \"the control plane\".",
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why the container cannot use cluster DNS, naming the service and the\nnode. `None` when it can.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "service_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "service_name": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/ClusterDnsReadiness"
+          }
+        },
+        "required": [
+          "service_id",
+          "service_name",
+          "node_name",
+          "cluster_dns_enabled",
+          "cluster_dns_ready",
+          "state",
+          "checked_at"
         ],
         "type": "object"
       },
@@ -82434,6 +84297,13 @@
       "StatusPageMonitorInput": {
         "description": "A monitor to show on a status page, with the name the public sees. The\nmonitor may belong to any project the caller can manage status pages of.",
         "properties": {
+          "counts_unreachable": {
+            "description": "Show an outage while visitors cannot reach the monitor's environment,\neven though the app answers. Only a managed monitor of an environment\nhas it; it is ignored for any other. Omit to keep what the page has\nfor this monitor; a monitor new to the page starts with it on.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "display_name": {
             "description": "Public name shown instead of the monitor's internal name, e.g. \"API\".",
             "type": "string"
@@ -82458,6 +84328,13 @@
       },
       "StatusPageMonitorResponse": {
         "properties": {
+          "counts_unreachable": {
+            "description": "Whether the page shows an outage while visitors cannot reach the\nmonitor's environment, even though the app answers. `None` for a\nmonitor it does not apply to: one created by hand probes the address\nvisitors use itself.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "display_name": {
             "description": "The name shown on the public page.",
             "type": "string"
@@ -83872,6 +85749,69 @@
         ],
         "type": "object"
       },
+      "SwitchoverPhase": {
+        "description": "Where a switchover stands, as the console and the API show it.",
+        "enum": [
+          "preflight",
+          "fence",
+          "catch_up",
+          "promote",
+          "waiting_for_promotion",
+          "completed",
+          "refused",
+          "failed",
+          "abandoned",
+          "abandoned_read_only",
+          "stalled"
+        ],
+        "type": "string"
+      },
+      "SwitchoverStatus": {
+        "description": "The last switchover of a cluster.",
+        "properties": {
+          "detail": {
+            "description": "What happened, in a sentence the operator can act on.",
+            "type": "string"
+          },
+          "fence_lsn": {
+            "description": "The WAL position (`pg_lsn`) every write the old primary acknowledged\nends at or below; the target had flushed it before the promotion.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "phase": {
+            "$ref": "#/components/schemas/SwitchoverPhase"
+          },
+          "previous_primary": {
+            "description": "The primary it replaces, once the preflight found it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "target": {
+            "description": "The member being promoted.",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "phase",
+          "detail",
+          "started_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
       "SyncedRepositoryListQuery": {
         "properties": {
           "direction": {
@@ -84334,6 +86274,14 @@
           },
           "name": {
             "type": "string"
+          },
+          "project_id": {
+            "description": "Set when this team holds that project's direct access: the people\nits owners shared it with, managed through\n`/projects/{project_id}/access/users`.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "slug": {
             "type": "string"
@@ -87858,6 +89806,29 @@
         ],
         "type": "object"
       },
+      "UnroutedHostSettings": {
+        "description": "What the proxy does with a hostname under the application (preview) domain\nthat routes to nothing.",
+        "properties": {
+          "allowed_hosts": {
+            "default": [],
+            "description": "Further hostnames under the application domain that keep reaching\nTemps while `block` is on, e.g. an extra address workers use. Exact\nnames, without scheme or port.",
+            "example": [
+              "temps-workers.apps.example.com"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 100,
+            "type": "array"
+          },
+          "block": {
+            "default": true,
+            "description": "Answer 404 on such a hostname instead of serving the Temps console\nand API on it. Temps' own hostnames (the console, internal and public\ningress URLs, the domain's apex and the admin gate's allowed hosts)\nare never blocked. Takes effect once the external URL is set: until\nthen any of these names may be the console's.",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
       "UnsupportedFeature": {
         "description": "A feature from the source platform that cannot be migrated",
         "properties": {
@@ -88777,6 +90748,30 @@
         },
         "type": "object"
       },
+      "UpdateDatabaseBackupScheduleRequest": {
+        "properties": {
+          "cron_expression": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "retention_days": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "UpdateDeploymentConfigRequest": {
         "properties": {
           "automaticDeploy": {
@@ -88921,7 +90916,7 @@
             ]
           },
           "stopTimeoutSeconds": {
-            "description": "How long, in seconds (1-3600), the previous deployment's containers get\nto finish in-flight requests after SIGTERM, once a new deployment is\nlive, before they are killed. Absent leaves the current value\nunchanged; the platform default is 10 seconds.",
+            "description": "How long, in seconds (1-3600), a deployment's containers get to finish\nin-flight work after their stop signal (SIGTERM unless the image sets\n`STOPSIGNAL`) before they are killed: the previous deployment once a\nnew one is live, and a deployment a user stops, restarts, pauses or\ntears down. Idle sleep and cleanup of a deployment that never went\nlive keep 10 seconds; deleting the project removes its containers\nwithout waiting. Absent leaves the current value unchanged; the\nplatform default is 10 seconds.",
             "format": "int32",
             "type": [
               "integer",
@@ -88978,6 +90973,19 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "UpdateDirectAccessRequest": {
+        "additionalProperties": false,
+        "description": "Change a person's role on a project.",
+        "properties": {
+          "role": {
+            "$ref": "#/components/schemas/TeamRole"
+          }
+        },
+        "required": [
+          "role"
+        ],
         "type": "object"
       },
       "UpdateDnsProviderRequest": {
@@ -89382,7 +91390,7 @@
             ]
           },
           "stop_timeout_seconds": {
-            "description": "Override how long, in seconds (1-3600), this environment's previous\ndeployment gets to finish in-flight requests after SIGTERM, once a new\ndeployment is live, before it is killed. Absent leaves the current\nvalue unchanged. Send JSON `null` to clear the override (inherit the\nproject value, else 10 seconds).",
+            "description": "Override how long, in seconds (1-3600), this environment's containers\nget to finish in-flight work after their stop signal (SIGTERM unless\nthe image sets `STOPSIGNAL`) before they are killed: the previous\ndeployment once a new one is live, and a deployment a user stops,\nrestarts, pauses or tears down. Idle sleep and cleanup of a deployment\nthat never went live keep 10 seconds; deleting the project removes its\ncontainers without waiting. Absent leaves the current value\nunchanged. Send JSON `null` to clear the override (inherit the project\nvalue, else 10 seconds).",
             "format": "int32",
             "type": [
               "integer",
@@ -90158,6 +92166,20 @@
       "UpdateMonitorRequest": {
         "description": "Fields to change on a monitor. Every field is optional, a field left out\nkeeps its stored value, and at least one must be present. The monitor's ID\nand uptime history are kept.",
         "properties": {
+          "accepted_statuses": {
+            "description": "Status codes that count as healthy: codes (`\"401\"`), classes (`\"2xx\"`)\nand inclusive ranges (`\"200-299\"`), at most 10. Replaces the stored\nlist; an empty list goes back to the default, any response below 500.\nOnly for an environment monitor: a monitor of a target outside Temps\nsets `check.expected_status`.",
+            "example": [
+              "2xx",
+              "401"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "check_interval_seconds": {
             "description": "How often to probe, in seconds. **Clamped, not rejected**, exactly\nlike on create: values below 30 are stored as 30 and non-positive\nvalues as 60, and the response reports the stored value.",
             "example": 60,
@@ -91227,7 +93249,7 @@
         "properties": {
           "signing_secret": {
             "$ref": "#/components/schemas/SecretString",
-            "description": "New signing secret from the provider's dashboard. Encrypted at\nrest; never returned in any API response."
+            "description": "New signing secret from the provider's dashboard. Encrypted at\nrest; never returned in any API response. Surrounding whitespace is\nremoved; an empty value is rejected."
           }
         },
         "required": [
@@ -92222,6 +94244,14 @@
               "null"
             ]
           },
+          "http_status": {
+            "description": "The status code the application answered with, when it did.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "response_time_ms": {
             "format": "int32",
             "type": [
@@ -92786,6 +94816,26 @@
           "unpriced_requests",
           "priced_requests"
         ],
+        "type": "object"
+      },
+      "UserLookupQuery": {
+        "description": "Exactly one of `email` or `name`, matched exactly (case-insensitively).",
+        "properties": {
+          "email": {
+            "description": "The person's email address.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "description": "The person's display name. Refused when more than one user has it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "UserResponse": {
@@ -97987,6 +100037,7 @@
   "paths": {
     "/.well-known/temps.json": {
       "get": {
+        "description": "Readable by any authenticated caller, whatever its permissions: a tool\nthat only needs to know \"is this server new enough\" must not need a\npermission that reads instance settings. It carries the version, OS and\narchitecture, nothing per-tenant.",
         "operationId": "get_platform_info",
         "responses": {
           "200": {
@@ -98002,9 +100053,6 @@
           "401": {
             "description": "Unauthorized"
           },
-          "403": {
-            "description": "Insufficient permissions"
-          },
           "409": {
             "description": "Docker daemon unavailable in this profile"
           },
@@ -98017,7 +100065,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Get platform information",
+        "summary": "Get platform compatibility information, including the server version",
         "tags": [
           "Platform"
         ]
@@ -117055,12 +119103,26 @@
         "operationId": "test_s3_source_connection",
         "parameters": [
           {
+            "description": "S3 source ID",
             "in": "path",
             "name": "id",
             "required": true,
             "schema": {
               "format": "int32",
               "type": "integer"
+            }
+          },
+          {
+            "description": "Also check the connection from inside this PostgreSQL service's\ncontainer, on its node: where its WAL-G backups connect from. Other\nengines upload from the control plane and are refused with 400.",
+            "in": "query",
+            "name": "service_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
             }
           }
         ],
@@ -117074,6 +119136,16 @@
               }
             },
             "description": "Connection test result"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The service cannot be checked from (not PostgreSQL, a cluster, or local workloads are disabled)"
           },
           "401": {
             "content": {
@@ -117103,7 +119175,7 @@
                 }
               }
             },
-            "description": "S3 source not found"
+            "description": "S3 source or service not found"
           },
           "500": {
             "content": {
@@ -124699,7 +126771,7 @@
                 }
               }
             },
-            "description": "Email sent successfully"
+            "description": "Email sent, or captured without delivery (`status` says which; with no email provider configured every email is captured)"
           },
           "400": {
             "description": "Invalid request or domain not verified"
@@ -124708,7 +126780,7 @@
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Insufficient permissions"
+            "description": "Insufficient permissions, or a deployment token sending from a domain not granted to its project while an email provider is configured"
           },
           "409": {
             "description": "Idempotency key was already used with a different payload"
@@ -126046,6 +128118,7 @@
     },
     "/external-services/{id}": {
       "delete": {
+        "description": "A linked service is refused unless `unlink=true`, which removes its\nproject links in the same transaction as the service and needs\n`external_services:write` on every linked project.",
         "operationId": "delete_service",
         "parameters": [
           {
@@ -126057,6 +128130,15 @@
               "format": "int32",
               "type": "integer"
             }
+          },
+          {
+            "description": "Also unlink the service from every project it is linked to, in the\nsame transaction. Needs `external_services:write` on each of those\nprojects (what unlinking one requires). Without it a linked service\nis refused with 400.",
+            "in": "query",
+            "name": "unlink",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -126064,7 +128146,13 @@
             "description": "Service deleted successfully"
           },
           "400": {
-            "description": "Cannot delete: service is still linked to projects"
+            "description": "Cannot delete: service is still linked to projects (pass unlink=true)"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Insufficient permission to delete this service, or to unlink it from a linked project"
           },
           "404": {
             "description": "Service not found"
@@ -126167,6 +128255,85 @@
           }
         },
         "summary": "Update external service",
+        "tags": [
+          "External Services"
+        ]
+      }
+    },
+    "/external-services/{id}/cluster-dns": {
+      "get": {
+        "description": "Reports whether the service's container resolves overlay addresses\n(`*.temps.local`), which its backups use to reach an object store on\nanother node. A container created before cluster DNS was enabled on its\nnode keeps Docker's embedded DNS until it is recreated; a restart does\nnot change it. Read from `docker inspect`; nothing is changed.",
+        "operationId": "get_service_cluster_dns",
+        "parameters": [
+          {
+            "description": "External service ID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceClusterDnsStatus"
+                }
+              }
+            },
+            "description": "Whether the container resolves overlay addresses, and if not why and what to do"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Service not found"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The service or the settings could not be read"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Whether a service's container can use cluster DNS",
         "tags": [
           "External Services"
         ]
@@ -127511,7 +129678,14 @@
         ],
         "responses": {
           "202": {
-            "description": "Promotion initiated"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SwitchoverStatus"
+                }
+              }
+            },
+            "description": "The promotion was requested, not yet confirmed: the old primary is read-only, and `detail` says whether the monitor's answer was lost. Follow the outcome in the cluster health report's `switchover`"
           },
           "400": {
             "description": "Validation failed (monitor, already primary, not running, etc.)"
@@ -127523,10 +129697,10 @@
             "description": "Service or member not found"
           },
           "409": {
-            "description": "This process has no local Docker daemon to run the promotion on, or the member's node stayed busy (another operation owned its container) and ran nothing: retry"
+            "description": "Switchover refused because the cluster is not in a state that keeps every acknowledged write (nothing changed), or it stopped part way (`detail` says whether the primary is writable), or the member's node stayed busy and ran nothing: retry"
           },
           "500": {
-            "description": "pg_autoctl perform promotion failed"
+            "description": "Internal error"
           }
         },
         "security": [
@@ -127534,7 +129708,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Promote a replica to primary by triggering a pg_auto_failover\nfailover. The monitor demotes the current primary and the chosen\nreplica transitions to primary; the role reconciler then refreshes\nthe role-aliased VIPs (≤30s).",
+        "summary": "Promote a replica to primary: a planned switchover that keeps every\nacknowledged write. Refused unless the failover monitor shows the primary\nreplicating synchronously and the member a healthy, caught-up standby.\nThe primary is then made read-only, the member waits until it has flushed\nthe primary's last write, and the monitor is asked to promote it. Answers\nonce the promotion was requested (within seconds, never a minute): if the\nmonitor's answer was lost, `detail` says so. The switchover runs on if\nthe client disconnects; its outcome shows in the cluster health report's\n`switchover`.",
         "tags": [
           "External Services"
         ]
@@ -138426,6 +140600,69 @@
         ]
       }
     },
+    "/internal/nodes/{node_id}/labels/approve": {
+      "post": {
+        "operationId": "admin_approve_node_labels",
+        "parameters": [
+          {
+            "description": "Worker node ID",
+            "in": "path",
+            "name": "node_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApproveNodeLabelsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApproveNodeLabelsResponse"
+                }
+              }
+            },
+            "description": "The node has the labels it asked for"
+          },
+          "401": {
+            "description": "Not signed in"
+          },
+          "403": {
+            "description": "Missing the settings:write permission"
+          },
+          "404": {
+            "description": "Node not found"
+          },
+          "409": {
+            "description": "The node does not ask for these labels any more; nothing was changed"
+          },
+          "500": {
+            "description": "The labels could not be saved"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Give a worker the scheduling labels it asks for. A worker that joined keeps\nits labels until then, whatever its heartbeat reports. Workloads already on\nthe node stay there; the labels decide future placements.",
+        "tags": [
+          "Nodes"
+        ]
+      }
+    },
     "/internal/nodes/{node_id}/network/peers": {
       "get": {
         "operationId": "list_peers",
@@ -138568,6 +140805,65 @@
           }
         },
         "summary": "`PUT /internal/nodes/{node_id}/network/wireguard/handshakes`",
+        "tags": [
+          "Nodes"
+        ]
+      }
+    },
+    "/internal/nodes/{node_id}/postgres/primary-endpoints": {
+      "get": {
+        "operationId": "list_primary_endpoints",
+        "parameters": [
+          {
+            "description": "Node ID",
+            "in": "path",
+            "name": "node_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The endpoint ports the worker listens on now, comma-separated. A\ncluster whose port is not listed is not served by this worker.",
+            "in": "query",
+            "name": "listening",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PrimaryEndpointsResponse"
+                }
+              }
+            },
+            "description": "Every cluster's endpoint port and current primary"
+          },
+          "400": {
+            "description": "A listening port is not a port number"
+          },
+          "401": {
+            "description": "Missing or invalid node token"
+          },
+          "404": {
+            "description": "Node not found"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Where this worker's PostgreSQL HA primary endpoints forward to",
         "tags": [
           "Nodes"
         ]
@@ -141979,7 +144275,7 @@
         ]
       },
       "patch": {
-        "description": "Fields left out keep their stored value; at least one is required. The\nmonitor keeps its ID and uptime history. `check_interval_seconds` is\nclamped like on create (minimum 30). Changing `check_path` discards probe\nresults still in flight for the old path.",
+        "description": "Fields left out keep their stored value; at least one is required. The\nmonitor keeps its ID and uptime history. `check_interval_seconds` is\nclamped like on create (minimum 30). Changing `check_path` discards probe\nresults still in flight for the old path. `accepted_statuses` takes codes,\nclasses and ranges (`401`, `2xx`, `200-299`); an empty list goes back to\nthe default, any response below 500. A monitor of a target outside Temps\nrefuses it: use `check.expected_status`.",
         "operationId": "update_monitor",
         "parameters": [
           {
@@ -142035,7 +144331,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Update a monitor's name, check interval or check path",
+        "summary": "Update a monitor's name, check interval, check path or accepted statuses",
         "tags": [
           "Status Page"
         ]
@@ -152628,6 +154924,36 @@
         ]
       }
     },
+    "/platform/version": {
+      "get": {
+        "description": "Readable by any authenticated caller, whatever its role or permissions, for\nthe same reason as `/.well-known/temps.json`: a tool checking \"is this\nserver new enough\" must not need a permission that reads instance\nsettings, and a key scoped to one project or environment may read it too.\nUnlike that endpoint it never needs a Docker daemon, so it answers in\nevery profile, and it reports the release tag the update check compares.\nA host that registered no build reports the crate version instead, as\n`v<crate version>`. Always present, whether or not a newer release exists\n(that is `GET /settings/update-status`).",
+        "operationId": "get_platform_version",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlatformVersion"
+                }
+              }
+            },
+            "description": "The version of this server"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Get the version of the Temps server answering",
+        "tags": [
+          "Platform"
+        ]
+      }
+    },
     "/presets": {
       "get": {
         "operationId": "list_presets",
@@ -154298,22 +156624,22 @@
                 }
               }
             },
-            "description": "Project created successfully"
+            "description": "Project created successfully, with its variables, service links and any managed services it asked for"
           },
           "400": {
-            "description": "Invalid input"
+            "description": "Invalid input, including an invalid managed service or variable; nothing was created"
           },
           "403": {
-            "description": "Insufficient permissions, or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045)"
+            "description": "Insufficient permissions: `projects:create`, plus `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045)"
           },
           "409": {
-            "description": "Expected project slug is already in use"
+            "description": "Expected project slug, or a managed service name, is already in use"
           },
           "428": {
             "description": "The reserved slug requires a recently MFA-verified session; complete step-up verification and retry (ADR 045)"
           },
           "500": {
-            "description": "Internal server error"
+            "description": "Internal server error. A failure after the project was inserted removes it and every service the request created; the detail says if anything could not be removed"
           }
         },
         "security": [
@@ -154555,7 +156881,7 @@
             "description": "Project not found"
           },
           "409": {
-            "description": "Project still has CDN delivery bindings, or containers on a node that can't be reached right now; remove the bindings, or bring the node back or remove it, and retry"
+            "description": "Project still has CDN delivery bindings, containers on a node that can't be reached right now, or concurrent work that kept conflicting with the final delete (its rows were not removed, but its containers and archives may already be; it is answered as not found meanwhile, and deleting it again finishes it); remove the bindings, or bring the node back or remove it, and retry"
           },
           "500": {
             "description": "Internal server error"
@@ -154645,7 +156971,7 @@
             "description": "Project updated successfully"
           },
           "400": {
-            "description": "Invalid update, such as storage variable aliases, which are set on the service link"
+            "description": "Invalid update, such as storage variable aliases, which are set on the service link, or managed services, which are only created with a new project"
           },
           "401": {
             "description": "Unauthorized"
@@ -156519,6 +158845,368 @@
         ]
       }
     },
+    "/projects/{project_id}/access/lookup": {
+      "get": {
+        "operationId": "lookup_project_user",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The person's email address.",
+            "in": "query",
+            "name": "email",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The person's display name. Refused when more than one user has it.",
+            "in": "query",
+            "name": "name",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectUserSummary"
+                }
+              }
+            },
+            "description": "The person"
+          },
+          "400": {
+            "description": "Neither or both of `email` and `name` given"
+          },
+          "401": {
+            "description": "Not signed in"
+          },
+          "403": {
+            "description": "You may not manage this project's access"
+          },
+          "404": {
+            "description": "Project not found, or no user matches"
+          },
+          "409": {
+            "description": "More than one user has that name (or email)"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Find one person to share a project with, by their exact email or name.\nOnly for someone who may manage the project's access; answers the\nperson's id and name and nothing else. There is no listing or search.",
+        "tags": [
+          "Teams"
+        ]
+      }
+    },
+    "/projects/{project_id}/access/me": {
+      "get": {
+        "operationId": "get_my_project_access",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MyProjectAccessResponse"
+                }
+              }
+            },
+            "description": "Your access to the project"
+          },
+          "401": {
+            "description": "Not signed in"
+          },
+          "403": {
+            "description": "Insufficient permissions or no access to this project"
+          },
+          "404": {
+            "description": "Project not found"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "What you may do on a project: your role on it, every permission you hold\nthere, and whether you may share it.",
+        "tags": [
+          "Teams"
+        ]
+      }
+    },
+    "/projects/{project_id}/access/users": {
+      "get": {
+        "operationId": "list_project_people",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "1-indexed page.",
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Default 20, max 100.",
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectPeopleResponse"
+                }
+              }
+            },
+            "description": "People with access"
+          },
+          "401": {
+            "description": "Not signed in"
+          },
+          "403": {
+            "description": "Insufficient permissions or no access to this project"
+          },
+          "404": {
+            "description": "Project not found"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Who can reach a project: each person's name, their highest role, their\ndirect access and who gave it, and the teams they reach it through.\nVisible to everyone with access to the project.",
+        "tags": [
+          "Teams"
+        ]
+      },
+      "post": {
+        "description": "On a project with no access grants yet (open to everyone), its creator\nmay do this too: the project becomes restricted to the people with\naccess, and the creator is made its owner. Instance administrators are\nnot bound by your-own-role or owner rules; when one restricts a project,\nits recorded creator is kept as owner unless they are the person being\ngiven a role here, in which case that role is the one they get.",
+        "operationId": "grant_direct_access",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GrantDirectAccessRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DirectAccessResponse"
+                }
+              }
+            },
+            "description": "Access given"
+          },
+          "400": {
+            "description": "Invalid request"
+          },
+          "401": {
+            "description": "Not signed in"
+          },
+          "403": {
+            "description": "You may not manage this project's access, or the role is above your own"
+          },
+          "404": {
+            "description": "Project or user not found"
+          },
+          "409": {
+            "description": "The person already has direct access (`project-direct-access-exists`; change it with PATCH), or, for anyone but an instance administrator, the grant would restrict the project with no owner (`project-last-owner`, as when a creator gives themselves a role below owner)"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Give one person access to a project, with a role no higher than your own.",
+        "tags": [
+          "Teams"
+        ]
+      }
+    },
+    "/projects/{project_id}/access/users/{user_id}": {
+      "delete": {
+        "operationId": "revoke_direct_access",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Access taken away"
+          },
+          "401": {
+            "description": "Not signed in"
+          },
+          "403": {
+            "description": "You may not manage this project's access, or their role is above your own"
+          },
+          "404": {
+            "description": "Project not found, or the person has no direct access"
+          },
+          "409": {
+            "description": "The change would take away the last owner of a restricted project (`project-last-owner`); never for an instance administrator"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Take away a person's direct access to a project. Their role may not be\nabove your own, and a restricted project keeps an owner. Instance\nadministrators are not bound by either rule.",
+        "tags": [
+          "Teams"
+        ]
+      },
+      "patch": {
+        "operationId": "update_direct_access",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateDirectAccessRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DirectAccessResponse"
+                }
+              }
+            },
+            "description": "Role changed"
+          },
+          "401": {
+            "description": "Not signed in"
+          },
+          "403": {
+            "description": "You may not manage this project's access, or a role involved is above your own"
+          },
+          "404": {
+            "description": "Project not found, or the person has no direct access"
+          },
+          "409": {
+            "description": "The change would take away the last owner of a restricted project (`project-last-owner`); never for an instance administrator"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Change a person's role on a project. Neither the new role nor the one it\nreplaces may be above your own, and a restricted project keeps an owner.\nInstance administrators are not bound by either rule.",
+        "tags": [
+          "Teams"
+        ]
+      }
+    },
     "/projects/{project_id}/access/{team_id}": {
       "delete": {
         "operationId": "revoke_project_access",
@@ -156551,6 +159239,9 @@
           },
           "404": {
             "description": "Grant not found"
+          },
+          "409": {
+            "description": "Revoking it would take away the project's last owner (`project-last-owner`); never for an instance administrator"
           }
         },
         "security": [
@@ -156662,6 +159353,9 @@
           },
           "404": {
             "description": "Project not found, or the team has no grant on it"
+          },
+          "409": {
+            "description": "The change would take away the project's last owner (`project-last-owner`); never for an instance administrator"
           }
         },
         "security": [
@@ -158651,6 +161345,101 @@
         ],
         "tags": [
           "AI Gateway"
+        ]
+      }
+    },
+    "/projects/{project_id}/ai/usage": {
+      "get": {
+        "operationId": "get_project_ai_usage",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "ISO 8601 start time (defaults to 24h ago)",
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "ISO 8601 end time (defaults to now)",
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectAiUsageResponse"
+                }
+              }
+            },
+            "description": "The project's AI usage in the window, its limits and this month's spend"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid time range"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The caller may not read this project"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Usage or limits could not be read"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "AI Gateway Usage"
         ]
       }
     },
@@ -164207,6 +166996,1229 @@
         ]
       }
     },
+    "/projects/{project_id}/databases": {
+      "get": {
+        "operationId": "list_project_databases",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectDatabasesResponse"
+                }
+              }
+            },
+            "description": "The project's databases"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "The PostgreSQL and MariaDB databases this project's links give it, and\nwhether this Temps can keep backups at all.",
+        "tags": [
+          "Database Backups"
+        ]
+      }
+    },
+    "/projects/{project_id}/databases/backup-schedules": {
+      "get": {
+        "operationId": "list_database_backup_schedules",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Page, from 1.",
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Rows per page, 1 to 100 (default 20).",
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabaseBackupScheduleListResponse"
+                }
+              }
+            },
+            "description": "A page of schedules"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "The schedules that back up this project's databases.",
+        "tags": [
+          "Database Backups"
+        ]
+      },
+      "post": {
+        "operationId": "create_database_backup_schedule",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateDatabaseBackupScheduleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabaseBackupScheduleResponse"
+                }
+              }
+            },
+            "description": "Schedule created"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid cron expression or retention"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The project has no such database"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A schedule already covers it, no backup storage is configured, or it cannot be backed up on its own here"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Back up one of this project's databases on a schedule, keeping each dump\n`retention_days`.",
+        "tags": [
+          "Database Backups"
+        ]
+      }
+    },
+    "/projects/{project_id}/databases/backup-schedules/{schedule_id}": {
+      "delete": {
+        "operationId": "delete_database_backup_schedule",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Database backup schedule ID",
+            "in": "path",
+            "name": "schedule_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "No such schedule in this project"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Stop backing up a database on a schedule. Its dumps are kept until each\none's retention passes. Managing a schedule is one permission\n(`backups:write`, a project admin), whether it is changed or removed.",
+        "tags": [
+          "Database Backups"
+        ]
+      },
+      "patch": {
+        "operationId": "update_database_backup_schedule",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Database backup schedule ID",
+            "in": "path",
+            "name": "schedule_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateDatabaseBackupScheduleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabaseBackupScheduleResponse"
+                }
+              }
+            },
+            "description": "Schedule updated"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid cron expression or retention"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "No such schedule in this project"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Change how often a database is backed up, how long dumps are kept, or\npause the schedule.",
+        "tags": [
+          "Database Backups"
+        ]
+      }
+    },
+    "/projects/{project_id}/databases/backups": {
+      "get": {
+        "operationId": "list_database_backups",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Only this server's dumps.",
+            "in": "query",
+            "name": "service_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Only this database's dumps.",
+            "in": "query",
+            "name": "database",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Page, from 1.",
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Rows per page, 1 to 100 (default 20).",
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabaseBackupListResponse"
+                }
+              }
+            },
+            "description": "A page of dumps"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "This project's database dumps, newest first.",
+        "tags": [
+          "Database Backups"
+        ]
+      },
+      "post": {
+        "operationId": "create_database_backup",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateDatabaseBackupRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabaseBackupResponse"
+                }
+              }
+            },
+            "description": "Backup started"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The project has no such database"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A backup of it is already running, no backup storage is configured, or it cannot be backed up on its own here"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Back up one of this project's databases now. Returns at once; poll\n`GET /projects/{project_id}/databases/backups/{backup_id}`.",
+        "tags": [
+          "Database Backups"
+        ]
+      }
+    },
+    "/projects/{project_id}/databases/backups/{backup_id}": {
+      "delete": {
+        "operationId": "delete_database_backup",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Database backup ID",
+            "in": "path",
+            "name": "backup_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "No such dump in this project"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The dump is still running, is being restored, or is already being deleted"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The backup storage refused the delete"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Delete a finished dump and its object in the backup storage.",
+        "tags": [
+          "Database Backups"
+        ]
+      },
+      "get": {
+        "operationId": "get_database_backup",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Database backup ID",
+            "in": "path",
+            "name": "backup_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabaseBackupResponse"
+                }
+              }
+            },
+            "description": "The dump"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "No such dump in this project"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "One of this project's dumps.",
+        "tags": [
+          "Database Backups"
+        ]
+      }
+    },
+    "/projects/{project_id}/databases/backups/{backup_id}/download": {
+      "get": {
+        "operationId": "download_database_backup",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Database backup ID",
+            "in": "path",
+            "name": "backup_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {}
+            },
+            "description": "The dump, as an attachment"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "No such dump in this project"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The dump has not completed"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The backup storage could not be read"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Download a completed dump: `pg_dump -Fc` output (`.dump`, restore with\n`pg_restore`) for PostgreSQL, gzipped SQL (`.sql.gz`) for MariaDB.",
+        "tags": [
+          "Database Backups"
+        ]
+      }
+    },
+    "/projects/{project_id}/databases/backups/{backup_id}/restore": {
+      "post": {
+        "operationId": "restore_database_backup",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Database backup ID",
+            "in": "path",
+            "name": "backup_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RestoreDatabaseBackupRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabaseRestoreResponse"
+                }
+              }
+            },
+            "description": "Restore started"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid target database name"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions, or the target is not this project's own unshared database"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "No such dump in this project"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The target exists and overwrite is false, a restore into it is running, or the dump has not completed"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The database server or backup storage failed"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Restore a dump into a database on the server it came from: a new\ndatabase by default, never replacing one unless `overwrite` is true.\nReturns at once; poll `GET /projects/{project_id}/databases/restores/{restore_id}`.\nTo make the app read the restored database, point the project's link at\nit (`PUT /external-services/{id}/projects/{project_id}/database`).",
+        "tags": [
+          "Database Backups"
+        ]
+      }
+    },
+    "/projects/{project_id}/databases/restores": {
+      "get": {
+        "operationId": "list_database_restores",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Page, from 1.",
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Rows per page, 1 to 100 (default 20).",
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabaseRestoreListResponse"
+                }
+              }
+            },
+            "description": "A page of restores"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "This project's database restores, newest first.",
+        "tags": [
+          "Database Backups"
+        ]
+      }
+    },
+    "/projects/{project_id}/databases/restores/{restore_id}": {
+      "get": {
+        "operationId": "get_database_restore",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Database restore ID",
+            "in": "path",
+            "name": "restore_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabaseRestoreResponse"
+                }
+              }
+            },
+            "description": "The restore"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "No such restore in this project"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "One of this project's database restores.",
+        "tags": [
+          "Database Backups"
+        ]
+      }
+    },
     "/projects/{project_id}/delivery-settings": {
       "get": {
         "operationId": "get_project_delivery_settings",
@@ -167384,6 +171396,134 @@
         "summary": "Change an edge rule",
         "tags": [
           "Edge Rules"
+        ]
+      }
+    },
+    "/projects/{project_id}/email-domains": {
+      "post": {
+        "description": "Creates the domain with the email provider and grants it to this project\nonly, so the project's deployments may send from it once it is verified.\nA domain already registered in Temps is refused with 409: an administrator\ngrants an existing domain to further projects. A project-scoped API key may\ncall this for its own project.",
+        "operationId": "create_project_email_domain",
+        "parameters": [
+          {
+            "description": "Project that may send from the new domain",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateProjectEmailDomainRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EmailDomainWithDnsResponse"
+                }
+              }
+            },
+            "description": "Domain registered and granted to the project"
+          },
+          "400": {
+            "description": "Invalid domain name, or no provider_id while zero or several active providers are configured"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions, a credential scoped to another project, or a cross-origin browser request"
+          },
+          "404": {
+            "description": "Project or provider not found"
+          },
+          "409": {
+            "description": "Domain already registered in Temps"
+          },
+          "500": {
+            "description": "Provider or database failure"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Register a new sender domain for this project",
+        "tags": [
+          "Email Domains"
+        ]
+      }
+    },
+    "/projects/{project_id}/email-domains/{domain_id}/verify": {
+      "post": {
+        "description": "Checks the domain's DNS records with its provider. A domain not granted to\nthis project answers 404. A project-scoped API key may call this for its\nown project. A domain on an SMTP relay, which cannot check DNS, answers\n403: only an administrator verifies it, after confirming its owner.",
+        "operationId": "verify_project_email_domain",
+        "parameters": [
+          {
+            "description": "Project the domain is granted to",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Email domain ID",
+            "in": "path",
+            "name": "domain_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EmailDomainWithDnsResponse"
+                }
+              }
+            },
+            "description": "Domain verification result with DNS records"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions, a credential scoped to another project, a cross-origin browser request, or a domain whose provider cannot check that the project controls it (an SMTP relay)"
+          },
+          "404": {
+            "description": "Domain not granted to this project"
+          },
+          "500": {
+            "description": "Provider or database failure"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Verify a sender domain granted to this project",
+        "tags": [
+          "Email Domains"
         ]
       }
     },
@@ -170741,7 +174881,7 @@
         "tags": [
           "Deployments"
         ],
-        "x-maturity": "experimental"
+        "x-maturity": "beta"
       }
     },
     "/projects/{project_id}/environments/{environment_id}/egress-recording": {
@@ -185459,6 +189599,7 @@
         "x-maturity": "experimental"
       },
       "post": {
+        "description": "Providers issue the signing secret only once an endpoint with that URL\nexists, so `signing_secret` may be left out and set afterwards with\n`update-secret`. Repeating a create without a secret while the integration\nis still waiting for one returns it (200) instead of failing.",
         "operationId": "revenue_create_integration",
         "parameters": [
           {
@@ -185482,6 +189623,16 @@
           "required": true
         },
         "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IntegrationResponse"
+                }
+              }
+            },
+            "description": "Already waiting for its signing secret; nothing changed"
+          },
           "201": {
             "content": {
               "application/json": {
@@ -185495,7 +189646,7 @@
             "description": "Validation error"
           },
           "409": {
-            "description": "Already connected"
+            "description": "Already connected, or a secret was sent while an integration is waiting for one: finish that one with `update-secret`"
           }
         },
         "security": [
@@ -185821,7 +189972,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Replace the stored signing secret without rotating the webhook URL.\nUse this after rotating the secret in the provider's dashboard.",
+        "summary": "Set the signing secret without rotating the webhook URL: the first one of\nan integration created without it, or a replacement after rotating it in\nthe provider's dashboard.",
         "tags": [
           "Revenue"
         ],
@@ -188444,7 +192595,7 @@
         "tags": [
           "Static Bundles"
         ],
-        "x-maturity": "experimental"
+        "x-maturity": "beta"
       }
     },
     "/projects/{project_id}/static-bundles/{bundle_id}": {
@@ -188496,7 +192647,7 @@
         "tags": [
           "Static Bundles"
         ],
-        "x-maturity": "experimental"
+        "x-maturity": "beta"
       },
       "get": {
         "operationId": "get_static_bundle",
@@ -188553,7 +192704,7 @@
         "tags": [
           "Static Bundles"
         ],
-        "x-maturity": "experimental"
+        "x-maturity": "beta"
       }
     },
     "/projects/{project_id}/status": {
@@ -201346,6 +205497,9 @@
             },
             "description": "Member added"
           },
+          "400": {
+            "description": "The team holds a project's direct access; only an instance administrator changes its members here (others use /projects/{project_id}/access/users)"
+          },
           "403": {
             "description": "Insufficient permissions"
           },
@@ -201393,6 +205547,9 @@
         "responses": {
           "204": {
             "description": "Member removed"
+          },
+          "400": {
+            "description": "The team holds a project's direct access; only an instance administrator changes its members here (others use /projects/{project_id}/access/users)"
           },
           "403": {
             "description": "Insufficient permissions"
@@ -201510,6 +205667,9 @@
               }
             },
             "description": "Updated membership"
+          },
+          "400": {
+            "description": "The team holds a project's direct access; only an instance administrator changes its members here (others use /projects/{project_id}/access/users)"
           },
           "403": {
             "description": "Insufficient permissions"
@@ -203997,7 +208157,7 @@
     },
     "/v1/sandboxes/{id}/cmd": {
       "post": {
-        "description": "`wait=false` (default) returns `{ command: {..., exitCode: null} }`\nimmediately once the background task is spawned.\n\n`wait=true` streams `application/x-ndjson`: the first line is the\nrunning envelope, the second is the finished envelope with `exitCode`.",
+        "description": "`wait=false` (default) returns `{ command: {..., exitCode: null} }`\nimmediately once the background task is spawned.\n\n`wait=true` streams `application/x-ndjson`: the first line is the\nrunning envelope, the second is the finished envelope with `exitCode`.\nWhen the command's state can no longer be read before it finishes (the\ncaller's access to a shared workspace ended, the command is gone), the\nsecond line is `{\"error\": {\"code\", \"message\"}}` instead; the command may\nstill be running.",
         "operationId": "cmd",
         "parameters": [
           {
@@ -204127,7 +208287,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "Stream a command's stdout/stderr as `application/x-ndjson`\n(`@vercel/sandbox`-compatible). Each line is either\n`{stream:\"stdout\"|\"stderr\", data:\"...\"}` or\n`{stream:\"error\", data:{code, message}}`.",
+        "summary": "Stream a command's stdout/stderr as `application/x-ndjson`\n(`@vercel/sandbox`-compatible). Each line is either\n`{stream:\"stdout\"|\"stderr\", data:\"...\"}` or\n`{stream:\"error\", data:{code, message}}`. A project member's stream on a\nworkspace shared with them ends with an `access_ended` error line once\ntheir access ends.",
         "tags": [
           "Sandboxes"
         ],
@@ -204747,7 +208907,7 @@
             "bearer_auth": []
           }
         ],
-        "summary": "The operations timeline for a sandbox (lifecycle events only — never\nshell/exec activity), newest first.",
+        "summary": "The operations timeline for a sandbox (lifecycle events only — never\nshell/exec activity), newest first. Still readable by its owner after the\nsandbox is destroyed, so the last event (`destroyed` or\n`destroyed_by_retention`) says why it is gone.",
         "tags": [
           "Sandboxes"
         ],
@@ -205361,7 +209521,7 @@
     },
     "/v1/sandboxes/{id}/jobs/{job_id}/logs": {
       "get": {
-        "description": "Late subscribers only see events produced after they connect. The\nJobState snapshot (`GET /jobs/{job_id}`) covers the history.\n\nA \"done\" sentinel event fires when the broadcast channel closes\n(the exec task has exited and dropped the sender), signalling\ncallers they can stop reading.",
+        "description": "Late subscribers only see events produced after they connect. The\nJobState snapshot (`GET /jobs/{job_id}`) covers the history.\n\nA \"done\" sentinel event fires when the broadcast channel closes\n(the exec task has exited and dropped the sender), signalling\ncallers they can stop reading. A project member's stream on a workspace\nshared with them ends instead with an `error` event (`{code, message}`)\nonce their access ends; the job may still be running.",
         "operationId": "job_logs",
         "parameters": [
           {
@@ -205643,6 +209803,73 @@
             "bearer_auth": []
           }
         ],
+        "tags": [
+          "Sandboxes"
+        ],
+        "x-maturity": "experimental"
+      }
+    },
+    "/v1/sandboxes/{id}/project": {
+      "put": {
+        "description": "Afterwards the sandbox is attached as if it had been created with\n`project_id`: `runtime-environment` issues the project's linked services,\nand the project's members reach a workspace through their project role.\nNothing is cloned or restarted. Calling it again with the same project\nchanges nothing (`changed: false`); a sandbox attached to another project\nis refused with 409.",
+        "operationId": "sandbox_attach_project",
+        "parameters": [
+          {
+            "description": "Sandbox public id (`sbx_...`)",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AttachSandboxProjectBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxProjectResponse"
+                }
+              }
+            },
+            "description": "The sandbox's project"
+          },
+          "400": {
+            "description": "Invalid body, or an AI application's workspace"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions, or no access to the project"
+          },
+          "404": {
+            "description": "Sandbox or project not found"
+          },
+          "409": {
+            "description": "The sandbox is already attached to another project, or belongs to an agent run"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Attach a project to a sandbox created without one.",
         "tags": [
           "Sandboxes"
         ],
@@ -208389,6 +212616,10 @@
     {
       "description": "External service restore operations",
       "name": "Restore"
+    },
+    {
+      "description": "Back up, restore and download one project's own database on a shared server",
+      "name": "Database Backups"
     },
     {
       "description": "Per-project revenue tracking integrations and analytics",

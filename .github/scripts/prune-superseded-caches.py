@@ -38,6 +38,10 @@ FAMILIES = [
     # web/node_modules: hashFiles('web/bun.lock')
     re.compile(r"^(Linux-bun-)[0-9a-f]{64}$"),
 ]
+# rust-tests.yml build-binary: what a musl build that failed had compiled, for
+# the next one to continue from. Useless once a complete build was saved.
+PARTIAL = re.compile(r"^temps-musl-partial-[0-9a-f]{64}-[0-9]+-[0-9]+$")
+COMPLETE_FAMILY = "temps-musl-fast-"
 TAG_REF = re.compile(r"^refs/(?:heads/refs/)?tags/")
 
 
@@ -64,6 +68,38 @@ def family(key: str) -> str | None:
     return None
 
 
+def superseded(caches: list[dict]) -> list[tuple[dict, str]]:
+    """The entries a newer one has replaced, each with the reason."""
+    doomed: list[tuple[dict, str]] = []
+    groups: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    partials: dict[str, list[dict]] = defaultdict(list)
+    for cache in caches:
+        if TAG_REF.match(cache["ref"]):
+            doomed.append((cache, "saved from a tag ref"))
+            continue
+        if PARTIAL.match(cache["key"]):
+            partials[cache["ref"]].append(cache)
+            continue
+        prefix = family(cache["key"])
+        if prefix:
+            groups[(cache["ref"], prefix)].append(cache)
+
+    for entries in groups.values():
+        entries.sort(key=lambda c: c["created_at"], reverse=True)
+        for cache in entries[1:]:
+            doomed.append((cache, f"superseded by {entries[0]['key']}"))
+
+    # A partial entry never replaces a complete one: a complete entry is the
+    # only thing a build of another lockfile can continue from.
+    for ref, entries in partials.items():
+        entries += groups.get((ref, COMPLETE_FAMILY), [])[:1]
+        entries.sort(key=lambda c: c["created_at"], reverse=True)
+        for cache in entries[1:]:
+            if PARTIAL.match(cache["key"]):
+                doomed.append((cache, f"superseded by {entries[0]['key']}"))
+    return doomed
+
+
 def gib(n: int) -> str:
     return f"{n / (1 << 30):.2f} GiB"
 
@@ -78,21 +114,7 @@ def main() -> int:
         parser.error("--repo is required outside GitHub Actions")
 
     caches = list_caches(args.repo)
-    doomed: list[tuple[dict, str]] = []
-    groups: dict[tuple[str, str], list[dict]] = defaultdict(list)
-    for cache in caches:
-        if TAG_REF.match(cache["ref"]):
-            doomed.append((cache, "saved from a tag ref"))
-            continue
-        prefix = family(cache["key"])
-        if prefix:
-            groups[(cache["ref"], prefix)].append(cache)
-
-    for (_ref, _prefix), entries in groups.items():
-        entries.sort(key=lambda c: c["created_at"], reverse=True)
-        newest = entries[0]
-        for cache in entries[1:]:
-            doomed.append((cache, f"superseded by {newest['key']}"))
+    doomed = superseded(caches)
 
     total = sum(c["size_in_bytes"] for c in caches)
     freed = sum(c["size_in_bytes"] for c, _ in doomed)

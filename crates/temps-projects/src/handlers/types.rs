@@ -193,6 +193,29 @@ pub struct ProjectEnvVarInput {
     pub generate: Option<temps_environments::services::generated_value::GenerateValueRequest>,
 }
 
+/// A managed service (a database, a cache, object storage) to create with a
+/// new project and link to it, so one request sets up the project and what
+/// it needs. If any part of the request fails, the project and every service
+/// it created are removed.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct CreateProjectManagedService {
+    /// Name of the new service; no other service may have it.
+    #[schema(example = "shop-db")]
+    pub name: String,
+    pub service_type: temps_providers::handlers::types::CreatableServiceTypeRoute,
+    pub version: Option<String>,
+    /// Service-type-specific configuration, as for
+    /// `POST /external-services`. Read
+    /// `GET /external-services/types/{service_type}/parameters` for the
+    /// schema; credentials it marks as generated may be left out.
+    #[serde(default)]
+    pub parameters: std::collections::HashMap<String, serde_json::Value>,
+    /// Variable aliases for the service's link: app name → injected name,
+    /// such as `{"DATABASE_URL": "POSTGRES_URL"}`.
+    #[serde(default)]
+    pub env_aliases: std::collections::BTreeMap<String, String>,
+}
+
 /// Cloudflare availability and the default used by future project creation.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct CloudflareProjectCapability {
@@ -275,6 +298,16 @@ pub struct CreateProjectRequest {
     #[serde(default)]
     pub storage_service_env_aliases:
         std::collections::BTreeMap<i32, std::collections::BTreeMap<String, String>>,
+    /// Managed services to create with the project and link to it, in one
+    /// request: if a service fails to start, or a variable or link cannot be
+    /// written, the project and every service created for it are removed. If
+    /// a removal fails as well, the error names each project or service left
+    /// behind, to delete before retrying. Needs `external_services:create` and
+    /// `external_services:write`. Standalone services on this server only;
+    /// create a cluster or a service on a worker node on its own and link it
+    /// with `storage_service_ids`. Only accepted on creation.
+    #[serde(default)]
+    pub managed_services: Vec<CreateProjectManagedService>,
     pub use_default_wildcard: Option<bool>,
     pub custom_domain: Option<String>,
     pub is_public_repo: Option<bool>,
@@ -548,6 +581,14 @@ pub struct ProjectResponse {
     /// responses only; `null` there means there is nothing to warn about.
     #[serde(default)]
     pub reachability_warning: Option<temps_core::environment_address::ReachabilityWarning>,
+    /// Each long-lived (non-preview) environment, production first, with
+    /// whether it serves a deployment now and since when, so a list can say
+    /// which projects are online without a call per project.
+    ///
+    /// Populated on the project list (`GET /projects`) only; absent on the
+    /// single-project responses, where the environments endpoints say more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_status: Option<Vec<crate::services::project::EnvironmentLiveStatus>>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -565,6 +606,16 @@ impl ProjectResponse {
     /// operator, not disappear from the response.
     pub fn with_docker_socket(mut self, capability: DockerSocketCapability) -> Self {
         self.docker_socket = Some(capability);
+        self
+    }
+
+    /// Whether each long-lived environment serves a deployment now. Used by
+    /// the project list only.
+    pub fn with_environment_status(
+        mut self,
+        status: Vec<crate::services::project::EnvironmentLiveStatus>,
+    ) -> Self {
+        self.environment_status = Some(status);
         self
     }
 
@@ -631,6 +682,8 @@ impl ProjectResponse {
             // list path deliberately leaves it unset.
             docker_socket: None,
             reachability_warning: None,
+            // Filled in by the list handler via `with_environment_status`.
+            environment_status: None,
             deployment_config: DeploymentConfig {
                 cpu_request: project
                     .deployment_config
@@ -946,10 +999,14 @@ pub struct UpdateDeploymentConfigRequest {
     /// 300 seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_check_timeout_seconds: Option<i32>,
-    /// How long, in seconds (1-3600), the previous deployment's containers get
-    /// to finish in-flight requests after SIGTERM, once a new deployment is
-    /// live, before they are killed. Absent leaves the current value
-    /// unchanged; the platform default is 10 seconds.
+    /// How long, in seconds (1-3600), a deployment's containers get to finish
+    /// in-flight work after their stop signal (SIGTERM unless the image sets
+    /// `STOPSIGNAL`) before they are killed: the previous deployment once a
+    /// new one is live, and a deployment a user stops, restarts, pauses or
+    /// tears down. Idle sleep and cleanup of a deployment that never went
+    /// live keep 10 seconds; deleting the project removes its containers
+    /// without waiting. Absent leaves the current value unchanged; the
+    /// platform default is 10 seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_timeout_seconds: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1446,6 +1503,30 @@ impl From<ProjectError> for Problem {
                     .with_detail(err.to_string())
             }
 
+            err @ ProjectError::ManagedServiceInvalid { .. } => {
+                problemdetails::new(StatusCode::BAD_REQUEST)
+                    .with_title("Invalid Managed Service")
+                    .with_detail(err.to_string())
+            }
+
+            err @ ProjectError::ManagedServiceNameTaken { .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Managed Service Name Taken")
+                    .with_detail(err.to_string())
+            }
+
+            err @ ProjectError::ManagedServiceCreationFailed { .. } => {
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Project Creation Failed")
+                    .with_detail(err.to_string())
+            }
+
+            err @ ProjectError::CreationRollbackIncomplete { .. } => {
+                problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                    .with_title("Project Creation Rollback Incomplete")
+                    .with_detail(err.to_string())
+            }
+
             err @ ProjectError::StorageAliasesOnUpdate { .. } => {
                 problemdetails::new(StatusCode::BAD_REQUEST)
                     .with_title("Storage Aliases Are Set On The Link")
@@ -1501,6 +1582,10 @@ impl From<ProjectError> for Problem {
                     .with_title("Database Maintenance Pending")
                     .with_detail(error.to_string())
             }
+
+            ProjectError::DeleteContended { .. } => problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Project Delete Conflicted")
+                .with_detail(error.to_string()),
 
             ProjectError::Other(msg) => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
                 .with_title("Internal Server Error")

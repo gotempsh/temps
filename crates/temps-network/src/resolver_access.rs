@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Host-firewall access from the app bridge to the Temps DNS resolver.
+//! Host-firewall access from the app bridge to the Temps DNS resolver, the
+//! internal proxy, and the PostgreSQL HA primary endpoints.
 //!
 //! The `*.temps.local` resolver listens on the app bridge's gateway address
 //! (ADR-024), so every query from a container is addressed to the host
@@ -12,9 +13,24 @@
 //! arrives on loopback. Containers then lose *all* name resolution, public
 //! names included, because the resolver is usually their only upstream.
 //!
-//! [`ResolverAccessGuard`] keeps exactly two rules per owner at the top of `INPUT` --
-//! UDP and TCP port 53, from the bridge's subnet, arriving on the bridge,
-//! addressed to its gateway -- on every iptables backend that has the chain.
+//! The internal proxy that answers `<environment>.<project>.temps.local`
+//! (ADR-098) has the same problem: a container calls port 80 of the gateway,
+//! nftables rewrites that to [`INTERNAL_PROXY_PORT`] of the same address
+//! before `INPUT` runs, and a default-drop `INPUT` then drops the call. Names
+//! resolve and every call times out.
+//!
+//! The PostgreSQL HA primary endpoints ([`crate::primary_endpoint`]) listen
+//! on the same gateway, one TCP port per cluster, so the same default-drop
+//! `INPUT` makes every new database connection wait out the client's connect
+//! timeout before it falls back to the members. They get rules of their own
+//! owners ([`ResolverAccessOwner::ControlPlaneEndpoints`],
+//! [`ResolverAccessOwner::NodeEndpoints`]): one per port the forwarder
+//! listens on, kept in step as clusters come and go.
+//!
+//! [`ResolverAccessGuard`] keeps exactly three rules per resolver owner at the top of
+//! `INPUT` -- UDP and TCP port 53, and TCP port [`INTERNAL_PROXY_PORT`], from
+//! the bridge's subnet, arriving on the bridge, addressed to its gateway --
+//! on every iptables backend that has the chain.
 //! Each reconcile rewrites stale or misplaced owned rules in one
 //! `iptables-restore --noflush` transaction, so a reboot, a firewall reload
 //! or a recreated bridge (new `br-<id>` name) heals on the next pass and a
@@ -29,6 +45,7 @@
 // The planning logic is exercised by tests everywhere but only applied on Linux.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
@@ -41,44 +58,87 @@ use crate::error::NetworkError;
 /// other's rules.
 pub const RESOLVER_ACCESS_COMMENT_PREFIX: &str = "temps-resolver-access-v1-";
 const INPUT_CHAIN: &str = "INPUT";
-const DNS_PORT: &str = "53";
+const DNS_PORT: u16 = 53;
+
+/// The internal proxy's own port on the bridge address (ADR-098 D1): where
+/// nftables sends containers' port-80 calls to `*.temps.local` names, so the
+/// port the host firewall sees them on. Below 1024 so only root can hold it.
+pub const INTERNAL_PROXY_PORT: u16 = 591;
+
+/// Every port a rule of this module may open, so another owner's rule for
+/// any of them is recognised as part of the leading block.
+const OPENED_PORTS: [u16; 2] = [DNS_PORT, INTERNAL_PROXY_PORT];
 
 /// How long a reconcile result is trusted before the firewall is read again,
 /// successful or not. Bounds how long a firewall reload can leave containers
 /// without DNS, and how often a failing backend is retried.
 pub const RESOLVER_ACCESS_RECHECK: Duration = Duration::from_secs(30);
 
-/// Which Temps process owns a pair of rules. `temps serve` (the control
+/// Which Temps process owns a set of rules. `temps serve` (the control
 /// plane's resolver on the app bridge) and `temps agent` (a node's resolver
 /// on its overlay bridge) can both run natively on one host, each with its
 /// own bridge; each deletes only rules carrying its own marker.
+///
+/// The PostgreSQL HA primary endpoints of each process are owned apart from
+/// its resolver: their ports change with the clusters, and the resolver's
+/// reconcile must not delete them, nor theirs the resolver's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ResolverAccessOwner {
     ControlPlane,
     Node,
+    /// The control plane's PostgreSQL HA primary endpoints.
+    ControlPlaneEndpoints,
+    /// A node agent's PostgreSQL HA primary endpoints.
+    NodeEndpoints,
 }
 
 impl ResolverAccessOwner {
     /// Every owner, for recognising another owner's valid rules.
-    pub const ALL: [Self; 2] = [Self::ControlPlane, Self::Node];
+    pub const ALL: [Self; 4] = [
+        Self::ControlPlane,
+        Self::Node,
+        Self::ControlPlaneEndpoints,
+        Self::NodeEndpoints,
+    ];
 
     /// The exact `--comment` value on this owner's rules.
     pub fn marker(self) -> &'static str {
         match self {
             Self::ControlPlane => "temps-resolver-access-v1-control-plane",
             Self::Node => "temps-resolver-access-v1-node",
+            Self::ControlPlaneEndpoints => "temps-resolver-access-v1-control-plane-pg-endpoints",
+            Self::NodeEndpoints => "temps-resolver-access-v1-node-pg-endpoints",
+        }
+    }
+
+    /// Whether this owner opens the PostgreSQL HA primary endpoints (one TCP
+    /// rule per [`ResolverAccess::ports`]) rather than DNS and the proxy.
+    pub fn opens_endpoints(self) -> bool {
+        matches!(self, Self::ControlPlaneEndpoints | Self::NodeEndpoints)
+    }
+
+    /// Whether a rule of this owner may open `protocol` port `port`: DNS and
+    /// the internal proxy for a resolver owner, any TCP port for an
+    /// endpoints owner.
+    fn may_open(self, protocol: &str, port: u16) -> bool {
+        if self.opens_endpoints() {
+            protocol == "tcp" && port != 0
+        } else {
+            OPENED_PORTS.contains(&port)
         }
     }
 }
 
-/// The single path the resolver must accept: queries from `subnet`, arriving
-/// on `bridge`, addressed to `gateway`.
+/// The single path the resolver and the internal proxy must accept: traffic
+/// from `subnet`, arriving on `bridge`, addressed to `gateway`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ResolverAccess {
     owner: ResolverAccessOwner,
     bridge: String,
     subnet: Ipv4Net,
     gateway: Ipv4Addr,
+    /// The TCP ports an endpoints owner opens; empty for a resolver owner.
+    ports: BTreeSet<u16>,
 }
 
 impl ResolverAccess {
@@ -116,7 +176,25 @@ impl ResolverAccess {
             bridge: bridge.to_string(),
             subnet,
             gateway,
+            ports: BTreeSet::new(),
         })
+    }
+
+    /// The PostgreSQL HA primary endpoint ports an endpoints owner opens
+    /// (port 0 is dropped). A resolver owner opens its fixed ports whatever
+    /// this holds, so it keeps none.
+    pub fn with_ports(mut self, ports: impl IntoIterator<Item = u16>) -> Self {
+        self.ports = if self.owner.opens_endpoints() {
+            ports.into_iter().filter(|port| *port != 0).collect()
+        } else {
+            BTreeSet::new()
+        };
+        self
+    }
+
+    /// The endpoint ports this access opens.
+    pub fn ports(&self) -> &BTreeSet<u16> {
+        &self.ports
     }
 
     pub fn owner(&self) -> ResolverAccessOwner {
@@ -135,23 +213,71 @@ impl ResolverAccess {
         self.gateway
     }
 
-    fn desired(&self) -> [AccessRule; 2] {
-        ["udp", "tcp"].map(|protocol| AccessRule {
-            input: self.bridge.clone(),
-            source: self.subnet,
-            destination: Ipv4Net::from(self.gateway),
-            protocol: protocol.to_string(),
-        })
+    /// For a resolver owner: DNS over UDP first (what containers use almost
+    /// always), then DNS over TCP, then the internal proxy. For an endpoints
+    /// owner: one TCP rule per endpoint port, lowest first.
+    fn desired(&self) -> Vec<AccessRule> {
+        let opened: Vec<(&str, u16)> = if self.owner.opens_endpoints() {
+            self.ports.iter().map(|port| ("tcp", *port)).collect()
+        } else {
+            vec![
+                ("udp", DNS_PORT),
+                ("tcp", DNS_PORT),
+                ("tcp", INTERNAL_PROXY_PORT),
+            ]
+        };
+        opened
+            .into_iter()
+            .map(|(protocol, port)| AccessRule {
+                input: self.bridge.clone(),
+                source: self.subnet,
+                destination: Ipv4Net::from(self.gateway),
+                protocol: protocol.to_string(),
+                port,
+            })
+            .collect()
     }
 
-    /// The rule an operator must add by hand when iptables cannot open the
+    /// The rules an operator must add by hand when iptables cannot open the
     /// path (nftables-only firewalls). Shown verbatim in diagnostics.
     pub fn manual_rule_hint(&self) -> String {
+        if self.owner.opens_endpoints() {
+            let ports = self
+                .ports
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return format!(
+                "allow TCP port(s) {ports} (the PostgreSQL HA primary endpoints) arriving on \
+                 interface {} from {} to {}; with ufw: `sudo ufw allow in on {} from {} to {} \
+                 proto tcp port <port>` for each",
+                self.bridge, self.subnet, self.gateway, self.bridge, self.subnet, self.gateway
+            );
+        }
         format!(
-            "allow UDP and TCP port 53 arriving on interface {} from {} to {}",
+            "allow UDP and TCP port {DNS_PORT}, and TCP port {INTERNAL_PROXY_PORT} (the internal \
+             proxy), arriving on interface {} from {} to {}",
             self.bridge, self.subnet, self.gateway
         )
     }
+}
+
+/// The Linux interface Docker created for a bridge network: the network's
+/// `com.docker.network.bridge.name` option when set (as `docker0` does),
+/// else `br-<first 12 characters of the network id>`. `None` without either.
+pub fn bridge_interface_name(
+    network_id: Option<&str>,
+    options: Option<&std::collections::HashMap<String, String>>,
+) -> Option<String> {
+    if let Some(name) = options
+        .and_then(|options| options.get("com.docker.network.bridge.name"))
+        .filter(|name| !name.is_empty())
+    {
+        return Some(name.clone());
+    }
+    let id = network_id?;
+    (id.len() >= 12).then(|| format!("br-{}", &id[..12]))
 }
 
 /// One owned rule, in the semantic form iptables reports it.
@@ -161,10 +287,12 @@ struct AccessRule {
     source: Ipv4Net,
     destination: Ipv4Net,
     protocol: String,
+    port: u16,
 }
 
 impl AccessRule {
     fn args(&self, marker: &str) -> Vec<String> {
+        let port = self.port.to_string();
         [
             "-i",
             &self.input,
@@ -177,7 +305,7 @@ impl AccessRule {
             "-m",
             &self.protocol,
             "--dport",
-            DNS_PORT,
+            &port,
             "-m",
             "comment",
             "--comment",
@@ -196,7 +324,7 @@ impl AccessRule {
 /// escapes the next character. A comment containing spaces is therefore one
 /// argument, so text inside it can never pass for a separate `--comment`.
 /// `None` for an unterminated quote; such a line is never treated as ours.
-fn tokenize(line: &str) -> Option<Vec<String>> {
+pub(crate) fn tokenize(line: &str) -> Option<Vec<String>> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_token = false;
@@ -234,7 +362,7 @@ fn tokenize(line: &str) -> Option<Vec<String>> {
 }
 
 /// The rule's complete `--comment` values.
-fn comments(tokens: &[String]) -> impl Iterator<Item = &str> {
+pub(crate) fn comments(tokens: &[String]) -> impl Iterator<Item = &str> {
     tokens
         .windows(2)
         .filter(|pair| pair[0] == "--comment")
@@ -244,7 +372,8 @@ fn comments(tokens: &[String]) -> impl Iterator<Item = &str> {
 /// Parse a rule carrying `marker`. Anything with a clause we did not write
 /// (negation, another match, a different target) returns `None`, so it is
 /// rewritten rather than trusted because it resembles the desired rule.
-fn parse_rule(tokens: &[String], marker: &str) -> Option<AccessRule> {
+fn parse_rule(tokens: &[String], owner: ResolverAccessOwner) -> Option<AccessRule> {
+    let marker = owner.marker();
     let mut input = None;
     let mut source = None;
     let mut destination = None;
@@ -268,7 +397,8 @@ fn parse_rule(tokens: &[String], marker: &str) -> Option<AccessRule> {
         }
         index += 2;
     }
-    if dport != Some(DNS_PORT) || jump != Some("ACCEPT") || comment != Some(marker) {
+    let port = dport?.parse::<u16>().ok()?;
+    if !owner.may_open(protocol?, port) || jump != Some("ACCEPT") || comment != Some(marker) {
         return None;
     }
     Some(AccessRule {
@@ -276,7 +406,17 @@ fn parse_rule(tokens: &[String], marker: &str) -> Option<AccessRule> {
         source: source?,
         destination: destination?,
         protocol: protocol?.to_string(),
+        port,
     })
+}
+
+/// Whether `tokens` (one `-A INPUT` line) is a valid resolver-access ACCEPT
+/// rule of any owner, for the mesh rules' leading-block check
+/// ([`crate::mesh_host_access::iptables`]).
+pub(crate) fn is_resolver_accept(tokens: &[String]) -> bool {
+    ResolverAccessOwner::ALL
+        .iter()
+        .any(|owner| parse_rule(tokens, *owner).is_some())
 }
 
 /// What one backend's `INPUT` chain needs.
@@ -289,7 +429,7 @@ enum Plan {
     /// filtering is picked up on the next recheck.
     NotFiltering,
     /// An `iptables-restore --noflush` batch: delete every rule this owner
-    /// wrote, then insert the desired pair at the top of the chain.
+    /// wrote, then insert the desired rules at the top of the chain.
     Rewrite(String),
 }
 
@@ -307,7 +447,7 @@ impl ListedRule<'_> {
     }
 }
 
-/// Decide from `iptables -S INPUT` output. The desired pair must sit in the
+/// Decide from `iptables -S INPUT` output. The desired rules must sit in the
 /// leading block of resolver-access rules (any owner's, so the control plane
 /// and a node on one host do not keep displacing each other) and be the only
 /// rules carrying this owner's marker. Anything after a rule another tool
@@ -333,19 +473,20 @@ fn plan(listing: &str, access: &ResolverAccess) -> Plan {
         .iter()
         .filter(|rule| rule.has_comment(|comment| comment == marker))
         .collect();
-    // The leading block ends at the first rule that is not a valid resolver
-    // ACCEPT rule of some owner: a rule that merely carries a Temps marker
-    // (edited to `-j DROP`, say) may block DNS, so nothing below it counts.
+    // The leading block ends at the first rule that is not a valid Temps
+    // ACCEPT rule (a resolver rule of some owner, or a mesh-access rule,
+    // which shares the top of the chain): a rule that merely carries a Temps
+    // marker (edited to `-j DROP`, say) may block DNS, so nothing below it
+    // counts.
     let leading: Vec<AccessRule> = rules
         .iter()
         .take_while(|rule| {
             rule.tokens.as_deref().is_some_and(|tokens| {
-                ResolverAccessOwner::ALL
-                    .iter()
-                    .any(|owner| parse_rule(tokens, owner.marker()).is_some())
+                is_resolver_accept(tokens)
+                    || crate::mesh_host_access::iptables::is_mesh_accept(tokens)
             })
         })
-        .filter_map(|rule| parse_rule(rule.tokens.as_deref()?, marker))
+        .filter_map(|rule| parse_rule(rule.tokens.as_deref()?, access.owner))
         .collect();
     let desired = access.desired();
     if owned.len() == desired.len() && desired.iter().all(|want| leading.contains(want)) {
@@ -359,7 +500,10 @@ fn plan(listing: &str, access: &ResolverAccess) -> Plan {
         batch.push_str(&rule.line[2..]);
         batch.push('\n');
     }
-    // Inserted bottom-up so the UDP rule ends up first.
+    // Inserted bottom-up so they end up in `desired` order, UDP DNS first.
+    // An owner's older pair (DNS only) has fewer rules than `desired`, so it
+    // is rewritten here: an upgrade opens the internal proxy on its first
+    // pass, and a downgrade goes back to the pair the same way.
     for rule in desired.iter().rev() {
         batch.push_str(&format!(
             "-I {INPUT_CHAIN} 1 {}\n",
@@ -484,7 +628,7 @@ async fn reconcile(access: &ResolverAccess) -> ResolverAccessReport {
 /// Apply one batch atomically. `-w` without a value waits for the xtables
 /// lock; the outer timeout bounds that wait.
 #[cfg(target_os = "linux")]
-async fn restore(backend: &'static str, batch: &str) -> Result<(), String> {
+pub(crate) async fn restore(backend: &'static str, batch: &str) -> Result<(), String> {
     use tokio::io::AsyncWriteExt;
     let binary = format!("{backend}-restore");
     let run = async {
@@ -522,6 +666,51 @@ async fn restore(backend: &'static str, batch: &str) -> Result<(), String> {
     tokio::time::timeout(Duration::from_secs(10), run)
         .await
         .unwrap_or_else(|_| Err(format!("{binary} did not finish within 10 seconds")))
+}
+
+/// Name and PID of one running container attached to `network`, to probe
+/// from inside its network namespace. `None` when Docker is unavailable or
+/// nothing runs there.
+pub async fn running_container_pid_on_network(
+    docker: &bollard::Docker,
+    network: &str,
+) -> Option<(String, u32)> {
+    let mut filters = std::collections::HashMap::new();
+    filters.insert("network".to_string(), vec![network.to_string()]);
+    filters.insert("status".to_string(), vec!["running".to_string()]);
+    let containers = docker
+        .list_containers(Some(bollard::query_parameters::ListContainersOptions {
+            filters: Some(filters),
+            limit: Some(5),
+            ..Default::default()
+        }))
+        .await
+        .ok()?;
+    for container in containers {
+        let Some(id) = container.id else { continue };
+        let Ok(inspect) = docker
+            .inspect_container(
+                &id,
+                None::<bollard::query_parameters::InspectContainerOptions>,
+            )
+            .await
+        else {
+            continue;
+        };
+        let pid = inspect
+            .state
+            .and_then(|state| state.pid)
+            .filter(|pid| *pid > 0)
+            .and_then(|pid| u32::try_from(pid).ok());
+        if let Some(pid) = pid {
+            let name = inspect
+                .name
+                .map(|name| name.trim_start_matches('/').to_string())
+                .unwrap_or(id);
+            return Some((name, pid));
+        }
+    }
+    None
 }
 
 /// A UDP socket that lives in the network namespace of process `pid` -- a
@@ -691,12 +880,137 @@ mod tests {
         }
     }
 
+    #[test]
+    fn bridge_interface_name_follows_docker_naming() {
+        let id = "0a1b2c3d4e5f67890a1b2c3d4e5f67890a1b2c3d4e5f67890a1b2c3d4e5f6789";
+        assert_eq!(
+            bridge_interface_name(Some(id), None).as_deref(),
+            Some("br-0a1b2c3d4e5f")
+        );
+        let mut options = std::collections::HashMap::new();
+        options.insert(
+            "com.docker.network.bridge.name".to_string(),
+            "docker0".to_string(),
+        );
+        assert_eq!(
+            bridge_interface_name(Some(id), Some(&options)).as_deref(),
+            Some("docker0")
+        );
+        options.insert("com.docker.network.bridge.name".to_string(), String::new());
+        assert_eq!(
+            bridge_interface_name(Some(id), Some(&options)).as_deref(),
+            Some("br-0a1b2c3d4e5f")
+        );
+        assert_eq!(bridge_interface_name(Some("short"), None), None);
+        assert_eq!(bridge_interface_name(None, None), None);
+    }
+
+    fn endpoints(ports: &[u16]) -> ResolverAccess {
+        ResolverAccess::new(
+            ResolverAccessOwner::NodeEndpoints,
+            "br-temps0",
+            "172.20.5.0/24".parse().unwrap(),
+            "172.20.5.1".parse().unwrap(),
+        )
+        .unwrap()
+        .with_ports(ports.iter().copied())
+    }
+
+    /// How `iptables -S INPUT` prints a node's endpoint rule for `port`.
+    fn endpoint_rule(port: u16) -> String {
+        format!(
+            "-A INPUT -s 172.20.5.0/24 -d 172.20.5.1/32 -i br-temps0 -p tcp -m tcp --dport {port} \
+             -m comment --comment temps-resolver-access-v1-node-pg-endpoints -j ACCEPT"
+        )
+    }
+
+    /// A ufw host drops what containers send the gateway: each port the
+    /// forwarder listens on gets a TCP rule from the bridge, ahead of ufw.
+    #[test]
+    fn the_endpoint_ports_are_opened_from_the_bridge_to_its_gateway() {
+        let batch = batch(plan(
+            &listing(&[NODE_UDP, NODE_TCP, NODE_PROXY, UFW_HOOK]),
+            &endpoints(&[6020, 6010]),
+        ));
+        assert_eq!(
+            batch,
+            "*filter\n\
+             -I INPUT 1 -i br-temps0 -s 172.20.5.0/24 -d 172.20.5.1/32 -p tcp -m tcp --dport 6020 -m comment --comment temps-resolver-access-v1-node-pg-endpoints -j ACCEPT\n\
+             -I INPUT 1 -i br-temps0 -s 172.20.5.0/24 -d 172.20.5.1/32 -p tcp -m tcp --dport 6010 -m comment --comment temps-resolver-access-v1-node-pg-endpoints -j ACCEPT\n\
+             COMMIT\n"
+        );
+        // The resolver's rules are another owner's: never deleted here.
+        assert!(!batch.contains("-D INPUT"), "{batch}");
+    }
+
+    /// In place, they are left alone, and the resolver's own reconcile still
+    /// counts them as part of the leading block.
+    #[test]
+    fn endpoint_rules_in_place_are_current_and_keep_the_resolver_current() {
+        let (first, second) = (endpoint_rule(6010), endpoint_rule(6020));
+        let chain = listing(&[&first, &second, NODE_UDP, NODE_TCP, NODE_PROXY, UFW_HOOK]);
+        assert_eq!(plan(&chain, &endpoints(&[6010, 6020])), Plan::Current);
+        let node = ResolverAccess::new(
+            ResolverAccessOwner::Node,
+            "br-temps0",
+            "172.20.5.0/24".parse().unwrap(),
+            "172.20.5.1".parse().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(plan(&chain, &node), Plan::Current);
+    }
+
+    /// A cluster that is gone loses its rule; with no cluster left, nothing
+    /// is kept open, and nothing is written to an empty chain.
+    #[test]
+    fn a_removed_clusters_port_is_closed_again() {
+        let (first, second) = (endpoint_rule(6010), endpoint_rule(6020));
+        let chain = listing(&[&first, &second, UFW_HOOK]);
+        let batch = batch(plan(&chain, &endpoints(&[6010])));
+        assert!(batch.contains(&delete(&second)), "{batch}");
+        assert!(batch.contains("--dport 6010"), "{batch}");
+        assert!(!batch.contains(
+            "-I INPUT 1 -i br-temps0 -s 172.20.5.0/24 -d 172.20.5.1/32 -p tcp -m tcp --dport 6020"
+        ));
+
+        let none = batch_or_current(plan(&chain, &endpoints(&[])));
+        assert_eq!(
+            none.as_deref(),
+            Some(format!("*filter\n{}\n{}\nCOMMIT\n", delete(&first), delete(&second)).as_str())
+        );
+        assert_eq!(plan(&listing(&[UFW_HOOK]), &endpoints(&[])), Plan::Current);
+    }
+
+    /// An endpoint rule is TCP only, and a resolver owner never opens a port
+    /// it does not own, whatever ports it is handed.
+    #[test]
+    fn each_owner_opens_only_its_own_kind_of_port() {
+        let udp = endpoint_rule(6010).replace("-p tcp -m tcp", "-p udp -m udp");
+        let tokens = tokenize(&udp).unwrap();
+        assert!(parse_rule(&tokens, ResolverAccessOwner::NodeEndpoints).is_none());
+        let resolver = ResolverAccess::new(
+            ResolverAccessOwner::Node,
+            "br-temps0",
+            "172.20.5.0/24".parse().unwrap(),
+            "172.20.5.1".parse().unwrap(),
+        )
+        .unwrap()
+        .with_ports([6010]);
+        assert!(resolver.ports().is_empty());
+        assert_eq!(resolver.desired().len(), 3);
+        assert!(endpoints(&[0, 6010]).ports().iter().eq([6010].iter()));
+        assert!(endpoints(&[6010]).manual_rule_hint().contains("6010"));
+    }
+
     /// How `iptables -S INPUT` prints the control plane's pair.
     const OWNED_UDP: &str = "-A INPUT -s 172.18.0.0/16 -d 172.18.0.1/32 -i br-0a1b2c3d4e5f -p udp -m udp --dport 53 -m comment --comment temps-resolver-access-v1-control-plane -j ACCEPT";
     const OWNED_TCP: &str = "-A INPUT -s 172.18.0.0/16 -d 172.18.0.1/32 -i br-0a1b2c3d4e5f -p tcp -m tcp --dport 53 -m comment --comment temps-resolver-access-v1-control-plane -j ACCEPT";
-    /// A node agent's pair on the same host, for its own bridge.
+    /// The control plane's internal proxy rule, as listed.
+    const OWNED_PROXY: &str = "-A INPUT -s 172.18.0.0/16 -d 172.18.0.1/32 -i br-0a1b2c3d4e5f -p tcp -m tcp --dport 591 -m comment --comment temps-resolver-access-v1-control-plane -j ACCEPT";
+    /// A node agent's rules on the same host, for its own bridge.
     const NODE_UDP: &str = "-A INPUT -s 172.20.5.0/24 -d 172.20.5.1/32 -i br-temps0 -p udp -m udp --dport 53 -m comment --comment temps-resolver-access-v1-node -j ACCEPT";
     const NODE_TCP: &str = "-A INPUT -s 172.20.5.0/24 -d 172.20.5.1/32 -i br-temps0 -p tcp -m tcp --dport 53 -m comment --comment temps-resolver-access-v1-node -j ACCEPT";
+    const NODE_PROXY: &str = "-A INPUT -s 172.20.5.0/24 -d 172.20.5.1/32 -i br-temps0 -p tcp -m tcp --dport 591 -m comment --comment temps-resolver-access-v1-node -j ACCEPT";
     const UFW_HOOK: &str = "-A INPUT -j ufw-before-logging-input";
 
     fn listing(rules: &[&str]) -> String {
@@ -715,90 +1029,204 @@ mod tests {
         }
     }
 
+    fn batch_or_current(plan: Plan) -> Option<String> {
+        match plan {
+            Plan::Rewrite(batch) => Some(batch),
+            Plan::Current | Plan::NotFiltering => None,
+        }
+    }
+
     fn delete(rule: &str) -> String {
         rule.replacen("-A", "-D", 1)
     }
 
     #[test]
-    fn a_default_drop_chain_without_our_rules_gets_both_inserted_first() {
+    fn a_default_drop_chain_without_our_rules_gets_all_three_inserted_first() {
         let batch = batch(plan(&listing(&[UFW_HOOK]), &access()));
         assert_eq!(
             batch,
             "*filter\n\
+             -I INPUT 1 -i br-0a1b2c3d4e5f -s 172.18.0.0/16 -d 172.18.0.1/32 -p tcp -m tcp --dport 591 -m comment --comment temps-resolver-access-v1-control-plane -j ACCEPT\n\
              -I INPUT 1 -i br-0a1b2c3d4e5f -s 172.18.0.0/16 -d 172.18.0.1/32 -p tcp -m tcp --dport 53 -m comment --comment temps-resolver-access-v1-control-plane -j ACCEPT\n\
              -I INPUT 1 -i br-0a1b2c3d4e5f -s 172.18.0.0/16 -d 172.18.0.1/32 -p udp -m udp --dport 53 -m comment --comment temps-resolver-access-v1-control-plane -j ACCEPT\n\
              COMMIT\n"
         );
     }
 
+    /// The proxy rule is exactly as narrow as the DNS ones: TCP to the
+    /// internal proxy's own port, from the bridge's subnet, arriving on the
+    /// bridge, addressed to its gateway. Never port 80, never the whole
+    /// interface.
     #[test]
-    fn the_pair_at_the_top_is_current() {
+    fn the_internal_proxy_rule_opens_tcp_591_to_the_gateway_only() {
+        let node = ResolverAccess::new(
+            ResolverAccessOwner::Node,
+            "br-temps0",
+            "172.20.5.0/24".parse().unwrap(),
+            "172.20.5.1".parse().unwrap(),
+        )
+        .unwrap();
+        let batch = batch(plan(&listing(&[UFW_HOOK]), &node));
+        let proxy: Vec<&str> = batch
+            .lines()
+            .filter(|line| line.contains("--dport 591"))
+            .collect();
         assert_eq!(
-            plan(&listing(&[OWNED_UDP, OWNED_TCP, UFW_HOOK]), &access()),
+            proxy,
+            ["-I INPUT 1 -i br-temps0 -s 172.20.5.0/24 -d 172.20.5.1/32 -p tcp -m tcp --dport 591 -m comment --comment temps-resolver-access-v1-node -j ACCEPT"]
+        );
+        assert_eq!(INTERNAL_PROXY_PORT, 591);
+        // What it inserts is what it recognises as current afterwards.
+        assert_eq!(
+            plan(&listing(&[NODE_UDP, NODE_TCP, NODE_PROXY, UFW_HOOK]), &node),
             Plan::Current
         );
+        assert!(node.manual_rule_hint().contains("TCP port 591"));
+    }
+
+    #[test]
+    fn the_rules_at_the_top_are_current() {
+        assert_eq!(
+            plan(
+                &listing(&[OWNED_UDP, OWNED_TCP, OWNED_PROXY, UFW_HOOK]),
+                &access()
+            ),
+            Plan::Current
+        );
+    }
+
+    /// A host an older version set up has only the DNS pair: the upgrade
+    /// rewrites it to the three rules in one batch.
+    #[test]
+    fn an_older_dns_only_pair_gains_the_internal_proxy_rule() {
+        let batch = batch(plan(&listing(&[OWNED_UDP, OWNED_TCP, UFW_HOOK]), &access()));
+        assert!(batch.contains(&delete(OWNED_UDP)), "{batch}");
+        assert!(batch.contains(&delete(OWNED_TCP)), "{batch}");
+        assert_eq!(batch.matches("-I INPUT 1 ").count(), 3);
+        assert!(batch.contains("--dport 591"), "{batch}");
+    }
+
+    #[test]
+    fn a_rule_for_another_port_is_not_ours_to_trust() {
+        let other_port = OWNED_PROXY.replace("--dport 591", "--dport 22");
+        let batch = batch(plan(
+            &listing(&[OWNED_UDP, OWNED_TCP, &other_port]),
+            &access(),
+        ));
+        // Not parsed as one of ours, so the leading block ends before it and
+        // the rules are inserted again; the foreign-looking rule is deleted
+        // only because it carries our marker.
+        assert!(batch.contains(&delete(&other_port)), "{batch}");
+        assert_eq!(batch.matches("-I INPUT 1 ").count(), 3);
     }
 
     #[test]
     fn quoted_comments_from_iptables_nft_are_recognised() {
         let marker = ResolverAccessOwner::ControlPlane.marker();
-        let udp = OWNED_UDP.replace(marker, &format!("\"{marker}\""));
-        let tcp = OWNED_TCP.replace(marker, &format!("\"{marker}\""));
-        assert_eq!(plan(&listing(&[&udp, &tcp]), &access()), Plan::Current);
+        let quoted = |rule: &str| rule.replace(marker, &format!("\"{marker}\""));
+        assert_eq!(
+            plan(
+                &listing(&[&quoted(OWNED_UDP), &quoted(OWNED_TCP), &quoted(OWNED_PROXY)]),
+                &access()
+            ),
+            Plan::Current
+        );
     }
 
     #[test]
     fn rules_pushed_below_another_tools_hook_are_moved_back_up() {
-        let batch = batch(plan(&listing(&[UFW_HOOK, OWNED_UDP, OWNED_TCP]), &access()));
+        let batch = batch(plan(
+            &listing(&[UFW_HOOK, OWNED_UDP, OWNED_TCP, OWNED_PROXY]),
+            &access(),
+        ));
         assert!(batch.contains(&delete(OWNED_UDP)));
         assert!(batch.contains(&delete(OWNED_TCP)));
-        assert_eq!(batch.matches("-I INPUT 1 ").count(), 2);
+        assert!(batch.contains(&delete(OWNED_PROXY)));
+        assert_eq!(batch.matches("-I INPUT 1 ").count(), 3);
     }
 
     #[test]
     fn a_recreated_bridge_replaces_this_owners_rules_for_the_old_one() {
         let stale = OWNED_UDP.replace("br-0a1b2c3d4e5f", "br-ffffffffffff");
-        let batch = batch(plan(&listing(&[&stale, OWNED_UDP, OWNED_TCP]), &access()));
+        let batch = batch(plan(
+            &listing(&[&stale, OWNED_UDP, OWNED_TCP, OWNED_PROXY]),
+            &access(),
+        ));
         assert!(batch.contains(&delete(&stale)));
-        assert_eq!(batch.matches("-I INPUT 1 ").count(), 2);
+        assert_eq!(batch.matches("-I INPUT 1 ").count(), 3);
     }
 
     #[test]
     fn another_owners_rules_are_never_deleted() {
-        // The node's pair first, ours after it: both sit in the leading block
-        // of resolver-access rules, so neither owner rewrites.
+        // The node's rules first, ours after them: all sit in the leading
+        // block of resolver-access rules, so neither owner rewrites.
         assert_eq!(
             plan(
-                &listing(&[NODE_UDP, NODE_TCP, OWNED_UDP, OWNED_TCP, UFW_HOOK]),
+                &listing(&[
+                    NODE_UDP,
+                    NODE_TCP,
+                    NODE_PROXY,
+                    OWNED_UDP,
+                    OWNED_TCP,
+                    OWNED_PROXY,
+                    UFW_HOOK
+                ]),
                 &access()
             ),
             Plan::Current
         );
-        // Ours missing: only ours is inserted; the node's pair is left alone.
-        let batch = batch(plan(&listing(&[NODE_UDP, NODE_TCP, UFW_HOOK]), &access()));
+        // A node that has not upgraded yet (DNS pair only) still leads the
+        // block without displacing ours.
+        assert_eq!(
+            plan(
+                &listing(&[NODE_UDP, NODE_TCP, OWNED_UDP, OWNED_TCP, OWNED_PROXY]),
+                &access()
+            ),
+            Plan::Current
+        );
+        // Ours missing: only ours is inserted; the node's rules are left alone.
+        let batch = batch(plan(
+            &listing(&[NODE_UDP, NODE_TCP, NODE_PROXY, UFW_HOOK]),
+            &access(),
+        ));
         assert!(!batch.contains("-D"), "{batch}");
-        assert_eq!(batch.matches("-I INPUT 1 ").count(), 2);
+        assert_eq!(batch.matches("-I INPUT 1 ").count(), 3);
+    }
+
+    /// The mesh-access rules (`crate::mesh_host_access`) share the top of
+    /// `INPUT`: inserted above ours, they do not push ours out of the
+    /// leading block, so the two never keep displacing each other.
+    #[test]
+    fn mesh_access_rules_ahead_are_part_of_the_leading_block() {
+        let mesh = "-A INPUT -s 10.201.0.0/16 -d 10.201.0.5/32 -i temps-wg0 -p udp -m udp --dport 4789 -m comment --comment temps-mesh-access-v1 -j ACCEPT";
+        assert_eq!(
+            plan(
+                &listing(&[mesh, OWNED_UDP, OWNED_TCP, OWNED_PROXY, UFW_HOOK]),
+                &access()
+            ),
+            Plan::Current
+        );
     }
 
     #[test]
     fn a_marked_rule_that_does_not_accept_ends_the_leading_block() {
-        // Another owner's marker on a DROP sits above our pair: our pair is no
-        // longer ahead of everything that can drop, so it is reinserted.
+        // Another owner's marker on a DROP sits above our rules: they are no
+        // longer ahead of everything that can drop, so they are reinserted.
         let blocking = NODE_UDP.replace("-j ACCEPT", "-j DROP");
         let batch = batch(plan(
-            &listing(&[&blocking, OWNED_UDP, OWNED_TCP]),
+            &listing(&[&blocking, OWNED_UDP, OWNED_TCP, OWNED_PROXY]),
             &access(),
         ));
         assert!(batch.contains(&delete(OWNED_UDP)), "{batch}");
-        assert_eq!(batch.matches("-I INPUT 1 ").count(), 2);
+        assert_eq!(batch.matches("-I INPUT 1 ").count(), 3);
         // The other owner's rule is still not ours to delete.
         assert!(!batch.contains(&delete(&blocking)), "{batch}");
     }
 
     #[test]
     fn an_owned_rule_someone_widened_is_rewritten_not_trusted() {
-        let widened = OWNED_UDP.replace("-d 172.18.0.1/32 ", "");
-        let batch = batch(plan(&listing(&[&widened, OWNED_TCP]), &access()));
+        let widened = OWNED_PROXY.replace("-d 172.18.0.1/32 ", "");
+        let batch = batch(plan(&listing(&[OWNED_UDP, OWNED_TCP, &widened]), &access()));
         assert!(batch.contains(&delete(&widened)));
     }
 

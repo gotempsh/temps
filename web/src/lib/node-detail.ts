@@ -275,7 +275,7 @@ export interface NodeStatusRow {
 export function overlayRow(
   node: Pick<
     NodeInfoResponse,
-    'compute_cidr' | 'overlay_status' | 'overlay_last_error'
+    'compute_cidr' | 'overlay_status' | 'overlay_last_error' | 'status'
   >
 ): NodeStatusRow {
   if (!node.compute_cidr) {
@@ -285,6 +285,19 @@ export function overlayRow(
       tone: 'muted',
       detail:
         'It gets a subnet of the cluster pool when it joins a multi-node cluster.',
+    }
+  }
+  // The overlay state is what the agent last reported: for an offline node
+  // it says nothing about now.
+  if (node.status === 'offline') {
+    return {
+      label: 'Cross-node network',
+      value: 'Offline',
+      tone: 'muted',
+      detail:
+        node.overlay_status === 'ready'
+          ? `Not known until the agent reports again. It last reported it up on ${node.compute_cidr}.`
+          : 'Not known until the agent reports again.',
     }
   }
   if (node.overlay_status === 'ready') {

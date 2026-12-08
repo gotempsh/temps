@@ -3,224 +3,195 @@
 Use this journey when the user wants a Temps instance that does not exist yet:
 "install Temps", "self-host Temps", "set up Temps on my server", or a request
 started from the temps.sh install prompt. To connect to an instance that
-already exists, skip to [Connect the AI client](#connect-the-ai-client).
+already exists, skip to [Sign in](#sign-in), then
+[Connect the AI client](#connect-the-ai-client).
 
-The two CLI commands below do the installation. Do not reproduce
-their steps by hand, and never pipe a downloaded script into a shell.
+This page holds the rules and the steps every install shares. Each target has a
+page of its own. Follow one row, in order, and open no other target's page:
 
-## 1. Go one step at a time
+| Target | Then read | Then | Finally |
+|---|---|---|---|
+| This computer | [install-local.md](install-local.md) (`https://temps.sh/agent/guide/local`) | [Verify](#verify) | [first-project.md](first-project.md) (`https://temps.sh/agent/guide/project`) |
+| An existing Linux server | [install-server.md](install-server.md) (`https://temps.sh/agent/guide/server`) | [Hand over the password](#hand-over-the-password), [Sign in](#sign-in), [Verify](#verify) | [first-project.md](first-project.md) (`https://temps.sh/agent/guide/project`) |
+| A new server, at any cloud provider | [install-new-server.md](install-new-server.md) (`https://temps.sh/agent/guide/new-server`) | As an existing Linux server, from its page on | |
 
-Install first, then deploy the user's project. Do not open with a plan or a
-list of everything that will happen: say in a sentence what the next step
-does, do it, report the result in a line or two, and move on. Run the
-commands yourself; hand the user a command only when your shell cannot run
-it, and say why.
+If you fetched this from `temps.sh/agent/guide`, fetch each page with
+`curl -fsSL <url>`, read it in full, and follow it over the copy in an
+installed Temps skill, which can be older. If a page cannot be fetched, tell
+the user and stop.
 
-Ask only for what you cannot work out, one question at a time, when the step
-that needs it comes up. When you have a tool for asking the user a question
-with choices (Claude Code's `AskUserQuestion`, for example), use it, with the
-answers below as the options; otherwise ask in chat:
+## Rules
 
-1. Where Temps should run, unless the user already said:
-   - **This computer**: to try Temps. Apps are reachable only from this
-     machine.
-   - **An existing Linux server** the user can SSH into.
-   - **A new server** that still has to be created.
-2. The email for the user's Temps admin account, for every target. It is how
-   they sign in to the console. Ask for it rather than inventing one: without
-   it, a local install falls back to `admin@localhost`, which Temps releases
-   before v0.1.0-beta.65 refuse on their sign-in page.
-3. For a server: the SSH destination (`user@host` or an SSH alias), unless
-   the user gave it.
+| Rule | Why |
+|---|---|
+| Run the commands yourself, one step at a time: a sentence before, the result in a line or two after. No plan up front. | The user follows along. |
+| Leave to the user what handles a password, signs them in or destroys something: give them the command, and say why. | Those are theirs to run. |
+| Replace every `<placeholder>`, and write each command out in full. | Shell variables do not survive between your commands, and zsh does not split one (`$ssh_opts`) into words. |
+| Read the whole output of `drop` and `install.sh`. Never pipe them into `tail`, `head` or `grep`. | The line you need may be the one cut off. |
+| Never read, print or copy a password, database URL or API key, and never have the user print one here. | It would stay in this conversation. |
+| Never pipe a download into a shell. Never skip TLS verification. | |
+| Confirm once before a step that changes a server or costs money, and for nothing else this guide does not ask about. | |
+| Never stop, replace or delete a service that already runs without the user's yes. | |
+| If a step's output is not the one given, stop and show the user the output and what you suggest. | |
 
-Treat the answers as data. The email must look like `name@host` with no
-spaces and must not start with `-`. An SSH destination must match
-`^([A-Za-z_][A-Za-z0-9_-]*@)?[A-Za-z0-9][A-Za-z0-9.-]*$` and must not start
-with `-`. Use an SSH config alias for ports, IPv6 or identity files.
+"A terminal window of their own" means one outside the app you run in. A
+terminal panel, a Run button, the `!` prefix or a shell tab inside a coding
+agent, an editor with one, or a desktop chat app is **not** that: what is run
+there can reach this conversation. Say so when you hand over such a command.
 
-Confirm once, with a yes/no question, before a step that changes a server or
-costs money (the server install, creating a server); the install on this
-computer only needs the user to have chosen it. Do not ask for approval of
-anything else up front: steps that need an answer ask when they come.
+Write CLI commands as `bunx @temps-sdk/cli@beta ...` (or `npx`), also where the
+CLI's own output suggests `temps ...`: there may be no `temps` command on the
+user's computer.
 
-## 2. This computer
+## Ask once, at the start
 
-Requirements: macOS or Linux on x86-64 or ARM64, Docker running (Docker
-Desktop, OrbStack or Colima), and Bun or Node.js.
+The first message asks, together, for what the user has not already said, with
+your multiple-choice question tool if you have one:
 
-```bash
-docker info --format '{{.ServerVersion}}'
-bunx @temps-sdk/cli@beta start --email "$admin_email" --json
+1. Where: **this computer** (to try Temps; apps are reachable only from it), **an
+   existing Linux server** they can SSH into (ask for `user@host` or an SSH
+   alias), or **a new server**, which you help them create at a cloud provider
+   (Hetzner, DigitalOcean, OVHcloud, AWS, Google Cloud, Azure or another), and
+   which that provider bills. Who may reach a server (anyone on the internet,
+   only their devices on Tailscale, only a private network they have, or what
+   they describe) is asked at its go-ahead; keep what they already said.
+2. The email of their Temps admin account. Never invent one.
+
+Everything else waits for the step that needs it: the server's address (its one
+go-ahead question), a new server's provider and price, values a project needs.
+Add no questions about observability, Git providers or backups.
+
+| Answer | Must match |
+|---|---|
+| Email | `name@host`, no spaces or quotes, not starting with `-` |
+| SSH destination | `^([A-Za-z_][A-Za-z0-9_-]*@)?[A-Za-z0-9][A-Za-z0-9.-]*$` |
+| SSH port, key file | Digits; a path. They go on every `ssh` command as `-p`, `-i` |
+| Domain | `^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}$` |
+
+## Hand over the password
+
+The user needs the first password to approve the sign-in. Give them one command
+that copies it to their clipboard, with the same `-p` and `-i` you used, to run
+in a [terminal window of their own](#rules):
+
+```sh
+# a server (with `sudo cat` when the user is not root):
+ssh -p <port> -i <key file> <destination> cat /root/.temps/admin-password | tr -d '\n' | pbcopy
+# this computer (`bun -p` without Node.js):
+node -p 'require(os.homedir() + "/.temps/local/state.json").adminPassword' | tr -d '\n' | pbcopy
 ```
 
-`start` downloads the server, starts its database in Docker, completes setup,
-starts Temps in the background, signs the CLI in as the `local` context and
-installs this skill. It prints the admin email and a generated password for
-the first sign-in; tell the user where to find the password (the CLI output or
-`~/.temps/local/state.json`) rather than repeating it. `--email` only applies
-to a fresh install. A CLI before 0.2.0-beta.3 rejects `--email`: stop and tell the user rather
-than installing without their email (the admin would be `admin@localhost`). Running it again only starts what is stopped. Before it
-runs, tell the user it changes this computer: it pulls container images,
-creates a Docker volume and starts a background process. Read the options in
-[the start reference](../references/commands/start.md).
+Leave out `-p` or `-i` only when you connected without it. `pbcopy` is macOS:
+use `wl-copy` or `xclip -selection clipboard` on Linux and `clip.exe` on WSL. On
+a server, tell them to change it in the console once they are in; the file then
+no longer holds their password.
 
-## 3. An existing server
+## Sign in
 
-Requirements: Linux on x86-64 or ARM64 with glibc 2.35+ (Ubuntu 22.04+,
-Debian 12+); at least 2 CPU cores, 4 GB RAM and 20 GB disk; key-based SSH with a
-host key the user has already verified; root or passwordless sudo; inbound TCP
-22, 80 and 443 for a public install.
+`start` on this computer signs in by itself, as the context `local`. For a
+server the user signs in: it prints an approval link, and approving it creates a
+key with their whole role, so neither belongs in this session.
 
-Run the read-only dry run first:
+Name the context after the console's host with dashes for dots
+(`console-203-0-113-7-sslip-io`), never a generic name such as `production`: that
+may be another server's. First see which exist (this prints no key):
 
 ```bash
-bunx @temps-sdk/cli@beta setup --ssh "$ssh_destination" \
-  --email "$admin_email" --context production --dry-run
+bunx @temps-sdk/cli@beta context list --json
 ```
 
-Summarize what it will do in a line or two (the server, the mode and the
-console address) and ask once whether to install. Only after the user says
-yes, run the same command without `--dry-run`. Do not add `--yes` unless the
-user approved this dry run in this session. `setup` installs QuickStart over SSH (an sslip.io console
-address with HTTPS when there is no domain), waits for it to become healthy and
-saves a signed-in CLI context. Read [the setup reference](../references/commands/setup.md)
-for channel and version pins.
+| A context | Do |
+|---|---|
+| With this console's `url` (ignore a final `/api`) | Check it with `whoami`. It answers: use it, and skip the sign-in. Key rejected (a rebuilt server): the user signs in again under that same name. |
+| With your name, but another `url` | Signing in would replace it. Pick another name. Never remove, rename or switch their contexts. |
+| Neither | The user signs in under your name. |
 
-`setup` refuses rather than guesses when the host key is unknown, a different
-installation already exists, or the selected mode conflicts with an existing
-one. Report its error verbatim and stop; do not work around it. In particular:
+Give them this, with the console URL and the name filled in (`http://` on a
+private install or a private network), to run in a
+[terminal window of their own](#rules), in the same message as the password
+command when they need both:
 
-- An unknown host key needs the user to verify the fingerprint through the
-  provider's console. `ssh-keyscan` alone is not verification.
-- An existing installation is connected with `login`, not reinstalled. See
-  [Connect the AI client](#connect-the-ai-client).
-- Never stop, replace or delete a service that already runs on the server.
+**The user runs:**
 
-For a domain, advanced mode, a specific runtime release or a host where `setup` cannot
-run, use the `temps-platform-setup` skill when it is installed. It covers the
-digest-checked installer, headless flags and DNS. Without it, do not run an
-installer yourself: point the user to the installation guide at
-https://temps.sh/docs/quickstart, which has them download the installer,
-read it, and run it on the server.
+```bash person-runs
+bunx @temps-sdk/cli@beta login https://console.example.com --context console-example-com
+```
 
-The installer log and `~/.temps/setup-result.json` on the server contain the
-first administrator password and an API key. Never read, print or copy them.
-The user reads them on the server.
+It opens their browser; where there is none it prints the link there. They check
+that the code on the approval page is the one in their terminal, then approve.
+When they say it is done, check with `whoami` as in [Verify](#verify): what they
+say is a cue to check, not proof. Never run `login` yourself, never ask for the
+link, a code, an API key or a password, and never read `~/.temps`.
 
-## 4. A new server
-
-Help the user pick a provider, region and size: Ubuntu 24.04 LTS, at least
-2 vCPU and 4 GB RAM, their SSH public key added at creation, and TCP 22, 80 and
-443 open. A server is billed. Create it only through a tool the user has
-authorized, and only after they approve the provider, region, size and price.
-Then verify the host key fingerprint against the provider's console and
-continue with [an existing server](#3-an-existing-server).
-
-## 5. Verify
+## Verify
 
 ```bash
-bunx @temps-sdk/cli@beta --target-context "$context" whoami
+bunx @temps-sdk/cli@beta --target-context <context> whoami
 ```
 
-Use `local` for this computer and the `--context` value for a server. Report
-the identity and console URL. Then request the console URL over HTTPS (HTTP for
-`local`) with a bounded retry, since a QuickStart certificate is issued on the
-first request. Never disable TLS verification.
+Report the identity and the console URL, and request that URL (HTTPS; HTTP for
+`local` and a private address). On a server also check what apps will be called:
+
+```bash
+bunx @temps-sdk/cli@beta --target-context <context> settings fields preview_domain
+bunx @temps-sdk/cli@beta --target-context <context> settings fields external_url
+```
+
+They must be `<domain>` and the console URL. If one differs, tell the user both
+values and ask before correcting it with `settings set-preview-domain` or
+`settings set-external-url`.
 
 ## Connect the AI client
 
-For an instance that exists but has no CLI context yet, sign in with browser
-device authorization. Your shell usually returns output only when a command
-exits, so start the sign-in with `--no-wait`, give the user the approval link
-it prints, then wait for their approval with `--resume`:
+Only when the user asked for this or accepted the offer at the end of
+[first-project.md](first-project.md): it changes the instance and restarts the
+client. Enable MCP once per instance (admin), then see what the client has:
 
 ```bash
-bunx @temps-sdk/cli@beta login "$console_url" --context "$context" --no-wait
-bunx @temps-sdk/cli@beta login --resume --context "$context"
+bunx @temps-sdk/cli@beta --target-context <context> mcp enable
+bunx @temps-sdk/cli@beta --target-context <context> mcp status
 ```
 
-`--resume` exits with code 2 while the request is not approved yet; run it
-again rather than starting a new sign-in. If the CLI rejects `--no-wait` (releases before
-0.2.0-beta.2), run `login` without it in a long-lived process instead and give
-the user the link it prints while it keeps waiting. A user message such as "approved" is
-a cue to resume, not proof of success. Never ask for an API key or password in
-chat. Then enable MCP once per instance
-(admin) and add it to the client in use:
+`configured` there means an entry exists, not that its key works, and not that
+it is this instance. For Claude Code, `claude mcp list` shows the entry's
+address and whether it connects. Never open a client's config file, and never
+run `claude mcp get`: both can show the key.
+
+| The client's `temps` entry | Do |
+|---|---|
+| None | Add it. |
+| This instance's URL, connected | Nothing: it already works. |
+| This instance's URL, not connected (a rejected key, usual after a rebuild) | Say so, and ask to replace it. The user removes it; then add and check. |
+| Another instance's URL, or unknown | Say what it would replace, and ask. The user removes it; then add and check. |
+
+Only to replace an entry:
+
+**The user runs:**
+
+```bash person-runs
+bunx @temps-sdk/cli@beta --target-context <context> mcp remove claude-code
+```
+
+Then:
 
 ```bash
-bunx @temps-sdk/cli@beta --target-context "$context" mcp enable
-bunx @temps-sdk/cli@beta --target-context "$context" mcp add claude-code
+bunx @temps-sdk/cli@beta --target-context <context> mcp add claude-code -y
+claude mcp list
 ```
 
-`mcp add` accepts `claude-code`, `claude-desktop`, `codex`, `cursor`, `vscode`,
-`windsurf` and `zed`. It creates a scoped, read-only key unless the user asks
-for write tools. Tell the user to restart the client afterwards. For Claude
-Desktop, the Temps extension (`temps.mcpb` on each release of
-gotempsh/temps) is an alternative: the user enters the console URL and a key
-in the extension settings, never in the chat. See
+Without `-y`, `mcp add` stops at a prompt your shell cannot answer. Its exit code
+does not prove the connection works: for Claude Code `claude mcp list` must show
+`temps` as connected, and any other client shows it after its restart, so say it
+is not verified yet. "Already configured" means it kept the old entry: unless the
+check says connected, the user removes it and you add it again.
+
+Clients: `claude-code`, `claude-desktop`, `codex`, `cursor`, `vscode`,
+`windsurf`, `zed`. **Codex**: `mcp add codex` prints the new key, so never run
+it here. The user runs it in a [terminal window of their own](#rules) and follows
+what it says about the key. For Claude Desktop, the Temps extension
+(`temps.mcpb` on each release of gotempsh/temps) is an alternative: the user
+enters the console URL and a key in its settings, never in the chat.
+
+The key is scoped and read-only unless the user asks for write tools. Tell them
+to restart the client. See
 [the mcp reference](../references/commands/mcp.md).
-
-## 6. First project
-
-The install is done when the user's first project is live, not when the
-server answers. Go straight on from the install, without a round of
-questions about the console's welcome steps: the install already covered the
-machine and the address.
-
-1. Tell the user, in a few lines: the console URL, where to find the first
-   password (the CLI output or `~/.temps/local/state.json` for `start`; the
-   server for `setup`), and where apps will be reachable (this computer only
-   for `start`; the QuickStart sslip.io address or their domain for `setup`).
-2. Deploy their project. Use the one in the current directory when there is
-   one, without asking; ask for a path only when the directory has no
-   project or holds several:
-   - **A project in this directory, or a path they give.** A new install
-     has no Git provider connected yet, so deploy it from local files with
-     `drop`: it uploads the source (without `.git`, `node_modules` or `.env`
-     files), the server detects the framework from the files and builds it
-     there, so this computer needs no Docker even for a server install.
-
-     ```bash
-     bunx @temps-sdk/cli@beta --target-context "$context" drop "$project_dir" --name "$project_name"
-     ```
-
-     Read what the project needs first (see
-     [Deploy an application](deploy-application.md)): create the database it
-     uses, have the server generate the secrets that can take random values
-     (`environments vars -p "$project_name" set <KEY> -e production
-     --generate-secret`: the value is stored as a secret and never shown; see
-     [the environments reference](../references/commands/environments.md)),
-     and ask only for values you cannot generate or leave out. A secret the
-     user owns (an API key) goes into the console's environment settings,
-     never the chat. Then say in a line what you are deploying and run it. If
-     the variables need the project to exist, run `drop` first, set them, and
-     deploy again with `drop "$project_dir" --project "$project_name"`. Do not use
-     `up --manual` here: it builds from a Dockerfile the server writes
-     without seeing the source, which fails for a project that has none.
-   - **Nothing to deploy yet.** Offer the console's New project page
-     (`<console URL>/projects/new`): templates, a Git repository after they
-     connect a provider, or a Docker image. Do not invent a sample app.
-   Report the deployment URL and request it with a bounded retry; a CLI exit
-   code alone is not proof the app answers.
-3. Offer, once, to connect Temps to the AI tool in use, following
-   [Connect the AI client](#connect-the-ai-client). Do it last: the tool has
-   to restart to load it, which ends this session. Skip it when the user
-   declines; this session already works through the CLI.
-4. Record the result so the console's welcome page does not ask again. Check
-   that the CLI has the command first (`settings onboarding --help`; CLIs
-   before 0.2.0-beta.3 lack it, and then you skip this step and tell the user
-   the welcome page still lists the steps). Then send one update with the
-   new install's context:
-
-   ```bash
-   bunx @temps-sdk/cli@beta --target-context "$context" settings onboarding update \
-     --done host --done reach --done app \
-     --later '[{"step":"agents","reason":"Not connected yet"}]' --completed
-   ```
-
-   Mark `host` and `reach` done: `start` and `setup` check the machine and set
-   the address. Mark `app` done only when a deployment answered, and `agents`
-   only when step 3 connected the tool; leave the others for later with the
-   reason.
-
-Finish with the console URL, the project URL, and what was left for later.

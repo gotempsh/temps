@@ -1456,10 +1456,16 @@ pub async fn destroy_sandbox(
         }
         None => {
             if let Some(label) = label.as_deref().filter(|l| is_valid_sandbox_label(l)) {
-                host.provider
-                    .release_orphaned_resources(label)
-                    .await
-                    .map_err(provider_err)?;
+                // A destroy that keeps the volumes (a rebuild or restore)
+                // keeps what the sandbox comes back to, its data network.
+                if req.purge_volumes {
+                    host.provider.release_orphaned_resources(label).await
+                } else {
+                    host.provider
+                        .release_orphaned_resources_keeping_data(label)
+                        .await
+                }
+                .map_err(provider_err)?;
             }
         }
     }
@@ -2226,6 +2232,9 @@ mod tests {
         destroyed: Mutex<Vec<(String, bool)>>,
         /// Labels `release_orphaned_resources` was asked to release.
         released: Mutex<Vec<String>>,
+        /// Labels `release_orphaned_resources_keeping_data` was asked to
+        /// release.
+        released_keeping_data: Mutex<Vec<String>>,
         /// Files `write_directory` found in the staging dir, by relative path.
         uploaded: Mutex<Vec<(String, Vec<u8>)>>,
         read_limits: Mutex<Vec<u64>>,
@@ -2433,6 +2442,16 @@ mod tests {
         }
         async fn release_orphaned_resources(&self, label: &str) -> Result<(), AgentError> {
             self.released.lock().unwrap().push(label.to_string());
+            Ok(())
+        }
+        async fn release_orphaned_resources_keeping_data(
+            &self,
+            label: &str,
+        ) -> Result<(), AgentError> {
+            self.released_keeping_data
+                .lock()
+                .unwrap()
+                .push(label.to_string());
             Ok(())
         }
         async fn set_egress_policy(
@@ -2649,7 +2668,7 @@ mod tests {
             "worker-2".into(),
             format!("http://{addr}"),
             "round-trip-token".into(),
-            reqwest::Client::new(),
+            temps_core::http_client::client(),
         )
         .with_sealing(temps_core::sealed_request::NodeSealing::Key(public_key))
     }
@@ -2949,6 +2968,29 @@ mod tests {
         assert!(n.provider.seen_ids.lock().unwrap().is_empty());
         assert!(n.provider.destroyed.lock().unwrap().is_empty());
         assert_eq!(*n.provider.released.lock().unwrap(), vec!["gone"]);
+        assert!(n.provider.released_keeping_data.lock().unwrap().is_empty());
+    }
+
+    /// A destroy that keeps the volumes (a rebuild or restore) of a sandbox
+    /// whose container is already gone releases its leftovers but keeps what
+    /// the sandbox comes back to: its data network.
+    #[tokio::test]
+    async fn a_destroy_without_purge_of_a_missing_container_keeps_its_data() {
+        let n = node();
+        let _ = destroy_sandbox(
+            State(n.state.clone()),
+            Json(RemoteDestroyRequest {
+                handle: sandbox_handle("temps-sandbox-gone", "x"),
+                purge_volumes: false,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *n.provider.released_keeping_data.lock().unwrap(),
+            vec!["gone"]
+        );
+        assert!(n.provider.released.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

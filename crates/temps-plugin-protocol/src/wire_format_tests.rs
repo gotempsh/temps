@@ -232,6 +232,7 @@ fn channel_responses_are_pinned() {
                     PluginHostPermission::ApiWrite,
                     PluginHostPermission::EventsRead,
                 ],
+                api_permissions: vec![],
                 ai: PluginAiCapability {
                     configured: false,
                     reason: Some("No AI provider".into()),
@@ -278,6 +279,31 @@ fn channel_errors_are_pinned() {
     }
 }
 
+/// A refusal may name the step that refused it. The code stays the one older
+/// SDKs know, and the field is left out of every other error.
+#[test]
+fn denial_reasons_are_pinned() {
+    for (reason, expected) in [
+        (DenialReason::NotRequested, "not_requested"),
+        (DenialReason::NotGranted, "not_granted"),
+        (
+            DenialReason::NotGrantedForProject,
+            "not_granted_for_project",
+        ),
+        (DenialReason::NeverDelegable, "never_delegable"),
+        (DenialReason::CallerLacks, "caller_lacks"),
+    ] {
+        assert_wire(
+            &ChannelError::denied(reason, "why"),
+            &format!(r#"{{"code":"permission_denied","message":"why","reason":"{expected}"}}"#),
+        );
+    }
+    let newer: ChannelError =
+        serde_json::from_str(r#"{"code":"permission_denied","message":"why","reason":"later"}"#)
+            .unwrap();
+    assert_eq!(newer.reason, Some(DenialReason::Unknown));
+}
+
 fn event() -> PluginEvent {
     PluginEvent {
         id: "evt-1".into(),
@@ -299,7 +325,7 @@ fn events_are_pinned() {
     );
 }
 
-const FULL_MANIFEST: &str = r#"{"name":"demo-plugin","version":"1.2.3","display_name":"Demo","description":"A demo","nav":[{"label":"Demo","icon":"puzzle","section":"project","path":"/demo","order":5}],"ui":{"entry_js":"main.js","css":["main.css"],"routes":[{"path":"/demo","title":"Demo"}]},"requires_db":true,"requires_host_data_access":true,"health_path":"/healthz","hide_header":true,"public_paths":["/webhooks"],"capabilities":["api_read","api_write"],"host_permissions":["events_read"],"events":["project.created"]}"#;
+const FULL_MANIFEST: &str = r#"{"name":"demo-plugin","version":"1.2.3","display_name":"Demo","description":"A demo","nav":[{"label":"Demo","icon":"puzzle","section":"project","path":"/demo","order":5}],"ui":{"entry_js":"main.js","css":["main.css"],"routes":[{"path":"/demo","title":"Demo"}]},"requires_db":true,"requires_host_data_access":true,"health_path":"/healthz","hide_header":true,"public_paths":["/webhooks"],"capabilities":["api_read","api_write"],"host_permissions":["events_read"],"api_permissions":[{"permission":"vulnerability_scans:read","reason":"Lists open findings"}],"events":["project.created"]}"#;
 
 fn full_manifest() -> PluginManifest {
     PluginManifest::builder("demo-plugin", "1.2.3")
@@ -328,6 +354,7 @@ fn full_manifest() -> PluginManifest {
         .capability(PluginCapability::ApiRead)
         .capability(PluginCapability::ApiWrite)
         .host_permission(PluginHostPermission::EventsRead)
+        .api_permission("vulnerability_scans:read", "Lists open findings")
         .event("project.created")
         .build()
 }
@@ -376,6 +403,11 @@ fn legacy_manifest_handshake_still_parses() {
     assert_eq!(manifest.health_path, "/health");
     assert!(manifest.nav.is_empty());
     assert!(manifest.host_permissions.is_empty());
+    assert!(manifest.api_permissions.is_empty());
+    // And a plugin that asks for none sends what it always sent.
+    assert!(!serde_json::to_string(&manifest)
+        .unwrap()
+        .contains("api_permissions"));
     assert!(!manifest.requires_host_data_access);
 }
 
@@ -411,4 +443,34 @@ fn well_known_names_are_pinned() {
     assert_eq!(headers::REQUEST_ID, "x-temps-request-id");
     assert_eq!(headers::AUTH_SIGNATURE, "x-temps-auth-signature");
     assert_eq!(headers::ACTOR_TOKEN, "x-temps-actor-token");
+}
+
+/// A platform permission is listed with the projects it reaches, and without
+/// any when it reaches every project. One from a Temps that predates them is
+/// read as none granted.
+#[test]
+fn granted_platform_permissions_are_pinned_and_optional() {
+    use crate::channel::ApiPermissionGrant;
+
+    let grants = vec![
+        ApiPermissionGrant {
+            permission: "vulnerability_scans:read".into(),
+            project_ids: Some(vec![7]),
+        },
+        ApiPermissionGrant {
+            permission: "emails:read".into(),
+            project_ids: None,
+        },
+    ];
+    let json = r#"[{"permission":"vulnerability_scans:read","project_ids":[7]},{"permission":"emails:read"}]"#;
+    assert_eq!(
+        serde_json::to_string(&grants).expect("granted permissions"),
+        json
+    );
+    let read: Vec<ApiPermissionGrant> = serde_json::from_str(json).expect("the same back");
+    assert_eq!(read, grants);
+
+    let older = r#"{"actor":{"id":"a","name":"demo","active":true},"permissions":[],"ai":{"configured":false,"setup_path":"/settings/ai","daily_call_limit":1,"max_output_tokens":1,"max_prompt_bytes":1}}"#;
+    let read: HostCapabilities = serde_json::from_str(older).expect("an older Temps");
+    assert!(read.api_permissions.is_empty());
 }

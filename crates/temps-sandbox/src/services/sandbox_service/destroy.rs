@@ -76,6 +76,13 @@ pub(super) enum DestroyMode<'a> {
     /// Part of evicting a node. The row is marked destroyed whatever the
     /// node does, and the outcome says whether the container is gone.
     Evict(&'a EvictionGate),
+    /// Destroyed by the stopped-sandbox retention, which nobody asked for:
+    /// the row is only marked destroyed once the container is confirmed
+    /// gone. Any provider failure keeps the row, so a later pass retries
+    /// it, rather than leaving a container that nothing tracks any more.
+    Retention {
+        worker_deadline: std::time::Duration,
+    },
 }
 
 /// What happened to a sandbox's container when its row was destroyed.
@@ -150,9 +157,12 @@ impl SandboxService {
     pub async fn destroy_sandbox(
         &self,
         public_id_value: &str,
-        user_id: i32,
+        caller: impl Into<SandboxCaller>,
     ) -> Result<(), SandboxError> {
-        let row = self.find_by_public_id(public_id_value, user_id).await?;
+        let row = self
+            .find_accessible(public_id_value, caller, SandboxAction::Manage)
+            .await?
+            .row;
         self.destroy_row(
             row,
             false,
@@ -216,6 +226,57 @@ impl SandboxService {
                     Err(_) => format!("it did not answer within {}s", worker_deadline.as_secs()),
                 };
                 return Err(self.node_unreachable(&row, &unreachable).await);
+            }
+            DestroyMode::Retention { worker_deadline } => {
+                // Like `Single`, only a worker's destroy is bounded: a local
+                // destroy dropped halfway would leave its state half done.
+                let destroyed = if row.node_id.is_none() {
+                    Ok(self.registry.destroy(row.id, public_id_value).await)
+                } else {
+                    tokio::time::timeout(
+                        worker_deadline,
+                        self.registry.destroy(row.id, public_id_value),
+                    )
+                    .await
+                };
+                return match destroyed {
+                    Ok(Ok(())) => {
+                        // Its own event, so the timeline says the retention
+                        // removed it and from when it counted.
+                        let detail = serde_json::json!({
+                            "stopped_at": row.last_activity_at,
+                            "idle_deadline": row.expires_at,
+                        });
+                        self.finish_destroy_recording(
+                            &row,
+                            Ok(()),
+                            super::retention::RETENTION_DESTROY_EVENT,
+                            Some(detail),
+                        )
+                        .await
+                    }
+                    Ok(Err(
+                        e @ (AgentError::SandboxNodeUnavailable { .. }
+                        | AgentError::SandboxProviderUnavailable { .. }),
+                    )) if row.node_id.is_some() => {
+                        Err(self.node_unreachable(&row, &e.to_string()).await)
+                    }
+                    Ok(Err(e)) => {
+                        tracing::warn!(
+                            sandbox_id = %public_id_value,
+                            error = %e,
+                            "Stopped-sandbox retention: the container could not be removed; \
+                             the sandbox is kept and retried on a later pass"
+                        );
+                        Err(from_agent_error(public_id_value, e))
+                    }
+                    Err(_) => Err(self
+                        .node_unreachable(
+                            &row,
+                            &format!("it did not answer within {}s", worker_deadline.as_secs()),
+                        )
+                        .await),
+                };
             }
             DestroyMode::Evict(gate) if gate.is_down() => {
                 Err(AgentError::SandboxProviderUnavailable {
@@ -292,6 +353,19 @@ impl SandboxService {
         row: &sandboxes::Model,
         destroyed: Result<(), AgentError>,
     ) -> Result<ContainerOutcome, SandboxError> {
+        self.finish_destroy_recording(row, destroyed, "destroyed", None)
+            .await
+    }
+
+    /// [`Self::finish_destroy`], recording `event_type` (with `detail`) on
+    /// the timeline instead of `destroyed`.
+    async fn finish_destroy_recording(
+        &self,
+        row: &sandboxes::Model,
+        destroyed: Result<(), AgentError>,
+        event_type: &str,
+        detail: Option<serde_json::Value>,
+    ) -> Result<ContainerOutcome, SandboxError> {
         let public_id_value = row.public_id.as_str();
         let outcome = match destroyed {
             Ok(()) => ContainerOutcome::Destroyed,
@@ -319,7 +393,7 @@ impl SandboxService {
         // explicitly asked for the sandbox to be gone, and the row is
         // marked destroyed either way.
         self.remove_work_dir(public_id_value).await;
-        self.record_event(row.id, "destroyed", None).await;
+        self.record_event(row.id, event_type, detail).await;
         self.mark_destroyed(row.id).await?;
 
         // Standalone snapshots may outlive their deleted sandbox without

@@ -142,6 +142,9 @@ impl DokployApplication {
 pub struct DokployDomain {
     #[serde(default)]
     pub host: Option<String>,
+    /// Path prefix under the host, `/` when the domain covers all of it
+    #[serde(default)]
+    pub path: Option<String>,
     #[serde(default)]
     pub https: Option<bool>,
     #[serde(default, rename = "domainType")]

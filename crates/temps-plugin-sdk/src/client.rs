@@ -355,6 +355,7 @@ impl TempsClient {
             CallOutcome::Err(err) => Err(PluginSdkError::PlatformError {
                 code: format!("{:?}", err.code),
                 message: err.message,
+                reason: err.reason,
             }),
         }
     }

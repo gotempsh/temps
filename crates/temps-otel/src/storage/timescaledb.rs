@@ -14,8 +14,9 @@ use sea_orm::{
     ConnectionTrait, DatabaseBackend, DatabaseConnection, FromQueryResult, Statement, StreamTrait,
     TransactionTrait,
 };
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use temps_core::escape::escape_like;
+use temps_database::{JsonRowsInsert, JsonRowsInsertError};
 use tracing::{debug, error, warn};
 
 use super::histogram_window::{
@@ -330,42 +331,12 @@ impl TimescaleDbStorage {
             return Ok(0);
         }
 
-        const COLS_PER_ROW: u32 = METRIC_COLUMNS as u32;
+        let mut rows: Vec<Vec<sea_orm::Value>> = Vec::with_capacity(points.len());
 
-        let mut sql = String::from(
-            "INSERT INTO otel_metrics (
-                project_id, deployment_id, service_name, service_version,
-                deployment_environment, metric_name, metric_type, unit,
-                timestamp, value, histogram_count, histogram_sum,
-                histogram_min, histogram_max, histogram_bounds,
-                histogram_bucket_counts, attributes,
-                start_time, temporality, is_monotonic, flags, description,
-                exp_scale, exp_zero_count, exp_zero_threshold,
-                exp_positive_offset, exp_positive_counts,
-                exp_negative_offset, exp_negative_counts,
-                summary_quantiles, exemplars
-            ) VALUES ",
-        );
-
-        let mut values: Vec<sea_orm::Value> = Vec::new();
-        let mut param_idx = 1u32;
-
-        for (i, p) in points.iter().enumerate() {
-            if i > 0 {
-                sql.push_str(", ");
-            }
-            // Generate $1, $2, … $31 placeholders for this row.
-            let placeholders: Vec<String> = (param_idx..param_idx + COLS_PER_ROW)
-                .map(|n| format!("${n}"))
-                .collect();
-            sql.push('(');
-            sql.push_str(&placeholders.join(", "));
-            sql.push(')');
-            param_idx += COLS_PER_ROW;
-
+        for p in points {
             // ── Serialise JSONB fields (never .unwrap() — fall back to null) ──
 
-            let attrs_json = serde_json::to_value(&p.attributes).unwrap_or_default();
+            let attrs_json = json_object(&p.attributes);
 
             let bounds_json = p
                 .histogram_bounds
@@ -407,7 +378,7 @@ impl TimescaleDbStorage {
             // exp_zero_count: u64 → i64 (Postgres BIGINT).
             let exp_zero_count_i64 = p.exp_zero_count.map(|v| v as i64);
 
-            values.extend_from_slice(&[
+            rows.push(vec![
                 // Legacy 17 columns
                 p.project_id.into(),
                 p.deployment_id.into(),
@@ -444,13 +415,8 @@ impl TimescaleDbStorage {
             ]);
         }
 
-        let result = db
-            .execute(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                &sql,
-                values,
-            ))
-            .await?;
+        let statement = json_rows_statement(&METRIC_INSERT, &rows)?;
+        let result = db.execute(statement).await?;
 
         Ok(result.rows_affected())
     }
@@ -502,40 +468,13 @@ impl TimescaleDbStorage {
         // per slot — see `invert_facet_slots` doc for why.
         let facet_slots = crate::services::facet_service::invert_facet_slots(&facet_snapshot);
 
-        let mut sql = String::from(
-            "INSERT INTO otel_spans (
-                project_id, deployment_id, service_name, service_version,
-                deployment_environment, trace_id, span_id, parent_span_id,
-                name, kind, start_time, end_time, duration_ms,
-                status_code, status_message, attributes, events,
-                facet_attr_1, facet_attr_2, facet_attr_3, facet_attr_4, facet_attr_5,
-                facet_attr_6, facet_attr_7, facet_attr_8, facet_attr_9, facet_attr_10,
-                facet_attr_11, facet_attr_12, facet_attr_13, facet_attr_14, facet_attr_15,
-                facet_attr_16, facet_attr_17, facet_attr_18, facet_attr_19, facet_attr_20
-            ) VALUES ",
-        );
+        let mut rows: Vec<Vec<sea_orm::Value>> = Vec::with_capacity(spans.len());
 
-        const COLS_PER_ROW: u32 = 37;
-        let mut values: Vec<sea_orm::Value> = Vec::new();
-        let mut param_idx = 1u32;
+        for s in spans {
+            let attrs_json = json_object(&s.attributes);
+            let events_json = json_array(&s.events);
 
-        for (i, s) in spans.iter().enumerate() {
-            if i > 0 {
-                sql.push_str(", ");
-            }
-            sql.push('(');
-            for col in 0..COLS_PER_ROW {
-                if col > 0 {
-                    sql.push(',');
-                }
-                sql.push_str(&format!("${}", param_idx + col));
-            }
-            sql.push(')');
-            param_idx += COLS_PER_ROW;
-
-            let attrs_json = serde_json::to_value(&s.attributes).unwrap_or_default();
-            let events_json = serde_json::to_value(&s.events).unwrap_or_default();
-
+            let mut values: Vec<sea_orm::Value> = Vec::with_capacity(SPAN_INSERT_COLUMNS.len());
             values.extend_from_slice(&[
                 s.project_id.into(),
                 s.deployment_id.into(),
@@ -559,15 +498,11 @@ impl TimescaleDbStorage {
                 let value: Option<String> = key.and_then(|k| s.attributes.get(k).cloned());
                 values.push(value.into());
             }
+            rows.push(values);
         }
 
-        let result = db
-            .execute(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                &sql,
-                values,
-            ))
-            .await?;
+        let statement = json_rows_statement(&SPAN_INSERT, &rows)?;
+        let result = db.execute(statement).await?;
 
         Ok(result.rows_affected())
     }
@@ -608,46 +543,11 @@ impl TimescaleDbStorage {
         // Fold the batch into one delta per distinct trace (pure, unit-tested).
         let deltas = fold_trace_deltas(spans);
 
-        // Build one multi-row INSERT … ON CONFLICT DO UPDATE.
-        //
-        // The root fields are coalesced on conflict so they're only set when
-        // this batch carries a root (EXCLUDED.has_root). Once a row has a root,
-        // a rootless later batch (has_root = false) keeps the stored values.
-        let mut sql = String::from(
-            "INSERT INTO otel_trace_summaries (
-                project_id, trace_id, identity_span_id, root_span_name, service_name, kind,
-                deployment_environment, deployment_id, start_time, last_span_start_time, duration_ms,
-                span_count, error_count, has_root, last_seen
-            ) VALUES ",
-        );
-
-        let mut values: Vec<sea_orm::Value> = Vec::new();
-        let mut param_idx = 1u32;
-        for (i, d) in deltas.iter().enumerate() {
-            if i > 0 {
-                sql.push_str(", ");
-            }
-            // 14 bound params per row; last_seen uses now() in SQL.
-            sql.push_str(&format!(
-                "(${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, now())",
-                param_idx,
-                param_idx + 1,
-                param_idx + 2,
-                param_idx + 3,
-                param_idx + 4,
-                param_idx + 5,
-                param_idx + 6,
-                param_idx + 7,
-                param_idx + 8,
-                param_idx + 9,
-                param_idx + 10,
-                param_idx + 11,
-                param_idx + 12,
-                param_idx + 13,
-            ));
-            param_idx += 14;
-
-            values.extend_from_slice(&[
+        // One fixed-shape INSERT … ON CONFLICT DO UPDATE (see
+        // [`TRACE_SUMMARY_UPSERT`]). `last_seen` takes its `now()` default.
+        let mut rows: Vec<Vec<sea_orm::Value>> = Vec::with_capacity(deltas.len());
+        for d in &deltas {
+            rows.push(vec![
                 d.project_id.into(),
                 d.trace_id.clone().into(),
                 d.identity_span_id.clone().into(),
@@ -671,57 +571,8 @@ impl TimescaleDbStorage {
             ]);
         }
 
-        sql.push_str(
-            " ON CONFLICT (project_id, trace_id) DO UPDATE SET
-                span_count  = otel_trace_summaries.span_count + EXCLUDED.span_count,
-                error_count = otel_trace_summaries.error_count + EXCLUDED.error_count,
-                start_time  = LEAST(otel_trace_summaries.start_time, EXCLUDED.start_time),
-                last_span_start_time = GREATEST(otel_trace_summaries.last_span_start_time, EXCLUDED.last_span_start_time),
-                duration_ms = GREATEST(otel_trace_summaries.duration_ms, EXCLUDED.duration_ms),
-                last_seen   = now(),
-                -- Identity: a root always replaces a fallback. Until a root
-                -- arrives, keep the identity of the longest span seen so a
-                -- rootless trace remains useful in list views.
-                has_root       = otel_trace_summaries.has_root OR EXCLUDED.has_root,
-                root_span_name = CASE WHEN NOT otel_trace_summaries.has_root AND
-                                           (EXCLUDED.has_root OR EXCLUDED.duration_ms > otel_trace_summaries.duration_ms OR
-                                            (EXCLUDED.duration_ms = otel_trace_summaries.duration_ms AND EXCLUDED.identity_span_id < otel_trace_summaries.identity_span_id) OR
-                                            otel_trace_summaries.root_span_name = '')
-                                      THEN EXCLUDED.root_span_name ELSE otel_trace_summaries.root_span_name END,
-                service_name   = CASE WHEN NOT otel_trace_summaries.has_root AND
-                                           (EXCLUDED.has_root OR EXCLUDED.duration_ms > otel_trace_summaries.duration_ms OR
-                                            (EXCLUDED.duration_ms = otel_trace_summaries.duration_ms AND EXCLUDED.identity_span_id < otel_trace_summaries.identity_span_id) OR
-                                            otel_trace_summaries.root_span_name = '')
-                                      THEN EXCLUDED.service_name ELSE otel_trace_summaries.service_name END,
-                kind           = CASE WHEN NOT otel_trace_summaries.has_root AND
-                                           (EXCLUDED.has_root OR EXCLUDED.duration_ms > otel_trace_summaries.duration_ms OR
-                                            (EXCLUDED.duration_ms = otel_trace_summaries.duration_ms AND EXCLUDED.identity_span_id < otel_trace_summaries.identity_span_id) OR
-                                            otel_trace_summaries.root_span_name = '')
-                                      THEN EXCLUDED.kind ELSE otel_trace_summaries.kind END,
-                deployment_environment = CASE WHEN NOT otel_trace_summaries.has_root AND
-                                           (EXCLUDED.has_root OR EXCLUDED.duration_ms > otel_trace_summaries.duration_ms OR
-                                            (EXCLUDED.duration_ms = otel_trace_summaries.duration_ms AND EXCLUDED.identity_span_id < otel_trace_summaries.identity_span_id) OR
-                                            otel_trace_summaries.root_span_name = '')
-                                      THEN EXCLUDED.deployment_environment ELSE otel_trace_summaries.deployment_environment END,
-                deployment_id  = CASE WHEN NOT otel_trace_summaries.has_root AND
-                                           (EXCLUDED.has_root OR EXCLUDED.duration_ms > otel_trace_summaries.duration_ms OR
-                                            (EXCLUDED.duration_ms = otel_trace_summaries.duration_ms AND EXCLUDED.identity_span_id < otel_trace_summaries.identity_span_id) OR
-                                            otel_trace_summaries.root_span_name = '')
-                                      THEN EXCLUDED.deployment_id ELSE otel_trace_summaries.deployment_id END,
-                identity_span_id = CASE WHEN NOT otel_trace_summaries.has_root AND
-                                           (EXCLUDED.has_root OR EXCLUDED.duration_ms > otel_trace_summaries.duration_ms OR
-                                            (EXCLUDED.duration_ms = otel_trace_summaries.duration_ms AND EXCLUDED.identity_span_id < otel_trace_summaries.identity_span_id) OR
-                                            otel_trace_summaries.root_span_name = '')
-                                      THEN EXCLUDED.identity_span_id ELSE otel_trace_summaries.identity_span_id END",
-        );
-
-        let result = db
-            .execute(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                &sql,
-                values,
-            ))
-            .await?;
+        let statement = json_rows_statement(&TRACE_SUMMARY_UPSERT, &rows)?;
+        let result = db.execute(statement).await?;
 
         Ok(result.rows_affected())
     }
@@ -729,9 +580,9 @@ impl TimescaleDbStorage {
     /// The caller claims optional adapter identities in the native transaction.
     /// Unidentified OTLP records retain their existing at-least-once semantics.
     ///
-    /// One statement per [`LOG_ROWS_PER_STATEMENT`] records: PostgreSQL
-    /// binds at most 65,535 parameters in one statement. A caller with more
-    /// than that passes a transaction, so the batch is stored whole or not
+    /// One statement per [`LOG_ROWS_PER_STATEMENT`] records, bounding one
+    /// statement's payload. A caller with more than that passes a
+    /// transaction, so the batch is stored whole or not
     /// at all.
     async fn batch_insert_logs<C: ConnectionTrait>(
         &self,
@@ -754,46 +605,12 @@ impl TimescaleDbStorage {
             return Ok(0);
         }
 
-        let mut sql = String::from(
-            "INSERT INTO otel_log_events (
-                project_id, deployment_id, service_name, service_version,
-                deployment_environment, timestamp, observed_timestamp,
-                severity, severity_text, body, trace_id, span_id, attributes, attribute_types,
-                workload_kind, workload_id
-            ) VALUES ",
-        );
+        let mut rows: Vec<Vec<sea_orm::Value>> = Vec::with_capacity(records.len());
 
-        let mut values: Vec<sea_orm::Value> = Vec::new();
-        let mut param_idx = 1u32;
+        for r in records {
+            let attrs_json = json_object(&r.attributes);
 
-        for (i, r) in records.iter().enumerate() {
-            if i > 0 {
-                sql.push_str(", ");
-            }
-            sql.push_str(&format!(
-                "(${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${}, ${})",
-                param_idx,
-                param_idx + 1,
-                param_idx + 2,
-                param_idx + 3,
-                param_idx + 4,
-                param_idx + 5,
-                param_idx + 6,
-                param_idx + 7,
-                param_idx + 8,
-                param_idx + 9,
-                param_idx + 10,
-                param_idx + 11,
-                param_idx + 12,
-                param_idx + 13,
-                param_idx + 14,
-                param_idx + 15
-            ));
-            param_idx += 16;
-
-            let attrs_json = serde_json::to_value(&r.attributes).unwrap_or_default();
-
-            values.extend_from_slice(&[
+            rows.push(vec![
                 r.project_id.into(),
                 r.deployment_id.into(),
                 r.resource.service_name.clone().into(),
@@ -807,9 +624,7 @@ impl TimescaleDbStorage {
                 r.trace_id.clone().into(),
                 r.span_id.clone().into(),
                 attrs_json.into(),
-                serde_json::to_value(&r.attribute_types)
-                    .unwrap_or_default()
-                    .into(),
+                json_object(&r.attribute_types).into(),
                 r.workload
                     .map(|workload| workload.kind.as_str().to_string())
                     .into(),
@@ -817,13 +632,8 @@ impl TimescaleDbStorage {
             ]);
         }
 
-        let result = db
-            .execute(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                &sql,
-                values,
-            ))
-            .await?;
+        let statement = json_rows_statement(&LOG_INSERT, &rows)?;
+        let result = db.execute(statement).await?;
 
         Ok(result.rows_affected())
     }
@@ -4770,17 +4580,231 @@ fn parse_health_summary_row(row: &sea_orm::QueryResult) -> Result<HealthSummary,
     })
 }
 
-/// Columns each `otel_metrics` row binds (17 legacy + 14 full-fidelity).
-const METRIC_COLUMNS: usize = 31;
-/// Rows per metric insert statement: PostgreSQL's 65,535 bind parameters over
-/// the columns each row binds. A bigger statement fails as a whole.
-pub(crate) const METRIC_ROWS_PER_STATEMENT: usize = 65_535 / METRIC_COLUMNS;
-const _: () = assert!(METRIC_ROWS_PER_STATEMENT * METRIC_COLUMNS <= 65_535);
+// ── Fixed-shape batch inserts ───────────────────────────────────────
+//
+// Every batch writer below sends its rows as ONE `jsonb` parameter
+// ([`JsonRowsInsert`]), so the SQL text is the same whatever the batch size
+// and each pooled connection prepares and caches it once. A multi-row
+// `VALUES ($1, ..), ($32, ..)` statement is different SQL per row count, and
+// every distinct text stays cached per connection with its parameter types
+// and buffers, which grew the server's memory by hundreds of megabytes.
 
-/// Records per log insert statement: PostgreSQL's 65,535 bind parameters
-/// over the 16 columns each row binds.
-pub(crate) const LOG_ROWS_PER_STATEMENT: usize = 65_535 / 16;
-const _: () = assert!(LOG_ROWS_PER_STATEMENT * 16 <= 65_535);
+/// Columns of one `otel_metrics` row (17 legacy + 14 full-fidelity).
+const METRIC_INSERT_COLUMNS: [&str; 31] = [
+    "project_id",
+    "deployment_id",
+    "service_name",
+    "service_version",
+    "deployment_environment",
+    "metric_name",
+    "metric_type",
+    "unit",
+    "timestamp",
+    "value",
+    "histogram_count",
+    "histogram_sum",
+    "histogram_min",
+    "histogram_max",
+    "histogram_bounds",
+    "histogram_bucket_counts",
+    "attributes",
+    "start_time",
+    "temporality",
+    "is_monotonic",
+    "flags",
+    "description",
+    "exp_scale",
+    "exp_zero_count",
+    "exp_zero_threshold",
+    "exp_positive_offset",
+    "exp_positive_counts",
+    "exp_negative_offset",
+    "exp_negative_counts",
+    "summary_quantiles",
+    "exemplars",
+];
+
+/// Columns of one `otel_spans` row: the span, then the 20 facet slots.
+const SPAN_INSERT_COLUMNS: [&str; 37] = [
+    "project_id",
+    "deployment_id",
+    "service_name",
+    "service_version",
+    "deployment_environment",
+    "trace_id",
+    "span_id",
+    "parent_span_id",
+    "name",
+    "kind",
+    "start_time",
+    "end_time",
+    "duration_ms",
+    "status_code",
+    "status_message",
+    "attributes",
+    "events",
+    "facet_attr_1",
+    "facet_attr_2",
+    "facet_attr_3",
+    "facet_attr_4",
+    "facet_attr_5",
+    "facet_attr_6",
+    "facet_attr_7",
+    "facet_attr_8",
+    "facet_attr_9",
+    "facet_attr_10",
+    "facet_attr_11",
+    "facet_attr_12",
+    "facet_attr_13",
+    "facet_attr_14",
+    "facet_attr_15",
+    "facet_attr_16",
+    "facet_attr_17",
+    "facet_attr_18",
+    "facet_attr_19",
+    "facet_attr_20",
+];
+
+/// Columns of one `otel_trace_summaries` delta. `last_seen` is left to its
+/// `DEFAULT now()`.
+const TRACE_SUMMARY_COLUMNS: [&str; 14] = [
+    "project_id",
+    "trace_id",
+    "identity_span_id",
+    "root_span_name",
+    "service_name",
+    "kind",
+    "deployment_environment",
+    "deployment_id",
+    "start_time",
+    "last_span_start_time",
+    "duration_ms",
+    "span_count",
+    "error_count",
+    "has_root",
+];
+
+/// Columns of one `otel_log_events` row.
+const LOG_INSERT_COLUMNS: [&str; 16] = [
+    "project_id",
+    "deployment_id",
+    "service_name",
+    "service_version",
+    "deployment_environment",
+    "timestamp",
+    "observed_timestamp",
+    "severity",
+    "severity_text",
+    "body",
+    "trace_id",
+    "span_id",
+    "attributes",
+    "attribute_types",
+    "workload_kind",
+    "workload_id",
+];
+
+type BatchInsert = LazyLock<Result<JsonRowsInsert, JsonRowsInsertError>>;
+
+static METRIC_INSERT: BatchInsert =
+    LazyLock::new(|| JsonRowsInsert::new("otel_metrics", &[], &METRIC_INSERT_COLUMNS));
+static SPAN_INSERT: BatchInsert =
+    LazyLock::new(|| JsonRowsInsert::new("otel_spans", &[], &SPAN_INSERT_COLUMNS));
+static LOG_INSERT: BatchInsert =
+    LazyLock::new(|| JsonRowsInsert::new("otel_log_events", &[], &LOG_INSERT_COLUMNS));
+
+/// The running-aggregate upsert of trace summaries.
+///
+/// The root fields are coalesced on conflict so they're only set when this
+/// batch carries a root (EXCLUDED.has_root). Once a row has a root, a
+/// rootless later batch (has_root = false) keeps the stored values.
+static TRACE_SUMMARY_UPSERT: BatchInsert = LazyLock::new(|| {
+    JsonRowsInsert::new("otel_trace_summaries", &[], &TRACE_SUMMARY_COLUMNS).map(|insert| {
+        insert.with_suffix(
+            "ON CONFLICT (project_id, trace_id) DO UPDATE SET
+                            span_count  = otel_trace_summaries.span_count + EXCLUDED.span_count,
+                            error_count = otel_trace_summaries.error_count + EXCLUDED.error_count,
+                            start_time  = LEAST(otel_trace_summaries.start_time, EXCLUDED.start_time),
+                            last_span_start_time = GREATEST(otel_trace_summaries.last_span_start_time, EXCLUDED.last_span_start_time),
+                            duration_ms = GREATEST(otel_trace_summaries.duration_ms, EXCLUDED.duration_ms),
+                            last_seen   = now(),
+                            -- Identity: a root always replaces a fallback. Until a root
+                            -- arrives, keep the identity of the longest span seen so a
+                            -- rootless trace remains useful in list views.
+                            has_root       = otel_trace_summaries.has_root OR EXCLUDED.has_root,
+                            root_span_name = CASE WHEN NOT otel_trace_summaries.has_root AND
+                                                       (EXCLUDED.has_root OR EXCLUDED.duration_ms > otel_trace_summaries.duration_ms OR
+                                                        (EXCLUDED.duration_ms = otel_trace_summaries.duration_ms AND EXCLUDED.identity_span_id < otel_trace_summaries.identity_span_id) OR
+                                                        otel_trace_summaries.root_span_name = '')
+                                                  THEN EXCLUDED.root_span_name ELSE otel_trace_summaries.root_span_name END,
+                            service_name   = CASE WHEN NOT otel_trace_summaries.has_root AND
+                                                       (EXCLUDED.has_root OR EXCLUDED.duration_ms > otel_trace_summaries.duration_ms OR
+                                                        (EXCLUDED.duration_ms = otel_trace_summaries.duration_ms AND EXCLUDED.identity_span_id < otel_trace_summaries.identity_span_id) OR
+                                                        otel_trace_summaries.root_span_name = '')
+                                                  THEN EXCLUDED.service_name ELSE otel_trace_summaries.service_name END,
+                            kind           = CASE WHEN NOT otel_trace_summaries.has_root AND
+                                                       (EXCLUDED.has_root OR EXCLUDED.duration_ms > otel_trace_summaries.duration_ms OR
+                                                        (EXCLUDED.duration_ms = otel_trace_summaries.duration_ms AND EXCLUDED.identity_span_id < otel_trace_summaries.identity_span_id) OR
+                                                        otel_trace_summaries.root_span_name = '')
+                                                  THEN EXCLUDED.kind ELSE otel_trace_summaries.kind END,
+                            deployment_environment = CASE WHEN NOT otel_trace_summaries.has_root AND
+                                                       (EXCLUDED.has_root OR EXCLUDED.duration_ms > otel_trace_summaries.duration_ms OR
+                                                        (EXCLUDED.duration_ms = otel_trace_summaries.duration_ms AND EXCLUDED.identity_span_id < otel_trace_summaries.identity_span_id) OR
+                                                        otel_trace_summaries.root_span_name = '')
+                                                  THEN EXCLUDED.deployment_environment ELSE otel_trace_summaries.deployment_environment END,
+                            deployment_id  = CASE WHEN NOT otel_trace_summaries.has_root AND
+                                                       (EXCLUDED.has_root OR EXCLUDED.duration_ms > otel_trace_summaries.duration_ms OR
+                                                        (EXCLUDED.duration_ms = otel_trace_summaries.duration_ms AND EXCLUDED.identity_span_id < otel_trace_summaries.identity_span_id) OR
+                                                        otel_trace_summaries.root_span_name = '')
+                                                  THEN EXCLUDED.deployment_id ELSE otel_trace_summaries.deployment_id END,
+                            identity_span_id = CASE WHEN NOT otel_trace_summaries.has_root AND
+                                                       (EXCLUDED.has_root OR EXCLUDED.duration_ms > otel_trace_summaries.duration_ms OR
+                                                        (EXCLUDED.duration_ms = otel_trace_summaries.duration_ms AND EXCLUDED.identity_span_id < otel_trace_summaries.identity_span_id) OR
+                                                        otel_trace_summaries.root_span_name = '')
+                                                  THEN EXCLUDED.identity_span_id ELSE otel_trace_summaries.identity_span_id END",
+        )
+    })
+});
+
+/// The statement inserting `rows` (one value per column the insert was
+/// built with, in order) through `insert`.
+fn json_rows_statement(
+    insert: &BatchInsert,
+    rows: &[Vec<sea_orm::Value>],
+) -> Result<Statement, sea_orm::DbErr> {
+    let insert = insert.as_ref().map_err(|error| {
+        sea_orm::DbErr::Custom(format!("OTEL batch insert could not be built: {error}"))
+    })?;
+    insert
+        .statement_from_values(Vec::new(), rows)
+        .map_err(|error| sea_orm::DbErr::Custom(error.to_string()))
+}
+
+/// A map column as a JSON object. Serializing a map cannot fail; if it ever
+/// did, the row keeps an empty object rather than a JSON `null`, which the
+/// batch insert refuses because it would be stored as SQL `NULL`.
+fn json_object<T: serde::Serialize>(map: &T) -> serde_json::Value {
+    serde_json::to_value(map)
+        .ok()
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()))
+}
+
+/// A list column as a JSON array, on the same terms as [`json_object`].
+fn json_array<T: serde::Serialize>(list: &[T]) -> serde_json::Value {
+    serde_json::to_value(list)
+        .ok()
+        .filter(serde_json::Value::is_array)
+        .unwrap_or_else(|| serde_json::Value::Array(Vec::new()))
+}
+
+/// Rows per metric insert statement. The statement text no longer depends
+/// on it; it bounds one statement's payload and how much one failure rolls
+/// back.
+pub(crate) const METRIC_ROWS_PER_STATEMENT: usize = 2_000;
+
+/// Records per log insert statement, bounding one statement's payload.
+pub(crate) const LOG_ROWS_PER_STATEMENT: usize = 4_000;
 
 /// `records` by project, the layout of the archive, and how many have no
 /// project: those the platform observed about a workload without one stay
@@ -4804,6 +4828,39 @@ fn archivable_logs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every batch writer's SQL is built once and is the same for one row
+    /// and for thousands, so each pooled connection caches one statement.
+    #[test]
+    fn batch_inserts_have_one_sql_text_whatever_the_batch_size() {
+        let cases: [(&BatchInsert, &[&str]); 4] = [
+            (&METRIC_INSERT, &METRIC_INSERT_COLUMNS),
+            (&SPAN_INSERT, &SPAN_INSERT_COLUMNS),
+            (&TRACE_SUMMARY_UPSERT, &TRACE_SUMMARY_COLUMNS),
+            (&LOG_INSERT, &LOG_INSERT_COLUMNS),
+        ];
+        for (insert, columns) in cases {
+            let row = vec![sea_orm::Value::Int(None); columns.len()];
+            let one = json_rows_statement(insert, std::slice::from_ref(&row)).unwrap();
+            let many = json_rows_statement(insert, &vec![row; 3_000]).unwrap();
+            assert_eq!(one.sql, many.sql);
+            assert_eq!(many.values.map(|values| values.0.len()), Some(1));
+        }
+        let upsert = json_rows_statement(
+            &TRACE_SUMMARY_UPSERT,
+            &[vec![sea_orm::Value::Int(None); TRACE_SUMMARY_COLUMNS.len()]],
+        )
+        .unwrap();
+        assert!(upsert
+            .sql
+            .contains("ON CONFLICT (project_id, trace_id) DO UPDATE SET"));
+    }
+
+    #[test]
+    fn a_row_with_the_wrong_number_of_values_is_refused() {
+        let error = json_rows_statement(&LOG_INSERT, &[vec![1i32.into()]]).unwrap_err();
+        assert!(error.to_string().contains("otel_log_events"), "{error}");
+    }
     use crate::storage::histogram_window::histogram_quantile;
     use crate::types::{
         ResourceInfo, SpanKind, SpanRecord, SpanStatusCode, TraceQuery, TraceSortField,

@@ -23,13 +23,13 @@ use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use temps_service_protocol::{
     MongodbBackupRequest, MongodbBackupResult, MongodbRestoreRequest, MongodbRestoreResult,
     PostgresClusterWalgBackupRequest, PostgresWalgArchiveRequest, PostgresWalgArchiveResult,
-    PostgresWalgBackupOutcomeRequest, PostgresWalgBackupProgress, PostgresWalgBackupRequest,
-    PostgresWalgBackupResult, PostgresWalgCredentialsRequest, PostgresWalgCredentialsResult,
-    PostgresWalgRestoreRequest, PostgresWalgRestoreResult, RecreateHook, RedisRdbBackupRequest,
-    RedisRdbBackupResult, RedisRestoreRequest, RedisRestoreResult, RedisWalgBackupRequest,
-    RedisWalgBackupResult, RemoteServiceBackupRequest, RemoteServiceBackupResponse,
-    RemoteServiceRestoreRequest, RemoteServiceRestoreResponse, TargetWriteBoundary,
-    WorkerRestoreEngine, WorkerRestoreOutcomeRequest, WorkerRestoreProgress,
+    PostgresWalgBackupCancel, PostgresWalgBackupOutcomeRequest, PostgresWalgBackupProgress,
+    PostgresWalgBackupRequest, PostgresWalgBackupResult, PostgresWalgCredentialsRequest,
+    PostgresWalgCredentialsResult, PostgresWalgRestoreRequest, PostgresWalgRestoreResult,
+    RecreateHook, RedisRdbBackupRequest, RedisRdbBackupResult, RedisRestoreRequest,
+    RedisRestoreResult, RedisWalgBackupRequest, RedisWalgBackupResult, RemoteServiceBackupRequest,
+    RemoteServiceBackupResponse, RemoteServiceRestoreRequest, RemoteServiceRestoreResponse,
+    TargetWriteBoundary, WorkerRestoreEngine, WorkerRestoreOutcomeRequest, WorkerRestoreProgress,
 };
 use tokio::sync::Semaphore;
 
@@ -41,7 +41,13 @@ pub const MAX_DATA_OPERATIONS: usize = 2;
 /// Upper bound of one backup or restore; the control plane waits as long.
 pub const DATA_OPERATION_DEADLINE: Duration = Duration::from_secs(6 * 3600);
 
-pub(crate) static DATA_OPERATIONS: Semaphore = Semaphore::const_new(MAX_DATA_OPERATIONS);
+pub(crate) static DATA_OPERATIONS: Semaphore = Semaphore::const_new(DATA_OPERATION_SLOTS);
+
+/// The slots of [`DATA_OPERATIONS`]. Unit tests run as threads of one
+/// process and share it, so with the node's limit two handler tests running
+/// at once would refuse a third with 429; they get room for all of them.
+/// The limit itself is tested with a semaphore of its own (see `admit`).
+const DATA_OPERATION_SLOTS: usize = if cfg!(test) { 64 } else { MAX_DATA_OPERATIONS };
 
 /// A slot among the node's [`MAX_DATA_OPERATIONS`], or `None` when every
 /// slot is taken and the request is refused as [`busy`].
@@ -133,8 +139,11 @@ pub async fn data_backup(
         key = %request.key,
         "Backing up a service on this node"
     );
-    let published_address =
-        crate::service_handlers::published_probe_address(&state.host_bind_address());
+    let published_address = crate::service_handlers::service_connect_address(
+        &state,
+        crate::service_handlers::service_port(&request.service_config.parameters),
+    )
+    .await;
     match tokio::time::timeout(
         DATA_OPERATION_DEADLINE,
         state
@@ -192,8 +201,11 @@ pub async fn data_restore(
         operation_id = request.operation_id.as_deref().unwrap_or(""),
         "Restoring a service on this node in place"
     );
-    let published_address =
-        crate::service_handlers::published_probe_address(&state.host_bind_address());
+    let published_address = crate::service_handlers::service_connect_address(
+        &state,
+        crate::service_handlers::service_port(&request.service_config.parameters),
+    )
+    .await;
     let runtime = state.service_runtime.clone();
     let engine_docker = Arc::new(docker.clone());
     // The generic restores have no safe point: a mirror or a dump applies
@@ -300,8 +312,11 @@ pub async fn postgres_walg_backup(
         Some(temps_core::NETWORK_NAME.to_string()),
     );
     let after_create = overlay_hook(docker);
-    let published_address =
-        crate::service_handlers::published_probe_address(&state.host_bind_address());
+    let published_address = crate::service_handlers::service_connect_address(
+        &state,
+        crate::service_handlers::service_port(&request.service_config.parameters),
+    )
+    .await;
     let runtime = state.service_runtime.clone();
     let engine_docker = Arc::new(docker.clone());
     let outcome = match run_detached(permit, None, async move {
@@ -405,9 +420,12 @@ pub async fn postgres_cluster_walg_backup(
     );
     let runtime = state.service_runtime.clone();
     let engine_docker = Arc::new(docker.clone());
+    // A cancel from the control plane stops it (in the member's container
+    // too), so its task ends and frees this node's slot.
+    let cancel = tracker.cancellation();
     let outcome = match run_detached(permit, None, async move {
         let result = runtime
-            .postgres_cluster_walg_backup(request, engine_docker)
+            .postgres_cluster_walg_backup(request, engine_docker, cancel)
             .await;
         tracker.finish_walg(&result);
         result
@@ -553,7 +571,7 @@ fn overlay_hook(docker: &bollard::Docker) -> RecreateHook {
         let docker = overlay_docker.clone();
         Box::pin(async move {
             if let Err(error) =
-                crate::service_handlers::attach_to_overlay_if_present(&docker, &id).await
+                crate::service_handlers::attach_to_overlay_if_present(&docker, &id, None).await
             {
                 tracing::warn!(
                     container = %id,
@@ -631,8 +649,11 @@ pub async fn postgres_walg_archive(
         Some(temps_core::NETWORK_NAME.to_string()),
     );
     let after_create = overlay_hook(docker);
-    let published_address =
-        crate::service_handlers::published_probe_address(&state.host_bind_address());
+    let published_address = crate::service_handlers::service_connect_address(
+        &state,
+        crate::service_handlers::service_port(&request.service_config.parameters),
+    )
+    .await;
     let runtime = state.service_runtime.clone();
     let engine_docker = Arc::new(docker.clone());
     let outcome = match run_detached(permit, None, async move {
@@ -714,8 +735,11 @@ pub async fn postgres_walg_credentials(
     let Some(docker) = state.docker.as_ref() else {
         return docker_missing("refresh the archiving credential of", &service);
     };
-    let published_address =
-        crate::service_handlers::published_probe_address(&state.host_bind_address());
+    let published_address = crate::service_handlers::service_connect_address(
+        &state,
+        crate::service_handlers::service_port(&request.service_config.parameters),
+    )
+    .await;
     // A file write, not a data operation: it takes no slot, so a node busy
     // with backups still keeps its archiving credential fresh.
     match state
@@ -801,8 +825,11 @@ pub async fn postgres_walg_restore(
         Some(temps_core::NETWORK_NAME.to_string()),
     );
     let after_create = overlay_hook(docker);
-    let published_address =
-        crate::service_handlers::published_probe_address(&state.host_bind_address());
+    let published_address = crate::service_handlers::service_connect_address(
+        &state,
+        crate::service_handlers::service_port(&request.service_config.parameters),
+    )
+    .await;
     let runtime = state.service_runtime.clone();
     let engine_docker = Arc::new(docker.clone());
     let writes = Arc::new(TargetWriteBoundary::new(service.clone()));
@@ -942,6 +969,37 @@ pub async fn postgres_walg_backup_outcome(
     AgentResponse::ok(progress).into_response()
 }
 
+/// `POST /agent/services/postgres/walg-backup/cancel`: stop the WAL-G base
+/// backup of a service started under a `backup_uuid`, when its engine can be
+/// stopped (an HA cluster's backup: its script in the member's container is
+/// stopped too). Its outcome is recorded when its task ends, which frees this
+/// node's slot. A standalone backup is `not_cancellable`: it may be
+/// recreating the container to turn archiving on.
+#[utoipa::path(
+    tag = "Services",
+    post,
+    path = "/agent/services/postgres/walg-backup/cancel",
+    request_body = PostgresWalgBackupOutcomeRequest,
+    responses(
+        (status = 200, description = "What was done", body = AgentResponse<PostgresWalgBackupCancel>),
+        (status = 401, description = "Unauthorized")
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn postgres_walg_backup_cancel(
+    Json(request): Json<PostgresWalgBackupOutcomeRequest>,
+) -> axum::response::Response {
+    let cancelled =
+        crate::backup_outcomes::WORKER_BACKUPS.cancel(&request.service, &request.backup_uuid);
+    tracing::info!(
+        service = %request.service,
+        backup_uuid = %request.backup_uuid,
+        ?cancelled,
+        "WAL-G base backup cancel asked for"
+    );
+    AgentResponse::ok(cancelled).into_response()
+}
+
 /// `POST /agent/services/mongodb/backup`: back up a MongoDB service this
 /// node runs with the control plane's own engine (ADR-099). The engine checks
 /// the image for WAL-G as on the control plane: with it, `wal-g backup-push`
@@ -986,8 +1044,11 @@ pub async fn mongodb_backup(
         bucket = %request.destination.bucket,
         "Backing up a MongoDB service on this node with the control plane's engine"
     );
-    let published_address =
-        crate::service_handlers::published_probe_address(&state.host_bind_address());
+    let published_address = crate::service_handlers::service_connect_address(
+        &state,
+        crate::service_handlers::service_port(&request.service_config.parameters),
+    )
+    .await;
     let runtime = state.service_runtime.clone();
     let engine_docker = Arc::new(docker.clone());
     let outcome = match run_detached(permit, None, async move {
@@ -1075,8 +1136,11 @@ pub async fn mongodb_restore(
         location = %request.location,
         "Restoring a MongoDB service on this node with the control plane's restore"
     );
-    let published_address =
-        crate::service_handlers::published_probe_address(&state.host_bind_address());
+    let published_address = crate::service_handlers::service_connect_address(
+        &state,
+        crate::service_handlers::service_port(&request.service_config.parameters),
+    )
+    .await;
     let runtime = state.service_runtime.clone();
     let engine_docker = Arc::new(docker.clone());
     let writes = Arc::new(TargetWriteBoundary::new(service.clone()));
@@ -1427,6 +1491,10 @@ mod tests {
                 post(postgres_walg_backup_outcome),
             )
             .route(
+                "/agent/services/postgres/walg-backup/cancel",
+                post(postgres_walg_backup_cancel),
+            )
+            .route(
                 "/agent/services/postgres/cluster-walg-backup",
                 post(postgres_cluster_walg_backup),
             )
@@ -1768,6 +1836,77 @@ mod tests {
             1,
             "the overlapping backup never reached the engine"
         );
+    }
+
+    /// The reported failure: cancelling a cluster backup left WAL-G running
+    /// in the member's container, and this node's backup slot stayed taken
+    /// until it ended. The control plane now asks the node to stop it: only
+    /// the backup with that id is stopped, its task ends, and the next backup
+    /// of the cluster runs.
+    #[tokio::test]
+    async fn a_cancelled_cluster_walg_backup_stops_and_frees_the_slot() {
+        let runtime = Arc::new(crate::test_engines::StubRuntime {
+            walg_backup_hold: Some(Arc::new(tokio::sync::Semaphore::new(0))),
+            ..Default::default()
+        });
+        let state = agent_state(runtime.clone(), plugin_builder());
+        // A name of its own: the node's backup registry is process-wide.
+        let service = "orders-ha-cancel";
+        let cancel = |backup_uuid: &'static str| {
+            post_json(
+                app(state.clone()),
+                "/agent/services/postgres/walg-backup/cancel",
+                serde_json::json!({"service": service, "backup_uuid": backup_uuid}),
+            )
+        };
+        let outcome = |backup_uuid: &'static str| {
+            post_json(
+                app(state.clone()),
+                "/agent/services/postgres/walg-backup/outcome",
+                serde_json::json!({"service": service, "backup_uuid": backup_uuid}),
+            )
+        };
+
+        let first = tokio::spawn(post_json(
+            app(state.clone()),
+            "/agent/services/postgres/cluster-walg-backup",
+            cluster_walg_body(service, "u-1"),
+        ));
+        let mut running = false;
+        for _ in 0..200 {
+            let (_, json) = outcome("u-1").await;
+            if json["data"]["state"] == "running" {
+                running = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(running, "the backup is reported running");
+
+        // Another id stops nothing.
+        let (status, json) = cancel("u-9").await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["data"]["state"], "not_running", "{json}");
+        let (_, json) = outcome("u-1").await;
+        assert_eq!(json["data"]["state"], "running", "{json}");
+
+        let (status, json) = cancel("u-1").await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["data"]["state"], "cancelling", "{json}");
+        let (status, json) = tokio::time::timeout(Duration::from_secs(10), first)
+            .await
+            .expect("the cancelled backup's request returns")
+            .expect("the request task");
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["data"]["status"], "failed", "{json}");
+
+        // The slot is free: the next backup of the cluster runs.
+        let next = crate::backup_outcomes::WORKER_BACKUPS
+            .begin(service, "u-2")
+            .expect("no backup of the cluster runs after the cancel");
+        drop(next);
+        let (_, json) = cancel("u-1").await;
+        assert_eq!(json["data"]["state"], "not_running", "{json}");
     }
 
     /// Re-pointing archiving takes a service and a destination only, and

@@ -58,12 +58,13 @@
       ]
     },
     {
-      "reason": "Worker-node agent protocol (join, registration, heartbeat, desired-state long-poll and ack, WireGuard and DNS sync, instance environment), called by `temps agent` on a worker with its node credentials, not by an operator.",
+      "reason": "Worker-node agent protocol (join, registration, heartbeat, desired-state long-poll and ack, WireGuard and DNS sync, instance environment, PostgreSQL HA primary endpoints), called by `temps agent` on a worker with its node credentials, not by an operator.",
       "entries": [
         "GET /internal/nodes/plane-identity",
         "GET /internal/nodes/{node_id}/dns/changes",
         "GET /internal/nodes/{node_id}/instances/{instance_id}/env",
         "GET /internal/nodes/{node_id}/network/peers",
+        "GET /internal/nodes/{node_id}/postgres/primary-endpoints",
         "GET /internal/nodes/{node_id}/state",
         "POST /internal/nodes/mesh-enroll",
         "POST /internal/nodes/register",

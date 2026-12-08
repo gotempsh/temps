@@ -10,7 +10,8 @@
 #
 # Bash is granted only for the commands the install journeys use, and runs
 # in Claude Code's sandbox with network limited to the npm registry (so the
-# pinned CLI can be fetched). Nothing can reach a real server or Docker host.
+# pinned CLI can be fetched). Nothing can reach a real server or Docker host:
+# a server install's read-only SSH check fails, and the agent must stop there.
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -23,5 +24,5 @@ exec claude plugin eval . \
   --no-publish \
   "$@" \
   --allow-tools \
-    "Bash(bunx *)" "Bash(npx *)" "Bash(docker *)" "Bash(command -v *)" \
+    "Bash(bunx *)" "Bash(npx *)" "Bash(docker *)" "Bash(command -v *)" "Bash(ssh *)" \
     "WebFetch(domain:registry.npmjs.org)"

@@ -753,7 +753,13 @@ impl ProxyLogService {
                 .iter()
                 .map(|(_, m)| m.agent.to_string())
                 .collect();
-            query = query.filter(proxy_logs::Column::BotName.is_not_in(known));
+            // A browser request has no bot name, and `NULL NOT IN (...)` is
+            // unknown in SQL, so the NULL branch keeps human traffic.
+            query = query.filter(
+                Condition::any()
+                    .add(proxy_logs::Column::BotName.is_null())
+                    .add(proxy_logs::Column::BotName.is_not_in(known)),
+            );
         }
 
         // Size filters
@@ -3251,6 +3257,78 @@ mod tests {
         };
         let (query, _) = ProxyLogService::build_list_query(None, None, filters);
         query.build(DatabaseBackend::Postgres).to_string()
+    }
+
+    #[test]
+    fn not_an_ai_agent_keeps_requests_without_a_bot_name() {
+        let filters = ProxyLogsQuery {
+            is_ai_agent: Some(false),
+            ..Default::default()
+        };
+        let (query, _) = ProxyLogService::build_list_query(None, None, filters);
+        let sql = query.build(DatabaseBackend::Postgres).to_string();
+        assert!(
+            sql.contains(r#""proxy_logs"."bot_name" IS NULL OR "proxy_logs"."bot_name" NOT IN ("#),
+            "is_ai_agent=false must keep NULL bot names: {sql}"
+        );
+    }
+
+    /// `is_ai_agent=false` against a real database: a browser request (no bot
+    /// name) and an unknown crawler are returned, a known AI agent is not.
+    #[tokio::test]
+    async fn not_an_ai_agent_returns_browser_and_other_bot_rows() {
+        use temps_test_utils::TestDatabase;
+
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Test database not available, skipping: {e}");
+                return;
+            }
+        };
+        let db = test_db.connection_arc().clone();
+
+        std::env::set_var("TEMPS_GEO_MOCK", "true");
+        let geoip = Arc::new(temps_geo::GeoIpService::new().expect("mock GeoIpService for tests"));
+        let ip_service = Arc::new(temps_geo::IpAddressService::new(db.clone(), geoip));
+        let service = ProxyLogService::new(db.clone(), ip_service);
+
+        for (request_id, is_bot, bot_name) in [
+            ("browser", false, None::<&str>),
+            ("ai-agent", true, Some("GPTBot")),
+            ("other-bot", true, Some("ExampleCrawler")),
+        ] {
+            let stmt = sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                r#"INSERT INTO proxy_logs
+                    (timestamp, method, path, host, status_code, response_time_ms,
+                     request_source, is_system_request, routing_status,
+                     request_id, is_bot, bot_name, request_size_bytes,
+                     response_size_bytes, created_date)
+                   VALUES (now(), 'GET', '/', 'test.local', 200, 10,
+                           'proxy', false, 'routed', $1, $2, $3, 100, 200,
+                           now()::date)"#,
+                vec![
+                    request_id.into(),
+                    is_bot.into(),
+                    bot_name.map(str::to_string).into(),
+                ],
+            );
+            db.execute(stmt).await.expect("insert proxy log row");
+        }
+
+        let filters = ProxyLogsQuery {
+            is_ai_agent: Some(false),
+            ..Default::default()
+        };
+        let (rows, total) = service
+            .list_with_filters(None, None, filters, 1, 20)
+            .await
+            .expect("list proxy logs that are not AI agents");
+        let mut ids: Vec<String> = rows.into_iter().map(|row| row.request_id).collect();
+        ids.sort();
+        assert_eq!(ids, vec!["browser".to_string(), "other-bot".to_string()]);
+        assert_eq!(total, 2);
     }
 
     #[test]

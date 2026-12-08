@@ -38,7 +38,7 @@ impl RunnerCommand {
         if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
             anyhow::bail!("Runner control plane requires HTTPS without URL credentials");
         }
-        let client = reqwest::Client::builder()
+        let client = temps_core::http_client::client_builder()
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;

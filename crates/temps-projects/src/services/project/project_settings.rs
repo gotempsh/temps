@@ -1119,6 +1119,7 @@ impl ProjectService {
             .send(Job::ForceRouteReload(ForceRouteReloadJob {
                 environment_id: None,
                 deployment_id: None,
+                request_id: None,
             }))
             .await
         {

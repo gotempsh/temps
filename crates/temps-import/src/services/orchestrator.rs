@@ -168,6 +168,116 @@ pub struct ImportOrchestrator {
 }
 
 /// Implementation of ImportServiceProvider for ImportOrchestrator
+/// How an execution is reported.
+///
+/// A started import only counts as completed when the application is actually
+/// running. Everything else is reported as failed so the user is never told a
+/// migration succeeded while the app is down — the created resources are
+/// listed in the steps either way. An import asked not to start is neither:
+/// there is no application to verify.
+fn execution_status(
+    dry_run: bool,
+    start: bool,
+    success: bool,
+    operational: bool,
+) -> ImportExecutionStatus {
+    match (success, dry_run, start) {
+        (false, _, _) => ImportExecutionStatus::Failed,
+        (true, true, _) => ImportExecutionStatus::Completed,
+        (true, false, false) => ImportExecutionStatus::ImportedNotStarted,
+        (true, false, true) if operational => ImportExecutionStatus::Completed,
+        (true, false, true) => ImportExecutionStatus::Failed,
+    }
+}
+
+/// What a deployment of the imported project would run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodeSource {
+    /// A repository the project is linked to
+    LinkedRepository,
+    /// A repository temps cannot clone until it is connected
+    UnlinkedRepository,
+    /// A pre-built image
+    Image,
+}
+
+impl CodeSource {
+    fn of(plan: &ImportPlan, repository_selected: bool) -> Self {
+        match &plan.deployment.git {
+            _ if repository_selected => Self::LinkedRepository,
+            Some(git) if git.is_public => Self::LinkedRepository,
+            Some(_) => Self::UnlinkedRepository,
+            None => Self::Image,
+        }
+    }
+}
+
+/// The closing step of an import that was asked not to start: what state the
+/// project is in, and what to do to start it.
+fn not_started_step(
+    plan: &ImportPlan,
+    copies_secrets: bool,
+    code_source: CodeSource,
+    project_slug: Option<&str>,
+    previous_steps: &[temps_import_types::StepResult],
+) -> temps_import_types::StepResult {
+    let mut message = String::from(
+        "Imported and not started, as requested: no application container is running and nothing was deployed.",
+    );
+    let failed = previous_steps.iter().filter(|step| !step.success).count();
+    if failed > 0 {
+        message.push_str(&format!(
+            " {failed} step(s) above did not succeed; resolve them before starting."
+        ));
+    }
+    let missing_secrets = if copies_secrets {
+        0
+    } else {
+        plan.deployment
+            .env_vars
+            .iter()
+            .filter(|variable| variable.is_secret)
+            .count()
+    };
+    if missing_secrets > 0 {
+        message.push_str(&format!(
+            " {missing_secrets} secret variable(s) were not copied; add them before starting."
+        ));
+    }
+    if !plan.services.is_empty() {
+        message.push_str(
+            " Copied data is a snapshot taken now; the source keeps changing until you switch over.",
+        );
+    }
+    let project = project_slug.unwrap_or(plan.project.slug.as_str());
+    let stop_first =
+        " To start it, stop the old copy if it is a bot, queue consumer or scheduler, then";
+    match code_source {
+        CodeSource::LinkedRepository => {
+            message.push_str(&format!("{stop_first} press Deploy on the project page."))
+        }
+        CodeSource::UnlinkedRepository => message.push_str(&format!(
+            "{stop_first} connect its Git repository on the project page and press Deploy."
+        )),
+        CodeSource::Image => message.push_str(&format!(
+            "{stop_first} run: temps deploy:image --project {project} --image {}.",
+            plan.deployment.image
+        )),
+    }
+    message.push_str(
+        " Automatic deploys are off for this project, so a Git push does not start it; turn them on in its settings once it should.",
+    );
+    temps_import_types::StepResult {
+        step_id: "start-application".to_string(),
+        step_title: "Start the imported application".to_string(),
+        success: true,
+        skipped: true,
+        message,
+        created_resources: vec![],
+        duration_seconds: 0.0,
+    }
+}
+
 impl temps_import_types::ImportServiceProvider for ImportOrchestrator {
     fn db(&self) -> &DatabaseConnection {
         &self.db
@@ -494,6 +604,9 @@ impl ImportOrchestrator {
             (None, None, None)
         };
 
+        // Last, so it counts what the final plan copies.
+        plan.announce_start(importer.copies_secret_values());
+
         // Run validations
         let validation = importer.validate(&snapshot, &plan);
 
@@ -547,10 +660,11 @@ impl ImportOrchestrator {
         directory: String,
         main_branch: String,
         dry_run: bool,
+        start: bool,
     ) -> ImportServiceResult<ExecuteImportResponse> {
         info!(
-            "Executing import for session: {} (dry_run: {})",
-            session_id, dry_run
+            "Executing import for session: {} (dry_run: {}, start: {})",
+            session_id, dry_run, start
         );
 
         // Retrieve session from memory
@@ -594,6 +708,7 @@ impl ImportOrchestrator {
             session_id: session_id.clone(),
             user_id,
             dry_run,
+            start_application: start,
             project_name,
             preset,
             directory,
@@ -605,6 +720,7 @@ impl ImportOrchestrator {
             metadata: std::collections::HashMap::new(),
         };
 
+        let code_source = CodeSource::of(&session.plan, context.repo_name.is_some());
         let mut plan = session.plan.clone();
         let mut pre_steps: Vec<temps_import_types::StepResult> = Vec::new();
 
@@ -723,11 +839,11 @@ impl ImportOrchestrator {
             outcome.step_results.extend(populate_steps);
         }
 
-        // Phase 4 (real runs only): actually deploy the imported project and
-        // verify it answers. Creating rows is not a migration — until the app
+        // Phase 4 (real runs that start the application): actually deploy the
+        // imported project and verify it answers. Creating rows is not a migration — until the app
         // has been built, started, and responded, nothing has moved.
         let mut operational = false;
-        if !dry_run && outcome.success {
+        if !dry_run && start && outcome.success {
             if let (Some(project_id), Some(environment_id)) =
                 (outcome.project_id, outcome.environment_id)
             {
@@ -767,22 +883,32 @@ impl ImportOrchestrator {
         let mut step_results = pre_steps;
         step_results.extend(outcome.step_results);
 
-        // An import only counts as completed when the application is actually
-        // running. Everything else is reported as failed so the user is never
-        // told a migration succeeded while the app is down — the created
-        // resources are listed in the steps either way.
-        let status = if outcome.success && (dry_run || operational) {
-            ImportExecutionStatus::Completed
-        } else {
-            ImportExecutionStatus::Failed
-        };
+        let status = execution_status(dry_run, start, outcome.success, operational);
+        if status == ImportExecutionStatus::ImportedNotStarted {
+            let project_slug = match outcome.project_id {
+                Some(project_id) => self.project_slug(project_id).await,
+                None => None,
+            };
+            step_results.push(not_started_step(
+                &plan,
+                importer.copies_secret_values(),
+                code_source,
+                project_slug.as_deref(),
+                &step_results,
+            ));
+        }
 
         // A completed real import has no further use for its source
         // credentials — evict it now rather than waiting out SESSION_TTL.
         // Failed real runs and dry runs are left in place: a failure may be
         // worth retrying against the same reviewed plan, and a dry run is
         // explicitly a rehearsal for a real execute call that follows.
-        if !dry_run && status == ImportExecutionStatus::Completed {
+        if !dry_run
+            && matches!(
+                status,
+                ImportExecutionStatus::Completed | ImportExecutionStatus::ImportedNotStarted
+            )
+        {
             match self.sessions_write() {
                 Ok(mut sessions) => {
                     sessions.remove(&session_id);
@@ -802,6 +928,15 @@ impl ImportOrchestrator {
             deployment_id: outcome.deployment_id,
             step_results,
         })
+    }
+
+    async fn project_slug(&self, project_id: i32) -> Option<String> {
+        temps_entities::projects::Entity::find_by_id(project_id)
+            .one(self.db.as_ref())
+            .await
+            .ok()
+            .flatten()
+            .map(|project| project.slug)
     }
 
     /// The address the imported app should answer on, used for the post-deploy
@@ -894,6 +1029,9 @@ impl ImportOrchestrator {
 }
 
 #[cfg(test)]
+mod execute_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use temps_import_types::plan::*;
@@ -950,6 +1088,110 @@ mod tests {
         assert!(scope.creates_services && scope.creates_domains);
     }
 
+    #[test]
+    fn execution_status_never_calls_an_unstarted_import_running_or_failed() {
+        use ImportExecutionStatus::*;
+        // (dry_run, start, success, operational)
+        for (inputs, expected) in [
+            ((false, false, true, false), ImportedNotStarted),
+            ((false, false, false, false), Failed),
+            ((false, true, true, true), Completed),
+            ((false, true, true, false), Failed),
+            ((true, true, true, false), Completed),
+            ((true, false, true, false), Completed),
+            ((true, false, false, false), Failed),
+        ] {
+            let (dry_run, start, success, operational) = inputs;
+            assert_eq!(
+                execution_status(dry_run, start, success, operational),
+                expected,
+                "{inputs:?}"
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(ImportedNotStarted).unwrap(),
+            "imported-not-started"
+        );
+        // Existing values keep their spelling.
+        assert_eq!(serde_json::to_value(InProgress).unwrap(), "inprogress");
+    }
+
+    fn step(success: bool) -> temps_import_types::StepResult {
+        temps_import_types::StepResult {
+            step_id: "s".to_string(),
+            step_title: "s".to_string(),
+            success,
+            skipped: false,
+            message: String::new(),
+            created_resources: vec![],
+            duration_seconds: 0.0,
+        }
+    }
+
+    #[test]
+    fn the_not_started_step_says_how_to_start_an_image() {
+        let plan = create_test_plan();
+        let step = not_started_step(
+            &plan,
+            true,
+            CodeSource::of(&plan, false),
+            Some("shop-2"),
+            &[step(true)],
+        );
+        assert!(step.success && step.skipped);
+        assert!(step
+            .message
+            .contains("temps deploy:image --project shop-2 --image nginx:latest"));
+        assert!(step.message.contains("Automatic deploys are off"));
+        assert!(!step.message.contains("did not succeed"));
+        assert!(!step.message.contains("secret"));
+    }
+
+    #[test]
+    fn the_not_started_step_says_how_to_start_a_repository() {
+        let mut plan = create_test_plan();
+        plan.deployment.git = Some(GitSourcePlan {
+            owner: "acme".to_string(),
+            repo: "shop".to_string(),
+            branch: "main".to_string(),
+            clone_url: None,
+            is_public: false,
+        });
+        let message = |plan: &ImportPlan, selected: bool| {
+            not_started_step(plan, true, CodeSource::of(plan, selected), None, &[]).message
+        };
+        // Private and not connected: Deploy alone would fail.
+        assert!(message(&plan, false).contains("connect its Git repository"));
+        assert!(!message(&plan, true).contains("connect its Git repository"));
+        assert!(message(&plan, true).contains("press Deploy"));
+        if let Some(git) = plan.deployment.git.as_mut() {
+            git.is_public = true;
+        }
+        assert!(!message(&plan, false).contains("connect its Git repository"));
+    }
+
+    #[test]
+    fn the_not_started_step_reports_failed_steps_and_missing_secrets() {
+        let mut plan = create_test_plan();
+        plan.deployment.env_vars = vec![EnvironmentVariable {
+            key: "BOT_TOKEN".to_string(),
+            value: "s3cret".to_string(),
+            is_secret: true,
+            source_description: None,
+        }];
+        let message = not_started_step(
+            &plan,
+            false,
+            CodeSource::Image,
+            None,
+            &[step(true), step(false)],
+        )
+        .message;
+        assert!(message.contains("1 step(s) above did not succeed"));
+        assert!(message.contains("1 secret variable(s) were not copied"));
+        assert!(!message.contains("s3cret"));
+    }
+
     fn create_test_plan() -> temps_import_types::ImportPlan {
         temps_import_types::ImportPlan {
             version: "1.0".to_string(),
@@ -998,6 +1240,9 @@ mod tests {
             services: vec![],
             domains: vec![],
             additional_deployments: vec![],
+            not_imported: vec![],
+            excluded_domains: vec![],
+            start_notice: None,
             steps: vec![],
             summary: temps_import_types::MigrationSummary {
                 headline: "Test import".to_string(),
@@ -1241,6 +1486,42 @@ mod tests {
             .contains("hunter2"));
     }
 
+    /// Siblings stay in the response for information, so their secrets are
+    /// masked like the imported application's, and nothing the plan says about
+    /// them or about starting carries a value.
+    #[test]
+    fn mask_plan_secrets_covers_everything_the_response_says_about_siblings() {
+        let variables = vec![EnvironmentVariable {
+            key: "BOT_TOKEN".to_string(),
+            value: "hunter2".to_string(),
+            is_secret: true,
+            source_description: None,
+        }];
+        let mut plan = create_test_plan();
+        plan.deployment.env_vars = variables.clone();
+        let mut sibling = plan.deployment.clone();
+        sibling.env_vars = variables;
+        plan.additional_deployments = vec![sibling];
+        plan.leave_out_workloads([temps_import_types::SiblingWorkload::import_again(
+            "worker", "app-2",
+        )]);
+        plan.leave_out_domains([temps_import_types::ExcludedDomain::of_workload(
+            "worker.example.com",
+            "worker",
+        )]);
+        plan.announce_start(true);
+
+        let masked = mask_plan_secrets(&plan);
+        assert!(!serde_json::to_string(&masked).unwrap().contains("hunter2"));
+        assert_eq!(
+            masked.additional_deployments[0].env_vars[0].value,
+            MASKED_SECRET
+        );
+        assert_eq!(masked.not_imported, plan.not_imported);
+        assert_eq!(masked.excluded_domains, plan.excluded_domains);
+        assert_eq!(masked.start_notice, plan.start_notice);
+    }
+
     // Basic test that doesn't require full orchestrator - just tests data structures
     #[tokio::test]
     async fn test_create_test_plan_structure() {
@@ -1281,6 +1562,7 @@ mod tests {
             session_id: "test-session".to_string(),
             user_id: 1,
             dry_run: false,
+            start_application: true,
             project_name: "test-project".to_string(),
             preset: "nodejs".to_string(),
             directory: ".".to_string(),

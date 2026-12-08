@@ -122,20 +122,29 @@ fn healthcheck_specific_problem(error: &ExternalServiceError) -> Option<Problem>
         | E::NoSandboxAccessEngine { .. }
         | E::SandboxAccessUnsupported { .. }
         | E::SandboxNamespaceConflict { .. }
+        | E::ContinuousArchiveUnsupported { .. }
         | E::ServiceClaimDenied { .. }
         | E::InvalidDatabaseProvisioning { .. }
         | E::ProjectNotFound { .. }
         | E::EnvironmentNotFound { .. }
         | E::DatabaseError { .. }
+        | E::MonitorDropNotRecorded { .. }
         | E::ArchiveSourceDesynced { .. }
         | E::ParameterValidationFailed { .. }
         | E::DataSafetyRefusal { .. }
+        | E::ClusterDnsUnavailable { .. }
         | E::StartFailed { .. }
         | E::UpgradeInProgress { .. }
         | E::StopFailed { .. }
         | E::ClusterMemberProvisioning { .. }
         | E::ClusterNotSettled { .. }
         | E::ClusterBusy { .. }
+        | E::SwitchoverRefused { .. }
+        | E::SwitchoverFailed { .. }
+        | E::ClusterMemberRemovalIncomplete { .. }
+        | E::ClusterMemberRemovalUnconfirmed { .. }
+        | E::ClusterClaimTakenOver { .. }
+        | E::ClusterClaimUnconfirmed { .. }
         | E::LockTimeout { .. }
         | E::DeletionFailed { .. }
         | E::ServiceHasLinkedProjects { .. }
@@ -147,6 +156,7 @@ fn healthcheck_specific_problem(error: &ExternalServiceError) -> Option<Problem>
         | E::DuplicateServiceType { .. }
         | E::InternalError { .. }
         | E::NodeBusy { .. }
+        | E::ServiceNodeLost { .. }
         | E::AgentUnanswered { .. }
         | E::DockerUnavailable(_)
         | E::LocalWorkloadsDisabled { .. }

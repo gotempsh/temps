@@ -12,6 +12,7 @@
     "anyhow_in_library": "anyhow usage in library crates (use a thiserror enum)",
     "files_over_3000_lines": "production files over 3000 lines (split by responsibility)",
     "functions_over_300_lines": "functions over 300 lines (extract steps)",
+    "reqwest_client_own_tls": "reqwest clients built with their own TLS configuration (use temps_core::http_client unless the client sets TLS options)",
     "provider_named_outside_module": "temps-ingress code naming an ingress provider outside its module (go through the registry and the provider traits, ADR-117 D1)"
   },
   "crates": {
@@ -46,7 +47,8 @@
       "lazy_error_variants": 4,
       "anyhow_in_library": 1,
       "files_over_3000_lines": 1,
-      "functions_over_300_lines": 1
+      "functions_over_300_lines": 1,
+      "reqwest_client_own_tls": 1
     },
     "temps-analytics-events": {
       "lazy_error_variants": 2,
@@ -89,7 +91,8 @@
       "lazy_error_variants": 6
     },
     "temps-cli": {
-      "functions_over_300_lines": 5
+      "functions_over_300_lines": 5,
+      "reqwest_client_own_tls": 1
     },
     "temps-clickhouse": {
       "lazy_error_variants": 2
@@ -97,11 +100,15 @@
     "temps-cloud": {
       "functions_over_300_lines": 2
     },
+    "temps-cloud-client": {
+      "reqwest_client_own_tls": 2
+    },
     "temps-config": {
       "lazy_error_variants": 5,
       "anyhow_in_library": 2,
       "files_over_3000_lines": 1,
-      "functions_over_300_lines": 1
+      "functions_over_300_lines": 1,
+      "reqwest_client_own_tls": 1
     },
     "temps-config-handlers": {
       "files_over_3000_lines": 1,
@@ -113,14 +120,15 @@
     },
     "temps-deployer": {
       "lazy_error_variants": 20,
-      "functions_over_300_lines": 3
+      "functions_over_300_lines": 3,
+      "reqwest_client_own_tls": 4
     },
     "temps-deployments": {
       "handler_db_access": 2,
-      "lazy_error_variants": 33,
+      "lazy_error_variants": 31,
       "anyhow_in_library": 30,
       "files_over_3000_lines": 2,
-      "functions_over_300_lines": 20
+      "functions_over_300_lines": 18
     },
     "temps-dns": {
       "handler_db_access": 2,
@@ -158,7 +166,8 @@
       "functions_over_300_lines": 2
     },
     "temps-external-plugins": {
-      "unguarded_require_auth": 2
+      "unguarded_require_auth": 2,
+      "reqwest_client_own_tls": 1
     },
     "temps-file-store": {
       "lazy_error_variants": 1
@@ -171,37 +180,48 @@
       "handler_db_access": 5,
       "lazy_error_variants": 30,
       "files_over_3000_lines": 1,
-      "functions_over_300_lines": 3
+      "functions_over_300_lines": 3,
+      "reqwest_client_own_tls": 5
+    },
+    "temps-git-credential": {
+      "reqwest_client_own_tls": 1
     },
     "temps-import": {
-      "lazy_error_variants": 6
+      "lazy_error_variants": 6,
+      "reqwest_client_own_tls": 1
     },
     "temps-import-caprover": {
-      "functions_over_300_lines": 1
+      "functions_over_300_lines": 1,
+      "reqwest_client_own_tls": 1
     },
     "temps-import-coolify": {
-      "functions_over_300_lines": 1
+      "functions_over_300_lines": 1,
+      "reqwest_client_own_tls": 2
     },
     "temps-import-docker": {
       "ignore_with_reason": 4,
       "functions_over_300_lines": 2
     },
     "temps-import-dokploy": {
-      "functions_over_300_lines": 1
+      "functions_over_300_lines": 1,
+      "reqwest_client_own_tls": 1
     },
     "temps-import-kamal": {
       "functions_over_300_lines": 1
     },
     "temps-import-kubernetes": {
-      "functions_over_300_lines": 1
+      "functions_over_300_lines": 1,
+      "reqwest_client_own_tls": 1
     },
     "temps-import-portainer": {
-      "functions_over_300_lines": 1
+      "functions_over_300_lines": 1,
+      "reqwest_client_own_tls": 1
     },
     "temps-import-types": {
       "lazy_error_variants": 17
     },
     "temps-infra": {
+      "unguarded_require_auth": 2,
       "anyhow_in_library": 3
     },
     "temps-ingress": {
@@ -209,7 +229,8 @@
       "lazy_error_variants": 9,
       "unguarded_require_auth": 1,
       "files_over_3000_lines": 2,
-      "functions_over_300_lines": 5
+      "functions_over_300_lines": 5,
+      "reqwest_client_own_tls": 3
     },
     "temps-kv": {
       "lazy_error_variants": 6
@@ -230,17 +251,20 @@
       "functions_over_300_lines": 6
     },
     "temps-monitoring": {
-      "anyhow_in_library": 2
+      "anyhow_in_library": 2,
+      "reqwest_client_own_tls": 1
     },
     "temps-network": {
       "lazy_error_variants": 1
     },
     "temps-node-agent": {
       "lazy_error_variants": 25,
-      "functions_over_300_lines": 4
+      "functions_over_300_lines": 4,
+      "reqwest_client_own_tls": 5
     },
     "temps-node-dns": {
-      "lazy_error_variants": 1
+      "lazy_error_variants": 1,
+      "reqwest_client_own_tls": 1
     },
     "temps-nodes": {
       "handler_db_access": 2,
@@ -250,7 +274,8 @@
       "functions_over_300_lines": 1
     },
     "temps-notifications": {
-      "files_over_3000_lines": 1
+      "files_over_3000_lines": 1,
+      "reqwest_client_own_tls": 3
     },
     "temps-observability": {
       "lazy_error_variants": 1
@@ -283,7 +308,8 @@
       "handler_db_access": 9,
       "lazy_error_variants": 2,
       "files_over_3000_lines": 1,
-      "functions_over_300_lines": 4
+      "functions_over_300_lines": 3,
+      "reqwest_client_own_tls": 3
     },
     "temps-providers-core": {
       "lazy_error_variants": 12
@@ -337,11 +363,13 @@
       "anyhow_in_library": 1
     },
     "temps-shield": {
-      "lazy_error_variants": 2
+      "lazy_error_variants": 2,
+      "reqwest_client_own_tls": 2
     },
     "temps-status-page": {
       "lazy_error_variants": 3,
-      "functions_over_300_lines": 1
+      "functions_over_300_lines": 1,
+      "reqwest_client_own_tls": 2
     },
     "temps-test-utils": {
       "anyhow_in_library": 56
@@ -350,15 +378,22 @@
       "lazy_error_variants": 1,
       "functions_over_300_lines": 1
     },
+    "temps-uptime-probe": {
+      "reqwest_client_own_tls": 1
+    },
     "temps-vulnerability-scanner": {
       "handler_db_access": 3,
       "lazy_error_variants": 7
     },
     "temps-webhooks": {
-      "lazy_error_variants": 1
+      "lazy_error_variants": 1,
+      "reqwest_client_own_tls": 1
     },
     "temps-wireguard": {
       "lazy_error_variants": 6
+    },
+    "temps-workflows-sdk": {
+      "reqwest_client_own_tls": 1
     },
     "temps-workload-plane": {
       "functions_over_300_lines": 2

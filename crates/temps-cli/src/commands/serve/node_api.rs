@@ -69,7 +69,11 @@ pub(crate) fn spawn(
     encryption_service: Arc<EncryptionService>,
     api: Router,
 ) {
-    let app = api.layer(axum::middleware::from_fn(only_node_routes));
+    // Wraps the shared router instead of layering it, which would copy every
+    // route of the console API for a listener most installs never bind.
+    let app = Router::new()
+        .fallback_service(api)
+        .layer(axum::middleware::from_fn(only_node_routes));
     tokio::spawn(async move {
         let mut connections = ConnectionLimits::default();
         loop {
@@ -424,6 +428,7 @@ fn is_node_route(path: &str) -> bool {
                 | "dns/ack"
                 | "state"
                 | "state/ack"
+                | "postgres/primary-endpoints"
         ) || route
             .strip_prefix("instances/")
             .and_then(|rest| rest.strip_suffix("/env"))
@@ -817,6 +822,11 @@ mod tests {
             "/api/internal/nodes/7/routes/snapshot",
             "/api/internal/nodes/7/routes/ack",
             "/api/internal/nodes/7/acme-challenge",
+            "/api/internal/nodes/7/ingress/connectors",
+            "/api/internal/nodes/7/ingress/status",
+            "/api/internal/nodes/7/ingress/prewarm/5",
+            "/api/internal/nodes/7/public-ingress/key",
+            "/api/internal/nodes/7/public-ingress/report",
             "/api/internal/nodes/7/network-policy",
             "/api/internal/nodes/7/egress-records",
             "/api/internal/nodes/7/dns/changes",
@@ -827,8 +837,12 @@ mod tests {
             "/api/internal/nodes/7/state/ack",
             "/api/internal/nodes/7/instances/12/env",
             "/api/internal/nodes/7/instances/3000000000/env",
+            // The agent's PostgreSQL HA primary endpoint sync.
+            "/api/internal/nodes/7/postgres/primary-endpoints",
         ] {
             assert!(is_node_route(allowed), "{allowed}");
+            // The proxy lets these through on an unused application hostname.
+            assert!(temps_proxy::is_worker_api_path(allowed), "{allowed}");
         }
         for denied in [
             // ADR-102: removed; a worker only receives scoped credentials.

@@ -17,6 +17,14 @@ import {
   FormMessage,
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { Textarea } from '@/components/ui/textarea'
+import { formatParameterValue } from '@/components/storage/edit-service-payload'
+import {
+  envPlaceholder,
+  isObjectSchemaProperty,
+  parseEnvText,
+} from '@/components/storage/env-overrides'
 import {
   Select,
   SelectContent,
@@ -36,8 +44,8 @@ import * as z from 'zod'
 interface JsonSchemaProperty {
   type: string | string[]
   description?: string
-  default?: string | null
-  examples?: string[]
+  default?: unknown
+  examples?: unknown[]
   enum?: string[]
 }
 
@@ -59,9 +67,7 @@ interface FieldHint {
 
 interface JsonSchemaFormProps {
   schema: JsonSchema
-  onSubmit: (
-    values: Record<string, string | null | number>
-  ) => Promise<void> | void
+  onSubmit: (values: Record<string, SubmittedValue>) => Promise<void> | void
   onCancel?: () => void
   submitText?: string
   cancelText?: string
@@ -107,6 +113,26 @@ interface JsonSchemaFormProps {
   advancedContent?: ReactNode
   /** The advanced section's title. */
   advancedLabel?: string
+  /**
+   * Fields shown read-only with the reason they cannot be set (e.g. `env`
+   * on a PostgreSQL cluster), and left out of the submitted values.
+   */
+  unavailableFields?: Record<string, string>
+}
+
+/**
+ * A submitted value. An object-typed property (the `env` map, edited as
+ * `KEY=VALUE` lines) is submitted as an object of strings.
+ */
+export type SubmittedValue = string | null | number | Record<string, string>
+
+/** A placeholder from the schema: its first example, else its default. */
+function placeholderFor(property: JsonSchemaProperty): string | undefined {
+  return (
+    formatParameterValue(property.examples?.[0]) ||
+    formatParameterValue(property.default) ||
+    undefined
+  )
 }
 
 /** Acronyms that should stay uppercase when humanizing snake_case field names. */
@@ -254,6 +280,7 @@ export function JsonSchemaForm({
   allFieldsAdvanced = false,
   advancedContent,
   advancedLabel = 'Advanced configuration',
+  unavailableFields = {},
 }: JsonSchemaFormProps) {
   const ownedFields = useMemo(
     () => presetOwnedFields ?? Object.keys(fieldOverrides ?? {}),
@@ -276,10 +303,21 @@ export function JsonSchemaForm({
     [schema.properties, effectiveHiddenFields]
   )
 
+  // A stable key: callers may pass a new object on every render.
+  const unavailableKey = Object.keys(unavailableFields).sort().join('\n')
   const formSchema = useMemo(() => {
     const zodFields: Record<string, z.ZodTypeAny> = {}
+    const unavailable = new Set(
+      unavailableKey ? unavailableKey.split('\n') : []
+    )
 
     Object.entries(schema.properties).forEach(([key, prop]) => {
+      // Never submitted, so never validated: text typed before the field
+      // became unavailable (e.g. switching to a cluster) must not block.
+      if (unavailable.has(key)) {
+        zodFields[key] = z.string().optional()
+        return
+      }
       const isRequired = schema.required?.includes(key)
       const types = Array.isArray(prop.type) ? prop.type : [prop.type]
       const isNullable = types.includes('null')
@@ -287,7 +325,22 @@ export function JsonSchemaForm({
 
       let fieldSchema: z.ZodTypeAny
 
-      if (isString && isNullable) {
+      if (isObjectSchemaProperty(prop)) {
+        // Edited as KEY=VALUE lines; the server names any variable it refuses.
+        zodFields[key] = z
+          .string()
+          .optional()
+          .superRefine((text, ctx) => {
+            const parsed = parseEnvText(text ?? '')
+            if (!parsed.ok) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                message: parsed.error,
+              })
+            }
+          })
+        return
+      } else if (isString && isNullable) {
         fieldSchema = z.string().optional()
       } else if (isString) {
         fieldSchema = z.string()
@@ -306,7 +359,7 @@ export function JsonSchemaForm({
     })
 
     return z.object(zodFields)
-  }, [schema])
+  }, [schema, unavailableKey])
 
   type FormValues = z.infer<typeof formSchema>
 
@@ -316,8 +369,10 @@ export function JsonSchemaForm({
     Object.entries(schema.properties).forEach(([key, prop]) => {
       if (initialValues[key] !== undefined) {
         defaults[key] = initialValues[key] || ''
+      } else if (isObjectSchemaProperty(prop)) {
+        defaults[key] = ''
       } else if (prop.default !== undefined && prop.default !== null) {
-        defaults[key] = String(prop.default)
+        defaults[key] = formatParameterValue(prop.default)
       } else {
         defaults[key] = ''
       }
@@ -344,19 +399,27 @@ export function JsonSchemaForm({
   }
 
   const handleSubmit = async (values: FormValues) => {
-    const cleanedValues: Record<string, string | null | number> = {}
+    const cleanedValues: Record<string, SubmittedValue> = {}
 
     Object.entries(values).forEach(([key, value]) => {
       if (hiddenFields.includes(key)) return
       // Skip override-controlled fields — they'll be merged in below.
       if (ownedFields.includes(key)) return
+      // A field that cannot be set is never sent.
+      if (unavailableFields[key] !== undefined) return
 
       const prop = schema.properties[key]
       const types = Array.isArray(prop.type) ? prop.type : [prop.type]
       const isNullable = types.includes('null')
       const isInteger = types.includes('integer')
 
-      if (value === '' && isNullable) {
+      if (isObjectSchemaProperty(prop)) {
+        // Nothing typed: leave it out, so the server applies its default.
+        const parsed = parseEnvText((value as string | undefined) ?? '')
+        if (parsed.ok && Object.keys(parsed.overrides).length > 0) {
+          cleanedValues[key] = { ...parsed.overrides }
+        }
+      } else if (value === '' && isNullable) {
         cleanedValues[key] = null
       } else if (isInteger && value !== '') {
         const numValue = Number(value)
@@ -492,10 +555,7 @@ export function JsonSchemaForm({
                   placeholder={
                     isGeneratable
                       ? 'Leave empty to auto-generate'
-                      : property.examples?.[0] ||
-                        (property.default
-                          ? String(property.default)
-                          : undefined)
+                      : placeholderFor(property)
                   }
                 />
                 <button
@@ -528,6 +588,58 @@ export function JsonSchemaForm({
     )
   }
 
+  // An object-typed property (the container `env` map) as KEY=VALUE lines,
+  // or read-only with the reason when it cannot be set on this service.
+  const renderMapField = (fieldName: string, property: JsonSchemaProperty) => {
+    const unavailable = unavailableFields[fieldName]
+    if (unavailable !== undefined) {
+      return (
+        <div key={fieldName} className="space-y-2">
+          <Label htmlFor={`${fieldName}-unavailable`}>
+            {humanizeLabel(fieldName)}
+          </Label>
+          <Textarea
+            id={`${fieldName}-unavailable`}
+            value=""
+            readOnly
+            disabled
+            rows={2}
+            className="font-mono text-xs"
+            placeholder={envPlaceholder(property)}
+          />
+          <p className="text-sm text-muted-foreground">{unavailable}</p>
+        </div>
+      )
+    }
+    return (
+      <FormField
+        key={fieldName}
+        control={form.control}
+        name={fieldName as keyof FormValues}
+        render={({ field }) => (
+          <FormItem>
+            <FormLabel>{humanizeLabel(fieldName)}</FormLabel>
+            <FormControl>
+              <Textarea
+                {...field}
+                value={(field.value as string) || ''}
+                rows={3}
+                spellCheck={false}
+                className="font-mono text-xs"
+                placeholder={envPlaceholder(property)}
+              />
+            </FormControl>
+            <FormDescription>
+              One KEY=VALUE per line.
+              {property.description ? ` ${property.description}` : ''}
+            </FormDescription>
+            <FormMessage />
+          </FormItem>
+        )}
+      />
+    )
+  }
+
   const renderField = (fieldName: string, property: JsonSchemaProperty) => {
     const isRequired = schema.required?.includes(fieldName) ?? false
     const hasChoices = property.enum && property.enum.length > 0
@@ -536,6 +648,10 @@ export function JsonSchemaForm({
 
     if (isSecretField(fieldName)) {
       return renderPasswordField(fieldName, property, isRequired)
+    }
+
+    if (isObjectSchemaProperty(property)) {
+      return renderMapField(fieldName, property)
     }
 
     return (
@@ -554,14 +670,16 @@ export function JsonSchemaForm({
                 <Select
                   onValueChange={field.onChange}
                   value={
-                    (field.value as string) || property.default || undefined
+                    (field.value as string) ||
+                    formatParameterValue(property.default) ||
+                    undefined
                   }
                 >
                   <SelectTrigger>
                     <SelectValue
                       placeholder={
-                        property.default
-                          ? `Default: ${property.default}`
+                        formatParameterValue(property.default)
+                          ? `Default: ${formatParameterValue(property.default)}`
                           : `Select ${humanizeLabel(fieldName).toLowerCase()}`
                       }
                     />
@@ -581,10 +699,7 @@ export function JsonSchemaForm({
                   value={(field.value as string) || ''}
                   type="text"
                   autoComplete="off"
-                  placeholder={
-                    property.examples?.[0] ||
-                    (property.default ? String(property.default) : undefined)
-                  }
+                  placeholder={placeholderFor(property)}
                 />
               ) : (
                 <Input
@@ -592,10 +707,7 @@ export function JsonSchemaForm({
                   value={(field.value as string) || ''}
                   type={isInteger ? 'number' : 'text'}
                   autoComplete="off"
-                  placeholder={
-                    property.examples?.[0] ||
-                    (property.default ? String(property.default) : undefined)
-                  }
+                  placeholder={placeholderFor(property)}
                 />
               )}
             </FormControl>

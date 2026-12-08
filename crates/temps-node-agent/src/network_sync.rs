@@ -624,11 +624,19 @@ async fn run(
     // Started after first successful bootstrap. Held here (not dropped)
     // so the resolver tasks stay alive for the lifetime of the agent.
     let mut _resolver_handle: Option<DnsResolverHandle> = None;
+    // The node's standby resolver, which answers containers' DNS while this
+    // agent is down. Armed once the resolver above answers; dropped with
+    // this loop, which is what hands DNS to it.
+    let dns_standby = crate::dns_standby::start_link(&config.dns_data_dir, dns_policy.clone());
 
     // The inputs of the last container route sweep, which a stranded
     // container scan repeats for the containers it started.
     let (route_sweep_tx, route_sweep_rx) =
         tokio::sync::watch::channel(None::<crate::stranded_start::RouteSweep>);
+    // Installs a container's overlay routes as soon as it starts, and runs
+    // the full route pass each tick publishes. Started before the first
+    // apply, and again on a later tick if Docker could not be reached.
+    let mut route_events: Option<temps_network::overlay_route_events::RouteEvents> = None;
     let slots = SharedSlots {
         route_sweep: &route_sweep_tx,
         overlay_bridge_address: &overlay_bridge_address,
@@ -636,6 +644,7 @@ async fn run(
         dns_health: &dns_health,
         dns_policy: &dns_policy,
         agent_dns: &agent_dns,
+        dns_standby: &dns_standby,
     };
 
     let mesh_url = format!(
@@ -682,16 +691,53 @@ async fn run(
     let mut applied_peer_subnets: Vec<Ipv4Net> = Vec::new();
 
     loop {
-        let (polled, offline) = match poll_once(&client, &url, &config.token).await {
+        let polled = poll_once(&client, &url, &config.token).await;
+        // A mesh interface that vanished under a running agent (a Mac
+        // worker's Docker VM restarted) is only checked for while the
+        // control plane is unreachable: reachable, the tick rebuilds it.
+        let mesh_lost = match &polled {
+            Err(e) if applied_once && e.control_plane_unreachable() => {
+                mesh_interface_lost(&mesh).await
+            }
+            _ => false,
+        };
+        let (polled, offline) = match polled {
             Ok(payload) => (Ok(payload), false),
-            Err(e) if !applied_once && !restore_attempted && e.control_plane_unreachable() => {
+            Err(e)
+                if restore_from_snapshot(
+                    e.control_plane_unreachable(),
+                    applied_once,
+                    restore_attempted,
+                    mesh_lost,
+                ) =>
+            {
                 restore_attempted = true;
+                if mesh_lost {
+                    // Rebuild it from the snapshot rather than trust the
+                    // settings applied to the interface that is gone, and
+                    // keep restoring until a tick reports it up: a failed
+                    // rebuild leaves `configured` empty, which the check
+                    // alone would read as a node without a mesh.
+                    mesh.configured = None;
+                    mesh.lost = true;
+                }
                 let path = snapshot_path.clone();
                 match tokio::task::spawn_blocking(move || load_snapshot(&path))
                     .await
                     .ok()
                     .flatten()
                 {
+                    Some(payload) if mesh_lost => {
+                        warn!(
+                            error = %e,
+                            interface = temps_network::mesh::MESH_INTERFACE,
+                            snapshot = %snapshot_path.display(),
+                            "the WireGuard mesh interface disappeared and the control plane is \
+                             unreachable; rebuilding the interface from the last applied network \
+                             snapshot"
+                        );
+                        (Ok(payload), true)
+                    }
                     Some(payload) => {
                         warn!(
                             error = %e,
@@ -780,6 +826,9 @@ async fn run(
                     .map(|alloc| alloc.compute_cidr.clone());
                 if !on_mesh {
                     publish_mesh_address(&mesh_address, None);
+                    // Take back what was opened for the mesh in the host
+                    // firewall; a no-op once done.
+                    temps_network::mesh_host_access::ensure(None).await;
                 }
                 if let Some(wire) = &payload.wireguard {
                     let compute_pool = payload
@@ -799,6 +848,7 @@ async fn run(
                     .await
                     {
                         Ok(MeshTick::Ready { rebuilt, report }) => {
+                            mesh.lost = false;
                             publish_mesh_address(
                                 &mesh_address,
                                 mesh.configured.as_ref().map(|interface| interface.address),
@@ -812,7 +862,8 @@ async fn run(
                             if let Some(address) =
                                 mesh.configured.as_ref().map(|interface| interface.address)
                             {
-                                let routes = route_sweep_rx.clone();
+                                // No overlay, no route sweep to wait for.
+                                let routes = OVERLAY_SUPPORTED.then(|| route_sweep_rx.clone());
                                 stranded
                                     .on_mesh_ready(address, rebuilt, move |address| {
                                         tokio::spawn(
@@ -942,13 +993,14 @@ async fn run(
                     .map(|alloc| alloc.node_id.clone())
                     .unwrap_or_default();
                 if let Some((built, _)) = &manager {
-                    let built_names = built.config().overlay_names();
-                    if built_names != names {
-                        renamed_from = Some(PreviousOverlay {
-                            node_id: node_id.clone(),
-                            names: built_names,
-                            peer_subnets: applied_peer_subnets.clone(),
-                        });
+                    if let Some(previous) = retire_renamed_overlay(
+                        built.config().overlay_names(),
+                        &names,
+                        &node_id,
+                        &applied_peer_subnets,
+                        &route_sweep_tx,
+                    ) {
+                        renamed_from = Some(previous);
                         manager = None;
                         bootstrapped = None;
                     }
@@ -1018,6 +1070,9 @@ async fn run(
                         }
                     },
                 };
+                if route_events.is_none() && OVERLAY_SUPPORTED {
+                    route_events = start_route_events(&route_sweep_rx);
+                }
                 let snapshot = (!offline).then(|| payload.clone());
                 let payload_peer_subnets = peer_subnets.clone();
                 if let Err(e) = apply(
@@ -1152,6 +1207,34 @@ impl PreviousOverlay {
     }
 }
 
+/// The overlay this node built runs under other names than the snapshot's
+/// (ADR 059): what the sync loop must release before building the renamed
+/// one, or `None` when the names match.
+///
+/// The published route target is withdrawn first. It installs routes
+/// through the overlay being retired, so the route reconciler drops any
+/// work it is doing with it, and a container that starts on the old network
+/// meanwhile gets no routes through it. `apply` publishes the replacement
+/// once the renamed overlay is up; until then, and if building it fails,
+/// there is none.
+fn retire_renamed_overlay(
+    built: OverlayNames,
+    names: &OverlayNames,
+    node_id: &str,
+    applied_peer_subnets: &[Ipv4Net],
+    route_sweep: &tokio::sync::watch::Sender<Option<crate::stranded_start::RouteSweep>>,
+) -> Option<PreviousOverlay> {
+    if &built == names {
+        return None;
+    }
+    route_sweep.send_replace(None);
+    Some(PreviousOverlay {
+        node_id: node_id.to_string(),
+        names: built,
+        peer_subnets: applied_peer_subnets.to_vec(),
+    })
+}
+
 /// Make room for a renamed overlay (ADR 059): release the previous overlay's
 /// VXLAN device, which holds the cluster's VNI and port, and its peer routes.
 /// Its bridge and Docker network are never removed: containers on them keep
@@ -1280,6 +1363,11 @@ async fn poll_once(
         .map_err(|e| SyncError::Http(e.to_string()))?;
 
     let status = resp.status();
+    if crate::control_plane_answer::is_foreign_not_found(status, resp.headers()) {
+        return Err(SyncError::NotTheControlPlane {
+            url: url.to_string(),
+        });
+    }
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
         return Err(SyncError::HttpStatus { status, body });
@@ -1307,6 +1395,48 @@ const MESH_REGISTERED_REPOLL: Duration = Duration::from_secs(1);
 /// through the mesh sidecar.
 const OVERLAY_SUPPORTED: bool = !cfg!(target_os = "macos");
 
+/// Whether a poll that failed falls back to the saved network snapshot: the
+/// control plane is unreachable, and either nothing was applied since start
+/// (tried once), or the mesh interface this agent configured is gone. A Mac
+/// worker reaches its control plane through that interface, so once its
+/// Docker VM restarts under a running agent no poll succeeds until the
+/// interface is rebuilt, and only the snapshot can rebuild it.
+fn restore_from_snapshot(
+    control_plane_unreachable: bool,
+    applied_once: bool,
+    restore_attempted: bool,
+    mesh_lost: bool,
+) -> bool {
+    control_plane_unreachable && ((!applied_once && !restore_attempted) || mesh_lost)
+}
+
+/// Whether the mesh interface this agent configured no longer exists, or
+/// was found gone and not rebuilt since. A failed check counts as present:
+/// only a confirmed absence rebuilds it.
+async fn mesh_interface_lost(mesh: &MeshState) -> bool {
+    if mesh.lost {
+        return true;
+    }
+    if mesh.configured.is_none() {
+        return false;
+    }
+    match tokio::task::spawn_blocking(temps_wireguard::mesh::interface_state).await {
+        Ok(Ok(state)) => state.is_none(),
+        Ok(Err(error)) => {
+            debug!(
+                error = %error,
+                interface = temps_network::mesh::MESH_INTERFACE,
+                "could not check whether the WireGuard mesh interface still exists"
+            );
+            false
+        }
+        Err(error) => {
+            debug!(error = %error, "the WireGuard mesh interface check panicked");
+            false
+        }
+    }
+}
+
 /// Local mesh state kept across ticks.
 #[derive(Default)]
 struct MeshState {
@@ -1324,6 +1454,10 @@ struct MeshState {
     /// could not be reconciled), whose retry finds the interface already
     /// in place and would otherwise report no rebuild.
     rebuild_pending: bool,
+    /// The interface disappeared and no tick has reported it up since:
+    /// set until a rebuild succeeds, so a failed one is retried from the
+    /// snapshot while the control plane stays unreachable.
+    lost: bool,
 }
 
 impl MeshState {
@@ -1491,9 +1625,21 @@ async fn reconcile_mesh(
     // The lockdown comes before the interface: the tunnel must never exist
     // as an open way into this host. Checked every tick so a flushed
     // ruleset is repaired.
-    temps_network::mesh::ensure_lockdown(&mesh_lockdown(config, cidr, wire.hub, vxlan_port))
+    let lockdown = mesh_lockdown(config, cidr, wire.hub, vxlan_port);
+    temps_network::mesh::ensure_lockdown(&lockdown)
         .await
         .map_err(|e| SyncError::Mesh(format!("mesh firewall: {e}")))?;
+    // What the lockdown admits must get through the host firewall too (ufw,
+    // firewalld): VXLAN, and the agent API from the control plane. Best
+    // effort and throttled; a failure is logged with the rules to add.
+    match temps_network::mesh_host_access::MeshHostAccess::new(address, &lockdown) {
+        Ok(access) => temps_network::mesh_host_access::ensure(Some(&access)).await,
+        Err(error) => warn!(
+            error = %error,
+            %address,
+            "cannot describe the WireGuard mesh paths for the host firewall"
+        ),
+    }
 
     let mtu = match state.mtu {
         Some(mtu) => mtu,
@@ -1553,6 +1699,15 @@ async fn reconcile_mesh(
             // verifies relaying on the new one.
             state.configured = None;
             temps_network::mesh::forget_relay();
+            // Confirmed gone, it is lost: with nothing configured, the next
+            // unreachable poll would otherwise not know to rebuild it from
+            // the snapshot (a Mac worker reaches its control plane through
+            // it). Other peer errors leave it as it was.
+            if let Ok(Ok(None)) =
+                tokio::task::spawn_blocking(temps_wireguard::mesh::interface_state).await
+            {
+                state.lost = true;
+            }
             return Err(SyncError::Mesh(e.to_string()));
         }
     };
@@ -1984,6 +2139,28 @@ pub enum MeshBootstrapError {
     Task(#[from] tokio::task::JoinError),
 }
 
+/// For `temps doctor mesh`'s VXLAN probe: per overlay peer's underlay (its
+/// mesh address, on the mesh), the first address of its overlay subnet,
+/// where its bridge sits. Empty unless this node runs a VXLAN overlay of its
+/// own to route the probe through.
+fn overlay_gateways(
+    snapshot: &WirePeerListResponse,
+    transport: &temps_network::Transport,
+) -> std::collections::HashMap<std::net::Ipv4Addr, std::net::Ipv4Addr> {
+    if !matches!(transport, temps_network::Transport::Vxlan { .. }) || snapshot.alloc.is_none() {
+        return std::collections::HashMap::new();
+    }
+    snapshot
+        .peers
+        .iter()
+        .filter_map(|peer| {
+            let underlay = std::net::Ipv4Addr::from_str(&peer.underlay_address).ok()?;
+            let gateway = Ipv4Net::from_str(&peer.compute_cidr).ok()?.hosts().next()?;
+            Some((underlay, gateway))
+        })
+        .collect()
+}
+
 /// This node's end of the mesh as its last network snapshot describes it,
 /// for `temps doctor mesh`. `Ok(None)` when the cluster's mesh is off.
 pub fn mesh_doctor_expectations(
@@ -2000,7 +2177,9 @@ pub fn mesh_doctor_expectations(
             path.display()
         )
     })?;
-    let vxlan_port = vxlan_port_of(&snapshot.transport().map_err(|e| e.to_string())?);
+    let transport = snapshot.transport().map_err(|e| e.to_string())?;
+    let vxlan_port = vxlan_port_of(&transport);
+    let gateways = overlay_gateways(&snapshot, &transport);
     let Some(wire) = snapshot.wireguard else {
         return Ok(None);
     };
@@ -2018,6 +2197,10 @@ pub fn mesh_doctor_expectations(
                     public_key: parsed.public_key,
                     endpoint: parsed.endpoint,
                     address: parsed.address,
+                    relayed: parsed.relayed,
+                    // The snapshot does not say which peers are offline;
+                    // the control plane's doctor does.
+                    offline: false,
                 })
                 .map_err(|e| e.to_string())
         })
@@ -2033,8 +2216,80 @@ pub fn mesh_doctor_expectations(
             .endpoint
             .as_deref()
             .and_then(|endpoint| temps_network::mesh::parse_endpoint(endpoint).ok()),
+        probe_targets: worker_probe_targets(&gateways, &peers),
         peers,
         lockdown: mesh_lockdown(config, cidr, wire.hub, vxlan_port),
+    }))
+}
+
+/// Each overlay peer's VXLAN path, named after its mesh peer (or by address
+/// when it is reached through the hub, whose entry carries no names). Only
+/// the control plane calls agent APIs, so a worker probes none.
+fn worker_probe_targets(
+    gateways: &std::collections::HashMap<std::net::Ipv4Addr, std::net::Ipv4Addr>,
+    peers: &[temps_network::mesh_doctor::ExpectedPeer],
+) -> Vec<temps_network::mesh_doctor::ProbeTarget> {
+    let mut targets: Vec<_> = gateways
+        .iter()
+        .map(
+            |(address, gateway)| temps_network::mesh_doctor::ProbeTarget {
+                name: peers
+                    .iter()
+                    .find(|peer| peer.address == *address)
+                    .map_or_else(|| format!("node at {address}"), |peer| peer.name.clone()),
+                address: *address,
+                overlay_gateway: Some(*gateway),
+                agent_api: None,
+                offline: false,
+            },
+        )
+        .collect();
+    targets.sort_by_key(|target| target.address);
+    targets
+}
+
+/// Where containers on this node call `<environment>.<project>.temps.local`,
+/// as the last network snapshot describes it, for `temps doctor mesh`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InternalProxyTarget {
+    /// The overlay's Docker network: a container on it calls the proxy.
+    pub docker_network: String,
+    /// What those calls are addressed to: the bridge address, port 80.
+    pub address: std::net::SocketAddr,
+}
+
+/// `Ok(None)` when there is nothing to call: the snapshot has no overlay
+/// allocation yet (cluster networking off, or the agent has not synced), or
+/// cluster DNS is off. Without cluster DNS no internal name resolves and the
+/// agent does not open the proxy's port in the host firewall, so a probe would
+/// fail on a default-drop host and advise opening a port for a feature that is
+/// off.
+pub fn internal_proxy_target(config: &AgentConfig) -> Result<Option<InternalProxyTarget>, String> {
+    let path = snapshot_path(config);
+    let snapshot =
+        load_snapshot(&path).ok_or_else(|| format!("no network snapshot at {}", path.display()))?;
+    internal_proxy_target_of(&snapshot)
+}
+
+fn internal_proxy_target_of(
+    snapshot: &WirePeerListResponse,
+) -> Result<Option<InternalProxyTarget>, String> {
+    if !snapshot.cluster_dns_enabled {
+        return Ok(None);
+    }
+    let Some(alloc) = snapshot.alloc.as_ref() else {
+        return Ok(None);
+    };
+    let bridge = IpAddr::from_str(&alloc.bridge_address).map_err(|error| {
+        format!(
+            "alloc.bridge_address {:?} in the network snapshot: {error}",
+            alloc.bridge_address
+        )
+    })?;
+    let names = alloc.overlay_names().map_err(|error| error.to_string())?;
+    Ok(Some(InternalProxyTarget {
+        docker_network: names.docker_network,
+        address: std::net::SocketAddr::new(bridge, crate::internal_redirect::CONTAINER_HTTP_PORT),
     }))
 }
 
@@ -2123,6 +2378,7 @@ struct SharedSlots<'a> {
     dns_health: &'a SharedDnsHealth,
     dns_policy: &'a DnsPolicySlot,
     agent_dns: &'a crate::dns_report::SharedAgentDns,
+    dns_standby: &'a temps_node_dns::standby::StandbyLink,
 }
 
 async fn apply(
@@ -2277,14 +2533,16 @@ async fn apply(
         }
     }
 
-    // Re-inject per-peer routes inside every overlay-attached
-    // container's netns. The routes don't survive a container netns
-    // recreate (Docker auto-restart on crash, worker reboot, image
-    // update), so a sync-loop sweep is the simplest way to heal
-    // automatically. `ip route replace` is idempotent — re-running
-    // when nothing changed is a no-op.
-    // Published first, so a stranded-container scan that starts containers
-    // after this sweep listed the running ones installs their routes too.
+    // Re-inject per-peer routes inside every overlay-attached container's
+    // netns. The routes don't survive a container netns recreate (Docker
+    // auto-restart on crash, a stopped service started, worker reboot,
+    // image update). Publishing the inputs runs that full pass in the
+    // overlay route reconciler (`temps_network::overlay_route_events`),
+    // which also installs them the moment a container starts; this tick is
+    // its fallback. `ip route replace` is idempotent, so repeating it when
+    // nothing changed is a no-op.
+    // Also read by a stranded-container scan, which installs the routes of
+    // the containers it starts itself.
     slots
         .route_sweep
         .send_replace(Some(crate::stranded_start::RouteSweep {
@@ -2292,28 +2550,33 @@ async fn apply(
             bridge_gateway: bridge_v4.clone(),
             peers: peers.clone(),
         }));
-    let swept = match Docker::connect_with_local_defaults() {
-        Ok(docker) => {
-            temps_network::overlay_routes::sweep_container_routes(
-                &docker,
-                &overlay_name::current().docker_network,
-                &bridge_v4,
-                &peers,
-                // A full pass every sync, as before.
-                &mut std::collections::HashSet::new(),
-            )
-            .await
-        }
-        Err(e) => Err(format!("connect_with_local_defaults: {e}")),
-    };
-    if let Err(e) = swept {
-        debug!(
-            error = %e,
-            "Container route sweep skipped (will retry next tick)"
-        );
-    }
 
     Ok(())
+}
+
+/// Start the overlay route reconciler on this host's Docker daemon. `None`
+/// (retried on the next tick) when no Docker client can be built; until
+/// then no route pass runs, as before when the tick's own sweep could not
+/// connect.
+fn start_route_events(
+    targets: &tokio::sync::watch::Receiver<Option<crate::stranded_start::RouteSweep>>,
+) -> Option<temps_network::overlay_route_events::RouteEvents> {
+    match Docker::connect_with_local_defaults() {
+        Ok(docker) => {
+            debug!("overlay route reconciler started on Docker container events");
+            Some(temps_network::overlay_route_events::spawn(
+                docker,
+                targets.clone(),
+            ))
+        }
+        Err(error) => {
+            warn!(
+                %error,
+                "cannot reach Docker to install overlay routes; retrying on the next tick"
+            );
+            None
+        }
+    }
 }
 
 fn validate_cluster_topology(
@@ -2458,9 +2721,12 @@ async fn reconcile_resolver(
         dns_health,
         dns_policy,
         agent_dns,
+        dns_standby,
         ..
     } = *slots;
     if !cluster_dns_enabled {
+        // No resolver, so no standby either.
+        dns_standby.retire();
         if let Some(handle) = resolver.take() {
             info!(
                 "cluster DNS resolver disabled (AppSettings.cluster_dns.enabled=false from \
@@ -2485,6 +2751,12 @@ async fn reconcile_resolver(
             // timeout per lookup.
             let answering = resolver_answers(bridge_address).await;
             publish_resolver_address(overlay_bridge_address, answering.then_some(bridge_address));
+            // The standby answers whenever this resolver does not.
+            if answering {
+                dns_standby.arm(handle.standby_config(), handle.liveness());
+            } else {
+                dns_standby.detach();
+            }
             let probe_error = (!answering).then(|| {
                 format!(
                     "resolver on {bridge_address}:53 is running but did not answer its readiness probe"
@@ -2543,7 +2815,13 @@ async fn reconcile_resolver(
             // resolver actually answers, never merely because it started.
             if resolver_answers(bridge_address).await {
                 publish_resolver_address(overlay_bridge_address, Some(bridge_address));
+                // Only now does a standby that answered while the agent was
+                // down stand back; a first start launches one.
+                if let Some(handle) = resolver.as_ref() {
+                    dns_standby.arm(handle.standby_config(), handle.liveness());
+                }
             } else {
+                dns_standby.detach();
                 publish_resolver_address(overlay_bridge_address, None);
                 start_error = Some(format!(
                     "resolver on {bridge_address}:53 started but did not answer its readiness probe"
@@ -2568,6 +2846,8 @@ async fn reconcile_resolver(
             if let Ok(mut slot) = overlay_bridge_address.write() {
                 *slot = None;
             }
+            // The standby, if one was ever armed, answers meanwhile.
+            dns_standby.detach();
             start_error = Some(e.to_string());
         }
     }
@@ -2585,9 +2865,12 @@ async fn reconcile_resolver(
     publish_dns_health(dns_health, running, status.as_ref(), start_error);
 }
 
-/// Whether the resolver on `bridge_address` answers its readiness marker.
+/// Whether this agent's own resolver on `bridge_address` answers its
+/// readiness marker. Not the node's standby, which may share the address:
+/// handing DNS back to the agent on the standby's answer would leave the
+/// address silent if the agent's resolver does not answer.
 async fn resolver_answers(bridge_address: IpAddr) -> bool {
-    temps_node_dns::probe::probe_resolver(std::net::SocketAddr::new(bridge_address, 53)).await
+    temps_node_dns::probe::probe_agent_resolver(std::net::SocketAddr::new(bridge_address, 53)).await
 }
 
 /// Set (or clear) the resolver address handed to new containers.
@@ -2601,10 +2884,11 @@ fn publish_resolver_address(
     }
 }
 
-/// Keep the host firewall open for DNS from this node's bridge to its
-/// resolver (see `temps_network::resolver_access`). Reads the firewall at
-/// most every `RESOLVER_ACCESS_RECHECK`; a failure is logged once until it
-/// changes or clears.
+/// Keep the host firewall open from this node's bridge to its resolver and
+/// its internal proxy (see `temps_network::resolver_access`): DNS on port 53,
+/// and the `*.temps.local` calls nftables redirects to the proxy's own port.
+/// Reads the firewall at most every `RESOLVER_ACCESS_RECHECK`; a failure is
+/// logged once until it changes or clears.
 async fn ensure_worker_resolver_access(bridge: &str, subnet: Ipv4Net, gateway: std::net::Ipv4Addr) {
     use temps_network::resolver_access::{
         ResolverAccess, ResolverAccessGuard, ResolverAccessOwner,
@@ -2625,7 +2909,7 @@ async fn ensure_worker_resolver_access(bridge: &str, subnet: Ipv4Net, gateway: s
         return;
     };
     if !report.changed.is_empty() {
-        info!(bridge, subnet = %subnet, gateway = %gateway, backends = ?report.changed, "Allowed container DNS to the node resolver through the host firewall");
+        info!(bridge, subnet = %subnet, gateway = %gateway, backends = ?report.changed, "Allowed container DNS and internal-name calls to this node through the host firewall");
     }
     let failure = resolver_access_failure(&access, &report);
     if failure != *last_failure {
@@ -2635,11 +2919,12 @@ async fn ensure_worker_resolver_access(bridge: &str, subnet: Ipv4Net, gateway: s
                 gateway = %gateway,
                 reason = %reason,
                 manual_rule = %access.manual_rule_hint(),
-                "Could not install the host firewall rule that lets containers reach the node DNS resolver; \
-                 on a host whose firewall drops inbound traffic, containers here cannot resolve names"
+                "Could not install the host firewall rules that let containers reach this node's DNS resolver \
+                 and internal proxy; on a host whose firewall drops inbound traffic, containers here cannot \
+                 resolve names, and calls to <environment>.<project>.temps.local time out"
             ),
             None => {
-                info!(bridge, gateway = %gateway, "Host firewall rule for container DNS is in place again")
+                info!(bridge, gateway = %gateway, "Host firewall rules for container DNS and the internal proxy are in place again")
             }
         }
         *last_failure = failure;
@@ -2775,6 +3060,14 @@ pub enum SyncError {
         body: String,
     },
 
+    /// A 404 page from something in front of the control plane (a proxy that
+    /// does not route this hostname to it), which never saw the request.
+    #[error(
+        "{url} answered 404 with a page that is not the control plane's API: a proxy in front of \
+         it does not route this hostname to Temps. Check the control plane URL this node joined with"
+    )]
+    NotTheControlPlane { url: String },
+
     #[error("failed to parse peer list response: {0}")]
     Parse(String),
 
@@ -2803,10 +3096,11 @@ impl SyncError {
     /// The control plane could not be reached, or failed, as opposed to
     /// answering: a 4xx means it rejected this node (removed from the
     /// cluster, token revoked), and a rejected node must not bring its old
-    /// mesh back from the snapshot.
+    /// mesh back from the snapshot. A 404 page from a proxy in front of it
+    /// rejected nothing.
     fn control_plane_unreachable(&self) -> bool {
         match self {
-            SyncError::Http(_) => true,
+            SyncError::Http(_) | SyncError::NotTheControlPlane { .. } => true,
             SyncError::HttpStatus { status, .. } => status.is_server_error(),
             _ => false,
         }
@@ -2816,6 +3110,40 @@ impl SyncError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_snapshot_is_restored_once_at_startup_while_the_control_plane_is_unreachable() {
+        assert!(restore_from_snapshot(true, false, false, false));
+        // Tried once already, or something was applied since start.
+        assert!(!restore_from_snapshot(true, false, true, false));
+        assert!(!restore_from_snapshot(true, true, false, false));
+        // A reachable control plane is always polled instead.
+        assert!(!restore_from_snapshot(false, false, false, false));
+    }
+
+    #[test]
+    fn a_lost_mesh_interface_is_rebuilt_from_the_snapshot_whenever_the_control_plane_is_unreachable(
+    ) {
+        assert!(restore_from_snapshot(true, true, true, true));
+        assert!(restore_from_snapshot(true, true, false, true));
+        assert!(!restore_from_snapshot(false, true, true, true));
+    }
+
+    #[tokio::test]
+    async fn an_interface_never_configured_is_not_lost() {
+        assert!(!mesh_interface_lost(&MeshState::default()).await);
+    }
+
+    #[tokio::test]
+    async fn an_interface_whose_rebuild_failed_is_still_lost() {
+        // A failed rebuild leaves nothing configured; the loss must stand
+        // until a tick reports the interface up.
+        let mesh = MeshState {
+            lost: true,
+            ..MeshState::default()
+        };
+        assert!(mesh_interface_lost(&mesh).await);
+    }
 
     #[test]
     fn the_same_firewall_failure_on_a_replacement_bridge_is_reported_again() {
@@ -3235,6 +3563,44 @@ mod tests {
     }
 
     #[test]
+    fn the_doctor_probes_port_80_of_the_bridge_on_the_overlay_network() {
+        let mut snapshot = WirePeerListResponse {
+            network: None,
+            alloc: None,
+            peers: Vec::new(),
+            cluster_dns_enabled: true,
+            wireguard: None,
+            vxlan: None,
+        };
+        // No allocation yet: nothing to probe, and not an error.
+        assert_eq!(internal_proxy_target_of(&snapshot), Ok(None));
+
+        let mut alloc = wire_alloc();
+        alloc.overlay_network_name = Some("temps1".into());
+        snapshot.alloc = Some(alloc.clone());
+        assert_eq!(
+            internal_proxy_target_of(&snapshot),
+            Ok(Some(InternalProxyTarget {
+                docker_network: "temps1".into(),
+                // Port 80, not the proxy's own port: the probe takes the
+                // container's path, through the redirect and `INPUT`.
+                address: "172.20.5.1:80".parse().unwrap(),
+            }))
+        );
+
+        // Cluster DNS off: no name resolves and the port is not opened, so
+        // there is nothing to probe (and no port to advise opening).
+        snapshot.cluster_dns_enabled = false;
+        assert_eq!(internal_proxy_target_of(&snapshot), Ok(None));
+        snapshot.cluster_dns_enabled = true;
+
+        alloc.bridge_address = "not-an-address".into();
+        snapshot.alloc = Some(alloc);
+        let error = internal_proxy_target_of(&snapshot).unwrap_err();
+        assert!(error.contains("not-an-address"), "{error}");
+    }
+
+    #[test]
     fn the_previous_overlay_comes_from_the_last_applied_snapshot() {
         let mut alloc = wire_alloc();
         alloc.overlay_network_name = Some("temps1".into());
@@ -3258,6 +3624,46 @@ mod tests {
             ..snapshot
         };
         assert_eq!(PreviousOverlay::from_snapshot(&unallocated), None);
+    }
+
+    /// A renamed overlay withdraws the route target before the old one is
+    /// released, so no route work continues through it; an unchanged name
+    /// keeps the target (a poll failure that leaves the overlay intact
+    /// must not stop route repairs).
+    #[test]
+    fn retiring_a_renamed_overlay_withdraws_its_route_target() {
+        let old = OverlayNames::new("temps0").unwrap();
+        let renamed = OverlayNames::new("temps1").unwrap();
+        let subnets = vec![Ipv4Net::from_str("172.20.6.0/24").unwrap()];
+        let target = crate::stranded_start::RouteSweep {
+            overlay_network: old.docker_network.clone(),
+            bridge_gateway: "172.20.5.1".into(),
+            peers: Vec::new(),
+        };
+        let (route_sweep, routes) = tokio::sync::watch::channel(Some(target.clone()));
+
+        assert_eq!(
+            retire_renamed_overlay(old.clone(), &old, "node-42", &subnets, &route_sweep),
+            None
+        );
+        assert_eq!(*routes.borrow(), Some(target));
+
+        let previous =
+            retire_renamed_overlay(old.clone(), &renamed, "node-42", &subnets, &route_sweep)
+                .unwrap();
+        assert_eq!(
+            previous,
+            PreviousOverlay {
+                node_id: "node-42".into(),
+                names: old,
+                peer_subnets: subnets,
+            }
+        );
+        assert_eq!(
+            *routes.borrow(),
+            None,
+            "no route work through the old overlay"
+        );
     }
 
     // ADR-024: cluster_dns_enabled must default to false when the field is
@@ -3683,6 +4089,44 @@ mod tests {
             !status(401).control_plane_unreachable(),
             "a revoked token stays off the mesh"
         );
+    }
+
+    /// Serve `status` with `content_type` on every path.
+    async fn answering(
+        status: axum::http::StatusCode,
+        content_type: &'static str,
+    ) -> (String, tokio::task::JoinHandle<std::io::Result<()>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new().fallback(move || async move {
+            (
+                status,
+                [(axum::http::header::CONTENT_TYPE, content_type)],
+                "{}",
+            )
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        (format!("http://{address}/network/peers"), server)
+    }
+
+    /// A proxy that stopped routing the control plane's hostname answers 404
+    /// with a page: a restarting agent restores its network (and with it the
+    /// node's DNS resolver) from the snapshot instead of staying without one.
+    #[tokio::test]
+    async fn a_404_page_from_a_proxy_restores_the_snapshot_and_a_404_from_the_api_does_not() {
+        let client = reqwest::Client::new();
+        let not_found = axum::http::StatusCode::NOT_FOUND;
+
+        let (url, server) = answering(not_found, "text/html; charset=utf-8").await;
+        let error = poll_once(&client, &url, "token").await.unwrap_err();
+        assert!(error.control_plane_unreachable(), "{error}");
+        assert!(error.to_string().contains(&url), "{error}");
+        server.abort();
+
+        let (url, server) = answering(not_found, "application/problem+json").await;
+        let error = poll_once(&client, &url, "token").await.unwrap_err();
+        assert!(!error.control_plane_unreachable(), "{error}");
+        server.abort();
     }
 
     #[test]

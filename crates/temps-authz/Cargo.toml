@@ -23,6 +23,7 @@ utoipa = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
 tokio = { workspace = true }
+tower = { workspace = true }
 walkdir = { workspace = true }
 
 [lints]

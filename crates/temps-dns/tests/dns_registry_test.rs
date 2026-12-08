@@ -23,7 +23,9 @@
 use std::sync::Arc;
 
 use sea_orm::{ConnectionTrait, Database, DatabaseConnection, Statement};
-use temps_dns::services::{DnsRegistry, EndpointDraft, OwnerKind, RecordType};
+use temps_dns::services::{
+    cluster_member_fqdn, DnsRegistry, EndpointDraft, MemberFollow, OwnerKind, RecordType,
+};
 use temps_migrations::{Migrator, MigratorTrait};
 use temps_test_containers::TestContainerExt;
 use testcontainers::{core::WaitFor, runners::AsyncRunner, GenericImage, ImageExt};
@@ -190,6 +192,178 @@ async fn replace_endpoints_for_owner_handles_ip_churn() {
         .await
         .expect("list_by_owner for an owner with no records");
     assert!(none.is_empty());
+}
+
+/// `list_by_owners` reads the records of many owners of one kind in one
+/// query, as a heartbeat does for every service on a node: each owner's
+/// records, nothing of another kind, nothing for an empty list.
+#[tokio::test]
+async fn list_by_owners_reads_the_records_of_every_owner_given() {
+    let Some(db) = boot_db().await else { return };
+    let registry = DnsRegistry::new(db.clone());
+    let role = |fqdn: &str, ip: &str, owner_id: i64| EndpointDraft {
+        owner_kind: OwnerKind::ServiceRole,
+        ..draft(fqdn, ip, owner_id)
+    };
+    for (owner_id, fqdn, ip) in [
+        (610, "pg-a.temps.local", "10.0.4.254"),
+        (611, "pg-b.temps.local", "10.0.4.253"),
+        (612, "pg-c.temps.local", "10.0.4.252"),
+    ] {
+        registry
+            .replace_endpoints_for_owner(
+                OwnerKind::ServiceRole,
+                owner_id,
+                &[role(fqdn, ip, owner_id)],
+            )
+            .await
+            .expect("publish a service record");
+    }
+    registry
+        .replace_endpoints_for_owner(
+            OwnerKind::ServiceMember,
+            610,
+            &[draft("pg-a-0.pg-a.temps.local", "10.0.4.9", 610)],
+        )
+        .await
+        .expect("publish a member record");
+
+    let mut owned: Vec<(i64, String)> = registry
+        .list_by_owners(OwnerKind::ServiceRole, &[610, 611, 699])
+        .await
+        .expect("list_by_owners")
+        .into_iter()
+        .map(|record| (record.owner_id, record.target_ip.unwrap_or_default()))
+        .collect();
+    owned.sort();
+    assert_eq!(
+        owned,
+        vec![
+            (610, "10.0.4.254".to_string()),
+            (611, "10.0.4.253".to_string())
+        ]
+    );
+    assert!(registry
+        .list_by_owners(OwnerKind::ServiceRole, &[])
+        .await
+        .expect("list_by_owners with no owners")
+        .is_empty());
+}
+
+/// Publishers re-run on every route reload and periodic reconcile with the
+/// same records. Only a publish that changes something may move the
+/// generation: each bump makes every node's resolver fetch a full snapshot.
+#[tokio::test]
+async fn republishing_unchanged_records_does_not_bump_generation() {
+    let Some(db) = boot_db().await else { return };
+    let registry = DnsRegistry::new(db.clone());
+    let records = [
+        draft("app.temps.local", "10.88.0.1", 501),
+        draft("app.temps.local", "10.88.1.1", 501),
+    ];
+    let owned_ids = || async {
+        let mut ids: Vec<i64> = registry
+            .list_by_owner(OwnerKind::ServiceMember, 501)
+            .await
+            .expect("list")
+            .iter()
+            .map(|r| r.id)
+            .collect();
+        ids.sort();
+        ids
+    };
+
+    let g1 = registry
+        .replace_endpoints_for_owner(OwnerKind::ServiceMember, 501, &records)
+        .await
+        .expect("first publish");
+    let ids_before = owned_ids().await;
+
+    // The same records, in either order, many times: nothing moves.
+    for _ in 0..4 {
+        let again = registry
+            .replace_endpoints_for_owner(OwnerKind::ServiceMember, 501, &records)
+            .await
+            .expect("same publish");
+        assert_eq!(
+            again, g1,
+            "an unchanged publish returns the current generation"
+        );
+        let reversed = [records[1].clone(), records[0].clone()];
+        let again = registry
+            .replace_endpoints_for_owner(OwnerKind::ServiceMember, 501, &reversed)
+            .await
+            .expect("same publish, other order");
+        assert_eq!(again, g1, "draft order is not a change");
+    }
+    assert_eq!(
+        generation(&db).await,
+        g1,
+        "the stored generation did not move"
+    );
+    assert_eq!(
+        ids_before,
+        owned_ids().await,
+        "an unchanged publish rewrites no row"
+    );
+
+    // A changed TTL is a change.
+    let mut longer = records.clone();
+    longer[0].ttl = 60;
+    let g2 = registry
+        .replace_endpoints_for_owner(OwnerKind::ServiceMember, 501, &longer)
+        .await
+        .expect("ttl change");
+    assert!(g2 > g1, "a changed TTL bumps: {g1} → {g2}");
+
+    // So is a dropped address.
+    let g3 = registry
+        .replace_endpoints_for_owner(OwnerKind::ServiceMember, 501, &longer[..1])
+        .await
+        .expect("drop one address");
+    assert!(g3 > g2, "a removed record bumps: {g2} → {g3}");
+    assert_eq!(owned_ids().await.len(), 1);
+
+    // A leftover row of another owner under the name (written before claims
+    // existed) is cleaned up by the next publish even though this owner's
+    // own records are unchanged, and that removal is a change.
+    db.execute(Statement::from_string(
+        sea_orm::DatabaseBackend::Postgres,
+        format!(
+            "INSERT INTO service_endpoints (fqdn, record_type, target_ip, target_port, ttl, \
+             owner_kind, owner_id, generation, created_at, updated_at) \
+             VALUES ('app.temps.local', 'A', '10.88.9.9', 5432, 30, 'service_member', 777, \
+             {g3}, now(), now())"
+        ),
+    ))
+    .await
+    .expect("insert a leftover row");
+    let g4 = registry
+        .replace_endpoints_for_owner(OwnerKind::ServiceMember, 501, &longer[..1])
+        .await
+        .expect("publish over a leftover");
+    assert!(g4 > g3, "removing a leftover bumps: {g3} → {g4}");
+    assert_eq!(
+        text_rows(
+            &db,
+            "SELECT id FROM service_endpoints WHERE owner_id = 777".to_string()
+        )
+        .await,
+        0,
+        "the leftover is gone"
+    );
+    let g5 = registry
+        .replace_endpoints_for_owner(OwnerKind::ServiceMember, 501, &longer[..1])
+        .await
+        .expect("publish again");
+    assert_eq!(g5, g4, "and after that the publish is unchanged again");
+
+    // An owner with nothing to publish and nothing published is no change.
+    let empty = registry
+        .replace_endpoints_for_owner(OwnerKind::ServiceMember, 502, &[])
+        .await
+        .expect("empty publish");
+    assert_eq!(empty, g4);
 }
 
 #[tokio::test]
@@ -603,10 +777,11 @@ async fn follow_member_addresses_moves_drifted_members_and_their_records() {
         ("drift-d".to_string(), "10.20.30.9".parse().unwrap()),
     ];
     let moved = registry
-        .follow_member_addresses(node, &observed)
+        .follow_member_addresses(Some(node), &observed)
         .await
         .expect("follow addresses");
-    assert_eq!(moved, 2, "only the two swapped members moved");
+    assert_eq!(moved.moved, 2, "only the two swapped members moved");
+    assert_eq!(moved.withdrawn, 0, "every member is running");
 
     let member_ip =
         |id: i64| format!("SELECT compute_ip AS v FROM service_members WHERE id = {id}");
@@ -659,14 +834,568 @@ async fn follow_member_addresses_moves_drifted_members_and_their_records() {
 
     // The same report again changes nothing and bumps nothing.
     let again = registry
-        .follow_member_addresses(node, &observed)
+        .follow_member_addresses(Some(node), &observed)
         .await
         .expect("follow addresses again");
-    assert_eq!(again, 0);
+    assert_eq!(again, temps_dns::MemberFollow::default());
     let unchanged = scalar_i64(
         db.as_ref(),
         "SELECT current AS v FROM dns_generation WHERE id = 1".to_string(),
     )
     .await;
     assert_eq!(unchanged, after);
+}
+
+async fn insert_cluster(db: &DatabaseConnection, name: &str) -> i64 {
+    scalar_i64(
+        db,
+        format!(
+            "INSERT INTO external_services (name, service_type, status, topology, created_at, \
+             updated_at) VALUES ('{name}', 'postgres', 'running', 'cluster', now(), now()) \
+             RETURNING id::bigint AS v"
+        ),
+    )
+    .await
+}
+
+/// A member on the control plane: no node.
+async fn insert_cp_member(
+    db: &DatabaseConnection,
+    service_id: i64,
+    name: &str,
+    compute_ip: &str,
+    ordinal: i32,
+    port: i32,
+    status: &str,
+) -> i64 {
+    scalar_i64(
+        db,
+        format!(
+            "INSERT INTO service_members \
+             (service_id, role, container_name, status, ordinal, node_id, compute_ip, port, \
+              created_at, updated_at) \
+             VALUES ({service_id}, 'monitor', '{name}', '{status}', {ordinal}, NULL, \
+                     '{compute_ip}', {port}, now(), now()) RETURNING id::bigint AS v"
+        ),
+    )
+    .await
+}
+
+async fn publish_member(registry: &DnsRegistry, member: i64, fqdn: &str, ip: &str, port: i32) {
+    let mut record = draft(fqdn, ip, member);
+    record.target_port = Some(port);
+    registry
+        .replace_endpoints_for_owner(OwnerKind::ServiceMember, member, &[record])
+        .await
+        .expect("publish member record");
+}
+
+async fn generation(db: &DatabaseConnection) -> i64 {
+    scalar_i64(
+        db,
+        "SELECT current AS v FROM dns_generation WHERE id = 1".to_string(),
+    )
+    .await
+}
+
+fn seen(entries: &[(&str, &str)]) -> Vec<(String, std::net::IpAddr)> {
+    entries
+        .iter()
+        .map(|(name, ip)| (name.to_string(), ip.parse().unwrap()))
+        .collect()
+}
+
+fn record_of(member: i64) -> String {
+    format!(
+        "SELECT target_ip AS v FROM service_endpoints \
+         WHERE owner_kind = 'service_member' AND owner_id = {member}"
+    )
+}
+
+/// Regression for a control-plane reboot: the monitor of an HA cluster runs
+/// on the control plane (no node, no heartbeat) and came back on another
+/// overlay address while an application replica of another project took its
+/// old one. Following the control plane moves the monitor's record and
+/// `compute_ip` to its new address, moves its cluster's role record with it,
+/// and leaves the replica's own record alone.
+#[tokio::test]
+async fn control_plane_member_follows_its_new_address() {
+    let Some(db) = boot_db().await else { return };
+    let registry = DnsRegistry::new(db.clone());
+    let service = insert_cluster(db.as_ref(), "cpha").await;
+    let monitor = insert_cp_member(
+        db.as_ref(),
+        service,
+        "postgres-cpha-monitor",
+        "10.20.255.2",
+        0,
+        6010,
+        "running",
+    )
+    .await;
+    let monitor_fqdn = cluster_member_fqdn("cpha", 0);
+    publish_member(&registry, monitor, &monitor_fqdn, "10.20.255.2", 6010).await;
+    // The cluster's role record naming the old address, and another
+    // project's record for the replica that holds that address now.
+    let mut role = draft("monitor.cpha.temps.local", "10.20.255.2", service);
+    role.owner_kind = OwnerKind::ServiceRole;
+    registry
+        .replace_endpoints_for_owner(OwnerKind::ServiceRole, service, &[role])
+        .await
+        .expect("publish role record");
+    let mut replica = draft("production.other.temps.local", "10.20.255.2", 4242);
+    replica.owner_kind = OwnerKind::Static;
+    registry
+        .replace_endpoints_for_owner(OwnerKind::Static, 4242, &[replica])
+        .await
+        .expect("publish the replica's record");
+    let before = generation(db.as_ref()).await;
+
+    let observed = seen(&[
+        ("app-other-replica-3", "10.20.255.2"),
+        ("postgres-cpha-monitor", "10.20.255.4"),
+    ]);
+    let follow = registry
+        .follow_member_addresses(None, &observed)
+        .await
+        .expect("follow the control plane");
+    assert_eq!(follow.moved, 1);
+    assert_eq!(
+        follow.records_moved, 2,
+        "the member's record and its role record"
+    );
+    assert_eq!(follow.withdrawn, 0);
+    assert_eq!(follow.republished, 0);
+    assert_eq!(
+        text(
+            db.as_ref(),
+            format!("SELECT compute_ip AS v FROM service_members WHERE id = {monitor}")
+        )
+        .await
+        .as_deref(),
+        Some("10.20.255.4")
+    );
+    assert_eq!(
+        text(db.as_ref(), record_of(monitor)).await.as_deref(),
+        Some("10.20.255.4")
+    );
+    assert_eq!(
+        text(
+            db.as_ref(),
+            "SELECT target_ip AS v FROM service_endpoints \
+             WHERE fqdn = 'monitor.cpha.temps.local'"
+                .to_string()
+        )
+        .await
+        .as_deref(),
+        Some("10.20.255.4")
+    );
+    assert_eq!(
+        text(
+            db.as_ref(),
+            "SELECT target_ip AS v FROM service_endpoints \
+             WHERE fqdn = 'production.other.temps.local'"
+                .to_string()
+        )
+        .await
+        .as_deref(),
+        Some("10.20.255.2"),
+        "another workload's record is never moved"
+    );
+    assert_eq!(generation(db.as_ref()).await, before + 1);
+
+    // Nothing changed: nothing written, no generation bump.
+    let again = registry
+        .follow_member_addresses(None, &observed)
+        .await
+        .expect("follow again");
+    assert_eq!(again, MemberFollow::default());
+    assert_eq!(generation(db.as_ref()).await, before + 1);
+
+    // A worker's report never touches a control-plane member.
+    let node = insert_node(db.as_ref(), "cp-follow-worker", "cp-follow-hash").await;
+    let worker = registry
+        .follow_member_addresses(Some(node), &seen(&[("postgres-cpha-monitor", "10.20.1.9")]))
+        .await
+        .expect("follow a worker");
+    assert_eq!(worker, MemberFollow::default());
+    assert_eq!(
+        text(db.as_ref(), record_of(monitor)).await.as_deref(),
+        Some("10.20.255.4")
+    );
+}
+
+/// While a member's container is not running, Docker may hand its address
+/// to another container. Its record is withdrawn rather than left naming
+/// that container, its name stays claimed, and once the member runs again
+/// its record comes back on the address it holds then. A record is never
+/// published on an address another container holds.
+#[tokio::test]
+async fn an_address_another_container_took_is_never_published_for_the_member() {
+    let Some(db) = boot_db().await else { return };
+    let registry = DnsRegistry::new(db.clone());
+    let service = insert_cluster(db.as_ref(), "cpdb").await;
+    let monitor = insert_cp_member(
+        db.as_ref(),
+        service,
+        "postgres-cpdb-monitor",
+        "10.20.255.2",
+        0,
+        6020,
+        "running",
+    )
+    .await;
+    let fqdn = cluster_member_fqdn("cpdb", 0);
+    publish_member(&registry, monitor, &fqdn, "10.20.255.2", 6020).await;
+    // A member still being provisioned: its records are the provisioning
+    // path's, even while its container is not up yet.
+    let provisioning = insert_cp_member(
+        db.as_ref(),
+        service,
+        "postgres-cpdb-1",
+        "10.20.255.3",
+        1,
+        6021,
+        "creating",
+    )
+    .await;
+    publish_member(
+        &registry,
+        provisioning,
+        &cluster_member_fqdn("cpdb", 1),
+        "10.20.255.3",
+        6021,
+    )
+    .await;
+
+    // After a reboot the monitor did not come back; a replica of another
+    // project holds its address.
+    let before = generation(db.as_ref()).await;
+    let squatted = seen(&[("app-other-replica-3", "10.20.255.2")]);
+    let follow = registry
+        .follow_member_addresses(None, &squatted)
+        .await
+        .expect("follow the control plane");
+    assert_eq!(follow.withdrawn, 1);
+    assert_eq!(follow.moved, 0);
+    assert_eq!(follow.republished, 0);
+    assert_eq!(text_rows(db.as_ref(), record_of(monitor)).await, 0);
+    assert_eq!(
+        text(db.as_ref(), record_of(provisioning)).await.as_deref(),
+        Some("10.20.255.3"),
+        "a member being provisioned keeps its record"
+    );
+    assert_eq!(
+        scalar_i64(
+            db.as_ref(),
+            format!(
+                "SELECT count(*) AS v FROM dns_name_claims \
+                 WHERE fqdn = '{fqdn}' AND owner_kind = 'service_member' \
+                   AND owner_id = {monitor}"
+            )
+        )
+        .await,
+        1,
+        "the member keeps its name while it is withdrawn"
+    );
+    assert_eq!(generation(db.as_ref()).await, before + 1);
+    assert_eq!(
+        registry
+            .follow_member_addresses(None, &squatted)
+            .await
+            .expect("follow again"),
+        MemberFollow::default(),
+        "a withdrawn record stays withdrawn without churn"
+    );
+
+    // The monitor is started again, on a new address.
+    let back = seen(&[
+        ("app-other-replica-3", "10.20.255.2"),
+        ("postgres-cpdb-monitor", "10.20.255.5"),
+    ]);
+    let follow = registry
+        .follow_member_addresses(None, &back)
+        .await
+        .expect("follow the restarted member");
+    assert_eq!(follow.moved, 1);
+    assert_eq!(follow.republished, 1);
+    assert_eq!(
+        text(db.as_ref(), record_of(monitor)).await.as_deref(),
+        Some("10.20.255.5")
+    );
+    assert_eq!(
+        scalar_i64(
+            db.as_ref(),
+            format!(
+                "SELECT target_port::bigint AS v FROM service_endpoints \
+                 WHERE owner_kind = 'service_member' AND owner_id = {monitor} \
+                   AND fqdn = '{fqdn}'"
+            )
+        )
+        .await,
+        6020
+    );
+    assert_eq!(
+        scalar_i64(
+            db.as_ref(),
+            "SELECT count(*) AS v FROM service_endpoints \
+             WHERE target_ip = '10.20.255.2' AND owner_kind = 'service_member'"
+                .to_string()
+        )
+        .await,
+        0,
+        "no member record names the address the replica holds"
+    );
+    assert_eq!(
+        registry
+            .follow_member_addresses(None, &back)
+            .await
+            .expect("follow again"),
+        MemberFollow::default()
+    );
+}
+
+/// Worker members go through the same rules from the heartbeat: a member
+/// that stopped while another container took its address is withdrawn and
+/// comes back when it runs again.
+#[tokio::test]
+async fn worker_member_is_withdrawn_and_republished_from_the_heartbeat() {
+    let Some(db) = boot_db().await else { return };
+    let registry = DnsRegistry::new(db.clone());
+    let node = insert_node(db.as_ref(), "wk-follow", "wk-follow-hash").await;
+    let service = insert_cluster(db.as_ref(), "wkdb").await;
+    let member = insert_member(
+        db.as_ref(),
+        service,
+        node,
+        "postgres-wkdb-2",
+        Some("10.20.1.254"),
+        2,
+    )
+    .await;
+    db.execute(Statement::from_string(
+        sea_orm::DatabaseBackend::Postgres,
+        format!("UPDATE service_members SET port = 6032 WHERE id = {member}"),
+    ))
+    .await
+    .expect("set port");
+    let fqdn = cluster_member_fqdn("wkdb", 2);
+    let mut record = draft(&fqdn, "10.20.1.254", member);
+    record.node_id = Some(node);
+    record.target_port = Some(6032);
+    registry
+        .replace_endpoints_for_owner(OwnerKind::ServiceMember, member, &[record])
+        .await
+        .expect("publish");
+
+    let follow = registry
+        .follow_member_addresses(Some(node), &seen(&[("app-replica-1", "10.20.1.254")]))
+        .await
+        .expect("heartbeat while stopped");
+    assert_eq!(follow.withdrawn, 1);
+    assert_eq!(text_rows(db.as_ref(), record_of(member)).await, 0);
+
+    let follow = registry
+        .follow_member_addresses(
+            Some(node),
+            &seen(&[
+                ("app-replica-1", "10.20.1.254"),
+                ("postgres-wkdb-2", "10.20.1.253"),
+            ]),
+        )
+        .await
+        .expect("heartbeat once it runs");
+    assert_eq!(follow.moved, 1);
+    assert_eq!(follow.republished, 1);
+    assert_eq!(
+        text(db.as_ref(), record_of(member)).await.as_deref(),
+        Some("10.20.1.253")
+    );
+    assert_eq!(
+        scalar_i64(
+            db.as_ref(),
+            format!(
+                "SELECT node_id::bigint AS v FROM service_endpoints \
+                 WHERE owner_kind = 'service_member' AND owner_id = {member}"
+            )
+        )
+        .await,
+        i64::from(node)
+    );
+}
+
+/// A member whose container was reported running with an address the
+/// caller does not trust (outside its node's subnet) is running: a report
+/// that also names another container in the subnet neither withdraws its
+/// record nor moves it, and the generation does not move.
+#[tokio::test]
+async fn an_unverified_member_keeps_its_record_in_a_mixed_report() {
+    let Some(db) = boot_db().await else { return };
+    let registry = DnsRegistry::new(db.clone());
+    let node = insert_node(db.as_ref(), "wk-mixed", "wk-mixed-hash").await;
+    let service = insert_cluster(db.as_ref(), "mixdb").await;
+    let member = insert_member(
+        db.as_ref(),
+        service,
+        node,
+        "postgres-mixdb-1",
+        Some("10.20.1.250"),
+        1,
+    )
+    .await;
+    db.execute(Statement::from_string(
+        sea_orm::DatabaseBackend::Postgres,
+        format!("UPDATE service_members SET port = 6032, status = 'running' WHERE id = {member}"),
+    ))
+    .await
+    .expect("set port");
+    let fqdn = cluster_member_fqdn("mixdb", 1);
+    let mut record = draft(&fqdn, "10.20.1.250", member);
+    record.node_id = Some(node);
+    record.target_port = Some(6032);
+    registry
+        .replace_endpoints_for_owner(OwnerKind::ServiceMember, member, &[record])
+        .await
+        .expect("publish");
+    let before = generation(db.as_ref()).await;
+
+    let follow = registry
+        .follow_member_addresses_with_unverified(
+            Some(node),
+            &seen(&[("app-replica-1", "10.20.1.249")]),
+            &["postgres-mixdb-1".to_string()],
+        )
+        .await
+        .expect("mixed heartbeat");
+    assert_eq!(follow, temps_dns::MemberFollow::default());
+    assert_eq!(
+        text(db.as_ref(), record_of(member)).await.as_deref(),
+        Some("10.20.1.250")
+    );
+    assert_eq!(generation(db.as_ref()).await, before);
+
+    // The same report without it: the member is not running.
+    let follow = registry
+        .follow_member_addresses_with_unverified(
+            Some(node),
+            &seen(&[("app-replica-1", "10.20.1.249")]),
+            &[],
+        )
+        .await
+        .expect("heartbeat without the member");
+    assert_eq!(follow.withdrawn, 1);
+}
+
+async fn text_rows(db: &DatabaseConnection, sql: String) -> usize {
+    db.query_all(Statement::from_string(
+        sea_orm::DatabaseBackend::Postgres,
+        sql,
+    ))
+    .await
+    .expect("query")
+    .len()
+}
+
+/// The second half of a reported failure: after a database's container was
+/// recreated on another address, its record still named the old one, and
+/// the next service created on that node was given it. Every address a
+/// record or member on the node names, except the asking service's own, is
+/// reported so the agent never hands one out.
+#[tokio::test]
+async fn addresses_named_on_host_lists_every_other_owners_addresses_on_that_node() {
+    let Some(db) = boot_db().await else { return };
+    let registry = DnsRegistry::new(db.clone());
+    let node = insert_node(db.as_ref(), "named-node", "named-hash").await;
+    let other_node = insert_node(db.as_ref(), "named-other", "named-other-hash").await;
+    let insert_service = |name: &'static str, topology: &'static str| {
+        let db = db.clone();
+        async move {
+            scalar_i64(
+                db.as_ref(),
+                format!(
+                    "INSERT INTO external_services (name, service_type, status, topology, \
+                     node_id, created_at, updated_at) VALUES ('{name}', 'postgres', 'running', \
+                     '{topology}', {node}, now(), now()) RETURNING id::bigint AS v"
+                ),
+            )
+            .await
+        }
+    };
+    let appdb = insert_service("named-appdb", "standalone").await;
+    let other = insert_service("named-other", "standalone").await;
+    let cluster = insert_service("named-cluster", "cluster").await;
+
+    let publish = |owner: i64, fqdn: &str, ip: &str, on: i32| {
+        let mut record = draft(fqdn, ip, owner);
+        record.owner_kind = OwnerKind::ServiceRole;
+        record.node_id = Some(on);
+        record
+    };
+    registry
+        .replace_endpoints_for_owner(
+            OwnerKind::ServiceRole,
+            appdb,
+            &[publish(
+                appdb,
+                "named-appdb.temps.local",
+                "10.40.0.254",
+                node,
+            )],
+        )
+        .await
+        .expect("publish appdb");
+    registry
+        .replace_endpoints_for_owner(
+            OwnerKind::ServiceRole,
+            other,
+            &[publish(
+                other,
+                "named-other.temps.local",
+                "10.40.0.253",
+                node,
+            )],
+        )
+        .await
+        .expect("publish other");
+    // Another node's records are that node's business.
+    let elsewhere = insert_service("named-elsewhere", "standalone").await;
+    registry
+        .replace_endpoints_for_owner(
+            OwnerKind::ServiceRole,
+            elsewhere,
+            &[publish(
+                elsewhere,
+                "named-elsewhere.temps.local",
+                "10.40.1.254",
+                other_node,
+            )],
+        )
+        .await
+        .expect("publish elsewhere");
+    // A stopped cluster member whose record was withdrawn still names its
+    // address through its row.
+    insert_member(
+        db.as_ref(),
+        cluster,
+        node,
+        "named-cluster-1",
+        Some("10.40.0.250"),
+        1,
+    )
+    .await;
+
+    let named = registry
+        .addresses_named_on_host(Some(node), (OwnerKind::ServiceRole, appdb))
+        .await
+        .expect("read named addresses");
+    let named: Vec<String> = named.iter().map(|ip| ip.to_string()).collect();
+    assert_eq!(named, vec!["10.40.0.250", "10.40.0.253"]);
+
+    // The cluster asking for its own members' addresses gets the others.
+    let named = registry
+        .addresses_named_on_host(Some(node), (OwnerKind::ServiceRole, cluster))
+        .await
+        .expect("read named addresses");
+    let named: Vec<String> = named.iter().map(|ip| ip.to_string()).collect();
+    assert_eq!(named, vec!["10.40.0.253", "10.40.0.254"]);
 }

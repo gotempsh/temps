@@ -44,6 +44,7 @@ async fn golden_worker_postgres_service() {
         .expect("build an unused remote deployer"),
     );
     let state = Arc::new(AgentState {
+        lifecycle_fence: Default::default(),
         container_deployer: remote.clone(),
         service_runtime: Arc::new(temps_providers::node_runtime::ProvidersNodeRuntime),
         plugin_builder: Arc::new(NoPluginBuilds),
@@ -73,6 +74,7 @@ async fn golden_worker_postgres_service() {
         network: Some(temps_core::NETWORK_NAME.to_string()),
         command: None,
         resource_limits: None,
+        overlay: None,
     };
 
     let response = create_service(State(state), Json(request))

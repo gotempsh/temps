@@ -854,7 +854,10 @@ async fn the_permission_screen_shows_what_a_plugin_asks_for_and_narrows_what_it_
             State(state.clone()),
             metadata(),
             Path("reports".to_string()),
-            Json(config),
+            Json(super::super::PluginGrantsUpdate {
+                config,
+                revision: None,
+            }),
         )
     };
     let writing = |areas: &[PluginWriteArea], projects: Option<Vec<i32>>| PluginGrantConfig {

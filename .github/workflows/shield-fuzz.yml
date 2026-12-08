@@ -46,7 +46,10 @@ jobs:
         working-directory: crates/temps-shield
         env:
           SECONDS_TO_RUN: ${{ github.event_name == 'pull_request' && '60' || '600' }}
-        run: cargo fuzz run ja4 -- -max_total_time="$SECONDS_TO_RUN" -max_len=20000
+        # `+nightly`: the repository's rust-toolchain.toml pins a stable
+        # release, which overrides the default the step above sets, and
+        # cargo-fuzz builds with nightly-only sanitizer flags.
+        run: cargo +nightly fuzz run ja4 -- -max_total_time="$SECONDS_TO_RUN" -max_len=20000
       - name: Keep the crash
         if: failure()
         uses: actions/upload-artifact@v7

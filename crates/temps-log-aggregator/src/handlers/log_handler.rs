@@ -18,7 +18,7 @@ use tokio_stream::StreamExt;
 use utoipa::{OpenApi, ToSchema};
 
 use axum::Extension;
-use temps_authz::{permission_guard, project_access_guard, RequireAuth, Role};
+use temps_authz::{permission_guard, project_access_guard, RequireAuth};
 use temps_core::problemdetails;
 use temps_core::problemdetails::{Problem, ProblemDetails};
 use temps_core::RequestMetadata;
@@ -277,7 +277,7 @@ async fn guard_external_service_access(
         };
     }
     // Instance administrators are never restricted by team membership.
-    if auth.is_admin() || auth.has_role(&Role::PlatformAdmin) {
+    if auth.bypasses_project_membership() {
         return Ok(());
     }
     // Match database access: creators retain access to their standalone services.
@@ -1030,7 +1030,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unparseable_window_bound_is_a_400_naming_the_value() {
+    async fn an_unparsable_window_bound_is_a_400_naming_the_value() {
         let err = parse_window_bound(Some("2026-11-29 21:36"), "start_time")
             .expect_err("a non-RFC-3339 timestamp must be rejected");
         let (status, body) = problem_parts(err).await;
@@ -1168,7 +1168,7 @@ mod tests {
     struct TestContext {
         app_state: Arc<LogAggregatorAppState>,
         chunk_writer: Arc<ChunkWriterService>,
-        tail_tx: tokio::sync::broadcast::Sender<LogLine>,
+        tail_tx: crate::services::tail::TailSender,
         _db: TestDatabase,
         _tmp_dir: tempfile::TempDir,
     }
@@ -1207,7 +1207,7 @@ mod tests {
             store.clone(),
             metadata_service.clone(),
         ));
-        let (tail_tx, _) = tokio::sync::broadcast::channel::<LogLine>(1024);
+        let tail_tx = crate::services::tail::TailSender::new(1024);
         let tail_service = Arc::new(TailService::new(tail_tx.clone()));
         let retention_service = Arc::new(
             RetentionService::new(
@@ -2260,7 +2260,7 @@ mod tests {
             project_id,
         );
 
-        let client = reqwest::Client::new();
+        let client = temps_core::http_client::client();
         let response = client
             .get(&url)
             .timeout(std::time::Duration::from_secs(5))
@@ -2291,11 +2291,8 @@ mod tests {
             Utc::now(),
             "container-tail",
         );
-        let send_result = tail_tx.send(log_line);
-        assert!(
-            send_result.is_ok(),
-            "Failed to send log line to broadcast channel"
-        );
+        assert!(tail_tx.has_subscribers(), "the tail is not subscribed");
+        tail_tx.publish(&log_line);
 
         // Read the first chunk of the SSE response body with a timeout
         let body = tokio::time::timeout(std::time::Duration::from_secs(3), response.text()).await;
@@ -2771,7 +2768,7 @@ mod tests {
         let admin = create_test_auth_context();
         let user = temps_authz::AuthContext::new_session(
             admin.require_user().unwrap().clone(),
-            Role::User,
+            temps_authz::Role::User,
         );
         let checker: Option<Arc<dyn temps_core::ProjectAccessChecker>> =
             Some(Arc::new(MockProjectAccessChecker { allowed: vec![7] }));
@@ -3411,7 +3408,7 @@ mod tests {
             "other-tenant",
         );
 
-        let member = build_test_server_with_role(ctx.app_state.clone(), Role::Reader);
+        let member = build_test_server_with_role(ctx.app_state.clone(), temps_authz::Role::Reader);
         let response = member.get("/logs/ingest-budget").await;
         assert_eq!(
             response.status_code(),
@@ -3430,7 +3427,8 @@ mod tests {
     #[tokio::test]
     async fn ingest_budget_requires_logs_read() {
         let ctx = create_test_context().await;
-        let server = build_test_server_with_role(ctx.app_state.clone(), Role::MetricsIngest);
+        let server =
+            build_test_server_with_role(ctx.app_state.clone(), temps_authz::Role::MetricsIngest);
         let response = server.get("/logs/ingest-budget").await;
         assert_eq!(
             response.status_code(),

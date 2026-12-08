@@ -178,6 +178,8 @@ Show whether a join token is configured
 
 Generate a new join token (replaces the current one; shown once)
 
+**Run by the person, not the agent.** It prints a credential, or a link that leads to one, which belongs in their own terminal and never in an agent session.
+
 **Options:**
 
 | Flag | Description | Default | Required |
@@ -188,6 +190,8 @@ Generate a new join token (replaces the current one; shown once)
 #### `cluster join-token revoke`
 
 Revoke the join token; no new node can join with it
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Options:**
 
@@ -220,6 +224,8 @@ List valid enrollment tokens (the tokens themselves are never returned)
 
 Mint an enrollment token (shown once)
 
+**Run by the person, not the agent.** It prints a credential, or a link that leads to one, which belongs in their own terminal and never in an agent session.
+
 **Options:**
 
 | Flag | Description | Default | Required |
@@ -233,6 +239,8 @@ Mint an enrollment token (shown once)
 
 Revoke an enrollment token
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `cluster enrollment-tokens revoke <id> [options]`
 
 **Options:**
@@ -244,6 +252,8 @@ Revoke an enrollment token
 ### `cluster rotate-ca`
 
 Replace a compromised cluster CA: every node re-enrolls and outstanding enrollment tokens are revoked
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Options:**
 

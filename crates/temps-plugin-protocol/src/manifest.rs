@@ -58,6 +58,17 @@ pub struct UiRoute {
     pub title: String,
 }
 
+/// A platform permission a plugin asks for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ApiPermissionRequest {
+    /// The name of the permission, such as `vulnerability_scans:read`.
+    pub permission: String,
+    /// What the plugin needs it for, in a sentence. Shown to the
+    /// administrator who decides.
+    #[serde(default)]
+    pub reason: String,
+}
+
 /// The complete plugin manifest — the handshake contract.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct PluginManifest {
@@ -135,6 +146,17 @@ pub struct PluginManifest {
     /// not authority: an administrator must grant each one separately.
     #[serde(default)]
     pub host_permissions: Vec<super::channel::PluginHostPermission>,
+    /// Platform permissions the plugin wants to read with, each with the
+    /// reason an administrator is shown.
+    ///
+    /// Any read permission of the platform can be named, so a plugin does not
+    /// wait for a Temps release to read a new kind of data. These are requests
+    /// too: nothing is readable until an administrator grants it, for every
+    /// project or for chosen ones, and a call still runs with the permissions
+    /// of the user it is made for. A name this platform does not know is shown
+    /// as unavailable and changes nothing else.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub api_permissions: Vec<ApiPermissionRequest>,
     /// Platform event types the plugin subscribes to.
     ///
     /// When specified, Temps will POST matching events to the plugin's
@@ -213,6 +235,7 @@ impl PluginManifest {
                 public_paths: Vec::new(),
                 capabilities: Vec::new(),
                 host_permissions: Vec::new(),
+                api_permissions: Vec::new(),
                 hide_header: false,
                 events: Vec::new(),
                 published_events: Vec::new(),
@@ -289,6 +312,29 @@ impl PluginManifestBuilder {
             if !self.manifest.host_permissions.contains(&permission) {
                 self.manifest.host_permissions.push(permission);
             }
+        }
+        self
+    }
+
+    /// Request a platform read permission, such as `vulnerability_scans:read`,
+    /// and say what the plugin needs it for. Naming one twice keeps the first
+    /// reason.
+    pub fn api_permission(
+        mut self,
+        permission: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Self {
+        let permission = permission.into();
+        if !self
+            .manifest
+            .api_permissions
+            .iter()
+            .any(|request| request.permission == permission)
+        {
+            self.manifest.api_permissions.push(ApiPermissionRequest {
+                permission,
+                reason: reason.into(),
+            });
         }
         self
     }

@@ -13,6 +13,8 @@
 //! - `support`: detecting a usable Compose v2 on the host
 //! - `lifecycle`: prepare, pull, deploy, teardown, destroy and stop
 //! - `exec`: running `docker compose` commands with bounded, redacted output
+//! - `bind_sources`: giving what containers mount from the repository a place
+//!   that outlives the deployment checkout
 //! - `secrets`: materialising per-service secret files and their override
 //! - `files`: writing the compose files and env files Temps generates
 //! - `resolve`: resolving and checking the effective configuration, and
@@ -25,6 +27,7 @@
 //! - `readiness`: waiting for services and verifying the started containers
 //! - `diagnostics`: redacting values and classifying `compose config` failures
 
+mod bind_sources;
 mod diagnostics;
 mod exec;
 mod files;
@@ -32,6 +35,7 @@ mod fs_confinement;
 mod lifecycle;
 mod normalize;
 mod overrides;
+mod previous_stack;
 mod readiness;
 mod resolve;
 mod secrets;
@@ -40,10 +44,13 @@ mod support;
 #[cfg(test)]
 mod test_support;
 
+pub(crate) use bind_sources::previous::INSTRUCTIONS_FILE as VOLUME_INSTRUCTIONS_FILE;
+pub(crate) use bind_sources::VOLUME_RECORDS_PATH;
 pub use diagnostics::{redact_variable_text, SubstitutedValues};
 pub use exec::{ComposeOutputCallback, ComposeOutputSink};
 pub use files::{EnvFilePlan, EnvFileSource};
 pub use normalize::ComposeRewrite;
+pub use previous_stack::PreviousStack;
 pub use resolve::{CheckedComposeConfiguration, ComposeCheckInput, ResolvedComposeConfiguration};
 pub use support::{
     ComposeSupport, COMPOSE_CONFIG_FLAGS, COMPOSE_CONSISTENCY_FLAGS, MIN_COMPOSE_VERSION,
@@ -143,6 +150,20 @@ pub enum ComposeError {
 
     #[error("Failed to write compose files to '{path}': {reason}")]
     FileWriteFailed { path: String, reason: String },
+
+    /// The running stack stores files in the checkout of an earlier deployment.
+    /// `details` says what the operator has to do; the stack runs as before
+    /// unless it says otherwise.
+    #[error("Compose volumes of project '{project}' must be copied first: {details}")]
+    VolumesInCheckout { project: String, details: String },
+
+    /// A deployment failed after it stopped the previous stack, and this is
+    /// what became of that.
+    #[error("{error}. {previous_stack}")]
+    AfterStopping {
+        error: Box<ComposeError>,
+        previous_stack: String,
+    },
 
     #[error("Failed to discover containers for project '{project}': {reason}")]
     DiscoveryFailed { project: String, reason: String },
@@ -270,12 +291,31 @@ impl ComposeError {
                 ComposeCheckErrorClass::ComposeUnavailable
             }
             Self::FileWriteFailed { .. }
+            | Self::VolumesInCheckout { .. }
             | Self::DiscoveryFailed { .. }
             | Self::Docker(_)
             | Self::ServicesNotReady { .. }
             | Self::InvalidPublishedHostAddress { .. }
             | Self::Io(_) => ComposeCheckErrorClass::Internal,
             Self::Remote { class, .. } => *class,
+            Self::AfterStopping { error, .. } => error.class(),
+        }
+    }
+
+    /// Say what became of the stack a failed deployment had stopped.
+    fn with_previous_stack(self, previous: &PreviousStack) -> Self {
+        let Some(previous_stack) = previous.describe() else {
+            return self;
+        };
+        match self {
+            Self::VolumesInCheckout { project, details } => Self::VolumesInCheckout {
+                project,
+                details: format!("{details}. {previous_stack}"),
+            },
+            error => Self::AfterStopping {
+                error: Box::new(error),
+                previous_stack,
+            },
         }
     }
 }
@@ -354,6 +394,9 @@ pub struct ComposeDeployFailure {
     /// primary deployment error remains in `error`; this secondary reason is
     /// for operator diagnostics and forces the caller to tear the stack down.
     pub retention_error: Option<ComposeError>,
+    /// What became of the stack this one was to replace. While that is kept,
+    /// its containers must not be removed.
+    pub previous_stack: PreviousStack,
 }
 
 impl std::fmt::Display for ComposeDeployFailure {
@@ -375,6 +418,7 @@ impl ComposeDeployFailure {
             containers: Vec::new(),
             cleanup_containers: Vec::new(),
             retention_error: None,
+            previous_stack: PreviousStack::Replaced,
         }
     }
 }
@@ -485,7 +529,7 @@ pub struct PreparedComposeDeploy {
 }
 
 /// Docker Compose deployment executor.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ComposeExecutor {
     policy: temps_entities::compose_security::ComposeSecurityPolicy,
     policy_authoritative: bool,
@@ -508,6 +552,9 @@ pub struct ComposeExecutor {
     /// still decides which ports are published; only the interface changes,
     /// and it is never a public or wildcard address.
     published_host_ip: std::net::IpAddr,
+    /// This node's `/etc/hosts` entries for app services (its PostgreSQL HA
+    /// primary endpoint), as single-container deployments get them.
+    node_hosts: Option<temps_workload::HostsSource>,
 }
 
 impl ComposeExecutor {
@@ -626,7 +673,14 @@ impl ComposeExecutor {
             policy: Default::default(),
             policy_authoritative: false,
             published_host_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            node_hosts: None,
         }
+    }
+
+    /// Give every service on the Temps network this node's host entries.
+    pub fn with_node_hosts(mut self, hosts: temps_workload::HostsSource) -> Self {
+        self.node_hosts = Some(hosts);
+        self
     }
 
     /// Resolve the Docker client for an operation that cannot proceed

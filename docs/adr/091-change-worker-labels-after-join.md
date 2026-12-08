@@ -1,6 +1,6 @@
 # ADR-091: Changing a Worker's Labels After It Joined
 
-- **Status:** Accepted
+- **Status:** Accepted. Amended by [ADR-124](./124-worker-labels-need-approval.md): a heartbeat only asks for labels, and an operator approves them
 - **Date:** 2026-11-06
 - **Builds on:** ADR-058 D7 (the worker decides its own ingress, in `agent.json`), ADR-090 (macOS workers)
 

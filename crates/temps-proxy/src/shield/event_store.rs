@@ -17,9 +17,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use sea_orm::{ActiveValue::Set, DatabaseConnection, EntityTrait};
+use sea_orm::{ConnectionTrait, DatabaseConnection};
 use serde::{Deserialize, Serialize};
-use temps_entities::shield_events;
+use std::sync::LazyLock;
+use temps_database::{JsonRowsInsert, JsonRowsInsertError};
 use temps_shield::{EventSink, ShieldEvent};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
@@ -154,7 +155,7 @@ impl ShieldEventWriter {
     /// Write batches until every sender is gone, then flush what is left.
     pub async fn run(mut self) {
         debug!(backend = self.backend.name(), "Shield event writer started");
-        let mut batch = Vec::with_capacity(MAX_BATCH);
+        let mut batch = Vec::new();
         loop {
             // Idle until the first event; then at most FLUSH_INTERVAL until
             // the batch is written.
@@ -281,35 +282,99 @@ async fn write_clickhouse(
     inserter.end().await.map_err(|e| error("end", e))
 }
 
+/// The `shield_events` columns a batch writes, in order.
+const SHIELD_EVENT_COLUMNS: [&str; 17] = [
+    "timestamp",
+    "project_id",
+    "environment_id",
+    "node_id",
+    "request_id",
+    "kind",
+    "ip",
+    "ja4",
+    "verdict",
+    "mode",
+    "reasons",
+    "signature",
+    "host",
+    "path",
+    "user_agent",
+    "difficulty",
+    "solve_ms",
+];
+
+/// One SQL text for every batch size, so each pooled connection prepares and
+/// caches it once (see [`JsonRowsInsert`]); a multi-row `VALUES` list was a
+/// new cached statement for every batch size from 1 to [`MAX_BATCH`].
+static SHIELD_EVENT_INSERT: LazyLock<Result<JsonRowsInsert, JsonRowsInsertError>> =
+    LazyLock::new(|| JsonRowsInsert::new("shield_events", &[], &SHIELD_EVENT_COLUMNS));
+
+/// A `shield_events` row as sent to PostgreSQL, keyed by column name.
+#[derive(Serialize)]
+struct PgShieldEventRow<'a> {
+    #[serde(serialize_with = "temps_database::serialize_timestamp")]
+    timestamp: chrono::DateTime<chrono::Utc>,
+    project_id: i32,
+    environment_id: i32,
+    node_id: Option<i32>,
+    request_id: &'a str,
+    kind: &'static str,
+    ip: &'a str,
+    ja4: Option<&'a str>,
+    verdict: &'a str,
+    mode: &'a str,
+    reasons: &'a [String],
+    signature: Option<&'a str>,
+    host: &'a str,
+    path: &'a str,
+    user_agent: &'a str,
+    difficulty: Option<i16>,
+    solve_ms: Option<i32>,
+}
+
+impl<'a> From<&'a ShieldEvent> for PgShieldEventRow<'a> {
+    fn from(event: &'a ShieldEvent) -> Self {
+        Self {
+            timestamp: chrono::DateTime::from_timestamp_millis(event.timestamp_ms)
+                .unwrap_or_else(chrono::Utc::now),
+            project_id: event.project_id,
+            environment_id: event.environment_id,
+            node_id: event.node_id,
+            request_id: &event.request_id,
+            kind: event.kind.as_str(),
+            ip: &event.ip,
+            ja4: event.ja4.as_deref(),
+            verdict: &event.verdict,
+            mode: &event.mode,
+            reasons: &event.reasons,
+            signature: event.signature.as_deref(),
+            host: &event.host,
+            path: &event.path,
+            user_agent: &event.user_agent,
+            difficulty: event.difficulty.map(i16::from),
+            solve_ms: event
+                .solve_ms
+                .map(|ms| i32::try_from(ms).unwrap_or(i32::MAX)),
+        }
+    }
+}
+
 async fn write_postgres(
     db: &DatabaseConnection,
     events: &[ShieldEvent],
 ) -> Result<(), ShieldEventStoreError> {
-    let rows = events.iter().map(|event| shield_events::ActiveModel {
-        timestamp: Set(chrono::DateTime::from_timestamp_millis(event.timestamp_ms)
-            .unwrap_or_else(chrono::Utc::now)),
-        project_id: Set(event.project_id),
-        environment_id: Set(event.environment_id),
-        node_id: Set(event.node_id),
-        request_id: Set(event.request_id.clone()),
-        kind: Set(event.kind.as_str().to_string()),
-        ip: Set(event.ip.clone()),
-        ja4: Set(event.ja4.clone()),
-        verdict: Set(event.verdict.clone()),
-        mode: Set(event.mode.clone()),
-        reasons: Set(serde_json::Value::from(event.reasons.clone())),
-        signature: Set(event.signature.clone()),
-        host: Set(event.host.clone()),
-        path: Set(event.path.clone()),
-        user_agent: Set(event.user_agent.clone()),
-        difficulty: Set(event.difficulty.map(i16::from)),
-        solve_ms: Set(event
-            .solve_ms
-            .map(|ms| i32::try_from(ms).unwrap_or(i32::MAX))),
-        ..Default::default()
-    });
-    shield_events::Entity::insert_many(rows)
-        .exec(db)
+    let encode = |detail: String| ShieldEventStoreError::Postgres {
+        count: events.len(),
+        source: sea_orm::DbErr::Custom(detail),
+    };
+    let insert = SHIELD_EVENT_INSERT
+        .as_ref()
+        .map_err(|error| encode(format!("Shield event INSERT could not be built: {error}")))?;
+    let rows: Vec<PgShieldEventRow<'_>> = events.iter().map(PgShieldEventRow::from).collect();
+    let statement = insert
+        .statement(Vec::new(), &rows)
+        .map_err(|error| encode(error.to_string()))?;
+    db.execute(statement)
         .await
         .map(|_| ())
         .map_err(|source| ShieldEventStoreError::Postgres {
@@ -321,7 +386,9 @@ async fn write_postgres(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sea_orm::EntityTrait;
     use sea_orm::{ColumnTrait, QueryFilter, QueryOrder};
+    use temps_entities::shield_events;
     use temps_shield::EventKind;
 
     fn event(request_id: &str, ip: &str, kind: EventKind) -> ShieldEvent {
@@ -344,6 +411,30 @@ mod tests {
             difficulty: None,
             solve_ms: Some(840),
         }
+    }
+
+    /// A serialized Postgres row carries exactly the inserted columns, and
+    /// the SQL text is the same for every batch size.
+    #[test]
+    fn postgres_rows_match_the_insert_columns() {
+        let event = event("req-cols", "203.0.113.9", EventKind::ChallengeSolved);
+        let row = serde_json::to_value(PgShieldEventRow::from(&event)).unwrap();
+        let mut keys: Vec<&str> = row
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        let mut expected = SHIELD_EVENT_COLUMNS.to_vec();
+        expected.sort_unstable();
+        assert_eq!(keys, expected);
+        let insert = SHIELD_EVENT_INSERT.as_ref().expect("shield insert builds");
+        assert!(
+            !insert.sql().contains("$2"),
+            "one parameter: {}",
+            insert.sql()
+        );
     }
 
     #[test]

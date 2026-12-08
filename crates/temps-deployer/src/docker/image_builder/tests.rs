@@ -59,6 +59,55 @@ async fn local_context_stream_filters_ignored_files_and_preserves_exceptions() {
     assert!(!paths.contains(&PathBuf::from(".git/config")));
 }
 
+/// The context is a second copy of the checkout, so it must not land in the
+/// OS temp directory, and a killed process must not leave it behind.
+#[cfg(unix)]
+#[tokio::test]
+async fn local_context_is_an_unnamed_file_in_the_scratch_directory() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let source = tempfile::tempdir().unwrap();
+    std::fs::write(source.path().join("Dockerfile"), "FROM scratch").unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let scratch = data.path().join("nested/deployment-scratch");
+    let rt = runtime_for_diagnosis(true).with_scratch_dir(scratch.clone());
+
+    let file = rt
+        .write_tar_context_file(source.path().to_path_buf(), None)
+        .await
+        .unwrap();
+
+    assert_eq!(file.metadata().unwrap().nlink(), 0);
+    assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+    let mode = std::fs::metadata(&scratch).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    let mut archive = tar::Archive::new(file);
+    let names: Vec<_> = archive
+        .entries()
+        .unwrap()
+        .map(|entry| entry.unwrap().path().unwrap().into_owned())
+        .collect();
+    assert!(names.contains(&PathBuf::from("Dockerfile")), "{names:?}");
+}
+
+#[tokio::test]
+async fn a_scratch_directory_that_cannot_be_used_is_named_in_the_error() {
+    let source = tempfile::tempdir().unwrap();
+    std::fs::write(source.path().join("Dockerfile"), "FROM scratch").unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let scratch = data.path().join("file");
+    std::fs::write(&scratch, "").unwrap();
+    let rt = runtime_for_diagnosis(true).with_scratch_dir(scratch.clone());
+
+    let error = rt
+        .write_tar_context_file(source.path().to_path_buf(), None)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains(&scratch.display().to_string()),
+        "{error}"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn local_context_preserves_symlinks_and_dockerfile_specific_ignore() {
@@ -188,6 +237,39 @@ fn buildkit_arguments_extend_user_arguments() {
     assert_eq!(args["OVERRIDE"], "builder");
     assert_eq!(args["BUILDKIT_INLINE_CACHE"], "1");
     assert_eq!(docker_build_args(&request, false), request.build_args);
+}
+
+/// Build arguments that name the primary endpoint keep the name, not a
+/// node's address, so an image that bakes one in works on every node; the
+/// build keeps its one extra host, `host.docker.internal` (see
+/// `every_build_maps_the_container_host_name_to_the_host_gateway`).
+#[test]
+fn build_args_keep_the_primary_endpoint_name() {
+    let request = BuildRequest {
+        build_args: HashMap::from([(
+            "POSTGRES_PRIMARY_URL".into(),
+            "postgresql://app:pw@temps-node.internal:6040/app".into(),
+        )]),
+        labels: Default::default(),
+        build_secrets: Default::default(),
+        cache_from: Vec::new(),
+        image_name: "test".into(),
+        context_path: PathBuf::new(),
+        dockerfile_path: None,
+        platform: None,
+        log_path: PathBuf::new(),
+        build_args_buildkit: HashMap::new(),
+    };
+    let args = docker_build_args(&request, true);
+    assert_eq!(
+        args["POSTGRES_PRIMARY_URL"],
+        "postgresql://app:pw@temps-node.internal:6040/app"
+    );
+    assert!(names_node_endpoint(&args));
+    assert!(!names_node_endpoint(&HashMap::from([(
+        "NEXT_PUBLIC_URL".to_string(),
+        "https://example.test".to_string()
+    )])));
 }
 
 #[test]
@@ -1079,4 +1161,107 @@ async fn registry_image_platforms_reports_an_unreachable_registry() {
         message.contains("registry.example.com/team/app:1"),
         "{message}"
     );
+}
+
+/// Every image build maps `host.docker.internal` to the host gateway, so a
+/// build can reach Temps at the address its deployment is given when no
+/// external URL is reachable, also off Docker Desktop.
+#[test]
+fn every_build_maps_the_container_host_name_to_the_host_gateway() {
+    let source = include_str!("../image_builder.rs");
+    let builds = source
+        .matches("bollard::query_parameters::BuildImageOptions {")
+        .count();
+    assert!(builds > 0, "the builder constructs build options");
+    assert_eq!(
+        source
+            .matches("let extrahosts = build_extra_hosts(")
+            .count(),
+        builds,
+        "each build sets the extra host"
+    );
+    assert_eq!(
+        super::BUILD_EXTRA_HOSTS,
+        "host.docker.internal:host-gateway"
+    );
+}
+
+/// Runs an image build (with or without a log callback) against a daemon
+/// answering the default bridge network inspect as given, and returns the
+/// build requests' query strings. The build itself is refused: only the
+/// request matters.
+async fn build_queries(
+    bridge: Option<(u16, serde_json::Value)>,
+    with_log_callback: bool,
+) -> Vec<String> {
+    use temps_docker_capture::{FakeDocker, Method};
+
+    let fake = FakeDocker::start().await.expect("start the fake daemon");
+    if let Some((status, body)) = bridge {
+        fake.respond(Method::GET, "/networks/bridge", status, body);
+    }
+    let context = TempDir::new().expect("create a build context");
+    fs::write(context.path().join("Dockerfile"), "FROM scratch\n")
+        .await
+        .expect("write the Dockerfile");
+    let request = BuildRequest {
+        labels: Default::default(),
+        build_secrets: Default::default(),
+        cache_from: Vec::new(),
+        image_name: "app:latest".to_string(),
+        context_path: context.path().to_path_buf(),
+        dockerfile_path: None,
+        build_args: HashMap::new(),
+        build_args_buildkit: HashMap::new(),
+        platform: None,
+        log_path: context.path().join("build.log"),
+    };
+    let runtime = DockerRuntime::new(
+        Arc::new(fake.docker()),
+        false,
+        "temps-test-network".to_string(),
+    );
+    let result = if with_log_callback {
+        runtime
+            .build_image_with_callback(crate::BuildRequestWithCallback {
+                request,
+                log_callback: None,
+            })
+            .await
+    } else {
+        runtime.build_image(request).await
+    };
+    assert!(result.is_err(), "the fake daemon refuses every build");
+    fake.calls()
+        .into_iter()
+        .filter(|call| call.path == "/build")
+        .map(|call| call.query)
+        .collect()
+}
+
+/// With `"bridge": "none"` Docker cannot resolve the host gateway and fails
+/// the whole build, so the entry is left out; it stays when the network is
+/// there, and when the daemon does not say.
+#[tokio::test]
+async fn builds_map_the_host_gateway_only_where_docker_can_resolve_it() {
+    let absent = (
+        404,
+        serde_json::json!({ "message": "network bridge not found" }),
+    );
+    let busy = (500, serde_json::json!({ "message": "daemon is busy" }));
+    for with_log_callback in [false, true] {
+        for (bridge, mapped) in [
+            (None, true),
+            (Some(busy.clone()), true),
+            (Some(absent.clone()), false),
+        ] {
+            let queries = build_queries(bridge.clone(), with_log_callback).await;
+            assert_eq!(queries.len(), 1, "{bridge:?}: {queries:?}");
+            assert_eq!(
+                queries[0].contains("host-gateway"),
+                mapped,
+                "{bridge:?}: {queries:?}"
+            );
+        }
+    }
 }

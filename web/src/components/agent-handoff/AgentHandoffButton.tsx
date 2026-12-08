@@ -170,9 +170,10 @@ export function AgentHandoffPanel({
           aria-hidden="true"
         />
         <p>
-          The agent signs in as you. Once you approve its sign-in link it holds
-          a key with your whole role{user?.role ? ` (${user.role})` : ''} for{' '}
-          {SIGN_IN_KEY_DAYS} days, or until you revoke it under{' '}
+          The agent acts as you. It gives you a sign-in command to run in your
+          own terminal; once you approve that, the agent can use a key with your
+          whole role{user?.role ? ` (${user.role})` : ''} for {SIGN_IN_KEY_DAYS}{' '}
+          days, or until you revoke it under{' '}
           <Link to="/settings/keys" className="underline">
             API keys
           </Link>

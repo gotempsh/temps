@@ -27,8 +27,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use tempfile::TempDir;
+use temps_network::primary_endpoint::NODE_ENDPOINT_HOST;
 use tokio::io::AsyncWriteExt;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 /// Write the build context under `root` into `archive` the way the Docker
 /// CLI sends it: paths the Dockerfile's ignore rules exclude are left out,
@@ -371,41 +372,59 @@ impl DockerRuntime {
         context_path: PathBuf,
         dockerfile_path: Option<PathBuf>,
     ) -> Result<ImageImportStream, BuilderError> {
-        let tmp = Self::write_tar_context_file(context_path, dockerfile_path).await?;
+        let file = self
+            .write_tar_context_file(context_path, dockerfile_path)
+            .await?;
         // Read back in bounded chunks rather than a Vec.
-        let file = tokio::fs::File::from_std(tmp.reopen().map_err(BuilderError::IoError)?);
+        let file = tokio::fs::File::from_std(file);
         Ok(Box::pin(
-            tokio_util::codec::FramedRead::new(file, tokio_util::codec::BytesCodec::new()).map(
-                move |result| {
-                    let _owner = &tmp;
-                    result.map(|chunk| chunk.freeze())
-                },
-            ),
+            tokio_util::codec::FramedRead::new(file, tokio_util::codec::BytesCodec::new())
+                .map(|result| result.map(|chunk| chunk.freeze())),
         ))
     }
 
-    /// The build context, as a tar in a temporary file.
+    /// The build context as a tar, in a file without a name: the kernel frees
+    /// its space when the last descriptor closes, even if this process is
+    /// killed. Positioned at its start.
     pub(super) async fn write_tar_context_file(
+        &self,
         context_path: PathBuf,
         dockerfile_path: Option<PathBuf>,
-    ) -> Result<tempfile::NamedTempFile, BuilderError> {
-        let tmp = tempfile::NamedTempFile::new().map_err(BuilderError::IoError)?;
-        // Keep ownership in the blocking task; cancellation must not leave
-        // an orphan archive.
+    ) -> Result<std::fs::File, BuilderError> {
+        let scratch_dir = self.scratch_dir.clone();
         tokio::task::spawn_blocking(move || {
+            let file = Self::context_file(scratch_dir.as_deref())?;
             let dockerfile = dockerfile_path
                 .as_deref()
                 .and_then(|path| path.strip_prefix(&context_path).ok())
                 .unwrap_or_else(|| Path::new("Dockerfile"));
             let filter = crate::remote::load_context_filter(&context_path, dockerfile)?;
-            let file = tmp.reopen().map_err(BuilderError::IoError)?;
             let mut archive = tar::Builder::new(file);
             append_local_build_context(&mut archive, &context_path, Path::new(""), &filter)?;
-            archive.finish().map_err(BuilderError::IoError)?;
-            Ok::<_, BuilderError>(tmp)
+            let mut file = archive.into_inner().map_err(BuilderError::IoError)?;
+            std::io::Seek::rewind(&mut file).map_err(BuilderError::IoError)?;
+            Ok::<_, BuilderError>(file)
         })
         .await
         .map_err(|error| BuilderError::Other(format!("Build context tar task failed: {error}")))?
+    }
+
+    /// The context holds the whole checkout, so it goes to disk with it: the
+    /// OS temp directory is RAM on many distributions.
+    fn context_file(scratch_dir: Option<&Path>) -> Result<std::fs::File, BuilderError> {
+        let Some(directory) = scratch_dir else {
+            return tempfile::tempfile().map_err(BuilderError::IoError);
+        };
+        let scratch_error = |source| BuilderError::ScratchUnavailable {
+            path: directory.display().to_string(),
+            source,
+        };
+        let mut create = std::fs::DirBuilder::new();
+        create.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut create, 0o700);
+        create.create(directory).map_err(scratch_error)?;
+        tempfile::tempfile_in(directory).map_err(scratch_error)
     }
 
     /// Detect the native platform for Docker builds.
@@ -591,6 +610,8 @@ impl ImageBuilder for DockerRuntime {
         );
 
         let labels = image_labels(&request);
+        let docker = self.require_docker_for_build()?;
+        let extrahosts = build_extra_hosts(&docker, &request.image_name, &build_args).await;
         let build_options = bollard::query_parameters::BuildImageOptions {
             dockerfile: request
                 .dockerfile_path
@@ -602,6 +623,7 @@ impl ImageBuilder for DockerRuntime {
             buildargs: Some(build_args),
             cachefrom: Some(request.cache_from.clone()),
             labels: Some(labels),
+            extrahosts,
             networkmode: if self.use_buildkit {
                 // BuildKit only supports "default", "host", or "none"
                 Some("host".to_string())
@@ -638,7 +660,6 @@ impl ImageBuilder for DockerRuntime {
             .await
             .map_err(BuilderError::IoError)?;
 
-        let docker = self.require_docker_for_build()?;
         let build_start = self.sample_build_start();
         let mut build_stream = docker.build_image(
             build_options,
@@ -832,6 +853,8 @@ impl ImageBuilder for DockerRuntime {
 
         let labels = image_labels(&request);
 
+        let docker = self.require_docker_for_build()?;
+        let extrahosts = build_extra_hosts(&docker, &request.image_name, &build_args).await;
         let build_options = bollard::query_parameters::BuildImageOptions {
             dockerfile: request
                 .dockerfile_path
@@ -843,6 +866,7 @@ impl ImageBuilder for DockerRuntime {
             buildargs: Some(build_args),
             cachefrom: Some(request.cache_from.clone()),
             labels: Some(labels),
+            extrahosts,
             networkmode: if self.use_buildkit {
                 // BuildKit only supports "default", "host", or "none"
                 Some("default".to_string())
@@ -880,7 +904,6 @@ impl ImageBuilder for DockerRuntime {
             .map_err(BuilderError::IoError)?;
 
         // Execute build using Bollard
-        let docker = self.require_docker_for_build()?;
         let build_start = self.sample_build_start();
         let mut build_stream = docker.build_image(
             build_options,
@@ -1426,3 +1449,49 @@ impl ImageBuilder for DockerRuntime {
 
 #[cfg(test)]
 mod tests;
+
+/// Hosts added to every build's `/etc/hosts`. A build reaches Temps (to
+/// upload source maps, say) through the same `host.docker.internal` address
+/// a deployed container is given when no external URL is reachable; Docker
+/// resolves that name on its own only on Docker Desktop, so it is mapped to
+/// the host gateway here, as it is for deployed containers.
+const BUILD_EXTRA_HOSTS: &str = "host.docker.internal:host-gateway";
+
+/// Whether a build's arguments name this node's PostgreSQL HA primary
+/// endpoint. A build cannot resolve that name: the build API takes a single
+/// extra host and it is [`BUILD_EXTRA_HOSTS`], which a Dockerfile may use
+/// in ways the arguments do not show. The arguments keep the name rather
+/// than a node's address, so an image that bakes a value in stays valid on
+/// every node.
+pub(super) fn names_node_endpoint(build_args: &HashMap<String, String>) -> bool {
+    build_args
+        .values()
+        .any(|value| value.contains(NODE_ENDPOINT_HOST))
+}
+
+/// The build's extra host (`host.docker.internal`), or none on a daemon that
+/// cannot resolve the host gateway: BuildKit fails the whole build there.
+async fn build_extra_hosts(
+    docker: &Docker,
+    image_name: &str,
+    build_args: &HashMap<String, String>,
+) -> Option<String> {
+    if names_node_endpoint(build_args) {
+        info!(
+            image = %image_name,
+            "This build's arguments name {NODE_ENDPOINT_HOST}, which a build step cannot \
+             resolve: a step that connects to the database at build time reaches it through \
+             the members POSTGRES_URL lists after the endpoint"
+        );
+    }
+    if temps_workload_docker::host_gateway_resolves(docker).await {
+        return Some(BUILD_EXTRA_HOSTS.to_string());
+    }
+    warn!(
+        image = %image_name,
+        "Docker's default bridge network is disabled on this host, so host.docker.internal is \
+         not mapped in the build: a build step that calls the Temps API on that name will not \
+         reach it. Set an external URL builds can reach, or enable Docker's default bridge network"
+    );
+    None
+}

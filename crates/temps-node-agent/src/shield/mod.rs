@@ -1426,6 +1426,7 @@ mod tests {
     pub(super) enum Answer {
         Snapshot,
         NotFound,
+        /// A node that takes no public traffic.
         Forbidden,
         Failing,
     }

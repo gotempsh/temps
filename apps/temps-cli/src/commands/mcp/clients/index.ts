@@ -24,6 +24,26 @@ export function getClientAdapter(id: string): McpClientAdapter | undefined {
   return CLIENT_ADAPTERS.find((c) => c.id === id)
 }
 
+/** The same app, for the entry of a plugin's own MCP endpoint; undefined where it has none. */
+export function getPluginClientAdapter(id: string, plugin: string): McpClientAdapter | undefined {
+  switch (id) {
+    case 'claude-code':
+      return new ClaudeCodeAdapter({ serverName: plugin })
+    case 'claude-desktop':
+      return new ClaudeDesktopAdapter(plugin)
+    case 'cursor':
+      return new CursorAdapter(plugin)
+    case 'vscode':
+      return new VsCodeAdapter(plugin)
+    case 'windsurf':
+      return new WindsurfAdapter(plugin)
+    case 'zed':
+      return new ZedAdapter(plugin)
+    default:
+      return undefined
+  }
+}
+
 export function listClientIds(): string[] {
   return CLIENT_ADAPTERS.map((c) => c.id)
 }

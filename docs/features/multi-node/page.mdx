@@ -70,7 +70,7 @@ Traffic from the internet still enters through the control plane's reverse proxy
 
 **On each worker node:**
 
-- Docker installed and running
+- Docker installed and running. On Linux, `temps join` gives Docker room for 1024 networks (one per sandbox or workspace) by adding `default-address-pools` to `/etc/docker/daemon.json`; it restarts Docker only when it has no containers, with `--restart-docker`, or after you answer yes. See [Docker address pools](/docs/installation#docker-address-pools)
 - The `temps` binary available (same version as the control plane)
 - Network connectivity to the control plane (see direct vs WireGuard modes below)
 - Port 3100 accessible from the control plane (or a WireGuard tunnel)
@@ -109,11 +109,27 @@ Direct mode is the simplest option when nodes can reach each other over a privat
 
 Go to **Settings > Worker Nodes** in the Temps dashboard and click **Generate Join Token**. The token is shown once — copy and save it securely. The control plane only stores a SHA-256 hash.
 
-**2. Install Temps on the worker machine:**
+**2. Install the control plane's version of Temps on the worker machine:**
+
+A worker must run the same release as the control plane. Run `temps --version`
+on the control plane and take the tag it starts with (`temps v0.1.0-beta.67
+(abc1234) built …` is `v0.1.0-beta.67`), then install that exact release on the
+worker:
 
 ```bash
-curl -fsSL https://temps.sh/install.sh | bash
+curl -fsSL https://temps.sh/install.sh | bash -s -- <control-plane-tag>
 ```
+
+The install command shown in **Settings > Worker Nodes** already pins it. A
+plain `curl -fsSL https://temps.sh/install.sh | bash` installs the newest
+**stable** release, which can be far older than a control plane installed from
+the beta channel.
+
+A control plane built from source between releases reports the last tag
+joined to its commit, with no space between them (`temps v0.1.0-beta.67-abc1234
+built …`). That build is not a published release and the installer cannot
+fetch it: build the worker from the same commit, or copy the control plane's
+`temps` binary to the worker (same OS and CPU architecture), instead.
 
 **3. Join the cluster:**
 
@@ -175,6 +191,7 @@ Requirements:
 - Nodes run Linux with kernel WireGuard (5.6 or newer).
 - Every link needs one end the other can dial on the mesh port (UDP `51820` by default): open it inbound on that end in your provider's firewall. WireGuard is symmetric, so a control plane behind NAT (a laptop, a home server) works as long as the workers accept UDP `51820`.
 - Workers reach the control plane over the mesh on TCP `51820` too (the node API, on the control plane's mesh address only). Pick another port with `bunx @temps-sdk/cli nodes mesh enable --node-api-port <port>`.
+- A host firewall with a DROP policy (ufw, firewalld) must let traffic in on the mesh interface, on every node: Temps only accepts the mesh traffic it needs in its own nftables table, and another table's DROP still drops it. With ufw, run `sudo ufw allow in on temps-wg0`. Otherwise the tunnel and heartbeats look healthy but the control plane cannot reach the worker's agent; the **Agent API** check in the mesh status says so.
 
 There are two ways to join a worker, depending on which side can reach the other.
 
@@ -352,9 +369,40 @@ temps agent service status
 sudo temps agent service uninstall
 ```
 
-The unit runs this `temps` binary with the data directory `temps join` wrote (`--binary` and `--data-dir` override them; `--dry-run` prints the unit without installing it). The enrollment token and TLS key stay in that owner-only directory: the unit only points at it. It refuses to replace a `temps-agent.service` that Temps did not write. Because the service runs as root, it also refuses a binary, data directory or `agent.json` that anyone but root could change, including through a directory above it; the error names the path and how to fix it (e.g. `sudo install -D -o root -g root -m 0755 ./temps /opt/temps/bin/temps`, then `--binary /opt/temps/bin/temps`). Without systemd, run `temps agent` under your own supervisor.
+The unit runs this `temps` binary with the data directory `temps join` wrote (`--binary` and `--data-dir` override them; `--dry-run` prints the unit without installing it). The enrollment token and TLS key stay in that owner-only directory: the unit only points at it. It refuses to replace a `temps-agent.service` that Temps did not write. Because the service runs as root, it also refuses a binary, data directory or `agent.json` that anyone but root could change, including through a directory above it; the error names the path and how to fix it (e.g. `sudo install -o root -g root -m 0755 ./temps /usr/local/bin/temps`, then `--binary /usr/local/bin/temps`). Without systemd, run `temps agent` under your own supervisor.
+
+Without `--binary`, a `temps` outside the system bin directories (such as `~/.temps/bin/temps`) is copied to `/usr/local/bin/temps`, and the old path becomes a link to it so `temps upgrade` keeps replacing the binary the service runs. systemd may not execute programs in a home directory: on SELinux hosts (Rocky, Alma, RHEL, Fedora) they are labelled `admin_home_t` and the unit would fail with `status=203/EXEC`. The installer, run as root on Linux, installs to `/usr/local/bin` for the same reason. After starting the unit, `temps agent service install` checks that it stays up for a few seconds; if it does not, it exits non-zero with the unit's state, its last log lines and, for `203/EXEC` on an SELinux host, the label and the fix. `temps doctor` flags an agent binary SELinux will not let systemd execute.
 
 The agent sends a **heartbeat** to the control plane every 30 seconds. If heartbeats stop (e.g., the agent is stopped or the machine goes down), the control plane marks the node as **offline** after 90 seconds and excludes it from scheduling.
+
+`temps upgrade` replaces the binary on disk, but the running agent keeps the old version until it restarts. After the upgrade, `temps upgrade` finds the active `temps-agent.service` and `temps.service` units that run that binary. At a terminal it offers to restart them; `--restart` restarts them without asking, and `--no-restart` (or a run without a terminal) only prints the `sudo systemctl restart ...` command.
+
+### Removing a worker for good {{ anchor: true, id: 'leaving' }}
+
+Once a node is removed from the control plane (**Settings > Worker Nodes**, or `DELETE /internal/nodes/{id}`), its agent's heartbeats are answered with `404 Node Not Found`. After three in a row the agent records it in `node-removed.json` in its data directory, logs why, and exits cleanly, so `temps-agent.service` stays stopped. It is not restarted on failure, and after a reboot it stops again at once with the same message.
+
+To clean up the machine itself, run:
+
+```bash
+sudo temps agent leave --dry-run   # lists what it would remove
+sudo temps agent leave
+```
+
+`leave` stops and removes the agent's systemd units first. If the agent cannot be stopped, nothing else is removed, so a running agent never loses its network; `leave` lists what it left untouched and exits with an error. Otherwise it removes, in order:
+
+- the overlay Docker network, only if Temps labelled it as its own;
+- the overlay's VXLAN device and Linux bridge;
+- the `temps-wg0` mesh interface;
+- the agent's nftables tables, matched by name (`temps_internal_proxy`, `temps_netpol_boot_guard`, `temps_mesh`, `temps_metadata`, `temps_netpol*`); a control plane's `*_cp` tables are never touched;
+- the `temps-mesh` firewalld zone;
+- the agent's keys and caches in its data directory (the node TLS key and certificate, the cluster CA, `wireguard/`, `dns/`, and the network policy and Shield files);
+- `agent.json`, last, and only when everything before it was removed. A run that stopped partway keeps it, so running `leave` again still finds the worker's overlay network name.
+
+On a machine that also runs the control plane (`temps serve`, detected by its `temps.service` unit or its `temps_internal_proxy_cp` table), the mesh interface and its keys, the `temps_mesh`, `temps_metadata` and network policy tables, the overlay network, bridge and VXLAN device, `dns/` and the firewalld zone are shared with it. `leave` leaves those and says so, and removes only what is the agent's alone.
+
+It prints one line for each item: removed, not present, or not removed and why. Containers still running on the machine are left alone. A Docker network with containers attached cannot be removed; stop them and run `leave` again. `temps agent service uninstall` removes only the units and reminds you to run `leave`. To use the machine again, run `temps join`; it joins as a new node.
+
+A new machine that reuses a removed or dead node's hostname never takes over that node. Only a machine that sends the node's current agent token (`temps join` sends it when re-enrolling from the same `agent.json`) is treated as that node. Any other machine with that name is refused with `409 Node Identity Conflict`, and the response suggests a free name. `temps join` without `--name` joins under that name as a new node; the old node stays as it is until you remove it.
 
 The agent exposes these endpoints (all authenticated with the bearer token):
 
@@ -410,7 +458,7 @@ A node is considered **active** if it has sent a heartbeat within the last 90 se
 
 Containers on different nodes reach each other over a private address pool, the cluster's **compute pool**. Each node gets one `/24` of it. New clusters use `10.202.0.0/16`; clusters created by earlier releases keep the pool they have (often `172.20.0.0/16`).
 
-A node can already use part of that pool: a Docker network (Compose projects get networks from `172.17.0.0/12`), a VPN, or a cloud VPC route. The agent checks only the subnets the node actually routes (its own `/24` and its peers'), reports what the node already uses, and Temps hands out subnets around it. When a node's subnet collides anyway:
+A node can already use part of that pool: a Docker network (Compose projects get networks from Docker's address pools: `172.17.0.0/12` by default, `10.204.0.0/14` once `temps setup` or `temps join` configured them), a VPN, or a cloud VPC route. The agent checks only the subnets the node actually routes (its own `/24` and its peers'), reports what the node already uses, and Temps hands out subnets around it. When a node's subnet collides anyway:
 
 - The node keeps running its deployments. Only cross-node container traffic (managed-service clusters across hosts, `*.temps.local` names) is unavailable on it, and managed-service members spanning hosts are not placed there.
 - **Settings > Worker Nodes** marks it **Cross-node network unavailable** with the colliding range, what owns it, and the fixes.
@@ -496,17 +544,17 @@ If the control plane can run the workload, unpinned deployments simply stay on i
 **Changing an existing node's role or labels.** Run `temps agent labels` on the worker, as the user the agent runs as (`sudo` on Linux, where the service runs as root; never `sudo` on a Mac, where it runs as the user who joined):
 
 ```bash
-temps agent labels list                          # labels, role, and what the control plane last accepted
+temps agent labels list                          # labels, role, and whether they are in use
 temps agent labels set temps.sh/role=dedicated   # make this node dedicated
 temps agent labels set gpu=true zone=b           # add or change labels
 temps agent labels unset temps.sh/role           # back to an ordinary worker
 ```
 
-`set` and `unset` rewrite only the `labels` object of `~/.temps/agent.json` (owner-only, replaced atomically) and check every label the way `temps join --labels` does: a key is `name` or `prefix/name` (letters, digits, `-`, `_`, `.`), a value has no commas or control characters, and `temps.sh/role` is only `builder` or `dedicated`. The running agent picks the change up within about 5 seconds, without a restart, and reports it to the control plane at once; the command waits up to 15 seconds for the control plane to accept it and says so. If that takes longer (the control plane is unreachable, say), the command says the change is **pending**: it is saved, the agent reports it on its next successful heartbeat, and `temps agent labels list` shows whether it has been accepted. A running agent is never restarted for a label change. An agent older than this release reads its labels only at start, so the command restarts the Temps-managed service (`temps-agent.service`, or the `sh.temps.agent` LaunchAgent on a Mac) instead; pass `--no-restart` to leave that to you. If the agent is started with `--labels` or `TEMPS_NODE_LABELS`, those override `agent.json`: the command finds them in the installed service and refuses rather than saving a change the agent would ignore. In the console, the node's labels are under **Settings > Nodes > (node) > Scheduling**, and a dedicated node carries a *Dedicated* badge. The scheduler reads labels at every placement decision. Workloads already running on a node when it becomes dedicated are **not moved or stopped** — they keep running until their next deployment, which is then placed under the new rules (so an unpinned environment moves off the node on its next deploy). Sandboxes already on the node keep running too. To stop using the node for something now, redeploy that environment or drain the node. Labels are set on the worker only: the control plane cannot change them.
+`set` and `unset` rewrite only the `labels` object of `~/.temps/agent.json` (owner-only, replaced atomically) and check every label the way `temps join --labels` does: a key is `name` or `prefix/name` (letters, digits, `-`, `_`, `.`), a value has no commas or control characters, and `temps.sh/role` is only `builder` or `dedicated`. The running agent picks the change up within about 5 seconds, without a restart, and reports it to the control plane at once; the command waits up to 15 seconds for the control plane to receive it and says so. **An administrator then approves the change** in the console, under **Settings > Nodes > (node) > Scheduling**: until then the node keeps the labels it had, so a worker cannot decide by itself what is placed on it. If the report takes longer (the control plane is unreachable, say), the command says the change is **pending**: it is saved, the agent reports it on its next successful heartbeat, and `temps agent labels list` shows whether it has been received and approved. A running agent is never restarted for a label change. An agent older than this release reads its labels only at start, so the command restarts the Temps-managed service (`temps-agent.service`, or the `sh.temps.agent` LaunchAgent on a Mac) instead; pass `--no-restart` to leave that to you. If the agent is started with `--labels` or `TEMPS_NODE_LABELS`, those override `agent.json`: the command finds them in the installed service and refuses rather than saving a change the agent would ignore. In the console, the node's labels are under **Settings > Nodes > (node) > Scheduling**, and a dedicated node carries a *Dedicated* badge. The scheduler reads labels at every placement decision. Workloads already running on a node when it becomes dedicated are **not moved or stopped** — they keep running until their next deployment, which is then placed under the new rules (so an unpinned environment moves off the node on its next deploy). Sandboxes already on the node keep running too. To stop using the node for something now, redeploy that environment or drain the node. The labels a node joins with (`temps join --labels`) need no approval: the token it joins with is yours. Approving is refused if the worker asks for something else by the time you click. A change the worker asks for is recorded in the audit log as `NODE_LABELS_REQUESTED`, with the labels and the address it came from, and its approval as `NODE_LABELS_CHANGED`, with who approved it. From the CLI, `temps nodes approve-labels <node-id>` shows the change and asks; over the API, `POST /api/internal/nodes/{node_id}/labels/approve` with the node's `reported_labels` does the same.
 
 A node has one role: `builder` and `dedicated` are mutually exclusive values of the same `temps.sh/role` label. A build-only node never hosts replicas, pinned or not.
 
-Like every label, the role is reported by the node itself, so it is a placement policy you set on hosts you control, not an isolation boundary against a compromised worker.
+The role, like every label, changes only when the node joins or an administrator approves it, so a compromised worker cannot use it to attract other workloads. It is still a placement policy, not an isolation boundary for what already runs on that host.
 
 Filtering dedicated nodes is a check over the active node list the scheduler already loads for each placement; it adds no queries and no per-request work.
 
@@ -871,6 +919,9 @@ Multi-node is functional but still evolving. Known limitations:
 - **Worker sandboxes are a subset** — sandboxes on worker nodes have no snapshots, disk resize, workspace volumes or Firecracker/microsandbox backends yet; their terminal, agent runtime and preview URLs work as on the control plane. See [Sandboxes on worker nodes](#sandboxes).
 - **Sandboxes don't move** — a sandbox stays on the node it was created on. Draining a node does not move its sandboxes; [evict them](#sandboxes) before removing the node.
 - **Drain rebuilds what it moves** — a deployment whose only replicas are on the draining node is rebuilt elsewhere from its source: the Git ref it was built from, the same image for image deployments, or the retained ZIP for uploaded-source deployments. If any such deployment has nothing to rebuild from (for example its uploaded archive is gone), the drain is refused with a `409` that names it (the first 50 individually, the rest counted), and the node is left unchanged; redeploy or delete that workload first.
+- **Drain keeps the replica count** — a replica on the draining node is redeployed to another eligible node even when its deployment has replicas elsewhere. Anti-affinity is a preference here, as it is when placing a deployment: if its configured replicas cannot all run on separate eligible nodes, the replacement shares a node with another replica, and the drain response (and the console's toast, and `temps nodes drain`) carries a warning naming the deployment. Undrain the node or add one, then redeploy, to spread them again. A replica is only retired, leaving its deployment short until the node is undrained, when no other node can run it at all (or the scheduler refuses the spread because nodes are excluded for a lasting reason, such as their architecture) and another replica is confirmed running.
+- **A retired replica gets a grace period for its requests** — a replica the drain retires is first taken out of routing; Temps waits up to 10 seconds for the proxy to confirm it reloaded its routes, then stops the container with the environment's stop timeout (10 seconds by default) before removing it, so requests already in flight have that long to complete. A request still running when the stop timeout ends is cut off.
+- **Managed services and their cluster members don't move on drain**: a drain moves deployment containers, not a managed service on the node or a member of an HA cluster (a PostgreSQL standby or its monitor). A node with any of them is never reported removable (`can_remove` stays `false`). The node list, the drain status and the drain itself name each one, for example `postgres 'orders' (id 4) member 'orders-node-2' (replica)`. Add a member on another node and remove this one from the service's **Members** tab, or delete the service, then remove the node. If the host is gone for good, a forced removal (`?force=true` on a node with no heartbeat for 90 seconds) retires its HA data members itself, one at a time, the same way as removing a member from the service's **Members** tab: each is dropped from its cluster's pg_auto_failover monitor and deleted, and its container is recorded as orphaned on the lost host. The response lists them in `retired_members`. A monitor that does not confirm the drop is listed with the `pg_autoctl drop node --force` command to finish it. Each member is retired only while the node is still lost by a fresh read: if the worker heartbeats again partway through, the removal stops with a `409` and the members not yet retired stay. The same `409` applies when a member is still the cluster's confirmed primary, or when removing it would leave the cluster without quorum; members already retired stay retired, and are listed. A cluster's monitor and standalone services on the node still block the removal; delete those services first.
 - **Removing a node cleans up what Temps left on it** — before a drained node is removed, Temps removes the containers it placed there that no deployment needs but that may still exist, such as a failed deployment's container, or one a drain's redeploy replaced while the node was unreachable. With the agent running, Temps asks the node about each of those containers individually: one that is still there is removed after its labels confirm the owning project, and only Docker reporting it not found counts as already gone, so nothing it placed there is forgotten. Containers that earlier releases recorded as removed on a worker without confirming it are checked the same way after upgrading. Containers of a current or still-running deployment block removal until the drain has moved them, and so do those of the deployment a rollout in progress would fall back to if its new deployment fails its checks; retry once the rollout finishes. If the node's agent cannot confirm that a container is gone, removal is refused with a `409` listing each container (the first 50 are described individually and the rest are counted). Start `temps agent` on the node, or remove them on that host with `docker rm -f`, then retry. If the host is gone for good, remove it with `?force=true` (**Remove Anyway** in the console's remove dialog, or `temps node remove <id> --yes --force`): the containers are recorded as orphaned on that node, listed in the response, and later project deletion skips them instead of failing. Because removal deletes containers on the host, it asks an administrator with MFA enrolled to verify again in the console, as draining does; API keys and CLI tokens are not prompted.
 - **Sandboxes need a `full`-profile control plane** — a control plane started with `--profile control-plane` serves no sandbox API, so it cannot place sandboxes on workers either.
 

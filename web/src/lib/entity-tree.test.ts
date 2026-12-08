@@ -11,6 +11,8 @@ import {
   pickProjects,
   projectNodes,
   countedState,
+  reachRowState,
+  domainsRowState,
   serverState,
   serviceState,
   withRecent,
@@ -82,10 +84,133 @@ describe('states', () => {
     expect(serviceState(undefined)).toBeUndefined()
     expect(serviceState('operational')).toEqual({
       tone: 'ok',
-      label: 'Healthy',
+      label: 'Up',
     })
     expect(serviceState('down')).toEqual({ tone: 'bad', label: 'Down' })
     expect(serviceState('not_deployed')?.tone).toBe('idle')
+  })
+
+  test('up and reachable are two statuses, never merged into one', () => {
+    const notReachable = { state: 'not_reachable', reachable: 0, total: 1 }
+    // The app answers and visitors cannot get in: not a red "Down".
+    expect(serviceState('operational', null, notReachable)).toEqual({
+      tone: 'ok',
+      label: 'Up',
+      reach: { tone: 'bad', label: 'not reachable' },
+    })
+    expect(serviceState('down', null, notReachable)).toEqual({
+      tone: 'bad',
+      label: 'Down',
+      reach: { tone: 'bad', label: 'not reachable' },
+    })
+    expect(
+      serviceState('operational', null, {
+        state: 'partly_reachable',
+        reachable: 1,
+        total: 2,
+      })
+    ).toEqual({
+      tone: 'ok',
+      label: 'Up',
+      reach: { tone: 'warn', label: '1 of 2 reachable' },
+    })
+    // Reachable, or not judged yet: nothing is added.
+    for (const reachable of [
+      { state: 'reachable', reachable: 1, total: 1 },
+      { state: 'unknown', reachable: 0, total: 1 },
+      null,
+      undefined,
+    ]) {
+      expect(serviceState('operational', null, reachable)).toEqual({
+        tone: 'ok',
+        label: 'Up',
+      })
+      expect(serviceState('down', null, reachable)).toEqual({
+        tone: 'bad',
+        label: 'Down',
+      })
+    }
+  })
+
+  test('an app that only opens on this computer is said on its Domains row, not on every row', () => {
+    const local = { state: 'local_only', reachable: 0, total: 1 }
+    expect(serviceState('operational', null, local)).toEqual({
+      tone: 'ok',
+      label: 'Up',
+    })
+    expect(reachRowState(local)).toEqual({
+      tone: 'idle',
+      label: 'This computer only',
+      said: true,
+    })
+  })
+
+  test('nothing deployed and a background worker have nothing to reach', () => {
+    const notReachable = { state: 'not_reachable', reachable: 0, total: 1 }
+    expect(serviceState('not_deployed', null, notReachable)).toEqual({
+      tone: 'idle',
+      label: 'Not deployed',
+    })
+    expect(serviceState('not_applicable', 'healthy', notReachable)).toEqual({
+      tone: 'ok',
+      label: 'Healthy',
+    })
+    // Nothing checks it: reachability alone does not give it a state.
+    expect(serviceState('no_monitors', null, notReachable)).toBeUndefined()
+  })
+
+  test("a service's Domains row says whether visitors can get to it", () => {
+    expect(
+      reachRowState({ state: 'reachable', reachable: 2, total: 2 })
+    ).toEqual({ tone: 'ok', label: 'Reachable' })
+    expect(
+      reachRowState({ state: 'partly_reachable', reachable: 1, total: 2 })
+    ).toEqual({ tone: 'warn', label: '1 of 2 reachable' })
+    expect(
+      reachRowState({ state: 'not_reachable', reachable: 0, total: 2 })
+    ).toEqual({ tone: 'bad', label: 'Not reachable' })
+    expect(reachRowState(undefined)).toBeUndefined()
+    expect(
+      reachRowState({ state: 'unknown', reachable: 0, total: 1 })
+    ).toBeUndefined()
+  })
+
+  test('the Domains row keeps a domain in trouble that reachability does not judge', () => {
+    const reachable = { state: 'reachable', reachable: 1, total: 1 }
+    const states = (...statuses: string[]) => statuses.map(domainState)
+    // Nothing in trouble: getting in is what the row says.
+    expect(domainsRowState(reachable, states('active'))).toEqual({
+      tone: 'ok',
+      label: 'Reachable',
+    })
+    // A renewal that failed, a redirect domain not pointed yet: said, not
+    // hidden behind "Reachable".
+    expect(
+      domainsRowState(reachable, states('active', 'active_renewal_failed'))
+    ).toEqual({ tone: 'warn', label: '1 renewal failed' })
+    expect(
+      domainsRowState(reachable, states('active', 'pending', 'pending_dns'))
+    ).toEqual({ tone: 'warn', label: '2 pending' })
+    // A broken route is said first.
+    expect(
+      domainsRowState(
+        { state: 'not_reachable', reachable: 0, total: 1 },
+        states('pending')
+      )
+    ).toEqual({ tone: 'bad', label: 'Not reachable' })
+    // An address that only opens here, with a domain on its way.
+    expect(
+      domainsRowState(
+        { state: 'local_only', reachable: 0, total: 1 },
+        states('pending')
+      )
+    ).toEqual({ tone: 'warn', label: '1 pending' })
+    // Not judged yet: the domains answer, as before.
+    expect(domainsRowState(undefined, states('active'))).toEqual({
+      tone: 'ok',
+      label: 'Active',
+    })
+    expect(domainsRowState(undefined, [])).toBeUndefined()
   })
 
   test('a service with no address is read from its worker health checks', () => {
@@ -99,11 +224,24 @@ describe('states', () => {
     expect(serviceState('no_address')).toBeUndefined()
   })
 
+  test('a background worker is read from its runtime health', () => {
+    expect(serviceState('not_applicable', 'unhealthy')?.tone).toBe('bad')
+    expect(serviceState('not_applicable', 'healthy')).toEqual({
+      tone: 'ok',
+      label: 'Healthy',
+    })
+    expect(serviceState('not_applicable', 'unknown')).toBeUndefined()
+    expect(serviceState('not_applicable')).toBeUndefined()
+  })
+
   test('databases, domains and servers each say theirs in words', () => {
     expect(databaseState('running')?.label).toBe('Running')
     expect(databaseState('failed')?.tone).toBe('bad')
     expect(databaseState('creating')?.tone).toBe('warn')
     expect(databaseState('stopped')?.tone).toBe('idle')
+    expect(databaseState('unavailable')).toEqual(
+      expect.objectContaining({ tone: 'bad', label: 'Node lost' })
+    )
     expect(domainState('active_renewal_failed')).toEqual({
       tone: 'warn',
       label: 'Renewal failed',
@@ -139,7 +277,35 @@ describe('worstState', () => {
       tone: 'bad',
       label: 'Down',
     })
-    expect(worstState([ok, ok])).toEqual({ tone: 'ok', label: 'Healthy' })
+    expect(worstState([ok, ok])).toEqual({ tone: 'ok', label: 'Up' })
+  })
+
+  test('a folded project still says a route broke under a service that is up', () => {
+    const notReachable = { state: 'not_reachable', reachable: 0, total: 1 }
+    const partly = { state: 'partly_reachable', reachable: 1, total: 2 }
+    const upNotReachable = serviceState('operational', null, notReachable)
+    expect(worstState([ok, upNotReachable])).toEqual({
+      tone: 'ok',
+      label: 'Up',
+      reach: { tone: 'bad', label: 'not reachable' },
+    })
+    // Counted like the rest, and beside the worst of what answers.
+    expect(worstState([down, upNotReachable, upNotReachable])).toEqual({
+      tone: 'bad',
+      label: 'Down',
+      reach: { tone: 'bad', label: '2 not reachable' },
+    })
+    // Not reachable at all outranks reachable in part.
+    expect(
+      worstState([serviceState('operational', null, partly), upNotReachable])
+        ?.reach
+    ).toEqual({ tone: 'bad', label: 'not reachable' })
+    // One service's own reach is not taken for the project's.
+    expect(worstState([serviceState('down', null, notReachable), ok])).toEqual({
+      tone: 'bad',
+      label: 'Down',
+      reach: { tone: 'bad', label: 'not reachable' },
+    })
   })
 
   test('several in the same bad state are counted', () => {

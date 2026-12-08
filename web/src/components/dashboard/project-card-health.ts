@@ -23,7 +23,18 @@
  *
  * Whatever the inputs, this never resolves to "render nothing" — "we could not
  * measure it" is itself a state the operator needs to see.
+ *
+ * Beside it, and never merged into it: whether visitors can get to the app
+ * (`reach`). "Up" and "Down" say whether the app answers this server's own
+ * proxy; a broken route (DNS, a tunnel, a certificate) is "not reachable", so
+ * an app reads "Up · not reachable" rather than a red "Down" it did not earn.
  */
+
+import {
+  reachNote,
+  type ReachStatus,
+  type ReachSummaryInput,
+} from '@/lib/reach-summary'
 
 export type ProjectHealthTone =
   'healthy' | 'degraded' | 'down' | 'idle' | 'unavailable' | 'pending'
@@ -34,6 +45,18 @@ export interface ProjectHealthIndicator {
   label: string
   /** Full sentence explaining what the label means and how it was derived. */
   detail: string
+  /**
+   * Whether visitors can get to it, when that is not simply yes: its own
+   * status, with its own tone, shown after the label.
+   */
+  reach?: ReachStatus
+}
+
+/** Both statuses in one line of text: "Up · not reachable". */
+export function healthLabel(indicator: ProjectHealthIndicator): string {
+  return indicator.reach
+    ? `${indicator.label} · ${indicator.reach.label}`
+    : indicator.label
 }
 
 /** The slice of `ProjectHealthSummary` this indicator reads. */
@@ -47,10 +70,12 @@ export interface ProjectHealthInput {
 
 /** The slice of `ProjectMonitorHealth` this indicator reads. */
 export interface ProjectMonitorHealthInput {
-  /** `operational` | `degraded` | `down` | `not_deployed` | `no_address` | `no_monitors` */
+  /** `operational` | `degraded` | `down` | `not_deployed` | `no_address` | `not_applicable` | `unknown` | `no_monitors` */
   status: string
   runtime_status?: string | null
   runtime_reason?: string | null
+  /** Whether visitors can get to it; absent until reachability judged it. */
+  reachable?: ReachSummaryInput | null
 }
 
 export interface ProjectHealthIndicatorOptions {
@@ -84,6 +109,17 @@ function measuredDetail(
 }
 
 /**
+ * Statuses where no uptime check runs, so the runtime health reported for the
+ * containers answers instead: nobody can reach the environment yet, or it is a
+ * background worker with no port to check.
+ */
+export function usesRuntimeHealth(
+  monitorStatus: string | null | undefined
+): boolean {
+  return monitorStatus === 'no_address' || monitorStatus === 'not_applicable'
+}
+
+/**
  * A configured production monitor is the direct answer to "is this up",
  * so it outranks traffic — including when traffic is silent. Monitor-derived
  * labels are explicitly qualified as uptime signals so they cannot be read as
@@ -94,13 +130,15 @@ function measuredDetail(
 function monitorIndicator(
   monitor: ProjectMonitorHealthInput
 ): ProjectHealthIndicator | null {
-  if (monitor.status === 'no_address' && monitor.runtime_status != null) {
+  if (usesRuntimeHealth(monitor.status) && monitor.runtime_status != null) {
+    const portless = monitor.status === 'not_applicable'
     if (monitor.runtime_status === 'healthy')
       return {
         tone: 'healthy',
         label: 'Healthy',
-        detail:
-          'The worker reports fresh, passing container health checks. Public reachability is separate.',
+        detail: portless
+          ? 'This background worker reports fresh, passing container health checks.'
+          : 'The worker reports fresh, passing container health checks. Public reachability is separate.',
       }
     if (monitor.runtime_status === 'unhealthy')
       return {
@@ -113,17 +151,18 @@ function monitorIndicator(
     return {
       tone: 'idle',
       label: 'Health unknown',
-      detail:
-        'No fresh supported worker health observation is available. Check the worker connection and runtime monitoring in Monitors.',
+      detail: portless
+        ? 'No fresh container health observation of this background worker is available. Check runtime monitoring in Monitors.'
+        : 'No fresh supported worker health observation is available. Check the worker connection and runtime monitoring in Monitors.',
     }
   }
   switch (monitor.status) {
     case 'operational':
       return {
         tone: 'healthy',
-        label: 'Uptime healthy',
+        label: 'Up',
         detail:
-          'The production uptime monitor reports every check operational.',
+          'The app answers: the production uptime monitor reports every check operational.',
       }
     case 'degraded':
       return {
@@ -135,7 +174,7 @@ function monitorIndicator(
     case 'down':
       return {
         tone: 'down',
-        label: 'Uptime down',
+        label: 'Down',
         detail:
           'Every production uptime monitor is failing its checks, or has not reported in over a day.',
       }
@@ -157,13 +196,37 @@ function monitorIndicator(
         detail:
           'Nothing to check: nobody can reach this environment yet. Uptime checks start once it has an address.',
       }
+    case 'not_applicable':
+      // A background worker exposes no port, so there is no uptime check to
+      // run, and nothing to add one to.
+      return {
+        tone: 'idle',
+        label: 'Background worker',
+        detail:
+          'Production runs a background worker with no port, so there is no uptime check to run.',
+      }
     default:
-      // 'no_monitors', or a status this build does not know about.
+      // 'no_monitors', 'unknown' (no monitor could verify the application, so
+      // its traffic is the better answer), or a status this build does not
+      // know about.
       return null
   }
 }
 
-export function projectHealthIndicator({
+export function projectHealthIndicator(
+  options: ProjectHealthIndicatorOptions
+): ProjectHealthIndicator {
+  const indicator = answersIndicator(options)
+  const status = options.monitor?.status
+  // Nothing deployed has nothing to reach, and a background worker has no
+  // address: neither gets a second status.
+  if (status === 'not_deployed' || status === 'not_applicable') return indicator
+  const reach = reachNote(options.monitor?.reachable)
+  return reach ? { ...indicator, reach } : indicator
+}
+
+/** Whether the app answers: from its monitors, else from its traffic. */
+function answersIndicator({
   health,
   loading = false,
   error = false,
@@ -210,6 +273,13 @@ export function projectHealthIndicator({
   // Zero requests is a real, reportable state — not a missing one. The backend
   // labels it "unknown" because it cannot compute an error rate from nothing.
   if (health.total_requests === 0) {
+    if (monitor?.status === 'unknown')
+      return {
+        tone: 'idle',
+        label: 'Unverified',
+        detail:
+          'The production uptime monitor could not check the application. Open Monitors to see why.',
+      }
     return {
       tone: 'idle',
       label: 'No traffic',

@@ -108,8 +108,8 @@ the number of the ADR they belong to; they do not take a number of their own.
 | [087](./087-autofix-incidents-in-workspaces.md) | Production crashes are fixed as incidents in a workspace | Proposed |  |
 | [088](./088-workers-join-with-no-public-address.md) | Workers Join With No Public Address | Proposed |  |
 | [089](./089-project-edge-rules.md) | Project Edge Rules — the Engine for the Request-Level Firewall | Accepted |  |
-| [090](./090-macos-workers.md) | macOS Workers | Accepted |  |
-| [091](./091-change-worker-labels-after-join.md) | Changing a Worker's Labels After It Joined | Accepted |  |
+| [090](./090-macos-workers.md) | macOS Workers | Accepted | amended by [123](./123-mac-worker-edge-runs-in-the-vm.md) |
+| [091](./091-change-worker-labels-after-join.md) | Changing a Worker's Labels After It Joined | Accepted | amended by [124](./124-worker-labels-need-approval.md) |
 | [092](./092-plugin-ai-tools.md) | Plugin AI tools are marked API operations | Accepted |  |
 | [093](./093-managed-database-tls.md) | Server-Side TLS for Managed Databases | Proposed |  |
 | [094](./094-cloud-console-session-revocation.md) | Temps Cloud console sessions end when Cloud revokes the user | Accepted |  |
@@ -138,9 +138,12 @@ the number of the ADR they belong to; they do not take a number of their own.
 | [117](./117-ingress-provider-trait.md) | An ingress provider is one trait implementation | Proposed | supersedes [058](./058-ingress-modes-and-a-shared-app-domain.md) |
 | [118](./118-workload-capabilities-written-once.md) | A workload capability is written once; each kind keeps its own entities | Accepted | amends [052](./052-common-workload-model.md) |
 | [119](./119-multi-region-edge-ingress.md) | Multi-region edge ingress, and the test it has to pass against a CDN | Proposed |  |
-| [120](./120-plugin-tiers-permissions-builds-and-controls.md) | Plugin tiers, permissions, builds and controls | Proposed |  |
+| [120](./120-plugin-tiers-permissions-builds-and-controls.md) | Plugin tiers, permissions, builds and controls | Proposed | amended by [125](./125-plugins-read-any-api-data-by-permission-and-project.md) |
 | [121](./121-external-plugins-run-in-containers.md) | External plugins run in containers | Superseded | superseded in part by [122](./122-a-plugin-is-a-temps-service.md) |
 | [122](./122-a-plugin-is-a-temps-service.md) | A plugin is a Temps service | Proposed | supersedes in part [121](./121-external-plugins-run-in-containers.md) |
+| [123](./123-mac-worker-edge-runs-in-the-vm.md) | A Mac worker's edge runs in the Docker app's VM | Proposed | amends [090](./090-macos-workers.md) |
+| [124](./124-worker-labels-need-approval.md) | A worker asks for labels, an operator approves them | Accepted | amends [091](./091-change-worker-labels-after-join.md) |
+| [125](./125-plugins-read-any-api-data-by-permission-and-project.md) | Plugins read any API data, by permission and by project | Proposed | amends [120](./120-plugin-tiers-permissions-builds-and-controls.md) |
 
 ## Supporting documents
 

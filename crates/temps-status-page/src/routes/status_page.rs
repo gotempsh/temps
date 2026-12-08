@@ -133,6 +133,8 @@ pub trait StatusPageAppState: Send + Sync + 'static {
             UpdateIncidentUpdateVisibilityRequest,
             IncidentBucketedResponse,
             ProjectMonitorHealth,
+            temps_core::environment_address::ReachSummary,
+            temps_core::environment_address::ReachSummaryState,
             ProjectsMonitorHealthResponse,
             CreateStatusPageRequest,
             UpdateStatusPageRequest,
@@ -304,6 +306,8 @@ where
             monitor_id: Some(monitor.id),
             status: None,
             is_public: None,
+            accepted_statuses: (!monitor.accepted_statuses.is_empty())
+                .then(|| monitor.accepted_statuses.clone()),
         },
     )
     .await;
@@ -390,12 +394,15 @@ where
         .map_err(map_error)
 }
 
-/// Update a monitor's name, check interval or check path
+/// Update a monitor's name, check interval, check path or accepted statuses
 ///
 /// Fields left out keep their stored value; at least one is required. The
 /// monitor keeps its ID and uptime history. `check_interval_seconds` is
 /// clamped like on create (minimum 30). Changing `check_path` discards probe
-/// results still in flight for the old path.
+/// results still in flight for the old path. `accepted_statuses` takes codes,
+/// classes and ranges (`401`, `2xx`, `200-299`); an empty list goes back to
+/// the default, any response below 500. A monitor of a target outside Temps
+/// refuses it: use `check.expected_status`.
 #[utoipa::path(
     patch,
     path = "/monitors/{monitor_id}",
@@ -438,6 +445,7 @@ where
         app_state.project_access_checker()
     );
 
+    let sets_accepted = request.accepted_statuses.is_some();
     let monitor = app_state
         .status_page_service()
         .monitor_service()
@@ -459,6 +467,7 @@ where
             monitor_id: Some(monitor_id),
             status: None,
             is_public: None,
+            accepted_statuses: sets_accepted.then(|| monitor.accepted_statuses.clone()),
         },
     )
     .await;
@@ -529,6 +538,7 @@ where
             monitor_id: Some(monitor_id),
             status: None,
             is_public: None,
+            accepted_statuses: None,
         },
     )
     .await;
@@ -784,6 +794,7 @@ where
             monitor_id: incident.monitor_id,
             status: Some(incident.status.clone()),
             is_public: Some(first_update_is_public),
+            accepted_statuses: None,
         },
     )
     .await;
@@ -952,6 +963,7 @@ where
             monitor_id: incident.monitor_id,
             status: Some(incident.status.clone()),
             is_public: Some(update_is_public),
+            accepted_statuses: None,
         },
     )
     .await;
@@ -1026,6 +1038,7 @@ where
             monitor_id: incident.monitor_id,
             status: Some(incident.status.clone()),
             is_public: None,
+            accepted_statuses: None,
         },
     )
     .await;
@@ -1158,6 +1171,7 @@ where
                 .to_string(),
             ),
             is_public: Some(update.is_public),
+            accepted_statuses: None,
         },
     )
     .await;
@@ -1342,7 +1356,7 @@ async fn require_projects_monitor_health_access(
 
     // Instance administrators retain the same bypass as the single-project
     // project access and permission guards.
-    if auth.is_admin() || auth.has_role(&temps_authz::permissions::Role::PlatformAdmin) {
+    if auth.bypasses_project_membership() {
         return Ok(());
     }
 
@@ -2061,6 +2075,7 @@ mod tests {
                     environment_id: environment.id,
                     check_interval_seconds: Some(60),
                     check_path: None,
+                    accepted_statuses: None,
                 },
             )
             .await
@@ -2183,6 +2198,7 @@ mod tests {
                 environment_id: fx.environment_id,
                 check_interval_seconds: Some(60),
                 check_path: None,
+                accepted_statuses: None,
             }),
         )
         .await
@@ -2270,6 +2286,7 @@ mod tests {
                     environment_id: fx.environment_id,
                     check_interval_seconds: Some(60),
                     check_path: None,
+                    accepted_statuses: None,
                 },
             )
             .await
@@ -2286,6 +2303,7 @@ mod tests {
                 environment_id: fx.environment_id,
                 check_interval_seconds: Some(60),
                 check_path: None,
+                accepted_statuses: None,
             }),
         )
         .await;
@@ -2360,6 +2378,146 @@ mod tests {
         );
     }
 
+    /// Keeps what it was asked to record.
+    #[derive(Default)]
+    struct RecordingAuditLogger(Mutex<Vec<serde_json::Value>>);
+
+    #[async_trait]
+    impl AuditLogger for RecordingAuditLogger {
+        async fn create_audit_log(
+            &self,
+            operation: &dyn temps_core::AuditOperation,
+        ) -> temps_core::AuditResult<()> {
+            let mut entry: serde_json::Value =
+                serde_json::from_str(&operation.serialize()?).expect("audit JSON");
+            entry["operation"] = operation.operation_type().into();
+            self.0.lock().expect("audit entries").push(entry);
+            Ok(())
+        }
+    }
+
+    async fn patch_monitor(
+        fx: &Fixture,
+        auth: Option<AuthContext>,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        use tower::ServiceExt;
+        let app = axum::Router::new()
+            .route(
+                "/monitors/{monitor_id}",
+                axum::routing::patch(update_monitor::<TestAppState>),
+            )
+            .layer(Extension(test_request_metadata()))
+            .with_state(fx.app_state.clone());
+        let mut request = axum::http::Request::builder()
+            .method("PATCH")
+            .uri(format!("/monitors/{}", fx.monitor_id))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .expect("request");
+        if let Some(auth) = auth {
+            request.extensions_mut().insert(auth);
+        }
+        let response = app.oneshot(request).await.expect("response");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    /// The whole contract of setting accepted statuses: who may, on whose
+    /// monitor, with what, and what is recorded.
+    #[tokio::test]
+    async fn accepted_statuses_are_authorized_validated_and_audited() {
+        let body = serde_json::json!({"accepted_statuses": ["2xx", "401"]});
+        let user = || AuthContext::new_session(test_user(), Role::User);
+
+        let audit = Arc::new(RecordingAuditLogger::default());
+        let fx = build_fixture_with_audit(status_page_admin_for_this_project, audit.clone()).await;
+        let (status, _) = patch_monitor(&fx, None, body.clone()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        for invalid in [
+            serde_json::json!({"accepted_statuses": ["teapot"]}),
+            serde_json::json!({"accepted_statuses": ["700"]}),
+            serde_json::json!({}),
+        ] {
+            let (status, problem) = patch_monitor(&fx, Some(user()), invalid.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+            assert!(
+                problem["detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.contains("accepted_statuses")),
+                "{problem}"
+            );
+        }
+        assert!(audit.0.lock().expect("entries").is_empty());
+
+        let (status, monitor) = patch_monitor(&fx, Some(user()), body.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            monitor["accepted_statuses"],
+            serde_json::json!(["2xx", "401"])
+        );
+        let (status, monitor) = patch_monitor(
+            &fx,
+            Some(user()),
+            serde_json::json!({"accepted_statuses": []}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(monitor["accepted_statuses"], serde_json::json!([]));
+        // An update of something else says nothing about the list.
+        let (status, _) =
+            patch_monitor(&fx, Some(user()), serde_json::json!({"name": "API"})).await;
+        assert_eq!(status, StatusCode::OK);
+        {
+            let entries = audit.0.lock().expect("entries");
+            assert_eq!(entries.len(), 3);
+            for entry in entries.iter() {
+                assert_eq!(entry["operation"], "STATUS_PAGE_MONITOR_UPDATED");
+                assert_eq!(entry["project_id"], fx.project_id);
+                assert_eq!(entry["resource_id"], fx.monitor_id);
+            }
+            assert_eq!(
+                entries[0]["accepted_statuses"],
+                serde_json::json!(["2xx", "401"])
+            );
+            assert_eq!(entries[1]["accepted_statuses"], serde_json::json!([]));
+            assert!(entries[2].get("accepted_statuses").is_none());
+        }
+
+        // Read access to the project, or none, is not enough, and neither
+        // changes anything.
+        for make_checker in [viewer_for_this_project, denies_everything] {
+            let audit = Arc::new(RecordingAuditLogger::default());
+            let fx = build_fixture_with_audit(make_checker, audit.clone()).await;
+            let (status, _) = patch_monitor(&fx, Some(user()), body.clone()).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert!(audit.0.lock().expect("entries").is_empty());
+            let monitor = fx
+                .app_state
+                .status_page_service()
+                .monitor_service()
+                .get_monitor(fx.monitor_id)
+                .await
+                .expect("monitor");
+            assert!(monitor.accepted_statuses.is_empty());
+        }
+        // Nor is a role without status page writes, on any project.
+        let fx = build_fixture(allows_this_project).await;
+        let (status, _) = patch_monitor(
+            &fx,
+            Some(AuthContext::new_session(test_user(), Role::Reader)),
+            body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
     #[tokio::test]
     async fn status_page_mutations_succeed_when_audit_persistence_fails() {
         let attempts = Arc::new(AtomicUsize::new(0));
@@ -2380,6 +2538,7 @@ mod tests {
                     environment_id: fx.environment_id,
                     check_interval_seconds: Some(60),
                     check_path: None,
+                    accepted_statuses: None,
                 },
             )
             .await
@@ -2396,6 +2555,7 @@ mod tests {
                 environment_id: fx.environment_id,
                 check_interval_seconds: Some(60),
                 check_path: None,
+                accepted_statuses: None,
             }),
         )
         .await;
@@ -2708,6 +2868,155 @@ mod tests {
         .map(|p| p.status_code);
 
         assert_eq!(rejection, Some(StatusCode::FORBIDDEN));
+    }
+
+    #[tokio::test]
+    async fn projects_monitor_health_answers_401_without_credentials() {
+        use tower::ServiceExt;
+        let fx = build_fixture(|_| None).await;
+        let response = create_router::<TestAppState>()
+            .with_state(fx.app_state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!(
+                        "/monitors-health/projects?project_ids={}",
+                        fx.project_id
+                    ))
+                    .body(axum::body::Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("router is infallible");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn projects_monitor_health_answers_403_without_access_to_the_project() {
+        let fx = build_fixture(denies_everything).await;
+        let rejection = get_projects_monitor_health(
+            RequireAuth(AuthContext::new_session(test_user(), Role::User)),
+            State(fx.app_state.clone()),
+            Query(ProjectsHealthQuery {
+                project_ids: fx.project_id.to_string(),
+                environment_id: Some(fx.environment_id),
+            }),
+        )
+        .await
+        .err()
+        .expect("a user outside the project's team is refused");
+        assert_eq!(rejection.status_code, StatusCode::FORBIDDEN);
+        assert_eq!(
+            rejection
+                .body
+                .get("detail")
+                .and_then(|value| value.as_str()),
+            Some("You do not have access to all requested projects")
+        );
+    }
+
+    /// What reachability last said about one environment, and nothing about
+    /// any other: the list never asks it to judge.
+    struct JudgedOnce {
+        environment_id: i32,
+        reach: temps_core::environment_address::ReachSummary,
+    }
+
+    #[async_trait]
+    impl temps_core::environment_address::EnvironmentAddresses for JudgedOnce {
+        async fn address(
+            &self,
+            _project_id: i32,
+            _environment_id: i32,
+        ) -> Result<
+            temps_core::environment_address::EnvironmentAddress,
+            temps_core::environment_address::EnvironmentAddressError,
+        > {
+            panic!("a list must not judge an address per row")
+        }
+        fn cached(
+            &self,
+            environment_id: i32,
+        ) -> Option<temps_core::environment_address::EnvironmentAddress> {
+            (environment_id == self.environment_id).then(|| {
+                temps_core::environment_address::EnvironmentAddress {
+                    environment_id,
+                    primary: None,
+                    no_address_reason: None,
+                    warning: None,
+                    reach: Some(self.reach.clone()),
+                }
+            })
+        }
+        async fn deployment_completed(
+            &self,
+            _project_id: i32,
+            _environment_id: i32,
+        ) -> Option<temps_core::environment_address::ReachabilityWarning> {
+            None
+        }
+    }
+
+    async fn monitor_health_json(fx: &Fixture, environment_id: i32) -> serde_json::Value {
+        let response = get_projects_monitor_health(
+            RequireAuth(AuthContext::new_session(test_user(), Role::Admin)),
+            State(fx.app_state.clone()),
+            Query(ProjectsHealthQuery {
+                project_ids: fx.project_id.to_string(),
+                environment_id: Some(environment_id),
+            }),
+        )
+        .await
+        .map_err(|problem| problem.status_code)
+        .expect("an admin reads project health")
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("read body");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("JSON body");
+        json["projects"][fx.project_id.to_string()].clone()
+    }
+
+    #[tokio::test]
+    async fn projects_monitor_health_says_whether_visitors_can_get_in_once_that_was_judged() {
+        use temps_core::environment_address::{
+            EnvironmentAddressSlot, ReachSummary, ReachSummaryState,
+        };
+        let fx = build_fixture(|_| None).await;
+
+        // Nothing judged the environment (and in a binary without the
+        // ingress plugin nothing ever does): the field is there, and null.
+        let before = monitor_health_json(&fx, fx.environment_id).await;
+        assert!(before["status"].is_string(), "{before}");
+        assert!(before["reachable"].is_null(), "{before}");
+
+        let slot = Arc::new(EnvironmentAddressSlot::new());
+        slot.set(Arc::new(JudgedOnce {
+            environment_id: fx.environment_id,
+            reach: ReachSummary {
+                state: ReachSummaryState::PartlyReachable,
+                reachable: 1,
+                total: 2,
+                reason: Some("shop.example.com has no DNS record.".to_string()),
+            },
+        }));
+        fx.app_state
+            .status_page_service
+            .monitor_service()
+            .attach_environment_addresses(slot);
+
+        let after = monitor_health_json(&fx, fx.environment_id).await;
+        // The monitor's own answer is untouched by it.
+        assert_eq!(after["status"], before["status"]);
+        assert_eq!(
+            after["reachable"],
+            serde_json::json!({
+                "state": "partly_reachable",
+                "reachable": 1,
+                "total": 2,
+                "reason": "shop.example.com has no DNS record.",
+            })
+        );
     }
 
     #[tokio::test]

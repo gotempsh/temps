@@ -342,6 +342,7 @@ async fn fixture() -> Option<Fx> {
                 environment_id,
                 check_interval_seconds: Some(60),
                 check_path: Some("/healthz".to_string()),
+                accepted_statuses: None,
             },
         )
         .await
@@ -377,6 +378,7 @@ async fn fixture() -> Option<Fx> {
                 monitor_id: monitor.id,
                 display_name: "API".to_string(),
                 group_name: None,
+                counts_unreachable: None,
             }],
             appearance: None,
         })
@@ -616,6 +618,7 @@ async fn second_page(fx: &Fx, sender: &str) -> (i32, String) {
                 monitor_id: fx.monitor_id,
                 display_name: "API".to_string(),
                 group_name: None,
+                counts_unreachable: None,
             }],
             appearance: None,
         })

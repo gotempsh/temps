@@ -21,11 +21,13 @@ Conventions used below:
 Tracking: [#1195](https://github.com/gotempsh/temps/issues/1195),
 [#1214](https://github.com/gotempsh/temps/issues/1214), and
 [#1215](https://github.com/gotempsh/temps/issues/1215). This checklist is a runbook,
-not evidence of completion. **RC publication and stable promotion remain blocked
-until the gates below have actual, reviewed results.** Do not infer qualification
-from merged fixes, a green unit test, a maturity badge, or a short idle soak.
+not evidence of completion. **v0.1.0 is released directly, without a release
+candidate: tagging it remains blocked until the gates below have actual, reviewed
+results.** The candidate is the nightly built from the exact commit being tagged.
+Do not infer qualification from merged fixes, a green unit test, a maturity badge,
+or a short idle soak.
 
-Record the exact source commit, candidate tag, binary/image digests, platform,
+Record the exact source commit, candidate nightly tag, binary/image digests, platform,
 database version, fixture identities, test commands, UTC start/end times,
 expected/actual results, and reviewer for each run. Keep raw reports, credentials,
 logs and user feedback private; link sanitized evidence from the release record.
@@ -33,7 +35,7 @@ Use `untested`, `passed`, `failed`, `blocked`, or `inconclusive`, and give every
 blocked/inconclusive result a reason and owner. A new candidate invalidates prior
 candidate results unless the reviewer explicitly documents why evidence applies.
 
-### Before publishing rc.1 (or a replacement RC)
+### Before tagging v0.1.0
 
 | Gate | Required evidence | Current qualification state |
 | --- | --- | --- |
@@ -42,7 +44,7 @@ candidate results unless the reviewer explicitly documents why evidence applies.
 | Seeded upgrade from v0.0.8 | Previous released binary and candidate digests; migrations, pre-migration backup, projects/environments/secrets/services/deployments preserved; app served through proxy | Untested |
 | Actual rollback to v0.0.8 | Restore pre-migration database and matching data directory with the old binary, read back seeded data and app response; verify schema-ahead refusal without data mutation | Untested |
 | Healthy 24-hour workload soak | Continuous workload health, deployed app requests, service checks, deploy/error/upgrade metrics, bounded memory/disk/log growth, no unexplained restart or stuck jobs; log report and UTC window | Untested; no 24-hour run claimed |
-| Security | GA-scope findings reviewed, external penetration test report and remediation/retest, authorization/SSRF/secret masking/defaults reviewed independently of labels | External assessment and sign-off pending (#1210, #1216) |
+| Security | GA-scope findings reviewed, authorization/SSRF/secret masking/defaults reviewed independently of labels. An external penetration test is not a v0.1.0 gate (#1216) | Sign-off pending (#1210) |
 | Release packaging | Required architecture binaries/images, checksums, signatures, SBOM and provenance verified for candidate artifacts; installer channel behavior and upgrade policy reviewed | Candidate artifact verification pending (#1207, #1208, #1213) |
 | Maturity and actual defaults | Maintainer approves scope; source registry, UI/API/CLI consistency and each experimental capability's actual enablement, prerequisites and authorization checked | Decision and defaults audit pending (#1214) |
 
@@ -60,7 +62,7 @@ Linux amd64, `gh workflow run upgrade-tests.yml -f previous-version=v0.0.8 -f
 candidate-version=<candidate tag>` runs it against the published archives. The
 v0.0.8 Linux binary needs glibc 2.38 or newer (Ubuntu 24.04), so it does not
 start on Debian 12 or Ubuntu 22.04. A run is evidence for #1195 only when the
-candidate is the release candidate itself. Use a
+candidate is the nightly built from the commit being tagged. Use a
 dedicated test database container/engine and unused database names. Never stop,
 remove or mutate operator-owned Docker resources. Additional feature-specific scenarios below remain required
 for shipped scope; automation definitions alone do not count as successful runs.
@@ -78,32 +80,34 @@ request/deploy/error counts, resource usage and restart history throughout the
 window. Twenty minutes in CI cannot establish 24-hour reliability. The full run
 needs a supervised dedicated host; keep the workload and evidence isolated.
 
-### After RC publication, before stable promotion
-
-- Freeze the candidate scope and document exceptions. A maintainer publishes
-  the qualified RC; this checklist and its checker never publish anything.
-- Invite beta users to upgrade through the approved communication channel.
-  Observe **5–7 actual days** of tester feedback after publication, recording
-  upgraded versions, upgrade outcomes, deploy success, error summaries and
-  unresolved regressions. No responses is not affirmative compatibility evidence.
-- If a blocker requires rc.2, document the fix and repeat affected qualification;
-  the reviewer decides and records whether the feedback window must restart.
-- Reverify the published artifact digests, signatures/SBOM/provenance, supported
-  architecture downloads, and stable installer selection. Verify that stable
-  selection excludes prereleases and pinned upgrades select the requested version.
-- Publish reviewed release notes (generated changelog plus verified limitations),
-  final GA/Beta/Experimental list, and a link to the supported compatibility and
+- Freeze the candidate scope and document exceptions. A commit merged after the
+  candidate is a new candidate: repeat the affected qualification.
+- Prepare reviewed release notes (generated changelog plus verified limitations),
+  the final GA/Beta/Experimental list, and a link to the supported compatibility and
   upgrade/rollback policy. Never hand-edit `CHANGELOG.md`. The hand-written part
   lives in `docs/release-notes/<tag>.md`: `release.yml` publishes it above the
-  generated changelog, on the release and on its `-rc.N` candidates, and refuses
-  a tag whose file still carries the `release-notes: draft` marker. Removing the
-  marker is the review sign-off.
+  generated changelog and refuses a tag whose file still carries the
+  `release-notes: draft` marker. Removing the marker is the review sign-off.
 - Name the patch owner, security reporting route, and **30-day patch window**
-  starting at the actual stable publication time, with an explicit end date.
-  Regressions must have severity, reproduction, mitigation and patch/retest plan.
-- Require a named maintainer's promotion approval after reviewing all evidence.
-  Do not publish automatically, merge the qualification PR, or close operational
-  issues merely because the checklist is present. beta.57 is optional.
+  starting at the actual stable publication time. Regressions must have severity,
+  reproduction, mitigation and patch/retest plan.
+- Require a named maintainer's approval after reviewing all evidence. A maintainer
+  tags the release; this checklist and its checker never publish anything.
+
+### After publishing v0.1.0
+
+No candidate is published to testers first, so there is no pre-release feedback
+window: these checks and the patch window are what catch a regression.
+
+- Verify the published artifact digests, signatures/SBOM/provenance and supported
+  architecture downloads.
+- Verify that the stable installer and `temps upgrade` select v0.1.0, that stable
+  selection excludes prereleases, and that pinned upgrades select the requested
+  version. Upgrade one existing v0.0.8 installation through the stable channel.
+- Record the patch window's explicit end date, and track reported upgrade outcomes
+  and unresolved regressions during it. No reports is not affirmative compatibility
+  evidence.
+- Do not close operational issues merely because the checklist is present.
 
 ### Private evidence ledger
 
@@ -113,17 +117,17 @@ the checkout so raw operational evidence cannot enter a commit:
 ```bash
 python3 scripts/check-release-qualification.py /tmp/temps-v010-evidence/ledger.json --init
 python3 scripts/check-release-qualification.py /tmp/temps-v010-evidence/ledger.json \
-  --phase rc --commit "$(git rev-parse HEAD)"
-# After RC feedback and the remaining promotion gates:
+  --phase candidate --commit "$(git rev-parse HEAD)"
+# After publishing, with the published release verified:
 python3 scripts/check-release-qualification.py /tmp/temps-v010-evidence/ledger.json \
-  --phase stable --commit "$(git rev-parse HEAD)"
+  --phase published --commit "$(git rev-parse HEAD)"
 ```
 
 Initialization marks every gate untested. Fill `candidate_commit`,
 `candidate_version`, and each gate's `status`, `reviewer`, and `evidence` list.
 Each evidence item contains a path relative to the ledger directory and the
-file's lowercase SHA-256 (`sha256sum` or `shasum -a 256`). For `workload-soak` and
-`tester-feedback`, also record timezone-qualified `started_at` and `ended_at`.
+file's lowercase SHA-256 (`sha256sum` or `shasum -a 256`). For `workload-soak`, also
+record timezone-qualified `started_at` and `ended_at`.
 The checker rejects missing gates, missing/changed files, stale source commits,
 short windows and future end times. It cannot authenticate reports or determine
 whether a workload was healthy; a reviewer must inspect the evidence and verify
@@ -776,10 +780,10 @@ test the supported WireGuard setup: an operator-run tunnel plus direct mode.
 
 ### 10.10 External penetration test (#1216)
 
-**Pending external evidence.** No assessor engagement, budget approval, test
-report, or independent retest is recorded by this checklist. If budgeted,
-arrange the engagement during hardening and leave time to fix findings before
-RC; automated regression tests do not fulfill this external assessment.
+**Not a v0.1.0 gate.** The maintainers deferred the external assessment past
+v0.1.0, and the v0.1.0 release notes say that no external penetration test has
+been done. Automated regression tests do not fulfill it. When it is arranged,
+use the scope below.
 
 - **Before testing**: Record the authorized assessor, exact candidate commit
   and artifact digests, dates, staging hosts, permitted techniques, request
@@ -1124,7 +1128,8 @@ and registry contents produce the same files, and a second run changes nothing.
   command reference `skills/temps-cli/references/COMMANDS.md`. A bump rewrites
   that stamp; a stamp that no longer matches the manifest stops preparation.
 - **Channel pins.** A catalog entry's `channel_pinned` globs name files that run
-  the package by dist-tag, such as the skills' `bunx @temps-sdk/cli@latest`.
+  the package by dist-tag, such as `bunx @temps-sdk/cli@latest` in the skills
+  and the READMEs.
   When a bump changes the channel (a stable version to a beta, or back), every
   `<name>@latest` moves to `<name>@beta` or the reverse, so the documented
   commands exist in the CLI the skills run; finding no pin stops preparation.

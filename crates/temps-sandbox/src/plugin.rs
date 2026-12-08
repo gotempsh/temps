@@ -206,6 +206,27 @@ impl TempsPlugin for SandboxPlugin {
     ) -> Pin<Box<dyn Future<Output = Result<(), PluginError>> + Send + 'a>> {
         Box::pin(async move {
             wire_egress_recording(context).await;
+            if let (Some(service), Some(checker)) = (
+                context.get_service::<SandboxService>(),
+                context.get_service::<dyn temps_core::ProjectAccessChecker>(),
+            ) {
+                service.set_project_access(checker);
+            }
+            if let Some(service) = context.get_service::<SandboxService>() {
+                match context.get_service::<dyn temps_core::SandboxApiTokenIssuer>() {
+                    Some(issuer) => service.set_api_tokens(issuer),
+                    None => warn!(
+                        "Sandbox plugin: no deployment token issuer registered; workspaces \
+                         attached to a project are created without TEMPS_API_TOKEN"
+                    ),
+                }
+            }
+            if let (Some(service), Some(audit)) = (
+                context.get_service::<SandboxService>(),
+                context.get_service::<dyn temps_core::AuditLogger>(),
+            ) {
+                service.set_audit_logger(audit);
+            }
 
             // Recover live handles for any sandbox row still marked running.
             // Without this, a server restart leaves zombie DB rows whose
@@ -406,6 +427,14 @@ impl TempsPlugin for SandboxPlugin {
                 sweeper.run().await;
             });
 
+            // Destroy ephemeral sandboxes left stopped past the retention
+            // period; the sweeper above only stops them.
+            if let Some(service) = sandbox_service.clone() {
+                tokio::spawn(async move {
+                    service.run_stopped_sandbox_retention().await;
+                });
+            }
+
             // Keep the hosts an operator asked to keep prepared on the
             // current default image: re-pull after an upgrade changes it and
             // remove the image it replaced. Only hosts with the policy on.
@@ -498,7 +527,10 @@ impl TempsPlugin for SandboxPlugin {
             ))
             .with_state(app_state)
             .merge(recording_router);
-        Some(PluginRoutes::new(router))
+        Some(PluginRoutes::new(temps_auth::never_for_plugins(
+            router,
+            "Sandboxes",
+        )))
     }
 
     fn openapi_schema(&self) -> Option<utoipa::openapi::OpenApi> {

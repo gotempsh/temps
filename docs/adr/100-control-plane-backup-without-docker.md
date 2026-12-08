@@ -52,6 +52,14 @@ runs 18).
   database's major version. Otherwise the backup fails with the tool it
   found missing or too old and what to install ("Install the PostgreSQL 18
   client tools ... or make the Docker daemon reachable").
+- A control plane whose database user cannot read `pg_authid` does not
+  administer its cluster (a managed PostgreSQL service, a hosted plane on a
+  shared cluster). With or without Docker, `pg_dumpall --globals-only` is
+  skipped there and `pg_dump` runs with
+  `--no-owner --no-acl --no-tablespaces`: the cluster's roles and tablespaces
+  are not this database's to list, and a dump that named them would neither
+  restore elsewhere nor belong in this plane's backup.
+  `metadata.json` says which it was (`cluster_globals`).
 - The startup log on a server without Docker probes the tools once and says
   what control-plane backups will do: run with the PostgreSQL N client, or
   fail and why.

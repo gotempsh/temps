@@ -170,6 +170,16 @@ pub enum WalgBaseBackupError {
         service: String,
         reason: String,
     },
+    #[error(
+        "WAL-G in '{container}' (service {service_id}) cannot reach the S3 store: {detail}. Not \
+         retried: fix the S3 source's endpoint, or the network between the service's node and \
+         the store, and run the backup again"
+    )]
+    StoreUnreachable {
+        service_id: i32,
+        container: String,
+        detail: String,
+    },
 }
 
 impl WalgBaseBackupError {
@@ -177,10 +187,15 @@ impl WalgBaseBackupError {
     /// a recreate the guard refuses because of the container's storage.
     pub fn is_refusal(&self) -> bool {
         match self {
-            Self::RestartNotConfirmed { .. } | Self::Target { .. } => true,
+            Self::RestartNotConfirmed { .. }
+            | Self::Target { .. }
+            | Self::StoreUnreachable { .. } => true,
             Self::Archiving { source, .. } => match source.as_ref() {
                 EngineError::RecreateGuard(guard) => guard.is_refusal(),
-                EngineError::RestartNotConfirmed(_) => true,
+                // The container cannot connect to the archive target: a
+                // retry only waits on it again (minutes of backoff for a
+                // check bounded in seconds).
+                EngineError::RestartNotConfirmed(_) | EngineError::TargetUnreachable { .. } => true,
                 _ => false,
             },
             Self::RestartProbe { .. }
@@ -200,11 +215,88 @@ pub struct WalgExecOutput {
     pub stderr: String,
 }
 
-/// Run `sh -c <cmd>` inside `container_name` with `env`, keeping the last
-/// [`WALG_EXEC_CAPTURE_BYTES`] of each stream. Returns on `cancel`.
+/// Run `sh -c <cmd>` inside `container_name` with `env`, as the container's
+/// default user (root), keeping the last [`WALG_EXEC_CAPTURE_BYTES`] of each
+/// stream. Returns on `cancel`. A command that writes into a PostgreSQL data
+/// directory runs as `postgres` instead: [`run_walg_exec_as`].
 pub async fn run_walg_exec(
     docker: &Docker,
     container_name: &str,
+    cmd: &str,
+    env: &[String],
+    cancel: &CancellationToken,
+) -> Result<WalgExecOutput, WalgBaseBackupError> {
+    run_walg_exec_as(docker, container_name, None, cmd, env, cancel).await
+}
+
+/// The user WAL-G runs as against a PostgreSQL data directory. WAL-G writes
+/// into it (`wal-push` keeps its upload status under
+/// `pg_wal/walg_data/walg_archive_status`); as root it left directories the
+/// server's own user cannot remove, and pg_auto_failover's rejoin of a
+/// demoted primary, which removes and replaces the data directory, then
+/// failed half way, leaving the member without data (F-ha-21).
+pub const POSTGRES_OS_USER: &str = "postgres";
+
+/// Give back to [`POSTGRES_OS_USER`] everything under the data directory
+/// `$1` (the container's `$PGDATA` when empty) it does not own: what a WAL-G run as root left behind before WAL-G
+/// ran as `postgres`. Runs as root right before each base backup, so a
+/// member that carries such files is repaired by its next backup (a member
+/// restart repairs it too). Prints `temps-pgdata-owner:<count repaired>`.
+pub const PGDATA_OWNERSHIP_REPAIR: &str = r#"d="${1:-${PGDATA:-}}"
+[ -d "$d" ] || { echo "temps-pgdata-owner:0"; exit 0; }
+n=$(find "$d" -xdev ! -user postgres -print | wc -l)
+if [ "$n" -gt 0 ]; then
+  find "$d" -xdev ! -user postgres -exec chown -h postgres:postgres {} + || exit 1
+fi
+echo "temps-pgdata-owner:$((n))""#;
+
+/// Run [`PGDATA_OWNERSHIP_REPAIR`] on `pgdata` (`None`: the container's
+/// `$PGDATA`) in `container_name` as root; the number of entries given back. A failure is returned, not ignored:
+/// WAL-G run as `postgres` cannot write where root still owns a directory.
+pub async fn repair_pgdata_ownership(
+    docker: &Docker,
+    container_name: &str,
+    pgdata: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<u64, WalgBaseBackupError> {
+    let cmd = ownership_repair_command(pgdata.unwrap_or(""));
+    // As root, explicitly: only root can give back what root owns, and a
+    // container's default user need not be root.
+    let output = run_walg_exec_as(docker, container_name, Some("root"), &cmd, &[], cancel).await?;
+    match (output.exit_code, parse_ownership_repair(&output.stdout)) {
+        (0, Some(count)) => Ok(count),
+        _ => Err(WalgBaseBackupError::Exec {
+            container: container_name.to_string(),
+            operation: "give the data directory back to the postgres user",
+            reason: format!(
+                "exit code {} for '{}': {}",
+                output.exit_code,
+                pgdata.unwrap_or("$PGDATA"),
+                output.stderr.trim()
+            ),
+        }),
+    }
+}
+
+/// [`PGDATA_OWNERSHIP_REPAIR`] run on `pgdata`, as a shell command.
+pub fn ownership_repair_command(pgdata: &str) -> String {
+    format!("set -- '{pgdata}'\n{PGDATA_OWNERSHIP_REPAIR}")
+}
+
+/// How many entries [`PGDATA_OWNERSHIP_REPAIR`] gave back, from its output.
+pub fn parse_ownership_repair(stdout: &str) -> Option<u64> {
+    stdout
+        .lines()
+        .rev()
+        .find_map(|line| line.trim().strip_prefix("temps-pgdata-owner:"))
+        .and_then(|count| count.parse::<u64>().ok())
+}
+
+/// [`run_walg_exec`] as `user` (`None`: the container's default, root).
+pub async fn run_walg_exec_as(
+    docker: &Docker,
+    container_name: &str,
+    user: Option<&str>,
     cmd: &str,
     env: &[String],
     cancel: &CancellationToken,
@@ -218,6 +310,7 @@ pub async fn run_walg_exec(
             attach_stdout: Some(true),
             attach_stderr: Some(true),
             env: Some(env_refs),
+            user,
             ..Default::default()
         },
         ExecCaptureOptions::separate(
@@ -436,9 +529,21 @@ pub async fn walg_base_backup(
         .resolve_endpoint_for_container(&docker, &container_name)
         .await;
     let env = backup_push_env(&prefix, &s3, &login, &backup_uuid, endpoint);
-    let output = run_walg_exec(
+    // As the server's user, never root: see [`POSTGRES_OS_USER`].
+    let repaired = repair_pgdata_ownership(&docker, &container_name, None, cancel).await?;
+    if repaired > 0 {
+        warn!(
+            service_id,
+            container = %container_name,
+            repaired,
+            "Gave back to the postgres user data-directory entries an earlier WAL-G run left \
+             owned by root"
+        );
+    }
+    let output = run_walg_exec_as(
         &docker,
         &container_name,
+        Some(POSTGRES_OS_USER),
         "wal-g backup-push $PGDATA",
         &env,
         cancel,
@@ -955,6 +1060,24 @@ mod tests {
             )),
         };
         assert!(not_confirmed.is_refusal());
+        let unreachable = WalgBaseBackupError::Archiving {
+            service_id: 1,
+            service: "orders".to_string(),
+            source: Box::new(EngineError::TargetUnreachable {
+                service: "orders".to_string(),
+                reason: "no TCP connection to 10.0.0.5:9000 within 10 seconds".to_string(),
+            }),
+        };
+        assert!(
+            unreachable.is_refusal(),
+            "an unreachable target is not retried"
+        );
+        let refused_write = WalgBaseBackupError::Archiving {
+            service_id: 1,
+            service: "orders".to_string(),
+            source: Box::new(EngineError::failed("orders", "AccessDenied")),
+        };
+        assert!(!refused_write.is_refusal());
         let push = WalgBaseBackupError::BackupPush {
             service_id: 1,
             container: "postgres-orders".to_string(),

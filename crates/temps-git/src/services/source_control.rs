@@ -697,7 +697,7 @@ mod tests {
             .with_body(r#"{"number":12,"html_url":"https://github.com/acme/shop/issues/12","title":"TypeError: x is undefined","state":"closed"}"#)
             .create_async()
             .await;
-        let http = reqwest::Client::new();
+        let http = temps_core::http_client::client();
         let api = api(Flavor::GitHub, &server.url());
         let issue = create_issue(&http, &api, "TypeError: x is undefined", "details")
             .await
@@ -724,7 +724,7 @@ mod tests {
             .with_body(r#"{"iid":3,"web_url":"https://gitlab.example/acme/shop/-/issues/3","title":"Boom","state":"opened"}"#)
             .create_async()
             .await;
-        let http = reqwest::Client::new();
+        let http = temps_core::http_client::client();
         let issue = create_issue(
             &http,
             &api(Flavor::GitLab, &server.url()),
@@ -752,7 +752,7 @@ mod tests {
             .with_status(404)
             .create_async()
             .await;
-        let http = reqwest::Client::new();
+        let http = temps_core::http_client::client();
         let api = api(Flavor::GitHub, &server.url());
         let error = create_issue(&http, &api, "t", "b").await.expect_err("403");
         assert!(matches!(
@@ -778,7 +778,7 @@ mod tests {
             .with_body(r#"{"message":"Resource not accessible by integration"}"#)
             .create_async()
             .await;
-        let http = reqwest::Client::new();
+        let http = temps_core::http_client::client();
         let api = api(Flavor::GitHub, &server.url());
         let error = create_issue(&http, &api, "t", "b").await.expect_err("403");
         match &error {
@@ -852,7 +852,7 @@ mod tests {
             .with_body(r#"[{"id":"def456","title":"Touch the cart","author_name":"Alex Roe","authored_date":"2026-10-30T09:00:00Z","web_url":"https://gitlab.example/acme/shop/-/commit/def456"}]"#)
             .create_async()
             .await;
-        let http = reqwest::Client::new();
+        let http = temps_core::http_client::client();
         let commits = list_commits(
             &http,
             &api(Flavor::GitHub, &server.url()),
@@ -888,7 +888,7 @@ mod tests {
             .with_status(422)
             .create_async()
             .await;
-        let http = reqwest::Client::new();
+        let http = temps_core::http_client::client();
         let error = list_commits(
             &http,
             &api(Flavor::GitHub, &server.url()),
@@ -949,9 +949,13 @@ mod tests {
             .create_async()
             .await;
         let root = gitlab_root(Some(&format!("{}/api/v4", server.url())), None);
-        let issue = read_issue(&reqwest::Client::new(), &api(Flavor::GitLab, &root), 3)
-            .await
-            .expect("read");
+        let issue = read_issue(
+            &temps_core::http_client::client(),
+            &api(Flavor::GitLab, &root),
+            3,
+        )
+        .await
+        .expect("read");
         assert_eq!(issue.number, 3);
         read.assert_async().await;
     }
@@ -973,7 +977,7 @@ mod tests {
             .expect(1)
             .create_async()
             .await;
-        let http = reqwest::Client::new();
+        let http = temps_core::http_client::client();
         let api = api(Flavor::GitHub, &server.url());
         let issue = read_issue(&http, &api, 5).await.expect("read on the retry");
         assert_eq!(issue.number, 5);
@@ -1011,7 +1015,7 @@ mod tests {
             .expect(1)
             .create_async()
             .await;
-        let http = reqwest::Client::new();
+        let http = temps_core::http_client::client();
         let api = api(Flavor::GitHub, &server.url());
         assert!(matches!(
             read_issue(&http, &api, 1).await,

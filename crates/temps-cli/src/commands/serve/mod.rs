@@ -6,6 +6,7 @@ mod admin_gate_handler;
 pub(crate) mod admin_gate_service;
 pub mod console;
 mod internal_routing;
+mod listener_probe;
 mod node_api;
 pub(crate) mod on_demand_cert;
 mod private_ingress;
@@ -845,6 +846,32 @@ impl ServeCommand {
             runtime_context.clone(),
         ));
 
+        // On a host running its own workloads, the proxy dials a container at
+        // its address on its Docker network, skipping Docker's userland proxy
+        // or NAT for the published port, once the watcher started below has
+        // connected to that address itself. Until then, and wherever the host
+        // cannot reach container networks, requests use the published port.
+        // Set before the initial route load so the first routes carry it.
+        // Only with a daemon on this machine: a remote daemon's container
+        // addresses would be dialled here, where they could reach a local
+        // service instead of the container. The watcher further requires the
+        // daemon to share this host's kernel, which rules out a VM behind a
+        // local socket.
+        let docker_endpoint = crate::docker_context::docker_endpoint();
+        let runs_local_workloads = self.profile.local_workloads_enabled()
+            && runtime_context.execution_environment() == temps_core::ExecutionEnvironment::Host;
+        if runs_local_workloads && !docker_endpoint.is_local_socket() {
+            info!(
+                docker_endpoint = %docker_endpoint.describe(),
+                "Reaching containers through their published ports: the Docker daemon is not on a local socket"
+            );
+        }
+        let direct_dial = (runs_local_workloads && docker_endpoint.is_local_socket()).then(|| {
+            let registry = Arc::new(temps_routes::direct_dial::DirectDialRegistry::new());
+            route_table.set_direct_dial(registry.clone());
+            registry
+        });
+
         // Resolve Traefik label discovery config here — BEFORE the route table
         // listener's initial load is kicked off below — and tell the route
         // table which Docker network (if any) this process may serve adopted
@@ -882,6 +909,9 @@ impl ServeCommand {
                 )
                 .with_control_plane_gateway(internal_names_slot.clone()),
             );
+            // Which workers are silent is not in the zone: the watch tells
+            // every resolver to fetch it again when that changes.
+            rt.spawn(publisher.clone().run_silence_watch());
             route_table.set_on_reload_callback(Arc::new(move || {
                 let publisher = publisher.clone();
                 Box::pin(async move {
@@ -1044,6 +1074,9 @@ impl ServeCommand {
              restart it too once the console is back to finish the upgrade."
                 .to_string()
         });
+        // Turns true once this process's proxy holds its public listeners;
+        // the self-updater waits for it (issue #2251).
+        let listeners_bound = temps_proxy::fatal_service::ListenersBound::new();
         let self_updater = Arc::new(self_update::BinarySelfUpdater::new(
             serve_config.data_dir.clone(),
             self.disable_self_update,
@@ -1051,7 +1084,25 @@ impl ServeCommand {
             update_status.clone(),
             database_url.clone(),
             self.pre_migration_backup,
+            // Only a process that serves the public ports can say whether the
+            // update left them serving (issue #2251).
+            self_update::PublicListeners {
+                addresses: match self.role {
+                    ServeRole::All => std::iter::once(self.address.clone())
+                        .chain(self.tls_address.clone())
+                        .collect(),
+                    ServeRole::Console => Vec::new(),
+                },
+                bound: listeners_bound.clone(),
+            },
         ));
+        // An update this boot finishes is decided once the public ports
+        // answer. On this process's runtime rather than in console startup,
+        // which can fail while the proxy keeps serving.
+        {
+            let self_updater = self_updater.clone();
+            rt.spawn(async move { self_updater.confirm_public_listeners().await });
+        }
 
         // Connect to Docker once and share the handle between:
         //   1. OnDemandManager (wake-on-request scale-to-zero)
@@ -1203,6 +1254,11 @@ impl ServeCommand {
         });
         // start() calls tokio::spawn, so it must run inside the runtime context.
         rt.block_on(async { route_reload_subscriber.start() });
+        // Pass over replicas on worker nodes that stopped sending heartbeats,
+        // in every role: workers' proxies take their routes from this table
+        // even when the console runs alone. The proxy starts the same watch
+        // for its table; a table runs one, so in `all` mode that is a no-op.
+        rt.spawn(route_table.clone().run_node_liveness_watch());
 
         // Kick off preview gateway reconciliation in the background. This pulls
         // the image (if needed), creates the shared sandbox network, and starts
@@ -1219,6 +1275,11 @@ impl ServeCommand {
                         .join(".temps")
                 });
             temps_ai_agents::preview_gateway::spawn_reconcile(&rt, docker, db.clone(), data_dir);
+        }
+
+        if let (Some(docker), Some(registry)) = (docker_handle.clone(), direct_dial) {
+            temps_deployer::direct_dial::DirectDialWatcher::new(docker, registry)
+                .start(rt.handle());
         }
 
         // Traefik-label discovery: adopt containers the operator already runs
@@ -1646,6 +1707,7 @@ impl ServeCommand {
             console_startup_state,
             tunnel_origin,
             private_ingress,
+            listeners_bound,
         )
     }
 }
@@ -2265,8 +2327,15 @@ mod server_database_tests {
             .unwrap();
 
         let pool = db.get_postgres_connection_pool();
-        assert_eq!(pool.options().get_max_connections(), 100);
-        assert_eq!(pool.options().get_min_connections(), 5);
+        assert_eq!(
+            pool.options().get_max_connections(),
+            temps_database::DEFAULT_MAX_CONNECTIONS
+        );
+        assert_eq!(pool.options().get_max_connections(), 30);
+        assert_eq!(
+            pool.options().get_min_connections(),
+            temps_database::DEFAULT_MIN_CONNECTIONS
+        );
     }
 }
 

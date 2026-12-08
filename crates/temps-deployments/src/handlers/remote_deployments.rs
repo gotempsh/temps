@@ -14,8 +14,9 @@ use super::audit::{
     DeployFromUploadedSourceAudit, ExternalImageDeletedAudit, ExternalImageRegisteredAudit,
     StaticBundleDeletedAudit, StaticBundleUploadedAudit,
 };
+use super::image_upload::stage_image_tarball;
 use super::types::AppState;
-use crate::services::remote_deployment_service::RemoteDeploymentError;
+use crate::services::remote_deployment_service::{RemoteDeploymentError, RemoteDeploymentService};
 use axum::{
     extract::{Extension, Multipart, Path, Query, State},
     http::StatusCode,
@@ -123,6 +124,9 @@ pub(crate) fn refuse_external_project(project: &projects::Model) -> Result<(), P
         None => Ok(()),
     }
 }
+
+/// Largest image tarball an upload may carry.
+const MAX_IMAGE_TARBALL_BYTES: u64 = 1024 * 1024 * 1024;
 
 async fn ensure_local_archive_deployments_supported(state: &AppState) -> Result<(), Problem> {
     let stateless = state
@@ -242,6 +246,70 @@ async fn load_deployment_project(
         .deployment_project(project_id)
         .await
         .map_err(deployment_target_problem)
+}
+
+/// The image a deploy request runs, and the registered image it records on the
+/// deployment. A registered image must be the project's own, even when the
+/// request also names the image to run.
+async fn resolve_deploy_image(
+    service: &RemoteDeploymentService,
+    project_id: i32,
+    req: &DeployFromImageRequest,
+    saved_image_ref: Option<&str>,
+) -> Result<(String, Option<i32>), Problem> {
+    let registered_image_ref = match req.external_image_id {
+        Some(ext_id) => {
+            let image = service
+                .get_external_image(project_id, ext_id)
+                .await
+                .map_err(|e| {
+                    error!("Failed to get external image {}: {}", ext_id, e);
+                    match e {
+                        RemoteDeploymentError::ImageNotFound { .. } => {
+                            problemdetails::new(StatusCode::NOT_FOUND)
+                                .with_title("External Image Not Found")
+                                .with_detail(format!("External image with ID {} not found", ext_id))
+                        }
+                        _ => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                            .with_title("Database Error")
+                            .with_detail(e.to_string()),
+                    }
+                })?;
+            Some(image.image_ref)
+        }
+        None => None,
+    };
+
+    match (&req.image_ref, registered_image_ref) {
+        // An explicit image_ref is used as given.
+        (Some(image_ref), _) => {
+            if image_ref.is_empty() {
+                return Err(problemdetails::new(StatusCode::BAD_REQUEST)
+                    .with_title("Invalid Image Reference")
+                    .with_detail("Image reference cannot be empty"));
+            }
+            Ok((image_ref.clone(), req.external_image_id))
+        }
+        (None, Some(registered)) => Ok((registered, req.external_image_id)),
+        // Neither provided: use the durable service-template image when this
+        // is an ordinary registry deployment. A local-image claim must always
+        // identify the image it is claiming explicitly.
+        (None, None) => {
+            if req.claim_local {
+                return Err(problemdetails::new(StatusCode::BAD_REQUEST)
+                    .with_title("Missing Image Reference")
+                    .with_detail("A local image claim requires image_ref"));
+            }
+            let image_ref = saved_image_ref
+                .filter(|image| !image.is_empty())
+                .ok_or_else(|| {
+                    problemdetails::new(StatusCode::BAD_REQUEST)
+                        .with_title("Missing Image Reference")
+                        .with_detail("Either image_ref, external_image_id, or a saved service runtime is required")
+                })?;
+            Ok((image_ref.to_string(), None))
+        }
+    }
 }
 
 async fn load_deployment_environment(
@@ -515,9 +583,7 @@ pub async fn deploy_from_uploaded_source(
     {
         rollback_uploaded_source(&state, Some(deployment.id), Some(bundle.id), &absolute_path)
             .await;
-        return Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-            .with_title("Job Creation Failed")
-            .with_detail(error.to_string()));
+        return Err(job_creation_problem(error.as_ref()));
     }
 
     if let Err(error) = state
@@ -1106,67 +1172,15 @@ pub async fn deploy_from_image(
         validate_container_command(command)?;
     }
 
-    // Resolve image_ref: either use provided value or fetch from external_image_id
-    let (image_ref, external_image_id) = match (&req.image_ref, req.external_image_id) {
-        // Both provided: use image_ref directly
-        (Some(ref img_ref), ext_id) => {
-            if img_ref.is_empty() {
-                return Err(problemdetails::new(StatusCode::BAD_REQUEST)
-                    .with_title("Invalid Image Reference")
-                    .with_detail("Image reference cannot be empty"));
-            }
-            (img_ref.clone(), ext_id)
-        }
-        // Only external_image_id provided: fetch image_ref from database
-        (None, Some(ext_id)) => {
-            let external_image = state
-                .remote_deployment_service
-                .get_external_image(ext_id)
-                .await
-                .map_err(|e| {
-                    error!("Failed to get external image {}: {}", ext_id, e);
-                    match e {
-                        RemoteDeploymentError::ImageNotFound(_) => {
-                            problemdetails::new(StatusCode::NOT_FOUND)
-                                .with_title("External Image Not Found")
-                                .with_detail(format!("External image with ID {} not found", ext_id))
-                        }
-                        _ => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                            .with_title("Database Error")
-                            .with_detail(e.to_string()),
-                    }
-                })?;
-
-            // Verify the external image belongs to the same project
-            if external_image.project_id != project_id {
-                return Err(problemdetails::new(StatusCode::BAD_REQUEST)
-                    .with_title("Invalid External Image")
-                    .with_detail("External image does not belong to this project"));
-            }
-
-            (external_image.image_ref, Some(ext_id))
-        }
-        // Neither provided: use the durable service-template image when this
-        // is an ordinary registry deployment. A local-image claim must always
-        // identify the image it is claiming explicitly.
-        (None, None) => {
-            if req.claim_local {
-                return Err(problemdetails::new(StatusCode::BAD_REQUEST)
-                    .with_title("Missing Image Reference")
-                    .with_detail("A local image claim requires image_ref"));
-            }
-            let image_ref = saved_runtime
-                .as_ref()
-                .map(|runtime| runtime.image_ref.clone())
-                .filter(|image| !image.is_empty())
-                .ok_or_else(|| {
-                    problemdetails::new(StatusCode::BAD_REQUEST)
-                        .with_title("Missing Image Reference")
-                        .with_detail("Either image_ref, external_image_id, or a saved service runtime is required")
-                })?;
-            (image_ref, None)
-        }
-    };
+    let (image_ref, external_image_id) = resolve_deploy_image(
+        &state.remote_deployment_service,
+        project_id,
+        &req,
+        saved_runtime
+            .as_ref()
+            .map(|runtime| runtime.image_ref.as_str()),
+    )
+    .await?;
 
     temps_presets::validate_image_runtime_config(&temps_entities::preset::ImageRuntimeConfig {
         image_ref: image_ref.clone(),
@@ -1326,9 +1340,7 @@ pub async fn deploy_from_image(
             )
             .await;
 
-            return Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Job Creation Failed")
-                .with_detail(e.to_string()));
+            return Err(job_creation_problem(e.as_ref()));
         }
     }
 
@@ -1434,12 +1446,12 @@ pub async fn deploy_from_static(
     // 3. Verify static bundle exists and belongs to project
     let bundle = state
         .remote_deployment_service
-        .get_static_bundle(req.static_bundle_id)
+        .get_static_bundle(project_id, req.static_bundle_id)
         .await
         .map_err(|e| {
             error!("Failed to get static bundle: {}", e);
             match e {
-                RemoteDeploymentError::BundleNotFound(_) => {
+                RemoteDeploymentError::BundleNotFound { .. } => {
                     problemdetails::new(StatusCode::NOT_FOUND)
                         .with_title("Static Bundle Not Found")
                         .with_detail(e.to_string())
@@ -1449,12 +1461,6 @@ pub async fn deploy_from_static(
                     .with_detail(e.to_string()),
             }
         })?;
-
-    if bundle.project_id != project_id {
-        return Err(problemdetails::new(StatusCode::BAD_REQUEST)
-            .with_title("Invalid Bundle")
-            .with_detail("Static bundle does not belong to this project"));
-    }
 
     // 4. Generate deployment slug using project slug (canonical hostname source —
     //    must match the normal git-push path so URLs read `<project>-<n>`, not `<env>-<n>`)
@@ -1570,9 +1576,7 @@ pub async fn deploy_from_static(
             )
             .await;
 
-            return Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Job Creation Failed")
-                .with_detail(e.to_string()));
+            return Err(job_creation_problem(e.as_ref()));
         }
     }
 
@@ -1637,7 +1641,7 @@ pub async fn deploy_from_image_upload(
     Path((project_id, environment_id)): Path<(i32, i32)>,
     Extension(metadata): Extension<RequestMetadata>,
     Query(query): Query<DeployFromImageUploadQuery>,
-    mut multipart: Multipart,
+    multipart: Multipart,
 ) -> Result<impl IntoResponse, Problem> {
     project_permission_guard!(
         auth,
@@ -1735,74 +1739,18 @@ pub async fn deploy_from_image_upload(
         }
     }
 
-    // 3. Read the uploaded image tarball from multipart
-    let mut file_data: Option<bytes::Bytes> = None;
-    let mut original_filename: Option<String> = None;
-
-    // Maximum file size: 1GB for Docker images
-    const MAX_FILE_SIZE: usize = 1024 * 1024 * 1024;
-
-    while let Some(field) = multipart.next_field().await.map_err(|e| {
-        error!("Multipart error: {}", e);
-        problemdetails::new(StatusCode::BAD_REQUEST)
-            .with_title("Multipart Error")
-            .with_detail(e.to_string())
-    })? {
-        let name = field.name().unwrap_or_default().to_string();
-
-        if name == "file" || name == "image" {
-            original_filename = field.file_name().map(String::from);
-
-            let data = field.bytes().await.map_err(|e| {
-                error!("Failed to read file data: {}", e);
-                problemdetails::new(StatusCode::BAD_REQUEST)
-                    .with_title("File Read Error")
-                    .with_detail(e.to_string())
-            })?;
-
-            if data.len() > MAX_FILE_SIZE {
-                return Err(problemdetails::new(StatusCode::PAYLOAD_TOO_LARGE)
-                    .with_title("Image Tarball Too Large")
-                    .with_detail(format!(
-                        "Image tarball size {} exceeds maximum of {} bytes",
-                        data.len(),
-                        MAX_FILE_SIZE
-                    )));
-            }
-
-            file_data = Some(data);
-        }
-    }
-
-    let file_data = file_data.ok_or_else(|| {
-        problemdetails::new(StatusCode::BAD_REQUEST)
-            .with_title("Missing File")
-            .with_detail("No image tarball file was uploaded. Use field name 'file' or 'image'")
-    })?;
+    // 3. Stream the uploaded image tarball to disk
+    let staged_image = stage_image_tarball(
+        multipart,
+        &state.data_dir.join("image-uploads"),
+        MAX_IMAGE_TARBALL_BYTES,
+    )
+    .await?;
 
     info!(
         "Received image tarball: {} bytes, filename: {:?}",
-        file_data.len(),
-        original_filename
+        staged_image.size_bytes, staged_image.filename
     );
-
-    // 4. Write tarball to temporary file
-    let temp_dir = std::env::temp_dir();
-    let temp_filename = format!(
-        "temps-image-{}-{}.tar",
-        project_id,
-        Utc::now().timestamp_millis()
-    );
-    let temp_path = temp_dir.join(&temp_filename);
-
-    tokio::fs::write(&temp_path, &file_data)
-        .await
-        .map_err(|e| {
-            error!("Failed to write temporary file: {}", e);
-            problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("File Write Error")
-                .with_detail(e.to_string())
-        })?;
 
     // 5. The actual daemon tag is always generated by Temps. A caller-chosen
     // tag could collide with another project's local claim in the shared
@@ -1814,13 +1762,11 @@ pub async fn deploy_from_image_upload(
     info!("Importing image from tarball with tag: {}", image_tag);
     let import_result = state
         .image_builder
-        .import_image(temp_path.clone(), &image_tag)
+        .import_image(staged_image.file.path().to_path_buf(), &image_tag)
         .await;
 
-    // Clean up temp file
-    if let Err(e) = tokio::fs::remove_file(&temp_path).await {
-        debug!("Failed to remove temporary file: {}", e);
-    }
+    // The daemon has its copy: delete the tarball before the rest of the deploy.
+    drop(staged_image);
 
     import_result.map_err(|e| {
         error!("Failed to import image: {}", e);
@@ -2062,9 +2008,7 @@ pub async fn deploy_from_image_upload(
                 error!("Failed to update deployment status: {}", e);
             }
 
-            return Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
-                .with_title("Job Creation Failed")
-                .with_detail(e.to_string()));
+            return Err(job_creation_problem(e.as_ref()));
         }
     }
 
@@ -2654,12 +2598,12 @@ pub async fn get_remote_external_image(
 
     let image = state
         .remote_deployment_service
-        .get_external_image(image_id)
+        .get_external_image(project_id, image_id)
         .await
         .map_err(|e| {
             error!("Failed to get external image: {}", e);
             match e {
-                RemoteDeploymentError::ImageNotFound(_) => {
+                RemoteDeploymentError::ImageNotFound { .. } => {
                     problemdetails::new(StatusCode::NOT_FOUND)
                         .with_title("Image Not Found")
                         .with_detail(e.to_string())
@@ -2699,12 +2643,12 @@ pub async fn delete_external_image(
 
     state
         .remote_deployment_service
-        .delete_external_image(image_id)
+        .delete_external_image(project_id, image_id)
         .await
         .map_err(|e| {
             error!("Failed to delete external image: {}", e);
             match e {
-                RemoteDeploymentError::ImageNotFound(_) => {
+                RemoteDeploymentError::ImageNotFound { .. } => {
                     problemdetails::new(StatusCode::NOT_FOUND)
                         .with_title("Image Not Found")
                         .with_detail(e.to_string())
@@ -2809,12 +2753,12 @@ pub async fn get_static_bundle(
 
     let bundle = state
         .remote_deployment_service
-        .get_static_bundle(bundle_id)
+        .get_static_bundle(project_id, bundle_id)
         .await
         .map_err(|e| {
             error!("Failed to get static bundle: {}", e);
             match e {
-                RemoteDeploymentError::BundleNotFound(_) => {
+                RemoteDeploymentError::BundleNotFound { .. } => {
                     problemdetails::new(StatusCode::NOT_FOUND)
                         .with_title("Bundle Not Found")
                         .with_detail(e.to_string())
@@ -2854,12 +2798,12 @@ pub async fn delete_static_bundle(
 
     state
         .remote_deployment_service
-        .delete_static_bundle(bundle_id)
+        .delete_static_bundle(project_id, bundle_id)
         .await
         .map_err(|e| {
             error!("Failed to delete static bundle: {}", e);
             match e {
-                RemoteDeploymentError::BundleNotFound(_) => {
+                RemoteDeploymentError::BundleNotFound { .. } => {
                     problemdetails::new(StatusCode::NOT_FOUND)
                         .with_title("Bundle Not Found")
                         .with_detail(e.to_string())
@@ -2939,8 +2883,47 @@ pub fn configure_routes() -> Router<Arc<AppState>> {
         )
 }
 
+/// The response for a deployment whose jobs could not be created: 409 when
+/// a linked service's node is lost (the operator has to bring the node back
+/// or replace the service; retrying changes nothing), 500 for anything else.
+fn job_creation_problem(error: &(dyn std::error::Error + Send + Sync + 'static)) -> Problem {
+    use crate::services::workflow_planner::WorkflowPlanningError;
+    match error.downcast_ref::<WorkflowPlanningError>() {
+        Some(WorkflowPlanningError::LinkedServiceNodeLost { .. }) => {
+            problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Linked Service Unavailable")
+                .with_detail(error.to_string())
+        }
+        _ => problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+            .with_title("Job Creation Failed")
+            .with_detail(error.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// CodeRabbit on #2287: a deploy refused because a linked service's node
+    /// is lost answers 409 with the planner's message, not 500.
+    #[test]
+    fn a_lost_linked_service_refuses_the_deploy_with_409() {
+        use crate::services::workflow_planner::WorkflowPlanningError;
+        let lost: anyhow::Error = WorkflowPlanningError::LinkedServiceNodeLost {
+            failed: 1,
+            details: "  • Service ID 11: node 'worker-4' is lost".to_string(),
+        }
+        .into();
+        let problem = job_creation_problem(lost.as_ref());
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        let body = format!("{problem:?}");
+        assert!(body.contains("worker-4"), "{body}");
+
+        let other = anyhow::anyhow!("database unavailable");
+        assert_eq!(
+            job_creation_problem(other.as_ref()).status_code,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
     use super::*;
 
     fn problem_parts(problem: Problem) -> (StatusCode, serde_json::Value) {
@@ -3206,6 +3189,107 @@ mod tests {
                 "handler {handler_name} must reject stateless mode before database, file, or multipart work"
             );
         }
+    }
+
+    fn image_request(
+        image_ref: Option<&str>,
+        external_image_id: Option<i32>,
+    ) -> DeployFromImageRequest {
+        serde_json::from_value(serde_json::json!({
+            "image_ref": image_ref,
+            "external_image_id": external_image_id,
+        }))
+        .expect("valid request")
+    }
+
+    fn images_found(found: Vec<temps_entities::external_images::Model>) -> RemoteDeploymentService {
+        RemoteDeploymentService::new(Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([found])
+                .into_connection(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_registered_image_of_another_project_is_a_404_even_with_an_image_ref() {
+        for image_ref in [None, Some("registry.example.com/app:v1")] {
+            let problem = resolve_deploy_image(
+                &images_found(vec![]),
+                3,
+                &image_request(image_ref, Some(7)),
+                None,
+            )
+            .await
+            .expect_err("the image is not the project's");
+            let (status, body) = problem_parts(problem);
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert!(body.to_string().contains("ID 7"), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_deployed_image_prefers_the_request_then_the_registered_then_the_saved_one() {
+        let now = Utc::now();
+        let registered = temps_entities::external_images::Model {
+            id: 7,
+            project_id: 3,
+            image_ref: "registry.example.com/app:registered".to_string(),
+            digest: None,
+            size_bytes: None,
+            tag: None,
+            metadata: None,
+            pushed_at: now,
+            created_at: now,
+        };
+        let explicit = "registry.example.com/app:explicit";
+        for (request, found, expected) in [
+            (
+                image_request(Some(explicit), Some(7)),
+                vec![registered.clone()],
+                (explicit, Some(7)),
+            ),
+            (
+                image_request(None, Some(7)),
+                vec![registered.clone()],
+                (registered.image_ref.as_str(), Some(7)),
+            ),
+            (
+                image_request(Some(explicit), None),
+                vec![],
+                (explicit, None),
+            ),
+            (image_request(None, None), vec![], ("saved:latest", None)),
+        ] {
+            let (image_ref, id) =
+                resolve_deploy_image(&images_found(found), 3, &request, Some("saved:latest"))
+                    .await
+                    .expect("resolves");
+            assert_eq!((image_ref.as_str(), id), expected);
+        }
+
+        for (request, saved) in [
+            (image_request(Some(""), None), Some("saved:latest")),
+            (image_request(None, None), None),
+            (image_request(None, None), Some("")),
+        ] {
+            let problem = resolve_deploy_image(&images_found(vec![]), 3, &request, saved)
+                .await
+                .expect_err("no image to deploy");
+            assert_eq!(problem.status_code, StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_image_lookup_is_a_500() {
+        let service = RemoteDeploymentService::new(Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_errors([sea_orm::DbErr::Custom("connection lost".to_string())])
+                .into_connection(),
+        ));
+        let problem = resolve_deploy_image(&service, 3, &image_request(None, Some(7)), None)
+            .await
+            .expect_err("the lookup failed");
+        assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[test]

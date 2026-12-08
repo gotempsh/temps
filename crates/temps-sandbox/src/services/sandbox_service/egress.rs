@@ -10,6 +10,10 @@ use super::*;
 /// re-applied.
 pub const EGRESS_POLICY_REAPPLY_FAILED: &str = "egress_policy_reapply_failed";
 
+/// How often stopping a sandbox that runs without its egress policy is tried.
+const EGRESS_STOP_ATTEMPTS: u32 = 3;
+const EGRESS_STOP_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
+
 impl SandboxService {
     /// Replace the sandbox's egress policy: which outside destinations it
     /// may reach.
@@ -150,19 +154,36 @@ impl SandboxService {
              stopping it so it does not run with wider egress"
         );
         self.jobs.abort_all(row.id).await;
-        match self.registry.stop(row.id, &row.public_id).await {
-            Ok(()) | Err(temps_agent_core::error::AgentError::SandboxNotFound { .. }) => {
+        // Retried here, whatever the row says: nothing after this would stop a
+        // sandbox whose row says `running`.
+        let retries = temps_core::retry::RetryConfig::new(EGRESS_STOP_ATTEMPTS)
+            .with_base_delay(EGRESS_STOP_RETRY_DELAY);
+        let stop = retries.retry_if(
+            || self.registry.stop(row.id, &row.public_id),
+            |error| {
+                !matches!(
+                    error,
+                    temps_agent_core::error::AgentError::SandboxNotFound { .. }
+                )
+            },
+        );
+        match tokio::time::timeout(WAKE_TIMEOUT, stop).await {
+            Ok(Ok(()) | Err(temps_agent_core::error::AgentError::SandboxNotFound { .. })) => {
                 self.mark_stopped_for_egress_failure(row, &error).await;
             }
-            Err(stop) => {
-                // The compute may still be running; a `stopped` row would hide
-                // it, so the row keeps its status and the error says why.
-                tracing::error!(
-                    sandbox_id = %row.public_id,
-                    internal_id = row.id,
-                    "could not stop sandbox after failing to re-apply its egress policy: {stop}"
-                );
-            }
+            // The compute may still be running; a `stopped` row would hide it,
+            // so the row keeps its status and the error says why.
+            Ok(Err(stop)) => tracing::error!(
+                sandbox_id = %row.public_id,
+                internal_id = row.id,
+                "could not stop sandbox after failing to re-apply its egress policy: {stop}"
+            ),
+            Err(_) => tracing::error!(
+                sandbox_id = %row.public_id,
+                internal_id = row.id,
+                timeout_secs = WAKE_TIMEOUT.as_secs(),
+                "timed out stopping sandbox after failing to re-apply its egress policy"
+            ),
         }
         Err(from_agent_error(&row.public_id, error))
     }

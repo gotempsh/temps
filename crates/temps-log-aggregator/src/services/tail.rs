@@ -6,24 +6,56 @@
 //! Reads from the in-memory ingest buffer broadcast channel.
 //! Filters are applied server-side before streaming to the client.
 
+use std::sync::Arc;
+
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
 
 use crate::types::{LogLine, TailFilter};
 
+/// Hands every collected line to whoever is tailing live.
+///
+/// Lines are shared, not copied: a channel slot is sized by what it holds and
+/// all of them are allocated up front, so holding whole lines cost 5 MB
+/// before anyone tailed.
+#[derive(Clone)]
+pub struct TailSender(broadcast::Sender<Arc<LogLine>>);
+
+impl TailSender {
+    /// A sender that keeps the last `capacity` lines for a slow subscriber.
+    pub fn new(capacity: usize) -> Self {
+        Self(broadcast::channel(capacity).0)
+    }
+
+    /// Sends `line` to everyone tailing. Does not copy it when nobody is.
+    pub fn publish(&self, line: &LogLine) {
+        if self.has_subscribers() {
+            // Fails only when the last subscriber has just left.
+            let _ = self.0.send(Arc::new(line.clone()));
+        }
+    }
+
+    pub fn has_subscribers(&self) -> bool {
+        self.0.receiver_count() > 0
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<Arc<LogLine>> {
+        self.0.subscribe()
+    }
+}
+
 /// Service for live-tailing logs via Server-Sent Events.
 ///
 /// The tail endpoint does not store or re-index lines — it reads directly from
 /// the in-memory ingest buffer's broadcast channel.
 pub struct TailService {
-    /// Broadcast receiver factory — each subscriber gets a new receiver
-    tail_tx: broadcast::Sender<LogLine>,
+    tail_tx: TailSender,
 }
 
 impl TailService {
     /// Create a new TailService from the collector's broadcast sender.
-    pub fn new(tail_tx: broadcast::Sender<LogLine>) -> Self {
+    pub fn new(tail_tx: TailSender) -> Self {
         Self { tail_tx }
     }
 
@@ -43,7 +75,7 @@ impl TailService {
             match result {
                 Ok(line) => {
                     if matches_tail_filter(&line, &filter) {
-                        Some(line)
+                        Some(Arc::unwrap_or_clone(line))
                     } else {
                         None
                     }
@@ -55,7 +87,7 @@ impl TailService {
 
     /// Get the current number of active subscribers.
     pub fn subscriber_count(&self) -> usize {
-        self.tail_tx.receiver_count()
+        self.tail_tx.0.receiver_count()
     }
 }
 
@@ -176,7 +208,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_subscribe_receives_matching_lines() {
-        let (tx, _) = broadcast::channel(100);
+        let tx = TailSender::new(100);
         let service = TailService::new(tx.clone());
 
         let filter = make_filter("web");
@@ -184,16 +216,49 @@ mod tests {
 
         // Send a matching line
         let line = make_line("web", LogLevel::Info, "test");
-        tx.send(line.clone()).unwrap();
+        tx.publish(&line);
 
         // Send a non-matching line (different service)
-        tx.send(make_line("api", LogLevel::Info, "other")).unwrap();
+        tx.publish(&make_line("api", LogLevel::Info, "other"));
 
-        // Drop sender to close the stream
-        drop(tx);
+        tx.publish(&make_line("web", LogLevel::Info, "second"));
 
-        let received = stream.next().await;
-        assert!(received.is_some());
-        assert_eq!(received.unwrap().msg, "test");
+        assert_eq!(stream.next().await.unwrap().msg, "test");
+        assert_eq!(stream.next().await.unwrap().msg, "second");
+    }
+
+    #[tokio::test]
+    async fn every_subscriber_gets_the_line() {
+        let tx = TailSender::new(16);
+        let service = TailService::new(tx.clone());
+        let mut first = Box::pin(service.subscribe(make_filter("web")));
+        let mut second = Box::pin(service.subscribe(make_filter("web")));
+
+        tx.publish(&make_line("web", LogLevel::Info, "shared"));
+
+        assert_eq!(first.next().await.unwrap().msg, "shared");
+        assert_eq!(second.next().await.unwrap().msg, "shared");
+    }
+
+    #[tokio::test]
+    async fn a_line_published_while_nobody_tails_is_not_kept() {
+        let tx = TailSender::new(16);
+        tx.publish(&make_line("web", LogLevel::Info, "before"));
+        assert!(!tx.has_subscribers());
+        assert_eq!(tx.0.len(), 0);
+
+        let service = TailService::new(tx.clone());
+        let mut stream = Box::pin(service.subscribe(make_filter("web")));
+        assert!(tx.has_subscribers());
+        tx.publish(&make_line("web", LogLevel::Info, "after"));
+        assert_eq!(stream.next().await.unwrap().msg, "after");
+
+        drop(stream);
+        assert!(!tx.has_subscribers());
+    }
+
+    #[test]
+    fn a_channel_slot_does_not_hold_a_whole_line() {
+        assert!(std::mem::size_of::<Arc<LogLine>>() * 10 < std::mem::size_of::<LogLine>());
     }
 }

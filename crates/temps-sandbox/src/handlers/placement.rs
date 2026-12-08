@@ -21,7 +21,7 @@ use temps_core::{AuditContext, AuditOperation, RequestMetadata};
 use crate::error::SandboxError;
 use crate::handlers::sandboxes::{SandboxInner, SandboxResponse};
 use crate::handlers::SandboxAppState;
-use crate::services::placement::PlacementNode;
+use crate::services::placement::{AutomaticPlacement, PlacementNode};
 use crate::services::sandbox_service::{node_cleanup_command, NodeEviction, SandboxResourceHints};
 
 /// Sandbox placement state: the operator allow-list and every node.
@@ -32,6 +32,12 @@ pub struct SandboxPlacementResponse {
     pub allowed_node_ids: Option<Vec<i32>>,
     /// Every node (control plane first) with its placement state.
     pub nodes: Vec<PlacementNode>,
+    /// Whether a sandbox created without a node can be placed under this
+    /// allow-list. `available: false` with a reason when, for example, every
+    /// allowed node is a dedicated worker that only takes sandboxes that
+    /// request it: such a save is kept, since creates that name a node still
+    /// work, but every create without one fails.
+    pub automatic_placement: AutomaticPlacement,
 }
 
 /// A live sandbox on a node, with its owner. For sandboxes the caller does
@@ -217,10 +223,11 @@ pub async fn get_sandbox_placement(
 ) -> Result<impl IntoResponse, Problem> {
     require_placement_read(&auth)?;
     let allowed_node_ids = state.sandbox_service.allowed_node_ids().await?;
-    let nodes = state.sandbox_service.placement_nodes().await?;
+    let overview = state.sandbox_service.placement_overview().await?;
     Ok(Json(SandboxPlacementResponse {
         allowed_node_ids,
-        nodes,
+        nodes: overview.nodes,
+        automatic_placement: overview.automatic_placement,
     }))
 }
 
@@ -322,10 +329,19 @@ pub async fn update_sandbox_placement(
         }
     }
 
-    let nodes = state.sandbox_service.placement_nodes().await?;
+    let overview = state.sandbox_service.placement_overview().await?;
+    if let Some(reason) = overview.automatic_placement.reason.as_deref() {
+        tracing::warn!(
+            user_id = %user_id,
+            allowed_node_ids = ?allowed_node_ids,
+            %reason,
+            "sandbox placement: the saved allow-list leaves no node for sandboxes created without one"
+        );
+    }
     Ok(Json(SandboxPlacementResponse {
         allowed_node_ids,
-        nodes,
+        nodes: overview.nodes,
+        automatic_placement: overview.automatic_placement,
     }))
 }
 
@@ -761,8 +777,13 @@ mod tests {
             allowed: true,
             eligible: true,
             reason: None,
+            running_sandboxes: 1,
+            starting_sandboxes: 0,
+            stopped_sandboxes: 0,
+            hosted_sandboxes: 1,
             live_sandboxes: 1,
             dedicated: false,
+            takes_unrequested_sandboxes: true,
             backends: Vec::new(),
         }
     }

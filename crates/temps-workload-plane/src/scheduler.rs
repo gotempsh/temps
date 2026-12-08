@@ -1532,6 +1532,47 @@ pub struct Explanation {
     pub warnings: Vec<String>,
 }
 
+/// Why one instance of `resources` can never get what it is configured with
+/// on `node`: its memory or CPU (the larger of request and limit) exceeds the
+/// node's entire capacity. An enforcing node already refuses such a
+/// placement; a best-effort node places on load alone, so without this the
+/// dry run reports plenty of headroom for an instance the host can never
+/// satisfy. `None` when it fits or the node does not report its capacity.
+fn instance_exceeds_node(node: &NodeFacts, resources: &Resources) -> Option<String> {
+    let usage = node.usage?;
+    let requests = resources.requests.unwrap_or_default();
+    let limits = resources.limits.unwrap_or_default();
+    let larger = |a: Option<u32>, b: Option<u32>| a.max(b).filter(|v| *v > 0);
+    let mut over = Vec::new();
+    if let (Some(need), Some(total)) = (
+        larger(requests.memory_mb, limits.memory_mb),
+        usage.memory_total_bytes,
+    ) {
+        let total_mb = (total / BYTES_PER_MB).floor();
+        if f64::from(need) > total_mb {
+            over.push(format!("{need} MB of memory (the node has {total_mb} MB)"));
+        }
+    }
+    if let (Some(need), Some(cores)) = (
+        larger(requests.cpu_millis, limits.cpu_millis),
+        usage.cpu_cores,
+    ) {
+        let total_millis = (cores * 1000.0).floor();
+        if f64::from(need) > total_millis {
+            over.push(format!("{need}m CPU (the node has {total_millis}m)"));
+        }
+    }
+    if over.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "one replica is configured with {}: more than node '{}' ({}) has in total, so it can never get that there",
+        over.join(" and "),
+        node.name,
+        node.id
+    ))
+}
+
 /// Dry-run `request` and rank the eligible nodes with reasons.
 pub fn explain(
     scheduler: &UnifiedScheduler,
@@ -1619,6 +1660,9 @@ pub fn explain(
             if node.resource_policy == NodeResourcePolicy::Enforced {
                 reasons.push("enforces reservations".to_string());
             }
+            if let Some(oversized) = instance_exceeds_node(node, request.resources) {
+                reasons.push(oversized);
+            }
             NodeRecommendation {
                 node_id: node.id,
                 node_name: node.name.clone(),
@@ -1634,14 +1678,24 @@ pub fn explain(
             .then(a.node_id.cmp(&b.node_id))
     });
     match outcome {
-        Ok(placement) => Explanation {
-            recommended,
-            excluded,
-            placement: Some(placement.nodes),
-            unschedulable: None,
-            unschedulable_reason: None,
-            warnings: placement.warnings,
-        },
+        Ok(placement) => {
+            let mut warnings = placement.warnings;
+            let placed: BTreeSet<i32> = placement.nodes.iter().copied().collect();
+            warnings.extend(
+                nodes
+                    .iter()
+                    .filter(|node| placed.contains(&node.id))
+                    .filter_map(|node| instance_exceeds_node(node, request.resources)),
+            );
+            Explanation {
+                recommended,
+                excluded,
+                placement: Some(placement.nodes),
+                unschedulable: None,
+                unschedulable_reason: None,
+                warnings,
+            }
+        }
         Err(error) => Explanation {
             recommended,
             excluded,
@@ -2201,6 +2255,85 @@ mod tests {
         assert_eq!(pin.nodes, vec![1], "{pin:?}");
         assert!(pin.changes_placement);
         assert!(pin.reasons[0].contains("postgres-main"));
+    }
+
+    #[test]
+    fn explain_warns_when_a_best_effort_node_can_never_fit_one_replica() {
+        // A 4 GB best-effort worker, nearly idle: 6 GB replicas still land
+        // there on load alone, and the dry run must say they cannot fit.
+        let small = loaded(worker(4, "small"), 5.0, 0.5, 4.0);
+        let mut cfg = SchedulerConfig::new(platforms_equal);
+        cfg.local_workloads_enabled = false;
+        let placement = PlacementSpec {
+            replicas: 2,
+            ..Default::default()
+        };
+        let resources = Resources {
+            requests: None,
+            limits: Some(ResourceAmounts {
+                cpu_millis: Some(1000),
+                memory_mb: Some(6144),
+                ..Default::default()
+            }),
+        };
+        let explanation = explain(
+            &UnifiedScheduler::new(cfg.clone()),
+            std::slice::from_ref(&small),
+            &request(&placement, &resources),
+            &ExplainContext::default(),
+        );
+        assert_eq!(explanation.placement, Some(vec![4, 4]), "{explanation:?}");
+        let expected = "one replica is configured with 6144 MB of memory (the node has 4096 MB): \
+                        more than node 'small' (4) has in total";
+        assert_eq!(explanation.warnings.len(), 1, "{explanation:?}");
+        assert!(
+            explanation.warnings[0].starts_with(expected),
+            "{}",
+            explanation.warnings[0]
+        );
+        assert!(explanation.recommended[0]
+            .reasons
+            .iter()
+            .any(|r| r.starts_with(expected)));
+
+        // CPU over the node's cores is named too; 2 cores = 2000m.
+        let cpu_heavy = Resources {
+            requests: Some(ResourceAmounts {
+                cpu_millis: Some(3000),
+                ..Default::default()
+            }),
+            limits: None,
+        };
+        let explanation = explain(
+            &UnifiedScheduler::new(cfg.clone()),
+            std::slice::from_ref(&small),
+            &request(&PlacementSpec::default(), &cpu_heavy),
+            &ExplainContext::default(),
+        );
+        assert!(
+            explanation.warnings[0].contains("3000m CPU (the node has 2000m)"),
+            "{:?}",
+            explanation.warnings
+        );
+
+        // What fits, and a node that reports no capacity, raise nothing.
+        let fits = Resources {
+            requests: None,
+            limits: Some(ResourceAmounts {
+                memory_mb: Some(1024),
+                ..Default::default()
+            }),
+        };
+        for (node, resources) in [(small.clone(), &fits), (worker(5, "silent"), &resources)] {
+            let explanation = explain(
+                &UnifiedScheduler::new(cfg.clone()),
+                std::slice::from_ref(&node),
+                &request(&PlacementSpec::default(), resources),
+                &ExplainContext::default(),
+            );
+            assert!(explanation.placement.is_some(), "{explanation:?}");
+            assert!(explanation.warnings.is_empty(), "{explanation:?}");
+        }
     }
 
     #[test]

@@ -21,11 +21,9 @@ name: Release
 # Rust build caches that `rust-tests.yml` and the e2e job depend on. That is
 # what turned the Compose Security job's musl build from ~5 minutes into 81.
 #
-# Reads stay: `sandbox-images-beta.yml` writes the `sandbox-*` and
-# `preview-gateway` scopes from `main`, where they *are* readable from a tag.
-# If cross-nightly layer reuse becomes worth it, use a registry-backed cache
-# (`type=registry,ref=ghcr.io/...:buildcache`) — it does not touch the 10GB
-# Actions cache budget and is readable across refs.
+# The sandbox and preview-gateway image layers come from a registry cache
+# (`:beta-buildcache`) that `sandbox-images-beta.yml` writes from `main`: it
+# does not touch the Actions cache budget and is readable across refs.
 
 # Libraries-only releases: a `libraries/vX.Y.Z-beta.N` tag publishes the SDKs
 # and the CLI prepared for it in .github/releases/prepared.json and skips the
@@ -67,7 +65,7 @@ permissions: {}
 
 jobs:
   daemon-images:
-    needs: [validate-release-ref, require-tests]
+    needs: validate-release-ref
     if: needs.validate-release-ref.outputs.server == 'true'
     uses: ./.github/workflows/daemon-images.yml
     permissions:
@@ -85,7 +83,9 @@ jobs:
     # references by tag. Publishes only tags missing from GHCR -- a release
     # must not move a tag under running databases -- then fails unless every
     # required tag is anonymously pullable. Freshness is owned by the weekly
-    # schedule in database-images.yml, not by the release cadence.
+    # schedule in database-images.yml, not by the release cadence. These are
+    # tags running servers pull, so unlike the staged runtime images they wait
+    # for the tests.
     needs: [validate-release-ref, require-tests]
     if: needs.validate-release-ref.outputs.server == 'true'
     uses: ./.github/workflows/database-images.yml
@@ -179,14 +179,18 @@ jobs:
   # read -- see the note at the top of this file), ask GitHub whether
   # rust-tests.yml already succeeded for this exact SHA, waiting for an
   # in-flight run (e.g. the `main` push that `scripts/release.sh` sends next
-  # to the tag). Only the jobs that push nothing (`build-web-assets` and
-  # `prepare-sandbox-context`) run alongside this gate. Every job that
-  # pushes to a registry waits for it -- the daemon, sandbox and
-  # preview-gateway image jobs list it directly -- and so, transitively, does
-  # everything downstream: the platform binary builds need the verified
-  # runtime-image manifest, which needs those images, so no binary is
-  # compiled until the gate passes. Alias promotion and the GitHub Release
-  # also list it explicitly, and the server image follows the release.
+  # to the tag).
+  #
+  # Builds run alongside this gate, because waiting for it first added its
+  # whole duration (an hour, sometimes three) to every release. What they
+  # publish before it passes is staged: the daemon, sandbox and
+  # preview-gateway images under this commit's revision tag, which no server
+  # reads until a released binary embeds their digests. If the tests fail,
+  # the release stops there and those images are never referenced.
+  #
+  # Everything a user can see waits for it: `promote-runtime-images` (the
+  # version and channel tags), `database-images` (tags running servers pull),
+  # `create-release` and, through it, the server image, and `publish-sdks`.
   #
   # Emergency bypass: a maintainer (workflow_dispatch needs write access)
   # dispatches this workflow at the tag with
@@ -316,13 +320,13 @@ jobs:
           no-cache: true
       - name: Install Node for SDK packaging
         if: needs.validate-release-ref.outputs.sdk_selected == 'true'
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           package-manager-cache: false
       - name: Install uv for Python SDK packaging
         if: contains(fromJSON(needs.validate-release-ref.outputs.sdk_kinds), 'pypi')
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
       - name: Install Go for SDK packaging
@@ -387,7 +391,7 @@ jobs:
         with:
           name: sdk-packages
           path: sdk-artifacts/
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: contains(fromJSON(needs.validate-release-ref.outputs.sdk_kinds), 'npm')
         with:
           # Exact, not '24': a cached older Node 24 on the runner can bundle an
@@ -1746,7 +1750,10 @@ jobs:
       - name: Cache cargo deps
         uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
-          key: sandbox-image-builder
+          # Saved by sandbox-images-beta.yml on `main`. `shared-key`, not
+          # `key`: that one adds the job's name, which differs there, so this
+          # never found that cache.
+          shared-key: sandbox-image-builder
           save-if: false
 
       - name: Build helpers (print_dockerfile + print_bundle)
@@ -1810,7 +1817,7 @@ jobs:
 
   build-and-push-sandbox-images:
     name: Build sandbox image (${{ matrix.runtime }})
-    needs: [validate-release-ref, require-tests, prepare-sandbox-context]
+    needs: [validate-release-ref, prepare-sandbox-context]
     if: needs.validate-release-ref.outputs.server == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -1894,10 +1901,9 @@ jobs:
             org.opencontainers.image.version=${{ needs.prepare-sandbox-context.outputs.sandbox_image_version }}
             org.opencontainers.image.title=temps-sandbox-${{ matrix.runtime }}
             org.opencontainers.image.description=Temps workspace sandbox image (${{ matrix.runtime }} runtime)
-          # Read-only: `sandbox-images-beta.yml` populates this scope from
-          # `main`, where it is readable by every ref. See the "Actions cache is
-          # read-only here" note at the top of this file.
-          cache-from: type=gha,scope=sandbox-${{ matrix.runtime }}
+          # Read-only: `sandbox-images-beta.yml` writes it from `main`. See the
+          # "Actions cache is read-only here" note at the top of this file.
+          cache-from: type=registry,ref=ghcr.io/${{ github.repository_owner }}/temps-sandbox-${{ matrix.runtime }}:beta-buildcache
 
 
       - name: Record runtime image digest
@@ -1929,7 +1935,7 @@ jobs:
 
   build-and-push-preview-gateway:
     name: Build preview gateway image
-    needs: [validate-release-ref, require-tests, prepare-sandbox-context]
+    needs: [validate-release-ref, prepare-sandbox-context]
     if: needs.validate-release-ref.outputs.server == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -1987,7 +1993,7 @@ jobs:
             org.opencontainers.image.title=temps-preview-gateway
             org.opencontainers.image.description=Temps preview gateway — routes ws-<sid>-<port> hosts to sandbox containers
           # Read-only, same reasoning as the sandbox images above.
-          cache-from: type=gha,scope=preview-gateway
+          cache-from: type=registry,ref=ghcr.io/${{ github.repository_owner }}/temps-preview-gateway:beta-buildcache
 
       - name: Record runtime image digest
         env:

@@ -35,6 +35,7 @@ use crate::reachability::gate_handlers::{
 use crate::reachability::handlers::{
     configure_routes as reachability_routes, ReachabilityApiDoc, ReachabilityAppState,
 };
+use crate::reachability::transitions::{AlarmServiceRouteAlarms, ReachabilityTransitions};
 use crate::reachability::{
     EnvironmentAddressService, EnvironmentHostService, ReachabilityDeps, ReachabilityService,
     WaysIn,
@@ -85,7 +86,7 @@ impl TempsPlugin for IngressPlugin {
             // ADR 065 D9: saved Cloudflare Access tokens. The server
             // registers the key service, which refreshes their signing
             // keys, before plugins register theirs.
-            let access_http = reqwest::Client::builder()
+            let access_http = temps_core::http_client::client_builder()
                 .timeout(std::time::Duration::from_secs(20))
                 .build()
                 .map_err(|e| PluginError::PluginRegistrationFailed {
@@ -131,9 +132,32 @@ impl TempsPlugin for IngressPlugin {
         }));
         // Runs a restart left behind are reconciled now and every minute.
         reachability.clone().start_reconciler();
+        let notifications =
+            context.require_service::<dyn temps_core::notifications::NotificationService>();
+        // A route that breaks is an alarm of its own: the uptime monitor only
+        // says whether the app answers.
+        let route_alarms = Arc::new(AlarmServiceRouteAlarms::new(Arc::new(
+            temps_alarms::AlarmService::new(
+                context.require_service::<DatabaseConnection>(),
+                notifications.clone(),
+                context.require_service::<dyn temps_core::JobQueue>(),
+            ),
+        )));
+        let transitions = Arc::new(ReachabilityTransitions::new(
+            context.require_service::<DatabaseConnection>(),
+            route_alarms,
+        ));
+        // Nothing judges a deleted environment again: its alarm is closed
+        // when it is deleted.
+        transitions.clone().follow_deletions(
+            context
+                .require_service::<dyn temps_core::JobQueue>()
+                .subscribe(),
+        );
         let addresses = Arc::new(EnvironmentAddressService::new(
             reachability.clone(),
-            context.require_service::<dyn temps_core::notifications::NotificationService>(),
+            notifications,
+            transitions,
         ));
         context
             .require_service::<temps_core::environment_address::EnvironmentAddressSlot>()

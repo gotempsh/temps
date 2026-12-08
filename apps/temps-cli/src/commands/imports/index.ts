@@ -13,6 +13,7 @@ import { newline, header, icons, json, colors, success, info, warning, keyValue,
 import { resolveCredentials, describeCredentials, type CredentialFlags } from './credentials.js'
 import { displayImportPlan } from './plan-display.js'
 import { displayExecuteResult } from './execute-display.js'
+import { announceStart, NO_START_HELP, requireNoStartSupport } from './start-choice.js'
 import { runVercelMigrationWizard } from '../migrate/index.js'
 import { addCredentialSources } from '../../lib/value-source.js'
 import { fieldFlags } from '../../lib/endpoint.js'
@@ -58,6 +59,7 @@ interface RunOptions extends CommonSourceOptions {
   preset?: string
   directory?: string
   branch?: string
+  start: boolean
   dryRun?: boolean
   yes?: boolean
 }
@@ -137,6 +139,7 @@ export function registerImportsCommands(program: Command): void {
     .option('--preset <preset>', 'Build preset (defaults to "nixpacks" for git sources, "dockerfile" otherwise)')
     .option('--directory <dir>', 'Project subdirectory', '.')
     .option('--branch <branch>', 'Branch to deploy', 'main')
+    .option('--no-start', NO_START_HELP)
     .option('--dry-run', 'Plan only — do not create or deploy anything')
     .option('-y, --yes', 'Skip the confirmation prompt (for automation)')
     .action(runAction)
@@ -152,6 +155,7 @@ export function registerImportsCommands(program: Command): void {
     .option('--preset <preset>', 'Build preset', 'nixpacks')
     .option('--directory <dir>', 'Project subdirectory', '.')
     .option('--branch <branch>', 'Branch to deploy', 'main')
+    .option('--no-start', NO_START_HELP)
     .option('--dry-run', 'Plan only — do not create or deploy anything')
     .option('-y, --yes', 'Skip the confirmation prompt (for automation)')
     .action(executeSessionAction)
@@ -349,6 +353,7 @@ async function planAction(options: PlanOptions): Promise<void> {
   newline()
   info('To execute this plan, run:')
   info(`  temps migrate execute --session-id ${planResult.session_id} --project-name <name>`)
+  info('Add --no-start to import it without starting the application.')
   newline()
 }
 
@@ -363,7 +368,13 @@ async function runAction(options: RunOptions): Promise<void> {
   if (sourceInfo.source === 'vercel') {
     // Vercel has no backend importer yet — its migration is a separate,
     // client-side wizard that talks to Vercel's API directly. See
-    // `../migrate/index.ts` for why.
+    // `../migrate/index.ts` for why. Creating its project starts the first
+    // deployment, so it cannot honour --no-start.
+    if (!options.start) {
+      throw new Error(
+        'Nothing was imported: --no-start is not supported for Vercel, whose migration deploys the project as it creates it.',
+      )
+    }
     await runVercelMigrationWizard()
     return
   }
@@ -404,9 +415,13 @@ async function runAction(options: RunOptions): Promise<void> {
     return
   }
 
+  requireNoStartSupport(options.start, planResult.plan)
+  announceStart(options.start, planResult.plan)
   if (!options.yes) {
     const confirmed = await promptConfirm({
-      message: `Execute this import into a new temps project?`,
+      message: options.start
+        ? 'Import into a new temps project and start the application?'
+        : 'Import into a new temps project without starting the application?',
       default: false,
     })
     if (!confirmed) {
@@ -427,7 +442,9 @@ async function runAction(options: RunOptions): Promise<void> {
   const preset = options.preset ?? defaultPreset
 
   const result = await withSpinner(
-    `Executing import — creating services, deploying, and verifying the app responds (this can take a few minutes)...`,
+    options.start
+      ? 'Executing import — creating services, deploying, and verifying the app responds (this can take a few minutes)...'
+      : 'Executing import — creating the project and services, without starting the application...',
     async () => {
       const { data, error } = await executeImport({
         client,
@@ -438,6 +455,7 @@ async function runAction(options: RunOptions): Promise<void> {
           main_branch: options.branch ?? planResult.plan.deployment.git?.branch ?? 'main',
           preset,
           dry_run: false,
+          start: options.start,
         },
       })
       if (error) throw new Error(getErrorMessage(error))
@@ -455,14 +473,27 @@ async function executeSessionAction(options: {
   preset?: string
   directory?: string
   branch?: string
+  start: boolean
   dryRun?: boolean
   yes?: boolean
 }): Promise<void> {
   await requireAuth()
   await setupClient()
 
+  if (!options.dryRun) {
+    // The notice is part of the stored plan. Not being able to read it must
+    // not stop the import: the general one is shown instead.
+    const { data: session } = await getImportStatus({ client, path: { session_id: options.sessionId } })
+    requireNoStartSupport(options.start, session?.plan)
+    announceStart(options.start, session?.plan)
+  }
+
   if (!options.yes) {
-    warning('This will create real resources (services, a project, a deployment) in temps.')
+    warning(
+      options.start
+        ? 'This will create real resources (services, a project, a deployment) in temps.'
+        : 'This will create real resources (services, a project) in temps.',
+    )
     const confirmed = await promptConfirm({ message: 'Continue?', default: false })
     if (!confirmed) {
       info('Cancelled')
@@ -480,6 +511,7 @@ async function executeSessionAction(options: {
         main_branch: options.branch ?? 'main',
         preset: options.preset ?? 'nixpacks',
         dry_run: options.dryRun ?? false,
+        start: options.start,
       },
     })
     if (error) throw new Error(getErrorMessage(error))
@@ -487,7 +519,7 @@ async function executeSessionAction(options: {
   })
   if (!result) throw new Error('No result returned from execute')
 
-  displayExecuteResult(result)
+  displayExecuteResult(result, { dryRun: options.dryRun })
 }
 
 async function statusAction(options: StatusOptions): Promise<void> {

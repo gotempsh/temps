@@ -516,7 +516,10 @@ impl TempsPlugin for AiChatPlugin {
                 )),
             )
             .merge(temps_ai_agent_cli::sandbox_model_relay_routes().with_state(model_relay));
-        Some(PluginRoutes::new(router))
+        Some(PluginRoutes::new(temps_auth::never_for_plugins(
+            router,
+            "Private conversations, workspaces and terminals",
+        )))
     }
 
     fn openapi_schema(&self) -> Option<OpenApi> {

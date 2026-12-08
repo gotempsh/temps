@@ -7,7 +7,6 @@ use super::git_provider::{
     WebhookConfig,
 };
 use async_trait::async_trait;
-use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 
@@ -70,7 +69,7 @@ impl BitbucketProvider {
 
     /// Standard API client: 30-second timeout, no redirects (SSRF defense).
     fn get_client(&self) -> Result<reqwest::Client, GitProviderError> {
-        reqwest::Client::builder()
+        temps_core::http_client::client_builder()
             .user_agent("Temps-Engine/1.0")
             .timeout(std::time::Duration::from_secs(30))
             // SSRF defense-in-depth: never follow redirects automatically.
@@ -85,7 +84,7 @@ impl BitbucketProvider {
 
     /// Archive download client: 15-minute total timeout, no redirects.
     fn get_archive_client(&self) -> Result<reqwest::Client, GitProviderError> {
-        reqwest::Client::builder()
+        temps_core::http_client::client_builder()
             .user_agent("Temps-Engine/1.0")
             .timeout(std::time::Duration::from_secs(15 * 60))
             .connect_timeout(std::time::Duration::from_secs(30))
@@ -292,7 +291,21 @@ impl BitbucketRepo {
             .as_ref()
             .and_then(|l| l.clone.as_ref())
             .and_then(|links| links.iter().find(|c| c.name == "https"))
-            .map(|c| c.href.clone())
+            .map(|c| {
+                // Bitbucket's HTTPS links include a non-secret account name.
+                // Remove it at the provider boundary; the manager still rejects
+                // passwords and all other provider-returned userinfo.
+                if let Ok(mut url) = reqwest::Url::parse(&c.href) {
+                    if url.scheme() == "https"
+                        && url.host_str() == Some("bitbucket.org")
+                        && url.password().is_none()
+                        && url.set_username("").is_ok()
+                    {
+                        return url.to_string();
+                    }
+                }
+                c.href.clone()
+            })
             .unwrap_or_else(|| {
                 // Fallback: construct from full_name
                 format!("{}/{}.git", BASE_URL, self.full_name)
@@ -1452,56 +1465,7 @@ impl GitProviderService for BitbucketProvider {
             )));
         }
 
-        const MAX_ARCHIVE_BYTES: u64 = 5 * 1024 * 1024 * 1024; // 5 GiB
-        if let Some(len) = response.content_length() {
-            if len > MAX_ARCHIVE_BYTES {
-                return Err(GitProviderError::ApiError(format!(
-                    "Archive too large: Content-Length {} exceeds limit {} bytes",
-                    len, MAX_ARCHIVE_BYTES
-                )));
-            }
-        }
-
-        let total_bytes = response.content_length();
-
-        let mut file = tokio::fs::File::create(target_path)
-            .await
-            .map_err(|e| GitProviderError::Other(format!("Failed to create file: {}", e)))?;
-
-        const PROGRESS_STEP: u64 = 512 * 1024;
-        let mut next_progress_at: u64 = PROGRESS_STEP;
-        let mut written: u64 = 0;
-        let mut stream = response.bytes_stream();
-
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk
-                .map_err(|e| GitProviderError::ApiError(format!("Failed to read chunk: {}", e)))?;
-            written = written.saturating_add(chunk.len() as u64);
-
-            if written > MAX_ARCHIVE_BYTES {
-                drop(file);
-                let _ = tokio::fs::remove_file(target_path).await;
-                return Err(GitProviderError::ApiError(format!(
-                    "Archive exceeded maximum size of {} bytes mid-stream",
-                    MAX_ARCHIVE_BYTES
-                )));
-            }
-
-            if let Some(tx) = progress {
-                if written >= next_progress_at {
-                    let _ = tx.try_send(crate::services::git_provider::ArchiveProgress {
-                        downloaded_bytes: written,
-                        total_bytes,
-                    });
-                    next_progress_at = written.saturating_add(PROGRESS_STEP);
-                }
-            }
-
-            use tokio::io::AsyncWriteExt;
-            file.write_all(&chunk)
-                .await
-                .map_err(|e| GitProviderError::Other(format!("Failed to write chunk: {}", e)))?;
-        }
+        crate::services::archive_download::save_archive(response, target_path, progress).await?;
 
         info!(
             "Successfully downloaded Bitbucket archive to {:?}",
@@ -1834,6 +1798,36 @@ mod branch_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clone_links_remove_only_the_known_https_account_username() {
+        for (href, expected) in [
+            (
+                "https://account@bitbucket.org/owner/repository.git",
+                "https://bitbucket.org/owner/repository.git",
+            ),
+            (
+                "https://account:secret@bitbucket.org/owner/repository.git",
+                "https://account:secret@bitbucket.org/owner/repository.git",
+            ),
+            (
+                "https://account@example.com/owner/repository.git",
+                "https://account@example.com/owner/repository.git",
+            ),
+            (
+                "http://account@bitbucket.org/owner/repository.git",
+                "http://account@bitbucket.org/owner/repository.git",
+            ),
+        ] {
+            let repo: BitbucketRepo = serde_json::from_value(serde_json::json!({
+                "uuid": "synthetic-id", "name": "repository",
+                "full_name": "owner/repository", "is_private": true,
+                "links": {"clone": [{"name": "https", "href": href}]}
+            }))
+            .unwrap();
+            assert_eq!(repo.into_repository().clone_url, expected);
+        }
+    }
 
     fn make_pat_provider() -> BitbucketProvider {
         BitbucketProvider::new(AuthMethod::PersonalAccessToken {

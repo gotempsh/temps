@@ -12,7 +12,7 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
-nix = { workspace = true, features = ["fs"] }
+nix = { workspace = true, features = ["dir", "fs"] }
 temps-docker-util = { path = "../temps-docker-util" }
 temps-runtime-health = { path = "../temps-runtime-health" }
 # ADR-055 phase 1: containers are created through the Docker driver.
@@ -32,6 +32,7 @@ tracing = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 yaml_serde = { workspace = true }
+sha2 = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
@@ -45,6 +46,8 @@ num_cpus = { workspace = true }
 sea-orm = { workspace = true }
 aws-sdk-s3 = { workspace = true }
 temps-core = { path = "../temps-core" }
+# The direct-dial slots the route table reads and `direct_dial` fills.
+temps-routes = { path = "../temps-routes" }
 temps-config = { path = "../temps-config" }
 # Shared S3-client-construction helper and backend-selection config for the
 # S3-compatible StaticDeployer, so it can never disagree with S3FileStore
@@ -68,6 +71,7 @@ regex = { workspace = true }
 shlex = { workspace = true }
 
 [dev-dependencies]
+nix = { workspace = true, features = ["user"] }
 temps-test-containers = { path = "../temps-test-containers" }
 temps-test-utils = { path = "../temps-test-utils" }
 # Paused-clock tests (`start_paused`, `time::advance`).
@@ -84,7 +88,6 @@ serial_test = { workspace = true }
 # real labelled containers on a real Docker network, asserted through the real
 # route table. All skip gracefully when Docker is unavailable.
 testcontainers = { workspace = true }
-temps-routes = { path = "../temps-routes" }
 
 [lints]
 workspace = true

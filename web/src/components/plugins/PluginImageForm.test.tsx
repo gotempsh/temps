@@ -8,13 +8,13 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter } from 'react-router'
 import { toast } from 'sonner'
 import { useAddPluginFromImage } from '@/hooks/usePlugins'
+import type { PluginImageChoice } from '@/lib/add-plugin-navigation'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import {
   PluginImageFailure,
   PluginImageForm,
   PluginImageSteps,
-  type PluginImageChoice,
 } from './PluginImageForm'
 
 installBrowserWindow()
@@ -97,7 +97,6 @@ function Harness({
   const flow = useAddPluginFromImage()
   return (
     <PluginImageForm
-      open
       configured
       initial={initial}
       flow={flow}
@@ -188,7 +187,8 @@ test('one click creates the service, deploys the image and adds the plugin', asy
     health_check_path: '/health',
   })
   expect(api.called('POST', '/x/plugins/services')).toBe(true)
-  expect(closed).toBe(1)
+  // Adding is not cancelling: where to go next is the page's choice.
+  expect(closed).toBe(0)
   expect(announced).toHaveBeenCalledTimes(1)
   api.restore()
 })
@@ -205,7 +205,7 @@ test('the command for a terminal adds the service the form would', () => {
   expect(view.getByText(command)).toBeTruthy()
   expect(
     view
-      .getByRole('button', { name: /Copy the command/ })
+      .getByRole('button', { name: 'Copy command' })
       .closest('div')
       ?.querySelector('code')?.textContent
   ).toBe(command)
@@ -314,4 +314,24 @@ test('a verification request is handed on with a retry that only repeats the las
   const repeated = api.calls.slice(before)
   expect(repeated).toEqual([{ method: 'POST', path: '/x/plugins/services' }])
   api.restore()
+})
+
+test('the terminal command has its own row, with only a copy button beside it', async () => {
+  const digest = `registry.example.com/acme/reports:1.2.0@sha256:${'ab'.repeat(32)}`
+  const view = renderForm({
+    initial: { image: digest, name: 'audit' },
+    onAdded: () => {},
+    onCancel: () => {},
+  })
+
+  const command = `temps plugin add --image ${digest} --name audit`
+  const code = await view.findByText(command)
+  expect(code.parentElement?.textContent).toBe(command)
+  // One long word, so it breaks anywhere instead of leaving the page.
+  expect(code.className).toContain('break-all')
+  expect(
+    code.parentElement?.contains(
+      view.getByRole('button', { name: 'Copy command' })
+    )
+  ).toBe(true)
 })

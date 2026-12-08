@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime};
 
 use clap::Args;
 use colored::Colorize;
+use temps_deployer::control_plane_reach::{connect_from_container, ContainerConnect};
 use temps_network::mesh_doctor::{self, CheckStatus, MeshCheck, NodeApiProbe};
 
 use super::{CheckResult, DiagnosticReport};
@@ -83,7 +84,8 @@ pub(super) fn add_to_report(checks: &[MeshCheck], report: &mut DiagnosticReport)
                 CheckStatus::Pass => CheckResult::Pass(message),
                 CheckStatus::Warn => CheckResult::Warn(message),
                 CheckStatus::Fail => CheckResult::Fail(message),
-                CheckStatus::Info => CheckResult::Info(message),
+                // Never a pass: shown with the reason it was not checked.
+                CheckStatus::Info | CheckStatus::NotChecked => CheckResult::Info(message),
             },
         );
     }
@@ -120,7 +122,7 @@ async fn diagnose_node(agent_config: &PathBuf) -> anyhow::Result<MeshDiagnosis> 
     let config: temps_node_agent::AgentConfig = serde_json::from_str(&contents)
         .map_err(|error| anyhow::anyhow!("{} is unreadable: {error}", agent_config.display()))?;
     let host = format!("node {}", config.node_name);
-    let checks = match temps_node_agent::network_sync::mesh_doctor_expectations(&config) {
+    let mut checks = match temps_node_agent::network_sync::mesh_doctor_expectations(&config) {
         Ok(Some(expected)) => {
             let mut observed = mesh_doctor::observe(&expected, &config.mesh_key_dir).await;
             observed.node_api =
@@ -147,7 +149,133 @@ async fn diagnose_node(agent_config: &PathBuf) -> anyhow::Result<MeshDiagnosis> 
             ),
         }],
     };
+    if let Some(check) = internal_proxy_from_containers(&config).await {
+        checks.push(check);
+    }
     Ok(MeshDiagnosis { host, checks })
+}
+
+const INTERNAL_PROXY_LABEL: &str = "Internal names from containers";
+const INTERNAL_PROXY_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// What a container on this node's overlay network gets when it calls the
+/// internal proxy, the way `<environment>.<project>.temps.local` calls do:
+/// from inside its network namespace, to port 80 of the bridge address, so
+/// through the nftables redirect and the host's `INPUT` chain. The agent's
+/// own view of the proxy (a listening socket) passes on a host whose
+/// firewall drops every such call. `None` when this node has no overlay
+/// allocation yet: there is nothing to call.
+async fn internal_proxy_from_containers(
+    config: &temps_node_agent::AgentConfig,
+) -> Option<MeshCheck> {
+    let target = match temps_node_agent::network_sync::internal_proxy_target(config) {
+        Ok(Some(target)) => target,
+        Ok(None) => return None,
+        Err(reason) => {
+            return Some(internal_proxy_check(
+                None,
+                ProxyProbe::NotRun(format!("this node's overlay is unknown: {reason}")),
+            ))
+        }
+    };
+    let probe = match bollard::Docker::connect_with_local_defaults() {
+        Err(error) => ProxyProbe::NotRun(format!("cannot connect to Docker: {error}")),
+        Ok(docker) => {
+            let docker = temps_core::DockerHandle::available(std::sync::Arc::new(docker));
+            match connect_from_container(
+                &docker,
+                &target.docker_network,
+                &[target.address],
+                INTERNAL_PROXY_PROBE_TIMEOUT,
+            )
+            .await
+            {
+                ContainerConnect::Connected { container } => ProxyProbe::Reached { container },
+                ContainerConnect::Failed { container, error } => {
+                    ProxyProbe::Refused { container, error }
+                }
+                ContainerConnect::NoContainer => ProxyProbe::NoContainer,
+                ContainerConnect::Unverified { container, reason } => ProxyProbe::NotRun(format!(
+                    "cannot probe from container {container}: {reason}. Run `sudo temps doctor mesh`"
+                )),
+            }
+        }
+    };
+    Some(internal_proxy_check(Some(&target), probe))
+}
+
+/// What the probe from a container found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProxyProbe {
+    Reached {
+        container: String,
+    },
+    Refused {
+        container: String,
+        error: String,
+    },
+    /// No container runs on the overlay network to probe from.
+    NoContainer,
+    /// The probe could not run; says why.
+    NotRun(String),
+}
+
+fn internal_proxy_check(
+    target: Option<&temps_node_agent::network_sync::InternalProxyTarget>,
+    probe: ProxyProbe,
+) -> MeshCheck {
+    let at = target
+        .map(|target| {
+            format!(
+                "{} on Docker network {}",
+                target.address, target.docker_network
+            )
+        })
+        .unwrap_or_else(|| "this node's bridge".to_string());
+    let (status, detail, fix) = match probe {
+        ProxyProbe::Reached { container } => (
+            CheckStatus::Pass,
+            format!("container {container} reaches the internal proxy at {at}"),
+            None,
+        ),
+        ProxyProbe::Refused { container, error } => {
+            let ip = target.map(|target| target.address.ip().to_string());
+            (
+                CheckStatus::Fail,
+                format!(
+                    "container {container} cannot reach the internal proxy at {at} ({error}): \
+                     calls to <environment>.<project>.temps.local from containers here fail \
+                     even though their names resolve"
+                ),
+                Some(format!(
+                    "A host firewall that drops inbound traffic (ufw, firewalld, an nftables \
+                     ruleset) is the usual cause. Calls to port 80 of {bridge} are redirected to \
+                     port {port} of the same address, so allow TCP port {port} arriving on this \
+                     node's overlay bridge to {bridge}; with ufw: `sudo ufw allow in on <bridge> \
+                     to {bridge} port {port} proto tcp`. `temps agent` adds this rule itself \
+                     where iptables filters INPUT; if it is missing, its log says why. Also check \
+                     that the agent's internal routing is up on the node's DNS page.",
+                    bridge = ip.as_deref().unwrap_or("the bridge address"),
+                    port = temps_network::resolver_access::INTERNAL_PROXY_PORT,
+                )),
+            )
+        }
+        ProxyProbe::NoContainer => (
+            CheckStatus::Info,
+            format!(
+                "not checked: no running container on this node's overlay network to call {at} \
+                 from"
+            ),
+            None,
+        ),
+        ProxyProbe::NotRun(reason) => (CheckStatus::Warn, format!("not checked: {reason}"), None),
+    };
+    MeshCheck {
+        label: INTERNAL_PROXY_LABEL.into(),
+        status,
+        detail,
+        fix,
+    }
 }
 
 /// The control plane's end, from its database; also run by `temps doctor`.
@@ -218,4 +346,59 @@ pub(super) async fn control_plane_checks(
         },
     });
     mesh_doctor::diagnose(&expected, &observed, SystemTime::now())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target() -> temps_node_agent::network_sync::InternalProxyTarget {
+        temps_node_agent::network_sync::InternalProxyTarget {
+            docker_network: "temps0".into(),
+            address: "172.20.5.1:80".parse().unwrap(),
+        }
+    }
+
+    /// The F-app-2 failure: names resolve, calls time out. The doctor must
+    /// fail, not pass, and say which port to open.
+    #[test]
+    fn a_firewalled_proxy_fails_with_the_port_to_open() {
+        let check = internal_proxy_check(
+            Some(&target()),
+            ProxyProbe::Refused {
+                container: "app-1".into(),
+                error: "connection to 172.20.5.1:80 did not open: timed out".into(),
+            },
+        );
+        assert_eq!(check.status, CheckStatus::Fail);
+        assert!(check.detail.contains("172.20.5.1:80"), "{}", check.detail);
+        let fix = check.fix.unwrap();
+        assert!(fix.contains("TCP port 591"), "{fix}");
+        assert!(fix.contains("172.20.5.1"), "{fix}");
+    }
+
+    #[test]
+    fn a_reachable_proxy_passes() {
+        let check = internal_proxy_check(
+            Some(&target()),
+            ProxyProbe::Reached {
+                container: "app-1".into(),
+            },
+        );
+        assert_eq!(check.status, CheckStatus::Pass);
+        assert_eq!(check.fix, None);
+    }
+
+    /// A probe that could not run says nothing about the proxy: never a
+    /// pass, never a failure.
+    #[test]
+    fn a_probe_that_could_not_run_is_neither_pass_nor_fail() {
+        let not_run = internal_proxy_check(
+            Some(&target()),
+            ProxyProbe::NotRun("cannot enter the network namespace".into()),
+        );
+        assert_eq!(not_run.status, CheckStatus::Warn);
+        let nothing = internal_proxy_check(Some(&target()), ProxyProbe::NoContainer);
+        assert_eq!(nothing.status, CheckStatus::Info);
+    }
 }

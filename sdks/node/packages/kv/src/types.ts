@@ -13,7 +13,7 @@ export interface KVClientConfig {
 
   /**
    * Authentication token (API key or deployment token)
-   * @default process.env.TEMPS_TOKEN
+   * @default process.env.TEMPS_API_TOKEN, then process.env.TEMPS_TOKEN
    */
   token?: string;
 

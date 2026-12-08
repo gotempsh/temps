@@ -307,7 +307,7 @@ impl OidcService {
         // inside hyper. An attacker with short-TTL DNS can return a public IP
         // at check time and `169.254.169.254` at connect time; the resolver
         // catches the second lookup and aborts the connection.
-        let http_client = reqwest::ClientBuilder::new()
+        let http_client = temps_core::http_client::client_builder()
             .timeout(OIDC_HTTP_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .dns_resolver(Arc::new(BlocklistResolver))

@@ -4,6 +4,7 @@
 import { describe, expect, test } from 'bun:test'
 
 import {
+  healthLabel,
   projectHealthIndicator,
   type ProjectHealthInput,
 } from './project-card-health'
@@ -125,7 +126,7 @@ describe('projectHealthIndicator', () => {
     })
 
     expect(indicator.tone).toBe('healthy')
-    expect(indicator.label).toBe('Uptime healthy')
+    expect(indicator.label).toBe('Up')
     expect(indicator.detail).toContain('uptime monitor')
   })
 
@@ -142,7 +143,7 @@ describe('projectHealthIndicator', () => {
 
     expect(indicator).toMatchObject({
       tone: 'healthy',
-      label: 'Uptime healthy',
+      label: 'Up',
     })
     expect(indicator.label).not.toBe('Healthy')
   })
@@ -150,7 +151,7 @@ describe('projectHealthIndicator', () => {
   test('lets the monitor answer when the traffic query failed entirely', () => {
     expect(
       projectHealthIndicator({ error: true, monitor: { status: 'down' } })
-    ).toMatchObject({ tone: 'down', label: 'Uptime down' })
+    ).toMatchObject({ tone: 'down', label: 'Down' })
 
     expect(
       projectHealthIndicator({
@@ -166,7 +167,7 @@ describe('projectHealthIndicator', () => {
         health: summary({ status: 'healthy' }),
         monitor: { status: 'down' },
       })
-    ).toMatchObject({ tone: 'down', label: 'Uptime down' })
+    ).toMatchObject({ tone: 'down', label: 'Down' })
   })
 
   test('a never-deployed project is neutral, not down', () => {
@@ -195,6 +196,23 @@ describe('projectHealthIndicator', () => {
     })
     expect(indicator).toMatchObject({ tone: 'idle', label: 'Nothing to check' })
     expect(indicator.detail).toContain('nobody can reach this environment yet')
+  })
+
+  test('a monitor that could not verify the application is neither up nor down', () => {
+    const quiet = projectHealthIndicator({
+      health: summary({ status: 'unknown', total_requests: 0 }),
+      monitor: { status: 'unknown' },
+    })
+    expect(quiet.tone).toBe('idle')
+    expect(quiet.label).toBe('Unverified')
+    expect(quiet.detail).toContain('Open Monitors')
+
+    // Real traffic is the better answer when there is some.
+    const busy = projectHealthIndicator({
+      health: summary(),
+      monitor: { status: 'unknown' },
+    })
+    expect(busy.tone).toBe('healthy')
   })
 
   test('falls back to traffic when the project has no monitors', () => {
@@ -269,11 +287,122 @@ describe('worker runtime health', () => {
       })
     ).toMatchObject({ tone: 'idle', label: 'Health unknown' })
   })
+  test('a background worker is read from its runtime health', () => {
+    const healthy = projectHealthIndicator({
+      health: summary({ status: 'unknown', total_requests: 0 }),
+      monitor: { status: 'not_applicable', runtime_status: 'healthy' },
+    })
+    expect(healthy).toMatchObject({ tone: 'healthy', label: 'Healthy' })
+    // It has no address, and never will: reachability is not its next step.
+    expect(healthy.detail).not.toContain('reachability')
+    expect(
+      projectHealthIndicator({
+        monitor: {
+          status: 'not_applicable',
+          runtime_status: 'unhealthy',
+          runtime_reason: 'The container is not running.',
+        },
+      })
+    ).toMatchObject({ tone: 'down', detail: 'The container is not running.' })
+    expect(
+      projectHealthIndicator({
+        monitor: { status: 'not_applicable', runtime_status: 'unknown' },
+      })
+    ).toMatchObject({ tone: 'idle', label: 'Health unknown' })
+  })
+  test('a background worker nothing observes is neutral and not sent to add a monitor', () => {
+    const idle = projectHealthIndicator({
+      health: summary({ status: 'unknown', total_requests: 0 }),
+      monitor: { status: 'not_applicable', runtime_status: null },
+    })
+    expect(idle).toMatchObject({ tone: 'idle', label: 'Background worker' })
+    expect(idle.detail).not.toContain('Add an uptime monitor')
+    expect(idle.detail).not.toContain('nobody can reach')
+  })
   test('a passing worker does not hide a failed public check', () => {
     expect(
       projectHealthIndicator({
         monitor: { status: 'down', runtime_status: 'healthy' },
       }).tone
     ).toBe('down')
+  })
+})
+
+describe('up and reachable are two statuses', () => {
+  const notReachable = {
+    state: 'not_reachable',
+    reachable: 0,
+    total: 1,
+    reason: 'shop.example.com has no DNS record.',
+  }
+
+  test('an app that answers and that visitors cannot get to is "Up · not reachable"', () => {
+    const indicator = projectHealthIndicator({
+      monitor: { status: 'operational', reachable: notReachable },
+    })
+    // The app's own status keeps its colour: a broken route is not "Down".
+    expect(indicator).toMatchObject({ tone: 'healthy', label: 'Up' })
+    expect(indicator.reach).toMatchObject({
+      tone: 'bad',
+      label: 'not reachable',
+    })
+    expect(indicator.reach?.detail).toContain(
+      'shop.example.com has no DNS record.'
+    )
+    expect(healthLabel(indicator)).toBe('Up · not reachable')
+  })
+
+  test('the four readings', () => {
+    const reachable = { state: 'reachable', reachable: 1, total: 1 }
+    const label = (status: string, reach: typeof reachable | null) =>
+      healthLabel(
+        projectHealthIndicator({ monitor: { status, reachable: reach } })
+      )
+    expect(label('operational', reachable)).toBe('Up')
+    expect(label('operational', notReachable)).toBe('Up · not reachable')
+    expect(label('down', reachable)).toBe('Down')
+    expect(label('down', notReachable)).toBe('Down · not reachable')
+    // Not judged yet: nothing is claimed about the route.
+    expect(label('operational', null)).toBe('Up')
+    expect(label('down', null)).toBe('Down')
+  })
+
+  test('reachable in part, and only on this computer, are said too', () => {
+    expect(
+      healthLabel(
+        projectHealthIndicator({
+          monitor: {
+            status: 'operational',
+            reachable: { state: 'partly_reachable', reachable: 1, total: 2 },
+          },
+        })
+      )
+    ).toBe('Up · 1 of 2 reachable')
+    const local = projectHealthIndicator({
+      monitor: {
+        status: 'operational',
+        reachable: { state: 'local_only', reachable: 0, total: 1 },
+      },
+    })
+    expect(healthLabel(local)).toBe('Up · this computer only')
+    // Nothing failed: it is not coloured as trouble.
+    expect(local.reach?.tone).toBe('idle')
+  })
+
+  test('the route is said beside traffic health too, when no monitor answers', () => {
+    const indicator = projectHealthIndicator({
+      health: summary(),
+      monitor: { status: 'no_monitors', reachable: notReachable },
+    })
+    expect(healthLabel(indicator)).toBe('Healthy · not reachable')
+  })
+
+  test('nothing deployed and a background worker have nothing to reach', () => {
+    for (const status of ['not_deployed', 'not_applicable'])
+      expect(
+        projectHealthIndicator({
+          monitor: { status, reachable: notReachable },
+        }).reach
+      ).toBeUndefined()
   })
 })

@@ -789,4 +789,4 @@ esac
 }
 
 #[cfg(all(test, feature = "docker-tests"))]
-mod docker_tests;
+pub(crate) mod docker_tests;

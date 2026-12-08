@@ -33,6 +33,7 @@ use temps_config::RateLimitSettings;
 use temps_config::RequestTimeoutSettings;
 use temps_config::ScreenshotSettings;
 use temps_config::SecurityHeadersSettings;
+use temps_config::UnroutedHostSettings;
 use temps_config::MAX_CLOUD_TELEMETRY_BULK_ANOMALY_FACTOR;
 use temps_config::MIN_CLOUD_TELEMETRY_BULK_ANOMALY_FACTOR;
 use temps_config::{
@@ -230,6 +231,33 @@ struct PlatformIdentityExposureUpdatedAudit {
 impl AuditOperation for PlatformIdentityExposureUpdatedAudit {
     fn operation_type(&self) -> String {
         "PLATFORM_IDENTITY_EXPOSURE_UPDATED".to_string()
+    }
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
+/// `UNROUTED_HOSTS_UPDATED`: which names under the application domain may
+/// reach the console and API changed, with both sides.
+#[derive(Debug, Clone, serde::Serialize)]
+struct UnroutedHostsUpdatedAudit {
+    context: AuditContext,
+    previous: UnroutedHostSettings,
+    new: UnroutedHostSettings,
+}
+
+impl AuditOperation for UnroutedHostsUpdatedAudit {
+    fn operation_type(&self) -> String {
+        "UNROUTED_HOSTS_UPDATED".to_string()
     }
     fn user_id(&self) -> Option<i32> {
         Some(self.context.user_id)
@@ -528,6 +556,9 @@ pub struct AppSettingsResponse {
     /// `GET /settings/public-ingress` for the effective value.
     pub public_ingress_url: Option<String>,
     pub preview_domain: String,
+    /// What a hostname under `preview_domain` that no application uses
+    /// answers, and the hostnames that still reach Temps.
+    pub unrouted_hosts: UnroutedHostSettings,
     /// Public edge target that synced DNS records point at (IP → A/AAAA, else CNAME).
     pub edge_target: Option<String>,
     /// Applies Cloudflare delivery only to future projects.
@@ -1140,6 +1171,11 @@ pub struct AgentSandboxSettingsMasked {
     /// Most live sandboxes per user; `null` = unlimited.
     #[schema(minimum = 1)]
     pub max_sandboxes_per_user: Option<u32>,
+    /// Days a stopped ephemeral sandbox is kept before it is destroyed;
+    /// `null` = the default (7), `0` = keep stopped sandboxes forever.
+    /// Workspace sandboxes are never destroyed by this.
+    #[schema(minimum = 0, maximum = 3650)]
+    pub stopped_sandbox_retention_days: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -1230,6 +1266,7 @@ impl From<AppSettings> for AppSettingsResponse {
             internal_url: settings.internal_url,
             public_ingress_url: settings.public_ingress_url,
             preview_domain: settings.preview_domain,
+            unrouted_hosts: settings.unrouted_hosts,
             edge_target: settings.edge_target,
             cloudflare_new_projects: settings.cloudflare_new_projects,
             bunny_new_projects: settings.bunny_new_projects,
@@ -1312,6 +1349,9 @@ impl From<AppSettings> for AppSettingsResponse {
                 max_memory_limit_mb: settings.agent_sandbox.max_memory_limit_mb,
                 max_pids_limit: settings.agent_sandbox.max_pids_limit,
                 max_sandboxes_per_user: settings.agent_sandbox.max_sandboxes_per_user,
+                stopped_sandbox_retention_days: settings
+                    .agent_sandbox
+                    .stopped_sandbox_retention_days,
             },
             ai_config: settings.ai_config,
             preview_gateway: PreviewGatewaySettingsMasked {
@@ -1549,6 +1589,7 @@ impl AppSettingsResponse {
         temps_core::SelfUpdateRestartMode,
         temps_core::SelfUpdateStatus,
         temps_core::ReleaseCheckResult,
+        temps_core::ReleaseComparison,
         temps_core::SupervisorKind,
         temps_core::worker_install::WorkerInstall,
         temps_core::feature_maturity::FeatureMaturity,
@@ -1575,6 +1616,18 @@ pub fn configure_routes() -> Router<Arc<SettingsState>> {
         .route("/settings/update/check", post(check_for_update))
         .route("/settings/disk-status", get(get_disk_status))
         .route("/v1/platform/feature-maturity", get(get_feature_maturity))
+        .route("/settings/cluster-ca/rotate", post(rotate_cluster_ca))
+        .route("/settings/routes/refresh", post(refresh_route_table))
+        .route("/settings/public-ingress", get(get_public_ingress_status))
+        .merge(temps_auth::never_for_plugins(
+            token_routes(),
+            "Tokens that let a machine join",
+        ))
+}
+
+/// The tokens a machine joins the cluster with.
+fn token_routes() -> Router<Arc<SettingsState>> {
+    Router::new()
         .route("/settings/join-token/generate", post(generate_join_token))
         .route("/settings/join-token", delete(revoke_join_token))
         .route("/settings/join-token/status", get(get_join_token_status))
@@ -1586,9 +1639,6 @@ pub fn configure_routes() -> Router<Arc<SettingsState>> {
             "/settings/enrollment-tokens/{id}",
             delete(revoke_enrollment_token),
         )
-        .route("/settings/cluster-ca/rotate", post(rotate_cluster_ca))
-        .route("/settings/routes/refresh", post(refresh_route_table))
-        .route("/settings/public-ingress", get(get_public_ingress_status))
 }
 
 /// Return the build-time compatibility promise for every user-facing feature.
@@ -2705,6 +2755,8 @@ struct CloudFieldsSent {
     telemetry_outbox_max_bytes: bool,
     telemetry_bulk_rate_limit_spans_per_sec: bool,
     telemetry_bulk_anomaly_factor: bool,
+    /// Never written: it only shows which address of Cloud's the client read.
+    supplied_external_url: bool,
 }
 
 impl CloudFieldsSent {
@@ -2722,6 +2774,7 @@ impl CloudFieldsSent {
             telemetry_bulk_rate_limit_spans_per_sec: cloud
                 .contains_key("telemetry_bulk_rate_limit_spans_per_sec"),
             telemetry_bulk_anomaly_factor: cloud.contains_key("telemetry_bulk_anomaly_factor"),
+            supplied_external_url: cloud.contains_key("supplied_external_url"),
         }
     }
 }
@@ -2800,6 +2853,7 @@ fn preserve_cloud_settings_not_sent_by_every_client(
     incoming: &mut AppSettings,
     current: &AppSettings,
     sent: CloudFieldsSent,
+    revision_checked: bool,
 ) {
     incoming.cloud.telemetry_enabled = current.cloud.telemetry_enabled;
     incoming.cloud.backups_enabled = current.cloud.backups_enabled;
@@ -2814,6 +2868,27 @@ fn preserve_cloud_settings_not_sent_by_every_client(
     // back to `false` would let the next upgrade re-grant telemetry export
     // the operator has since turned off.
     incoming.cloud.telemetry_consent_bootstrapped = current.cloud.telemetry_consent_bootstrapped;
+    // ADR-045 Amendment 3: what Temps Cloud supplied is recorded only by
+    // `apply_cloud_external_url`. A request that could set it could pass the
+    // operator's own address off as Cloud's, for Cloud to replace. What a
+    // request carries only tells whether its document is older than Cloud's
+    // last write, whose address it must then not put back.
+    temps_config::rebase_on_cloud_external_url(incoming, current);
+    // A client that shows neither what it read nor a revision may have read a
+    // document from before Cloud's write, when the address was still unset. It
+    // can set an address, but not clear Cloud's by carrying that back.
+    let cloud_address = current.cloud.supplied_external_url.as_deref();
+    if !sent.supplied_external_url
+        && !revision_checked
+        && cloud_address.is_some()
+        && current.external_url.as_deref() == cloud_address
+        && incoming
+            .external_url
+            .as_deref()
+            .is_none_or(|url| url.trim().is_empty())
+    {
+        incoming.external_url = current.external_url.clone();
+    }
 
     if !sent.backend_url {
         incoming.cloud.backend_url = current.cloud.backend_url.clone();
@@ -3248,6 +3323,16 @@ fn validate_sandbox_limits(sandbox: &temps_config::AgentSandboxSettings) -> Resu
             "agent_sandbox.max_sandboxes_per_user must be at least 1, or null for no cap"
                 .to_string(),
         );
+    }
+    if let Some(days) = sandbox.stopped_sandbox_retention_days {
+        if days > temps_config::MAX_STOPPED_SANDBOX_RETENTION_DAYS {
+            return reject(format!(
+                "agent_sandbox.stopped_sandbox_retention_days must be at most {} days, 0 to keep \
+                 stopped sandboxes forever, or null for the default of {} (got {days})",
+                temps_config::MAX_STOPPED_SANDBOX_RETENTION_DAYS,
+                temps_config::DEFAULT_STOPPED_SANDBOX_RETENTION_DAYS
+            ));
+        }
     }
     Ok(())
 }
@@ -3826,6 +3911,7 @@ async fn update_settings(
         &mut settings,
         &stored_settings,
         cloud_fields_sent,
+        expected_revision.is_some(),
     );
 
     // An operator who flips cluster DNS has decided; a worker joining later
@@ -4044,6 +4130,14 @@ async fn update_settings(
     settings.loopback_ja4_header =
         validate_loopback_ja4_header(settings.loopback_ja4_header.as_deref())?;
 
+    settings.unrouted_hosts.normalize().map_err(|error| {
+        ErrorBuilder::new(StatusCode::BAD_REQUEST)
+            .title("Invalid Settings Configuration")
+            .detail(format!("unrouted_hosts.allowed_hosts: {error}"))
+            .value("field", "unrouted_hosts.allowed_hosts")
+            .build()
+    })?;
+
     let next_expose_platform_identity = settings.expose_platform_identity();
     let next_trust_loopback_forwarded_ip = settings.trust_loopback_forwarded_ip();
     let previous_clickhouse_compression = stored_settings.clickhouse.compression;
@@ -4207,6 +4301,29 @@ async fn update_settings(
                         "Failed to create the platform response identity audit log: {}",
                         e
                     );
+                }
+            }
+            if saved.unrouted_hosts != saved.previous_unrouted_hosts {
+                info!(
+                    block = saved.unrouted_hosts.block,
+                    allowed_hosts = ?saved.unrouted_hosts.allowed_hosts,
+                    "Unrouted application host setting changed"
+                );
+                let unrouted_hosts_audit = UnroutedHostsUpdatedAudit {
+                    context: AuditContext {
+                        user_id: auth.user_id(),
+                        ip_address: Some(metadata.ip_address.clone()),
+                        user_agent: metadata.user_agent.clone(),
+                    },
+                    previous: saved.previous_unrouted_hosts,
+                    new: saved.unrouted_hosts,
+                };
+                if let Err(e) = app_state
+                    .audit_service
+                    .create_audit_log(&unrouted_hosts_audit)
+                    .await
+                {
+                    error!("Failed to create the unrouted hosts audit log: {}", e);
                 }
             }
             if next_trust_loopback_forwarded_ip != previous_trust_loopback_forwarded_ip
@@ -5193,6 +5310,8 @@ mod tests {
             max_memory_limit_mb: Some(4096),
             max_pids_limit: Some(256),
             max_sandboxes_per_user: Some(5),
+            // Zero keeps stopped sandboxes forever; it is not a limit of zero.
+            stopped_sandbox_retention_days: Some(0),
             ..Default::default()
         };
         assert!(validate_sandbox_limits(&ok).is_ok());
@@ -5230,6 +5349,13 @@ mod tests {
                 "max_sandboxes_per_user",
                 AgentSandboxSettings {
                     max_sandboxes_per_user: Some(0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "stopped_sandbox_retention_days",
+                AgentSandboxSettings {
+                    stopped_sandbox_retention_days: Some(3651),
                     ..Default::default()
                 },
             ),
@@ -5383,7 +5509,12 @@ mod tests {
             SettingsWritePresence::from_settings_body(&body).node_failover_after_secs_sent();
         fill_omitted_settings(&mut body, serde_json::to_value(stored).unwrap());
         let mut merged: AppSettings = serde_json::from_value(body).unwrap();
-        preserve_cloud_settings_not_sent_by_every_client(&mut merged, stored, cloud_fields_sent);
+        preserve_cloud_settings_not_sent_by_every_client(
+            &mut merged,
+            stored,
+            cloud_fields_sent,
+            false,
+        );
         preserve_self_recorded_fields(&mut merged, stored);
         preserve_omitted_security_fields(&mut merged, stored);
         merged.plugin_installation_reporting_enabled = stored.plugin_installation_reporting_enabled;
@@ -6019,11 +6150,13 @@ mod tests {
         // save.
         incoming.cloud.console_access_enabled = true;
         incoming.cloud.telemetry_consent_bootstrapped = true;
+        incoming.cloud.supplied_external_url = Some("https://temps.example.org".to_string());
 
         preserve_cloud_settings_not_sent_by_every_client(
             &mut incoming,
             &current,
             CloudFieldsSent::default(),
+            false,
         );
 
         assert!(!incoming.cloud.telemetry_enabled);
@@ -6031,6 +6164,7 @@ mod tests {
         assert!(!incoming.cloud.notifications_enabled);
         assert!(!incoming.cloud.console_access_enabled);
         assert!(!incoming.cloud.telemetry_consent_bootstrapped);
+        assert_eq!(incoming.cloud.supplied_external_url, None);
     }
 
     #[test]
@@ -6041,12 +6175,14 @@ mod tests {
         current.cloud.notifications_enabled = true;
         current.cloud.console_access_enabled = true;
         current.cloud.telemetry_consent_bootstrapped = true;
+        current.cloud.supplied_external_url = Some("https://plane.console.example.com".into());
         let mut incoming = AppSettings::default();
 
         preserve_cloud_settings_not_sent_by_every_client(
             &mut incoming,
             &current,
             CloudFieldsSent::default(),
+            false,
         );
 
         assert!(incoming.cloud.telemetry_enabled);
@@ -6054,6 +6190,92 @@ mod tests {
         assert!(incoming.cloud.notifications_enabled);
         assert!(incoming.cloud.console_access_enabled);
         assert!(incoming.cloud.telemetry_consent_bootstrapped);
+        assert_eq!(
+            incoming.cloud.supplied_external_url,
+            current.cloud.supplied_external_url
+        );
+    }
+
+    /// A client may save a whole document it read before Temps Cloud last wrote
+    /// the address. The marker it read says so: the older address must not
+    /// come back, and one it chose must.
+    #[test]
+    fn a_document_older_than_clouds_address_does_not_put_the_old_one_back() {
+        let old = "https://plane.console.example.com";
+        let new = "https://plane.console.example.org";
+        let chosen = "https://temps.example.net";
+        let mut current = AppSettings {
+            external_url: Some(new.to_string()),
+            ..AppSettings::default()
+        };
+        current.cloud.supplied_external_url = Some(new.to_string());
+
+        for (read, submitted, saved) in [
+            (Some(old), Some(old), Some(new)),
+            (None, None, Some(new)),
+            (Some(old), None, Some(new)),
+            (Some(old), Some(chosen), Some(chosen)),
+            // Read after Cloud's write: the operator's word, clearing included.
+            (Some(new), Some(chosen), Some(chosen)),
+            (Some(new), None, None),
+            // A request naming its own address as Cloud's gains nothing.
+            (Some(chosen), Some(chosen), Some(new)),
+        ] {
+            let merged = merge_settings_body(
+                serde_json::json!({
+                    "external_url": submitted,
+                    "cloud": { "supplied_external_url": read },
+                }),
+                &current,
+            );
+            assert_eq!(
+                merged.external_url.as_deref(),
+                saved,
+                "{read:?} {submitted:?}"
+            );
+            assert_eq!(merged.cloud.supplied_external_url.as_deref(), Some(new));
+        }
+    }
+
+    /// A save that shows neither the marker nor a revision may be from before
+    /// Cloud's write: it cannot clear Cloud's address, only replace it.
+    #[test]
+    fn an_unversioned_save_cannot_clear_the_address_cloud_supplied() {
+        let cloud = "https://plane.console.example.com";
+        let chosen = "https://temps.example.net";
+        let mut current = AppSettings {
+            external_url: Some(cloud.to_string()),
+            ..AppSettings::default()
+        };
+        current.cloud.supplied_external_url = Some(cloud.to_string());
+
+        for (body, saved) in [
+            (serde_json::json!({ "external_url": null }), Some(cloud)),
+            (serde_json::json!({ "external_url": " " }), Some(cloud)),
+            (serde_json::json!({}), Some(cloud)),
+            (serde_json::json!({ "external_url": chosen }), Some(chosen)),
+            // What it read, or that it read the latest: the operator's word.
+            (
+                serde_json::json!({ "external_url": null, "expected_revision": "r1" }),
+                None,
+            ),
+            (
+                serde_json::json!({
+                    "external_url": null,
+                    "cloud": { "supplied_external_url": cloud },
+                }),
+                None,
+            ),
+        ] {
+            let merged = merge_settings_body(body.clone(), &current);
+            assert_eq!(merged.external_url.as_deref(), saved, "{body}");
+            assert_eq!(merged.cloud.supplied_external_url.as_deref(), Some(cloud));
+        }
+
+        // An address the operator chose is theirs to clear.
+        current.external_url = Some(chosen.to_string());
+        let merged = merge_settings_body(serde_json::json!({ "external_url": null }), &current);
+        assert_eq!(merged.external_url, None);
     }
 
     /// A settings row whose operator-tuned Cloud fields have all been moved off
@@ -6075,11 +6297,23 @@ mod tests {
     /// block in. Testing from the wire format is the point — the bug being
     /// guarded against lives in the gap between "key absent" and "value equals
     /// the default", which no test built from an `AppSettings` value could see.
-    fn merge_settings_body(body: serde_json::Value, current: &AppSettings) -> AppSettings {
+    fn merge_settings_body(mut body: serde_json::Value, current: &AppSettings) -> AppSettings {
+        let revision_checked = take_expected_revision(&mut body)
+            .expect("a revision is a string")
+            .is_some();
         let sent = CloudFieldsSent::from_settings_body(&body);
+        fill_omitted_settings(
+            &mut body,
+            serde_json::to_value(current).expect("settings serialize"),
+        );
         let mut incoming: AppSettings =
             serde_json::from_value(body).expect("settings body should deserialize");
-        preserve_cloud_settings_not_sent_by_every_client(&mut incoming, current, sent);
+        preserve_cloud_settings_not_sent_by_every_client(
+            &mut incoming,
+            current,
+            sent,
+            revision_checked,
+        );
         incoming
     }
 
@@ -6904,6 +7138,7 @@ mod tests {
                 max_memory_limit_mb: None,
                 max_pids_limit: None,
                 max_sandboxes_per_user: None,
+                stopped_sandbox_retention_days: Some(14),
             },
             ..Default::default()
         };
@@ -6914,6 +7149,10 @@ mod tests {
         assert_eq!(response.agent_sandbox.memory_limit_mb, 16_384);
         assert_eq!(response.agent_sandbox.runtime, "python");
         assert_eq!(response.agent_sandbox.network_mode, "restricted");
+        assert_eq!(
+            response.agent_sandbox.stopped_sandbox_retention_days,
+            Some(14)
+        );
         assert!(response.agent_sandbox.enabled);
         let provider = response
             .agent_sandbox
@@ -7710,6 +7949,42 @@ mod tests {
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
+    /// A plugin granted every read permission still learns nothing about the
+    /// tokens a machine joins with, while an administrator does.
+    #[tokio::test]
+    async fn join_and_enrollment_tokens_are_never_read_by_a_plugin() {
+        use tower::ServiceExt;
+        for uri in ["/settings/join-token/status", "/settings/enrollment-tokens"] {
+            let admin = guard_principal(temps_auth::Role::Admin);
+            let everything = || temps_auth::permissions::Permission::all();
+            let (plugin, delegation) = admin.delegated_to_plugin(
+                everything(),
+                everything()
+                    .into_iter()
+                    .map(|permission| (permission, temps_auth::GrantedProjects::All)),
+            );
+            for (auth, refused) in [(admin, false), (plugin, true)] {
+                let request = axum::http::Request::builder()
+                    .uri(uri)
+                    .extension(auth)
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                let response = unauthenticated_settings_router()
+                    .oneshot(request)
+                    .await
+                    .unwrap();
+                assert_eq!(response.status() == StatusCode::FORBIDDEN, refused, "{uri}");
+            }
+            assert!(
+                matches!(
+                    delegation.last_denial(),
+                    Some(temps_auth::DelegationDenial::NeverDelegable(_))
+                ),
+                "{uri}"
+            );
+        }
+    }
+
     /// #2081: admin A reads the settings, admin B saves a change, then A
     /// saves what it read with another field changed. A's save is refused
     /// with a 409 naming both revisions instead of reverting B's change.
@@ -7962,6 +8237,98 @@ mod tests {
                 && payload["previous_enabled"] == false
                 && payload["new_enabled"] == true
         }));
+    }
+
+    #[tokio::test]
+    async fn unrouted_host_settings_validate_authorize_and_audit() {
+        use tower::ServiceExt;
+        for (role, payload, expected) in [
+            (
+                temps_auth::Role::Reader,
+                r#"{"unrouted_hosts":{"block":false}}"#,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                temps_auth::Role::Admin,
+                r#"{"unrouted_hosts":{"allowed_hosts":["https://a.example.com"]}}"#,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                temps_auth::Role::Admin,
+                r#"{"unrouted_hosts":{"allowed_hosts":["Workers.Apps.Example.com."]}}"#,
+                StatusCode::OK,
+            ),
+        ] {
+            let now = chrono::Utc::now();
+            let row = temps_entities::settings::Model {
+                id: 1,
+                data: AppSettings::default().to_json(),
+                created_at: now,
+                updated_at: now,
+            };
+            let db = Arc::new(
+                sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Sqlite)
+                    .append_query_results(vec![vec![row]; 8])
+                    .append_exec_results([sea_orm::MockExecResult {
+                        last_insert_id: 1,
+                        rows_affected: 1,
+                    }])
+                    .into_connection(),
+            );
+            let audit = Arc::new(IdentityAudit::default());
+            let state = settings_test_state(db, audit.clone());
+            let request = axum::http::Request::builder()
+                .method("PUT")
+                .uri("/settings")
+                .header(header::CONTENT_TYPE, "application/json")
+                .extension(guard_principal(role))
+                .extension(RequestMetadata {
+                    ip_address: "127.0.0.1".into(),
+                    user_agent: "test".into(),
+                    headers: Default::default(),
+                    visitor_id_cookie: None,
+                    session_id_cookie: None,
+                    base_url: "http://localhost".into(),
+                    scheme: "http".into(),
+                    host: "localhost".into(),
+                    is_secure: false,
+                })
+                .body(axum::body::Body::from(payload))
+                .unwrap();
+            let response = configure_routes()
+                .with_state(state.clone())
+                .oneshot(request)
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap();
+            assert_eq!(status, expected, "{}", String::from_utf8_lossy(&body));
+            let audited = audit.0.lock().unwrap().iter().any(|(event, payload)| {
+                let data: serde_json::Value = serde_json::from_str(payload).unwrap();
+                event == "UNROUTED_HOSTS_UPDATED"
+                    && data["previous"]["allowed_hosts"] == serde_json::json!([])
+                    && data["new"]["allowed_hosts"]
+                        == serde_json::json!(["workers.apps.example.com"])
+                    && data["new"]["block"] == true
+            });
+            assert_eq!(audited, expected == StatusCode::OK);
+            if expected == StatusCode::OK {
+                let saved = state.config_service.get_settings().await.unwrap();
+                assert_eq!(
+                    saved.unrouted_hosts.allowed_hosts,
+                    ["workers.apps.example.com"]
+                );
+                assert!(saved.unrouted_hosts.block, "an omitted field is kept");
+            } else if expected == StatusCode::BAD_REQUEST {
+                let problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert!(problem["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("https://a.example.com"));
+            }
+        }
     }
 
     #[tokio::test]

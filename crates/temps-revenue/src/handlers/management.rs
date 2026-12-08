@@ -18,7 +18,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use temps_authz::{permission_guard, project_access_guard, RequireAuth};
+use temps_authz::{permission_guard, project_access_guard, project_scope_guard, RequireAuth};
 use temps_core::error_builder::ErrorBuilder;
 use temps_core::problemdetails::Problem;
 use temps_core::secret_string::SecretString;
@@ -35,8 +35,9 @@ use crate::handlers::audit::{
 use crate::providers::{LemonSqueezyConfig, MeteredMode, ProviderConfig, StripeConfig};
 use crate::service::analytics::{AnalyticsError, Bucket, GlobalEventsFilter};
 use crate::service::{
-    CreateIntegrationInput, ImportOutcome, ImportRowError, IntegrationView,
-    RevenueAnalyticsService, RevenueImportService, RevenueIntegrationService,
+    CreateIntegrationInput, CreateIntegrationOutcome, ImportOutcome, ImportRowError,
+    IntegrationView, RevenueAnalyticsService, RevenueImportService, RevenueIntegrationService,
+    SigningSecretUpdate,
 };
 
 pub struct ManagementState {
@@ -125,7 +126,12 @@ pub struct IntegrationResponse {
     /// Relative path the UI can display and copy. The frontend builds
     /// the full URL by prefixing its own origin.
     pub webhook_path: String,
+    /// `awaiting_secret` (created without a signing secret; every delivery
+    /// is refused until one is set), `pending` (no event received yet),
+    /// `active` or `disabled`.
     pub status: String,
+    /// Whether a signing secret is stored. The secret itself is never
+    /// returned.
     pub has_secret: bool,
     pub last_event_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
@@ -156,14 +162,20 @@ impl From<IntegrationView> for IntegrationResponse {
 pub struct CreateIntegrationBody {
     /// Registered provider name, e.g. "stripe".
     pub provider: String,
-    /// Signing secret from the provider's dashboard.
-    pub signing_secret: SecretString,
+    /// Signing secret from the provider's dashboard. Leave it out to get the
+    /// webhook URL first: the integration is created as `awaiting_secret`
+    /// and refuses every delivery until the secret is set with
+    /// `update-secret`. Surrounding whitespace is removed; an empty value is
+    /// rejected.
+    #[serde(default)]
+    pub signing_secret: Option<SecretString>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct UpdateSecretBody {
     /// New signing secret from the provider's dashboard. Encrypted at
-    /// rest; never returned in any API response.
+    /// rest; never returned in any API response. Surrounding whitespace is
+    /// removed; an empty value is rejected.
     pub signing_secret: SecretString,
 }
 
@@ -348,7 +360,8 @@ fn revenue_error_to_problem(err: RevenueError) -> Problem {
             .title("Unknown Provider")
             .detail(err.to_string())
             .build(),
-        RevenueError::DuplicateIntegration { .. } => ErrorBuilder::new(StatusCode::CONFLICT)
+        RevenueError::DuplicateIntegration { .. }
+        | RevenueError::IntegrationAwaitingSecret { .. } => ErrorBuilder::new(StatusCode::CONFLICT)
             .title("Integration Already Exists")
             .detail(err.to_string())
             .build(),
@@ -358,6 +371,10 @@ fn revenue_error_to_problem(err: RevenueError) -> Problem {
             .build(),
         RevenueError::IntegrationDisabled { .. } => ErrorBuilder::new(StatusCode::GONE)
             .title("Integration Disabled")
+            .detail(err.to_string())
+            .build(),
+        RevenueError::SigningSecretMissing { .. } => ErrorBuilder::new(StatusCode::CONFLICT)
+            .title("Signing Secret Not Set")
             .detail(err.to_string())
             .build(),
         RevenueError::ProviderMismatch { .. } | RevenueError::Provider { .. } => {
@@ -481,6 +498,7 @@ async fn revenue_list_integrations(
     Path(project_id): Path<i32>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ProjectsRead);
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
     let rows = state
         .integrations
@@ -496,15 +514,21 @@ async fn revenue_list_integrations(
 
 /// Create a new revenue integration. Response contains the generated
 /// webhook path that the user must paste into their provider's dashboard.
+///
+/// Providers issue the signing secret only once an endpoint with that URL
+/// exists, so `signing_secret` may be left out and set afterwards with
+/// `update-secret`. Repeating a create without a secret while the integration
+/// is still waiting for one returns it (200) instead of failing.
 #[utoipa::path(
     post,
     path = "/projects/{project_id}/revenue/integrations",
     operation_id = "revenue_create_integration",
     request_body = CreateIntegrationBody,
     responses(
+        (status = 200, body = IntegrationResponse, description = "Already waiting for its signing secret; nothing changed"),
         (status = 201, body = IntegrationResponse),
         (status = 400, description = "Validation error"),
-        (status = 409, description = "Already connected")
+        (status = 409, description = "Already connected, or a secret was sent while an integration is waiting for one: finish that one with `update-secret`")
     ),
     params(("project_id" = i32, Path)),
     tag = "Revenue",
@@ -518,17 +542,27 @@ async fn revenue_create_integration(
     Json(body): Json<CreateIntegrationBody>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ProjectsWrite);
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
     let input = CreateIntegrationInput {
         project_id,
         provider: body.provider.clone(),
-        signing_secret: body.signing_secret.into_exposed(),
+        signing_secret: body.signing_secret,
     };
-    let integration = state
+    let outcome = state
         .integrations
         .create(input)
         .await
         .map_err(revenue_error_to_problem)?;
+    let integration = match outcome {
+        CreateIntegrationOutcome::Created(integration) => integration,
+        // Nothing was written, so there is nothing to audit.
+        CreateIntegrationOutcome::Resumed(integration) => {
+            let view = IntegrationView::from(&integration);
+            return Ok((StatusCode::OK, Json(IntegrationResponse::from(view))));
+        }
+    };
+    let view = IntegrationView::from(&integration);
 
     let audit = RevenueIntegrationCreatedAudit {
         context: AuditContext {
@@ -539,12 +573,12 @@ async fn revenue_create_integration(
         integration_id: integration.id,
         project_id,
         provider: integration.provider.clone(),
+        has_secret: view.has_secret,
     };
     if let Err(e) = state.audit.create_audit_log(&audit).await {
         error!("Failed to create revenue integration audit log: {}", e);
     }
 
-    let view = IntegrationView::from(&integration);
     Ok((StatusCode::CREATED, Json(IntegrationResponse::from(view))))
 }
 
@@ -569,6 +603,7 @@ async fn revenue_delete_integration(
     Path((project_id, integration_id)): Path<(i32, i32)>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ProjectsWrite);
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
     // Fetch first so the audit log captures what was deleted.
     let existing = state
@@ -619,6 +654,7 @@ async fn revenue_rotate_token(
     Path((project_id, integration_id)): Path<(i32, i32)>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ProjectsWrite);
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
     let updated = state
         .integrations
@@ -645,8 +681,9 @@ async fn revenue_rotate_token(
     ))))
 }
 
-/// Replace the stored signing secret without rotating the webhook URL.
-/// Use this after rotating the secret in the provider's dashboard.
+/// Set the signing secret without rotating the webhook URL: the first one of
+/// an integration created without it, or a replacement after rotating it in
+/// the provider's dashboard.
 #[utoipa::path(
     post,
     path = "/projects/{project_id}/revenue/integrations/{integration_id}/update-secret",
@@ -672,8 +709,12 @@ async fn revenue_update_secret(
     Json(body): Json<UpdateSecretBody>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ProjectsWrite);
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
-    let updated = state
+    let SigningSecretUpdate {
+        integration: updated,
+        was_awaiting_secret,
+    } = state
         .integrations
         .update_signing_secret(project_id, integration_id, body.signing_secret.expose())
         .await
@@ -688,6 +729,7 @@ async fn revenue_update_secret(
         integration_id,
         project_id,
         provider: updated.provider.clone(),
+        first_secret: was_awaiting_secret,
     };
     if let Err(e) = state.audit.create_audit_log(&audit).await {
         error!("Failed to create revenue integration audit log: {}", e);
@@ -726,6 +768,7 @@ async fn revenue_update_config(
     Json(body): Json<UpdateConfigBody>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ProjectsWrite);
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
     let cleared = body.config.is_none();
     let updated = state
@@ -774,6 +817,7 @@ async fn revenue_metrics_summary(
     Query(q): Query<SummaryQuery>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ProjectsRead);
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
     let currency = q.currency.as_deref().unwrap_or("usd");
     let summary = state
@@ -904,6 +948,7 @@ async fn revenue_metrics_mrr(
     Query(q): Query<MrrQuery>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ProjectsRead);
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
     let (from, to) = default_range(q.from, q.to);
     let bucket =
@@ -944,6 +989,7 @@ async fn revenue_metrics_customers(
     Query(q): Query<MovementQuery>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ProjectsRead);
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
     let (from, to) = default_range(q.from, q.to);
     let bucket =
@@ -981,6 +1027,7 @@ async fn revenue_recent_events(
     Query(q): Query<RecentEventsQuery>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ProjectsRead);
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
     let limit = q.limit.unwrap_or(50);
     let rows = state
@@ -1134,6 +1181,7 @@ async fn revenue_import_subscriptions_csv(
     multipart: Multipart,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ProjectsWrite);
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
     let bytes = read_csv_field(multipart).await?;
     let outcome = state
@@ -1202,6 +1250,7 @@ async fn revenue_import_invoices_csv(
     multipart: Multipart,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ProjectsWrite);
+    project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
     let bytes = read_csv_field(multipart).await?;
     let outcome = state
@@ -1308,49 +1357,4 @@ pub fn configure_management_routes() -> Router<Arc<ManagementState>> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use temps_authz::{AuthContext, Role};
-    use temps_entities::users;
-
-    fn test_user(id: i32) -> users::Model {
-        let now = Utc::now();
-        users::Model {
-            id,
-            name: "Test User".to_string(),
-            email: format!("user{}@example.com", id),
-            password_hash: None,
-            email_verified: true,
-            email_verification_token: None,
-            email_verification_expires: None,
-            password_reset_token: None,
-            password_reset_expires: None,
-            must_change_password: false,
-            deleted_at: None,
-            mfa_secret: None,
-            mfa_enabled: false,
-            mfa_recovery_codes: None,
-            oidc_subject: None,
-            oidc_provider_id: None,
-            created_at: now,
-            updated_at: now,
-        }
-    }
-
-    #[test]
-    fn global_revenue_gate_allows_instance_admin() {
-        let auth = AuthContext::new_session(test_user(1), Role::Admin);
-        assert!(require_instance_admin_for_global_revenue(&auth, "global MRR").is_ok());
-    }
-
-    #[test]
-    fn global_revenue_gate_rejects_regular_user_with_403() {
-        let auth = AuthContext::new_session(test_user(2), Role::User);
-        // The user role holds ProjectsRead, which is exactly why the old
-        // guard alone let it read install-wide financials.
-        assert!(auth.has_permission(&temps_authz::Permission::ProjectsRead));
-        let problem = require_instance_admin_for_global_revenue(&auth, "global MRR")
-            .expect_err("a regular user must not read install-wide revenue");
-        assert_eq!(problem.status_code, StatusCode::FORBIDDEN);
-    }
-}
+mod tests;

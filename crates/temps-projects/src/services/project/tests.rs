@@ -5,7 +5,9 @@ use super::create::initial_deployment_config;
 use super::templates::applied_service_template_from_model;
 use super::*;
 
-use sea_orm::{ActiveModelTrait, Set};
+use sea_orm::{
+    ActiveModelTrait, DatabaseBackend, DbErr, MockDatabase, MockExecResult, PaginatorTrait, Set,
+};
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -778,6 +780,76 @@ async fn an_external_project_is_not_deployed_on_creation() {
     assert_eq!(external.hosting, temps_entities::types::Hosting::External);
 }
 
+fn imported_project_request(name: &str) -> CreateProjectRequest {
+    CreateProjectRequest {
+        cloudflare_enabled: None,
+        delivery_provider: None,
+        name: name.to_string(),
+        expected_slug: None,
+        repo_name: Some("shop".to_string()),
+        repo_owner: Some("acme".to_string()),
+        directory: "/".to_string(),
+        main_branch: "main".to_string(),
+        preset: Preset::Nixpacks.to_string(),
+        preset_config: None,
+        environment_variables: None,
+        git_url: None,
+        git_provider_connection_id: None,
+        automatic_deploy: true,
+        exposed_port: None,
+        cpu_request: None,
+        cpu_limit: None,
+        memory_request: None,
+        memory_limit: None,
+        is_public_repo: None,
+        storage_service_ids: vec![],
+        storage_service_env_aliases: Default::default(),
+        storage_service_claim_ids: vec![],
+        storage_service_claim_user_id: None,
+        source_type: temps_entities::source_type::SourceType::Git,
+        template_slug: None,
+        hosting: Default::default(),
+    }
+}
+
+/// An import that is not started queues no deployment and turns automatic
+/// deploys off; one that is started keeps doing both.
+#[tokio::test]
+async fn an_imported_project_is_deployed_only_when_it_is_started() {
+    let Ok(test_db) = TestDatabase::with_migrations().await else {
+        eprintln!("Test database unavailable, skipping");
+        return;
+    };
+    let db = test_db.db.clone();
+
+    for start in [false, true] {
+        let queue = Arc::new(MockJobQueue::new());
+        let service = create_test_services(db.clone(), queue.clone()).await;
+        let project = service
+            .create_imported_project(imported_project_request(&format!("Import {start}")), start)
+            .await
+            .unwrap();
+
+        let deploys = queue
+            .get_jobs()
+            .await
+            .into_iter()
+            .filter(|job| matches!(job, Job::GitPushEvent(_)))
+            .count();
+        assert_eq!(deploys, usize::from(start), "start: {start}");
+        let stored = projects::Entity::find_by_id(project.id)
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored.deployment_config.and_then(|c| c.automatic_deploy),
+            Some(start),
+            "start: {start}"
+        );
+    }
+}
+
 fn template_service_request(name: &str, slug: &str) -> CreateProjectRequest {
     CreateProjectRequest {
         cloudflare_enabled: None,
@@ -935,27 +1007,39 @@ async fn a_failed_initialization_leaves_no_tokened_project_behind() {
     let token = temps_entities::projects::instantiation_token(52, "backend");
 
     let mut request = template_service_request("Half Backend", "half-backend");
-    // The second `API_TOKEN` is refused once the environment and the
-    // first one exist, so initialization is cut short half-way.
-    request.environment_variables = Some(vec![
-        CreateProjectEnvVar {
-            key: "API_TOKEN".to_string(),
-            value: "first".to_string(),
-            is_secret: false,
-        },
-        CreateProjectEnvVar {
-            key: "API_TOKEN".to_string(),
-            value: "second".to_string(),
-            is_secret: false,
-        },
-    ]);
+    // Two services of one engine: linking them is refused once the
+    // environment and its variable exist, so initialization is cut short
+    // half-way. (A variable given twice no longer gets that far: it is
+    // refused before the insert.)
+    let now = chrono::Utc::now();
+    let mut same_engine = Vec::new();
+    for name in ["half-cache-a", "half-cache-b"] {
+        let row = external_services::ActiveModel {
+            name: Set(name.to_string()),
+            service_type: Set("redis".to_string()),
+            status: Set("running".to_string()),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+        same_engine.push(row.id);
+    }
+    request.storage_service_ids = same_engine;
+    request.environment_variables = Some(vec![CreateProjectEnvVar {
+        key: "API_TOKEN".to_string(),
+        value: "first".to_string(),
+        is_secret: false,
+    }]);
     let error = service
         .create_template_service_as(request, None, &caller, true, Some(token.clone()))
         .await
         .err()
-        .expect("a duplicate variable fails initialization");
+        .expect("linking two services of one engine fails initialization");
     assert!(
-        matches!(error, ProjectError::EnvVarCreationFailed { .. }),
+        matches!(error, ProjectError::StorageLinksFailed { .. }),
         "the failure happens inside initialization, after the insert: {error:?}"
     );
 
@@ -4561,6 +4645,46 @@ async fn health_probe_updates_require_admin_on_socket_granted_projects() {
     }
 }
 
+/// A delete fences the project (`is_deleted`) before tearing it down, and every
+/// read answers as if it were already gone. The project count and the
+/// first-deploy signal on the dashboard must agree with the list.
+#[tokio::test]
+async fn project_counts_leave_out_a_project_fenced_for_deletion() {
+    use sea_orm::{DatabaseBackend, MockDatabase, Value};
+    let count = |n: i64| std::collections::BTreeMap::from([("num_items", Value::BigInt(Some(n)))]);
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![count(3)]])
+            .append_query_results([vec![count(3)]])
+            .append_query_results([Vec::<std::collections::BTreeMap<&str, Value>>::new()])
+            .into_connection(),
+    );
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    assert_eq!(service.get_total_projects().await.unwrap(), 3);
+    let stats = service.get_project_statistics_excluding(&[]).await.unwrap();
+    assert_eq!(stats.total_count, 3);
+    assert!(!stats.has_completed_deployment);
+    drop(service);
+    let db = Arc::try_unwrap(db).expect("the service was dropped");
+    let statements: Vec<String> = db
+        .into_transaction_log()
+        .iter()
+        .flat_map(|t| {
+            t.statements()
+                .iter()
+                .map(|s| s.sql.clone())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(statements.len(), 3, "{statements:#?}");
+    for sql in &statements {
+        assert!(
+            sql.contains("\"is_deleted\" = $"),
+            "a read counted projects fenced for deletion: {sql}"
+        );
+    }
+}
+
 /// #1806: the stop timeout is saved through the deployment-config API like
 /// the startup timeout, and refused outside 1-3600 seconds.
 #[tokio::test]
@@ -5311,16 +5435,81 @@ async fn a_new_undeployed_project_leads_the_newest_first_order() {
     let fresh = insert_search_test_project(db.as_ref(), "Fresh", "fresh").await;
 
     let (by_deployment, _) = service
-        .get_projects_paginated_filtered(1, 1, &[], None, None, ProjectOrder::LastDeployed)
+        .get_projects_paginated_filtered(
+            1,
+            1,
+            ProjectVisibility::default(),
+            None,
+            None,
+            ProjectOrder::LastDeployed,
+        )
         .await
         .unwrap();
     assert_eq!(by_deployment[0].id, deployed.id);
     let (newest, total) = service
-        .get_projects_paginated_filtered(1, 1, &[], None, None, ProjectOrder::Created)
+        .get_projects_paginated_filtered(
+            1,
+            1,
+            ProjectVisibility::default(),
+            None,
+            None,
+            ProjectOrder::Created,
+        )
         .await
         .unwrap();
     assert_eq!(total, 2);
     assert_eq!(newest[0].id, fresh.id);
+}
+
+/// A list limited to some projects must not give away how many others exist.
+#[tokio::test]
+async fn a_list_limited_to_some_projects_counts_and_pages_only_those() {
+    if !temps_test_utils::docker_available().await {
+        println!("Docker not available, skipping");
+        return;
+    }
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+
+    let first = insert_search_test_project(db.as_ref(), "Alpha", "alpha").await;
+    insert_search_test_project(db.as_ref(), "Other one", "other-one").await;
+    let second = insert_search_test_project(db.as_ref(), "Beta", "beta").await;
+    let hidden = insert_search_test_project(db.as_ref(), "Hidden", "hidden").await;
+
+    let list = |page, only: Vec<i32>| {
+        let service = &service;
+        async move {
+            service
+                .get_projects_paginated_filtered(
+                    page,
+                    1,
+                    ProjectVisibility {
+                        hidden: &[hidden.id],
+                        only: Some(&only),
+                    },
+                    None,
+                    None,
+                    ProjectOrder::Created,
+                )
+                .await
+                .expect("limited list")
+        }
+    };
+
+    // Granting a project the caller may not see does not reveal it.
+    let granted = vec![first.id, second.id, hidden.id];
+    let mut seen = Vec::new();
+    for page in 1..=3 {
+        let (projects, total) = list(page, granted.clone()).await;
+        assert_eq!(total, 2);
+        seen.extend(projects.into_iter().map(|project| project.id));
+    }
+    assert_eq!(seen, vec![second.id, first.id]);
+
+    let (none, total) = list(1, Vec::new()).await;
+    assert!(none.is_empty());
+    assert_eq!(total, 0);
 }
 
 #[tokio::test]
@@ -7664,6 +7853,7 @@ async fn changing_compose_public_ports_requests_a_route_reload() {
         Job::ForceRouteReload(ForceRouteReloadJob {
             environment_id: None,
             deployment_id: None,
+            request_id: None,
         })
     )));
 }
@@ -8673,4 +8863,970 @@ async fn a_new_project_refuses_an_invalid_storage_alias_before_writing() {
             "a 400, not {error:?}"
         );
     }
+}
+
+/// Makes the next `failures` deletes of a project row fail with a real
+/// PostgreSQL deadlock error, as a delete aborted by a concurrent deployment
+/// would. A sequence counts the attempts because it is not rolled back with
+/// the aborted transaction.
+async fn fail_project_deletes_with_a_deadlock(db: &sea_orm::DatabaseConnection, failures: i64) {
+    db.execute_unprepared(&format!(
+        "CREATE SEQUENCE project_delete_attempts; \
+         CREATE FUNCTION fail_project_delete() RETURNS trigger AS $$ \
+         BEGIN \
+           IF nextval('project_delete_attempts') <= {failures} THEN \
+             RAISE EXCEPTION 'deadlock detected' USING ERRCODE = '40P01'; \
+           END IF; \
+           RETURN OLD; \
+         END $$ LANGUAGE plpgsql; \
+         CREATE TRIGGER fail_project_delete BEFORE DELETE ON projects \
+           FOR EACH ROW EXECUTE FUNCTION fail_project_delete();"
+    ))
+    .await
+    .unwrap();
+}
+
+async fn insert_project_to_delete(db: &sea_orm::DatabaseConnection, slug: &str) -> projects::Model {
+    temps_entities::projects::ActiveModel {
+        name: Set(format!("Delete {slug}")),
+        slug: Set(slug.to_string()),
+        repo_name: Set("repo".to_string()),
+        repo_owner: Set("owner".to_string()),
+        preset: Set(temps_entities::preset::Preset::NextJs),
+        main_branch: Set("main".to_string()),
+        directory: Set("/".to_string()),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .unwrap()
+}
+
+async fn purge_rows(db: &sea_orm::DatabaseConnection, project_id: i32) -> i64 {
+    db.query_one(Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "SELECT count(*) AS count FROM project_data_purges WHERE project_id = $1",
+        [project_id.into()],
+    ))
+    .await
+    .unwrap()
+    .unwrap()
+    .try_get::<i64>("", "count")
+    .unwrap()
+}
+
+/// A project delete that meets a deadlock on its first attempt is retried in
+/// a fresh transaction and ends with the project fully gone, its background
+/// purge queued exactly once.
+#[tokio::test]
+async fn a_project_delete_that_meets_a_deadlock_is_retried_to_completion() {
+    let Ok(test_db) = TestDatabase::with_migrations().await else {
+        eprintln!("Test database unavailable, skipping");
+        return;
+    };
+    let db = test_db.db.clone();
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let project = insert_project_to_delete(db.as_ref(), "deadlocked-once").await;
+    fail_project_deletes_with_a_deadlock(db.as_ref(), 1).await;
+
+    service.begin_project_deletion(project.id).await.unwrap();
+    service
+        .delete_project(project.id, &project.name)
+        .await
+        .unwrap();
+
+    assert!(projects::Entity::find_by_id(project.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(purge_rows(db.as_ref(), project.id).await, 1);
+}
+
+/// When every attempt meets a deadlock, the delete gives up with a typed
+/// error naming the project, and nothing is removed: the project row is
+/// there and no purge was queued, so a later delete can finish it.
+#[tokio::test]
+async fn a_project_delete_that_keeps_meeting_deadlocks_removes_nothing_and_names_the_project() {
+    let Ok(test_db) = TestDatabase::with_migrations().await else {
+        eprintln!("Test database unavailable, skipping");
+        return;
+    };
+    let db = test_db.db.clone();
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let project = insert_project_to_delete(db.as_ref(), "deadlocked-always").await;
+    fail_project_deletes_with_a_deadlock(db.as_ref(), i64::from(i32::MAX)).await;
+
+    service.begin_project_deletion(project.id).await.unwrap();
+    let result = service.delete_project(project.id, &project.name).await;
+    match &result {
+        Err(ProjectError::DeleteContended {
+            project_id,
+            attempts,
+            ..
+        }) => {
+            assert_eq!(*project_id, project.id);
+            assert_eq!(*attempts, 4);
+        }
+        other => panic!("expected DeleteContended, got {other:?}"),
+    }
+    let message = result.unwrap_err().to_string();
+    assert!(
+        message.contains(&format!("Project {}", project.id)),
+        "{message}"
+    );
+
+    let kept = projects::Entity::find_by_id(project.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .expect("every attempt rolled back, so the project row is still there");
+    assert!(kept.is_deleted, "the project stays fenced for a retry");
+    assert_eq!(purge_rows(db.as_ref(), project.id).await, 0);
+    assert!(
+        message.contains("deleting it again will finish the delete"),
+        "{message}"
+    );
+
+    // Until a delete finishes it, every read answers the half-deleted project
+    // as gone, so nothing can find, list or deploy it while it is half there.
+    assert!(
+        matches!(
+            service.get_project(project.id).await,
+            Err(ProjectError::NotFound(_))
+        ),
+        "by ID"
+    );
+    assert!(
+        matches!(
+            service.get_project_by_slug(&project.slug).await,
+            Err(ProjectError::NotFound(_))
+        ),
+        "by slug"
+    );
+    let (listed, total) = service
+        .get_projects_paginated_filtered(
+            1,
+            100,
+            ProjectVisibility::default(),
+            None,
+            None,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        listed.iter().all(|listed| listed.id != project.id) && total == 0,
+        "lists leave it out"
+    );
+    assert!(
+        service.get_projects().await.unwrap().is_empty(),
+        "the unpaginated list leaves it out"
+    );
+    assert!(
+        matches!(
+            service
+                .trigger_pipeline(project.id, 1, None, None, None)
+                .await,
+            Err(ProjectError::NotFound(_))
+        ),
+        "a deploy to it is refused as not found"
+    );
+    assert_eq!(
+        service
+            .get_project_for_deletion(project.id)
+            .await
+            .unwrap()
+            .id,
+        project.id,
+        "only a delete still finds it, to finish it"
+    );
+
+    // Once the conflict is gone, the same delete finishes it.
+    db.execute_unprepared("DROP TRIGGER fail_project_delete ON projects")
+        .await
+        .unwrap();
+    service
+        .delete_project(project.id, &project.name)
+        .await
+        .unwrap();
+    assert!(projects::Entity::find_by_id(project.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .is_none());
+}
+
+// --- One call: a project with its managed services and variables ---------
+
+/// A short random suffix, so the names of the services (and so of their
+/// containers and volumes) these tests create are their own.
+fn one_call_suffix() -> String {
+    Uuid::new_v4().simple().to_string()[..10].to_string()
+}
+
+fn new_managed_service(
+    name: &str,
+    service_type: temps_providers::externalsvc::ServiceType,
+    parameters: serde_json::Value,
+    env_aliases: &[(&str, &str)],
+) -> crate::services::types::NewManagedService {
+    crate::services::types::NewManagedService {
+        request: temps_providers::CreateExternalServiceRequest {
+            name: name.to_string(),
+            service_type,
+            version: None,
+            parameters: serde_json::from_value(parameters).expect("parameters are an object"),
+            node_id: None,
+            topology: "standalone".to_string(),
+            members: Vec::new(),
+        },
+        env_aliases: env_aliases
+            .iter()
+            .map(|(app, injected)| (app.to_string(), injected.to_string()))
+            .collect(),
+    }
+}
+
+fn managed_services(
+    services: Vec<crate::services::types::NewManagedService>,
+) -> crate::services::types::NewManagedServices {
+    crate::services::types::NewManagedServices {
+        services,
+        created_by_user_id: None,
+    }
+}
+
+/// Names of the containers and volumes on this Docker whose name contains
+/// `suffix`, i.e. those created for the services of one test.
+/// Names of the running containers whose names carry `suffix`; a stopped one
+/// is left out.
+async fn running_containers_named(suffix: &str) -> Vec<String> {
+    let docker = bollard::Docker::connect_with_local_defaults()
+        .expect("a Docker client for the daemon these tests run against");
+    let filters = std::collections::HashMap::from([
+        ("name".to_string(), vec![suffix.to_string()]),
+        ("status".to_string(), vec!["running".to_string()]),
+    ]);
+    docker
+        .list_containers(Some(
+            bollard::query_parameters::ListContainersOptionsBuilder::new()
+                .all(false)
+                .filters(&filters)
+                .build(),
+        ))
+        .await
+        .expect("listing running containers")
+        .into_iter()
+        .flat_map(|container| container.names.unwrap_or_default())
+        .collect()
+}
+
+async fn docker_resources_named(suffix: &str) -> (Vec<String>, Vec<String>) {
+    let docker = bollard::Docker::connect_with_local_defaults()
+        .expect("a Docker client for the daemon these tests run against");
+    let filters = std::collections::HashMap::from([("name".to_string(), vec![suffix.to_string()])]);
+    let containers = docker
+        .list_containers(Some(
+            bollard::query_parameters::ListContainersOptionsBuilder::new()
+                .all(true)
+                .filters(&filters)
+                .build(),
+        ))
+        .await
+        .expect("listing containers")
+        .into_iter()
+        .flat_map(|container| container.names.unwrap_or_default())
+        .collect();
+    let volumes = docker
+        .list_volumes(Some(
+            bollard::query_parameters::ListVolumesOptionsBuilder::new()
+                .filters(&filters)
+                .build(),
+        ))
+        .await
+        .expect("listing volumes")
+        .volumes
+        .unwrap_or_default()
+        .into_iter()
+        .map(|volume| volume.name)
+        .collect();
+    (containers, volumes)
+}
+
+/// Success: one call creates the project, its managed service (running, in a
+/// container), the link with its aliases, and the variables.
+#[tokio::test]
+async fn one_call_creates_the_project_its_managed_service_link_and_variables() {
+    if !temps_test_utils::docker_available().await {
+        println!("Docker not available, skipping");
+        return;
+    }
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let project_service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let suffix = one_call_suffix();
+    let cache_name = format!("onecall-cache-{suffix}");
+    let mut request = create_request(&format!("One Call {suffix}"));
+    request.environment_variables = Some(vec![CreateProjectEnvVar::plain(
+        "API_URL",
+        "https://api.example.com",
+    )]);
+
+    let created = project_service
+        .create_project_with_services_as(
+            request,
+            managed_services(vec![new_managed_service(
+                &cache_name,
+                temps_providers::externalsvc::ServiceType::Redis,
+                serde_json::json!({}),
+                &[("REDIS_URL", "CACHE_URL")],
+            )]),
+            &SlugClaimCaller::project_writer(),
+        )
+        .await;
+
+    // Gather what exists, then remove it before asserting, so a failed
+    // assertion leaves no container behind.
+    let (project, services) = match created {
+        Ok(created) => created,
+        Err(error) => {
+            let leftovers = docker_resources_named(&suffix).await;
+            panic!("one-call creation failed: {error}; Docker resources left: {leftovers:?}");
+        }
+    };
+    let links = project_services::Entity::find()
+        .filter(project_services::Column::ProjectId.eq(project.id))
+        .all(db.as_ref())
+        .await
+        .unwrap();
+    let variables = env_vars::Entity::find()
+        .filter(env_vars::Column::ProjectId.eq(project.id))
+        .all(db.as_ref())
+        .await
+        .unwrap();
+    let running = running_containers_named(&suffix).await;
+    projects::Entity::delete_by_id(project.id)
+        .exec(db.as_ref())
+        .await
+        .unwrap();
+    for service in &services {
+        project_service
+            .external_service_manager
+            .delete_service_and_links(service.id, &[project.id])
+            .await
+            .expect("removing the test's service");
+    }
+
+    assert_eq!(services.len(), 1, "{services:?}");
+    let cache = &services[0];
+    assert_eq!(cache.name, cache_name);
+    assert_eq!(links.len(), 1, "the new service is linked: {links:?}");
+    assert_eq!(links[0].service_id, cache.id);
+    assert_eq!(
+        links[0].env_aliases,
+        serde_json::json!({"REDIS_URL": "CACHE_URL"}),
+        "the link carries the aliases sent with the service"
+    );
+    assert_eq!(
+        variables.iter().map(|v| v.key.as_str()).collect::<Vec<_>>(),
+        vec!["API_URL"]
+    );
+    assert!(
+        !running.is_empty(),
+        "the service runs in a container named for it, still running when checked"
+    );
+}
+
+/// All or nothing: the second service fails to start after the project row
+/// and the first service (with its container) exist. Nothing is left: no
+/// project, environment, variable or link, and neither service nor any
+/// container or volume they had; a service the request only linked by id is
+/// untouched.
+#[tokio::test]
+async fn a_service_that_fails_to_start_leaves_nothing_the_call_created() {
+    if !temps_test_utils::docker_available().await {
+        println!("Docker not available, skipping");
+        return;
+    }
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let project_service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let suffix = one_call_suffix();
+    let cache_name = format!("onecall-cache-{suffix}");
+    let database_name = format!("onecall-db-{suffix}");
+    let now = chrono::Utc::now();
+    // Linked by id only: never this call's to remove. No container behind it.
+    let existing = external_services::ActiveModel {
+        name: Set(format!("onecall-existing-{suffix}")),
+        service_type: Set("mongodb".to_string()),
+        status: Set("running".to_string()),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .unwrap();
+    let project_name = format!("One Call {suffix}");
+    let mut request = create_request(&project_name);
+    request.storage_service_ids = vec![existing.id];
+    request.environment_variables = Some(vec![CreateProjectEnvVar::plain(
+        "API_URL",
+        "https://api.example.com",
+    )]);
+
+    let error = project_service
+        .create_project_with_services_as(
+            request,
+            managed_services(vec![
+                new_managed_service(
+                    &cache_name,
+                    temps_providers::externalsvc::ServiceType::Redis,
+                    serde_json::json!({}),
+                    &[],
+                ),
+                // An image that cannot be pulled: valid input, fails to start.
+                new_managed_service(
+                    &database_name,
+                    temps_providers::externalsvc::ServiceType::Postgres,
+                    serde_json::json!({"docker_image": "registry.invalid/temps-test/none:never"}),
+                    &[],
+                ),
+            ]),
+            &SlugClaimCaller::project_writer(),
+        )
+        .await
+        .map(|(project, _)| project.id)
+        .expect_err("the second service cannot start");
+
+    let (containers, volumes) = docker_resources_named(&suffix).await;
+    assert!(
+        matches!(
+            &error,
+            ProjectError::ManagedServiceCreationFailed { service_name, .. }
+                if service_name == &database_name
+        ),
+        "{error}"
+    );
+    assert!(
+        containers.is_empty() && volumes.is_empty(),
+        "no container or volume of the call's services is left: {containers:?} {volumes:?}"
+    );
+    assert_eq!(
+        projects::Entity::find()
+            .filter(projects::Column::Name.eq(&project_name))
+            .count(db.as_ref())
+            .await
+            .unwrap(),
+        0,
+        "the project row is gone"
+    );
+    let remaining_services = external_services::Entity::find()
+        .all(db.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(
+        remaining_services
+            .iter()
+            .map(|service| service.id)
+            .collect::<Vec<_>>(),
+        vec![existing.id],
+        "only the service linked by id remains: {remaining_services:?}"
+    );
+    assert_eq!(
+        project_services::Entity::find()
+            .count(db.as_ref())
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        env_vars::Entity::find().count(db.as_ref()).await.unwrap(),
+        0
+    );
+    assert_eq!(
+        environments::Entity::find()
+            .count(db.as_ref())
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+/// Invalid managed services are refused before anything is written: no
+/// project row, no service row, nothing started.
+#[tokio::test]
+async fn invalid_managed_services_are_refused_before_anything_is_created() {
+    if !temps_test_utils::docker_available().await {
+        println!("Docker not available, skipping");
+        return;
+    }
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let project_service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let now = chrono::Utc::now();
+    let taken = external_services::ActiveModel {
+        name: Set("onecall-taken".to_string()),
+        service_type: Set("mongodb".to_string()),
+        status: Set("running".to_string()),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .unwrap();
+    use temps_providers::externalsvc::ServiceType;
+
+    let attempt = |request: CreateProjectRequest,
+                   services: Vec<crate::services::types::NewManagedService>| {
+        let project_service = &project_service;
+        async move {
+            project_service
+                .create_project_with_services_as(
+                    request,
+                    managed_services(services),
+                    &SlugClaimCaller::project_writer(),
+                )
+                .await
+                .map(|(project, _)| project.id)
+                .expect_err("the request is refused")
+        }
+    };
+
+    // A parameter the engine refuses.
+    let error = attempt(
+        create_request("Refused One"),
+        vec![new_managed_service(
+            "onecall-bad-params",
+            ServiceType::Redis,
+            serde_json::json!({"container_name": "someone-elses"}),
+            &[],
+        )],
+    )
+    .await;
+    assert!(
+        matches!(&error, ProjectError::ManagedServiceInvalid { service_name, .. } if service_name == "onecall-bad-params"),
+        "{error}"
+    );
+
+    // Two services of one engine: a project links one per engine.
+    let error = attempt(
+        create_request("Refused Two"),
+        vec![
+            new_managed_service("onecall-a", ServiceType::Redis, serde_json::json!({}), &[]),
+            new_managed_service("onecall-b", ServiceType::Redis, serde_json::json!({}), &[]),
+        ],
+    )
+    .await;
+    assert!(
+        matches!(&error, ProjectError::ManagedServiceInvalid { reason, .. } if reason.contains("one service per engine")),
+        "{error}"
+    );
+
+    // A name another service has.
+    let error = attempt(
+        create_request("Refused Three"),
+        vec![new_managed_service(
+            "onecall-taken",
+            ServiceType::Redis,
+            serde_json::json!({}),
+            &[],
+        )],
+    )
+    .await;
+    assert!(
+        matches!(&error, ProjectError::ManagedServiceNameTaken { existing_service_id, .. } if *existing_service_id == taken.id),
+        "{error}"
+    );
+
+    // An invalid alias.
+    let error = attempt(
+        create_request("Refused Four"),
+        vec![new_managed_service(
+            "onecall-alias",
+            ServiceType::Redis,
+            serde_json::json!({}),
+            &[("REDIS_URL", "not a variable name")],
+        )],
+    )
+    .await;
+    assert!(
+        matches!(&error, ProjectError::ManagedServiceInvalid { .. }),
+        "{error}"
+    );
+
+    // A variable given twice would otherwise fail after services exist.
+    let mut duplicate_variables = create_request("Refused Five");
+    duplicate_variables.environment_variables = Some(vec![
+        CreateProjectEnvVar::plain("API_URL", "https://one.example.com"),
+        CreateProjectEnvVar::plain("API_URL", "https://two.example.com"),
+    ]);
+    let error = attempt(
+        duplicate_variables,
+        vec![new_managed_service(
+            "onecall-dup-vars",
+            ServiceType::Redis,
+            serde_json::json!({}),
+            &[],
+        )],
+    )
+    .await;
+    assert!(
+        matches!(&error, ProjectError::InvalidInput(reason) if reason.contains("API_URL")),
+        "{error}"
+    );
+
+    assert_eq!(
+        projects::Entity::find().count(db.as_ref()).await.unwrap(),
+        0
+    );
+    assert_eq!(
+        external_services::Entity::find()
+            .all(db.as_ref())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|service| service.id)
+            .collect::<Vec<_>>(),
+        vec![taken.id],
+        "no service was created"
+    );
+}
+
+/// Two requests that both find a managed service name free before creating
+/// their projects: the one that loses the race to create the service gets
+/// the same 409 conflict as the check, naming the service that took it.
+/// Two existing services of one engine are refused with the managed
+/// services, before anything is provisioned, rather than by the link step
+/// after the new services exist. Nothing is read: the mock has no results.
+#[tokio::test]
+async fn two_linked_services_of_one_engine_are_refused_before_provisioning() {
+    let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+    let service = create_test_services(db, Arc::new(MockJobQueue::new())).await;
+    let requested = managed_services(vec![new_managed_service(
+        "shop-db",
+        temps_providers::externalsvc::ServiceType::Postgres,
+        serde_json::json!({}),
+        &[],
+    )]);
+
+    let error = service
+        .validate_managed_services(
+            "shop",
+            &requested,
+            &["redis".to_string(), "redis".to_string()],
+        )
+        .await
+        .expect_err("two linked redis services are refused");
+
+    match error {
+        ProjectError::InvalidInput(message) => {
+            assert!(message.contains("'shop'"), "{message}");
+            assert!(message.contains("more than one redis service"), "{message}");
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_failed_rollback_names_the_project_it_left_behind() {
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_exec_errors([DbErr::Custom("connection reset".to_string())])
+            .into_connection(),
+    );
+    let service = create_test_services(db, Arc::new(MockJobQueue::new())).await;
+    let cause = ProjectError::InvalidInput("variable name is empty".to_string());
+
+    let error = service.roll_back_project_creation(73, &[], cause).await;
+
+    match &error {
+        ProjectError::CreationRollbackIncomplete {
+            project_id: 73,
+            cause,
+            leftovers,
+        } => {
+            assert!(
+                matches!(cause.as_ref(), ProjectError::InvalidInput(_)),
+                "{cause:?}"
+            );
+            assert!(leftovers.contains("project 73"), "{leftovers}");
+            assert!(leftovers.contains("connection reset"), "{leftovers}");
+        }
+        other => panic!("expected CreationRollbackIncomplete, got {other:?}"),
+    }
+    let message = error.to_string();
+    assert!(message.contains("variable name is empty"), "{message}");
+    assert!(message.contains("project 73"), "{message}");
+}
+
+#[tokio::test]
+async fn a_complete_rollback_returns_the_original_error() {
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_exec_results([MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
+            .into_connection(),
+    );
+    let service = create_test_services(db, Arc::new(MockJobQueue::new())).await;
+    let cause = ProjectError::InvalidInput("variable name is empty".to_string());
+
+    let error = service.roll_back_project_creation(73, &[], cause).await;
+
+    assert!(matches!(error, ProjectError::InvalidInput(_)), "{error:?}");
+}
+
+#[test]
+fn a_managed_service_name_taken_by_a_racing_request_is_a_conflict() {
+    let raced = super::create::managed_service_creation_error(
+        12,
+        "shop",
+        "shop-db",
+        temps_providers::ExternalServiceError::ServiceNameConflict {
+            name: "shop-db".to_string(),
+            existing_service_id: 40,
+        },
+    );
+    assert!(
+        matches!(
+            &raced,
+            ProjectError::ManagedServiceNameTaken {
+                service_name,
+                existing_service_id: 40,
+                ..
+            } if service_name == "shop-db"
+        ),
+        "{raced:?}"
+    );
+
+    let failed = super::create::managed_service_creation_error(
+        12,
+        "shop",
+        "shop-db",
+        temps_providers::ExternalServiceError::ServiceNotFound { id: 3 },
+    );
+    assert!(
+        matches!(
+            failed,
+            ProjectError::ManagedServiceCreationFailed { project_id: 12, .. }
+        ),
+        "{failed:?}"
+    );
+}
+
+/// A signed-in caller is recorded as the project's creator, which is what
+/// lets them share it while it is open to everyone; a creation with no
+/// caller behind it (an importer) records nobody.
+#[tokio::test]
+async fn create_project_records_the_signed_in_creator() {
+    if !temps_test_utils::docker_available().await {
+        println!("Docker not available, skipping");
+        return;
+    }
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let project_service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let writer = SlugClaimSession::project_writer(&db).await;
+
+    let project = project_service
+        .create_project_as(create_request("Shared App"), &writer.caller())
+        .await
+        .expect("a project writer may create a project");
+    let creator = temps_entities::project_creators::Entity::find_by_id(project.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .expect("the creator is recorded");
+    assert_eq!(creator.user_id, writer.auth.user_id());
+
+    let imported = project_service
+        .create_project(create_request("Imported App"))
+        .await
+        .expect("an internal creation succeeds");
+    assert!(
+        temps_entities::project_creators::Entity::find_by_id(imported.id)
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .is_none(),
+        "nobody created an imported project through a session"
+    );
+
+    // A path with no step-up session (an application's starter project)
+    // still records the signed-in user it knows.
+    let starter = project_service
+        .create_project_as(
+            create_request("Starter App"),
+            &SlugClaimCaller::project_writer().created_by(Some(writer.auth.user_id())),
+        )
+        .await
+        .expect("a starter project is created");
+    let creator = temps_entities::project_creators::Entity::find_by_id(starter.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .expect("the starter project's creator is recorded");
+    assert_eq!(creator.user_id, writer.auth.user_id());
+}
+
+/// The project list says which environments are online; the single-project
+/// responses, which never compute it, leave the field out rather than
+/// claiming an empty list.
+#[test]
+fn only_the_project_list_carries_environment_status() {
+    let detail = crate::handlers::ProjectResponse::map_from_project(
+        ProjectService::map_db_project_to_project(project_for_hosting_lock_test("listed")),
+    );
+    let detail = serde_json::to_value(detail).unwrap();
+    assert!(detail.get("environment_status").is_none(), "{detail}");
+
+    let listed = crate::handlers::ProjectResponse::map_from_project(
+        ProjectService::map_db_project_to_project(project_for_hosting_lock_test("listed")),
+    )
+    .with_environment_status(vec![EnvironmentLiveStatus {
+        environment_id: 3,
+        environment_slug: "production".to_string(),
+        environment_name: "production".to_string(),
+        production: true,
+        online: true,
+        sleeping: false,
+        deployment_id: Some(30),
+        deployment_state: Some("completed".to_string()),
+        live_since: Some(
+            chrono::DateTime::parse_from_rfc3339("2026-12-08T09:00:00Z")
+                .unwrap()
+                .with_timezone(&chrono::Utc),
+        ),
+    }]);
+    let listed = serde_json::to_value(listed).unwrap();
+    assert_eq!(
+        listed["environment_status"],
+        serde_json::json!([{
+            "environment_id": 3,
+            "environment_slug": "production",
+            "environment_name": "production",
+            "production": true,
+            "online": true,
+            "sleeping": false,
+            "deployment_id": 30,
+            "deployment_state": "completed",
+            "live_since": "2026-12-08T09:00:00Z",
+        }])
+    );
+
+    let never_deployed = crate::handlers::ProjectResponse::map_from_project(
+        ProjectService::map_db_project_to_project(project_for_hosting_lock_test("listed")),
+    )
+    .with_environment_status(Vec::new());
+    let never_deployed = serde_json::to_value(never_deployed).unwrap();
+    assert_eq!(never_deployed["environment_status"], serde_json::json!([]));
+}
+
+/// Against PostgreSQL: the list's live status reads each long-lived
+/// environment's current deployment, leaves preview and deleted environments
+/// out, and keeps projects apart.
+#[tokio::test]
+async fn environment_live_status_reads_current_deployments_from_the_database() {
+    use temps_entities::upstream_config::UpstreamList;
+    let Ok(test_db) = TestDatabase::with_migrations().await else {
+        eprintln!("Test database unavailable, skipping");
+        return;
+    };
+    let db = test_db.db.clone();
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let online = insert_reinstall_test_project(db.as_ref(), "live-status-online", None).await;
+    let offline = insert_reinstall_test_project(db.as_ref(), "live-status-offline", None).await;
+    let environment = |project_id: i32, name: &str, is_preview: bool| environments::ActiveModel {
+        project_id: Set(project_id),
+        name: Set(name.to_string()),
+        slug: Set(format!("{name}-{project_id}")),
+        subdomain: Set(format!("{name}-{project_id}")),
+        host: Set(format!("{name}-{project_id}.example.com")),
+        upstreams: Set(UpstreamList::default()),
+        is_preview: Set(is_preview),
+        ..Default::default()
+    };
+    let staging = environment(online.id, "staging", false)
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+    let production = environment(online.id, "production", false)
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+    environment(online.id, "preview", true)
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+    let mut deleted = environment(online.id, "removed", false);
+    deleted.deleted_at = Set(Some(chrono::Utc::now()));
+    deleted.insert(db.as_ref()).await.unwrap();
+    let paused_production = environment(offline.id, "production", false)
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+
+    let ready_at = chrono::DateTime::parse_from_rfc3339("2026-12-08T09:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let deployment = |project_id: i32, environment_id: i32, state: &str| {
+        temps_entities::deployments::ActiveModel {
+            project_id: Set(project_id),
+            environment_id: Set(environment_id),
+            slug: Set(format!("live-status-{environment_id}")),
+            state: Set(state.to_string()),
+            metadata: Set(Some(Default::default())),
+            ready_at: Set(Some(ready_at)),
+            ..Default::default()
+        }
+    };
+    let live = deployment(online.id, production.id, "completed")
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+    let paused = deployment(offline.id, paused_production.id, "paused")
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+    for (environment_id, deployment_id) in
+        [(production.id, live.id), (paused_production.id, paused.id)]
+    {
+        environments::ActiveModel {
+            id: Set(environment_id),
+            current_deployment_id: Set(Some(deployment_id)),
+            ..Default::default()
+        }
+        .update(db.as_ref())
+        .await
+        .unwrap();
+    }
+
+    let status = service
+        .environment_live_status(&[online.id, offline.id])
+        .await
+        .unwrap();
+
+    let online_status = &status[&online.id];
+    let listed: Vec<_> = online_status
+        .iter()
+        .map(|status| (status.environment_id, status.production, status.online))
+        .collect();
+    assert_eq!(
+        listed,
+        vec![(production.id, true, true), (staging.id, false, false)],
+        "preview and deleted environments are left out"
+    );
+    assert_eq!(online_status[0].deployment_id, Some(live.id));
+    assert_eq!(online_status[0].live_since, Some(ready_at));
+    let offline_status = &status[&offline.id];
+    assert_eq!(offline_status.len(), 1);
+    assert!(!offline_status[0].online);
+    assert_eq!(
+        offline_status[0].deployment_state.as_deref(),
+        Some("paused")
+    );
 }

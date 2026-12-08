@@ -15,6 +15,12 @@ use temps_database::DbConnection;
 use temps_entities::{external_services, network_config, node_enrollment_tokens, nodes, settings};
 use thiserror::Error;
 use tracing::{debug, info, warn};
+
+mod cloud_external_url;
+mod hostname_claim;
+
+pub use cloud_external_url::{rebase_on_cloud_external_url, CloudExternalUrl};
+
 // Well-known paths relative to data_dir
 pub const STATIC_DIR_NAME: &str = "static";
 pub const PIPELINE_LOGS_DIR_NAME: &str = "logs";
@@ -73,6 +79,8 @@ pub struct SettingsUpdateResult {
     pub trusted_proxy_cidrs: Vec<String>,
     pub previous_trusted_private_networks: Vec<String>,
     pub trusted_private_networks: Vec<String>,
+    pub previous_unrouted_hosts: crate::UnroutedHostSettings,
+    pub unrouted_hosts: crate::UnroutedHostSettings,
     /// Revision of the saved settings, when the write carried a
     /// [`SettingsRevisionCheck`].
     pub revision: Option<String>,
@@ -286,6 +294,15 @@ pub enum ConfigServiceError {
     #[error("Setting not found: {key}")]
     SettingNotFound { key: String },
 
+    /// This read waited for another caller's settings reload, which failed;
+    /// it did not query the database again. The failing reload's caller got
+    /// (and logged) the underlying database error.
+    #[error(
+        "Settings row 1 could not be reloaded: {failed_reloads} reload(s) failed while this read \
+         waited, so it did not query the database again"
+    )]
+    SettingsReloadFailed { failed_reloads: u64 },
+
     #[error("Invalid configuration: {details}")]
     InvalidConfiguration { details: String },
 
@@ -296,6 +313,16 @@ pub enum ConfigServiceError {
     /// while the settings save was in flight (#1412).
     #[error("Public ingress hostname '{hostname}' is attached to a status page")]
     PublicIngressHostnameInUse { hostname: String },
+
+    #[error(
+        "Could not check whether an application on this instance serves '{hostname}', so it was \
+         not taken for the console: {source}"
+    )]
+    HostnameUnverifiable {
+        hostname: String,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
 
     #[error("Cluster CA is not initialized")]
     ClusterCaNotInitialized,
@@ -983,12 +1010,18 @@ pub async fn stateless_telemetry_anonymous_id(
 
 #[derive(Default)]
 struct SettingsCacheState {
-    snapshot: Option<(AppSettings, std::time::Instant)>,
     /// Monotonic generation protecting publication from stale in-flight
-    /// database reads. Kept under the same lock as the snapshot and global TLS
-    /// publication so invalidation cannot split the generation check from its
+    /// database reads. The snapshot ([`ConfigService::settings_snapshot`]) and
+    /// the global TLS publication are only changed while this lock is held for
+    /// writing, so invalidation cannot split the generation check from its
     /// side effects.
     generation: u64,
+}
+
+/// A cached settings row and when it was read.
+struct CachedSettings {
+    settings: Arc<AppSettings>,
+    fetched_at: std::time::Instant,
 }
 
 /// What the analytics retention sweep needs from the settings row; see
@@ -1011,6 +1044,20 @@ pub struct ConfigService {
     /// write-through by `update_settings`; otherwise refreshed after
     /// `SETTINGS_CACHE_TTL`.
     settings_cache: tokio::sync::RwLock<SettingsCacheState>,
+    /// The cached settings, read without a lock: the proxy reads settings
+    /// several times per request on every data-plane thread, and a lock (even
+    /// a read lock) plus a deep copy per read showed up in its profile. Only
+    /// replaced or cleared while `settings_cache` is held for writing.
+    settings_snapshot: arc_swap::ArcSwapOption<CachedSettings>,
+    /// Held by the one caller reloading the snapshot. While it is held,
+    /// callers serve the expired snapshot, or, when there is none, wait for
+    /// the reload instead of each querying the database.
+    settings_refresh: tokio::sync::Mutex<()>,
+    /// Reloads through `settings()` that failed. A caller that waited behind
+    /// a failed reload returns at once rather than querying again, so during
+    /// a database outage waiting requests fail together, not one timeout
+    /// after another.
+    settings_reload_failures: std::sync::atomic::AtomicU64,
     expose_platform_identity: std::sync::atomic::AtomicBool,
     /// Background task that LISTENs on the Postgres `settings_change` channel and
     /// invalidates `settings_cache` the instant another process writes settings.
@@ -1092,6 +1139,9 @@ impl ConfigService {
             config,
             db,
             settings_cache: tokio::sync::RwLock::new(SettingsCacheState::default()),
+            settings_snapshot: arc_swap::ArcSwapOption::empty(),
+            settings_refresh: tokio::sync::Mutex::new(()),
+            settings_reload_failures: std::sync::atomic::AtomicU64::new(0),
             expose_platform_identity: std::sync::atomic::AtomicBool::new(false),
             listener_handle: std::sync::Mutex::new(None),
             build_limits: tokio::sync::watch::channel(None).0,
@@ -1457,19 +1507,72 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
 
     /// The address deployed containers are given to call Temps
     /// (`TEMPS_API_URL`), with whether it can work from inside a container
-    /// at all: an unset external URL or a name for "this machine" cannot.
+    /// at all.
     pub async fn workload_api_address(
         &self,
     ) -> Result<temps_core::workload_api_address::WorkloadApiAddress, ConfigServiceError> {
         let settings = self.get_settings().await?;
-        let configured = settings
-            .external_url
-            .as_deref()
-            .is_some_and(|url| !url.trim().is_empty());
-        let base = settings
-            .external_url
-            .unwrap_or_else(|| "http://localho.st".to_string());
+        let (base, configured) =
+            self.container_reachable_base(&settings, settings.external_url.as_deref());
         Ok(temps_core::workload_api_address::WorkloadApiAddress::from_base_url(&base, configured))
+    }
+
+    /// Base URL a deployed container calls Temps on: `TEMPS_API_URL` (with
+    /// `/api`). No trailing slash.
+    ///
+    /// The external URL when containers can reach it. When it is unset, or
+    /// names the machine itself (`localhost`, a `localho.st` name), it would
+    /// point a container at itself, so the internal URL is used instead
+    /// ([`Self::resolve_internal_url`]: the `internal_url` setting, else
+    /// `host.docker.internal` on the proxy port).
+    pub async fn workload_api_base_url(&self) -> Result<String, ConfigServiceError> {
+        let settings = self.get_settings().await?;
+        Ok(self
+            .container_reachable_base(&settings, settings.external_url.as_deref())
+            .0)
+    }
+
+    /// Base URL a deployed container's own server code reports to: its
+    /// telemetry endpoint (`OTEL_EXPORTER_OTLP_ENDPOINT`) and its
+    /// error-reporting DSN (`SENTRY_DSN`). The public ingress URL when it is
+    /// set, else the external URL, else the internal URL when that is unset or
+    /// names the machine itself. The external URL may be a private address for
+    /// operators, which containers cannot connect to; a public ingress is
+    /// there to be reported to. Browser bundles keep the public ingress URL
+    /// ([`Self::get_public_ingress_url`]): a browser runs outside the
+    /// container.
+    pub async fn workload_reporting_base_url(&self) -> Result<String, ConfigServiceError> {
+        let settings = self.get_settings().await?;
+        let configured = settings.configured_public_ingress_url();
+        Ok(self
+            .container_reachable_base(&settings, configured.as_deref())
+            .0)
+    }
+
+    /// `configured_url` when a container can reach it, else the internal URL.
+    /// Also says whether the returned URL was set by an operator (the
+    /// internal URL always counts as set: it has a working default).
+    fn container_reachable_base(
+        &self,
+        settings: &AppSettings,
+        configured_url: Option<&str>,
+    ) -> (String, bool) {
+        use temps_core::workload_api_address::{WorkloadApiAddress, WorkloadApiAddressProblem};
+
+        let configured_url = configured_url
+            .map(|url| url.trim().trim_end_matches('/'))
+            .filter(|url| !url.is_empty());
+        let base = configured_url.unwrap_or("http://localho.st");
+        let address = WorkloadApiAddress::from_base_url(base, configured_url.is_some());
+        match address.problem {
+            Some(WorkloadApiAddressProblem::NotConfigured)
+            | Some(WorkloadApiAddressProblem::PointsAtItself) => {
+                (settings.resolve_internal_url(self.proxy_port()), true)
+            }
+            Some(WorkloadApiAddressProblem::Invalid) | None => {
+                (base.to_string(), configured_url.is_some())
+            }
+        }
     }
 
     /// Base URL handed to third parties that call back into Temps (ADR-051):
@@ -1565,10 +1668,19 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
     /// installs emit `http://` links instead of dead `https://` ones.
     pub async fn get_url_scheme(&self) -> Result<String, ConfigServiceError> {
         let settings = self.get_settings().await?;
-        Ok(match settings.external_url.as_deref() {
-            Some(url) if url.starts_with("http://") => "http".to_string(),
-            _ => "https".to_string(),
-        })
+        Ok(Self::url_scheme_of(settings.external_url.as_deref()).to_string())
+    }
+
+    /// The rule of [`Self::get_url_scheme`] over a console URL already read:
+    /// "http" only when one is set and starts with `http://`, "https"
+    /// otherwise, a missing one included. The proxy's redirect default and
+    /// the reachability check of a certificate both follow it, so they
+    /// cannot disagree about which installs send their apps on to HTTPS.
+    pub fn url_scheme_of(external_url: Option<&str>) -> &'static str {
+        match external_url {
+            Some(url) if url.starts_with("http://") => "http",
+            _ => "https",
+        }
     }
 
     /// Why CDN `provider` (`"cloudflare"` or `"bunny"`) cannot be turned on as
@@ -1643,26 +1755,81 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
     /// stored document, which a cached snapshot up to
     /// [`SETTINGS_CACHE_TTL`] old would revert.
     pub async fn get_settings_uncached(&self) -> Result<AppSettings, ConfigServiceError> {
-        self.load_settings().await
+        Ok(Arc::unwrap_or_clone(self.load_settings().await?))
     }
 
     /// Get the application settings.
     pub async fn get_settings(&self) -> Result<AppSettings, ConfigServiceError> {
-        // Serve from the in-memory cache while it is fresh — this is what keeps
-        // the proxy's per-request callers off the database (see field docs).
-        {
-            let cached = self.settings_cache.read().await;
-            if let Some((settings, fetched_at)) = cached.snapshot.as_ref() {
-                if fetched_at.elapsed() < SETTINGS_CACHE_TTL {
-                    return Ok(settings.clone());
-                }
+        Ok(AppSettings::clone(&*self.settings().await?))
+    }
+
+    /// The application settings, shared rather than copied: what per-request
+    /// callers (the proxy) should use. A fresh snapshot costs a reference
+    /// count, with no lock and no copy.
+    ///
+    /// Only one caller at a time reloads from the database. While it does,
+    /// the others serve the expired snapshot, so a slow database never stalls
+    /// requests that already have settings. With no snapshot at all (startup,
+    /// or an invalidation, which fails closed) they wait for that reload, and
+    /// if it fails they fail with it instead of each retrying in turn.
+    pub async fn settings(&self) -> Result<Arc<AppSettings>, ConfigServiceError> {
+        let snapshot = self.settings_snapshot.load_full();
+        if let Some(cached) = &snapshot {
+            if cached.fetched_at.elapsed() < SETTINGS_CACHE_TTL {
+                return Ok(Arc::clone(&cached.settings));
             }
         }
-        self.load_settings().await
+
+        if let Some(expired) = snapshot {
+            let Ok(_refresh) = self.settings_refresh.try_lock() else {
+                return Ok(Arc::clone(&expired.settings));
+            };
+            if let Some(settings) = self.fresh_settings() {
+                return Ok(settings);
+            }
+            return self.reload_settings().await;
+        }
+
+        let failures_before = self
+            .settings_reload_failures
+            .load(std::sync::atomic::Ordering::Acquire);
+        let _refresh = self.settings_refresh.lock().await;
+        if let Some(settings) = self.fresh_settings() {
+            return Ok(settings);
+        }
+        let failures = self
+            .settings_reload_failures
+            .load(std::sync::atomic::Ordering::Acquire);
+        if failures != failures_before {
+            return Err(ConfigServiceError::SettingsReloadFailed {
+                failed_reloads: failures.wrapping_sub(failures_before),
+            });
+        }
+        self.reload_settings().await
+    }
+
+    /// [`Self::load_settings`] for `settings()`, counting failures so callers
+    /// waiting behind this reload can tell it failed.
+    async fn reload_settings(&self) -> Result<Arc<AppSettings>, ConfigServiceError> {
+        let loaded = self.load_settings().await;
+        if loaded.is_err() {
+            self.settings_reload_failures
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        loaded
+    }
+
+    /// The cached snapshot, if it is younger than [`SETTINGS_CACHE_TTL`].
+    fn fresh_settings(&self) -> Option<Arc<AppSettings>> {
+        self.settings_snapshot
+            .load()
+            .as_ref()
+            .filter(|cached| cached.fetched_at.elapsed() < SETTINGS_CACHE_TTL)
+            .map(|cached| Arc::clone(&cached.settings))
     }
 
     /// Load the settings row and cache it.
-    async fn load_settings(&self) -> Result<AppSettings, ConfigServiceError> {
+    async fn load_settings(&self) -> Result<Arc<AppSettings>, ConfigServiceError> {
         let generation = self.settings_cache.read().await.generation;
 
         // Cache miss or stale: load from the DB and repopulate.
@@ -1684,7 +1851,8 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             },
             None => (AppSettings::default(), true),
         };
-        self.cache_settings(generation, settings.clone(), decoded)
+        let settings = Arc::new(settings);
+        self.cache_settings(generation, Arc::clone(&settings), decoded)
             .await;
         Ok(settings)
     }
@@ -1783,7 +1951,8 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
 
     #[cfg(test)]
     async fn cache_settings_if_current(&self, generation: u64, settings: AppSettings) -> bool {
-        self.cache_settings(generation, settings, true).await
+        self.cache_settings(generation, Arc::new(settings), true)
+            .await
     }
 
     /// `publish_limits` is false for a snapshot that is a fallback to the
@@ -1791,10 +1960,10 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
     async fn cache_settings(
         &self,
         generation: u64,
-        settings: AppSettings,
+        settings: Arc<AppSettings>,
         publish_limits: bool,
     ) -> bool {
-        let mut cache = self.settings_cache.write().await;
+        let cache = self.settings_cache.write().await;
         if cache.generation != generation {
             return false;
         }
@@ -1810,7 +1979,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         if publish_limits {
             self.publish_subscribed_settings(&settings);
         }
-        cache.snapshot = Some((settings, std::time::Instant::now()));
+        self.store_settings_snapshot(&cache, settings);
         true
     }
 
@@ -1830,8 +1999,22 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         );
         publish_process_wide_settings(&settings);
         self.publish_subscribed_settings(&settings);
-        cache.snapshot = Some((settings, std::time::Instant::now()));
+        self.store_settings_snapshot(&cache, Arc::new(settings));
         true
+    }
+
+    /// Replace the cached snapshot. Takes the write guard of `settings_cache`
+    /// as proof that the caller holds it, so the snapshot only ever changes
+    /// together with the generation check that decided it may.
+    fn store_settings_snapshot(
+        &self,
+        _cache: &tokio::sync::RwLockWriteGuard<'_, SettingsCacheState>,
+        settings: Arc<AppSettings>,
+    ) {
+        self.settings_snapshot.store(Some(Arc::new(CachedSettings {
+            settings,
+            fetched_at: std::time::Instant::now(),
+        })));
     }
 
     /// Update the application settings.
@@ -2023,6 +2206,8 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
             trusted_proxy_cidrs: settings.trusted_proxy_cidrs.clone(),
             previous_trusted_private_networks: locked_settings.trusted_private_networks.clone(),
             trusted_private_networks: settings.trusted_private_networks.clone(),
+            previous_unrouted_hosts: locked_settings.unrouted_hosts.clone(),
+            unrouted_hosts: settings.unrouted_hosts.clone(),
             revision: None,
         };
         // Consent belongs to the SystemAdmin-only plugin endpoint. A generic
@@ -2061,6 +2246,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         // `update_managed_service_healthcheck_settings`, whose handler
         // validates and audits them.
         settings.managed_service_healthchecks = locked_settings.managed_service_healthchecks;
+        rebase_on_cloud_external_url(&mut settings, &locked_settings);
         // Shield's platform settings are owned by `update_shield_settings`
         // (`PUT /settings/shield`), which audits each change.
         settings.shield = locked_settings.shield.clone();
@@ -2099,6 +2285,19 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
                         return Err(error.into());
                     }
                 }
+            }
+        }
+        // Claims of a hostname check, under this lock, that it is not the
+        // console's. Taking it here means one cannot pass that check while the
+        // console moves to its name.
+        if self.is_postgres() {
+            if let Err(error) =
+                hostname_claim::lock_new_console_hostname(&txn, &locked_settings, &settings).await
+            {
+                if let Err(rollback) = txn.rollback().await {
+                    warn!(%rollback, "Failed to roll back settings update");
+                }
+                return Err(error.into());
             }
         }
         // The geo section's freshness metadata belongs to the refresh job, and
@@ -2283,7 +2482,7 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         {
             let mut cache = self.settings_cache.write().await;
             cache.generation = cache.generation.wrapping_add(1);
-            cache.snapshot = None;
+            self.settings_snapshot.store(None);
             // Fail closed until the authoritative row has been reloaded. This
             // is important when the invalidated value had insecure TLS enabled
             // or trusted private networks the operator has since removed.
@@ -4027,7 +4226,7 @@ mod tests {
         assert!(closed.is_ok(), "the listener's connection was never closed");
     }
 
-    fn test_config() -> Arc<ServerConfig> {
+    pub(super) fn test_config() -> Arc<ServerConfig> {
         Arc::new(
             ServerConfig::new(
                 "127.0.0.1:3000".to_string(),
@@ -4039,7 +4238,7 @@ mod tests {
         )
     }
 
-    fn settings_row(preview_domain: &str) -> settings::Model {
+    pub(super) fn settings_row(preview_domain: &str) -> settings::Model {
         let s = AppSettings {
             preview_domain: preview_domain.to_string(),
             ..AppSettings::default()
@@ -6586,6 +6785,144 @@ mod tests {
         );
     }
 
+    // The proxy reads settings on every request: a fresh snapshot must be
+    // handed out as the same Arc, with no database query and no deep clone.
+    #[tokio::test]
+    async fn fresh_settings_snapshot_is_shared_without_a_db_query() {
+        // One queued result: a second database read would fail the call.
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![settings_row("shared")]])
+            .into_connection();
+        let svc = ConfigService::new(test_config(), Arc::new(db));
+
+        let first = svc.settings().await.expect("first read loads the row");
+        let second = svc
+            .settings()
+            .await
+            .expect("second read must be served from the snapshot");
+
+        assert_eq!(first.preview_domain, "shared");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "a fresh snapshot must be shared, not re-read or cloned"
+        );
+    }
+
+    /// Callers parked on the refresh lock while the test holds it, so they
+    /// all miss at once, as concurrent requests would.
+    async fn settings_from_parked_callers(
+        svc: &Arc<ConfigService>,
+        callers: usize,
+    ) -> Vec<Result<Arc<AppSettings>, ConfigServiceError>> {
+        let refresh = svc.settings_refresh.lock().await;
+        let tasks: Vec<_> = (0..callers)
+            .map(|_| {
+                let svc = Arc::clone(svc);
+                tokio::spawn(async move { svc.settings().await })
+            })
+            .collect();
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        drop(refresh);
+        let mut results = Vec::new();
+        for task in tasks {
+            results.push(task.await.expect("caller task must not panic"));
+        }
+        results
+    }
+
+    // With no snapshot (startup, or after an invalidation) every proxy
+    // thread misses at once. Only one may query the database; the rest wait
+    // and reuse its result.
+    #[tokio::test]
+    async fn concurrent_cold_misses_load_settings_once() {
+        // One queued result: a second database read would fail its caller.
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![settings_row("loaded")]])
+            .into_connection();
+        let svc = Arc::new(ConfigService::new(test_config(), Arc::new(db)));
+
+        let loaded: Vec<_> = settings_from_parked_callers(&svc, 8)
+            .await
+            .into_iter()
+            .map(|result| result.expect("only one caller may query; the rest reuse its snapshot"))
+            .collect();
+
+        assert!(loaded.iter().all(|s| s.preview_domain == "loaded"));
+        assert!(
+            loaded.iter().all(|s| Arc::ptr_eq(s, &loaded[0])),
+            "every waiting caller must receive the single loaded snapshot"
+        );
+    }
+
+    // During a database outage, callers queued behind a failing reload must
+    // fail with it, not each run their own query one connection timeout
+    // after another.
+    #[tokio::test]
+    async fn callers_waiting_on_a_failed_reload_fail_without_querying_again() {
+        // One queued error; any further query would fail with a different
+        // ("buffer is empty") database error.
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors(vec![sea_orm::DbErr::Custom("database is down".into())])
+            .into_connection();
+        let svc = Arc::new(ConfigService::new(test_config(), Arc::new(db)));
+
+        let results = settings_from_parked_callers(&svc, 8).await;
+
+        let database_errors = results
+            .iter()
+            .filter(|r| matches!(r, Err(ConfigServiceError::Database(e)) if e.to_string().contains("database is down")))
+            .count();
+        let failed_with_reload = results
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r,
+                    Err(ConfigServiceError::SettingsReloadFailed { failed_reloads: 1 })
+                )
+            })
+            .count();
+        assert_eq!(
+            database_errors, 1,
+            "exactly one caller queries the database"
+        );
+        assert_eq!(
+            failed_with_reload, 7,
+            "the others fail with that reload: {results:?}"
+        );
+    }
+
+    // An expired snapshot keeps being served while one caller reloads it, so
+    // a slow settings query never stalls requests that already have settings.
+    #[tokio::test]
+    async fn expired_snapshot_is_served_while_another_caller_reloads() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![settings_row("v1")], vec![settings_row("v2")]])
+            .into_connection();
+        let svc = ConfigService::new(test_config(), Arc::new(db));
+        let initial = svc.settings().await.expect("initial load");
+        let expired_at = std::time::Instant::now()
+            .checked_sub(SETTINGS_CACHE_TTL + std::time::Duration::from_secs(1))
+            .expect("the test clock is past the settings TTL");
+        svc.settings_snapshot.store(Some(Arc::new(CachedSettings {
+            settings: Arc::clone(&initial),
+            fetched_at: expired_at,
+        })));
+
+        // Another caller is reloading: this one must not wait for it.
+        let refresh = svc.settings_refresh.lock().await;
+        let during = tokio::time::timeout(std::time::Duration::from_secs(1), svc.settings())
+            .await
+            .expect("an expired snapshot must be served without waiting for the reload")
+            .expect("the expired snapshot");
+        assert!(Arc::ptr_eq(&during, &initial));
+        drop(refresh);
+
+        // With no reload in flight, the next caller reloads it.
+        assert_eq!(svc.settings().await.unwrap().preview_domain, "v2");
+    }
+
     #[tokio::test]
     async fn settings_snapshot_refresh_recovers_without_an_http_request() {
         let mut row = settings_row("privacy");
@@ -6643,13 +6980,16 @@ mod tests {
                     .into_connection(),
             );
             let svc = ConfigService::new(test_config(), db.clone());
-            svc.settings_cache.write().await.snapshot = Some((
-                AppSettings {
-                    trusted_private_networks: vec!["10.0.0.0/8".to_string()],
-                    ..AppSettings::default()
-                },
-                std::time::Instant::now(),
-            ));
+            {
+                let cache = svc.settings_cache.write().await;
+                svc.store_settings_snapshot(
+                    &cache,
+                    Arc::new(AppSettings {
+                        trusted_private_networks: vec!["10.0.0.0/8".to_string()],
+                        ..AppSettings::default()
+                    }),
+                );
+            }
 
             svc.update_setting_field(|settings| {
                 settings.console_version = Some("new-console".to_string());
@@ -6676,6 +7016,40 @@ mod tests {
             );
             assert!(sql.contains("new-console"), "unrelated update lost: {sql}");
         }
+    }
+
+    /// A save merged onto an older read reports what it replaced in the
+    /// locked row, not what its caller read, so the audit names the host a
+    /// concurrent save added.
+    #[tokio::test]
+    async fn unrouted_hosts_are_reported_from_the_locked_row() {
+        let mut locked = settings_row("example.test");
+        locked.data["unrouted_hosts"] =
+            serde_json::json!({ "block": true, "allowed_hosts": ["workers.example.test"] });
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Sqlite)
+                .append_query_results(vec![vec![locked]; 4])
+                .append_exec_results([sea_orm::MockExecResult {
+                    last_insert_id: 1,
+                    rows_affected: 1,
+                }])
+                .into_connection(),
+        );
+        let service = ConfigService::new(test_config(), db);
+        let saved = service
+            .update_settings_with_proxy_intent(
+                AppSettings::default(),
+                GeoLicenseKeyIntent::Unchanged,
+                TrustedPrivateNetworksIntent::Unchanged,
+                TrustedProxyRangesIntent::Unchanged,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            saved.previous_unrouted_hosts.allowed_hosts,
+            ["workers.example.test"]
+        );
+        assert_eq!(saved.unrouted_hosts, crate::UnroutedHostSettings::default());
     }
 
     #[tokio::test]
@@ -7579,33 +7953,85 @@ mod tests {
     async fn workload_api_address_says_whether_containers_can_use_the_external_url() {
         use temps_core::workload_api_address::WorkloadApiAddressProblem;
 
+        // An unset external URL, or one naming the machine itself, would
+        // point a container at itself: containers get the internal URL.
+        let internal = "http://host.docker.internal:3000".to_string();
         let cases = [
-            (
-                None,
-                "http://localho.st/api",
-                Some(WorkloadApiAddressProblem::NotConfigured),
-            ),
+            (None, format!("{internal}/api"), None),
             (
                 Some("http://localhost:3000"),
-                "http://localhost:3000/api",
-                Some(WorkloadApiAddressProblem::PointsAtItself),
+                format!("{internal}/api"),
+                None,
+            ),
+            (
+                Some("http://app.localho.st:8080"),
+                format!("{internal}/api"),
+                None,
             ),
             (
                 Some("https://console.example.com/"),
-                "https://console.example.com/api",
+                "https://console.example.com/api".to_string(),
                 None,
+            ),
+            (
+                Some("not a url"),
+                "not a url/api".to_string(),
+                Some(WorkloadApiAddressProblem::Invalid),
             ),
         ];
         for (external, api_url, problem) in cases {
             let db = MockDatabase::new(DatabaseBackend::Postgres)
                 .append_query_results(vec![vec![settings_row_with_urls(external, None)]])
+                .append_query_results(vec![vec![settings_row_with_urls(external, None)]])
                 .into_connection();
             let svc = ConfigService::new(test_config(), Arc::new(db));
 
             let address = svc.workload_api_address().await.expect("address");
-
-            assert_eq!(address.api_url, api_url);
+            assert_eq!(address.api_url, api_url, "external URL {external:?}");
             assert_eq!(address.problem, problem, "external URL {external:?}");
+
+            let base = svc.workload_api_base_url().await.expect("base");
+            assert_eq!(format!("{base}/api"), api_url, "external URL {external:?}");
+        }
+    }
+
+    /// Telemetry and the server-side error-reporting DSN follow the public
+    /// ingress URL, and fall back to the internal URL only when that would point a
+    /// container at itself.
+    #[tokio::test]
+    async fn workload_reporting_base_url_replaces_only_unreachable_addresses() {
+        let internal = "http://host.docker.internal:3000".to_string();
+        let cases = [
+            (None, None, internal.clone()),
+            (Some("http://localho.st"), None, internal.clone()),
+            (
+                Some("http://localho.st"),
+                Some("https://hooks.example.com"),
+                "https://hooks.example.com".to_string(),
+            ),
+            (
+                Some("https://console.example.com"),
+                None,
+                "https://console.example.com".to_string(),
+            ),
+            // A console only operators reach, with a public ingress.
+            (
+                Some("https://console.internal.example:8443"),
+                Some("https://hooks.example.com"),
+                "https://hooks.example.com".to_string(),
+            ),
+        ];
+        for (external, ingress, expected) in cases {
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![settings_row_with_urls(external, ingress)]])
+                .into_connection();
+            let svc = ConfigService::new(test_config(), Arc::new(db));
+
+            assert_eq!(
+                svc.workload_reporting_base_url().await.expect("base"),
+                expected,
+                "external {external:?}, ingress {ingress:?}"
+            );
         }
     }
 

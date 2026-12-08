@@ -16,8 +16,11 @@ use crate::database_url_source::{
 use crate::server_secrets::SecretsEnvironment;
 use crate::service_definition::{self, ServiceDefinition, ServiceLocations, ServiceProbe};
 
+mod agent_service;
+mod docker_pools;
 mod firecracker;
 mod mesh;
+pub use docker_pools::DockerPoolsDoctorArgs;
 pub use mesh::MeshDoctorArgs;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -48,6 +51,9 @@ pub enum DoctorScope {
     /// Check this host's end of the WireGuard mesh (a node or the control
     /// plane), with the fix for each failing check
     Mesh(MeshDoctorArgs),
+    /// Check how many networks Docker can still create (its
+    /// `default-address-pools`), and with `--fix` add Temps' pool
+    DockerPools(DockerPoolsDoctorArgs),
 }
 
 /// Result of a single diagnostic check
@@ -207,6 +213,9 @@ impl DoctorCommand {
                 .map_err(ToString::to_string);
             return mesh::run(args, database_url, &data_dir).await;
         }
+        if let Some(DoctorScope::DockerPools(args)) = &self.scope {
+            return docker_pools::run(args).await;
+        }
         println!();
         println!(
             "{}",
@@ -229,6 +238,18 @@ impl DoctorCommand {
         check_installed_service(service.as_ref(), &probes, &mut report);
         report.print();
         report.checks.clear();
+
+        // -- Worker agent service (only where it is installed) --
+        if let Some(unit) = agent_service::installed_unit() {
+            println!();
+            println!("{}", "  Worker agent service".bright_yellow().bold());
+            let host = super::agent_service_start::SystemHost;
+            for (label, result) in agent_service::assess(&agent_service::gather(&unit, &host)) {
+                report.add(label, result);
+            }
+            report.print();
+            report.checks.clear();
+        }
 
         // -- Data Directory --
         println!();
@@ -351,11 +372,11 @@ impl DoctorCommand {
         // against stable -- the same inference the server's update notifier
         // uses when no channel is pinned in Settings.
         let channel = upgrade::UpgradeChannel::for_installed_version(&current);
-        match upgrade::fetch_latest_release_in_channel(channel).await {
-            Ok(release) => {
+        match upgrade::check_release_channel(channel, &current).await {
+            Ok(check) => {
                 report.add(
                     "Update",
-                    update_check_result(&current, channel, &release.tag_name),
+                    update_check_result(&current, channel, &check.release.tag_name, check.verdict),
                 );
             }
             Err(e) => {
@@ -653,6 +674,8 @@ impl DoctorCommand {
                 report.add("Network", CheckResult::Warn("Check timed out".to_string()));
             }
         }
+
+        docker_pools::check(&docker, report).await;
     }
 
     // ── Database checks ─────────────────────────────────────────────
@@ -1975,10 +1998,10 @@ fn dns_name_conflicts_result(conflicts: &[DnsNameConflict], shown: usize) -> Che
 }
 
 async fn check_url_reachable(label: &'static str, url: &str, report: &mut DiagnosticReport) {
-    let client = reqwest::Client::builder()
+    let client = temps_core::http_client::client_builder()
         .timeout(CHECK_TIMEOUT)
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+        .unwrap_or_else(|_| temps_core::http_client::client());
 
     match client
         .get(url)
@@ -2135,9 +2158,10 @@ fn update_check_result(
     current: &str,
     channel: upgrade::UpgradeChannel,
     latest: &str,
+    verdict: upgrade::UpdateVerdict,
 ) -> CheckResult {
     let channel_name = channel.as_str();
-    match upgrade::update_verdict(current, latest) {
+    match verdict {
         upgrade::UpdateVerdict::UpToDate => {
             CheckResult::Pass(format!("Up to date on the {channel_name} channel"))
         }
@@ -2146,12 +2170,16 @@ fn update_check_result(
              `temps upgrade --channel {channel_name}` to update"
         )),
         upgrade::UpdateVerdict::AheadOfChannel => CheckResult::Pass(format!(
-            "Up to date on the {channel_name} channel ({current} is newer than the newest \
-             published {channel_name} release, {latest})"
+            "Running a newer build than the newest {channel_name} release ({current} is newer \
+             than {latest}); nothing on the {channel_name} channel to install"
+        )),
+        upgrade::UpdateVerdict::Undetermined => CheckResult::Info(format!(
+            "Newest {channel_name} release is {latest}; could not establish whether it is newer \
+             than this build ({current})"
         )),
         upgrade::UpdateVerdict::Incomparable => CheckResult::Info(format!(
-            "Newest {channel_name} release is {latest}; this build ({current}) is not a \
-             release tag, so it cannot be compared"
+            "Newest {channel_name} release is {latest}; this build ({current}) is not a release \
+             tag, so the two cannot be compared"
         )),
     }
 }

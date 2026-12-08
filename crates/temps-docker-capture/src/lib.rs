@@ -24,7 +24,13 @@
 //!   order, so the raw bytes are compared after canonicalisation. Set
 //!   `TEMPS_UPDATE_GOLDEN=1` to (re)write a fixture.
 //!
+//! [`FaultyDocker`] is the opposite: the real daemon, failing where a test
+//! says.
+//!
 //! Test-only. Nothing in a release binary depends on it.
+
+mod faulty;
+pub use faulty::{FaultyDocker, INJECTED_MESSAGE};
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -279,6 +285,11 @@ fn default_answer(method: &Method, path: &str) -> (StatusCode, Value) {
         ("GET", "/containers/json") | ("GET", "/networks") | ("GET", "/images/json") => {
             (StatusCode::OK, json!([]))
         }
+        // Present on every daemon that does not disable it.
+        ("GET", "/networks/bridge") => (
+            StatusCode::OK,
+            json!({ "Name": "bridge", "Driver": "bridge", "Scope": "local" }),
+        ),
         ("GET", "/volumes") => (StatusCode::OK, json!({ "Volumes": [], "Warnings": [] })),
         ("POST", "/networks/create") => (
             StatusCode::CREATED,

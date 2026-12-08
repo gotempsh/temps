@@ -149,7 +149,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0-beta.65"
+version = "0.1.0-beta.67"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 authors = ["Temps Contributors"]
@@ -180,6 +180,11 @@ tokio = { version = ">=1.47.1, <1.54", features = ["full"] }
 tokio-util = { version = "0.7", features = ["codec"] }
 futures = "0.3.31"
 futures-util = "0.3.31"
+# Socket options std and tokio don't expose before bind (SO_REUSEPORT on a UDP
+# socket, so a node's standby resolver can take over the agent's DNS address
+# without a gap). Already in the tree through tokio, hyper and quinn; `all`
+# adds the option setters, not code from another crate.
+socket2 = { version = "0.6", features = ["all"] }
 async-trait = "0.1.68"
 async-stream = "0.3"
 
@@ -188,7 +193,10 @@ async-stream = "0.3"
 # ============================================================================
 serde = { version = "=1.0.228", features = ["derive", "rc"] }
 serde_derive = "1.0"
-serde_json = "1.0.140"
+# At least 1.0.157: earlier releases are affected by RUSTSEC-2026-0649 (a
+# RawValue deserialized from a map skips JSON validation) and RUSTSEC-2026-0650
+# (parsing a Value from untrusted input can overflow the stack).
+serde_json = "1.0.157"
 # The YAML organization's maintained continuation of `serde_yaml` (same API).
 # `serde_yaml` and its `unsafe-libyaml` parser are unmaintained
 # (RUSTSEC-2024-0449); `yaml_serde` parses with the maintained `libyaml-rs`.
@@ -271,7 +279,11 @@ hyper = { version = "1.5.2", features = ["full"] }
 # ============================================================================
 # HTTP Client
 # ============================================================================
-reqwest = { version = "0.12.15", features = ["json", "stream", "multipart", "rustls-tls"] }
+# Default features off: `default-tls` makes OpenSSL the TLS backend of every
+# client, and each client then parses and keeps its own copy of the system CA
+# bundle (about 1.2 MB, in the C heap). Trusts the system's CAs and the bundled
+# webpki ones.
+reqwest = { version = "0.12.15", default-features = false, features = ["charset", "http2", "json", "multipart", "rustls-tls", "rustls-tls-native-roots", "stream", "system-proxy"] }
 
 # ============================================================================
 # API Documentation (OpenAPI/Swagger)
@@ -362,7 +374,9 @@ clickhouse = { version = "0.15", features = ["uuid", "chrono"] }
 # ============================================================================
 pingora = { version = "0.9.0" }
 pingora-core = { version = "0.9.0", features = ["openssl", "connection_filter"] }
-pingora-proxy = { version = "0.9.0" }
+# `upstream_modules`: the `adjust_upstream_modules` hook, which runs before
+# response compression decides, so small bodies can skip it.
+pingora-proxy = { version = "0.9.0", features = ["upstream_modules"] }
 prometheus = "0.14"
 
 # ============================================================================
@@ -501,7 +515,7 @@ maplit = "1.0"
 maxminddb = { version = "0.33.0", features = ["mmap"] }
 md5 = "0.8"
 memchr = "2.7"
-microsandbox = { version = "=0.7.15", default-features = false, features = ["local", "net"] }
+microsandbox = { version = "=0.8.4", default-features = false, features = ["local", "net"] }
 mime_guess = "2.0"
 mockall = "0.15"
 mockito = "1.5"
@@ -526,7 +540,7 @@ quick-xml = { version = "0.42", features = ["serialize"] }
 relay-event-schema = { git = "https://github.com/getsentry/relay", rev = "ca7e20d" }
 relay-protocol = { git = "https://github.com/getsentry/relay", rev = "ca7e20d" }
 reqwest-otlp = { package = "reqwest", version = "0.13", default-features = false, features = ["blocking", "rustls"] }
-rsa = "0.9"
+rsa = "0.10"
 rtnetlink = "0.24"
 russh = "0.65"
 rustix = { version = "1.1.4", features = ["fs"] }
@@ -535,8 +549,6 @@ rustls-pki-types = "1.12.0"
 scraper = "0.29"
 serial_test = "4.0"
 sha1_smol = "1.0.1"
-sha2-rsa = { package = "sha2", version = "0.10", features = ["oid"] }
-sha2_010 = { package = "sha2", version = "0.10.9" }
 shlex = "2.0"
 sourcemap = "9"
 # SASLprep (RFC 4013) for SCRAM verifiers of non-ASCII passwords; already in
@@ -697,32 +709,25 @@ debug = false
 #
 # 5. RUSTSEC-2023-0071: rsa 0.9.10 (MEDIUM severity)
 #    - Title: Marvin Attack: potential key recovery through timing sidechannels
-#    - Dependency paths (keep in sync with the ignore justification in
-#      .github/workflows/dependency-scan.yml):
-#        jsonwebtoken 10 <- octocrab, and jsonwebtoken 12 (rsa 0.10.0) direct in
-#          temps-git (GitHub App JWT RS256 signing), temps-core and
-#          temps-ci-tokens (RS256 JWT verification)
-#        jsonwebtoken <- openidconnect <- temps-auth (OIDC id_token verification)
-#        rsa direct usage in crates/temps-dns/src/providers/gcp.rs
-#          (GCP Cloud DNS service-account JWT signing, sign_rs256())
-#        sqlx-mysql (client-side RSA-OAEP *encryption* of the password)
-#        temps-email-tracking (SNS message signature verification only)
-#        dev-only key generation in temps-deployments tests and
-#          examples/google-indexing-plugin
-#    - Status: no fixed version exists upstream (the rsa crate has no constant-time
-#      release yet). Tracked.
-#    - Assessment: the Marvin Attack is an adaptive chosen-ciphertext attack against
-#      RSA-PKCS#1v1.5 *decryption*. Temps has zero RSA decryption usage -- the paths
-#      above are signing, verification, client-side encryption and test keygen.
-#      Signing uses a non-constant-time modexp, which is a real but much
-#      narrower timing side-channel than Marvin's decryption oracle. Network latency is not a security boundary and does not prove
-#      signing timing unobservable. No exploitability measurement or independent
-#      review is recorded here; this remains a dependency exception requiring
-#      maintainer risk review, not a security assurance. russh also pulls
-#      rsa 0.10.0 for SSH enrollment signatures/verification; the advisory
-#      still lists no patched release for either locked version.
-#    - Follow-up: monitor upstream `rsa` for a constant-time release; evaluate
-#      ring/aws-lc-rs-backed signing as a replacement for both paths.
+#    - Fixed in rsa 0.10.0. The workspace `rsa` is 0.10, so every direct use
+#      runs on the fixed release: temps-dns (GCP service-account RS256 JWT
+#      *signing*, the one production private-key operation),
+#      temps-email-tracking (SNS signature verification) and test-only key
+#      generation in temps-auth, temps-core, temps-ci-tokens,
+#      temps-traefik-discovery and examples/google-indexing-plugin.
+#      jsonwebtoken 12 and russh/ssh-key also use 0.10.0.
+#    - rsa 0.9.10 remains only through (keep in sync with the ignore
+#      justification in .github/workflows/dependency-scan.yml):
+#        openidconnect 4.1.0 <- temps-auth: latest release requires rsa ^0.9.2;
+#          used to verify OIDC id_token signatures with public keys only.
+#        sqlx-mysql 0.8.6 <- sqlx 0.8: client-side RSA-OAEP *encryption* of
+#          the login password to the server's public key. sqlx 0.9 (rsa 0.10)
+#          needs the sea-orm 1 -> 2 migration first.
+#      Neither path performs an RSA private-key operation, which the attack
+#      needs. cargo-audit and cargo-deny keep ignoring the advisory until
+#      0.9.10 leaves Cargo.lock.
+#    - Follow-up: bump openidconnect when a release accepts rsa 0.10; move sqlx
+#      to 0.9 with the sea-orm 2 migration.
 #
 # All remaining items are transitive dependencies from third-party crates that we
 # cannot directly patch without forking. Monitoring upstream for updates.

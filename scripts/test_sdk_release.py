@@ -225,7 +225,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(catalog['cli'], {
             'kind': 'npm', 'path': 'apps/temps-cli', 'name': '@temps-sdk/cli',
             'stamped': ['skills/temps-cli/references/COMMANDS.md'],
-            'channel_pinned': ['skills/**/*.md', 'skills/**/*.json', 'web/src/lib/ai-onboarding.ts'],
+            'channel_pinned': ['README*.md', 'skills/**/*.md', 'skills/**/*.json', 'web/src/lib/ai-onboarding.ts'],
             # 0.1.38 and 0.2.0-beta.1 shipped before SDKs followed the server version.
             'versioning': 'until-server-passes'})
         # Every other SDK releases at the server version.
@@ -253,6 +253,25 @@ class ReleaseTests(unittest.TestCase):
         moved = 'latest' if tag == 'beta' else 'beta'
         sdk_prepare.set_channel_pins(edits, package, stable)
         self.assertIn(f"const TEMPS_CLI_PACKAGE = '@temps-sdk/cli@{moved}'", edits.files[pin])
+
+    def test_every_readme_runs_the_cli_from_its_channel(self):
+        # An exact version goes stale: `0.1.38` stayed in the READMEs after the
+        # API it read had changed, so the CLI they installed failed.
+        package = next(p for p in release.catalog_packages() if p['key'] == 'cli')
+        self.assertIn('README*.md', package['channel_pinned'])
+        tag = sdk_prepare.DIST_TAGS[release.channel(package['version'], package['kind'])]
+        edits = sdk_prepare.Edits(release.ROOT)
+        stable = '1.0.0' if tag == 'beta' else '9.0.0-beta.1'
+        moved = 'latest' if tag == 'beta' else 'beta'
+        sdk_prepare.set_channel_pins(edits, package, stable)
+        readmes = sorted(path.name for path in release.ROOT.glob('README*.md'))
+        self.assertIn('README.md', readmes)
+        for readme in readmes:
+            with self.subTest(readme=readme):
+                pins = re.findall(r'@temps-sdk/cli@[0-9A-Za-z][0-9A-Za-z.+-]*',
+                                  (release.ROOT / readme).read_text(encoding='utf-8'))
+                self.assertEqual(set(pins), {f'@temps-sdk/cli@{tag}'})
+                self.assertIn(f'@temps-sdk/cli@{moved} login', edits.files[readme])
 
     def test_npm_archive_checks_manifest_dependencies_and_entrypoints(self):
         package = dict(self.catalog['cli'], key='cli', version='1.2.3')

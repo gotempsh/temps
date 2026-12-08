@@ -14,7 +14,6 @@ pub(in crate::proxy) mod markdown_tests {
             replica_in_flight: None,
             response_modified: false,
             response_compressed: false,
-            upstream_response_headers: None,
             content_type: None,
             buffer: vec![],
             project: None,
@@ -54,8 +53,12 @@ pub(in crate::proxy) mod markdown_tests {
             wants_markdown: false,
             markdown_buffer: Vec::new(),
             markdown_fallback_accept_encoding: None,
+            vary_on_accept_encoding: false,
             upstream_connect_tries: 0,
             failed_upstreams: Vec::new(),
+            dead_peer_replayed: false,
+            direct_dial: None,
+            direct_fallback: None,
             upstream_write_pending_time_ms: None,
             upstream_start_time: None,
             upstream_response_time_ms: None,
@@ -562,7 +565,6 @@ mod markdown_pipeline_tests {
             replica_in_flight: None,
             response_modified: false,
             response_compressed: false,
-            upstream_response_headers: None,
             content_type: None,
             buffer: vec![],
             project: None,
@@ -602,8 +604,12 @@ mod markdown_pipeline_tests {
             wants_markdown: false,
             markdown_buffer: Vec::new(),
             markdown_fallback_accept_encoding: None,
+            vary_on_accept_encoding: false,
             upstream_connect_tries: 0,
             failed_upstreams: Vec::new(),
+            dead_peer_replayed: false,
+            direct_dial: None,
+            direct_fallback: None,
             upstream_write_pending_time_ms: None,
             upstream_start_time: None,
             upstream_response_time_ms: None,
@@ -921,6 +927,65 @@ mod markdown_pipeline_tests {
             sent.len(),
             body.len()
         );
+    }
+
+    #[test]
+    fn small_pass_through_response_is_sent_uncompressed() {
+        use pingora_core::protocols::http::HttpTask;
+
+        // Compression is off for a Markdown request; restoring it must follow
+        // the same rule as every other response and leave a small body alone.
+        let mut compression = ResponseCompressionCtx::new(0, false, false);
+        let mut upstream_req = RequestHeader::build("GET", b"/api/data", None).unwrap();
+        request_identity_encoding_for_markdown(&mut upstream_req);
+        compression.request_filter(&upstream_req);
+
+        let body = vec![b'a'; 300];
+        let mut resp = make_response(200, Some("application/json"));
+        resp.insert_header("Content-Length", "300").unwrap();
+        restore_client_compression(&mut compression, "gzip, br", &mut resp, false);
+
+        assert!(resp.headers.get("content-encoding").is_none());
+        assert_eq!(resp.headers.get("content-length").unwrap(), "300");
+        let mut task = HttpTask::Body(Some(Bytes::copy_from_slice(&body)), true);
+        compression.response_filter(&mut task);
+        let HttpTask::Body(Some(sent), _) = task else {
+            panic!("the body task was replaced");
+        };
+        assert_eq!(&sent[..], &body[..]);
+    }
+
+    /// The uncompressed small body depends on `Accept-Encoding` whatever the
+    /// client accepts, identity alone included: a client that refuses
+    /// identity gets the same URL compressed.
+    #[test]
+    fn small_pass_through_response_varies_on_accept_encoding() {
+        for accept_encoding in ["gzip, br", "identity"] {
+            let mut compression = ResponseCompressionCtx::new(0, false, false);
+            let mut resp = make_response(200, Some("application/json"));
+            resp.insert_header("Content-Length", "300").unwrap();
+            restore_client_compression(&mut compression, accept_encoding, &mut resp, false);
+
+            assert!(resp.headers.get("content-encoding").is_none());
+            let vary: Vec<_> = resp.headers.get_all("vary").iter().collect();
+            assert_eq!(vary, ["Accept-Encoding"], "{accept_encoding}");
+        }
+    }
+
+    #[test]
+    fn small_pass_through_response_is_compressed_when_identity_is_refused() {
+        // A client that refuses an uncompressed body (RFC 9110 §12.5.3) still
+        // gets an encoding it accepts, however small the body.
+        let mut compression = ResponseCompressionCtx::new(0, false, false);
+        let mut upstream_req = RequestHeader::build("GET", b"/api/data", None).unwrap();
+        request_identity_encoding_for_markdown(&mut upstream_req);
+        compression.request_filter(&upstream_req);
+
+        let mut resp = make_response(200, Some("application/json"));
+        resp.insert_header("Content-Length", "300").unwrap();
+        restore_client_compression(&mut compression, "gzip, identity;q=0", &mut resp, false);
+
+        assert_eq!(resp.headers.get("content-encoding").unwrap(), "gzip");
     }
 
     #[test]

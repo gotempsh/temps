@@ -287,7 +287,7 @@ const DEFAULT_USER_AGENT: &str = "temps";
 
 /// HTTP client for geo database downloads, with an explicit total timeout.
 pub fn build_http_client() -> Result<reqwest::Client, GeoIpError> {
-    reqwest::Client::builder()
+    temps_core::http_client::client_builder()
         .timeout(DOWNLOAD_TIMEOUT)
         .user_agent(DEFAULT_USER_AGENT)
         .build()
@@ -1688,7 +1688,7 @@ mod tests {
                 temps_core::EncryptionService::new(&"d".repeat(64)).expect("encryption service"),
             ),
         ));
-        let http = reqwest::Client::builder()
+        let http = temps_core::http_client::client_builder()
             .timeout(Duration::from_secs(1))
             .resolve(
                 "raw.githubusercontent.com",

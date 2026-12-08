@@ -39,6 +39,7 @@ use super::{
 };
 
 mod create;
+mod data_network;
 mod service_access;
 pub use service_access::ServiceAccessTarget;
 mod egress;
@@ -55,17 +56,24 @@ pub use egress::{
     egress_network_gateway, egress_proxy_endpoints, egress_proxy_sandbox, handed_off_to,
     publish_egress_recording, publish_internal_proxy_address, EgressProxyEndpoint,
     PublishedEgressRecording, SANDBOX_EGRESS_NETWORK, SANDBOX_EGRESS_RECORDING_LABEL,
-    SANDBOX_MODEL_RELAY_BASE_URL,
+    SANDBOX_MODEL_RELAY_BASE_URL, SANDBOX_NO_PROXY, SANDBOX_TEMPS_API_BASE_URL,
 };
 pub use files::{
     directory_upload_files, stage_directory_upload, DirectoryUploadPlan, SkippedUploadEntry,
     UploadSkipReason,
 };
-pub use image::{dockerfile_for_runtime, image_name_for_runtime, SANDBOX_IMAGE_VERSION};
+pub use image::{
+    dockerfile_for_runtime, image_name_for_runtime, published_dockerfile_for_runtime,
+    SANDBOX_IMAGE_VERSION, SANDBOX_TOOLCHAIN_PATH,
+};
 
 pub(crate) use create::{HOME_VOLUME_PREFIX, HOME_VOLUME_SCHEME};
 pub use network::{sandbox_network_name, SANDBOX_PREVIEW_GATEWAY_LABEL};
 
+use data_network::{
+    sandbox_data_network_request, ReleaseDataNetwork, MEMBERSHIP_CHANGE_CLAIM_DEADLINE,
+    SANDBOX_DATA_NETWORK_LABEL,
+};
 use egress::{
     recovered_container_matches_egress_policy, sandbox_container_environment,
     sandbox_egress_proxy_name, sandbox_mcp_relay_url, SANDBOX_EGRESS_POLICY_LABEL,
@@ -471,3 +479,8 @@ fn a_failed_inspection_is_unknown_unless_the_container_is_gone() {
 /// down on the exact network request sandboxes are created with.
 #[cfg(test)]
 mod external_name_forwarding;
+
+/// Adding a service to a sandbox's data network keeps its connections to the
+/// others; taking one off drops them.
+#[cfg(test)]
+mod application_network;

@@ -5,8 +5,8 @@
 //! or a worker node's agent.
 //!
 //! [`DeployComposeJob`](super::DeployComposeJob) keeps one ordering for both
-//! (prepare while the old stack serves, tear it down, start the new one,
-//! retain or remove a failed candidate) and routes each step here. On the
+//! (prepare while the old stack serves, stop it, start the new one, start the
+//! old one again if that cannot be, retain or remove a failed candidate) and routes each step here. On the
 //! control plane a step is a direct [`ComposeExecutor`] call; on a worker it
 //! is the matching agent request (see [`temps_deployer::compose_protocol`]),
 //! which runs the same executor there.
@@ -17,12 +17,13 @@ use std::sync::Arc;
 
 use temps_deployer::compose::{
     ComposeDeployFailure, ComposeDeployRequest, ComposeError, ComposeExecutor,
-    ComposeServiceResult, PreparedComposeDeploy,
+    ComposeServiceResult, PreparedComposeDeploy, PreviousStack,
 };
 use temps_deployer::compose_protocol::{
     ComposePrepareSpec, ComposeRemoveVerifiedRequest, ComposeStackRequest,
 };
 use temps_deployer::remote::RemoteNodeDeployer;
+use temps_deployer::{ContainerDeployer, Protocol};
 use temps_entities::compose_security::ComposeSecurityPolicy;
 
 /// The host a Compose stack is deployed to.
@@ -135,12 +136,17 @@ impl ComposeStackHost {
                 containers: Vec::new(),
                 cleanup_containers: Vec::new(),
                 retention_error: None,
+                previous_stack: PreviousStack::Replaced,
             })),
         }
     }
 
-    /// `docker compose down`, keeping volumes. `generation` names the
-    /// candidate whose files a worker should run it from, when there is one.
+    /// `docker compose down`, keeping volumes. `generation` names the prepared
+    /// candidate it makes way for, when there is one: then the containers are
+    /// only stopped, so they can be started again if the candidate never is
+    /// ([`Self::discard_generation`]), and it is refused when the candidate
+    /// would start without files the stack wrote. After that candidate started
+    /// there is nothing to keep, so cleaning it up names none.
     #[allow(clippy::too_many_arguments)]
     pub async fn teardown(
         &self,
@@ -153,17 +159,20 @@ impl ComposeStackHost {
         generation: Option<&str>,
     ) -> Result<(), ComposeError> {
         match self {
-            Self::ControlPlane => {
-                executor
-                    .teardown_at(
-                        project_name,
-                        repo_dir,
-                        compose_path,
-                        environment_vars,
-                        remove_secrets,
-                    )
-                    .await
-            }
+            Self::ControlPlane => match generation {
+                Some(generation) => executor.stop_for_generation(project_name, generation).await,
+                None => {
+                    executor
+                        .teardown_at(
+                            project_name,
+                            repo_dir,
+                            compose_path,
+                            environment_vars,
+                            remove_secrets,
+                        )
+                        .await
+                }
+            },
             Self::Worker { deployer, .. } => {
                 deployer
                     .compose_teardown(&ComposeStackRequest {
@@ -201,19 +210,16 @@ impl ComposeStackHost {
     }
 
     /// Remove a candidate generation that will not start. On a worker this
-    /// also forgets the prepared generation and its checkout.
+    /// also forgets the prepared generation and its checkout. A previous stack
+    /// that was stopped for it is started again first.
     pub async fn discard_generation(
         &self,
         executor: &ComposeExecutor,
         project_name: &str,
         generation: &str,
-    ) -> Result<(), ComposeError> {
+    ) -> Result<PreviousStack, ComposeError> {
         match self {
-            Self::ControlPlane => {
-                executor
-                    .cleanup_secret_generation(project_name, generation)
-                    .await
-            }
+            Self::ControlPlane => executor.discard_generation(project_name, generation).await,
             Self::Worker { deployer, .. } => {
                 deployer
                     .compose_discard_generation(project_name, generation)
@@ -238,6 +244,30 @@ impl ComposeStackHost {
                 deployer
                     .compose_prune_secret_generations(project_name, keep_generation)
                     .await
+            }
+        }
+    }
+
+    /// The TCP ports a container of the stack publishes now, as
+    /// `(container port, host port)`.
+    pub async fn published_ports(
+        &self,
+        executor: &ComposeExecutor,
+        container_id: &str,
+    ) -> Result<Vec<(u16, u16)>, ComposeError> {
+        match self {
+            Self::ControlPlane => executor.published_ports(container_id).await,
+            Self::Worker { deployer, .. } => {
+                let info = deployer
+                    .get_container_info(container_id)
+                    .await
+                    .map_err(|error| ComposeError::Docker(error.to_string()))?;
+                Ok(info
+                    .ports
+                    .iter()
+                    .filter(|port| matches!(port.protocol, Protocol::Tcp))
+                    .map(|port| (port.container_port, port.host_port))
+                    .collect())
             }
         }
     }

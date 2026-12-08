@@ -672,6 +672,8 @@ Provide the credential the assistant asked for
 
 Discard a credential request and anything already typed into it
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `ai chat discard-secret <public-id> <secret-id> [options]`
 
 **Options:**
@@ -1803,6 +1805,8 @@ Update instance limits
 
 Reset project limits
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Options:**
 
 | Flag | Description | Default | Required |
@@ -2020,6 +2024,8 @@ Test provider key inline
 
 Delete provider key
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `ai gateway providers delete-key <id> [options]`
 
 **Options:**
@@ -2097,6 +2103,8 @@ Refresh provider models
 
 Delete provider model
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `ai gateway providers delete-model <id> <model-row-id> [options]`
 
 **Options:**
@@ -2140,6 +2148,7 @@ Usage commands
 
 **Subcommands:**
 
+- `project` - A project's own AI usage, its limits and this month's spend (anyone who may read the project)
 - `get-by` - Get usage by project
 - `get-by-provider` - Get usage by provider
 - `get-conversations` - Get conversations
@@ -2148,6 +2157,19 @@ Usage commands
 - `get-summary` - Get usage summary
 - `get-timeseries` - Get usage timeseries
 - `get-top-models` - Get usage top models
+
+##### `ai gateway usage project`
+
+A project's own AI usage, its limits and this month's spend (anyone who may read the project)
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--from <value>` | ISO 8601 start time (defaults to 24h ago) | - | No |
+| `--to <value>` | ISO 8601 end time (defaults to now) | - | No |
+| `--json` | Output in JSON format | - | No |
 
 ##### `ai gateway usage get-by`
 
@@ -2372,6 +2394,8 @@ Upload file
 #### `ai gateway delete-file`
 
 Delete file
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Usage:** `ai gateway delete-file <file-id> [options]`
 

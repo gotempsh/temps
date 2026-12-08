@@ -6,6 +6,8 @@
 //! The service is defined here; its behaviour is split by concern:
 //!
 //! - `error`: [`DeploymentError`]
+//! - `failover_recovery`: where a node failover's recovery redeploy of an
+//!   environment could run (its resolved node pin and label selector)
 //! - `domains`: deployment and environment URLs, environment links, custom
 //!   domains
 //! - `queries`: deployment reads, captured container logs, jobs, activity and
@@ -72,6 +74,8 @@ mod containers;
 mod domains;
 mod drain_plan;
 mod error;
+mod failover_recovery;
+mod failover_return;
 mod guards;
 mod images;
 mod lifecycle;
@@ -81,6 +85,7 @@ mod queries;
 mod redeploy;
 mod reuse;
 mod rollback;
+mod route_confirm;
 mod settings;
 mod trigger;
 
@@ -90,8 +95,11 @@ pub use containers::{
 };
 pub use domains::ComposePublicUrlContext;
 pub use error::DeploymentError;
+pub use failover_recovery::RecoveryPlacement;
+pub use failover_return::{CapacityRestore, ReturnedReplica};
 pub use queries::RepoReference;
 pub use redeploy::{RedeploySource, MAX_REDEPLOY_PLAN_BATCH};
+pub use route_confirm::ROUTE_REMOVAL_CONFIRM_TIMEOUT;
 
 /// Lock the environment row that orders deployment generations. All code paths
 /// that insert a deployment must take this lock before assigning `created_at`

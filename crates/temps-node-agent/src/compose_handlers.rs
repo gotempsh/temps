@@ -9,8 +9,13 @@
 //!
 //! - `<data dir>/compose-stacks/<project>/<generation>/source` — the
 //!   repository checkout a generation runs from. Compose resolves build
-//!   contexts and bind mounts that exist in the repository against it, so the
-//!   generation that last started is kept until the next one starts.
+//!   contexts against it, and lifecycle commands run from it, so the generation
+//!   that last started is kept until the next one starts. Containers do not
+//!   mount it: the executor moves what they mount to
+//!   `<data dir>/compose-files` and `<data dir>/compose/<project>/binds`.
+//! - `<data dir>/compose-stacks/<project>/<generation>/volumes-moved` — marks
+//!   a generation prepared by an agent that does so. One without it was mounted
+//!   by its containers and may hold data they wrote, so it is never removed.
 //! - `<data dir>/compose-stacks/<project>/current` — that generation's name.
 //! - Prepared generations, in memory, until they are started or discarded.
 //!   An agent restart forgets them; the control plane's deploy then fails
@@ -37,7 +42,8 @@ use futures::stream;
 use temps_authz::permission_guard;
 use temps_core::problemdetails::{self, Problem};
 use temps_deployer::compose::{
-    ComposeDeployRequest, ComposeExecutor, ComposeOutputSink, PreparedComposeDeploy,
+    ComposeDeployRequest, ComposeError, ComposeExecutor, ComposeOutputSink, PreparedComposeDeploy,
+    PreviousStack,
 };
 use temps_deployer::compose_protocol::{
     unpack_compose_stack, validate_stack_name, ComposeAck, ComposeGenerationRequest,
@@ -96,8 +102,13 @@ enum AgentComposeError {
         operation: &'static str,
         address: std::net::IpAddr,
     },
+    #[error("The stack of project '{project}' was not stopped, because Compose generation '{generation}', which was to replace it, is not prepared on this node; it may have been discarded or the agent restarted since it was prepared. Redeploy to prepare it again")]
+    NothingToMakeWayFor { project: String, generation: String },
     #[error("Worker Compose storage operation failed: {0}")]
     Storage(String),
+    /// The control plane reads `details` back into the same error.
+    #[error("{details}")]
+    VolumesInCheckout { details: String },
     #[error("Compose operation on project '{project}' failed: {message}")]
     Operation { project: String, message: String },
 }
@@ -116,6 +127,11 @@ impl From<AgentComposeError> for Problem {
             AgentComposeError::NotPrepared { .. } => {
                 (StatusCode::CONFLICT, "Compose generation not prepared")
             }
+            // Not 409, which says that volumes must be copied.
+            AgentComposeError::NothingToMakeWayFor { .. } => (
+                StatusCode::PRECONDITION_FAILED,
+                "Compose generation not prepared",
+            ),
             AgentComposeError::BindAddressMoved { .. } => (
                 StatusCode::CONFLICT,
                 "Compose generation prepared for another address",
@@ -124,6 +140,9 @@ impl From<AgentComposeError> for Problem {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Node not on its private network yet",
             ),
+            AgentComposeError::VolumesInCheckout { .. } => {
+                (StatusCode::CONFLICT, "Compose volumes must be copied first")
+            }
             AgentComposeError::Storage(_) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "Compose storage failed")
             }
@@ -154,6 +173,9 @@ pub struct ComposeHostState {
     data_dir: PathBuf,
     host_bind_address: crate::network_sync::SharedBindAddress,
     prepared: tokio::sync::Mutex<HashMap<(String, String), PreparedGeneration>>,
+    /// This node's `/etc/hosts` entries for app services (its PostgreSQL HA
+    /// primary endpoint).
+    node_hosts: Option<temps_workload::HostsSource>,
 }
 
 impl ComposeHostState {
@@ -167,7 +189,14 @@ impl ComposeHostState {
             data_dir,
             host_bind_address,
             prepared: tokio::sync::Mutex::new(HashMap::new()),
+            node_hosts: None,
         }
+    }
+
+    /// Give the services of every stack this node's host entries.
+    pub fn with_node_hosts(mut self, hosts: temps_workload::HostsSource) -> Self {
+        self.node_hosts = Some(hosts);
+        self
     }
 
     fn stacks_dir(&self, project: &str) -> PathBuf {
@@ -176,6 +205,29 @@ impl ComposeHostState {
 
     fn generation_dir(&self, project: &str, generation: &str) -> PathBuf {
         self.stacks_dir(project).join(generation)
+    }
+
+    /// Present when containers of the generation mount nothing in its checkout.
+    fn volumes_moved_marker(generation_dir: &Path) -> PathBuf {
+        generation_dir.join("volumes-moved")
+    }
+
+    async fn is_prepared(&self, project: &str, generation: &str) -> bool {
+        self.prepared
+            .lock()
+            .await
+            .contains_key(&(project.to_string(), generation.to_string()))
+    }
+
+    /// Whether an agent from before the marker prepared the generation.
+    fn may_hold_data(generation_dir: &Path) -> bool {
+        // Whatever cannot be told may.
+        let absent = |error: std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+        !Self::volumes_moved_marker(generation_dir).exists()
+            && !generation_dir
+                .join("source")
+                .symlink_metadata()
+                .is_err_and(absent)
     }
 
     fn current_marker(&self, project: &str) -> PathBuf {
@@ -220,7 +272,10 @@ impl ComposeHostState {
                 "this agent has no Docker connection, so it cannot run Compose stacks".into(),
             )
         })?;
-        let executor = ComposeExecutor::new(docker, self.data_dir.clone());
+        let mut executor = ComposeExecutor::new(docker, self.data_dir.clone());
+        if let Some(hosts) = &self.node_hosts {
+            executor = executor.with_node_hosts(hosts.clone());
+        }
         // Lifecycle commands publish nothing, so a public bind address (a
         // node not on its mesh yet) leaves them on the loopback default;
         // prepare refuses that address before it gets here.
@@ -232,6 +287,14 @@ impl ComposeHostState {
                 .with_published_host_ip(address)
                 .map_err(|error| AgentComposeError::Invalid(error.to_string())),
             None => Ok(executor),
+        }
+    }
+
+    /// Log the services whose volumes are in a checkout that is gone.
+    pub async fn warn_about_removed_checkouts(&self) {
+        // An agent without Docker runs no stacks.
+        if let Ok(executor) = self.executor() {
+            executor.warn_about_removed_checkouts().await;
         }
     }
 
@@ -378,12 +441,23 @@ impl ComposeHostState {
         }
     }
 
-    /// Remove a generation's checkout unless it is the one running.
+    /// Remove a generation's checkout unless it is the one running, or
+    /// containers may have written to it.
     async fn remove_unused_generation(&self, project: &str, generation: &str) {
         if self.current_generation(project).await.as_deref() == Some(generation) {
             return;
         }
         let dir = self.generation_dir(project, generation);
+        if Self::may_hold_data(&dir) {
+            tracing::warn!(
+                project = %project,
+                generation = %generation,
+                path = %dir.display(),
+                "Keeping the checkout of a Compose generation whose containers mounted it: it may \
+                 hold data they wrote. Remove it once nothing in it is needed"
+            );
+            return;
+        }
         if let Err(error) = tokio::fs::remove_dir_all(&dir).await {
             if error.kind() != std::io::ErrorKind::NotFound {
                 tracing::warn!(
@@ -396,19 +470,30 @@ impl ComposeHostState {
         }
     }
 
-    /// Record `generation` as the one that runs, and remove every other
-    /// generation's checkout except those still prepared.
-    async fn promote(&self, project: &str, generation: &str) -> Result<(), AgentComposeError> {
+    /// Record `generation` as the one that runs, or that none does.
+    async fn mark_current(
+        &self,
+        project: &str,
+        generation: Option<&str>,
+    ) -> Result<(), AgentComposeError> {
+        let marker = self.current_marker(project);
+        let marked = match generation {
+            Some(generation) => tokio::fs::write(&marker, generation).await,
+            None => tokio::fs::remove_file(&marker).await,
+        };
+        marked.map_err(|error| {
+            AgentComposeError::Storage(format!(
+                "Cannot record the current generation ({}) of project '{project}' at {}: {error}",
+                generation.unwrap_or("none"),
+                marker.display()
+            ))
+        })
+    }
+
+    /// `generation` took the place of what ran: remove every other generation's
+    /// checkout except those still prepared.
+    async fn prune_superseded(&self, project: &str, generation: &str) {
         let stacks = self.stacks_dir(project);
-        tokio::fs::write(self.current_marker(project), generation)
-            .await
-            .map_err(|error| {
-                AgentComposeError::Storage(format!(
-                    "Cannot record generation '{generation}' as current for project '{project}' \
-                     at {}: {error}",
-                    stacks.display()
-                ))
-            })?;
         let still_prepared: Vec<String> = self
             .prepared
             .lock()
@@ -418,12 +503,22 @@ impl ComposeHostState {
             .map(|(_, generation)| generation.clone())
             .collect();
         let Ok(mut entries) = tokio::fs::read_dir(&stacks).await else {
-            return Ok(());
+            return;
         };
         while let Ok(Some(entry)) = entries.next_entry().await {
             let name = entry.file_name().to_string_lossy().to_string();
             let is_generation = entry.file_type().await.is_ok_and(|kind| kind.is_dir());
             if is_generation && name != generation && !still_prepared.contains(&name) {
+                if !Self::volumes_moved_marker(&entry.path()).exists() {
+                    tracing::warn!(
+                        project = %project,
+                        generation = %name,
+                        path = %entry.path().display(),
+                        "Keeping the checkout of a Compose generation whose containers mounted \
+                         it: it may hold data they wrote. Remove it once nothing in it is needed"
+                    );
+                    continue;
+                }
                 if let Err(error) = tokio::fs::remove_dir_all(entry.path()).await {
                     tracing::warn!(
                         project = %project,
@@ -433,7 +528,6 @@ impl ComposeHostState {
                 }
             }
         }
-        Ok(())
     }
 }
 
@@ -481,6 +575,7 @@ fn failed(error: &temps_deployer::compose::ComposeError) -> ComposeHostEvent {
         containers: Vec::new(),
         cleanup_containers: Vec::new(),
         retention_error: None,
+        previous_stack: Default::default(),
     })
 }
 
@@ -592,6 +687,14 @@ pub async fn prepare(
     };
 
     let generation_dir = state.generation_dir(&project, &generation);
+    if ComposeHostState::may_hold_data(&generation_dir) {
+        return Err(AgentComposeError::Storage(format!(
+            "Generation '{generation}' of project '{project}' already has a checkout that \
+             containers may have written to, in {}",
+            generation_dir.display()
+        ))
+        .into());
+    }
     // A retried attempt reuses no files from an earlier one.
     let _ = tokio::fs::remove_dir_all(&generation_dir).await;
     tokio::fs::create_dir_all(&generation_dir)
@@ -602,6 +705,13 @@ pub async fn prepare(
                 generation_dir.display()
             ))
         })?;
+    let marker = ComposeHostState::volumes_moved_marker(&generation_dir);
+    tokio::fs::write(&marker, b"").await.map_err(|error| {
+        AgentComposeError::Storage(format!(
+            "Cannot create {} for project '{project}': {error}",
+            marker.display()
+        ))
+    })?;
 
     let repo_dir = if spec.has_stack {
         match receive_stack(&mut multipart, &generation_dir).await {
@@ -777,10 +887,17 @@ pub async fn deploy(
     let entry = state
         .take_prepared_to_start(&request.project_name, &request.generation)
         .await?;
-    // The control plane tore the previous stack down before asking for this
-    // start, so this generation's files are now the ones that matter.
+    // Before answering, so that giving this start up comes after it.
+    let lock = entry
+        .executor
+        .acquire_project_lifecycle_lock(&request.project_name)
+        .await;
+    // The control plane stopped the previous stack before asking for this
+    // start, so this generation's files are now the ones that matter, unless
+    // it has to be given up for that stack.
+    let previous_generation = state.current_generation(&request.project_name).await;
     state
-        .promote(&request.project_name, &request.generation)
+        .mark_current(&request.project_name, Some(&request.generation))
         .await?;
 
     let (tx, rx) = tokio::sync::mpsc::channel::<ComposeHostEvent>(64);
@@ -796,11 +913,20 @@ pub async fn deploy(
     let project = request.project_name;
     let generation = request.generation;
     tokio::spawn(async move {
-        let _lock = executor.acquire_project_lifecycle_lock(&project).await;
+        let _lock = lock;
         // Not cancelled on disconnect: stopping `docker compose up` half way
         // would leave a stack nobody records. The executor bounds it with the
         // project's startup timeout.
         let result = executor.deploy_prepared(prepared, &compose_request).await;
+        let previous_kept = matches!(&result, Err(failure) if failure.previous_stack.kept());
+        if !previous_kept {
+            state.prune_superseded(&project, &generation).await;
+        } else if let Err(error) = state
+            .mark_current(&project, previous_generation.as_deref())
+            .await
+        {
+            tracing::warn!(project = %project, %error, "The previous Compose stack was kept, but not recorded as the current one");
+        }
         // Checked on failure too: a stack whose readiness failed still
         // created containers, and those are kept for diagnosis.
         let event = match (
@@ -809,6 +935,11 @@ pub async fn deploy(
         ) {
             (Ok(services), None) => ComposeHostEvent::Deployed(services),
             (Err(failure), None) => {
+                ComposeHostEvent::Failed(ComposeHostFailure::from(failure.as_ref()))
+            }
+            // Nothing of this generation started, and what runs is the previous
+            // stack, where it was.
+            (Err(failure), Some(_)) if previous_kept => {
                 ComposeHostEvent::Failed(ComposeHostFailure::from(failure.as_ref()))
             }
             (result, Some(current)) => {
@@ -881,10 +1012,21 @@ async fn stop_stack_on_moved_bind_address(
 }
 
 fn ack(project_name: String) -> Json<AgentResponse<ComposeAck>> {
-    AgentResponse::ok(ComposeAck { project_name })
+    ack_about(project_name, Default::default())
 }
 
-/// `docker compose down` for a project on this node. Volumes are kept.
+fn ack_about(
+    project_name: String,
+    previous_stack: PreviousStack,
+) -> Json<AgentResponse<ComposeAck>> {
+    AgentResponse::ok(ComposeAck {
+        project_name,
+        previous_stack,
+    })
+}
+
+/// `docker compose down` for a project on this node, or, to make way for a
+/// prepared generation, only stopping its containers. Volumes are kept.
 #[utoipa::path(
     tag = "Compose",
     post,
@@ -894,6 +1036,8 @@ fn ack(project_name: String) -> Json<AgentResponse<ComposeAck>> {
         (status = 200, description = "Stack torn down", body = ComposeAck),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Deployment-create permission required"),
+        (status = 409, description = "The stack stores files in an earlier checkout that the new generation would start without; it was started again"),
+        (status = 412, description = "The generation it makes way for is not prepared; the stack was not stopped"),
         (status = 500, description = "docker compose down failed")
     ),
     security(("bearer_auth" = []))
@@ -909,19 +1053,42 @@ pub async fn teardown(
     let _lock = executor
         .acquire_project_lifecycle_lock(&request.project_name)
         .await;
-    executor
-        .teardown_at(
-            &request.project_name,
-            source.as_deref(),
-            request.compose_path.as_deref(),
-            &HashMap::new(),
-            request.remove_secrets,
-        )
-        .await
-        .map_err(|error| AgentComposeError::Operation {
+    let torn_down = match request.generation.as_deref() {
+        Some(generation) => {
+            // Nothing could take the stack's place, and what it must not be
+            // stopped for may be forgotten with the generation.
+            if !state.is_prepared(&request.project_name, generation).await {
+                return Err(AgentComposeError::NothingToMakeWayFor {
+                    project: request.project_name.clone(),
+                    generation: generation.to_string(),
+                }
+                .into());
+            }
+            executor
+                .stop_for_generation(&request.project_name, generation)
+                .await
+        }
+        None => {
+            executor
+                .teardown_at(
+                    &request.project_name,
+                    source.as_deref(),
+                    request.compose_path.as_deref(),
+                    &HashMap::new(),
+                    request.remove_secrets,
+                )
+                .await
+        }
+    };
+    torn_down.map_err(|error| match error {
+        ComposeError::VolumesInCheckout { details, .. } => {
+            AgentComposeError::VolumesInCheckout { details }
+        }
+        error => AgentComposeError::Operation {
             project: request.project_name.clone(),
             message: error.to_string(),
-        })?;
+        },
+    })?;
     Ok(ack(request.project_name))
 }
 
@@ -1003,8 +1170,12 @@ pub async fn discard(
         .await
         .remove(&(request.project_name.clone(), request.generation.clone()));
     let executor = state.executor()?;
-    executor
-        .cleanup_secret_generation(&request.project_name, &request.generation)
+    // After a start whose answer was lost, only once that has ended.
+    let _lock = executor
+        .acquire_project_lifecycle_lock(&request.project_name)
+        .await;
+    let previous_stack = executor
+        .discard_generation(&request.project_name, &request.generation)
         .await
         .map_err(|error| AgentComposeError::Operation {
             project: request.project_name.clone(),
@@ -1013,7 +1184,7 @@ pub async fn discard(
     state
         .remove_unused_generation(&request.project_name, &request.generation)
         .await;
-    Ok(ack(request.project_name))
+    Ok(ack_about(request.project_name, previous_stack))
 }
 
 /// Remove every secret generation except the one named.
@@ -1085,6 +1256,9 @@ pub async fn remove_verified(
 }
 
 #[cfg(test)]
+mod docker_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1098,6 +1272,15 @@ mod tests {
 
     /// Lifecycle commands run from a generation's files while it is on disk,
     /// then from the generation that last started; an inline stack has none.
+    /// What a start does once it replaced what ran.
+    async fn promote(state: &ComposeHostState, generation: &str) {
+        state
+            .mark_current("temps-1-2", Some(generation))
+            .await
+            .unwrap();
+        state.prune_superseded("temps-1-2", generation).await;
+    }
+
     #[tokio::test]
     async fn lifecycle_commands_find_the_right_checkout() {
         let data = tempfile::tempdir().unwrap();
@@ -1108,7 +1291,7 @@ mod tests {
             .generation_dir("temps-1-2", "deployment-1-a")
             .join("source");
         std::fs::create_dir_all(&first).unwrap();
-        state.promote("temps-1-2", "deployment-1-a").await.unwrap();
+        promote(&state, "deployment-1-a").await;
         assert_eq!(
             state.source_dir_for("temps-1-2", None).await,
             Some(first.clone())
@@ -1140,10 +1323,11 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let state = state(data.path());
         for generation in ["deployment-1-a", "deployment-2-b", "deployment-3-c"] {
-            std::fs::create_dir_all(state.generation_dir("temps-1-2", generation).join("source"))
-                .unwrap();
+            let dir = state.generation_dir("temps-1-2", generation);
+            std::fs::create_dir_all(dir.join("source")).unwrap();
+            std::fs::write(ComposeHostState::volumes_moved_marker(&dir), b"").unwrap();
         }
-        state.promote("temps-1-2", "deployment-2-b").await.unwrap();
+        promote(&state, "deployment-2-b").await;
         assert!(!state.generation_dir("temps-1-2", "deployment-1-a").exists());
         assert!(state.generation_dir("temps-1-2", "deployment-2-b").exists());
         assert_eq!(
@@ -1160,6 +1344,35 @@ mod tests {
             .remove_unused_generation("temps-1-2", "deployment-3-c")
             .await;
         assert!(!state.generation_dir("temps-1-2", "deployment-3-c").exists());
+    }
+
+    /// Agents from before volumes moved out of the checkout let containers
+    /// write to it, so upgrading must not remove what they wrote.
+    #[tokio::test]
+    async fn a_checkout_containers_wrote_to_is_never_removed() {
+        let data = tempfile::tempdir().unwrap();
+        let state = state(data.path());
+        let written = state
+            .generation_dir("temps-1-2", "deployment-1-a")
+            .join("source/data/written-by-the-app");
+        std::fs::create_dir_all(written.parent().unwrap()).unwrap();
+        std::fs::write(&written, "kept").unwrap();
+        promote(&state, "deployment-1-a").await;
+
+        for generation in ["deployment-2-b", "deployment-3-c"] {
+            let dir = state.generation_dir("temps-1-2", generation);
+            std::fs::create_dir_all(dir.join("source")).unwrap();
+            std::fs::write(ComposeHostState::volumes_moved_marker(&dir), b"").unwrap();
+            promote(&state, generation).await;
+        }
+
+        // Nor when it is named in a discard.
+        state
+            .remove_unused_generation("temps-1-2", "deployment-1-a")
+            .await;
+
+        assert_eq!(std::fs::read_to_string(&written).unwrap(), "kept");
+        assert!(!state.generation_dir("temps-1-2", "deployment-2-b").exists());
     }
 
     /// Without Docker the agent refuses with a reason instead of failing
@@ -1242,6 +1455,7 @@ mod tests {
         let state = state(data.path());
         let stale_dir = state.generation_dir("temps-1-2", "deployment-1-a");
         std::fs::create_dir_all(stale_dir.join("source")).unwrap();
+        std::fs::write(ComposeHostState::volumes_moved_marker(&stale_dir), b"").unwrap();
         state.prepared.lock().await.insert(
             ("temps-1-2".to_string(), "deployment-1-a".to_string()),
             prepared_generation("temps-1-2", "deployment-1-a", "10.30.0.7"),
@@ -1298,8 +1512,9 @@ mod tests {
         for generation in ["deployment-1-a", "deployment-2-b"] {
             std::fs::create_dir_all(secrets(generation)).unwrap();
             std::fs::write(secrets(generation).join("db_password"), "s3cret").unwrap();
-            std::fs::create_dir_all(state.generation_dir("temps-1-2", generation).join("source"))
-                .unwrap();
+            let dir = state.generation_dir("temps-1-2", generation);
+            std::fs::create_dir_all(dir.join("source")).unwrap();
+            std::fs::write(ComposeHostState::volumes_moved_marker(&dir), b"").unwrap();
         }
         let Some(expired_at) =
             std::time::Instant::now().checked_sub(PREPARED_TTL + std::time::Duration::from_secs(1))

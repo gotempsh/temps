@@ -66,7 +66,7 @@ Both commands start the backup in the background and print its ID. If `backups s
 
 Each managed service is backed up with its engine's own tooling:
 
-- **PostgreSQL** - WAL-G or `pg_dump` backups, with point-in-time recovery where WAL archiving is enabled
+- **PostgreSQL** - WAL-G or `pg_dump` backups, with point-in-time recovery where WAL archiving is enabled. An HA cluster's backups carry their own WAL and restore to the end of a backup: clusters do not archive WAL continuously, so they have no point-in-time recovery, and re-pointing their archive source answers `409` (`CONTINUOUS_ARCHIVE_UNSUPPORTED`)
 - **MariaDB** - Physical backups when the point-in-time tools are available, database dumps otherwise
 - **Redis** - RDB snapshots
 - **MongoDB** - Archive dumps
@@ -117,6 +117,10 @@ Without `--yes` and all of the flags above, `schedules create` asks for the miss
 
 **Frequency:**
 - Any cron expression whose runs are **at least one hour apart**. A more frequent schedule is rejected with `Backup schedule must be at least 1 hour apart`.
+- The expression has six fields with **seconds first** (`second minute hour day-of-month month day-of-week`; `0 0 2 * * *` is 02:00 UTC daily). An optional seventh field limits it to given years (`0 0 2 * * * 2027` runs only in 2027). A standard five-field expression (`0 2 * * *`) is rejected with what to send instead.
+- On a standalone managed PostgreSQL backed up with WAL-G (its image includes `wal-g`) whose WAL archiving is off, the first scheduled backup turns archiving on. That recreates the database container, a short restart that a schedule does not ask you to confirm (a manual backup does). From then on its changes are archived, but a point in time becomes recoverable only once the WAL that follows it has been archived: right after the first backup, the recovery window can still be unknown, and a time after that backup is reachable only once a later WAL segment has been archived (PostgreSQL archives a segment when it fills or at `archive_timeout`). To control when the restart happens, run one manual backup first.
+- A PostgreSQL service whose image has no `wal-g` is backed up with `pg_dumpall`, a logical dump of every database and role on that server: a schedule never restarts it or turns archiving on, and its backups restore to the time each one was taken, not to any point in between.
+- A schedule never turns archiving on for an HA PostgreSQL cluster: a cluster has base backups only and no point-in-time recovery.
 
 **Targets:**
 - A schedule created from the CLI backs up every managed service on the host, including services created later, plus Temps' own database. To back up only selected databases, create the schedule from the database's **Backups** card in the console.
@@ -163,6 +167,30 @@ temps backups sources list
 ```
 
 Passing secrets as flags stores them in your shell history. Omit `--access-key`, `--secret-key` and `--yes` to be prompted for them instead.
+
+A bucket on an object store Temps runs for you (a RustFS or S3 managed service) needs neither endpoint nor keys: name the service and Temps fills in its address, keys and region (`us-east-1`).
+
+```bash
+temps backups sources create --name local-store --bucket backups --backing-service-id 7 --yes
+```
+
+On a cluster, a PostgreSQL database on one worker reaches a Temps-managed store on another node over the cluster's overlay network (cluster DNS must be on), never through the WireGuard mesh, which drops containers' connections to other nodes. PostgreSQL backups (WAL-G) upload from inside the database's container, so a store the control plane reaches can still be out of the database's reach. A PostgreSQL container on the control plane is given the cluster resolver as well; one created before that gets it the next time the service is stopped and started, which recreates the container with its data kept. Check from where the backup runs:
+
+```bash
+temps backups test-s3-source-connection 1 --service-id 12
+```
+
+The check opens a TCP connection to the endpoint from inside service 12's container and reports `checked_from: service_container`. Without `--service-id` it only shows that the control plane reaches the bucket. Other engines (MongoDB, Redis, MariaDB) upload from the control plane, so only the check without `--service-id` applies to them. When the source has an endpoint, a PostgreSQL backup whose container cannot connect to it fails within about 10 seconds, naming the endpoint and the node, and is not retried.
+
+A container gets the cluster resolver only when it is created, and a restart keeps the resolver it was created with. A PostgreSQL container created before it was given the resolver (on a worker, before cluster DNS was enabled on that node; on the control plane, before cluster DNS was enabled or before Temps gave control-plane PostgreSQL containers the resolver) cannot resolve the store's overlay name, so its backup fails at once, without retries, with an error naming the service and the node and saying what to do; `test-s3-source-connection --service-id` answers `409` with the same message. The service page, the backup dialog and `temps services show --id 12` show the same warning and the fix:
+
+- **On the control plane**, stop and start the service (`temps services stop --id 12`, then `temps services start --id 12`). Start recreates a container that lacks the resolver, with the same data volume, so the data is kept.
+- **An imported service** runs in your own container, which Temps never recreates, so stopping and starting it only restarts it. Recreate the container yourself with the control plane's cluster resolver as its DNS server and `temps.local` as its search domain, mounting its existing data volume.
+- **On a worker**, recreate the container; restarting it does not help. Temps cannot recreate it for you there yet: a new container that mounts the service's existing data volume keeps its data, while deleting the service deletes it.
+
+A container whose DNS servers Temps did not set (no `temps.local` search domain, as in a container you created yourself) is reported as unknown rather than stale: Temps cannot tell from its settings whether those servers resolve overlay names, so its backups are not refused for it, and the connection check shows whether the store is reachable.
+
+`GET /external-services/{id}/cluster-dns` reports this for one service (`cluster_dns_ready`, `state`, `reason`, `action`: `stop_and_start_service` or `recreate_container`).
 
 ## Restore from Backup
 
@@ -229,6 +257,8 @@ temps services restore-cancel --id <run-id>
 ```
 
 `services restore` waits and prints each phase until the run finishes; pass `--no-wait` to return immediately. Restoring a backup that came from a *different* service in place also needs `--confirm-cross-service`.
+
+An HA PostgreSQL cluster's backup restored into a new service becomes a standalone PostgreSQL. Before its first start, the restore turns off what only a cluster member had: pg_auto_failover's configuration includes (the member's TLS certificate, port, synchronous standbys and upstream), a standby's `standby.signal`, the members' replication slots and their `pg_hba.conf` rules. The new service serves TLS only if you turn TLS on for it. If the restored database still cannot start, the restore fails with the container's state and its last log lines, rather than a network error.
 
 To restore a whole Temps instance (its own database) onto a new host, use the server binary instead; see [Restore a Temps instance from S3](/docs/restore-instance-from-s3).
 

@@ -16,6 +16,7 @@ mod permission_attribute;
 mod permission_decorator;
 mod permission_guard;
 pub mod permissions;
+pub mod plugin_delegation;
 
 pub mod api_key_scope;
 pub use api_key_scope::{enforce_api_key_path, ApiKeyScope};
@@ -24,6 +25,7 @@ pub use decorators::*;
 pub use macros::*;
 pub use permission_attribute::*;
 pub use permissions::*;
+pub use plugin_delegation::*;
 
 /// Paths the exported macros expand to, so a caller that depends only on
 /// `temps-authz` does not also need `temps-core`, `axum` or `tracing` in

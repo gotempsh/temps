@@ -494,6 +494,21 @@ const OidcProviderDetailPage = lazy(() =>
     default: m.OidcProviderDetailPage,
   }))
 )
+const AddPluginPage = lazy(() =>
+  import('./pages/settings/AddPluginPage').then((m) => ({
+    default: m.AddPluginPage,
+  }))
+)
+const PluginPermissionsPage = lazy(() =>
+  import('./pages/settings/PluginPermissionsPage').then((m) => ({
+    default: m.PluginPermissionsPage,
+  }))
+)
+const PluginUpdatePage = lazy(() =>
+  import('./pages/settings/PluginUpdatePage').then((m) => ({
+    default: m.PluginUpdatePage,
+  }))
+)
 const PluginsPage = lazy(() =>
   import('./pages/settings/PluginsPage').then((m) => ({
     default: m.PluginsPage,
@@ -1090,6 +1105,18 @@ const FullAppRoutes = () => {
                             element={<NodeDetailPage />}
                           />
                           <Route path="plugins" element={<PluginsPage />} />
+                          <Route
+                            path="plugins/new"
+                            element={<AddPluginPage />}
+                          />
+                          <Route
+                            path="plugins/:name/permissions"
+                            element={<PluginPermissionsPage />}
+                          />
+                          <Route
+                            path="plugins/:name/update"
+                            element={<PluginUpdatePage />}
+                          />
                           <Route
                             path="plugins/install"
                             element={

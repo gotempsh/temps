@@ -29,7 +29,7 @@ extracting or executing the binary:
 tag=v0.1.0
 archive=temps-linux-amd64.tar.gz
 identity="https://github.com/gotempsh/temps/.github/workflows/release.yml@refs/tags/$tag"
-gh release download "$tag" --repo gotempsh/temps \
+gh release download "$tag" --repo gotempsh/temps --skip-existing \
   --pattern "$archive" --pattern "$archive.sigstore.json" \
   --pattern temps-sbom.spdx.json
 cosign verify-blob --bundle "$archive.sigstore.json" \
@@ -195,6 +195,38 @@ rootless Docker use a different socket; see
 runs no workloads itself (`temps serve --profile control-plane`) does not need
 Docker at all.
 
+### Docker address pools {{ anchor: true, id: 'docker-address-pools' }}
+
+Every sandbox and workspace gets a Docker network of its own. Docker's built-in
+address pools give a host only about 31 networks, after which new ones fail
+with `all predefined address pools have been fully subnetted`. On Linux,
+`temps setup` and `temps join` therefore add this to `/etc/docker/daemon.json`
+(room for 1024 networks), keeping every other setting and a copy of the file
+as `daemon.json.temps-backup-<time>`:
+
+```json
+"default-address-pools": [{ "base": "10.204.0.0/14", "size": 24 }]
+```
+
+`10.204.0.0/14` overlaps none of the ranges Temps uses itself (the mesh's
+`10.201.0.0/16` and the cluster pool's `10.202.0.0/16`). If `daemon.json`
+already sets `default-address-pools`, it is left alone. Docker reads the file
+only when it starts, and a restart stops every container on the host (unless
+`live-restore` is on): containers with a restart policy start again, but those
+without one (Docker's default, `no`) stay stopped until you start them. So
+Docker is restarted only when it has no containers, when you pass
+`--restart-docker`, or when you answer yes on the terminal. Otherwise the pool
+applies at Docker's next restart. Networks that already exist keep their
+subnets; only new networks use the pool. Pass `--skip-docker-address-pools`
+to leave `daemon.json` alone.
+
+`temps doctor` reports a host that still uses the built-in pools, or has fewer
+than 256 networks left. `sudo temps doctor docker-pools --fix` writes the same
+setting there, asking before it writes and again before it restarts Docker
+(`--yes` and `--restart-docker` answer for scripts). It does not change a pool
+you configured yourself: if that one is short, enlarge it in `daemon.json` or
+remove networks you no longer use.
+
 ### Required Ports
 
 | Port     | Service                  | Required                |
@@ -327,39 +359,68 @@ brew upgrade temps
 <CodeGroup>
 
 ```bash {{ title: 'Linux AMD64' }}
-curl -LO https://github.com/gotempsh/temps/releases/latest/download/temps-linux-amd64.tar.gz
-tar -xzf temps-linux-amd64.tar.gz
-sudo mv temps /usr/local/bin/temps
+TAG=v0.1.0  # on a worker, the tag the control plane's `temps --version` starts with
+archive=temps-linux-amd64.tar.gz
+curl -fLO "https://github.com/gotempsh/temps/releases/download/$TAG/$archive" &&
+curl -fLO "https://github.com/gotempsh/temps/releases/download/$TAG/$archive.sigstore.json" &&
+cosign verify-blob --bundle "$archive.sigstore.json" \
+  --certificate-identity "https://github.com/gotempsh/temps/.github/workflows/release.yml@refs/tags/$TAG" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com "$archive" &&
+tar -xzf "$archive" &&
+sudo mv temps /usr/local/bin/temps &&
 temps --version
 ```
 
 ```bash {{ title: 'Linux ARM64' }}
-curl -LO https://github.com/gotempsh/temps/releases/latest/download/temps-linux-arm64.tar.gz
-tar -xzf temps-linux-arm64.tar.gz
-sudo mv temps /usr/local/bin/temps
+TAG=v0.1.0  # on a worker, the tag the control plane's `temps --version` starts with
+archive=temps-linux-arm64.tar.gz
+curl -fLO "https://github.com/gotempsh/temps/releases/download/$TAG/$archive" &&
+curl -fLO "https://github.com/gotempsh/temps/releases/download/$TAG/$archive.sigstore.json" &&
+cosign verify-blob --bundle "$archive.sigstore.json" \
+  --certificate-identity "https://github.com/gotempsh/temps/.github/workflows/release.yml@refs/tags/$TAG" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com "$archive" &&
+tar -xzf "$archive" &&
+sudo mv temps /usr/local/bin/temps &&
 temps --version
 ```
 
 ```bash {{ title: 'macOS Intel' }}
-curl -LO https://github.com/gotempsh/temps/releases/latest/download/temps-darwin-amd64.tar.gz
-tar -xzf temps-darwin-amd64.tar.gz
-sudo mv temps /usr/local/bin/temps
+TAG=v0.1.0  # on a worker, the tag the control plane's `temps --version` starts with
+archive=temps-darwin-amd64.tar.gz
+curl -fLO "https://github.com/gotempsh/temps/releases/download/$TAG/$archive" &&
+curl -fLO "https://github.com/gotempsh/temps/releases/download/$TAG/$archive.sigstore.json" &&
+cosign verify-blob --bundle "$archive.sigstore.json" \
+  --certificate-identity "https://github.com/gotempsh/temps/.github/workflows/release.yml@refs/tags/$TAG" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com "$archive" &&
+tar -xzf "$archive" &&
+sudo mv temps /usr/local/bin/temps &&
 temps --version
 ```
 
 ```bash {{ title: 'macOS Apple Silicon' }}
-curl -LO https://github.com/gotempsh/temps/releases/latest/download/temps-darwin-arm64.tar.gz
-tar -xzf temps-darwin-arm64.tar.gz
-sudo mv temps /usr/local/bin/temps
+TAG=v0.1.0  # on a worker, the tag the control plane's `temps --version` starts with
+archive=temps-darwin-arm64.tar.gz
+curl -fLO "https://github.com/gotempsh/temps/releases/download/$TAG/$archive" &&
+curl -fLO "https://github.com/gotempsh/temps/releases/download/$TAG/$archive.sigstore.json" &&
+cosign verify-blob --bundle "$archive.sigstore.json" \
+  --certificate-identity "https://github.com/gotempsh/temps/.github/workflows/release.yml@refs/tags/$TAG" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com "$archive" &&
+tar -xzf "$archive" &&
+sudo mv temps /usr/local/bin/temps &&
 temps --version
 ```
 
 </CodeGroup>
 
-`releases/latest` is the newest stable release. To install a specific release,
-replace `latest/download` with `download/<tag>` (for example
-`download/v0.1.0`), and [verify the archive](#verify-release-downloads) before
-extracting it.
+Set `TAG` to the release you want. Each sequence checks the archive's
+signature with [cosign](https://docs.sigstore.dev/cosign/system_config/installation/)
+before extracting it and stops if the check fails; see
+[Verify release downloads](#verify-release-downloads) for what is checked and
+for the SBOM and provenance attestations. A worker node must run the same
+release as its control plane: `temps --version` there prints its tag first,
+for example `temps v0.1.0-beta.67 (abc1234) built …` is `v0.1.0-beta.67`. Avoid
+`releases/latest/download/...`: it only ever serves the newest **stable**
+release, which can be far older than a beta or release-candidate control plane.
 
 ### Build from Source
 
@@ -561,6 +622,7 @@ Environment="TEMPS_TLS_ADDRESS=0.0.0.0:8443"
 ExecStart=/usr/local/bin/temps serve
 Restart=always
 RestartSec=10
+LimitNOFILE=65536
 
 [Install]
 WantedBy=multi-user.target
@@ -579,6 +641,13 @@ The `temps` user must be able to open the Docker socket, either through
 membership of the `docker` group or by adding `SupplementaryGroups=docker` to
 the `[Service]` section above (see
 [Docker, and access to its socket](#docker-and-access-to-its-socket)).
+
+`LimitNOFILE` sets how many files and sockets Temps may open. Every proxied
+connection uses two, and the server keeps database, Docker and monitor sockets
+open, so a few hundred deployments use around a thousand while idle. Without
+the line, systemd leaves a soft limit of 1024 and the proxy starts failing with
+`Too many open files` under load. Temps raises its soft limit to the hard limit
+at startup and logs a warning when it is still below 8192.
 
 By default the console answers on every hostname and on the server's bare IP
 address. To serve it only on its own hostname, set the

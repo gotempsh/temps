@@ -30,7 +30,7 @@ cp .env.example .env
 
 ```env
 TEMPS_API_URL=https://app.temps.kfs.es
-TEMPS_TOKEN=your-api-key-here
+TEMPS_API_TOKEN=your-api-key-here
 # Required when using API keys, optional for deployment tokens
 TEMPS_PROJECT_ID=1
 ```
@@ -87,7 +87,7 @@ Finding keys matching "example:*"...
 ```typescript
 import { kv } from '@temps-sdk/kv';
 
-// Uses TEMPS_API_URL and TEMPS_TOKEN from environment
+// Uses TEMPS_API_URL and TEMPS_API_TOKEN from environment
 await kv.set('mykey', 'myvalue');
 const value = await kv.get('mykey');
 await kv.del('mykey');

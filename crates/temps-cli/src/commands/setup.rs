@@ -266,6 +266,20 @@ pub struct SetupCommand {
     /// required. Use this for unattended/scripted installs.
     #[arg(long, visible_alias = "yes", default_value = "false")]
     pub auto: bool,
+
+    /// Restart Docker at the end of setup if that is what applies its new
+    /// address pool. Every container on this host stops; those without a
+    /// restart policy stay stopped until started again.
+    /// Without it, Docker is restarted only when it has no containers, or
+    /// after a yes on the terminal
+    #[arg(long, conflicts_with = "skip_docker_address_pools")]
+    pub restart_docker: bool,
+
+    /// Leave Docker's daemon.json alone. By default setup adds an address
+    /// pool (10.204.0.0/14 in /24 networks) when Docker runs on its built-in
+    /// pools, which run out after about 31 networks
+    #[arg(long)]
+    pub skip_docker_address_pools: bool,
 }
 
 fn generate_secure_password() -> String {
@@ -611,13 +625,23 @@ async fn verify_cloudflare_token(token: &str) -> anyhow::Result<bool> {
     let provider = CloudflareDnsProvider::new(token.to_string())?;
     match provider.test_api_access().await {
         Ok(true) => Ok(true),
-        Ok(false) => Err(anyhow::anyhow!(
-            "Cloudflare API token is invalid or does not have required permissions.\n\
-             Ensure the token has 'Zone:DNS:Edit' permission for your domain.\n\
-             Create one at: https://dash.cloudflare.com/profile/api-tokens"
-        )),
+        Ok(false) => Err(anyhow::anyhow!(cloudflare_token_rejected_message())),
         Err(e) => Err(anyhow::anyhow!("Failed to verify Cloudflare token: {}", e)),
     }
+}
+
+/// What setup says when Cloudflare rejects the DNS token: the permission it
+/// needs, the template link, and that the link's zone scope must be
+/// narrowed (it opens with every zone selected).
+fn cloudflare_token_rejected_message() -> String {
+    format!(
+        "Cloudflare API token is invalid or does not have required permissions.\n\
+         Ensure the token has 'Zone:DNS:Edit' permission for your domain.\n\
+         Create one with the permissions already filled in: {}\n\
+         Before creating it, set Zone Resources to your domain's zone only: \
+         the link starts with all zones selected.",
+        temps_ingress::reachability::plan::cloudflare_dns_token_url()
+    )
 }
 
 /// GitHub user info returned from the API
@@ -732,7 +756,7 @@ fn github_identity_from_response(
 }
 
 async fn verify_github_token(token: &str) -> anyhow::Result<GitHubUserInfo> {
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let probe_response = client
         .get("https://api.github.com/rate_limit")
         .header("Authorization", format!("Bearer {}", token))
@@ -786,7 +810,7 @@ async fn verify_github_token(token: &str) -> anyhow::Result<GitHubUserInfo> {
 
 /// Auto-detect the server's public IP address using external services
 async fn detect_public_ip() -> anyhow::Result<String> {
-    let client = reqwest::Client::builder()
+    let client = temps_core::http_client::client_builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()?;
 
@@ -948,7 +972,7 @@ async fn download_geolite2_database(data_dir: &Path) -> anyhow::Result<()> {
     println!();
 
     // Create HTTP client
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let response = client
         .get(GEOLITE2_DOWNLOAD_URL)
         .send()
@@ -1623,7 +1647,21 @@ impl SetupCommand {
         Ok(())
     }
 
-    pub fn execute(mut self) -> anyhow::Result<()> {
+    pub fn execute(self) -> anyhow::Result<()> {
+        let pools = DockerPoolsStep {
+            skip: self.skip_docker_address_pools,
+            restart_requested: self.restart_docker,
+            interactive: !self.non_interactive
+                && !self.auto
+                && !matches!(self.output_format, OutputFormat::Json),
+            json_output: matches!(self.output_format, OutputFormat::Json),
+        };
+        self.provision()?;
+        pools.run();
+        Ok(())
+    }
+
+    fn provision(mut self) -> anyhow::Result<()> {
         // Setup provisions the database it is given, never a discovered one.
         let database_url = crate::database_url_source::resolve_database_url(
             self.database_url.as_deref(),
@@ -3098,6 +3136,55 @@ struct SetupResult {
     message: String,
 }
 
+/// Docker's address pool, configured once setup succeeded (the server is
+/// not running yet, so a restart interrupts none of its work). Every sandbox
+/// and workspace gets a Docker network of its own, and Docker's built-in
+/// pools run out after about 31.
+struct DockerPoolsStep {
+    skip: bool,
+    restart_requested: bool,
+    interactive: bool,
+    /// Keep stdout for the JSON result.
+    json_output: bool,
+}
+
+impl DockerPoolsStep {
+    /// Never fails setup: Temps works on the built-in pools, with fewer
+    /// networks, and `temps doctor` reports it.
+    fn run(&self) {
+        use super::docker_pools::{self, EnsureOptions, Ensured};
+
+        if self.skip || !cfg!(target_os = "linux") {
+            return;
+        }
+        let interactive = self.interactive && docker_pools::stdin_is_terminal();
+        let options = EnsureOptions {
+            restart_requested: self.restart_requested,
+            restart_unasked_when_empty: true,
+            interactive,
+        };
+        let ask = || docker_pools::ask(docker_pools::RESTART_QUESTION);
+        let outcome = match tokio::runtime::Runtime::new() {
+            Ok(runtime) => runtime.block_on(docker_pools::ensure(options, &ask)),
+            Err(error) => Ok(Ensured::Skipped(format!(
+                "could not start the async runtime: {error}"
+            ))),
+        };
+        let line = match outcome {
+            Ok(ensured) => ensured.describe(),
+            Err(error) => format!(
+                "Warning: {error}. Docker keeps its current address pools; `temps doctor \
+                 docker-pools` checks them again."
+            ),
+        };
+        if self.json_output {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+        }
+    }
+}
+
 fn finish_setup(
     user: &users::Model,
     password: &str,
@@ -3226,6 +3313,20 @@ fn finish_setup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rejected_cloudflare_token_says_to_limit_it_to_the_domain_zone() {
+        let message = cloudflare_token_rejected_message();
+        assert!(message.contains("Zone:DNS:Edit"), "{message}");
+        assert!(
+            message.contains(&temps_ingress::reachability::plan::cloudflare_dns_token_url()),
+            "{message}"
+        );
+        assert!(
+            message.contains("set Zone Resources to your domain's zone only"),
+            "{message}"
+        );
+    }
     use clap::Parser;
 
     #[tokio::test]

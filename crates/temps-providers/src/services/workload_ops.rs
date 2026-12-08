@@ -371,10 +371,13 @@ impl ExternalServiceManager {
                     .and_then(|b| b.values().flatten().flatten().next())
                     .and_then(|b| b.host_ip.clone())
                     .unwrap_or_else(|| "127.0.0.1".to_string());
+                // Keep the resolver the container was created with (the
+                // cluster resolver for a local PostgreSQL), or none.
+                let dns = inspect.host_config.as_ref().and_then(|h| h.dns.clone());
                 let node = NodeAttachment {
                     host_ip,
                     network: Some(temps_core::NETWORK_NAME.to_string()),
-                    dns: None,
+                    dns,
                 };
                 runtime::recreate_from_plan(
                     &docker,
@@ -399,6 +402,7 @@ impl ExternalServiceManager {
                         secrets,
                         network: Some(temps_core::NETWORK_NAME.to_string()),
                         replace_existing: true,
+                        overlay: None,
                     })
                     .await?;
             }
@@ -502,6 +506,7 @@ impl ExternalServiceManager {
                 secrets: process.secret_values(),
                 network: create_params.network.clone(),
                 replace_existing: false,
+                overlay: create_params.overlay.clone(),
             })
             .await
     }

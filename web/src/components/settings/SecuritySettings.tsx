@@ -117,6 +117,8 @@ export interface SecuritySettingsFormData {
   /** Edited by SecurityPage itself; carried here so both share one form. */
   trusted_private_networks_text: string
   trusted_proxy_cidrs_text: string
+  block_unrouted_hosts: boolean
+  unrouted_allowed_hosts_text: string
 }
 
 interface SecuritySettingsProps {

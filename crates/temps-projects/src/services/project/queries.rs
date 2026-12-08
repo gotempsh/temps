@@ -24,6 +24,14 @@ async fn has_ready_deployment(
                 "paused",
             ])),
     );
+    // A project fenced for deletion still has its deployments until the
+    // delete removes them; it no longer counts as having activated anything.
+    let live = sea_orm::sea_query::Query::select()
+        .column(projects::Column::Id)
+        .from(projects::Entity)
+        .and_where(projects::Column::IsDeleted.eq(false))
+        .to_owned();
+    let completed = completed.filter(deployments::Column::ProjectId.in_subquery(live));
     let completed = if hidden.is_empty() {
         completed
     } else {
@@ -107,7 +115,7 @@ fn is_plugin_expr() -> sea_orm::sea_query::SimpleExpr {
 
 impl ProjectService {
     pub async fn get_projects(&self) -> Result<Vec<Project>, ProjectError> {
-        let results = Self::with_git_provider_type(projects::Entity::find())
+        let results = Self::with_git_provider_type(Self::live_projects())
             // Most-recently-deployed first; never-deployed projects (NULL
             // last_deployment) sort last, not first — a NULL under DESC would
             // otherwise be treated as "deployed infinitely recently".
@@ -128,13 +136,17 @@ impl ProjectService {
             .collect())
     }
 
+    /// The project with this ID. A project marked deleted (a delete that
+    /// has not finished) is answered as not found, like every other read;
+    /// only [`Self::get_project_for_deletion`] still sees it.
     pub async fn get_project(&self, project_id: i32) -> Result<Project, ProjectError> {
-        let project_found_db =
-            Self::with_git_provider_type(projects::Entity::find_by_id(project_id))
-                .into_model::<ProjectWithGitProviderType>()
-                .one(self.db.as_ref())
-                .await
-                .map_err(|e| ProjectError::Other(e.to_string()))?;
+        let project_found_db = Self::with_git_provider_type(
+            Self::live_projects().filter(projects::Column::Id.eq(project_id)),
+        )
+        .into_model::<ProjectWithGitProviderType>()
+        .one(self.db.as_ref())
+        .await
+        .map_err(|e| ProjectError::Other(e.to_string()))?;
 
         project_found_db
             .map(Self::map_db_project_row_to_project)
@@ -144,8 +156,31 @@ impl ProjectService {
             )))
     }
 
+    /// The project with this ID, including one marked deleted by a delete
+    /// that has not finished, so deleting it again can finish the delete.
+    /// Every other read uses [`Self::get_project`].
+    pub async fn get_project_for_deletion(&self, project_id: i32) -> Result<Project, ProjectError> {
+        Self::with_git_provider_type(projects::Entity::find_by_id(project_id))
+            .into_model::<ProjectWithGitProviderType>()
+            .one(self.db.as_ref())
+            .await?
+            .map(Self::map_db_project_row_to_project)
+            .ok_or(ProjectError::NotFound(format!(
+                "project {} not found",
+                project_id
+            )))
+    }
+
+    /// Projects not marked deleted. A delete fences the project
+    /// (`is_deleted`) before tearing it down and removes the row last; until
+    /// the row is gone, reads answer as if it already were, so a project
+    /// that is half-deleted is never listed, found by slug or deployed.
+    fn live_projects() -> sea_orm::Select<projects::Entity> {
+        projects::Entity::find().filter(projects::Column::IsDeleted.eq(false))
+    }
+
     pub async fn get_project_by_slug(&self, slug: &str) -> Result<Project, ProjectError> {
-        let project_found_db = Self::with_git_provider_type(projects::Entity::find())
+        let project_found_db = Self::with_git_provider_type(Self::live_projects())
             .filter(projects::Column::Slug.eq(slug))
             .into_model::<ProjectWithGitProviderType>()
             .one(self.db.as_ref())
@@ -164,7 +199,7 @@ impl ProjectService {
         repo_owner: &str,
         repo_name: &str,
     ) -> Result<Vec<Project>, ProjectError> {
-        let projects_found_db = Self::with_git_provider_type(projects::Entity::find())
+        let projects_found_db = Self::with_git_provider_type(Self::live_projects())
             .filter(projects::Column::RepoOwner.eq(repo_owner))
             .filter(projects::Column::RepoName.eq(repo_name))
             .into_model::<ProjectWithGitProviderType>()
@@ -184,7 +219,7 @@ impl ProjectService {
         owner: &str,
         repo: &str,
     ) -> Result<Project, ProjectError> {
-        let project_found = Self::with_git_provider_type(projects::Entity::find())
+        let project_found = Self::with_git_provider_type(Self::live_projects())
             .filter(projects::Column::RepoOwner.eq(owner))
             .filter(projects::Column::RepoName.eq(repo))
             .into_model::<ProjectWithGitProviderType>()
@@ -239,7 +274,7 @@ impl ProjectService {
         self.get_projects_paginated_filtered(
             page,
             per_page,
-            hidden,
+            super::ProjectVisibility::excluding(hidden),
             search,
             None,
             super::ProjectOrder::default(),
@@ -258,7 +293,7 @@ impl ProjectService {
         &self,
         page: i64,
         per_page: i64,
-        hidden: &[i32],
+        visibility: super::ProjectVisibility<'_>,
         search: Option<&str>,
         group_filter: Option<GroupFilter>,
         order: super::ProjectOrder,
@@ -307,9 +342,13 @@ impl ProjectService {
         };
 
         let filtered = || {
-            let mut query = projects::Entity::find();
-            if !hidden.is_empty() {
-                query = query.filter(projects::Column::Id.is_not_in(hidden.iter().copied()));
+            let mut query = Self::live_projects();
+            if !visibility.hidden.is_empty() {
+                query =
+                    query.filter(projects::Column::Id.is_not_in(visibility.hidden.iter().copied()));
+            }
+            if let Some(only) = visibility.only {
+                query = query.filter(projects::Column::Id.is_in(only.iter().copied()));
             }
             if let Some(search) = search {
                 let pattern = format!("%{}%", escape_like(search));
@@ -394,8 +433,9 @@ impl ProjectService {
 
     pub async fn get_total_projects(&self) -> Result<i64, ProjectError> {
         use sea_orm::PaginatorTrait;
-        // Get total count of projects
-        let paginator = projects::Entity::find().paginate(self.db.as_ref(), 1);
+        // A project fenced for deletion is answered as gone everywhere else,
+        // so it is not counted either.
+        let paginator = Self::live_projects().paginate(self.db.as_ref(), 1);
         let total = paginator.num_items().await?;
 
         Ok(total as i64)
@@ -418,7 +458,7 @@ impl ProjectService {
     ) -> Result<ProjectStatistics, ProjectError> {
         use sea_orm::PaginatorTrait;
 
-        let query = projects::Entity::find();
+        let query = Self::live_projects();
         let query = if hidden.is_empty() {
             query
         } else {
@@ -542,7 +582,7 @@ impl ProjectService {
     /// `map_db_project_row_to_project` (joined read) or `map_written_project`
     /// (mutation), so a new endpoint cannot quietly answer with "no provider"
     /// for a connected project.
-    fn map_db_project_to_project(db_project: projects::Model) -> Project {
+    pub(super) fn map_db_project_to_project(db_project: projects::Model) -> Project {
         // Extract deployment config fields
         let deployment_config = db_project.deployment_config.clone();
 
@@ -669,6 +709,10 @@ mod tests {
             "{statements}"
         );
         assert!(statements.contains("project_id\" NOT IN"), "{statements}");
+        assert!(
+            statements.contains("\"is_deleted\" = $"),
+            "a deployment of a project fenced for deletion must not count: {statements}"
+        );
         assert!(statements.contains("state\" IN"), "{statements}");
         assert!(statements.contains("LIMIT"), "{statements}");
         assert!(!statements.contains("last_deployment"), "{statements}");

@@ -127,7 +127,7 @@ impl BunnyProvider {
             )
         })?;
         key.set_sensitive(true);
-        let client = reqwest::Client::builder()
+        let client = temps_core::http_client::client_builder()
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .build()

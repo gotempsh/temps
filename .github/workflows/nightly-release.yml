@@ -3,8 +3,8 @@
 
 name: Nightly Release
 
-# Cuts a nightly prerelease build from main once a day, but only when main
-# has moved since the last nightly tag. The tag it mints
+# Cuts a nightly prerelease build once a day from the newest commit on main
+# whose tests passed, but only when main has moved since the last nightly tag. The tag it mints
 # (v<version>-nightly.<date>.<short-sha>) contains a `-`, so it matches the
 # `release.yml` tag trigger (`v*.*.*-*`). Tags pushed with GITHUB_TOKEN do
 # not trigger other workflows, so this workflow explicitly dispatches the
@@ -56,7 +56,30 @@ jobs:
           if [[ -n "$last_nightly_tag" ]]; then
             last_nightly_sha="$(git rev-list -n1 "$last_nightly_tag")"
             echo "Last nightly tag: $last_nightly_tag ($last_nightly_sha)"
+          fi
 
+          # Release the newest commit since the last nightly whose tests
+          # passed, not the tip: the tip's run is often still going or queued,
+          # and release.yml would wait for it. With none, keep the tip.
+          if [[ "$last_nightly_sha" != "$head_sha" ]]; then
+            passing_sha="$(
+              git rev-list --first-parent --max-count=100 HEAD \
+                ${last_nightly_sha:+"^$last_nightly_sha"} \
+                | python3 .github/scripts/release_test_gate.py \
+                    --repository "$GITHUB_REPOSITORY" \
+                    --workflow rust-tests.yml \
+                    --newest-passing-on main
+            )"
+            if [[ -n "$passing_sha" ]]; then
+              head_sha="$passing_sha"
+              echo "Newest commit with passing tests: $head_sha"
+            else
+              echo "No commit since the last nightly has passing tests; using HEAD."
+            fi
+          fi
+          echo "sha=$head_sha" >> "$GITHUB_OUTPUT"
+
+          if [[ -n "$last_nightly_tag" ]]; then
             if [[ "$last_nightly_sha" == "$head_sha" ]]; then
               if gh release view "$last_nightly_tag" >/dev/null 2>&1; then
                 release_exists=true
@@ -122,14 +145,18 @@ jobs:
         if: steps.check.outputs.should_release == 'true'
         env:
           EXISTING_TAG: ${{ steps.check.outputs.existing_tag }}
+          RELEASE_SHA: ${{ steps.check.outputs.sha }}
         run: |
           set -euo pipefail
           if [[ -n "$EXISTING_TAG" ]]; then
             tag="$EXISTING_TAG"
           else
-            base_version="$(grep -m1 '^version' Cargo.toml | sed -E 's/version = "([^"]+)"/\1/' | sed -E 's/-.*//')"
+            # Reads to the end: stopping at the match would break the pipe
+            # `git show` is writing to and fail the step.
+            base_version="$(git show "$RELEASE_SHA:Cargo.toml" \
+              | awk -F '"' '/^version/ && !found { found = 1; sub(/-.*/, "", $2); print $2 }')"
             date_stamp="$(date -u +%Y%m%d)"
-            short_sha="$(git rev-parse --short HEAD)"
+            short_sha="$(git rev-parse --short "$RELEASE_SHA")"
             tag="v${base_version}-nightly.${date_stamp}.${short_sha}"
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
@@ -139,11 +166,12 @@ jobs:
         if: steps.check.outputs.should_create_tag == 'true'
         env:
           TAG: ${{ steps.tag.outputs.tag }}
+          RELEASE_SHA: ${{ steps.check.outputs.sha }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag -a "$TAG" -m "Nightly build $TAG"
+          git tag -a "$TAG" -m "Nightly build $TAG" "$RELEASE_SHA"
           git push origin "$TAG"
 
   dispatch-release:

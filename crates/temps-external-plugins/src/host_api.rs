@@ -47,6 +47,7 @@ use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use temps_auth::context::AuthContext;
 use temps_auth::permissions::{Permission, Role};
 use temps_auth::UserService;
+use temps_core::problemdetails::PermissionDenialMarker;
 use temps_core::CookieCrypto;
 use temps_plugin_protocol::channel::{
     ApiCall, ApiCallResult, CallBody, ChannelError, ChannelErrorCode, JsonBody, MultipartPart,
@@ -55,7 +56,8 @@ use temps_plugin_protocol::channel::{
 use tower::ServiceExt;
 use tracing::{debug, warn};
 
-use crate::channel::{DelegatedCall, HostApiBridge};
+use crate::api_read::{judge, ApiAccess, ApiReadGrant, Verdict, READ_TIMEOUT};
+use crate::channel::{DelegatedCall, DelegatedRead, HostApiBridge};
 
 /// Largest response body a plugin API call may return.
 ///
@@ -383,9 +385,55 @@ fn encode_multipart(parts: &[MultipartPart], boundary: &str) -> Vec<u8> {
 
 #[async_trait::async_trait]
 impl HostApiBridge for RouterHostApi {
-    async fn call(&self, plugin: &str, call: ApiCall) -> Result<DelegatedCall, ChannelError> {
+    async fn call(
+        &self,
+        plugin: &str,
+        call: ApiCall,
+        access: ApiAccess,
+    ) -> Result<DelegatedCall, ChannelError> {
+        match access {
+            ApiAccess::Caller => self.run(plugin, call, None).await,
+            // A read the plugin was granted is one answer, not a stream.
+            ApiAccess::Granted(grant) => {
+                let path = call.path.clone();
+                tokio::time::timeout(READ_TIMEOUT, self.run(plugin, call, Some(grant)))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(ChannelError::new(
+                            ChannelErrorCode::Internal,
+                            format!(
+                                "Reading {path} for plugin '{plugin}' took longer than {} seconds",
+                                READ_TIMEOUT.as_secs()
+                            ),
+                        ))
+                    })
+            }
+        }
+    }
+}
+
+impl RouterHostApi {
+    /// Run one call, narrowed to `grant` when there is one.
+    async fn run(
+        &self,
+        plugin: &str,
+        call: ApiCall,
+        grant: Option<ApiReadGrant>,
+    ) -> Result<DelegatedCall, ChannelError> {
         let auth = self.resolve_actor(plugin, &call).await?;
         let acting_user_id = auth.user_id();
+        // An API key confined to one project stays confined when a plugin
+        // acts for it. Over HTTP the authentication middleware checks the
+        // path; it does not for a context injected here, so it is checked
+        // before the router is asked.
+        let outside_key_scope = temps_auth::enforce_api_key_path(&auth, &call.path).err();
+        let (auth, delegation) = match grant {
+            None => (auth, None),
+            Some(grant) => {
+                let (auth, delegation) = auth.delegated_to_plugin(grant.requested, grant.granted);
+                (auth, Some(delegation))
+            }
+        };
 
         let uri = match &call.query {
             Some(q) if !q.is_empty() => format!("/api{}?{}", call.path, q),
@@ -450,36 +498,81 @@ impl HostApiBridge for RouterHostApi {
 
         debug!(plugin = %plugin, method = %call.method.as_str(), uri = %uri, "Serving plugin API call");
 
-        let response = self.router.clone().oneshot(request).await.map_err(|e| {
-            ChannelError::new(
-                ChannelErrorCode::Internal,
-                format!("Platform router failed to serve {uri} for plugin '{plugin}': {e}"),
-            )
-        })?;
+        let response = match outside_key_scope {
+            Some(refused) => axum::response::IntoResponse::into_response(refused),
+            None => self.router.clone().oneshot(request).await.map_err(|e| {
+                ChannelError::new(
+                    ChannelErrorCode::Internal,
+                    format!("Platform router failed to serve {uri} for plugin '{plugin}': {e}"),
+                )
+            })?,
+        };
 
         let status = response.status().as_u16();
-        let collected = response
-            .into_body()
+        // Judged before the body is read: an answer the plugin may not have is
+        // dropped unread.
+        let mut read = None;
+        if let Some(delegation) = delegation {
+            let verdict = judge(
+                plugin,
+                &call.path,
+                response.status(),
+                response.headers(),
+                response.extensions().get::<PermissionDenialMarker>(),
+                &delegation,
+            );
+            let mut seen = DelegatedRead {
+                permissions: delegation
+                    .used_permissions()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+                project_ids: delegation.projects(),
+                refused: None,
+            };
+            let withheld = match verdict {
+                Verdict::Answer => None,
+                Verdict::StatusOnly => Some(format!(
+                    r#"{{"title":"Withheld From This Plugin","status":{status}}}"#
+                )),
+                Verdict::Refuse(error) => {
+                    seen.refused = Some(error);
+                    Some("null".to_string())
+                }
+            };
+            if let Some(body) = withheld {
+                return Ok(DelegatedCall {
+                    result: ApiCallResult {
+                        status,
+                        body: JsonBody::from_raw(body),
+                    },
+                    acting_user_id,
+                    read: Some(seen),
+                });
+            }
+            read = Some(seen);
+        }
+
+        let collected = http_body_util::Limited::new(response.into_body(), MAX_RESPONSE_BYTES)
             .collect()
             .await
             .map_err(|e| {
-                ChannelError::new(
-                    ChannelErrorCode::Internal,
-                    format!("Failed to read the response to {uri} for plugin '{plugin}': {e}"),
-                )
+                if e.is::<http_body_util::LengthLimitError>() {
+                    ChannelError::new(
+                        ChannelErrorCode::Internal,
+                        format!(
+                            "Response to {uri} for plugin '{plugin}' is over the \
+                             {MAX_RESPONSE_BYTES}-byte channel limit; use a paged endpoint"
+                        ),
+                    )
+                } else {
+                    ChannelError::new(
+                        ChannelErrorCode::Internal,
+                        format!("Failed to read the response to {uri} for plugin '{plugin}': {e}"),
+                    )
+                }
             })?
             .to_bytes();
-
-        if collected.len() > MAX_RESPONSE_BYTES {
-            return Err(ChannelError::new(
-                ChannelErrorCode::Internal,
-                format!(
-                    "Response to {uri} for plugin '{plugin}' is {} bytes, over the \
-                     {MAX_RESPONSE_BYTES}-byte channel limit; use a paged endpoint",
-                    collected.len()
-                ),
-            ));
-        }
 
         // Non-2xx is returned to the plugin rather than raised as a channel
         // error: a 404 or a 403 from the API is a real answer the plugin
@@ -512,6 +605,7 @@ impl HostApiBridge for RouterHostApi {
                 body: JsonBody::from_raw(body),
             },
             acting_user_id,
+            read,
         })
     }
 }
@@ -840,6 +934,67 @@ mod tests {
         drop(api);
         let sql = transaction_sql(db);
         assert!(sql.contains("\"api_keys\".\"is_active\" ="), "{sql}");
+    }
+
+    /// A key confined to one project reaches only that project's paths
+    /// through a plugin, as it does over HTTP.
+    #[tokio::test]
+    async fn a_project_scoped_api_key_stays_in_its_scope_through_a_plugin() {
+        let crypto = crypto();
+        let mut key = api_key(None);
+        key.project_id = Some(7);
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![user()]])
+            .append_query_results([vec![key.clone()]])
+            .append_query_results([vec![owner_admin_grants(0)]])
+            .append_query_results([vec![user()]])
+            .append_query_results([vec![key]])
+            .append_query_results([vec![owner_admin_grants(0)]])
+            .into_connection();
+        let db = Arc::new(db);
+        let users = Arc::new(UserService::new(
+            db.clone(),
+            Arc::new(
+                temps_core::EncryptionService::new(&"7a".repeat(32))
+                    .expect("fixed test key must be valid"),
+            ),
+        ));
+        let router = Router::new()
+            .route("/api/projects", axum::routing::get(|| async { "[]" }))
+            .route(
+                "/api/projects/7/deployments",
+                axum::routing::get(|| async { "[]" }),
+            );
+        let api = RouterHostApi::new(router, db, crypto.clone(), users);
+        let call = |path: &str| ApiCall {
+            path: path.to_string(),
+            ..actor_call(crypto.as_ref(), ActorPrincipal::ApiKey { key_id: 9 })
+        };
+
+        let outside = api
+            .call(TEST_PLUGIN, call("/projects"), ApiAccess::Caller)
+            .await
+            .expect("a refusal is an answer");
+        assert_eq!(outside.result.status, 403);
+        assert!(
+            outside
+                .result
+                .body
+                .as_str()
+                .contains("confined to project 7"),
+            "{}",
+            outside.result.body.as_str()
+        );
+
+        let inside = api
+            .call(
+                TEST_PLUGIN,
+                call("/projects/7/deployments"),
+                ApiAccess::Caller,
+            )
+            .await
+            .expect("an answer");
+        assert_eq!(inside.result.status, 200);
     }
 
     #[tokio::test]

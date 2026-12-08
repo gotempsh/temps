@@ -26,13 +26,18 @@ impl ExternalServiceManager {
         service: &external_services::Model,
         parameters: &HashMap<String, serde_json::Value>,
     ) -> Result<Option<HashMap<String, String>>, ExternalServiceError> {
-        self.build_cluster_env_vars_for_resource(service, parameters, None)
-            .await
+        self.build_cluster_env_vars_for_resource(
+            service,
+            parameters,
+            None,
+            ClusterEnvPurpose::Preview,
+        )
+        .await
     }
 
     /// Build cluster env vars, optionally provisioning a per-tenant
     /// database on the live primary first. When `resource_name` is
-    /// `Some(name)`:
+    /// `Some(name)` and `purpose` is [`ClusterEnvPurpose::Deployment`]:
     ///   1. Connect to the live primary as the admin user.
     ///   2. `CREATE DATABASE "<name>" OWNER "<admin>"` if missing.
     ///   3. Emit env vars whose `POSTGRES_DB` and `POSTGRES_URL` point
@@ -41,11 +46,15 @@ impl ExternalServiceManager {
     /// When `resource_name` is `None`, fall back to the cluster's
     /// configured `database` parameter — kept for the legacy callers
     /// that want a generic cluster-level view.
+    ///
+    /// `purpose` decides whether the monitor is asked which member is
+    /// primary (see [`ClusterEnvPurpose`]).
     async fn build_cluster_env_vars_for_resource(
         &self,
         service: &external_services::Model,
         parameters: &HashMap<String, serde_json::Value>,
         resource_name: Option<&str>,
+        purpose: ClusterEnvPurpose,
     ) -> Result<Option<HashMap<String, String>>, ExternalServiceError> {
         if service.topology != "cluster" {
             return Ok(None);
@@ -65,28 +74,35 @@ impl ExternalServiceManager {
             .cloned()
             .unwrap_or_else(|| "postgres".to_string());
 
+        // Running data nodes (not the monitor), in the order drivers try them.
+        // A member whose node is lost is left out even while its row still
+        // reads `running`: a failover queues its redeploys before it marks
+        // the node's members, and a redeploy reading them in between would
+        // name an address nobody answers. Read before anything is provisioned:
+        // a deployment that node loss leaves with no data member is refused.
+        let lost = self
+            .lost_nodes(members.iter().filter_map(|member| member.node_id))
+            .await?;
+        let data_nodes = reachable_data_members(&members, &lost);
+        if purpose == ClusterEnvPurpose::Deployment {
+            if let Some(node) = all_data_members_lost(&members, &data_nodes, &lost) {
+                return Err(super::node_loss::service_node_lost(service, node));
+            }
+        }
+
         // Per-tenant database: when the caller passes a resource name
-        // we provision a dedicated DB on the primary so each app gets
-        // its own. Falls back to the cluster's admin DB when no name
-        // is given.
+        // a deployment provisions a dedicated DB on the primary so each app
+        // gets its own; a preview only names it, side-effect free. Falls
+        // back to the cluster's admin DB when no name is given.
         let database = if let Some(name) = resource_name {
-            self.ensure_cluster_app_database(service.id, &username, &password, name)
-                .await?;
+            if purpose == ClusterEnvPurpose::Deployment {
+                self.ensure_cluster_app_database(service.id, &username, &password, name)
+                    .await?;
+            }
             name.to_string()
         } else {
             admin_database
         };
-
-        // Build multi-host connection string from running data nodes (not monitor)
-        let data_nodes: Vec<&ServiceMemberInfo> = members
-            .iter()
-            .filter(|m| !is_role_monitor(&m.role) && m.status == "running")
-            .collect();
-
-        let mut env_vars = HashMap::new();
-        env_vars.insert("POSTGRES_USER".to_string(), username.clone());
-        env_vars.insert("POSTGRES_PASSWORD".to_string(), password.clone());
-        env_vars.insert("POSTGRES_DB".to_string(), database.clone());
 
         if data_nodes.is_empty() {
             // No running data nodes — still return credentials but no URL
@@ -94,76 +110,108 @@ impl ExternalServiceManager {
                 "Cluster service {} has no running data nodes, POSTGRES_URL will be empty",
                 service.id
             );
+            let mut env_vars = HashMap::new();
+            env_vars.insert("POSTGRES_USER".to_string(), username);
+            env_vars.insert("POSTGRES_PASSWORD".to_string(), password);
+            env_vars.insert("POSTGRES_DB".to_string(), database);
             return Ok(Some(env_vars));
         }
 
-        // Inline per-host ports (`host1:port1,host2:port2/db`) are the
-        // standard PostgreSQL multi-host URI form (libpq connection-string
-        // docs, "Specifying Multiple Hosts") and are what real libpq,
-        // psycopg2/3, tokio-postgres/sqlx, node-postgres, and Go's
-        // actively-maintained `jackc/pgx` all parse correctly -- verified
-        // live against this exact cluster's real hosts/ports with pgx's
-        // `stdlib` driver (`target_session_attrs=read-write` correctly
-        // landed on the primary). Go's OTHER popular driver, `lib/pq`,
-        // cannot parse this (or any multi-host DSN) at all in its latest
-        // *released* version (v1.10.9) -- multi-host/`target_session_attrs`
-        // support exists only on lib/pq's unreleased `master` branch, and
-        // the project itself has been in maintenance mode since 2022,
-        // pointing new users at `pgx` instead. That's a real gap for any
-        // app still on lib/pq, but it's a limitation of that specific,
-        // now-unmaintained driver, not a malformed connection string --
-        // reformatting the URI to work around lib/pq's parser (e.g. moving
-        // ports into a `?port=` query parameter) does not actually fix
-        // lib/pq (verified live: it fails identically either way) and
-        // would make the string non-standard for every driver that DOES
-        // support this correctly today.
-        let hosts: Vec<String> = data_nodes
-            .iter()
-            .map(|n| {
-                let host = n
-                    .hostname
-                    .clone()
-                    .unwrap_or_else(|| n.container_name.clone());
-                let port = n.port.unwrap_or(5432);
-                format!(
-                    "{}:{}",
-                    crate::externalsvc::postgres_cluster::uri_host(&host),
-                    port
-                )
-            })
-            .collect();
-
-        let encoded_password = urlencoding::encode(&password);
-
-        let postgres_url = format!(
-            "postgresql://{}:{}@{}/{}?target_session_attrs=read-write",
-            urlencoding::encode(&username),
-            encoded_password,
-            hosts.join(","),
-            database,
+        // The stable primary endpoint follows the primary on every node, so
+        // the app's variables name it whenever the cluster has one.
+        // Only while every node that runs apps serves it: a node that does
+        // not (Docker in a VM, an older agent, a node still starting) gives
+        // its containers no name for it.
+        let cluster_port = crate::externalsvc::postgres_role_reconciler::primary_endpoint_port(
+            members.iter().map(|m| (m.role.as_str(), m.port)),
         );
+        let endpoint_port = match cluster_port {
+            Some(port)
+                if self
+                    .primary_endpoint_served_everywhere(&members, port)
+                    .await =>
+            {
+                Some(port)
+            }
+            Some(_) | None => None,
+        };
 
-        let host_list = data_nodes
-            .iter()
-            .map(|n| {
-                n.hostname
-                    .clone()
-                    .unwrap_or_else(|| n.container_name.clone())
-            })
-            .collect::<Vec<_>>()
-            .join(",");
+        // Without one, the single-host URL should name the writable member.
+        // Only a deployment asks the monitor: previews and name listings must
+        // not wait on it, and the deployment is what bakes the value in.
+        let primary = if endpoint_port.is_none() && purpose == ClusterEnvPurpose::Deployment {
+            warn!(
+                service_id = service.id,
+                cluster_has_endpoint_port = cluster_port.is_some(),
+                "The cluster's stable primary endpoint is not served on every node that runs \
+                 apps (or the cluster has no monitor port); linked apps get the members' \
+                 addresses and follow a switchover only on redeploy"
+            );
+            let health = self.cluster_health(service).await;
+            let primary = healthy_writable_primary_nodename(&health).map(str::to_string);
+            if primary.is_none() {
+                warn!(
+                    service_id = service.id,
+                    monitor_error = health.monitor_error.as_deref().unwrap_or("none"),
+                    "No single healthy writable primary reported for cluster service; \
+                     POSTGRES_PRIMARY_URL falls back to the first running data member"
+                );
+            }
+            primary
+        } else {
+            None
+        };
 
-        let port = data_nodes
-            .first()
-            .and_then(|n| n.port)
-            .unwrap_or(5432)
-            .to_string();
+        Ok(Some(cluster_app_env_vars(
+            &username,
+            &password,
+            &database,
+            &data_nodes,
+            primary.as_deref(),
+            endpoint_port,
+        )))
+    }
 
-        env_vars.insert("POSTGRES_URL".to_string(), postgres_url);
-        env_vars.insert("POSTGRES_HOST".to_string(), host_list);
-        env_vars.insert("POSTGRES_PORT".to_string(), port);
-
-        Ok(Some(env_vars))
+    /// Whether every node that runs apps serves the PostgreSQL HA primary
+    /// endpoint of the cluster of `members` on `port` now: the control plane
+    /// (when it runs apps) and every active or draining worker listen on it,
+    /// and the workers can reach the members the control plane runs. A database error
+    /// answers `false`, so apps get the members' addresses, which work
+    /// everywhere.
+    pub(super) async fn primary_endpoint_served_everywhere(
+        &self,
+        members: &[ServiceMemberInfo],
+        port: u16,
+    ) -> bool {
+        use sea_orm::QuerySelect;
+        use temps_entities::nodes;
+        let workers = nodes::Entity::find()
+            .select_only()
+            .column(nodes::Column::Id)
+            .filter(nodes::Column::Role.eq("worker"))
+            .filter(nodes::Column::Status.is_in(["active", "draining"]))
+            .into_tuple::<i32>()
+            .all(self.db.as_ref())
+            .await;
+        match workers {
+            Ok(workers) => {
+                let reachable = workers.is_empty()
+                    || crate::externalsvc::postgres_role_reconciler::workers_reach_control_plane_members(
+                        members
+                            .iter()
+                            .map(|m| (m.role.as_str(), m.node_id, m.hostname.as_deref())),
+                    );
+                reachable && self.primary_endpoints.served_everywhere(&workers, port)
+            }
+            Err(error) => {
+                warn!(
+                    error = %error,
+                    "Could not list worker nodes to check the PostgreSQL HA primary endpoints; \
+                     linked apps get the cluster members' addresses"
+                );
+                false
+            }
+        }
     }
 
     pub async fn get_service_environment_variables(
@@ -301,7 +349,12 @@ impl ExternalServiceManager {
         // standalone path.
         if service.topology == "cluster" && service.service_type == "postgres" {
             if let Some(cluster_vars) = self
-                .build_cluster_env_vars_for_resource(&service, &parameters, Some(&resource_name))
+                .build_cluster_env_vars_for_resource(
+                    &service,
+                    &parameters,
+                    Some(&resource_name),
+                    ClusterEnvPurpose::Deployment,
+                )
                 .await?
             {
                 return Ok(cluster_vars);
@@ -316,7 +369,7 @@ impl ExternalServiceManager {
         let service_config = ServiceConfig {
             name: service.name.clone(),
             service_type,
-            version: service.version,
+            version: service.version.clone(),
             parameters: serde_json::to_value(&parameters).map_err(|e| {
                 ExternalServiceError::InternalError {
                     reason: format!("Failed to serialize parameters: {}", e),
@@ -329,6 +382,10 @@ impl ExternalServiceManager {
                 service_id = service_id_val,
                 node_id, "Dispatching external-service runtime provisioning to owning node"
             );
+            // A node that stopped sending heartbeats would only make the
+            // deploy wait for its agent to time out; fail now, naming the
+            // service and node and what to do.
+            self.ensure_service_node_reachable(&service).await?;
             let client = self.get_remote_client(node_id).await?;
             return client
                 .get_runtime_env_vars(crate::remote_service_client::RemoteRuntimeEnvRequest {
@@ -720,7 +777,12 @@ impl ExternalServiceManager {
 
         if service.topology == "cluster" && service.service_type == "postgres" {
             if let Some(cluster_vars) = self
-                .build_cluster_env_vars_for_resource(&service, &parameters, Some(&resource_name))
+                .build_cluster_env_vars_for_resource(
+                    &service,
+                    &parameters,
+                    Some(&resource_name),
+                    ClusterEnvPurpose::Preview,
+                )
                 .await?
             {
                 return Ok(cluster_vars);
@@ -1227,6 +1289,179 @@ impl temps_core::SandboxRuntimeCredentialsProvider for ExternalServiceManager {
     }
 }
 
+/// Who the cluster variables are built for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClusterEnvPurpose {
+    /// A deployment or sandbox that bakes the values in: creates the app's
+    /// database and asks the monitor which member is primary, so
+    /// `POSTGRES_PRIMARY_URL` names it.
+    Deployment,
+    /// A preview or listing: side-effect free and never waits on the
+    /// monitor. The app's database is named, not created, and
+    /// `POSTGRES_PRIMARY_URL` names the first running member.
+    Preview,
+}
+
+/// The variables an app linked to a PostgreSQL HA cluster gets, from its
+/// running data members (non-empty, in the order drivers should try them).
+///
+/// With `endpoint_port` (the cluster's stable primary endpoint, served on
+/// every node as [`NODE_ENDPOINT_HOST`], see
+/// [`temps_network::primary_endpoint`]):
+/// - `POSTGRES_PRIMARY_URL`: a single-host URL naming the endpoint, which
+///   follows a switchover or failover without a redeploy, for drivers that
+///   cannot parse the multi-host form (node-postgres).
+/// - `POSTGRES_URL`: the multi-host URL libpq-family drivers fail over with
+///   (see [`temps_providers_postgres::app_connection`] for its parameters),
+///   listing the endpoint first and the members after it, so a node that
+///   does not serve the endpoint still connects.
+///
+/// Without one (a monitor with no recorded port), both name the members as
+/// they were at deploy time: `POSTGRES_PRIMARY_URL` the member `primary`
+/// (the one the monitor reports writable) or, when that is unknown, the
+/// first.
+///
+/// - `PGCONNECT_TIMEOUT`: the per-host connect bound, a variable because in
+///   the URL it breaks asyncpg.
+/// - `POSTGRES_HOST` / `POSTGRES_PORT`: the same hosts, always paired (see
+///   [`host_and_port`]): the endpoint alone when there is one, otherwise the
+///   members with one port per host.
+fn cluster_app_env_vars(
+    username: &str,
+    password: &str,
+    database: &str,
+    data_nodes: &[&ServiceMemberInfo],
+    primary: Option<&str>,
+    endpoint_port: Option<u16>,
+) -> HashMap<String, String> {
+    use temps_network::primary_endpoint::NODE_ENDPOINT_HOST;
+    use temps_providers_postgres::app_connection as conn;
+
+    let hosts: Vec<(String, i32)> = data_nodes
+        .iter()
+        .map(|n| {
+            (
+                n.hostname
+                    .clone()
+                    .unwrap_or_else(|| n.container_name.clone()),
+                n.port.unwrap_or(DEFAULT_POSTGRES_PORT),
+            )
+        })
+        .collect();
+    let host_refs: Vec<(&str, i32)> = hosts.iter().map(|(h, p)| (h.as_str(), *p)).collect();
+    let endpoint = endpoint_port.map(|port| (NODE_ENDPOINT_HOST, i32::from(port)));
+    let url_hosts: Vec<(&str, i32)> = endpoint
+        .into_iter()
+        .chain(host_refs.iter().copied())
+        .collect();
+
+    let mut env_vars = HashMap::new();
+    env_vars.insert("POSTGRES_USER".to_string(), username.to_string());
+    env_vars.insert("POSTGRES_PASSWORD".to_string(), password.to_string());
+    env_vars.insert("POSTGRES_DB".to_string(), database.to_string());
+    env_vars.insert(
+        "POSTGRES_URL".to_string(),
+        conn::ha_app_url(username, password, &url_hosts, database),
+    );
+
+    let member_primary = || {
+        primary
+            .and_then(|name| data_nodes.iter().position(|n| n.container_name == name))
+            .or((!host_refs.is_empty()).then_some(0))
+            .and_then(|index| host_refs.get(index).copied())
+    };
+    if let Some((host, port)) = endpoint.or_else(member_primary) {
+        env_vars.insert(
+            conn::PRIMARY_URL_ENV.to_string(),
+            conn::single_host_app_url(username, password, host, port, database),
+        );
+    }
+    env_vars.insert(
+        conn::CONNECT_TIMEOUT_ENV.to_string(),
+        conn::CONNECT_TIMEOUT_SECS.to_string(),
+    );
+    let (host, port) = host_and_port(endpoint, &host_refs);
+    env_vars.insert("POSTGRES_HOST".to_string(), host);
+    env_vars.insert("POSTGRES_PORT".to_string(), port);
+    env_vars
+}
+
+/// The running data members (not the monitor) whose node is not in `lost`,
+/// in the order drivers try them.
+fn reachable_data_members<'a>(
+    members: &'a [ServiceMemberInfo],
+    lost: &HashMap<i32, super::node_loss::LostNode>,
+) -> Vec<&'a ServiceMemberInfo> {
+    members
+        .iter()
+        .filter(|member| !is_role_monitor(&member.role) && member.status == "running")
+        .filter(|member| {
+            member
+                .node_id
+                .is_none_or(|node_id| !lost.contains_key(&node_id))
+        })
+        .collect()
+}
+
+/// The lost node of a cluster with no reachable data member because its
+/// data members sit on lost nodes, whether still `running` (failover not
+/// done yet) or already marked `unreachable` by it: a deployment must then
+/// be refused rather than provision a database or get credentials without
+/// addresses. `None` when a data member remains, or none was running or
+/// lost (a stopped cluster).
+fn all_data_members_lost<'a>(
+    members: &[ServiceMemberInfo],
+    reachable: &[&ServiceMemberInfo],
+    lost: &'a HashMap<i32, super::node_loss::LostNode>,
+) -> Option<&'a super::node_loss::LostNode> {
+    if !reachable.is_empty() {
+        return None;
+    }
+    members
+        .iter()
+        .filter(|member| {
+            !is_role_monitor(&member.role)
+                && (member.status == "running"
+                    || member.status == super::node_loss::MEMBER_STATUS_UNREACHABLE)
+        })
+        .find_map(|member| member.node_id.and_then(|node_id| lost.get(&node_id)))
+}
+
+/// `POSTGRES_HOST` and `POSTGRES_PORT` for a cluster, always describing the
+/// same hosts (F-ha-10).
+///
+/// With the stable primary endpoint they name it alone, like
+/// `POSTGRES_PRIMARY_URL`: one host and one port any driver accepts, and a
+/// switchover needs no redeploy. Without it they list the members in libpq's
+/// `PGHOST`/`PGPORT` form: one port per host, collapsed to one value when
+/// every member listens on the same port. A single port beside several hosts
+/// would send every host but the first to the wrong port.
+fn host_and_port(endpoint: Option<(&str, i32)>, members: &[(&str, i32)]) -> (String, String) {
+    if let Some((host, port)) = endpoint {
+        return (host.to_string(), port.to_string());
+    }
+    let Some((_, first_port)) = members.first() else {
+        return (String::new(), DEFAULT_POSTGRES_PORT.to_string());
+    };
+    let hosts = members
+        .iter()
+        .map(|(host, _)| *host)
+        .collect::<Vec<_>>()
+        .join(",");
+    let port = if members.iter().all(|(_, port)| port == first_port) {
+        first_port.to_string()
+    } else {
+        members
+            .iter()
+            .map(|(_, port)| port.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    (hosts, port)
+}
+
+const DEFAULT_POSTGRES_PORT: i32 = 5432;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1239,6 +1474,535 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
     use temps_entities::project_services;
+
+    fn data_member(ordinal: i32, hostname: Option<&str>, port: Option<i32>) -> ServiceMemberInfo {
+        ServiceMemberInfo {
+            id: ordinal,
+            role: "replica".to_string(),
+            node_id: Some(ordinal),
+            container_name: format!("postgres-orders-node-{ordinal}"),
+            hostname: hostname.map(str::to_string),
+            port,
+            status: "running".to_string(),
+            ordinal,
+            compute_ip: None,
+            provisioning_step: None,
+            provisioning_error: None,
+            monitor_dropped_at: None,
+            created_at: chrono::Utc::now(),
+            live_state: None,
+        }
+    }
+
+    /// CodeRabbit on #2287: a failover queues its redeploys before it marks
+    /// the lost node's members, so the connection settings leave out a
+    /// member on a lost node even while its row still reads `running`, and
+    /// keep the others.
+    #[test]
+    fn members_on_a_lost_node_are_left_out_of_the_connection_settings() {
+        let mut members = two_members();
+        members.push(data_member(
+            3,
+            Some("orders-3.orders.temps.local"),
+            Some(6043),
+        ));
+        let mut monitor = data_member(4, None, None);
+        monitor.role = "monitor".to_string();
+        members.push(monitor);
+        let lost = HashMap::from([(
+            2,
+            super::super::node_loss::LostNode {
+                node_id: 2,
+                node_name: "worker-2".to_string(),
+            },
+        )]);
+        let kept: Vec<i32> = reachable_data_members(&members, &lost)
+            .iter()
+            .map(|member| member.ordinal)
+            .collect();
+        assert_eq!(kept, vec![1, 3]);
+        let all: Vec<i32> = reachable_data_members(&members, &HashMap::new())
+            .iter()
+            .map(|member| member.ordinal)
+            .collect();
+        assert_eq!(all, vec![1, 2, 3], "the monitor is never a data member");
+    }
+
+    /// CodeRabbit on #2287: when node loss leaves a cluster no data member,
+    /// a deployment is refused naming the lost node instead of getting
+    /// credentials without addresses; with one left, or none running anyway,
+    /// nothing is refused.
+    #[test]
+    fn a_cluster_whose_data_members_are_all_lost_names_the_lost_node() {
+        let members = two_members();
+        let both_lost = HashMap::from([
+            (
+                1,
+                super::super::node_loss::LostNode {
+                    node_id: 1,
+                    node_name: "worker-1".to_string(),
+                },
+            ),
+            (
+                2,
+                super::super::node_loss::LostNode {
+                    node_id: 2,
+                    node_name: "worker-2".to_string(),
+                },
+            ),
+        ]);
+        let reachable = reachable_data_members(&members, &both_lost);
+        assert_eq!(
+            all_data_members_lost(&members, &reachable, &both_lost).map(|node| node.node_id),
+            Some(1)
+        );
+
+        let one_lost = HashMap::from([(
+            2,
+            super::super::node_loss::LostNode {
+                node_id: 2,
+                node_name: "worker-2".to_string(),
+            },
+        )]);
+        let reachable = reachable_data_members(&members, &one_lost);
+        assert!(all_data_members_lost(&members, &reachable, &one_lost).is_none());
+
+        // CodeRabbit on #2287: once failover marked them `unreachable` they
+        // are still lost, and the deployment is still refused.
+        let mut marked = two_members();
+        for member in &mut marked {
+            member.status = "unreachable".to_string();
+        }
+        let reachable = reachable_data_members(&marked, &both_lost);
+        assert_eq!(
+            all_data_members_lost(&marked, &reachable, &both_lost).map(|node| node.node_id),
+            Some(1)
+        );
+
+        let mut stopped = two_members();
+        for member in &mut stopped {
+            member.status = "stopped".to_string();
+        }
+        let reachable = reachable_data_members(&stopped, &both_lost);
+        assert!(
+            all_data_members_lost(&stopped, &reachable, &both_lost).is_none(),
+            "no member was running: not a node loss"
+        );
+    }
+
+    fn two_members() -> Vec<ServiceMemberInfo> {
+        vec![
+            data_member(1, Some("orders-1.orders.temps.local"), Some(6041)),
+            data_member(2, Some("orders-2.orders.temps.local"), Some(6042)),
+        ]
+    }
+
+    /// The variables a linked app reads keep their names and shapes, and the
+    /// multi-host URL gains the dead-peer bound (F-ha-5).
+    #[test]
+    fn a_cluster_link_keeps_every_existing_variable_and_bounds_the_hang() {
+        let members = two_members();
+        let refs: Vec<&ServiceMemberInfo> = members.iter().collect();
+        let env = cluster_app_env_vars("app", "secret", "orders_prod", &refs, None, None);
+
+        assert_eq!(
+            env["POSTGRES_URL"],
+            "postgresql://app:secret@orders-1.orders.temps.local:6041,\
+             orders-2.orders.temps.local:6042/orders_prod\
+             ?target_session_attrs=read-write&tcp_user_timeout=30000"
+        );
+        assert_eq!(
+            env["POSTGRES_HOST"],
+            "orders-1.orders.temps.local,orders-2.orders.temps.local"
+        );
+        assert_eq!(
+            env["POSTGRES_PORT"], "6041,6042",
+            "one port per host: the second member does not listen on 6041 (F-ha-10)"
+        );
+        assert_eq!(env["POSTGRES_USER"], "app");
+        assert_eq!(env["POSTGRES_PASSWORD"], "secret");
+        assert_eq!(env["POSTGRES_DB"], "orders_prod");
+        assert_eq!(env["PGCONNECT_TIMEOUT"], "3");
+    }
+
+    /// node-postgres cannot parse the multi-host URL (F-app-5); it gets a
+    /// single-host one naming the member the monitor reports writable.
+    #[test]
+    fn the_single_host_url_names_the_live_primary() {
+        let members = two_members();
+        let refs: Vec<&ServiceMemberInfo> = members.iter().collect();
+        let env = cluster_app_env_vars(
+            "app",
+            "secret",
+            "orders_prod",
+            &refs,
+            Some("postgres-orders-node-2"),
+            None,
+        );
+        assert_eq!(
+            env["POSTGRES_PRIMARY_URL"],
+            "postgresql://app:secret@orders-2.orders.temps.local:6042/orders_prod"
+        );
+    }
+
+    /// With the primary unknown (monitor unreachable, or a member the list
+    /// does not hold), the first member stands in: the same host libpq tries
+    /// first.
+    #[test]
+    fn the_single_host_url_falls_back_to_the_first_member() {
+        let members = two_members();
+        let refs: Vec<&ServiceMemberInfo> = members.iter().collect();
+        for primary in [None, Some("postgres-orders-node-9")] {
+            let env = cluster_app_env_vars("app", "secret", "orders_prod", &refs, primary, None);
+            assert_eq!(
+                env["POSTGRES_PRIMARY_URL"],
+                "postgresql://app:secret@orders-1.orders.temps.local:6041/orders_prod",
+                "primary {primary:?}"
+            );
+        }
+    }
+
+    /// F-ha-7: with the cluster's stable primary endpoint, the single-host
+    /// URL names it instead of whichever member was primary at deploy time,
+    /// so a running app follows a switchover; the multi-host URL tries it
+    /// first and keeps the members as the fallback, with every #2281
+    /// parameter. The other variables keep their names and values.
+    #[test]
+    fn both_urls_name_the_stable_endpoint_and_the_members_stay_the_fallback() {
+        let members = two_members();
+        let refs: Vec<&ServiceMemberInfo> = members.iter().collect();
+        for primary in [None, Some("postgres-orders-node-2")] {
+            let env =
+                cluster_app_env_vars("app", "secret", "orders_prod", &refs, primary, Some(6040));
+            assert_eq!(
+                env["POSTGRES_PRIMARY_URL"],
+                "postgresql://app:secret@temps-node.internal:6040/orders_prod",
+                "the endpoint, not the member primary at deploy time ({primary:?})"
+            );
+            assert_eq!(
+                env["POSTGRES_URL"],
+                "postgresql://app:secret@temps-node.internal:6040,\
+                 orders-1.orders.temps.local:6041,orders-2.orders.temps.local:6042/orders_prod\
+                 ?target_session_attrs=read-write&tcp_user_timeout=30000"
+            );
+            assert_eq!(env["PGCONNECT_TIMEOUT"], "3");
+            assert_eq!(
+                (env["POSTGRES_HOST"].as_str(), env["POSTGRES_PORT"].as_str()),
+                ("temps-node.internal", "6040"),
+                "the endpoint alone, like POSTGRES_PRIMARY_URL (F-ha-10)"
+            );
+        }
+    }
+
+    /// F-ha-10: `POSTGRES_HOST` and `POSTGRES_PORT` read together as libpq
+    /// reads `PGHOST`/`PGPORT` reach every member on its own port; members on
+    /// one port keep a single value, which drivers that want a number accept.
+    #[test]
+    fn host_and_port_describe_the_same_members() {
+        let members = two_members();
+        let refs: Vec<&ServiceMemberInfo> = members.iter().collect();
+        let env = cluster_app_env_vars("app", "secret", "orders_prod", &refs, None, None);
+        let hosts: Vec<&str> = env["POSTGRES_HOST"].split(',').collect();
+        let ports: Vec<&str> = env["POSTGRES_PORT"].split(',').collect();
+        assert_eq!(hosts.len(), ports.len());
+        assert_eq!(
+            hosts.into_iter().zip(ports).collect::<Vec<_>>(),
+            vec![
+                ("orders-1.orders.temps.local", "6041"),
+                ("orders-2.orders.temps.local", "6042"),
+            ]
+        );
+
+        let same_port = [
+            data_member(1, Some("orders-1.orders.temps.local"), Some(5432)),
+            data_member(2, Some("orders-2.orders.temps.local"), Some(5432)),
+        ];
+        let refs: Vec<&ServiceMemberInfo> = same_port.iter().collect();
+        let env = cluster_app_env_vars("app", "secret", "orders_prod", &refs, None, None);
+        assert_eq!(env["POSTGRES_PORT"], "5432");
+
+        let env = cluster_app_env_vars("app", "secret", "orders_prod", &[], None, None);
+        assert_eq!(
+            (env["POSTGRES_HOST"].as_str(), env["POSTGRES_PORT"].as_str()),
+            ("", "5432"),
+            "no member: no host, the default port"
+        );
+    }
+
+    /// Both URLs still parse as libpq-family drivers read them
+    /// (tokio-postgres here), with the endpoint first.
+    #[test]
+    fn the_endpoint_urls_parse_in_both_driver_families() {
+        let members = two_members();
+        let refs: Vec<&ServiceMemberInfo> = members.iter().collect();
+        let env = cluster_app_env_vars("app", "p@ss", "orders_prod", &refs, None, Some(6040));
+
+        let multi: tokio_postgres::Config = env["POSTGRES_URL"].parse().unwrap();
+        assert_eq!(multi.get_ports(), &[6040, 6041, 6042]);
+        assert_eq!(
+            multi.get_target_session_attrs(),
+            tokio_postgres::config::TargetSessionAttrs::ReadWrite
+        );
+        // The single-host URL is `single_host_app_url`'s, whose WHATWG
+        // parsing `app_connection` tests; here only its host and port change.
+        let single: tokio_postgres::Config = env["POSTGRES_PRIMARY_URL"].parse().unwrap();
+        assert_eq!(
+            single.get_hosts(),
+            &[tokio_postgres::config::Host::Tcp(
+                "temps-node.internal".to_string()
+            )]
+        );
+        assert_eq!(single.get_ports(), &[6040]);
+        assert_eq!(single.get_password(), Some(&b"p@ss"[..]));
+    }
+
+    #[test]
+    fn a_member_without_hostname_or_port_is_addressed_by_container_name_and_5432() {
+        let members = [data_member(1, None, None)];
+        let refs: Vec<&ServiceMemberInfo> = members.iter().collect();
+        let env = cluster_app_env_vars("app", "secret", "orders_prod", &refs, None, None);
+        assert_eq!(
+            env["POSTGRES_URL"],
+            "postgresql://app:secret@postgres-orders-node-1:5432/orders_prod\
+             ?target_session_attrs=read-write&tcp_user_timeout=30000"
+        );
+        assert_eq!(
+            env["POSTGRES_PRIMARY_URL"],
+            "postgresql://app:secret@postgres-orders-node-1:5432/orders_prod"
+        );
+        assert_eq!(env["POSTGRES_HOST"], "postgres-orders-node-1");
+        assert_eq!(env["POSTGRES_PORT"], "5432");
+    }
+
+    /// How many database queries building a cluster's variables runs for
+    /// `purpose`. The cluster has no monitor, so the health probe stops
+    /// right after loading the members: a second query means the monitor
+    /// lookup ran, with no network involved.
+    async fn cluster_env_queries(
+        purpose: ClusterEnvPurpose,
+        resource_name: Option<&str>,
+    ) -> Option<usize> {
+        let members = vec![
+            cluster_member(1, "replica", "running"),
+            cluster_member(2, "replica", "running"),
+        ];
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results(vec![members.clone(), members])
+                .into_connection(),
+        );
+        let manager = mock_manager(db.clone())?;
+        let mut service = encrypted_service_model(7, serde_json::json!({}));
+        service.topology = "cluster".to_string();
+
+        let vars = manager
+            .build_cluster_env_vars_for_resource(&service, &HashMap::new(), resource_name, purpose)
+            .await
+            .unwrap()
+            .expect("a cluster yields variables");
+        let database = resource_name.unwrap_or("postgres");
+        assert_eq!(vars["POSTGRES_DB"], database);
+        assert_eq!(
+            vars["POSTGRES_PRIMARY_URL"],
+            format!("postgresql://postgres:@postgres-ha-1:5432/{database}")
+        );
+
+        drop(manager);
+        let db = Arc::try_unwrap(db).expect("the manager held the only other handle");
+        Some(db.into_transaction_log().len())
+    }
+
+    /// Previews and listings must not wait on the monitor; only a
+    /// deployment asks it which member is primary.
+    #[tokio::test]
+    async fn only_a_deployment_asks_the_monitor_for_the_primary() {
+        let Some(preview) = cluster_env_queries(ClusterEnvPurpose::Preview, None).await else {
+            println!("Docker not available, skipping test");
+            return;
+        };
+        let deployment = cluster_env_queries(ClusterEnvPurpose::Deployment, None)
+            .await
+            .expect("Docker client was available a moment ago");
+        assert_eq!(preview, 1, "a preview only loads the members");
+        assert_eq!(deployment, 2, "a deployment also probes the cluster health");
+    }
+
+    /// The members of a cluster with a monitor port, its data members on
+    /// worker 3, and the worker node ids the database lists as running apps.
+    fn endpoint_cluster_db(workers: &[i32]) -> Arc<sea_orm::DatabaseConnection> {
+        let on_worker = |ordinal| {
+            let mut member = cluster_member(ordinal, "replica", "running");
+            member.node_id = Some(3);
+            member
+        };
+        endpoint_cluster_db_with(vec![on_worker(1), on_worker(2)], workers)
+    }
+
+    fn endpoint_cluster_db_with(
+        data_members: Vec<temps_entities::service_members::Model>,
+        workers: &[i32],
+    ) -> Arc<sea_orm::DatabaseConnection> {
+        let mut monitor = cluster_member(0, "monitor", "running");
+        monitor.port = Some(6040);
+        let mut members = vec![monitor];
+        members.extend(data_members);
+        let worker_rows: Vec<std::collections::BTreeMap<&str, sea_orm::Value>> = workers
+            .iter()
+            .map(|id| std::collections::BTreeMap::from([("id", sea_orm::Value::Int(Some(*id)))]))
+            .collect();
+        // The members' nodes, read to leave out members on a lost one: all
+        // active and reporting.
+        let mut member_nodes: Vec<temps_entities::nodes::Model> = members
+            .iter()
+            .filter_map(|member| member.node_id)
+            .collect::<std::collections::BTreeSet<i32>>()
+            .into_iter()
+            .map(|id| {
+                let mut node = nodes_test_model(id);
+                node.last_heartbeat = Some(Utc::now());
+                node
+            })
+            .collect();
+        member_nodes.sort_by_key(|node| node.id);
+        let mut db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results(vec![members]);
+        if !member_nodes.is_empty() {
+            db = db.append_query_results(vec![member_nodes]);
+        }
+        Arc::new(db.append_query_results(vec![worker_rows]).into_connection())
+    }
+
+    async fn endpoint_cluster_vars(
+        manager: &ExternalServiceManager,
+        purpose: ClusterEnvPurpose,
+    ) -> HashMap<String, String> {
+        let mut service = encrypted_service_model(7, serde_json::json!({}));
+        service.topology = "cluster".to_string();
+        manager
+            .build_cluster_env_vars_for_resource(&service, &HashMap::new(), None, purpose)
+            .await
+            .unwrap()
+            .expect("a cluster yields variables")
+    }
+
+    /// A cluster with a stable primary endpoint that every node serves does
+    /// not ask the monitor at deploy time: the endpoint, not the deploy-time
+    /// primary, is what the app's variables name.
+    #[tokio::test]
+    async fn a_deployment_with_a_primary_endpoint_does_not_ask_the_monitor() {
+        let db = endpoint_cluster_db(&[3]);
+        let Some(manager) = mock_manager(db.clone()) else {
+            println!("Docker not available, skipping test");
+            return;
+        };
+        manager.primary_endpoints.worker_serves(3, [6040]);
+
+        let vars = endpoint_cluster_vars(&manager, ClusterEnvPurpose::Deployment).await;
+        assert_eq!(
+            vars["POSTGRES_PRIMARY_URL"],
+            "postgresql://postgres:@temps-node.internal:6040/postgres"
+        );
+        assert!(
+            vars["POSTGRES_URL"]
+                .starts_with("postgresql://postgres:@temps-node.internal:6040,postgres-ha-1:5432,"),
+            "{}",
+            vars["POSTGRES_URL"]
+        );
+
+        drop(manager);
+        let db = Arc::try_unwrap(db).expect("the manager held the only other handle");
+        assert_eq!(
+            db.into_transaction_log().len(),
+            3,
+            "only the members, their nodes and the worker nodes are loaded"
+        );
+    }
+
+    /// One worker that does not serve the endpoint (Docker in a VM, an agent
+    /// older than the endpoint) would give its app containers a name they
+    /// cannot resolve, so every app keeps the members' addresses.
+    #[tokio::test]
+    async fn a_worker_that_does_not_serve_the_endpoint_keeps_apps_on_member_addresses() {
+        let db = endpoint_cluster_db(&[3, 4]);
+        let Some(manager) = mock_manager(db.clone()) else {
+            println!("Docker not available, skipping test");
+            return;
+        };
+        manager.primary_endpoints.worker_serves(3, [6040]);
+
+        let vars = endpoint_cluster_vars(&manager, ClusterEnvPurpose::Preview).await;
+        assert_eq!(
+            vars["POSTGRES_PRIMARY_URL"],
+            "postgresql://postgres:@postgres-ha-1:5432/postgres"
+        );
+        assert!(
+            !vars["POSTGRES_URL"].contains("temps-node.internal"),
+            "{}",
+            vars["POSTGRES_URL"]
+        );
+    }
+
+    /// Control-plane members addressed by overlay name are published on
+    /// loopback only, so a worker's endpoint cannot dial them: with workers
+    /// running apps, every app keeps the members' addresses.
+    #[tokio::test]
+    async fn control_plane_members_workers_cannot_reach_keep_apps_on_member_addresses() {
+        let overlay = |ordinal| {
+            let mut member = cluster_member(ordinal, "replica", "running");
+            member.hostname = Some(format!("ha-{ordinal}.ha.temps.local"));
+            member
+        };
+        let db = endpoint_cluster_db_with(vec![overlay(1), overlay(2)], &[3]);
+        let Some(manager) = mock_manager(db.clone()) else {
+            println!("Docker not available, skipping test");
+            return;
+        };
+        manager.primary_endpoints.worker_serves(3, [6040]);
+
+        let vars = endpoint_cluster_vars(&manager, ClusterEnvPurpose::Preview).await;
+        assert!(
+            !vars["POSTGRES_PRIMARY_URL"].contains("temps-node.internal"),
+            "{}",
+            vars["POSTGRES_PRIMARY_URL"]
+        );
+    }
+
+    /// A project's variable preview names the app's database without
+    /// creating it: creating one would query the monitor and the primary,
+    /// and fail the preview whenever the monitor is down.
+    #[tokio::test]
+    async fn a_preview_names_the_app_database_without_creating_it() {
+        let Some(queries) =
+            cluster_env_queries(ClusterEnvPurpose::Preview, Some("shop_production")).await
+        else {
+            println!("Docker not available, skipping test");
+            return;
+        };
+        assert_eq!(queries, 1, "a preview only loads the members");
+    }
+
+    /// A generated or operator-set password can hold any character; both
+    /// URLs percent-encode it while the plain variable keeps it verbatim.
+    #[test]
+    fn a_password_with_uri_delimiters_is_escaped_in_both_urls() {
+        let password = "p@ss:w/rd?#%";
+        let members = two_members();
+        let refs: Vec<&ServiceMemberInfo> = members.iter().collect();
+        let env = cluster_app_env_vars("app", password, "orders_prod", &refs, None, None);
+        let encoded = "p%40ss%3Aw%2Frd%3F%23%25";
+        assert!(
+            env["POSTGRES_URL"].starts_with(&format!("postgresql://app:{encoded}@orders-1.")),
+            "{}",
+            env["POSTGRES_URL"]
+        );
+        assert!(
+            env["POSTGRES_PRIMARY_URL"]
+                .starts_with(&format!("postgresql://app:{encoded}@orders-1.")),
+            "{}",
+            env["POSTGRES_PRIMARY_URL"]
+        );
+        assert_eq!(env["POSTGRES_PASSWORD"], password);
+    }
 
     /// With no runtime option set nothing else reads the project, and an
     /// administrator's access check passes for one that doesn't exist.

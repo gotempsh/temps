@@ -70,19 +70,22 @@ fn require_source_access(auth: &AuthContext, source: ImportSource) -> Result<(),
 }
 
 /// Create permissions a non-dry-run execution of `scope` requires on top of
-/// `imports:create`. A dry run creates nothing, so it needs none.
+/// `imports:create`. A dry run creates nothing, so it needs none; importing
+/// without starting creates no deployment, so it needs no `deployments:create`.
 fn required_execute_permissions(
     scope: &ImportExecutionScope,
     dry_run: bool,
+    start: bool,
 ) -> Vec<temps_authz::Permission> {
     if dry_run {
         return Vec::new();
     }
-    // Every real execution creates a project and triggers its first deploy.
-    let mut permissions = vec![
-        temps_authz::Permission::ProjectsCreate,
-        temps_authz::Permission::DeploymentsCreate,
-    ];
+    // Every real execution creates a project, and deploys it unless the
+    // caller asked not to start it.
+    let mut permissions = vec![temps_authz::Permission::ProjectsCreate];
+    if start {
+        permissions.push(temps_authz::Permission::DeploymentsCreate);
+    }
     if scope.creates_services {
         permissions.push(temps_authz::Permission::ExternalServicesCreate);
     }
@@ -202,6 +205,7 @@ async fn execute_import(
 ) -> Result<impl IntoResponse, Problem> {
     permission_check!(auth, temps_authz::Permission::ImportsCreate);
     let dry_run = request.dry_run.unwrap_or(false);
+    let start = request.start.unwrap_or(true);
     let scope = state
         .import_orchestrator
         .execution_scope(auth.user_id(), &request.session_id)?;
@@ -212,12 +216,16 @@ async fn execute_import(
     // it. Each needs the permission it would need if made directly, so a
     // role or API key scoped to `imports:create` cannot use an import to
     // create what it was not granted.
-    for permission in required_execute_permissions(&scope, dry_run) {
+    for permission in required_execute_permissions(&scope, dry_run, start) {
         permission_check!(auth, permission);
     }
 
-    let session_id = request.session_id.clone();
-    let project_name = request.project_name.clone();
+    let requested = audit::ImportExecutionRequested {
+        session_id: request.session_id.clone(),
+        project_name: request.project_name.clone(),
+        dry_run,
+        start,
+    };
 
     let result = state
         .import_orchestrator
@@ -229,32 +237,30 @@ async fn execute_import(
             request.directory,
             request.main_branch,
             dry_run,
+            start,
         )
-        .await?;
+        .await;
 
     // This creates real projects/services/deployments/domains from
     // user-supplied platform credentials — an audit trail is required
-    // regardless of whether the import itself succeeded.
-    let audit_event = audit::ImportExecutedAudit {
-        context: AuditContext {
+    // regardless of whether the import itself succeeded. An error counts too:
+    // services are created before the project, so something may exist by then.
+    let audit_event = audit::ImportExecutedAudit::new(
+        AuditContext {
             user_id: auth.user_id(),
             ip_address: Some(metadata.ip_address.clone()),
             user_agent: metadata.user_agent.clone(),
         },
-        session_id,
-        project_name,
-        project_id: result.project_id,
-        environment_id: result.environment_id,
-        dry_run,
-        succeeded: matches!(result.status, types::ImportExecutionStatus::Completed),
-    };
+        requested,
+        result.as_ref(),
+    );
     if let Err(e) = state.audit_service.create_audit_log(&audit_event).await {
         error!("Failed to create audit log for import execution: {}", e);
         // Continue — the import itself already ran; audit logging failure
         // must not undo or fail a real operation that already happened.
     }
 
-    Ok((StatusCode::ACCEPTED, Json(result)))
+    Ok((StatusCode::ACCEPTED, Json(result?)))
 }
 
 /// Get import status
@@ -395,11 +401,11 @@ mod tests {
         use temps_authz::Permission;
 
         assert_eq!(
-            required_execute_permissions(&scope(false, false), false),
+            required_execute_permissions(&scope(false, false), false, true),
             vec![Permission::ProjectsCreate, Permission::DeploymentsCreate]
         );
         assert_eq!(
-            required_execute_permissions(&scope(true, true), false),
+            required_execute_permissions(&scope(true, true), false, true),
             vec![
                 Permission::ProjectsCreate,
                 Permission::DeploymentsCreate,
@@ -407,7 +413,34 @@ mod tests {
                 Permission::DomainsCreate,
             ]
         );
-        assert!(required_execute_permissions(&scope(true, true), true).is_empty());
+        assert!(required_execute_permissions(&scope(true, true), true, true).is_empty());
+    }
+
+    #[test]
+    fn importing_without_starting_does_not_need_to_deploy() {
+        use temps_authz::Permission;
+
+        assert_eq!(
+            required_execute_permissions(&scope(true, true), false, false),
+            vec![
+                Permission::ProjectsCreate,
+                Permission::ExternalServicesCreate,
+                Permission::DomainsCreate,
+            ]
+        );
+        assert!(required_execute_permissions(&scope(true, true), true, false).is_empty());
+    }
+
+    #[test]
+    fn an_execute_request_without_start_keeps_starting_the_application() {
+        let request = |extra: &str| -> ExecuteImportRequest {
+            serde_json::from_str(&format!(
+                r#"{{"session_id":"s","project_name":"p","preset":"docker","directory":".","main_branch":"main"{extra}}}"#
+            ))
+            .unwrap()
+        };
+        assert!(request("").start.unwrap_or(true));
+        assert!(!request(r#","start":false"#).start.unwrap_or(true));
     }
 
     #[test]
@@ -417,7 +450,7 @@ mod tests {
             temps_authz::Permission::ImportsRead,
             temps_authz::Permission::ImportsCreate,
         ]);
-        let missing: Vec<_> = required_execute_permissions(&scope(true, true), false)
+        let missing: Vec<_> = required_execute_permissions(&scope(true, true), false, true)
             .into_iter()
             .filter(|permission| !key.has_permission(permission))
             .collect();
@@ -425,8 +458,10 @@ mod tests {
 
         // A full user holds every one of them, so nothing changes for it.
         let user = auth(Role::User);
-        assert!(required_execute_permissions(&scope(true, true), false)
-            .iter()
-            .all(|permission| user.has_permission(permission)));
+        assert!(
+            required_execute_permissions(&scope(true, true), false, true)
+                .iter()
+                .all(|permission| user.has_permission(permission))
+        );
     }
 }

@@ -34,6 +34,7 @@ pub mod executor_endpoints;
 pub mod feature_maturity;
 pub mod gate;
 pub mod gate_access;
+pub mod http_client;
 /// Internal access grants on the route-sync wire (ADR 101).
 pub mod internal_access;
 pub mod jobs;
@@ -85,12 +86,14 @@ pub mod docker_handle;
 /// Host-level grant of `/var/run/docker.sock` to named projects (ADR 045).
 pub mod docker_socket_grant;
 pub mod node_labels;
+pub mod node_liveness;
 pub mod retention;
 pub mod retry;
 pub mod revision;
 pub mod runtime;
 pub mod s3_endpoint;
 pub mod same_origin;
+pub mod sandbox_api_token;
 pub mod sandbox_preview_relay;
 pub mod sandbox_runtime;
 pub mod secret_string;
@@ -126,9 +129,10 @@ pub use docker_socket_grant::{DockerSocketGrant, DOCKER_SOCKET_PROJECTS_ENV};
 pub use pagination::PageQuery;
 pub use problemdetails::ProblemDetails;
 pub use self_update::{
-    ReleaseCheckResult, SelfUpdateAttempt, SelfUpdateBlocker, SelfUpdateCapability,
-    SelfUpdateError, SelfUpdatePhase, SelfUpdatePolicy, SelfUpdateRestartMode, SelfUpdateStatus,
-    SelfUpdater, StartedSelfUpdate, SupervisorKind, SELF_UPDATE_JOURNAL_FILE,
+    ReleaseCheckResult, ReleaseComparison, SelfUpdateAttempt, SelfUpdateBlocker,
+    SelfUpdateCapability, SelfUpdateError, SelfUpdatePhase, SelfUpdatePolicy,
+    SelfUpdateRestartMode, SelfUpdateStatus, SelfUpdater, StartedSelfUpdate, SupervisorKind,
+    SELF_UPDATE_JOURNAL_FILE,
 };
 pub use serve_profile::{
     policy_or_default, LocalWorkloadPolicy, PROFILE_CONTROL_PLANE, PROFILE_FULL,
@@ -166,7 +170,7 @@ pub use constants::*;
 pub use deployment::*;
 pub use dns_automation::{
     DnsAutomationDecision, DnsAutomationError, DnsAutomationGate, DnsAutomationGateSlot,
-    DnsAutomationMutation, DnsAutomationPurpose, DnsAutomationRequest,
+    DnsAutomationMutation, DnsAutomationPurpose, DnsAutomationRequest, ZoneOptInPolicy,
 };
 pub use env_vars_provider::{
     flatten_integration_env_vars, IntegrationEnvVar, IntegrationServiceInfo,
@@ -221,8 +225,12 @@ pub use runtime::{
     RuntimeConfigurationError, RuntimeContext, ServiceEndpoint, ServiceEndpointResolver,
     ServiceEndpointScheme, EXECUTION_ENVIRONMENT_VARIABLE, LEGACY_DEPLOYMENT_MODE_VARIABLE,
 };
+pub use sandbox_api_token::{
+    IssuedSandboxApiToken, SandboxApiTokenError, SandboxApiTokenIssuer, SandboxApiTokenScope,
+};
 pub use sandbox_runtime::{
-    SandboxRuntimeCredentialsError, SandboxRuntimeCredentialsProvider, SandboxScope,
+    sandbox_host_name, SandboxRuntimeCredentialsError, SandboxRuntimeCredentialsProvider,
+    SandboxScope,
 };
 pub use secrets_manager::SecretsManagerResolver;
 pub use sensitive_action::{
@@ -310,6 +318,11 @@ mod unmaintained_dependency_guard_tests {
     /// The only package allowed to depend on `serde_yaml`; see the
     /// RUSTSEC-2024-0449 note in `.github/workflows/dependency-scan.yml`.
     const ALLOWED_SERDE_YAML_DEPENDENTS: &[&str] = &["pingora-core"];
+
+    /// The only packages allowed to depend on `i18n-config`, and through it on
+    /// `basic-toml`: both are proc-macros. See the RUSTSEC-2026-0374 note in
+    /// `.github/workflows/dependency-scan.yml`.
+    const ALLOWED_I18N_CONFIG_DEPENDENTS: &[&str] = &["i18n-embed-fl", "i18n-embed-impl"];
 
     /// Names of locked packages whose `dependencies` list includes `dependency`.
     fn dependents_of<'a>(lock: &'a str, dependency: &str) -> Vec<&'a str> {
@@ -496,6 +509,36 @@ mod unmaintained_dependency_guard_tests {
         );
     }
 
+    /// RUSTSEC-2026-0374: `basic-toml` is unmaintained. The dependency-scan.yml
+    /// exception rests on it running only inside the compiler: its sole
+    /// dependent is `i18n-config`, which only the `i18n-embed-fl` and
+    /// `i18n-embed-impl` proc-macros use (age, under the microsandbox SDK).
+    /// Any other dependent of either crate could link it into a binary.
+    #[test]
+    fn basic_toml_is_only_reached_through_i18n_proc_macros() {
+        let basic_toml_dependents = dependents_of(CARGO_LOCK, "basic-toml");
+        assert!(
+            basic_toml_dependents
+                .iter()
+                .all(|name| *name == "i18n-config"),
+            "{basic_toml_dependents:?} depend on basic-toml, which is unmaintained \
+             (RUSTSEC-2026-0374). The dependency-scan.yml exception only covers \
+             i18n-config; parse TOML with the workspace `toml` dependency instead."
+        );
+
+        let unexpected: Vec<_> = dependents_of(CARGO_LOCK, "i18n-config")
+            .into_iter()
+            .filter(|name| !ALLOWED_I18N_CONFIG_DEPENDENTS.contains(name))
+            .collect();
+        assert!(
+            unexpected.is_empty(),
+            "{unexpected:?} depend on i18n-config, which pulls in the unmaintained \
+             basic-toml (RUSTSEC-2026-0374). The dependency-scan.yml exception assumes \
+             only the i18n-embed proc-macros use it, so basic-toml never reaches a binary; \
+             re-check that before extending ALLOWED_I18N_CONFIG_DEPENDENTS."
+        );
+    }
+
     /// RUSTSEC-2026-0441: `pin-utils` is archived. The AWS smithy crates were
     /// its only users and dropped it (aws-smithy-types 1.9.0, -runtime 1.16.1,
     /// -http 0.64.2), so nothing needs it. Local pinning is `std::pin::pin!`;
@@ -521,6 +564,135 @@ mod unmaintained_dependency_guard_tests {
              `font_embedding` feature. PDF text is read with lopdf directly in \
              temps-ai-chat's attachments.rs, not through pdf-extract, which pins lopdf 0.42."
         );
+    }
+
+    const RUST_TOOLCHAIN: &str = include_str!("../../../rust-toolchain.toml");
+
+    /// Names of locked packages that depend on major version `major` of
+    /// `dependency`. Cargo writes `"name version"` for a dependency locked at
+    /// more than one version and a bare `"name"` when only one is locked.
+    fn dependents_of_major<'a>(lock: &'a str, dependency: &str, major: u64) -> Vec<&'a str> {
+        let only_one_locked = locked_versions(lock, dependency)
+            .iter()
+            .all(|(locked_major, _, _)| *locked_major == major);
+        let qualified = format!("{dependency} {major}.");
+        lock.split("[[package]]")
+            .skip(1)
+            .filter(|block| {
+                block.lines().map(str::trim).any(|line| {
+                    let Some(entry) = line
+                        .strip_prefix('"')
+                        .and_then(|l| l.trim_end_matches(',').strip_suffix('"'))
+                    else {
+                        return false;
+                    };
+                    entry.starts_with(&qualified) || (only_one_locked && entry == dependency)
+                })
+            })
+            .filter_map(|block| {
+                block.lines().map(str::trim).find_map(|line| {
+                    line.strip_prefix("name = \"")
+                        .and_then(|l| l.strip_suffix('"'))
+                })
+            })
+            .collect()
+    }
+
+    /// RUSTSEC-2026-0620: `curve25519-dalek` up to 5.0.0 can compute wrong
+    /// scalar multiplications on its AVX-512 backend; 5.1.0 fixes it. Every
+    /// released `age` (0.11 and 0.12), which the microsandbox SDK's `local`
+    /// feature needs, still requires `x25519-dalek 2` and so
+    /// `curve25519-dalek 4`, which has no fixed release. On 4.x the AVX-512
+    /// backend is only compiled under a nightly rustc (its build script sets
+    /// `cfg(nightly)`), so the exception in `dependency-scan.yml` holds only
+    /// while (a) the toolchain is a stable release, (b) the 4.x copy is
+    /// reached through `x25519-dalek` alone and `x25519-dalek 2` through
+    /// `age` alone, and (c) every other copy is 5.1.0 or later.
+    #[test]
+    fn curve25519_dalek_avx512_advisory_stays_unreachable() {
+        let channel = RUST_TOOLCHAIN
+            .lines()
+            .map(str::trim)
+            .find_map(|line| line.strip_prefix("channel"))
+            .map(|rest| rest.trim_start_matches([' ', '=']).trim().trim_matches('"'))
+            .expect("rust-toolchain.toml names a channel");
+        assert!(
+            channel.split('.').all(|part| part.parse::<u64>().is_ok()),
+            "rust-toolchain.toml pins channel {channel:?}; the RUSTSEC-2026-0620 exception \
+             relies on a stable release (curve25519-dalek 4.x compiles its affected AVX-512 \
+             backend only under nightly). Pin a stable version, or drop the exception by \
+             moving every curve25519-dalek copy to 5.1.0 or later."
+        );
+
+        let unexpected: Vec<_> = dependents_of_major(CARGO_LOCK, "curve25519-dalek", 4)
+            .into_iter()
+            .filter(|name| *name != "x25519-dalek")
+            .chain(
+                dependents_of_major(CARGO_LOCK, "x25519-dalek", 2)
+                    .into_iter()
+                    .filter(|name| *name != "age"),
+            )
+            .collect();
+        assert!(
+            unexpected.is_empty(),
+            "{unexpected:?} depend on curve25519-dalek 4 or x25519-dalek 2, which carry \
+             RUSTSEC-2026-0620. The dependency-scan.yml exception only covers the copy the \
+             microsandbox SDK reaches through age; use curve25519-dalek 5.1+ / x25519-dalek 3."
+        );
+
+        let affected: Vec<_> = locked_versions(CARGO_LOCK, "curve25519-dalek")
+            .into_iter()
+            .filter(|version| version.0 != 4 && *version < (5, 1, 0))
+            .collect();
+        assert!(
+            affected.is_empty(),
+            "Cargo.lock pins curve25519-dalek {affected:?}, affected by RUSTSEC-2026-0620 \
+             outside the 4.x exception; update it to 5.1.0 or later."
+        );
+    }
+
+    #[test]
+    fn dependents_of_major_tells_locked_versions_apart() {
+        let lock = r#"
+[[package]]
+name = "dep"
+version = "4.1.3"
+
+[[package]]
+name = "dep"
+version = "5.1.0"
+
+[[package]]
+name = "old-user"
+version = "1.0.0"
+dependencies = [
+ "dep 4.1.3",
+]
+
+[[package]]
+name = "new-user"
+version = "1.0.0"
+dependencies = [
+ "dep 5.1.0",
+]
+"#;
+        assert_eq!(dependents_of_major(lock, "dep", 4), vec!["old-user"]);
+        assert_eq!(dependents_of_major(lock, "dep", 5), vec!["new-user"]);
+
+        let single = r#"
+[[package]]
+name = "dep"
+version = "4.1.3"
+
+[[package]]
+name = "user"
+version = "1.0.0"
+dependencies = [
+ "dep",
+]
+"#;
+        assert_eq!(dependents_of_major(single, "dep", 4), vec!["user"]);
+        assert!(dependents_of_major(single, "dep", 5).is_empty());
     }
 
     const DENY_TOML: &str = include_str!("../../../deny.toml");

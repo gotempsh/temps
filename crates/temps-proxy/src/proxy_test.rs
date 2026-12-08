@@ -212,6 +212,7 @@ pub mod proxy_tests {
                 in_flight: None,
                 peer,
                 container_id: None,
+                direct: None,
                 container_name: None,
             })
         }

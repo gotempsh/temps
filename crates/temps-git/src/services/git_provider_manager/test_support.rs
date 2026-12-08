@@ -4,6 +4,7 @@
 //! Fixtures shared by the manager's unit tests.
 
 use super::*;
+use crate::services::github_provider::GitHubProvider;
 use temps_core::{async_trait::async_trait, Job, JobReceiver, QueueError};
 
 pub(super) fn provider_model(
@@ -140,4 +141,70 @@ pub(super) fn create_test_config_service(
         .unwrap(),
     );
     Arc::new(temps_config::ConfigService::new(server_config, db))
+}
+
+/// A real provider client backed by a local API returning an untrusted URL.
+pub(super) async fn manager_with_clone_url(
+    clone_url: &str,
+) -> (GitProviderManager, mockito::ServerGuard, mockito::Mock) {
+    use sea_orm::{DatabaseBackend, MockDatabase};
+
+    let mut server = mockito::Server::new_async().await;
+    let request = server
+        .mock("GET", "/repos/owner/repository")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(
+            serde_json::json!({
+                "id": 1, "name": "repository", "full_name": "owner/repository",
+                "owner": {"login": "owner"}, "private": true,
+                "default_branch": "main", "clone_url": clone_url,
+                "ssh_url": "", "html_url": "https://example.com/owner/repository",
+                "size": 0, "stargazers_count": 0, "forks_count": 0,
+                "created_at": "2026-09-11T00:00:00Z",
+                "updated_at": "2026-09-11T00:00:00Z"
+            })
+            .to_string(),
+        )
+        .create_async()
+        .await;
+    let encryption = Arc::new(
+        temps_core::EncryptionService::new(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .unwrap(),
+    );
+    let mut connection = connection_fixture(11, Some(5));
+    connection.access_token = Some(encryption.encrypt_string("synthetic-token").unwrap());
+    let mut provider = github_provider_fixture();
+    provider.auth_config = serde_json::to_value(AuthMethod::PersonalAccessToken {
+        token: "unused".to_string(),
+    })
+    .unwrap();
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([[connection.clone()]])
+            .append_query_results([[provider.clone()]])
+            .append_query_results([[connection]])
+            .append_query_results([[provider.clone()]])
+            .append_query_results([[provider]])
+            .into_connection(),
+    );
+    let manager = GitProviderManager::new(
+        db.clone(),
+        encryption,
+        Arc::new(MockJobQueue),
+        create_test_config_service(db),
+        Arc::new(temps_core::NoopAuditLogger),
+    );
+    manager.providers_cache.write().await.insert(
+        7,
+        Arc::new(GitHubProvider::new(
+            Some(server.url()),
+            AuthMethod::PersonalAccessToken {
+                token: "unused".to_string(),
+            },
+        )),
+    );
+    (manager, server, request)
 }

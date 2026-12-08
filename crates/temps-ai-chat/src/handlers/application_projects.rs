@@ -21,41 +21,48 @@ pub(super) fn validate_application_project_choice(
     }
 }
 
+/// Creates an application's starter project, recording `creator_user_id`
+/// (the signed-in caller) as its creator so they may share it later.
 pub(super) async fn create_starter_project(
     project_service: &temps_projects::ProjectService,
     request: &CreateApplicationProjectRequest,
+    creator_user_id: Option<i32>,
 ) -> Result<temps_projects::services::types::Project, temps_projects::services::types::ProjectError>
 {
     project_service
-        .create_project(temps_projects::services::types::CreateProjectRequest {
-            cloudflare_enabled: None,
-            delivery_provider: None,
-            name: request.name.trim().to_string(),
-            expected_slug: None,
-            repo_name: None,
-            repo_owner: None,
-            directory: ".".to_string(),
-            main_branch: "main".to_string(),
-            preset: application_project_preset(request),
-            preset_config: None,
-            environment_variables: None,
-            automatic_deploy: false,
-            storage_service_ids: Vec::new(),
-            storage_service_env_aliases: Default::default(),
-            storage_service_claim_ids: Vec::new(),
-            storage_service_claim_user_id: None,
-            is_public_repo: Some(false),
-            git_url: None,
-            git_provider_connection_id: None,
-            exposed_port: request.exposed_port.or(Some(3000)),
-            cpu_request: None,
-            cpu_limit: None,
-            memory_request: None,
-            memory_limit: None,
-            source_type: SourceType::UploadedSource,
-            template_slug: None,
-            hosting: Default::default(),
-        })
+        .create_project_as(
+            temps_projects::services::types::CreateProjectRequest {
+                cloudflare_enabled: None,
+                delivery_provider: None,
+                name: request.name.trim().to_string(),
+                expected_slug: None,
+                repo_name: None,
+                repo_owner: None,
+                directory: ".".to_string(),
+                main_branch: "main".to_string(),
+                preset: application_project_preset(request),
+                preset_config: None,
+                environment_variables: None,
+                automatic_deploy: false,
+                storage_service_ids: Vec::new(),
+                storage_service_env_aliases: Default::default(),
+                storage_service_claim_ids: Vec::new(),
+                storage_service_claim_user_id: None,
+                is_public_repo: Some(false),
+                git_url: None,
+                git_provider_connection_id: None,
+                exposed_port: request.exposed_port.or(Some(3000)),
+                cpu_request: None,
+                cpu_limit: None,
+                memory_request: None,
+                memory_limit: None,
+                source_type: SourceType::UploadedSource,
+                template_slug: None,
+                hosting: Default::default(),
+            },
+            &temps_projects::services::types::SlugClaimCaller::project_writer()
+                .created_by(creator_user_id),
+        )
         .await
 }
 
@@ -319,7 +326,7 @@ pub async fn create_application_project(
         .lock_application_runtime_update(&application_public_id)
         .await
         .map_err(Problem::from)?;
-    let project = create_starter_project(&state.project_service, &request)
+    let project = create_starter_project(&state.project_service, &request, auth.user_id_opt())
         .await
         .map_err(Problem::from)?;
     let application = match state

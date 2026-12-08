@@ -12,10 +12,12 @@ use temps_core::{EncryptionService, SecretsManagerResolver};
 use temps_deployment_logs::LogService;
 use temps_entities::{deployment_jobs, deployments, environments, projects, types::JobStatus};
 use temps_presets::templates::canonical_managed_service_type;
+use temps_providers::ExternalServiceError;
 use thiserror::Error;
 use tracing::{debug, info, warn};
 
 use super::env_resolver::merge_managed_service_environment;
+use super::linked_service_addresses::{plan_linked_service_addresses, LinkedServiceAddressPlan};
 use super::managed_environment_variables::{public_sentry_dsn_var, public_sentry_tunnel_var};
 
 #[derive(Debug, Error)]
@@ -31,6 +33,16 @@ pub enum WorkflowPlanningError {
         #[source]
         source: crate::services::sensitive_envelope::SensitiveEnvelopeError,
     },
+
+    /// A linked service runs on a node that is lost: the operator has to
+    /// bring the node back or replace the service, so the deploy is refused
+    /// (409) instead of failing as an internal error.
+    #[error(
+        "Failed to gather environment variables from {failed} external service(s), at least \
+         one of them on a lost node. The deployment cannot proceed without all required \
+         external services:\n{details}"
+    )]
+    LinkedServiceNodeLost { failed: usize, details: String },
 
     #[error("Failed to serialize {count} cross-node service blocker(s) into the deploy job config: {source}")]
     SerializeCrossNodeBlockers {
@@ -51,6 +63,13 @@ pub enum WorkflowPlanningError {
 pub struct CrossNodeServiceBlocker {
     pub service_id: i32,
     pub service_name: String,
+    /// Node the service container runs on; `None` = the control plane.
+    /// A replica scheduled on this same node reaches the service by its
+    /// container name on the node's app network, so the blocker does not
+    /// apply to it. Defaults to `None` for job configs written before this
+    /// field existed, which keeps their old behaviour (block every worker).
+    #[serde(default)]
+    pub node_id: Option<i32>,
     /// Name that would have to resolve. `None` when the service name yields
     /// no legal DNS label at all.
     pub fqdn: Option<String>,
@@ -63,18 +82,36 @@ pub struct CrossNodeServiceBlocker {
 }
 
 impl CrossNodeServiceBlocker {
-    fn new(
+    pub(crate) fn new(
         link: &temps_providers::ServiceCrossNodeLink,
         reason: temps_providers::CrossNodeBlockReason,
     ) -> Self {
         Self {
             service_id: link.service_id,
             service_name: link.service_name.clone(),
+            node_id: link.node_id,
             fqdn: link.fqdn.clone(),
             detail: reason.detail(&link.service_name),
             remedy: reason.remedy().to_string(),
             setup_path: reason.setup_path(link.service_id),
         }
+    }
+
+    /// Whether a replica on worker node `replica_node_id` is cut off from
+    /// this service. Only a replica on another node is: on the service's own
+    /// node the replica shares the app network with the service container,
+    /// and its connection strings keep the container name, which resolves
+    /// there.
+    pub fn blocks_replica_on(&self, replica_node_id: i32) -> bool {
+        self.node_id != Some(replica_node_id)
+    }
+
+    /// Whether a replica on the control plane is cut off from this service:
+    /// only when the service runs on a worker. A service on the control
+    /// plane shares its app network with the replica there, which keeps the
+    /// container name.
+    pub fn blocks_control_plane_replica(&self) -> bool {
+        self.node_id.is_some()
     }
 
     /// Single-line, self-contained explanation for logs and job failures.
@@ -91,8 +128,15 @@ impl CrossNodeServiceBlocker {
 /// to work.
 #[derive(Debug, Default, Clone)]
 pub struct RemoteEnvironmentPlan {
-    /// `None` in single-node mode / when there is nothing remote to plan for.
+    /// Variables for a replica on a worker. `None` in single-node mode /
+    /// when there is nothing remote to plan for.
     pub variables: Option<std::collections::HashMap<String, String>>,
+    /// Variables for a replica on the control plane: the local map with the
+    /// container name of every linked service that runs on a worker
+    /// rewritten to its internal DNS name, since that container name only
+    /// resolves on the worker's own app network. `None` exactly when
+    /// `variables` is: the local map is then correct as it is.
+    pub control_plane_variables: Option<std::collections::HashMap<String, String>>,
     /// Non-empty when at least one linked service has no working cross-node
     /// address. Those variables are deliberately left pointing at the
     /// same-host container name rather than at a plausible-looking address
@@ -166,53 +210,29 @@ pub fn planned_deploy_caller(
     }
 }
 
-/// Swap every occurrence of a linked service's Docker container name for the
-/// address a container on another node must use, in place.
+/// The variables a replica on the control plane starts with.
 ///
-/// Only the host part changes: the port inside the connection string is the
-/// container port, which is identical on every node, so services exposing
-/// several ports (S3/RustFS) keep working without special-casing.
-///
-/// Returns the keys that changed, so callers can log *which* variables were
-/// touched without ever logging a value (they contain credentials).
-fn rewrite_service_host(
-    env_vars: &mut std::collections::HashMap<String, String>,
-    container_name: &str,
-    replacement_host: &str,
-) -> Vec<String> {
-    let mut changed = Vec::new();
-    for (key, value) in env_vars.iter_mut() {
-        if value.contains(container_name) {
-            *value = value.replace(container_name, replacement_host);
-            changed.push(key.clone());
-        }
-    }
-    changed.sort();
-    changed
-}
-
-/// Decide what a linked service's container name should be rewritten to for
-/// a container on another node — or why nothing valid exists.
-///
-/// Pure: the whole cross-node addressing decision is exercised in unit tests
-/// without Docker, a cluster, or a database.
-fn cross_node_rewrite_target(
-    link: &temps_providers::ServiceCrossNodeLink,
-    cluster_dns_enabled: bool,
-) -> Result<String, temps_providers::CrossNodeBlockReason> {
-    let Some(fqdn) = link.fqdn.as_deref() else {
-        return Err(temps_providers::CrossNodeBlockReason::NoDnsName);
+/// The plan's control-plane map is a snapshot of `env_vars` taken before the
+/// source-specific planner adds its own variables (a Git deployment adds
+/// `SENTRY_RELEASE` and the Sentry upload settings). Every name `env_vars`
+/// has and the snapshot lacks was added after it, so it is carried over; a
+/// name the snapshot has keeps its value, which may hold a linked service's
+/// rewritten host. Without a control-plane map (single node) `env_vars` is
+/// used as it is.
+fn control_plane_deploy_variables(
+    plan: &RemoteEnvironmentPlan,
+    env_vars: &std::collections::HashMap<String, String>,
+) -> std::collections::HashMap<String, String> {
+    let Some(control_plane) = plan.control_plane_variables.as_ref() else {
+        return env_vars.clone();
     };
-    if !cluster_dns_enabled {
-        // Without the per-node resolver in the container's resolv.conf the
-        // FQDN is just an unresolvable string. There is no fallback: the
-        // service's host port is bound to loopback on its own node.
-        return Err(temps_providers::CrossNodeBlockReason::ClusterDnsDisabled);
+    let mut variables = control_plane.clone();
+    for (name, value) in env_vars {
+        variables
+            .entry(name.clone())
+            .or_insert_with(|| value.clone());
     }
-    if !link.dns_record_published {
-        return Err(temps_providers::CrossNodeBlockReason::DnsRecordMissing);
-    }
-    Ok(fqdn.to_string())
+    variables
 }
 
 /// Shared slot type for the optional [`temps_core::SecretsManagerResolver`].
@@ -570,6 +590,9 @@ impl WorkflowPlanner {
 
         // Track failed services to provide detailed error messages
         let mut failed_services: Vec<(i32, String)> = Vec::new();
+        // Whether one failed because its node is lost (see
+        // [`WorkflowPlanningError::LinkedServiceNodeLost`]).
+        let mut node_lost = false;
         let mut linked_service_vars: BTreeMap<String, Vec<HashMap<String, String>>> =
             BTreeMap::new();
 
@@ -615,6 +638,7 @@ impl WorkflowPlanner {
                 }
                 Err(e) => {
                     // Collect the error - we'll fail the entire deployment if any service fails
+                    node_lost |= matches!(e, ExternalServiceError::ServiceNodeLost { .. });
                     let error_msg = format!("{}", e);
                     failed_services.push((project_service.service_id, error_msg));
                     tracing::error!(
@@ -635,6 +659,13 @@ impl WorkflowPlanner {
                 .collect::<Vec<_>>()
                 .join("\n");
 
+            if node_lost {
+                return Err(WorkflowPlanningError::LinkedServiceNodeLost {
+                    failed: failed_services.len(),
+                    details: failure_details,
+                }
+                .into());
+            }
             let error_message = format!(
                 "Failed to gather environment variables from {} external service(s). \
                 The deployment cannot proceed without all required external services configured:\n{}",
@@ -751,8 +782,23 @@ impl WorkflowPlanner {
                             "Got DSN for project {} environment {}: {}",
                             project.id, environment.id, project_dsn.dsn
                         );
-                        // Always add SENTRY_DSN for server-side usage
-                        env_vars_map.insert("SENTRY_DSN".to_string(), project_dsn.dsn.clone());
+                        // Always add SENTRY_DSN for server-side usage. The app's
+                        // server reports from inside its container: when the
+                        // public URL would point it at itself, it reports to the
+                        // internal URL. The browser variable below keeps the
+                        // public one.
+                        let server_dsn =
+                            match self.config_service.workload_reporting_base_url().await {
+                                Ok(server_base) if server_base != base_url => {
+                                    temps_error_tracking::sentry::build_dsn(
+                                        &server_base,
+                                        &project_dsn.public_key,
+                                        project.id,
+                                    )
+                                }
+                                _ => project_dsn.dsn.clone(),
+                            };
+                        env_vars_map.insert("SENTRY_DSN".to_string(), server_dsn);
 
                         let sentry_tunnel =
                             format!("/api{}", temps_error_tracking::SENTRY_TUNNEL_ROUTE_PATH);
@@ -824,7 +870,9 @@ impl WorkflowPlanner {
             project.id, environment.id
         );
 
-        match self.config_service.get_external_url_or_default().await {
+        // The external URL, or the internal URL when the external one is unset
+        // or names the machine itself and would point the container at itself.
+        match self.config_service.workload_api_base_url().await {
             Ok(base_url) => {
                 // Set the API URL - this is always available
                 env_vars_map.insert("TEMPS_API_URL".to_string(), format!("{}/api", base_url));
@@ -881,10 +929,9 @@ impl WorkflowPlanner {
         // without any manual configuration. Uses the same deployment token for auth.
         // See: https://opentelemetry.io/docs/specs/otel/configuration/sdk-environment-variables/
         if let Some(api_url) = env_vars_map.get("TEMPS_API_URL").cloned() {
-            // TEMPS_API_URL is "{base}/api", OTLP endpoint is "{base}/api/otel"
             env_vars_map.insert(
                 "OTEL_EXPORTER_OTLP_ENDPOINT".to_string(),
-                format!("{}/otel", api_url),
+                super::env_resolver::otlp_endpoint(&self.config_service, &api_url).await,
             );
             env_vars_map.insert(
                 "OTEL_EXPORTER_OTLP_PROTOCOL".to_string(),
@@ -1059,8 +1106,17 @@ impl WorkflowPlanner {
     /// a published A record. When either is missing there is no address that
     /// can work, so this method emits a [`CrossNodeServiceBlocker`] instead
     /// of a plausible-looking broken one. The deploy job fails loudly with
-    /// that blocker if — and only if — the replica really is scheduled
-    /// remotely; a deployment that stays on the control plane is unaffected.
+    /// that blocker if — and only if — a replica really is scheduled where
+    /// the service is out of reach: on another worker, or on the control
+    /// plane when the service runs on a worker.
+    ///
+    /// ## Replicas on the control plane
+    ///
+    /// The local map assumes every linked service runs on the control
+    /// plane's Docker. A service on a worker is not on the control plane's
+    /// app network, so its container name does not resolve there either:
+    /// [`RemoteEnvironmentPlan::control_plane_variables`] carries the same
+    /// FQDN rewrite for those services only.
     ///
     /// Returns an empty plan (no variables, no blockers) in single-node mode
     /// or when the project has no cross-node exposure at all.
@@ -1104,9 +1160,6 @@ impl WorkflowPlanner {
         // used for managed services — see the doc comment.
         let private_address = self.resolve_control_plane_private_address(&settings).await;
 
-        let mut remote_vars = local_env_vars.clone();
-        let mut blockers: Vec<CrossNodeServiceBlocker> = Vec::new();
-
         let project_services_list = match project_services::Entity::find()
             .filter(project_services::Column::ProjectId.eq(project.id))
             .all(self.db.as_ref())
@@ -1130,85 +1183,34 @@ impl WorkflowPlanner {
             cluster_dns_enabled
         );
 
+        let mut links = Vec::with_capacity(project_services_list.len());
         for project_service in &project_services_list {
-            let link = match self
+            match self
                 .external_service_manager
                 .get_service_cross_node_link(project_service.service_id)
                 .await
             {
-                Ok(link) => link,
+                Ok(link) => links.push(link),
                 Err(e) => {
                     warn!(
                         service_id = project_service.service_id,
                         error = %e,
                         "Failed to resolve cross-node link for linked service"
                     );
-                    continue;
-                }
-            };
-
-            // Only services actually referenced by a variable matter. A
-            // linked-but-unused service can't break anything, so it must not
-            // be able to block a deployment either.
-            let referenced = remote_vars
-                .values()
-                .any(|value| value.contains(&link.container_name));
-            if !referenced {
-                debug!(
-                    service_id = link.service_id,
-                    container = %link.container_name,
-                    "Linked service is not referenced by any environment variable; \
-                     nothing to rewrite"
-                );
-                continue;
-            }
-
-            match cross_node_rewrite_target(&link, cluster_dns_enabled) {
-                Ok(fqdn) => {
-                    let rewritten_keys =
-                        rewrite_service_host(&mut remote_vars, &link.container_name, &fqdn);
-                    // Connection strings carry credentials. Log the affected
-                    // keys only — never any value.
-                    info!(
-                        service_id = link.service_id,
-                        fqdn = %fqdn,
-                        keys = %rewritten_keys.join(", "),
-                        "Rewrote environment variables to the service's internal DNS name"
-                    );
-                }
-                Err(reason) => {
-                    warn!(
-                        service_id = link.service_id,
-                        service_name = %link.service_name,
-                        "No cross-node address exists for linked service: {}",
-                        reason.detail(&link.service_name)
-                    );
-                    blockers.push(CrossNodeServiceBlocker::new(&link, reason));
                 }
             }
         }
 
+        let LinkedServiceAddressPlan {
+            worker: mut remote_vars,
+            control_plane: control_plane_vars,
+            blockers,
+        } = plan_linked_service_addresses(local_env_vars, &links, cluster_dns_enabled);
+
         // The control-plane API listens on a real interface, so the private
         // address is the right substitution here (unlike managed services).
         if let Some(private_address) = private_address.as_deref() {
-            if let Some(api_url) = remote_vars.get("TEMPS_API_URL").cloned() {
-                if api_url.contains("localhost") || api_url.contains("127.0.0.1") {
-                    let rewritten = api_url
-                        .replace("localhost", private_address)
-                        .replace("127.0.0.1", private_address);
-                    remote_vars.insert("TEMPS_API_URL".to_string(), rewritten);
-
-                    // OTEL endpoint is derived from TEMPS_API_URL.
-                    if let Some(otel_url) = remote_vars.get("OTEL_EXPORTER_OTLP_ENDPOINT").cloned()
-                    {
-                        let rewritten_otel = otel_url
-                            .replace("localhost", private_address)
-                            .replace("127.0.0.1", private_address);
-                        remote_vars
-                            .insert("OTEL_EXPORTER_OTLP_ENDPOINT".to_string(), rewritten_otel);
-                    }
-                }
-            }
+            rewrite_control_plane_addresses_for_worker(&mut remote_vars, private_address);
         } else {
             debug!(
                 project_id = project.id,
@@ -1218,6 +1220,7 @@ impl WorkflowPlanner {
 
         RemoteEnvironmentPlan {
             variables: Some(remote_vars),
+            control_plane_variables: Some(control_plane_vars),
             blockers,
         }
     }
@@ -1561,16 +1564,15 @@ impl WorkflowPlanner {
             &deployment.slug,
             default_port,
         );
-        if on_worker {
-            if let Some(remote) = self
-                .build_remote_environment_variables(project, &env_vars)
-                .await
-                .variables
-            {
-                return Ok(remote);
-            }
-        }
-        Ok(env_vars)
+        let plan = self
+            .build_remote_environment_variables(project, &env_vars)
+            .await;
+        let placed = if on_worker {
+            plan.variables
+        } else {
+            plan.control_plane_variables
+        };
+        Ok(placed.unwrap_or(env_vars))
     }
 
     /// Plan jobs based on project configuration and source type
@@ -2125,7 +2127,9 @@ impl WorkflowPlanner {
                 exposed_port, image_name
             );
 
-            let mut deploy_env_vars = env_vars.clone();
+            // A replica on the control plane reaches a linked service on a
+            // worker by its internal DNS name, not its container name.
+            let mut deploy_env_vars = control_plane_deploy_variables(&remote_env_plan, &env_vars);
             deploy_env_vars.insert("PORT".to_string(), exposed_port.to_string());
 
             let remote_deploy_env_vars = remote_env_plan.variables.as_ref().map(|rv| {
@@ -2134,12 +2138,13 @@ impl WorkflowPlanner {
                 remote
             });
 
-            let replicas = environment
-                .deployment_config
-                .as_ref()
-                .map(|c| c.replicas)
-                .or_else(|| project.deployment_config.as_ref().map(|c| c.replicas))
-                .unwrap_or(1);
+            // The same count the deploy job and a node drain resolve.
+            let replicas = crate::services::placement_settings::PlacementSettings::resolve(
+                environment.deployment_config.as_ref(),
+                project.deployment_config.as_ref(),
+            )
+            .replicas
+            .unwrap_or(1);
 
             debug!("🔢 Planning deployment with {} replicas", replicas);
 
@@ -2791,7 +2796,9 @@ impl WorkflowPlanner {
             .or_else(|| image_ref_release(&external_image_ref))
             .unwrap_or_else(|| external_image_ref.clone());
 
-        let mut deploy_env_vars = env_vars.clone();
+        // A replica on the control plane reaches a linked service on a
+        // worker by its internal DNS name, not its container name.
+        let mut deploy_env_vars = control_plane_deploy_variables(&remote_env_plan, &env_vars);
         deploy_env_vars.insert("PORT".to_string(), exposed_port.to_string());
         deploy_env_vars
             .entry("SENTRY_RELEASE".to_string())
@@ -2812,12 +2819,13 @@ impl WorkflowPlanner {
             remote
         });
 
-        let replicas = environment
-            .deployment_config
-            .as_ref()
-            .map(|c| c.replicas)
-            .or_else(|| project.deployment_config.as_ref().map(|c| c.replicas))
-            .unwrap_or(1);
+        // The same count the deploy job and a node drain resolve.
+        let replicas = crate::services::placement_settings::PlacementSettings::resolve(
+            environment.deployment_config.as_ref(),
+            project.deployment_config.as_ref(),
+        )
+        .replicas
+        .unwrap_or(1);
 
         // `use_external_image` only means "deploy this tag, there is no build
         // job". Whether a remote worker can pull it is a separate question: an
@@ -3041,9 +3049,180 @@ fn image_ref_release(image_ref: &str) -> Option<String> {
     None
 }
 
+/// Host names that reach the control plane only from its own machine: on a
+/// worker they name the worker itself. `host.docker.internal` is what a
+/// deployment on the control plane uses when no external URL is reachable.
+const CONTROL_PLANE_LOCAL_HOSTS: [&str; 3] = ["host.docker.internal", "localhost", "127.0.0.1"];
+
+/// `value` with its URL host replaced by `private_address` when that host is
+/// exactly one of [`CONTROL_PLANE_LOCAL_HOSTS`]; `None` otherwise. Only the
+/// host changes: scheme, user info (a DSN's key), port, path and query are
+/// kept as written, so `localhost.example.com` or a path that mentions
+/// `localhost` is never touched.
+fn with_private_host(value: &str, private_address: &str) -> Option<String> {
+    let authority_start = value.find("://")? + 3;
+    let authority_len = value[authority_start..]
+        .find(['/', '?', '#'])
+        .unwrap_or(value.len() - authority_start);
+    let authority = &value[authority_start..authority_start + authority_len];
+    let host_start = authority_start + authority.rfind('@').map_or(0, |at| at + 1);
+    let host_and_port = &value[host_start..authority_start + authority_len];
+    let host_len = host_and_port.find(':').unwrap_or(host_and_port.len());
+    let host = &host_and_port[..host_len];
+    if !CONTROL_PLANE_LOCAL_HOSTS
+        .iter()
+        .any(|local| host.eq_ignore_ascii_case(local))
+    {
+        return None;
+    }
+    Some(format!(
+        "{}{}{}",
+        &value[..host_start],
+        authority_host(private_address),
+        &value[host_start + host_len..]
+    ))
+}
+
+/// `address` as the host part of a URL authority: an IPv6 literal goes in
+/// brackets (`fd00::2` becomes `[fd00::2]`), anything else as it is.
+fn authority_host(address: &str) -> std::borrow::Cow<'_, str> {
+    match address.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(v6)) => std::borrow::Cow::Owned(format!("[{v6}]")),
+        _ => std::borrow::Cow::Borrowed(address),
+    }
+}
+
+/// Point the control-plane addresses a deployment received at
+/// `private_address` for a replica running on a worker node.
+///
+/// `TEMPS_API_URL`, the OTLP endpoint and the server-side
+/// `SENTRY_DSN` are each rewritten when their host is a local-only name for
+/// the control plane (a loopback address, or the container-host name chosen
+/// when no reachable external URL exists). Reachable public URLs, including
+/// ones whose name merely contains a local name, are left as they are.
+fn rewrite_control_plane_addresses_for_worker(
+    variables: &mut std::collections::HashMap<String, String>,
+    private_address: &str,
+) {
+    for key in ["TEMPS_API_URL", "OTEL_EXPORTER_OTLP_ENDPOINT", "SENTRY_DSN"] {
+        if let Some(rewritten) = variables
+            .get(key)
+            .and_then(|value| with_private_host(value, private_address))
+        {
+            variables.insert(key.to_string(), rewritten);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::linked_service_addresses::tests::{env_with_db_and_cache, link};
+
+    /// A replica on a worker reaches the control plane through its private
+    /// address, also when the deployment got the container-host name because
+    /// no external URL is reachable; a reachable public URL is left alone.
+    #[test]
+    fn worker_replicas_reach_the_control_plane_through_its_private_address() {
+        let mut variables = std::collections::HashMap::from([
+            (
+                "TEMPS_API_URL".to_string(),
+                "http://host.docker.internal:8080/api".to_string(),
+            ),
+            (
+                "OTEL_EXPORTER_OTLP_ENDPOINT".to_string(),
+                "http://host.docker.internal:8080/api/otel".to_string(),
+            ),
+            (
+                "SENTRY_DSN".to_string(),
+                "http://key@host.docker.internal:8080/7".to_string(),
+            ),
+        ]);
+        rewrite_control_plane_addresses_for_worker(&mut variables, "10.0.0.2");
+        assert_eq!(variables["TEMPS_API_URL"], "http://10.0.0.2:8080/api");
+        assert_eq!(
+            variables["OTEL_EXPORTER_OTLP_ENDPOINT"],
+            "http://10.0.0.2:8080/api/otel"
+        );
+        assert_eq!(variables["SENTRY_DSN"], "http://key@10.0.0.2:8080/7");
+
+        let mut loopback = std::collections::HashMap::from([(
+            "TEMPS_API_URL".to_string(),
+            "http://localhost:8080/api".to_string(),
+        )]);
+        rewrite_control_plane_addresses_for_worker(&mut loopback, "10.0.0.2");
+        assert_eq!(loopback["TEMPS_API_URL"], "http://10.0.0.2:8080/api");
+
+        let mut public = std::collections::HashMap::from([
+            (
+                "TEMPS_API_URL".to_string(),
+                "https://temps.example.test/api".to_string(),
+            ),
+            (
+                "SENTRY_DSN".to_string(),
+                "https://key@temps.example.test/7".to_string(),
+            ),
+        ]);
+        let before = public.clone();
+        rewrite_control_plane_addresses_for_worker(&mut public, "10.0.0.2");
+        assert_eq!(public, before);
+    }
+
+    /// Only a host that is exactly a local-only name is rewritten: a public
+    /// name that contains one is not, and a loopback server DSN goes to the
+    /// control plane like the API URL does.
+    #[test]
+    fn worker_rewrites_match_the_whole_host_only() {
+        let mut lookalikes = std::collections::HashMap::from([
+            (
+                "TEMPS_API_URL".to_string(),
+                "https://localhost.example.com/api".to_string(),
+            ),
+            (
+                "OTEL_EXPORTER_OTLP_ENDPOINT".to_string(),
+                "https://host.docker.internal.example.test/api/otel".to_string(),
+            ),
+            (
+                "SENTRY_DSN".to_string(),
+                "https://localhost@errors.example.test/localhost/7".to_string(),
+            ),
+        ]);
+        let before = lookalikes.clone();
+        rewrite_control_plane_addresses_for_worker(&mut lookalikes, "10.0.0.2");
+        assert_eq!(lookalikes, before);
+
+        let mut local = std::collections::HashMap::from([
+            (
+                "TEMPS_API_URL".to_string(),
+                "http://localhost:8080".to_string(),
+            ),
+            (
+                "SENTRY_DSN".to_string(),
+                "http://key@127.0.0.1:8080/7?x=localhost".to_string(),
+            ),
+        ]);
+        rewrite_control_plane_addresses_for_worker(&mut local, "10.0.0.2");
+        assert_eq!(local["TEMPS_API_URL"], "http://10.0.0.2:8080");
+        assert_eq!(
+            local["SENTRY_DSN"],
+            "http://key@10.0.0.2:8080/7?x=localhost"
+        );
+
+        assert_eq!(with_private_host("not a url", "10.0.0.2"), None);
+        // An IPv6 private address is bracketed, so the port stays a port.
+        assert_eq!(
+            with_private_host("http://localhost:8080/api", "fd00::2").as_deref(),
+            Some("http://[fd00::2]:8080/api")
+        );
+        assert_eq!(
+            with_private_host("http://key@localhost:8080/7", "[fd00::2]").as_deref(),
+            Some("http://key@[fd00::2]:8080/7")
+        );
+        assert_eq!(
+            with_private_host("http://LOCALHOST/", "10.0.0.2").as_deref(),
+            Some("http://10.0.0.2/")
+        );
+    }
     use chrono::Utc;
     use sea_orm::Set;
 
@@ -3052,120 +3231,40 @@ mod tests {
     use temps_entities::{preset::Preset, upstream_config::UpstreamList};
     use temps_test_utils::TestDatabase;
 
-    // ── Cross-node linking of external services ────────────────────────
-    //
-    // Regression cover for: an app on node A linked to a database on node B
-    // used to be handed `<node B private address>:<host port>`, which can
-    // never connect because managed service ports bind to 127.0.0.1 on
-    // their own host. These tests pin the three outcomes: same-node keeps
-    // the container name, cross-node with DNS uses the FQDN, and cross-node
-    // without DNS produces a typed blocker instead of a broken address.
-
-    fn link(fqdn: Option<&str>, published: bool) -> temps_providers::ServiceCrossNodeLink {
-        temps_providers::ServiceCrossNodeLink {
-            service_id: 7,
-            service_name: "orders-db".to_string(),
-            container_name: "postgres-orders-db".to_string(),
-            node_id: Some(3),
-            fqdn: fqdn.map(str::to_string),
-            dns_record_published: published,
-        }
-    }
-
-    fn linked_env_vars() -> std::collections::HashMap<String, String> {
-        std::collections::HashMap::from([
-            (
-                "POSTGRES_URL".to_string(),
-                "postgresql://app:pw@postgres-orders-db:5432/orders".to_string(),
-            ),
-            (
-                "POSTGRES_HOST".to_string(),
-                "postgres-orders-db".to_string(),
-            ),
-            ("POSTGRES_PORT".to_string(), "5432".to_string()),
-            ("LOG_LEVEL".to_string(), "debug".to_string()),
-        ])
-    }
-
+    /// A Git deployment adds `SENTRY_RELEASE` and the Sentry upload settings
+    /// after the plan's snapshot: a control-plane replica must still get
+    /// them, along with the linked service's rewritten host.
     #[test]
-    fn same_node_env_vars_keep_the_container_name() {
-        // The local map is what a same-node container receives. Nothing in
-        // the cross-node path may mutate it, so linking over the shared
-        // bridge network keeps working exactly as before.
-        let local = linked_env_vars();
-        let mut remote = local.clone();
-
-        rewrite_service_host(&mut remote, "postgres-orders-db", "orders-db.temps.local");
-
-        assert_eq!(
-            local["POSTGRES_URL"], "postgresql://app:pw@postgres-orders-db:5432/orders",
-            "the same-node map must be untouched"
+    fn control_plane_deploy_variables_keep_values_added_after_the_plan() {
+        let local = env_with_db_and_cache();
+        let addresses = plan_linked_service_addresses(
+            &local,
+            &[link(Some("orders-db.temps.local"), true)],
+            true,
         );
-        assert_ne!(local["POSTGRES_URL"], remote["POSTGRES_URL"]);
-    }
+        let plan = RemoteEnvironmentPlan {
+            variables: Some(addresses.worker),
+            control_plane_variables: Some(addresses.control_plane),
+            blockers: addresses.blockers,
+        };
+        let mut env_vars = local;
+        env_vars.insert("SENTRY_RELEASE".to_string(), "abc123".to_string());
+        env_vars.insert("SENTRY_PROJECT".to_string(), "orders".to_string());
 
-    #[test]
-    fn cross_node_with_dns_rewrites_host_to_fqdn_and_keeps_the_port() {
-        let mut vars = linked_env_vars();
+        let deploy = control_plane_deploy_variables(&plan, &env_vars);
 
-        let changed =
-            rewrite_service_host(&mut vars, "postgres-orders-db", "orders-db.temps.local");
-
+        assert_eq!(deploy["SENTRY_RELEASE"], "abc123");
+        assert_eq!(deploy["SENTRY_PROJECT"], "orders");
         assert_eq!(
-            vars["POSTGRES_URL"],
+            deploy["POSTGRES_URL"],
             "postgresql://app:pw@orders-db.temps.local:5432/orders"
         );
-        assert_eq!(vars["POSTGRES_HOST"], "orders-db.temps.local");
-        // Port and unrelated variables are untouched.
-        assert_eq!(vars["POSTGRES_PORT"], "5432");
-        assert_eq!(vars["LOG_LEVEL"], "debug");
-        assert_eq!(changed, vec!["POSTGRES_HOST", "POSTGRES_URL"]);
-    }
+        assert_eq!(deploy.len(), env_vars.len());
 
-    #[test]
-    fn cross_node_never_emits_a_private_address_and_host_port() {
-        let mut vars = linked_env_vars();
-        rewrite_service_host(&mut vars, "postgres-orders-db", "orders-db.temps.local");
-
-        // The old, permanently-broken form. Managed service ports bind to
-        // loopback on their own host, so this must never be produced again.
-        for value in vars.values() {
-            assert!(
-                !value.contains("10.100."),
-                "cross-node values must not contain a node underlay address: {value}"
-            );
-        }
-    }
-
-    #[test]
-    fn rewrite_target_is_the_fqdn_when_dns_is_enabled_and_published() {
+        // Single node: no control-plane map, the variables are used as-is.
         assert_eq!(
-            cross_node_rewrite_target(&link(Some("orders-db.temps.local"), true), true),
-            Ok("orders-db.temps.local".to_string())
-        );
-    }
-
-    #[test]
-    fn rewrite_target_is_blocked_when_cluster_dns_is_disabled() {
-        assert_eq!(
-            cross_node_rewrite_target(&link(Some("orders-db.temps.local"), true), false),
-            Err(temps_providers::CrossNodeBlockReason::ClusterDnsDisabled)
-        );
-    }
-
-    #[test]
-    fn rewrite_target_is_blocked_when_no_record_is_published() {
-        assert_eq!(
-            cross_node_rewrite_target(&link(Some("orders-db.temps.local"), false), true),
-            Err(temps_providers::CrossNodeBlockReason::DnsRecordMissing)
-        );
-    }
-
-    #[test]
-    fn rewrite_target_is_blocked_when_the_service_has_no_dns_name() {
-        assert_eq!(
-            cross_node_rewrite_target(&link(None, true), true),
-            Err(temps_providers::CrossNodeBlockReason::NoDnsName)
+            control_plane_deploy_variables(&RemoteEnvironmentPlan::default(), &env_vars),
+            env_vars
         );
     }
 
@@ -3185,6 +3284,37 @@ mod tests {
         assert!(described.contains("Cluster DNS is disabled"), "{described}");
         assert!(described.contains("Enable cluster DNS"), "{described}");
         assert_eq!(blocker.setup_path, "/settings/nodes#cluster-dns");
+    }
+
+    #[test]
+    fn a_blocker_records_the_node_the_service_runs_on() {
+        let mut on_worker = link(Some("orders-db.temps.local"), false);
+        on_worker.node_id = Some(3);
+        let blocker = CrossNodeServiceBlocker::new(
+            &on_worker,
+            temps_providers::CrossNodeBlockReason::DnsRecordMissing,
+        );
+
+        assert_eq!(blocker.node_id, Some(3));
+        assert!(!blocker.blocks_replica_on(3));
+        assert!(blocker.blocks_replica_on(4));
+    }
+
+    #[test]
+    fn a_blocker_from_an_older_job_config_blocks_every_worker() {
+        let value = serde_json::json!({
+            "service_id": 7,
+            "service_name": "orders-db",
+            "fqdn": null,
+            "detail": "d",
+            "remedy": "r",
+            "setup_path": "/storage/7"
+        });
+        let blocker: CrossNodeServiceBlocker =
+            serde_json::from_value(value).expect("old configs still parse");
+
+        assert_eq!(blocker.node_id, None);
+        assert!(blocker.blocks_replica_on(1));
     }
 
     #[test]

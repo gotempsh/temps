@@ -70,7 +70,10 @@ use utoipa::ToSchema;
 /// v9: a container whose entrypoint could not be executed because it carries
 /// file capabilities Temps drops is `entrypoint_needs_capability`, read from
 /// the deploy job's own annotation, with a `suggested_fix`.
-pub const FAILURE_CLASSIFIER_VERSION: u8 = 9;
+///
+/// v10: a Compose deployment refused because the running stack stores files in
+/// the checkout of an earlier deployment is `compose_volumes_in_checkout`.
+pub const FAILURE_CLASSIFIER_VERSION: u8 = 10;
 
 /// Marker Compose deployments put before embedded container log tails.
 const CONTAINER_LOGS_MARKER: &str = "container logs for unhealthy/stopped services:";
@@ -284,6 +287,10 @@ pub enum DeploymentFailureCode {
     /// The entrypoint binary carries file capabilities (`setcap`) that are
     /// not in the container's bounding set, so the kernel refused to exec it.
     EntrypointNeedsCapability,
+    // ── v10 ─────────────────────────────────────────────────────────────
+    /// The running Compose stack stores files in the checkout of an earlier
+    /// deployment, which the operator has to copy first.
+    ComposeVolumesInCheckout,
     Unknown,
 }
 
@@ -341,6 +348,7 @@ impl DeploymentFailureCode {
             Self::BuildNodeUnreachable => "build_node_unreachable",
             Self::StaticDeployFailed => "static_deploy_failed",
             Self::EntrypointNeedsCapability => "entrypoint_needs_capability",
+            Self::ComposeVolumesInCheckout => "compose_volumes_in_checkout",
             Self::Unknown => "unknown",
         }
     }
@@ -398,6 +406,7 @@ impl DeploymentFailureCode {
         Self::BuildNodeUnreachable,
         Self::StaticDeployFailed,
         Self::EntrypointNeedsCapability,
+        Self::ComposeVolumesInCheckout,
         Self::Unknown,
     ];
 }
@@ -805,6 +814,11 @@ pub const fn guidance_for(code: DeploymentFailureCode) -> FailureGuidance {
             "The image's entrypoint binary was marked with setcap, and Temps removes every Linux capability from project containers by default, so the kernel refused to start it. If it needs NET_BIND_SERVICE (listening on a port below 1024), allow it for this project in Container security and redeploy. Or keep full hardening: remove the file capabilities from the image (`setcap -r <binary>`) and listen on a port above 1024.",
             Some(S::ContainerSecurity),
         ),
+        C::ComposeVolumesInCheckout => (
+            "Volume data must be copied first",
+            "The running stack was started by an earlier version of Temps and stores files in its deployment checkout. The new stack would start without them, so Temps refused the deployment and does not copy or delete them for you. Run the commands in the error below on the machine that runs the stack, then deploy again. Stop the containers first, as the commands do: a copy of files that are being written, above all of a database, can be unusable.",
+            None,
+        ),
         C::StaticDeployFailed => (
             "Static files could not be published",
             "The site built, but Temps could not extract or store its files. This is usually transient or caused by the host: check free disk space on the control plane and that Docker is healthy, then redeploy. If it repeats, the deployment log shows the exact step that failed.",
@@ -1142,6 +1156,24 @@ fn classify_lowercase(raw: &str) -> DeploymentFailureClassification {
     // The deploy job's own annotation, never the container output.
     if entrypoint_capability_annotation(raw).is_some() {
         return make(S::Runtime, C::EntrypointNeedsCapability);
+    }
+
+    // The Compose job's own refusal, before any path in it is taken for a
+    // signal.
+    if phase == Some(JobPhase::Compose)
+        && [
+            "compose prepare/pull failed: ",
+            "compose deploy refused: ",
+            "compose deploy failed: ",
+        ]
+        .iter()
+        .filter_map(|prefix| executor_error.strip_prefix(prefix))
+        .any(|error| {
+            error.starts_with("compose volumes of project '")
+                && error.contains("must be copied first: ")
+        })
+    {
+        return make(S::Deploy, C::ComposeVolumesInCheckout);
     }
 
     // Persistence failures belong to the platform even when their cause is a
@@ -3181,6 +3213,35 @@ mod tests {
     fn disk_exhaustion_during_static_extraction_stays_disk_exhausted() {
         let reason = static_extract("IO error: No space left on device (os error 28)");
         assert_class(&reason, S::Resource, C::DiskExhausted);
+    }
+
+    #[test]
+    fn a_compose_stack_with_files_in_a_checkout_says_to_copy_them() {
+        let project = "temps-1-2".to_string();
+        let details = "the running stack stores files in the checkout of an earlier deployment. \
+                       Volume './oom' is in /srv/network/timeout (permission denied). Copy it"
+            .to_string();
+        let error = temps_deployer::compose::ComposeError::VolumesInCheckout { project, details };
+        let remote = temps_deployer::compose::ComposeError::Remote {
+            node_name: "worker-a".to_string(),
+            message: error.to_string(),
+            class: error.class(),
+        };
+        for error in [error.to_string(), remote.to_string()] {
+            for context in ["prepare/pull failed", "deploy refused", "deploy failed"] {
+                let reason = wrapped("deploy_compose", &format!("Compose {context}: {error}"));
+                assert_class(&reason, S::Deploy, C::ComposeVolumesInCheckout);
+            }
+            // Only as the job's own words.
+            let quoted = wrapped(
+                "deploy_compose",
+                &format!("Compose deploy failed: x {error}"),
+            );
+            assert_ne!(
+                classify_failure_reason(Some(&quoted)).code,
+                C::ComposeVolumesInCheckout
+            );
+        }
     }
 
     #[test]

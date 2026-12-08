@@ -11,21 +11,25 @@ use temps_core::{
 use utoipa::ToSchema;
 
 mod env_migration;
+mod on_demand_zone;
 mod otel_backup;
 #[cfg(test)]
 mod tests;
+mod unrouted_hosts;
 
 pub use env_migration::{
     decide_env_setting_migration, decide_secret_env_migration, record_env_setting_persisted,
     EnvMigrationLedger, EnvSecret, EnvSettingMigratedAudit, EnvSettingMigration,
     ENV_MIGRATION_LEDGER_KEY,
 };
+pub use on_demand_zone::{zone_admits, OnDemandZoneUnavailable};
 pub use otel_backup::{
     BackupExecutorSettings, OtelIngestSettings, OtelIngestSettingsError, OtelS3ArchiveSettings,
     OtelS3Credentials, DEFAULT_BACKUP_EXECUTOR_MAX_CONCURRENT, DEFAULT_OTEL_RATE_LIMIT_REQUESTS,
     DEFAULT_OTEL_RATE_LIMIT_WINDOW_SECS, DEFAULT_OTEL_S3_ARCHIVE_PREFIX,
     MAX_BACKUP_EXECUTOR_MAX_CONCURRENT,
 };
+pub use unrouted_hosts::{UnroutedHostSettings, UnroutedHostSettingsError};
 
 /// Application settings stored in the database
 /// All fields have sensible defaults for easy onboarding
@@ -52,6 +56,10 @@ pub struct AppSettings {
     #[serde(default)]
     pub public_ingress_url: Option<String>,
     pub preview_domain: String,
+    /// What a hostname under `preview_domain` that no application uses
+    /// answers: a 404, or the console for the hosts listed here.
+    #[serde(default)]
+    pub unrouted_hosts: UnroutedHostSettings,
     /// Label of a new environment's generated hostname under `preview_domain`,
     /// from `{project}` and `{env}` (ADR 058 D9). `None` means
     /// [`temps_core::public_hostname::DEFAULT_ENVIRONMENT_LABEL_TEMPLATE`]. Applies to
@@ -423,6 +431,14 @@ pub struct CloudSettings {
     #[serde(default)]
     pub telemetry_consent_bootstrapped: bool,
 
+    /// The `external_url` Temps Cloud last supplied to a control plane it
+    /// hosts (ADR-045). While `external_url` still holds it, Cloud may replace
+    /// it; a value the operator chose is never touched. Written only by
+    /// `ConfigService::apply_cloud_external_url`. `None` on a self-hosted
+    /// instance.
+    #[serde(default)]
+    pub supplied_external_url: Option<String>,
+
     /// ADR-041 §3d: hard ceiling, in bytes, on the durable span outbox that
     /// backs Cloud-primary telemetry writes.
     ///
@@ -590,6 +606,7 @@ impl Default for CloudSettings {
             // Linking never changes this explicit operator consent.
             console_access_enabled: false,
             telemetry_consent_bootstrapped: false,
+            supplied_external_url: None,
             telemetry_outbox_max_bytes: DEFAULT_CLOUD_TELEMETRY_OUTBOX_MAX_BYTES,
             // ADR-042 §3: unthrottled by default. "Activate now" is what the
             // customer paid for, and a throttle nobody asked for makes a long
@@ -1421,7 +1438,28 @@ pub struct AgentSandboxSettings {
     #[serde(default)]
     #[schema(example = 10, minimum = 1)]
     pub max_sandboxes_per_user: Option<u32>,
+    /// Days an *ephemeral* sandbox may stay stopped before Temps destroys it,
+    /// counted from when it stopped (idle expiry, or a pause through
+    /// `POST /v1/sandboxes/{id}/pause`; `POST /v1/sandboxes/{id}/stop`
+    /// destroys a sandbox at once). A sandbox paused before its idle deadline
+    /// is also kept until that deadline is this many days old, so it can stay
+    /// stopped longer than the period. An ephemeral sandbox cannot be used
+    /// while stopped, only resumed, so one left stopped keeps its container,
+    /// volumes and work directory for nothing. Workspace sandboxes, AI
+    /// application workspaces and agent-run sandboxes are never destroyed by
+    /// this. Omitted from a settings save, the stored value is kept; `null`
+    /// means the default of 7 days; `0` keeps stopped sandboxes forever.
+    #[serde(default)]
+    #[schema(example = 7, minimum = 0, maximum = 3650)]
+    pub stopped_sandbox_retention_days: Option<u32>,
 }
+
+/// How long a stopped ephemeral sandbox is kept when
+/// `agent_sandbox.stopped_sandbox_retention_days` is not set.
+pub const DEFAULT_STOPPED_SANDBOX_RETENTION_DAYS: u32 = 7;
+
+/// Highest `agent_sandbox.stopped_sandbox_retention_days` a save accepts.
+pub const MAX_STOPPED_SANDBOX_RETENTION_DAYS: u32 = 3650;
 
 /// Global AI configuration settings. Controls the default config repo
 /// containing `.claude/` directory (skills, MCP servers, plugins) that
@@ -1482,11 +1520,22 @@ impl Default for AgentSandboxSettings {
             max_memory_limit_mb: None,
             max_pids_limit: None,
             max_sandboxes_per_user: None,
+            stopped_sandbox_retention_days: None,
         }
     }
 }
 
 impl AgentSandboxSettings {
+    /// How long a stopped ephemeral sandbox is kept before it is destroyed;
+    /// `None` when stopped sandboxes are kept forever (`0` days).
+    pub fn stopped_sandbox_retention(&self) -> Option<chrono::Duration> {
+        let days = self
+            .stopped_sandbox_retention_days
+            .unwrap_or(DEFAULT_STOPPED_SANDBOX_RETENTION_DAYS)
+            .min(MAX_STOPPED_SANDBOX_RETENTION_DAYS);
+        (days > 0).then(|| chrono::Duration::days(i64::from(days)))
+    }
+
     /// Returns the per-provider config, falling back to the deprecated flat
     /// `auth_type` / `api_key_encrypted` fields when the provider entry is
     /// missing. New code reads through this helper so legacy settings rows
@@ -2532,6 +2581,7 @@ impl Default for AppSettings {
             internal_url: None,
             public_ingress_url: None,
             preview_domain: DEFAULT_LOCAL_DOMAIN.to_string(),
+            unrouted_hosts: UnroutedHostSettings::default(),
             environment_hostname_template: None,
             production_hostname_template: None,
             edge_target: None,
@@ -2853,6 +2903,17 @@ impl AppSettings {
                         .ok()
                 })
                 .unwrap_or_default();
+            // The proxy and the generic settings save read the gateway choice
+            // from here: dropping it would serve previews of a gateway an
+            // administrator turned off, and let an unrelated save turn it back
+            // on. An absent section, or one that does not parse, is the
+            // default, as the gateway's own start-up reads it.
+            let preview_gateway = value
+                .get("preview_gateway")
+                .and_then(|section| {
+                    serde_json::from_value::<PreviewGatewaySettings>(section.clone()).ok()
+                })
+                .unwrap_or_default();
             Self {
                 anonymous_telemetry_enabled,
                 expose_platform_identity,
@@ -2860,6 +2921,7 @@ impl AppSettings {
                 on_demand_tls,
                 shield,
                 managed_service_healthchecks,
+                preview_gateway,
                 ..Self::default()
             }
         })
@@ -3018,6 +3080,31 @@ impl AppSettings {
             .to_ascii_lowercase();
         temps_core::route_policy::is_at_or_below(&host, &preview)
     }
+
+    /// True when `host` is a name under the application (preview) domain
+    /// that only an application could own: strictly below the domain, and
+    /// not the console, internal or public ingress host or apex. Such a host
+    /// that routes to nothing must not fall through to the console (see
+    /// [`AppSettings::blocks_unrouted_host`]).
+    ///
+    /// Bare IPs, the apex and hosts outside the domain are never application
+    /// hosts, so first access by IP and the setup wizard keep the console.
+    pub fn is_application_host(&self, host: &str) -> bool {
+        let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty() || host.starts_with("*.") || self.is_reserved_hostname(&host) {
+            return false;
+        }
+        let preview = self
+            .preview_domain
+            .trim()
+            .trim_start_matches("*.")
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        !preview.is_empty()
+            && host != preview
+            && temps_core::route_policy::is_at_or_below(&host, &preview)
+            && self.internal_hostname().as_deref() != Some(host.as_str())
+    }
 }
 
 #[cfg(test)]
@@ -3081,6 +3168,36 @@ mod platform_hostname_tests {
         let settings = settings("", Some("https://console.example.com"));
         assert!(settings.is_platform_hostname("console.example.com"));
         assert!(!settings.is_platform_hostname("other.example.com"));
+    }
+
+    #[test]
+    fn application_hosts_are_names_below_the_domain_the_platform_does_not_own() {
+        let mut settings = settings("*.apps.example.com", Some("https://temps.apps.example.com"));
+        settings.public_ingress_url = Some("https://hooks.apps.example.com".to_string());
+        for host in [
+            "shop-production.apps.example.com",
+            "Shop-Production.Apps.Example.Com.",
+            "a.b.apps.example.com",
+        ] {
+            assert!(settings.is_application_host(host), "{host}");
+        }
+        for host in [
+            // The console and public ingress hosts, even under the domain.
+            "temps.apps.example.com",
+            "hooks.apps.example.com",
+            // The apex, hosts elsewhere, addresses and wildcards.
+            "apps.example.com",
+            "shop.example.com",
+            "myapps.example.com",
+            "203.0.113.10",
+            "localhost",
+            "host.docker.internal",
+            "*.apps.example.com",
+            "",
+        ] {
+            assert!(!settings.is_application_host(host), "{host}");
+        }
+        assert!(!self::settings("", None).is_application_host("shop.example.com"));
     }
 }
 

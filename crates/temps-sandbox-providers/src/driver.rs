@@ -775,6 +775,13 @@ impl SandboxExt for SandboxBackendDriver {
             .map_err(|e| self.fail("release orphaned resources of", name, e))
     }
 
+    async fn release_orphaned_keeping_data(&self, name: &str) -> Result<(), DriverError> {
+        self.provider
+            .release_orphaned_resources_keeping_data(name)
+            .await
+            .map_err(|e| self.fail("release orphaned resources of", name, e))
+    }
+
     async fn is_alive(&self, handle: &InstanceHandle) -> Result<bool, DriverError> {
         self.provider
             .is_alive(&self.handle(handle))
@@ -990,6 +997,17 @@ impl SandboxExt for SandboxBackendDriver {
             .harness_mcp_url(&self.handle(handle), control_plane_url, registered_url)
             .await
             .map_err(|e| self.fail("harness_mcp_url", &handle.name, e))
+    }
+
+    async fn application_network_containers(
+        &self,
+        handle: &InstanceHandle,
+        network_name: &str,
+    ) -> Result<Option<Vec<String>>, DriverError> {
+        self.provider
+            .application_network_containers(&self.handle(handle), network_name)
+            .await
+            .map_err(|e| self.fail("application_network_containers", &handle.name, e))
     }
 
     async fn configure_application_network(

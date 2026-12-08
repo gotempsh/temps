@@ -4,6 +4,7 @@
 //! Project creation, template-service instantiation and the initial deployment.
 
 use super::*;
+use crate::services::types::{NewManagedService, NewManagedServices};
 use temps_config::deployment_config::DeploymentConfigExt;
 
 pub(super) fn initial_deployment_config(
@@ -79,8 +80,60 @@ impl ProjectService {
         request: CreateProjectRequest,
         caller: &SlugClaimCaller<'_>,
     ) -> Result<Project, ProjectError> {
-        self.create_project_with_identity(request, None, caller, false, None)
+        self.create_project_with_services_as(request, NewManagedServices::default(), caller)
             .await
+            .map(|(project, _)| project)
+    }
+
+    /// [`Self::create_project_as`] that also creates managed services and
+    /// links them to the new project, undoing what it created when a step
+    /// fails.
+    ///
+    /// Every service request is checked with the rest of the request before
+    /// anything is written. If a later step fails (a service that does not
+    /// start, a variable or a link that cannot be written), the project row
+    /// goes (taking its environment, variables and links with it) and every
+    /// service this call created is deleted with its containers and volumes.
+    /// Services the request only links by id are never removed. If one of
+    /// those removals fails too, the error is `CreationRollbackIncomplete`,
+    /// naming each project or service left behind for the operator to delete.
+    ///
+    /// The caller authorizes each part as if it were requested on its own:
+    /// creating services and linking them, writing variables.
+    pub async fn create_project_with_services_as(
+        &self,
+        request: CreateProjectRequest,
+        managed_services: NewManagedServices,
+        caller: &SlugClaimCaller<'_>,
+    ) -> Result<(Project, Vec<temps_providers::ExternalServiceInfo>), ProjectError> {
+        self.create_project_with_identity(request, None, caller, false, None, managed_services)
+            .await
+    }
+
+    /// Create the project of a platform import.
+    ///
+    /// With `start` this is [`Self::create_project`]. Without it nothing is
+    /// deployed: the initial deployment is not queued, and automatic deploys
+    /// are off, so a later Git push does not start the application either
+    /// until someone turns them on or deploys it by hand.
+    pub async fn create_imported_project(
+        &self,
+        mut request: CreateProjectRequest,
+        start: bool,
+    ) -> Result<Project, ProjectError> {
+        if !start {
+            request.automatic_deploy = false;
+        }
+        self.create_project_with_identity(
+            request,
+            None,
+            &SlugClaimCaller::project_writer(),
+            !start,
+            None,
+            NewManagedServices::default(),
+        )
+        .await
+        .map(|(project, _)| project)
     }
 
     /// Create a template-backed service project from an immutable resolved
@@ -108,8 +161,16 @@ impl ProjectService {
         caller: &SlugClaimCaller<'_>,
     ) -> Result<Project, ProjectError> {
         Self::check_service_release(&request, &service_template)?;
-        self.create_project_with_identity(request, Some(service_template), caller, false, None)
-            .await
+        self.create_project_with_identity(
+            request,
+            Some(service_template),
+            caller,
+            false,
+            None,
+            NewManagedServices::default(),
+        )
+        .await
+        .map(|(project, _)| project)
     }
 
     /// Create one service of a template (ADR-051). An app's services carry
@@ -145,8 +206,10 @@ impl ProjectService {
             caller,
             defer_initial_deployment,
             instantiation_token,
+            NewManagedServices::default(),
         )
         .await
+        .map(|(project, _)| project)
     }
 
     /// Queue the first deployment of a source-built project whose creation
@@ -186,7 +249,8 @@ impl ProjectService {
         caller: &SlugClaimCaller<'_>,
         defer_initial_deployment: bool,
         instantiation_token: Option<String>,
-    ) -> Result<Project, ProjectError> {
+        managed_services: NewManagedServices,
+    ) -> Result<(Project, Vec<temps_providers::ExternalServiceInfo>), ProjectError> {
         validate_storage_aliases(&request)?;
         let mut request = request;
         if request.source_type == temps_entities::source_type::SourceType::External {
@@ -195,6 +259,7 @@ impl ProjectService {
                 || request.git_provider_connection_id.is_some()
                 || request.git_url.is_some()
                 || !request.storage_service_ids.is_empty()
+                || !managed_services.services.is_empty()
                 || service_template.is_some()
             {
                 return Err(ProjectError::InvalidInput(format!(
@@ -223,11 +288,20 @@ impl ProjectService {
         // here keeps it a 400 on the request that caused it, instead of a 500
         // from the post-insert finalize step that then rolls the project back.
         if let Some(env_vars) = request.environment_variables.as_ref() {
+            let mut seen_keys = HashSet::with_capacity(env_vars.len());
             for env_var in env_vars {
                 if env_var.key.trim().is_empty() {
                     return Err(ProjectError::InvalidInput(
                         "Environment variable names cannot be empty".to_string(),
                     ));
+                }
+                // A second value for the same name would only fail once the
+                // project (and any service created for it) exists.
+                if !seen_keys.insert(env_var.key.as_str()) {
+                    return Err(ProjectError::InvalidInput(format!(
+                        "Environment variable '{}' is given more than once for project '{}'",
+                        env_var.key, request.name
+                    )));
                 }
                 if env_var.is_secret && env_var.value.is_empty() {
                     return Err(ProjectError::InvalidInput(format!(
@@ -240,23 +314,30 @@ impl ProjectService {
         }
 
         // Verify storage service IDs exist if provided
-        if !request.storage_service_ids.is_empty() {
+        let linked_service_types = if request.storage_service_ids.is_empty() {
+            Vec::new()
+        } else {
             use temps_entities::external_services;
 
-            // Get count of matching services using SeaORM
-            let found_count = external_services::Entity::find()
+            let found = external_services::Entity::find()
                 .filter(external_services::Column::Id.is_in(request.storage_service_ids.clone()))
-                .count(self.db.as_ref())
+                .all(self.db.as_ref())
                 .await
                 .map_err(|e| ProjectError::Other(e.to_string()))?;
 
             // Verify all IDs were found
-            if found_count != request.storage_service_ids.len() as u64 {
+            if found.len() != request.storage_service_ids.len() {
                 return Err(ProjectError::InvalidInput(
                     "One or more storage service IDs not found".to_string(),
                 ));
             }
-        }
+            found
+                .into_iter()
+                .map(|service| service.service_type)
+                .collect()
+        };
+        self.validate_managed_services(&request.name, &managed_services, &linked_service_types)
+            .await?;
 
         // The instance checkbox is read only at creation time. An explicit
         // project choice takes precedence, and neither path modifies older projects.
@@ -513,20 +594,49 @@ impl ProjectService {
         // lease fails the seal and is rolled back here.
         let project_id = project_found_db.id;
         let mut project_found_db = project_found_db;
-        let initialized = match self
-            .finalize_project_creation(
-                &project_found_db,
-                request.environment_variables,
-                StorageLinks {
-                    service_ids: request.storage_service_ids,
-                    env_aliases: request.storage_service_env_aliases,
-                    claim_ids: request.storage_service_claim_ids,
-                    claim_user_id: request.storage_service_claim_user_id,
-                },
-                delivery_profile_id,
+        // Services created for this project, filled in as each one is, so a
+        // failure at any later point knows exactly what to remove.
+        let mut created_services = Vec::new();
+        let mut storage_service_ids = request.storage_service_ids;
+        let mut storage_service_env_aliases = request.storage_service_env_aliases;
+        let services_created = self
+            .create_managed_services(
+                project_id,
+                &project_found_db.name,
+                managed_services,
+                &mut created_services,
+                &mut storage_service_env_aliases,
             )
-            .await
-        {
+            .await;
+        storage_service_ids.extend(created_services.iter().map(|service| service.id));
+        let finalized = match services_created {
+            Ok(()) => {
+                self.finalize_project_creation(
+                    &project_found_db,
+                    request.environment_variables,
+                    StorageLinks {
+                        service_ids: storage_service_ids,
+                        env_aliases: storage_service_env_aliases,
+                        claim_ids: request.storage_service_claim_ids,
+                        claim_user_id: request.storage_service_claim_user_id,
+                    },
+                    delivery_profile_id,
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
+        // Who created the project, so they may later share it while it is
+        // still open to everyone (temps-teams direct access). Known only for
+        // a signed-in caller; importers and internal callers record nobody.
+        let finalized = match finalized {
+            Ok(env) => self
+                .record_project_creator(project_id, caller.creator_user_id)
+                .await
+                .map(|()| env),
+            Err(err) => Err(err),
+        };
+        let initialized = match finalized {
             Ok(env) => match (
                 pending_instantiation_token.as_deref(),
                 token_for_seal.as_deref(),
@@ -552,17 +662,9 @@ impl ProjectService {
                     project_id,
                     err
                 );
-                if let Err(cleanup_err) = temps_entities::projects::Entity::delete_by_id(project_id)
-                    .exec(self.db.as_ref())
-                    .await
-                {
-                    tracing::error!(
-                        "Failed to roll back project {} after creation error: {}",
-                        project_id,
-                        cleanup_err
-                    );
-                }
-                return Err(err);
+                return Err(self
+                    .roll_back_project_creation(project_id, &created_services, err)
+                    .await);
             }
         };
 
@@ -864,7 +966,213 @@ impl ProjectService {
             project_found_db
         };
 
-        Ok(self.map_written_project(project_found_db).await)
+        Ok((
+            self.map_written_project(project_found_db).await,
+            created_services,
+        ))
+    }
+
+    /// Check the managed services a new project asks for, before anything is
+    /// written: each one is valid for its engine, has a name no other service
+    /// has, and is not a second service of an engine the project already
+    /// links (a project links one service per engine).
+    pub(super) async fn validate_managed_services(
+        &self,
+        project_name: &str,
+        managed_services: &NewManagedServices,
+        linked_service_types: &[String],
+    ) -> Result<(), ProjectError> {
+        // The link step refuses two services of one engine. When managed
+        // services are requested, refuse it here for the existing services
+        // too, before any of them is provisioned only to be removed again.
+        let mut service_types: HashSet<String> = HashSet::new();
+        for service_type in linked_service_types {
+            if !service_types.insert(service_type.clone()) && !managed_services.services.is_empty()
+            {
+                return Err(ProjectError::InvalidInput(format!(
+                    "Project '{project_name}' links more than one {service_type} service; a project links one service per engine"
+                )));
+            }
+        }
+        let mut names: Vec<&str> = Vec::with_capacity(managed_services.services.len());
+        for NewManagedService {
+            request,
+            env_aliases,
+        } in &managed_services.services
+        {
+            let invalid = |reason: String| ProjectError::ManagedServiceInvalid {
+                project_name: project_name.to_string(),
+                service_name: request.name.clone(),
+                reason,
+            };
+            if request.name.trim().is_empty() {
+                return Err(invalid("a managed service needs a name".to_string()));
+            }
+            if names
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&request.name))
+            {
+                return Err(invalid(
+                    "the name is given to more than one service".to_string(),
+                ));
+            }
+            names.push(&request.name);
+            if request.topology != "standalone" || request.node_id.is_some() {
+                return Err(invalid(
+                    "only a standalone service on this server can be created with a project; create the service on its own and link it by id"
+                        .to_string(),
+                ));
+            }
+            let service_type = request.service_type.to_string();
+            if !service_types.insert(service_type.clone()) {
+                return Err(invalid(format!(
+                    "the project already gets a {service_type} service, and a project links one service per engine"
+                )));
+            }
+            temps_providers::services::validate_env_aliases(0, 0, env_aliases)
+                .map_err(|error| invalid(error.to_string()))?;
+            self.external_service_manager
+                .validate_create_request(request)
+                .map_err(|error| invalid(error.to_string()))?;
+            match self
+                .external_service_manager
+                .get_service_by_name(&request.name)
+                .await
+            {
+                Ok(existing) => {
+                    return Err(ProjectError::ManagedServiceNameTaken {
+                        project_name: project_name.to_string(),
+                        service_name: request.name.clone(),
+                        existing_service_id: existing.id,
+                    })
+                }
+                Err(temps_providers::ExternalServiceError::ServiceNotFoundByName { .. }) => {}
+                Err(error) => {
+                    return Err(ProjectError::DatabaseError {
+                        reason: format!(
+                            "Failed to check whether managed service name '{}' for project '{project_name}' is free: {error}",
+                            request.name
+                        ),
+                    })
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Create the managed services a new project asked for, one at a time,
+    /// pushing each onto `created` as soon as it exists and recording its
+    /// link aliases. Stops at the first failure; the caller removes what
+    /// `created` holds.
+    async fn create_managed_services(
+        &self,
+        project_id: i32,
+        project_name: &str,
+        managed_services: NewManagedServices,
+        created: &mut Vec<temps_providers::ExternalServiceInfo>,
+        env_aliases: &mut BTreeMap<i32, BTreeMap<String, String>>,
+    ) -> Result<(), ProjectError> {
+        let NewManagedServices {
+            services,
+            created_by_user_id,
+        } = managed_services;
+        for NewManagedService {
+            request,
+            env_aliases: aliases,
+        } in services
+        {
+            let service_name = request.name.clone();
+            let result = match created_by_user_id {
+                Some(user_id) => {
+                    self.external_service_manager
+                        .create_service_for_user(request, user_id)
+                        .await
+                }
+                None => self.external_service_manager.create_service(request).await,
+            };
+            let service = result.map_err(|error| {
+                managed_service_creation_error(project_id, project_name, &service_name, error)
+            })?;
+            info!(
+                project_id,
+                service_id = service.id,
+                service_name = %service_name,
+                "Created managed service {} ('{}') for project {}",
+                service.id,
+                service_name,
+                project_id
+            );
+            if !aliases.is_empty() {
+                env_aliases.insert(service.id, aliases);
+            }
+            created.push(service);
+        }
+        Ok(())
+    }
+
+    /// Undo a project creation that failed after its row was inserted: the
+    /// row (its environment, variables and service links go with it), then
+    /// every service `created_services` lists, with its containers and
+    /// volumes. Returns the error to give the caller: `cause` when everything
+    /// was removed, or one that names what is left when something was not.
+    pub(super) async fn roll_back_project_creation(
+        &self,
+        project_id: i32,
+        created_services: &[temps_providers::ExternalServiceInfo],
+        cause: ProjectError,
+    ) -> ProjectError {
+        let mut leftovers = Vec::new();
+        if let Err(cleanup_err) = temps_entities::projects::Entity::delete_by_id(project_id)
+            .exec(self.db.as_ref())
+            .await
+        {
+            tracing::error!(
+                "Failed to roll back project {} after creation error: {}",
+                project_id,
+                cleanup_err
+            );
+            leftovers.push(format!("project {project_id} ({cleanup_err})"));
+        }
+        for service in created_services {
+            // With its links, in case the project row could not be removed:
+            // this call created both, so it may remove both.
+            if let Err(cleanup_err) = self
+                .external_service_manager
+                .delete_service_and_links(service.id, &[project_id])
+                .await
+            {
+                tracing::error!(
+                    project_id,
+                    service_id = service.id,
+                    "Failed to remove managed service {} ('{}') created for project {} after its creation failed: {}",
+                    service.id,
+                    service.name,
+                    project_id,
+                    cleanup_err
+                );
+                leftovers.push(format!(
+                    "managed service {} ('{}') ({cleanup_err})",
+                    service.id, service.name
+                ));
+            } else {
+                info!(
+                    project_id,
+                    service_id = service.id,
+                    "Removed managed service {} created for project {} after its creation failed",
+                    service.id,
+                    project_id
+                );
+            }
+        }
+        if leftovers.is_empty() {
+            cause
+        } else {
+            ProjectError::CreationRollbackIncomplete {
+                project_id,
+                cause: Box::new(cause),
+                leftovers: leftovers.join(", "),
+            }
+        }
     }
 
     /// The project holding instantiation token `token`, under either its
@@ -970,6 +1278,31 @@ impl ProjectService {
                 ),
             })?;
         Ok(result.rows_affected > 0)
+    }
+
+    /// Records `creator_user_id` as the creator of `project_id`; nothing when
+    /// the creator is unknown.
+    async fn record_project_creator(
+        &self,
+        project_id: i32,
+        creator_user_id: Option<i32>,
+    ) -> Result<(), ProjectError> {
+        let Some(user_id) = creator_user_id else {
+            return Ok(());
+        };
+        temps_entities::project_creators::ActiveModel {
+            project_id: Set(project_id),
+            user_id: Set(user_id),
+            created_at: Set(chrono::Utc::now()),
+        }
+        .insert(self.db.as_ref())
+        .await
+        .map_err(|error| ProjectError::DatabaseError {
+            reason: format!(
+                "Failed to record user {user_id} as the creator of project {project_id}: {error}"
+            ),
+        })?;
+        Ok(())
     }
 
     /// Post-insert steps for `create_project`. Returns the default environment
@@ -1180,5 +1513,32 @@ impl ProjectService {
         );
 
         Ok(())
+    }
+}
+
+/// The project error for a managed service that could not be created for
+/// project `project_id`. A name another request took after the check made
+/// before the project was created is the same 409 conflict that check
+/// reports; anything else is a failed creation.
+pub(super) fn managed_service_creation_error(
+    project_id: i32,
+    project_name: &str,
+    service_name: &str,
+    error: temps_providers::ExternalServiceError,
+) -> ProjectError {
+    match error {
+        temps_providers::ExternalServiceError::ServiceNameConflict {
+            existing_service_id,
+            ..
+        } => ProjectError::ManagedServiceNameTaken {
+            project_name: project_name.to_string(),
+            service_name: service_name.to_string(),
+            existing_service_id,
+        },
+        error => ProjectError::ManagedServiceCreationFailed {
+            project_id,
+            service_name: service_name.to_string(),
+            reason: error.to_string(),
+        },
     }
 }

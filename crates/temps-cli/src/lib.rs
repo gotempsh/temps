@@ -15,6 +15,7 @@
 pub mod commands;
 pub(crate) mod database_url_source;
 mod docker_context;
+mod file_limit;
 pub mod otel_export;
 pub(crate) mod server_secrets;
 pub(crate) mod service_definition;
@@ -536,6 +537,17 @@ fn reports_database_url_source(command: &Commands) -> bool {
     matches!(command, Commands::Serve(_) | Commands::Proxy(_))
 }
 
+/// The long-running servers that hold a descriptor per connection, named for
+/// the log line; `None` for every other command.
+fn server_needing_file_descriptors(command: &Commands) -> Option<&'static str> {
+    match command {
+        Commands::Serve(_) => Some("serve"),
+        Commands::Proxy(_) => Some("proxy"),
+        Commands::Agent(_) => Some("agent"),
+        _ => None,
+    }
+}
+
 pub fn run(extra_plugins: Vec<Box<dyn temps_core::plugin::TempsPlugin>>) -> anyhow::Result<()> {
     // Mutates the environment, so it runs before anything can spawn a thread.
     let docker_context = docker_context::adopt_active_docker_context();
@@ -560,6 +572,9 @@ pub fn run(extra_plugins: Vec<Box<dyn temps_core::plugin::TempsPlugin>>) -> anyh
     };
     install_tracing_with_otel(&cli.log_level, &cli.log_format, "", otel.layer.take());
     otel.report();
+    if let Some(server) = server_needing_file_descriptors(&cli.command) {
+        file_limit::raise_and_report(server);
+    }
     // Logs go to stdout, so these notices are kept to the long-running
     // services they are about: a one-shot command such as
     // `temps api-key --output-format json` must print only its result.
@@ -603,7 +618,10 @@ mod argv_scrub_tests {
 
     use clap::Parser;
 
-    use super::{positional_secrets, reports_database_url_source, scrub_argv_raw, Cli};
+    use super::{
+        positional_secrets, reports_database_url_source, scrub_argv_raw,
+        server_needing_file_descriptors, Cli,
+    };
 
     /// Run [`scrub_argv_raw`] over an owned copy of `args`, as the process
     /// argv would be, and return what is left.
@@ -754,6 +772,37 @@ mod argv_scrub_tests {
         .unwrap();
         assert!(reports_database_url_source(&proxy.command));
     }
+
+    /// The servers that hold a descriptor per connection raise their
+    /// open-file limit; one-shot commands leave the shell's limit alone.
+    #[test]
+    fn only_long_running_servers_raise_the_open_file_limit() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args).unwrap().command;
+        let url = "postgres://localhost/temps";
+        assert_eq!(
+            server_needing_file_descriptors(&parse(&["temps", "serve", "--database-url", url])),
+            Some("serve")
+        );
+        assert_eq!(
+            server_needing_file_descriptors(&parse(&["temps", "proxy", "--database-url", url])),
+            Some("proxy")
+        );
+        assert_eq!(
+            server_needing_file_descriptors(&parse(&["temps", "agent"])),
+            Some("agent")
+        );
+        assert_eq!(
+            server_needing_file_descriptors(&parse(&[
+                "temps",
+                "api-key",
+                "--database-url",
+                url,
+                "--name",
+                "scripted",
+            ])),
+            None
+        );
+    }
 }
 
 #[cfg(test)]
@@ -832,6 +881,7 @@ mod command_tree_tests {
             "agent labels list",
             "agent labels set",
             "agent labels unset",
+            "agent leave",
             "agent service install",
             "agent service status",
             "agent service uninstall",
@@ -846,6 +896,7 @@ mod command_tree_tests {
             "deploy git",
             "deploy image",
             "deploy static",
+            "doctor docker-pools",
             "doctor mesh",
             "domain add",
             "domain cert-status",

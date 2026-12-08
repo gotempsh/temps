@@ -6,7 +6,13 @@ import {
   addTeamMember,
   createTeam,
   deleteTeam,
+  getMyProjectAccess,
   getProjects,
+  grantDirectAccess,
+  listProjectPeople,
+  lookupProjectUser,
+  revokeDirectAccess,
+  updateDirectAccess,
   getTeam,
   getTeamMember,
   getProjectAccess,
@@ -25,6 +31,7 @@ import {
 import { endpoint } from '../../lib/endpoint.js'
 import type {
   ProjectAccessResponse,
+  ProjectPersonResponse,
   TeamMemberResponse,
   TeamResponse,
   TeamRole
@@ -199,6 +206,55 @@ export function registerTeamsCommands(program: Command): void {
     .option('-y, --yes', 'Skip confirmation')
     .action(revokeAccessAction)
 
+  // --- people with direct access ---
+
+  access
+    .command('me')
+    .description('Show your role and permissions on a project')
+    .option('-p, --project <project>', 'Project slug or ID')
+    .option('--json', 'Output in JSON format')
+    .action(myAccessAction)
+
+  access
+    .command('people')
+    .description('List everyone who can reach a project, and how')
+    .option('-p, --project <project>', 'Project slug or ID')
+    .option('--page <page>', 'Page number', '1')
+    .option('--page-size <size>', 'Results per page (max 100)', '20')
+    .option('--json', 'Output in JSON format')
+    .action(listPeopleAction)
+
+  access
+    .command('lookup')
+    .description('Find someone to share a project with, by exact email or name')
+    .option('-p, --project <project>', 'Project slug or ID')
+    .option('--email <email>', 'Their email address')
+    .option('--name <name>', 'Their exact display name')
+    .option('--json', 'Output in JSON format')
+    .action(lookupPersonAction)
+
+  access
+    .command('share <person>')
+    .description('Give one person access to a project (user id, email or exact name)')
+    .option('-p, --project <project>', 'Project slug or ID')
+    .option('-r, --role <role>', `Their role on the project (${TEAM_ROLES.join('|')})`)
+    .option('--json', 'Output in JSON format')
+    .action(sharePersonAction)
+
+  access
+    .command('change <person>')
+    .description("Change a person's role on a project")
+    .option('-p, --project <project>', 'Project slug or ID')
+    .option('-r, --role <role>', `New role (${TEAM_ROLES.join('|')})`)
+    .option('--json', 'Output in JSON format')
+    .action(changePersonAction)
+
+  access
+    .command('unshare <person>')
+    .description("Take away a person's direct access to a project")
+    .option('-p, --project <project>', 'Project slug or ID')
+    .option('-y, --yes', 'Skip confirmation')
+    .action(unsharePersonAction)
 }
 
 // ---------------------------------------------------------------------------
@@ -846,5 +902,233 @@ async function revokeAccessAction(
   newline()
   success(`Revoked '${teamRef}' access to project ${projectId}`)
   warning('Removing the last grant makes this project unrestricted again')
+  newline()
+}
+
+// ---------------------------------------------------------------------------
+// People with direct access
+//
+// A project's owners and admins manage these; none of it needs an instance
+// administrator, so a person is found through the project's own lookup, not
+// the admin-only user list.
+// ---------------------------------------------------------------------------
+
+/** How a person argument is looked up: by id, email, or exact name. */
+export function personQuery(ref: string): { user_id: number } | { email: string } | { name: string } {
+  const value = ref.trim()
+  if (/^\d+$/.test(value)) {
+    return { user_id: Number(value) }
+  }
+  return value.includes('@') ? { email: value } : { name: value }
+}
+
+async function resolvePersonId(projectId: number, ref: string): Promise<number> {
+  const query = personQuery(ref)
+  if ('user_id' in query) {
+    return query.user_id
+  }
+  const { data, error } = await lookupProjectUser({
+    client,
+    path: { project_id: projectId },
+    query
+  })
+  if (error || !data) {
+    throw new Error(getErrorMessage(error))
+  }
+  return data.id
+}
+
+async function myAccessAction(options: ProjectOption): Promise<void> {
+  await requireAuth()
+  await setupClient()
+  const projectId = await resolveProjectId(options.project)
+  const { data, error } = await getMyProjectAccess({ client, path: { project_id: projectId } })
+  if (error || !data) {
+    throw new Error(getErrorMessage(error))
+  }
+  if (options.json) {
+    json(data)
+    return
+  }
+  newline()
+  header(`${icons.info} Your access to project ${projectId}`)
+  keyValue('Role', data.role ?? 'none')
+  keyValue('Restricted', data.restricted ? 'yes' : 'no, open to everyone')
+  keyValue('Can share', data.can_manage_access ? 'yes' : 'no')
+  keyValue('Created it', data.is_creator ? 'yes' : 'no')
+  if (data.is_instance_admin) {
+    keyValue('Instance admin', 'yes')
+  }
+  keyValue('Permissions', data.permissions.join(', ') || '(none)')
+  newline()
+}
+
+async function listPeopleAction(
+  options: { page?: string; pageSize?: string } & ProjectOption
+): Promise<void> {
+  await requireAuth()
+  await setupClient()
+  const page = parseIntegerFlag(options.page ?? '1', '--page', 1)
+  const page_size = parseIntegerFlag(options.pageSize ?? '20', '--page-size', 1, 100)
+  const result = await withSpinner('Fetching people with access...', async () => {
+    const projectId = await resolveProjectId(options.project)
+    const { data, error } = await listProjectPeople({
+      client,
+      path: { project_id: projectId },
+      query: { page, page_size }
+    })
+    if (error || !data) {
+      throw new Error(getErrorMessage(error))
+    }
+    return data
+  })
+  if (options.json) {
+    json(result)
+    return
+  }
+  newline()
+  header(`${icons.info} People with access to project ${result.project_id} (${result.total})`)
+  if (result.created_by) {
+    info(`Created by ${result.created_by.name}`)
+  }
+  if (!result.restricted) {
+    info('Not shared with anyone: everyone on this Temps can reach it')
+    info('Share it with: bunx @temps-sdk/cli access share <email> --role viewer')
+    newline()
+    return
+  }
+  printTable(
+    result.people,
+    [
+      { header: 'Name', accessor: (p) => p.user.name },
+      { header: 'User ID', accessor: (p) => String(p.user.id), width: 9 },
+      { header: 'Role', accessor: (p) => p.role ?? 'custom' },
+      { header: 'Direct', accessor: (p) => p.direct_role ?? '-' },
+      { header: 'Shared by', accessor: (p) => p.granted_by?.name ?? '-' },
+      {
+        header: 'Teams',
+        accessor: (p) =>
+          p.teams.map((t) => `${t.team_name} (${t.role ?? 'custom'})`).join(', ') || '-'
+      }
+    ] as TableColumn<ProjectPersonResponse>[],
+    { style: 'minimal' }
+  )
+  newline()
+}
+
+async function lookupPersonAction(
+  options: { email?: string; name?: string } & ProjectOption
+): Promise<void> {
+  await requireAuth()
+  await setupClient()
+  if (!options.email === !options.name) {
+    throw new Error('Pass exactly one of --email or --name')
+  }
+  const projectId = await resolveProjectId(options.project)
+  const { data, error } = await lookupProjectUser({
+    client,
+    path: { project_id: projectId },
+    query: options.email ? { email: options.email } : { name: options.name }
+  })
+  if (error || !data) {
+    throw new Error(getErrorMessage(error))
+  }
+  if (options.json) {
+    json(data)
+    return
+  }
+  newline()
+  keyValue('User ID', String(data.id))
+  keyValue('Name', data.name)
+  newline()
+}
+
+async function sharePersonAction(
+  personRef: string,
+  options: { role?: string } & ProjectOption
+): Promise<void> {
+  await requireAuth()
+  await setupClient()
+  const role = options.role ? parseRole(options.role) : await promptRole('Their role on the project')
+  const access = await withSpinner('Sharing...', async () => {
+    const projectId = await resolveProjectId(options.project)
+    const user_id = await resolvePersonId(projectId, personRef)
+    const { data, error } = await grantDirectAccess({
+      client,
+      path: { project_id: projectId },
+      body: { user_id, role }
+    })
+    if (error || !data) {
+      throw new Error(getErrorMessage(error))
+    }
+    return data
+  })
+  if (options.json) {
+    json(access)
+    return
+  }
+  newline()
+  success(`Shared project ${access.project_id} with ${access.user.name} as ${access.role}`)
+  newline()
+}
+
+async function changePersonAction(
+  personRef: string,
+  options: { role?: string } & ProjectOption
+): Promise<void> {
+  await requireAuth()
+  await setupClient()
+  const role = options.role ? parseRole(options.role) : await promptRole('Their new role on the project')
+  const access = await withSpinner('Changing role...', async () => {
+    const projectId = await resolveProjectId(options.project)
+    const user_id = await resolvePersonId(projectId, personRef)
+    const { data, error } = await updateDirectAccess({
+      client,
+      path: { project_id: projectId, user_id },
+      body: { role }
+    })
+    if (error || !data) {
+      throw new Error(getErrorMessage(error))
+    }
+    return data
+  })
+  if (options.json) {
+    json(access)
+    return
+  }
+  newline()
+  success(`${access.user.name} is now ${access.role} on project ${access.project_id}`)
+  newline()
+}
+
+async function unsharePersonAction(
+  personRef: string,
+  options: { yes?: boolean } & ProjectOption
+): Promise<void> {
+  await requireAuth()
+  await setupClient()
+  const projectId = await resolveProjectId(options.project)
+  const user_id = await resolvePersonId(projectId, personRef)
+  if (!options.yes) {
+    const confirmed = await promptConfirm({
+      message: `Take away ${personRef}'s direct access to project ${projectId}?`,
+      default: false
+    })
+    if (!confirmed) {
+      info('Cancelled')
+      return
+    }
+  }
+  await withSpinner('Removing access...', async () => {
+    const { error } = await revokeDirectAccess({
+      client,
+      path: { project_id: projectId, user_id }
+    })
+    if (error) {
+      throw new Error(getErrorMessage(error))
+    }
+  })
+  newline()
+  success(`Removed ${personRef}'s direct access to project ${projectId}`)
   newline()
 }

@@ -81,6 +81,7 @@ import {
   getModelCatalog,
   getPendingAction,
   getPricing,
+  getProjectAiUsage,
   getProjectLimits,
   getProviderKey,
   getSuggestionDefault,
@@ -1178,6 +1179,16 @@ export function registerAiEndpoints(program: Command): void {
       model: 'string',
       provider_id: 'string',
       thinking_level: 'string',
+    },
+  })
+
+  endpoint(group, getProjectAiUsage, {
+    name: "gateway usage project",
+    description: "A project's own AI usage, its limits and this month's spend (anyone who may read the project)",
+    path: { project_id: 'project' },
+    query: {
+      from: { kind: 'string', help: "ISO 8601 start time (defaults to 24h ago)" },
+      to: { kind: 'string', help: "ISO 8601 end time (defaults to now)" },
     },
   })
 

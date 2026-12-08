@@ -27,6 +27,7 @@ import {
 } from './workspace-source.js'
 import { shellAction } from './shell.js'
 import { registerSandboxRecordingCommands } from './recording.js'
+import { registerSandboxProjectCommand } from './project.js'
 import {
   buildEgressPolicy,
   buildPreviewAccessBody,
@@ -670,6 +671,7 @@ export function registerSandboxCommands(program: Command): void {
     .action(egressAction)
 
   registerSandboxRecordingCommands(sandbox)
+  registerSandboxProjectCommand(sandbox)
 
   // ── Filesystem subgroup ──
   const fs = sandbox.command('fs').description('Filesystem operations inside a sandbox')
@@ -1314,6 +1316,26 @@ function allowedIds(data: SandboxPlacementResponse): number[] | null {
   return data.allowed_node_ids ?? null
 }
 
+/**
+ * The warning for a saved allow-list that leaves sandboxes created without a
+ * node nowhere to go, or `null` when they can be placed. Every command that
+ * reads or writes the list prints it on stderr, `--json` included, so
+ * scripts see it without corrupting stdout.
+ */
+export function automaticPlacementWarning(data: SandboxPlacementResponse): string | null {
+  if (data.automatic_placement?.available !== false) return null
+  return (
+    `${data.automatic_placement.reason ?? 'New sandboxes created without a node will fail.'} ` +
+    'Allow the control plane or a worker that is not dedicated, or create every sandbox with `--node <worker>`.'
+  )
+}
+
+/** Print [`automaticPlacementWarning`] when there is one. */
+function warnAutomaticPlacement(data: SandboxPlacementResponse): void {
+  const text = automaticPlacementWarning(data)
+  if (text) warning(text)
+}
+
 function printPlacement(data: SandboxPlacementResponse): void {
   const allowed = allowedIds(data)
   newline()
@@ -1331,7 +1353,10 @@ function printPlacement(data: SandboxPlacementResponse): void {
     { header: 'Name', key: 'name', color: (v) => colors.bold(v) },
     { header: 'Status', key: 'status', color: (v) => (v === 'active' ? colors.success(v) : colors.warning(v)) },
     { header: 'Allowed', accessor: (n) => (n.allowed ? 'yes' : 'no') },
-    { header: 'Sandboxes', accessor: (n) => String(n.live_sandboxes) },
+    // Older servers only send `live_sandboxes`, which counts stopped
+    // sandboxes as well: show it as unknown rather than as running.
+    { header: 'Running', accessor: (n) => (n.running_sandboxes === undefined ? '?' : String(n.running_sandboxes)) },
+    { header: 'Stopped', accessor: (n) => (n.stopped_sandboxes === undefined ? '?' : String(n.stopped_sandboxes)) },
     {
       header: 'Note',
       accessor: (n) =>
@@ -1345,6 +1370,10 @@ function printPlacement(data: SandboxPlacementResponse): void {
     },
   ]
   printTable(data.nodes, columns, { style: 'minimal' })
+  if (automaticPlacementWarning(data)) {
+    newline()
+    warnAutomaticPlacement(data)
+  }
   if (data.nodes.length === 1) {
     newline()
     info(
@@ -1362,6 +1391,7 @@ async function nodesListAction(options: { json?: boolean }): Promise<void> {
     apiRequest<SandboxPlacementResponse>(api, '/placement'),
   )
   if (options.json) {
+    warnAutomaticPlacement(data)
     json(data)
     return
   }
@@ -1417,7 +1447,7 @@ export function controlPlaneExclusionWarning(
   }
   return (
     'The control plane will no longer take new sandboxes: sandboxes created without --node go to ' +
-    'the allowed worker with the fewest sandboxes. On worker nodes the agent runtime (Fleet), ' +
+    'the allowed worker with the fewest sandboxes (never a dedicated one). On worker nodes the agent runtime (Fleet), ' +
     'snapshots, disk resize and volumes are not available yet. ' +
     'Managed AI application workspaces still always run on the control plane.'
   )
@@ -1445,6 +1475,7 @@ async function applyPlacement(
     }),
   )
   if (options.json) {
+    warnAutomaticPlacement(data)
     json(data)
     return
   }

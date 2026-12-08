@@ -5,11 +5,12 @@
 //! can work at all.
 //!
 //! Every deployment receives `TEMPS_API_URL`: the instance's external URL
-//! with `/api`. The same address carries its telemetry (`OTEL_EXPORTER_OTLP_ENDPOINT`)
-//! and its error reports. An instance whose external URL was never set, or
-//! is a name for "this machine", hands every container an address that
-//! points back at the container itself: nothing it sends arrives, and
-//! nothing says so.
+//! with `/api`. Its telemetry (`OTEL_EXPORTER_OTLP_ENDPOINT`) and its error
+//! reports go to the same address unless a public ingress URL is set, which
+//! they use instead (`ConfigService::workload_reporting_base_url`). An external URL that was never set, or is a name
+//! for "this machine", would point every container back at itself, so the
+//! configuration service hands containers the internal URL instead
+//! (`ConfigService::workload_api_base_url`) and classifies that.
 //!
 //! This module answers the part that needs no network: is the address one a
 //! container could ever reach. Whether the path is open right now is probed

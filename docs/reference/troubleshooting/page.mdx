@@ -38,13 +38,13 @@ It checks, in order:
 |---------|----------------|
 | Version | Installed version and whether a newer release exists |
 | Data Directory | The data directory exists and is writable, the `encryption_key` and `auth_secret` files are present and valid, the GeoLite2 database and the `logs` directory |
-| Docker | The daemon answers, the host OS and number of running containers, BuildKit support, and the Docker network for workloads (`temps-app-network` by default) |
+| Docker | The daemon answers, the host OS and number of running containers, BuildKit support, the Docker network for workloads (`temps-app-network` by default), and how many networks Docker can still create (its address pools) |
 | Database | TCP reachability, connection, server version, the TimescaleDB extension, and pending migrations |
 | Application | External URL, preview domain, Let's Encrypt contact email, DNS provider, GeoLite2 freshness, Git providers |
 | Multi-node networking | Workers, the control-plane overlay and managed-service DNS (only relevant with worker nodes) |
 | Connectivity | Outbound HTTPS to GitHub, Docker Hub and Let's Encrypt |
 
-Without `TEMPS_DATABASE_URL` (or `--database-url`), the database and application checks are skipped. Each check times out after 5 seconds. `temps doctor` always exits with status 0, so read the `FAIL` and `WARN` lines rather than relying on the exit code. `temps doctor mesh` checks the WireGuard mesh and does exit non-zero when a check fails.
+Without `TEMPS_DATABASE_URL` (or `--database-url`), the database and application checks are skipped. Each check times out after 5 seconds. `temps doctor` always exits with status 0, so read the `FAIL` and `WARN` lines rather than relying on the exit code. `temps doctor mesh` checks the WireGuard mesh and does exit non-zero when a check fails. `temps doctor docker-pools` checks only Docker's address pools; see [Docker runs out of networks](#docker-address-pools).
 
 ---
 
@@ -269,7 +269,171 @@ Worker nodes have no database to read the retention settings from, so they apply
 
 You can also run `docker system df` to see what is using space, and remove unused images. Do not remove images or volumes that belong to running deployments or managed services.
 
-When debugging a build, `TEMPS_DEPLOYMENT_KEEP_TEMP_FILES` keeps the working directories under `/tmp/temps-deployments/` after each deployment. Unset it afterwards: with it set, nothing in that directory is ever cleaned up.
+Each deployment works in its own directory under `<data_dir>/deployment-scratch/`: the repository checkout or the uploaded source, the build context sent to Docker, and images on their way to another node. Temps removes it when the deployment ends. A directory that a killed server left behind is not removed by Temps. On Linux the server log names it once, with its size, and it is listed in [`kept-directories.json`](#tmp-kept) until you remove it: nothing in `deployment-scratch` is removed but by the deployment that created it.
+
+When debugging a build, `TEMPS_DEPLOYMENT_KEEP_TEMP_FILES` keeps the checkout or extracted source of each deployment; build contexts and image transfers are still removed. Unset it afterwards and restart Temps. The kept directories are then, on Linux, listed like any other leftover, for you to remove.
+
+### `/tmp` fills up, or memory use is high with nothing running {{ anchor: true, id: 'tmp' }}
+
+Older versions of Temps put checkouts in `/tmp/temps-deployments/` and uploaded source in `/tmp/uploaded-source-*`. On distributions where `/tmp` is in memory (Debian 13 and others with systemd's `tmp.mount`), that takes memory away from your workloads. To check:
+
+```bash
+findmnt /tmp                        # FSTYPE tmpfs: /tmp is in memory
+sudo du -sh /tmp/temps-deployments/* /tmp/uploaded-source-* 2>/dev/null
+```
+
+Upgrade Temps. Checkouts, uploaded source, image transfers and the build contexts of the server no longer use `/tmp`. Builds on worker nodes still write their context to the temp directory of the worker, and it is freed when the build ends. A Temps that runs as root removes what it can prove to be leftovers there. **Temps removes a directory from `/tmp` only after the same process has watched it unchanged for 24 hours.** A restart of Temps begins the 24 hours again, so a server that is restarted every day removes nothing. In that time the server log names the directories that qualify so far, with their size. One that changed recently is not named and can qualify later, so follow the steps below instead of waiting for the log.
+
+#### Rescue data before you upgrade {{ anchor: true, id: 'rescue-tmp' }}
+
+Do this if you deploy Docker Compose stacks with relative volumes, such as `./data:/var/lib/postgresql/data`. Compose runs in the checkout, so such a volume can be a directory inside it: always in versions before 0.1.0-beta.56, and later when the directory exists in the repository. Temps never removes a directory of a deployment that ran or may have run Compose, but on a tmpfs a reboot of the host loses it whether you upgrade or not.
+
+1. List what containers mount there, and the containers that mount all of `/tmp`. Keep what they use for as long as the containers exist:
+
+   ```bash
+   sudo bash <<'EOF'
+   ids=$(docker ps -aq) || { echo "CANNOT LIST CONTAINERS: stop here"; exit 1; }
+   mounts=$([ -z "$ids" ] || docker inspect \
+     --format '{{range .Mounts}}{{$.Name}} {{.Source}}{{"\n"}}{{end}}' $ids) ||
+     { echo "CANNOT READ CONTAINERS: stop here"; exit 1; }
+   found=0
+   while read -r name source; do
+     [ -n "$source" ] || continue
+     real=$(realpath -m -- "$source") || { echo "CANNOT RESOLVE $source: stop here"; exit 1; }
+     case "$source $real" in
+       *temps-deployments*|*uploaded-source*) echo "$name $source -> $real"; found=1 ;;
+     esac
+     for all in "$source" "$real"; do
+       case ${all%/} in
+         ''|/tmp) echo "$name $source -> $real: ALL OF IT"; found=1; break ;;
+       esac
+     done
+   done <<<"$mounts"
+   [ $found = 1 ] || echo "NO CONTAINER USES THEM"
+   EOF
+   ```
+
+   Go on only if it lists containers or prints `NO CONTAINER USES THEM`. A container with `ALL OF IT` mounts `/tmp` or the whole host. It can use any of these directories when it starts, so keep them unless you know that it does not (one that only watches the host, for example).
+
+2. Find files that databases write:
+
+   ```bash
+   sudo find /tmp/temps-deployments /tmp/uploaded-source-* \( -name PG_VERSION -o -name ibdata1 \
+     -o -name mongod.lock -o -name 'WiredTiger*' -o -name '*.rdb' -o -name '*.aof' \
+     -o -name '*.sqlite*' -o -name '*.db' \) 2>/dev/null
+   ```
+
+3. Stop the stack, so that its files are complete, and copy the directory to disk, with its owners:
+
+   ```bash
+   source=   # the stack's directory that step 1 shows for the container, in quotes
+   backups=/var/backups/temps-rescue
+   backup=$backups/$(date +%s)
+   data=$(sudo realpath -e -- "$source") &&   # where a link leads
+     sudo test -d "$data" &&
+     case $data in
+       /|/tmp|/tmp/temps-deployments) echo "NOT ONE STACK'S DIRECTORY: $data"; false ;;
+     esac &&
+     sudo mkdir -p "$backups" &&
+     case $(findmnt -n -o FSTYPE --target "$backups") in
+       ''|tmpfs|ramfs|overlay) echo "NOT ON DISK: $backups"; false ;;
+     esac &&
+     sudo mkdir -- "$backup" &&
+     sudo cp -a -- "$data/." "$backup/" &&
+     sudo find "$backup" -type l -printf 'LINK, NOT COPIED: %p -> %l\n' &&
+     echo "COPIED $data to $backup"
+   ```
+
+   Do this for each directory that step 1 shows for the stack. For a container with `ALL OF IT`, step 1 shows `/` or `/tmp`, not where the stack keeps its data: copy the stack's own checkout or uploaded source instead, the directory that holds its Compose file. If you cannot tell which one that is, stop and keep them all. Each try gets a backup of its own. If it does not print `COPIED`, do not rely on what is in it: fix the cause (a full disk, for example, or `backups` on a filesystem in memory), remove that backup and try again. What a link leads to is not copied with it: copy it, too, if it is outside the directory.
+
+To make Temps keep everything in `/tmp`, start it with `TEMPS_DEPLOYMENT_KEEP_TEMP_FILES=1` until you are done. It also keeps the checkouts and extracted source of new deployments, but not their build contexts and image transfers.
+
+#### What Temps removes from `/tmp` {{ anchor: true, id: 'tmp-removed' }}
+
+Only directories with exactly the names older versions gave them, directly in one of two places: `/tmp/temps-deployments/deployment-<id>-<time>` (with or without a suffix of 12 digits and letters) and `/tmp/uploaded-source-<project>-<uuid>`. Both places are fixed in the program. The data directory, `TMPDIR`, settings and the database do not change where it removes anything, and it never removes `/tmp`, `/tmp/temps-deployments` or anything outside them.
+
+A directory is removed only if all of this holds:
+
+- Temps runs as root on Linux, and root owns `/tmp`, the directory and everything in it. Neither `/tmp` nor `/tmp/temps-deployments` is a link, and other users cannot rename what is in them. Temps removes nothing if `/tmp` is a bind mount or is also mounted elsewhere (a container, systemd's `PrivateTmp`), or on kernels before 5.8, which do not tell mounts apart. A filesystem or bind mount inside the directory keeps it.
+- The database says that one deployment of this installation used it, and when that deployment ended. A stopped deployment records no end time, so its directory is kept. **It neither ran nor may have run Docker Compose.**
+- The job of that deployment that fetched the source recorded this very path. A download that failed recorded none, so its directory is kept.
+- No container, running or stopped, mounts it, anything in it or a directory it is in, such as `/tmp`. Only the whole host (`/`) does not count, as containers that watch the host mount it. No process has it or anything in it mounted, open, mapped or as its working directory, and none has anything mounted on a path in it. Temps asks its own Docker daemon and looks at every process; one it cannot read in full keeps every directory.
+- No file in it changed or was moved in after the deployment ended, and it holds no database files, sockets, devices, hard links or entries Temps did not create.
+- Nothing in it changed for 24 hours.
+
+To remove one, Temps first renames it, to `temps-removing-` and its name in the same place, so that nothing comes to use it by its name. Then it checks all of this once more, including containers that know it by its old name. In doubt it gets its name back. Renaming it made all that is in it look changed after its deployment ended, so it is kept from then on; only an empty one can still be removed later. Each file is compared once more as it is removed, and the first that changed ends the removal. If Temps is killed in between, the next start gives the directory its name back and keeps it. A directory that has taken that name is never replaced; the log names both.
+
+#### Directories Temps keeps {{ anchor: true, id: 'tmp-kept' }}
+
+Everything else is kept, and the server log says so once, with the path, the size and the reason. What it kept when it last looked (`updated_at`) is in a file in the data directory, including directories that are still in use. It can be longer than the log, which does not repeat a directory or name one that only waits or is in use. It is absent until there is something to list:
+
+```bash
+data_dir=~/.temps   # or your TEMPS_DATA_DIR
+sudo cat "$data_dir/deployment-scratch/kept-directories.json"
+```
+
+| Reason | What to do |
+|--------|------------|
+| `a container, running or stopped, mounts it, ...` | Step 1 above shows which. If its data is in the directory, move it into a named volume, redeploy, and remove the old containers. If it mounts a directory that this one is in and does not use this one, check it as below. |
+| `in use: ...` | Stop the process it names. |
+| `may hold data: ...` | Look at the file it names. Copy the data you need, then remove the directory. |
+| `left behind by a Temps process that was killed ...` | Look inside, then remove it. A Compose stack may have its data there: check it as below first. |
+| `not proven disposable: deployment ... ran or may have run 'DeployComposeJob' ...` | It may hold the only copy of an application's data. Copy the data you need, then remove it. |
+| `not proven disposable: no deployment of this installation ...` | Its project was deleted, or another installation uses the same `/tmp`. Copy the data you need, then remove it if you recognise it. |
+| `not proven disposable: Temps does not run as root ...`, `... cannot tell what process ...` | Check it as below, then remove it. |
+| `not proven disposable: ...`, `not only Temps' own: ...` | The reason says what could not be checked. Look inside, then remove it. |
+| `not decided yet: checking ... took too long ...` | It is too large or the server too busy to check it again within 10 seconds. Check it as below, then remove it. |
+| `not decided yet: ...` | Nothing: it is checked again every hour. |
+| `waiting until it is checked again` | Nothing, or copy what you need: once Temps has run for 24 hours it is checked again, and removed only if all of the above still holds. |
+| `could not be removed: ...` | The reason says what is left and where. Look inside, then remove it as root. |
+
+To remove one yourself, first make sure that nothing begins to use it until it is gone: no service, container or scheduled job on the host may start, and nothing may be mounted. Stop Docker and Temps, for example, in a maintenance window. The checks below show what uses it at that moment, and not what begins to use it afterwards. If you cannot rule that out, leave it.
+
+Check it with step 1 (before you stop Docker, with no container started after it) and step 2 above. Then check, as root on the host, that no process has anything in it open, mapped or mounted:
+
+```bash
+dir=/tmp/temps-deployments/deployment-12-1700000000   # the one to remove
+sudo bash -s -- "$dir" <<'EOF'
+dir=$(realpath -e -- "$1") || exit 1
+name=${dir##*/} used=0 failed=0
+# Every thread: one can have files, directories and mounts of its own.
+for p in /proc/[0-9]*/task/[0-9]*; do
+  # One that has ended uses nothing. One that is there but cannot be read may.
+  [ -e "$p/status" ] || continue
+  case $(awk '/^State:/ { print $2 }' "$p/status" 2>/dev/null) in
+    Z|X) continue ;;
+    '') if [ -e "$p/status" ]; then echo "CANNOT READ: $p/status"; failed=1; fi; continue ;;
+  esac
+  for link in "$p/cwd" "$p/root" "$p"/fd/*; do
+    if target=$(readlink -- "$link"); then
+      case $target in "$dir"|"$dir"/*|*"/$name"|*"/$name/"*) echo "IN USE: $link -> $target"; used=1 ;; esac
+    elif [ -L "$link" ]; then
+      echo "CANNOT READ: $link"; failed=1
+    fi
+  done
+  for file in maps mountinfo; do
+    grep -qF -- "$name" "$p/$file" 2>/dev/null
+    case $? in
+      0) echo "IN USE: see $p/$file"; used=1 ;;
+      1) ;;
+      *) if [ -d "$p" ]; then echo "CANNOT READ: $p/$file"; failed=1; fi ;;
+    esac
+  done
+done
+if [ $used = 0 ] && [ $failed = 0 ]; then echo "NOT IN USE: $dir"; fi
+EOF
+```
+
+Go on only if it prints `NOT IN USE` and nothing else. With `CANNOT READ`, or if it prints nothing, it is not known whether the directory is in use: leave it. A bind mount can be on the same filesystem, where `--one-file-system` below does not stop at it.
+
+The check does not flag a mount of a directory that this one is in: `/tmp` or `/tmp/temps-deployments` mounted at another path as well, by a bind mount or in another mount namespace. Such a mount only makes the directory reachable under another path. A process that has something in it open, mapped or as its working directory through that path is still found, because the path it shows ends in the directory's name. What may begin to use it that way later is what stopping everything above rules out. Temps' own sweep uses the same rule, and also removes nothing while `/tmp` is a filesystem of its own that is mounted at another path too.
+
+Look inside. If that took a while, or anything was started meanwhile, check again. Then delete that one directory, not all of `/tmp`:
+
+```bash
+sudo ls -la "$dir/repository"
+sudo rm -r --one-file-system -- "$dir"
+```
 
 ---
 
@@ -315,6 +479,8 @@ Environments that scale to zero return a 503 JSON body with `"status":"wake_pend
 
 Proxy request timeouts are off by default. If you configured them under **Settings → Request Timeouts**, a slow request is cut off at that limit.
 
+**Too many open files** in the log, with requests slowing to a crawl or failing, means Temps reached its limit on open files and sockets. Every proxied connection uses two, and a server with many deployments keeps around a thousand open while idle. At startup Temps raises its soft limit to the hard limit and logs `Raised the open-file limit (RLIMIT_NOFILE) from 1024 to 65536`, or a warning when the result is below 8192. The hard limit is inherited from whatever starts Temps, and only that can raise it: `LimitNOFILE=65536` in the `[Service]` section of the systemd unit (`sudo systemctl edit temps`, then `sudo systemctl restart temps`), or `--ulimit nofile=65536:65536` for `docker run` (`ulimits` in Compose). When you start `temps serve` from a shell, an unprivileged shell cannot raise its own hard limit: an administrator raises the user's `nofile` hard limit (for example `youruser hard nofile 65536` in `/etc/security/limits.conf`), then log in again and start Temps from the new session.
+
 ---
 
 ## Managed services will not start {{ anchor: true, id: 'services' }}
@@ -331,6 +497,16 @@ PostgreSQL, Redis and the other managed services run as Docker containers on the
 
 If the default port is already taken, Temps picks the next free port. For the status, restart count, OOM flag and exit code of a service, open it in the console or call `GET /api/external-services/{id}/runtime`. For logs, run `bunx @temps-sdk/cli services logs --id <service-id>`.
 
+
+### Docker runs out of networks {{ anchor: true, id: 'docker-address-pools' }}
+
+A sandbox or workspace fails to start with `all predefined address pools have been fully subnetted`, or `temps doctor` warns under **Docker** that Docker uses its built-in address pools. Every sandbox and workspace gets a Docker network of its own, and the built-in pools hold only about 31. Run, on the host:
+
+```bash
+sudo temps doctor docker-pools --fix
+```
+
+It adds `"default-address-pools": [{ "base": "10.204.0.0/14", "size": 24 }]` (room for 1024 networks) to `/etc/docker/daemon.json`, keeps every other setting and a backup of the file, and leaves an existing `default-address-pools` alone. Docker applies it only when it restarts, which stops every container on the host (unless `live-restore` is on); containers with a restart policy start again, but those without one stay stopped until you start them, so it asks first; `--restart-docker` restarts without asking. Networks that already exist keep their subnets. See [Docker address pools](/docs/installation#docker-address-pools).
 ---
 
 ## Restores {{ anchor: true, id: 'restores' }}

@@ -108,6 +108,21 @@ pub enum AiGatewayError {
         retry_after_secs: u64,
     },
 
+    #[error(
+        "Project {project_id} has {} of its monthly AI gateway budget of {} held by requests \
+         running or just finished ({} used); retry in {retry_after_secs}s",
+        format_usd(*held_microcents),
+        format_usd(*limit_microcents),
+        format_usd(*used_microcents)
+    )]
+    BudgetHeld {
+        project_id: i32,
+        limit_microcents: i64,
+        used_microcents: i64,
+        held_microcents: i64,
+        retry_after_secs: u64,
+    },
+
     #[error("Project {project_id} not found; cannot configure AI gateway limits for it")]
     ProjectNotFound { project_id: i32 },
 
@@ -287,7 +302,7 @@ mod tests {
     }
 
     async fn read_json(url: String) -> reqwest::Error {
-        reqwest::Client::builder()
+        temps_core::http_client::client_builder()
             .timeout(std::time::Duration::from_millis(300))
             .build()
             .expect("a client")

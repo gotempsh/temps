@@ -3,10 +3,13 @@
 
 use anyhow::Result;
 use moka::future::Cache;
+use pingora_openssl::error::ErrorStack;
+use pingora_openssl::pkey::{PKey, Private};
+use pingora_openssl::x509::X509;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use std::io::BufReader;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use temps_database::DbConnection;
 use temps_entities::{dns_managed_record_states, domains};
@@ -76,15 +79,57 @@ pub struct CachedCert {
     key_der: Vec<u8>,
     /// Which [`PrivateKeyDer`] sub-type to reconstruct from `key_der`.
     key_type: CachedKeyType,
+    /// The chain and key parsed into OpenSSL objects on first use. Parsing
+    /// the DER on every handshake cost more than the handshake's own
+    /// signature; the parsed objects are reference counted, so handing them
+    /// to each connection is a refcount increment.
+    openssl: OnceLock<Result<TlsIdentity, ErrorStack>>,
+}
+
+/// A certificate chain and its private key, parsed for OpenSSL.
+#[derive(Clone, Debug)]
+pub struct TlsIdentity {
+    /// The leaf certificate first, then the chain.
+    pub chain: Vec<X509>,
+    pub key: PKey<Private>,
+}
+
+impl TlsIdentity {
+    fn from_der(cert_ders: &[Vec<u8>], key_der: &[u8]) -> Result<Self, ErrorStack> {
+        let chain = cert_ders
+            .iter()
+            .map(|der| X509::from_der(der))
+            .collect::<Result<Vec<_>, _>>()?;
+        let key = PKey::private_key_from_der(key_der)?;
+        Ok(Self { chain, key })
+    }
 }
 
 impl CachedCert {
+    fn new(cert_ders: Vec<Vec<u8>>, key_der: Vec<u8>, key_type: CachedKeyType) -> Self {
+        Self {
+            cert_ders,
+            key_der,
+            key_type,
+            openssl: OnceLock::new(),
+        }
+    }
+
+    /// The chain and key as OpenSSL objects, parsed on the first call and
+    /// shared by every later one.
+    pub fn openssl_identity(&self) -> Result<&TlsIdentity, ErrorStack> {
+        self.openssl
+            .get_or_init(|| TlsIdentity::from_der(&self.cert_ders, &self.key_der))
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
     /// Reconstruct owned rustls TLS types from the cached raw bytes.
     ///
     /// Each call copies the stored byte slices out of the `Arc`, so the returned
     /// values are fully owned and independent. This is the only allocation on a
     /// cache hit.
-    fn to_rustls(&self) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
+    pub fn to_rustls(&self) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
         let certs: Vec<CertificateDer<'static>> = self
             .cert_ders
             .iter()
@@ -244,6 +289,18 @@ impl CertificateLoader {
         &self,
         sni: &str,
     ) -> Result<Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>> {
+        self.load_cached(sni)
+            .await?
+            .map(|cached| cached.to_rustls())
+            .transpose()
+    }
+
+    /// The cached certificate entry for `sni`, resolved like
+    /// [`Self::load_certificate`]. The entry is shared by every handshake
+    /// for the same domain, so its OpenSSL objects (see
+    /// [`CachedCert::openssl_identity`]) are parsed once per cache entry, not
+    /// once per handshake.
+    pub async fn load_cached(&self, sni: &str) -> Result<Option<Arc<CachedCert>>> {
         debug!("Loading certificate for SNI: {}", sni);
 
         // Fast path 1: SNI is in the negative cache — no cert exists for this host.
@@ -256,7 +313,7 @@ impl CertificateLoader {
         // Fast path 2: exact domain is in the positive cache.
         if let Some(cached) = self.cert_cache.get(sni).await {
             debug!("Certificate cache hit (exact) for SNI: {}", sni);
-            return cached.to_rustls().map(Some);
+            return Ok(Some(cached));
         }
 
         // Fast path 3: wildcard form is in the positive cache. This benefits all
@@ -267,7 +324,7 @@ impl CertificateLoader {
                     "Certificate cache hit (wildcard {}) for SNI: {}",
                     wildcard, sni
                 );
-                return cached.to_rustls().map(Some);
+                return Ok(Some(cached));
             }
         }
 
@@ -289,25 +346,21 @@ impl CertificateLoader {
                         sni = sni,
                         "Serving stale last-known-good certificate for SNI due to DB error"
                     );
-                    return lkg.to_rustls().map(Some);
+                    return Ok(Some(lkg));
                 }
                 // Nothing to fall back to — propagate the DB error.
                 return Err(e);
             }
         };
         if let Some((key_type, cert_ders, key_der)) = exact_raw {
-            let cached = Arc::new(CachedCert {
-                cert_ders,
-                key_der,
-                key_type,
-            });
+            let cached = Arc::new(CachedCert::new(cert_ders, key_der, key_type));
             self.cert_cache
                 .insert(sni.to_string(), Arc::clone(&cached))
                 .await;
             self.last_known_good
                 .insert(sni.to_string(), Arc::clone(&cached))
                 .await;
-            return cached.to_rustls().map(Some);
+            return Ok(Some(cached));
         }
 
         // Wildcard match (DB query 2). Cache under the wildcard key so future
@@ -332,25 +385,21 @@ impl CertificateLoader {
                             wildcard_key = %wildcard_domain,
                             "Serving stale last-known-good wildcard certificate for SNI due to DB error"
                         );
-                        return lkg.to_rustls().map(Some);
+                        return Ok(Some(lkg));
                     }
                     // Nothing to fall back to — propagate the DB error.
                     return Err(e);
                 }
             };
             if let Some((key_type, cert_ders, key_der)) = wildcard_raw {
-                let cached = Arc::new(CachedCert {
-                    cert_ders,
-                    key_der,
-                    key_type,
-                });
+                let cached = Arc::new(CachedCert::new(cert_ders, key_der, key_type));
                 self.cert_cache
                     .insert(wildcard_domain.clone(), Arc::clone(&cached))
                     .await;
                 self.last_known_good
                     .insert(wildcard_domain, Arc::clone(&cached))
                     .await;
-                return cached.to_rustls().map(Some);
+                return Ok(Some(cached));
             }
         }
 
@@ -373,7 +422,7 @@ impl CertificateLoader {
                     .insert(sni.to_string(), Arc::clone(&cached))
                     .await;
                 debug!(sni, zone, "serving managed-zone origin certificate");
-                return cached.to_rustls().map(Some);
+                return Ok(Some(cached));
             }
             Ok(None) => {}
             Err(error) => {
@@ -383,7 +432,7 @@ impl CertificateLoader {
                         error = %error,
                         "DB error while checking the managed-zone allowlist; serving the cached origin certificate"
                     );
-                    return cached.to_rustls().map(Some);
+                    return Ok(Some(cached));
                 }
                 return Err(error);
             }
@@ -452,11 +501,11 @@ impl CertificateLoader {
             rcgen::generate_simple_self_signed(vec![sni.to_string()]).map_err(|error| {
                 anyhow::anyhow!("failed to generate origin certificate for {sni}: {error}")
             })?;
-        Ok(CachedCert {
-            cert_ders: vec![certified.cert.der().to_vec()],
-            key_der: certified.signing_key.serialize_der(),
-            key_type: CachedKeyType::Pkcs8,
-        })
+        Ok(CachedCert::new(
+            vec![certified.cert.der().to_vec()],
+            certified.signing_key.serialize_der(),
+            CachedKeyType::Pkcs8,
+        ))
     }
 
     /// Query the database for a domain row, returning raw DER bytes suitable for
@@ -579,13 +628,7 @@ fn normalize_sni(sni: &str) -> String {
 /// [`crate::service::cert_host_cache::CertHostCache`] (HTTP→HTTPS redirect check)
 /// so that both are consistent about what constitutes a wildcard match.
 pub(crate) fn wildcard_for(domain: &str) -> Option<String> {
-    let parts: Vec<&str> = domain.split('.').collect();
-    if parts.len() >= 2 {
-        let base_domain = parts[1..].join(".");
-        Some(format!("*.{}", base_domain))
-    } else {
-        None
-    }
+    domains::wildcard_covering(domain)
 }
 
 #[cfg(test)]
@@ -665,6 +708,39 @@ mod tests {
         );
         // Single-label hostnames have no parent zone.
         assert_eq!(loader.get_wildcard_domain("localhost"), None);
+    }
+
+    #[test]
+    fn the_openssl_identity_is_parsed_once_and_matches_the_der() {
+        let cached = CertificateLoader::generate_self_signed_origin_cert("tls.example.com")
+            .expect("generate certificate");
+
+        let first = cached.openssl_identity().expect("parse identity");
+        let second = cached.openssl_identity().expect("parse identity again");
+
+        assert!(std::ptr::eq(first, second), "parsed once, then shared");
+        assert_eq!(first.chain.len(), 1);
+        assert_eq!(
+            first.chain[0].to_der().expect("encode leaf"),
+            cached.cert_ders[0]
+        );
+        let leaf_key = first.chain[0].public_key().expect("leaf public key");
+        assert!(
+            leaf_key.public_eq(&first.key),
+            "the key belongs to the leaf"
+        );
+    }
+
+    #[test]
+    fn an_unparsable_certificate_fails_every_time() {
+        let cached = CachedCert::new(
+            vec![b"not der".to_vec()],
+            b"nor this".to_vec(),
+            CachedKeyType::Pkcs8,
+        );
+
+        assert!(cached.openssl_identity().is_err());
+        assert!(cached.openssl_identity().is_err());
     }
 
     #[test]

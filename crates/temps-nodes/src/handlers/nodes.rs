@@ -26,7 +26,8 @@ use tracing::{error, info, warn};
 use utoipa::{OpenApi, ToSchema};
 
 use crate::handlers::audit::{
-    NodeArchitectureChangedAudit, NodePublicIngressChangedAudit, NodeRemovalAudit,
+    NodeArchitectureChangedAudit, NodeLabelsRequestedAudit, NodePublicIngressChangedAudit,
+    NodeRemovalAudit,
 };
 use crate::handlers::types::NodeAdminState;
 use crate::services::cluster_dns::{
@@ -38,6 +39,7 @@ use crate::services::node_service::{
     node_address_host, HeartbeatRequest, NodeContainerRecord, NodeError, NodePlacementReference,
     NodeService, RegisterNodeRequest, RegistrationContext, ServingContainers,
 };
+pub use crate::services::standalone_address_queue::StandaloneAddressQueue;
 use crate::services::CONTROL_PLANE_NODE_ID;
 use temps_config::AppSettings;
 use temps_core::problemdetails::{self, Problem};
@@ -76,6 +78,11 @@ pub struct NodeAppState {
     /// control plane. `None` when metrics collection is not wired up; the
     /// heartbeat itself is unaffected.
     pub metrics_store: Option<Arc<dyn temps_metrics::MetricsStore>>,
+    /// Moves the record and stored address of a standalone managed service
+    /// whose container a heartbeat reports on another overlay address, and
+    /// alarms, in the background. `None` when the providers plugin is not
+    /// loaded in this process; cluster members are still followed.
+    pub service_address_follower: Option<Arc<StandaloneAddressQueue>>,
 }
 
 /// Fixed-window rate limiter for the public node-registration endpoint
@@ -312,7 +319,8 @@ pub struct RegisterNodeResponse {
 pub struct HeartbeatApiRequest {
     /// Resource capacity/usage info as JSON (cpu_usage, memory_usage, etc.)
     pub capacity: Option<serde_json::Value>,
-    /// Updated node labels for scheduling (allows runtime label changes).
+    /// The node's scheduling labels. Others than its own are only a request
+    /// (ADR-124).
     pub labels: Option<serde_json::Value>,
     /// Container inventory for reconciliation (sent on first heartbeat after agent startup).
     /// Each entry has `container_id` and `container_name` of temps-managed containers.
@@ -371,6 +379,12 @@ pub struct HeartbeatApiRequest {
     /// when the set changes. Absent from older agents.
     #[serde(default)]
     pub overlay_addresses: Option<Vec<OverlayAddressReport>>,
+    /// When the agent listed `overlay_addresses`, in its own order of
+    /// observations. A retry of a heartbeat carries the stamp it was first
+    /// sent with. Absent from older agents, whose reports are followed in
+    /// arrival order.
+    #[serde(default)]
+    pub overlay_addresses_observed: Option<temps_service_protocol::ObservationStamp>,
     /// The VXLAN network ID this node's overlay follows (ADR 062): that of
     /// the last peer list it acted on. Absent from older agents, which run
     /// every overlay on 42.
@@ -485,6 +499,14 @@ pub struct HeartbeatResponse {
     /// still succeeds, so a failed ingest never costs the node its liveness.
     /// Absent from older servers, which agents read as `false`.
     pub instances_accepted: bool,
+    /// Whether the labels in this heartbeat are not the node's own: they are
+    /// used only once an operator approves them (ADR-124). Absent from older
+    /// servers, which apply what a heartbeat reports.
+    pub labels_pending: bool,
+    /// Why the labels in this heartbeat are not kept for approval. Absent when
+    /// they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels_refused: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -496,6 +518,11 @@ pub struct NodeInfoResponse {
     pub role: String,
     pub status: String,
     pub labels: serde_json::Value,
+    /// Labels the node asks for instead of `labels`, unused until they are
+    /// approved (`POST /internal/nodes/{node_id}/labels/approve`). `None` when
+    /// it asks for none.
+    #[serde(default)]
+    pub reported_labels: Option<serde_json::Value>,
     /// Resource capacity/usage metrics from the latest heartbeat
     pub capacity: serde_json::Value,
     pub build_limits: temps_deployer::build_protocol::BuildLimits,
@@ -545,6 +572,11 @@ pub struct NodeInfoResponse {
     /// control plane, or when they could not be counted.
     #[serde(default)]
     pub live_sandboxes: Option<u64>,
+    /// Managed services and cluster members on this node (F-node-2).
+    /// Draining does not move them: a node with any cannot be removed. `None`
+    /// for the control plane, or when they could not be read.
+    #[serde(default)]
+    pub hosted_services: Option<Vec<HostedServiceResponse>>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -622,6 +654,12 @@ pub struct RemoveNodeResponse {
     /// another node serves nothing until it is redeployed.
     #[serde(default)]
     pub lost_environments: Vec<String>,
+    /// Cluster members of managed services that ran on the node, retired with
+    /// it when it was removed as gone (`force=true` on an unreachable node,
+    /// F-node-8): dropped from their cluster's monitor and deleted. Add a
+    /// member on another node to restore each cluster's redundancy.
+    #[serde(default)]
+    pub retired_members: Vec<String>,
 }
 
 /// Query parameters for removing a node.
@@ -637,6 +675,40 @@ pub struct RemoveNodeQuery {
     /// `lost_environments` (ADR 057).
     #[serde(default)]
     pub force: bool,
+}
+
+/// A managed service on a node, or a member of one, that draining does not
+/// move: the node cannot be removed while any remain (F-node-2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct HostedServiceResponse {
+    pub service_id: i32,
+    pub service_name: String,
+    /// `postgres`, `redis`, ...
+    pub service_type: String,
+    /// The cluster member's container on the node; absent for a service that
+    /// runs on the node as a whole.
+    #[serde(default)]
+    pub member: Option<String>,
+    /// The member's role in its cluster (`primary`, `replica`, `monitor`).
+    #[serde(default)]
+    pub member_role: Option<String>,
+    /// One line naming it, e.g. `postgres 'orders' (id 4) member
+    /// 'orders-node-2' (replica)`.
+    pub description: String,
+}
+
+impl From<crate::services::hosted_services::NodeHostedService> for HostedServiceResponse {
+    fn from(hosted: crate::services::hosted_services::NodeHostedService) -> Self {
+        let description = hosted.describe();
+        Self {
+            service_id: hosted.service_id,
+            service_name: hosted.service_name,
+            service_type: hosted.service_type,
+            member: hosted.member,
+            member_role: hosted.member_role,
+            description,
+        }
+    }
 }
 
 /// Progress of a node drain operation.
@@ -657,8 +729,14 @@ pub struct DrainStatusResponse {
     /// Whether the source node is empty and safe to remove. Replacement
     /// deployments may still be converging asynchronously on other nodes.
     pub drain_complete: bool,
-    /// Can the node be safely removed?
+    /// Can the node be safely removed? Never while it hosts sandboxes or
+    /// managed services (`hosted_services`).
     pub can_remove: bool,
+    /// Managed services and cluster members still on the node. Draining does
+    /// not move them; each has to be moved or deleted before the node can be
+    /// removed.
+    #[serde(default)]
+    pub hosted_services: Vec<HostedServiceResponse>,
     pub message: String,
 }
 
@@ -814,6 +892,7 @@ pub struct ClusterDnsStatusResponse {
         admin_undrain_node,
         admin_remove_node,
         admin_drain_status,
+        crate::handlers::node_labels::approve_node_labels,
         admin_set_node_public_ingress,
         crate::handlers::node_public_ingress::get_public_ingress_settings,
         crate::handlers::node_public_ingress::update_public_ingress_settings,
@@ -869,6 +948,7 @@ pub struct ClusterDnsStatusResponse {
         RemoveNodeResponse,
         NodePlacementReference,
         DrainStatusResponse,
+        HostedServiceResponse,
         NodeDnsStatusEntry,
         InternalRoutingMode,
         InternalRedirectState,
@@ -900,6 +980,7 @@ pub struct ClusterDnsStatusResponse {
         crate::services::cluster_network::NetworkIdChange,
         OccupiedRangeReport,
         OverlayAddressReport,
+        temps_service_protocol::ObservationStamp,
         OverlayHeartbeat,
         crate::handlers::node_pairings::CreateNodePairingRequest,
         crate::handlers::node_pairings::CreateNodePairingResponse,
@@ -911,6 +992,8 @@ pub struct ClusterDnsStatusResponse {
         crate::handlers::node_ssh::CreateSshEnrollmentRequest,
         crate::handlers::node_ssh::NodeSshEnrollmentResponse,
         crate::handlers::node_ssh::NodeSshEnrollmentListResponse,
+        crate::handlers::node_labels::ApproveNodeLabelsRequest,
+        crate::handlers::node_labels::ApproveNodeLabelsResponse,
         SetNodePublicIngressRequest,
         SetNodePublicIngressResponse,
         crate::handlers::node_public_ingress::PublicIngressSettings,
@@ -973,6 +1056,10 @@ pub fn configure_admin_routes() -> Router<Arc<NodeAdminState>> {
         .route(
             "/internal/nodes/{node_id}/containers",
             get(admin_list_node_containers),
+        )
+        .route(
+            "/internal/nodes/{node_id}/labels/approve",
+            post(crate::handlers::node_labels::approve_node_labels),
         )
         .route(
             "/internal/nodes/{node_id}/public-ingress",
@@ -1960,6 +2047,10 @@ async fn register_node_inner(
         // Hash the proof-of-possession token (if any) so the service can
         // constant-time compare it against the stored hash. (ADR-020 WS-1.2.)
         prior_token_hash: request.prior_token.as_deref().map(sha256_hex),
+        name_bound: authorized
+            .token
+            .as_ref()
+            .is_some_and(|token| token.bound_node_name.is_some()),
     };
 
     // The service refuses a node claiming the control plane's own identity
@@ -2645,7 +2736,7 @@ async fn node_heartbeat(
         overlay_vxlan_vni: reported_vxlan_vni(node_id, request.overlay_vxlan_vni),
     };
 
-    let architecture_change = app_state
+    let changes = app_state
         .node_service
         .heartbeat(node_id, heartbeat)
         .await
@@ -2655,13 +2746,28 @@ async fn node_heartbeat(
     // addresses; move the records that still name the old ones. A failure is
     // logged, not returned: the agent resends the addresses periodically.
     if let Some(addresses) = request.overlay_addresses {
-        let observed = addresses
+        let observed: Vec<(String, String)> = addresses
             .into_iter()
             .map(|a| (a.container_name, a.ip))
             .collect();
+        // Standalone services keep their address in their parameters, not
+        // in a member row: the providers plugin follows those.
+        // Only addresses inside the node's own overlay subnet, and followed
+        // in the background: the acknowledgement does not wait for it, and
+        // its deadline cannot cut a move short between record and alarm.
+        if let Some(queue) = app_state.service_address_follower.as_ref() {
+            let parsed = crate::services::node_service::addresses_within_compute_cidr(
+                node_id,
+                changes.compute_cidr.as_deref(),
+                crate::services::node_service::parse_observed_addresses(&observed),
+            );
+            // Even empty: it replaces a report still waiting, so an older
+            // one never runs after it.
+            queue.submit(node_id, parsed, request.overlay_addresses_observed.clone());
+        }
         if let Err(error) = app_state
             .node_service
-            .follow_member_addresses(node_id, observed)
+            .follow_member_addresses(node_id, changes.compute_cidr.as_deref(), observed)
             .await
         {
             warn!(node_id, %error, "could not follow the node's container overlay addresses");
@@ -2697,7 +2803,7 @@ async fn node_heartbeat(
     // later — a repointed daemon, or something impersonating the node. The
     // heartbeat is unauthenticated in the user sense (a node token, not a
     // session), hence no user context.
-    if let Some(change) = architecture_change {
+    if let Some(change) = changes.architecture {
         let audit = NodeArchitectureChangedAudit {
             context: AuditContext {
                 // No user: this is a node authenticating with its own token,
@@ -2718,6 +2824,30 @@ async fn node_heartbeat(
         };
         if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
             error!("Failed to create audit log: {}", e);
+        }
+    }
+
+    // Labels decide placement, so other labels are only a request (ADR-124).
+    if let Some(labels) = changes.label_request {
+        info!(
+            node_id,
+            node_name = %node.name,
+            changes = labels.changes.len() + labels.omitted,
+            "Node asks for other scheduling labels"
+        );
+        let audit = NodeLabelsRequestedAudit {
+            context: AuditContext {
+                user_id: 0,
+                ip_address: Some(addr.ip().to_string()),
+                user_agent: format!("temps-agent/node-{node_id}"),
+            },
+            node_id,
+            node_name: node.name.clone(),
+            changes: labels.changes,
+            omitted: labels.omitted,
+        };
+        if let Err(e) = app_state.audit_service.create_audit_log(&audit).await {
+            error!(node_id, "Failed to create audit log: {}", e);
         }
     }
 
@@ -2782,6 +2912,8 @@ async fn node_heartbeat(
         status: "ok".to_string(),
         message: "Heartbeat received".to_string(),
         instances_accepted,
+        labels_pending: changes.labels_pending,
+        labels_refused: changes.labels_refused,
     }))
 }
 
@@ -2924,6 +3056,7 @@ fn control_plane_node_response(app_state: &NodeAdminState) -> NodeInfoResponse {
         role: "control-plane".to_string(),
         status: "active".to_string(),
         labels: serde_json::json!({}),
+        reported_labels: None,
         capacity,
         // The control plane is a scheduling target like any node, so it must
         // advertise the platform its own Docker daemon runs — otherwise the
@@ -2957,6 +3090,7 @@ fn control_plane_node_response(app_state: &NodeAdminState) -> NodeInfoResponse {
         // Never removed, so nothing to count for its removal.
         serving_containers: None,
         live_sandboxes: None,
+        hosted_services: None,
     }
 }
 
@@ -2999,10 +3133,25 @@ async fn admin_list_nodes(
             None
         }
     };
+    let mut hosted = match app_state.node_service.hosted_services_by_node().await {
+        Ok(by_node) => Some(by_node),
+        Err(error) => {
+            warn!(%error, "could not read the managed services on each node");
+            None
+        }
+    };
 
     let mut node_responses: Vec<NodeInfoResponse> = nodes
         .into_iter()
         .map(|n| NodeInfoResponse {
+            hosted_services: hosted.as_mut().map(|by_node| {
+                by_node
+                    .remove(&n.id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(HostedServiceResponse::from)
+                    .collect()
+            }),
             serving_containers: serving
                 .as_ref()
                 .map(|counts| counts.get(&n.id).map_or(0, |&count| count as u64)),
@@ -3016,6 +3165,7 @@ async fn admin_list_nodes(
             role: n.role,
             status: n.status,
             labels: n.labels,
+            reported_labels: n.reported_labels,
             capacity: n.capacity,
             build_limits_revision: crate::services::node_service::build_limits_revision(
                 n.build_limits.as_ref(),
@@ -3106,10 +3256,23 @@ async fn admin_get_node(
             None
         }
     };
+    let hosted_services = match app_state.node_service.hosted_services(node.id).await {
+        Ok(hosted) => Some(
+            hosted
+                .into_iter()
+                .map(HostedServiceResponse::from)
+                .collect(),
+        ),
+        Err(error) => {
+            warn!(node_id = node.id, %error, "could not read the managed services on a node");
+            None
+        }
+    };
 
     Ok(Json(NodeInfoResponse {
         serving_containers,
         live_sandboxes,
+        hosted_services,
         id: node.id,
         name: node.name,
         address: node.address,
@@ -3117,6 +3280,7 @@ async fn admin_get_node(
         role: node.role,
         status: node.status,
         labels: node.labels,
+        reported_labels: node.reported_labels,
         capacity: node.capacity,
         build_limits_revision: crate::services::node_service::build_limits_revision(
             node.build_limits.as_ref(),
@@ -3837,6 +4001,7 @@ async fn admin_remove_node(
             placements_updated: Vec::new(),
             lost_environments: Vec::new(),
             node_unreachable: serving_containers == ServingContainers::RecordLost,
+            retired_members: Vec::new(),
         };
     // Refused before anything is removed from the host: a placement that
     // names only this node would be left with none. `remove` checks again
@@ -3949,6 +4114,31 @@ async fn admin_remove_node(
 
         let node_name = node.name.clone();
 
+        // F-node-8: a host gone for good takes its cluster members with it.
+        // They are retired first (dropped from their cluster's monitor, their
+        // rows deleted), so the removal below no longer finds them holding
+        // the node. A reachable node keeps the move-it-first rule.
+        let retired_notes = match retire_lost_node_members(
+            app_state.lost_node_members.as_ref(),
+            node_id,
+            serving_containers,
+        )
+        .await
+        {
+            Ok(notes) => notes,
+            Err(error) => {
+                let outcome = if error.member_kept {
+                    "refused_member_kept"
+                } else {
+                    "member_retirement_failed"
+                };
+                let mut stopped_audit = audit_removal(outcome, confirmed_gone, unremoved_count);
+                stopped_audit.retired_members = describe_retired(&error.retired);
+                record_audit(&app_state, &stopped_audit, node_id).await;
+                return Err(member_retirement_problem(&error));
+            }
+        };
+
         let removal = match app_state
             .node_service
             .remove_with(node_id, serving_containers)
@@ -3960,15 +4150,15 @@ async fn admin_remove_node(
                     NodeError::OnlyPlacementTarget { .. } => "refused_only_placement_target",
                     NodeError::StillServing { .. } => "refused_still_serving",
                     NodeError::HostsComposeStacks { .. } => "refused_compose_stack_home",
+                    NodeError::HostsManagedServices { .. } => "refused_hosts_managed_services",
+                    NodeError::ReachableAgain { .. } => "refused_reachable_again",
                     _ => "failed",
                 };
-                record_audit(
-                    &app_state,
-                    &audit_removal(outcome, confirmed_gone, unremoved_count),
-                    node_id,
-                )
-                .await;
-                return Err(still_serving_problem(&app_state, &node, query.force, error).await);
+                let mut refused_audit = audit_removal(outcome, confirmed_gone, unremoved_count);
+                refused_audit.retired_members = retired_notes.clone();
+                record_audit(&app_state, &refused_audit, node_id).await;
+                let problem = still_serving_problem(&app_state, &node, query.force, error).await;
+                return Err(with_retired_members(problem, &retired_notes));
             }
         };
         let placement_notes: Vec<String> = removal
@@ -3979,6 +4169,7 @@ async fn admin_remove_node(
         let mut removed_audit = audit_removal("removed", confirmed_gone, unremoved_count);
         removed_audit.placements_updated = placement_notes.clone();
         removed_audit.lost_environments = removal.lost_environments.clone();
+        removed_audit.retired_members = retired_notes.clone();
         record_audit(&app_state, &removed_audit, node_id).await;
 
         info!(
@@ -4015,12 +4206,20 @@ async fn admin_remove_node(
                 removal.lost_environments.join("; ")
             ));
         }
+        if !retired_notes.is_empty() {
+            message.push_str(&format!(
+                ". Its cluster members were retired with it; add a member on another node to \
+                 restore each cluster's redundancy: {}",
+                retired_notes.join("; ")
+            ));
+        }
         Ok::<_, Problem>(Json(RemoveNodeResponse {
             id: node_id,
             message,
             orphaned_containers: unremoved,
             placements_updated: removal.placements_updated,
             lost_environments: removal.lost_environments,
+            retired_members: retired_notes,
         }))
     }
     .await;
@@ -4039,6 +4238,70 @@ async fn admin_remove_node(
         }
     }
     result
+}
+
+/// Retire the cluster members on `node_id` when it is being removed as gone
+/// for good (`serving_containers` is [`ServingContainers::RecordLost`]), and
+/// describe each for the response and the audit entry. A reachable node
+/// retires nothing: its members are moved first. Each member is retired only
+/// while the node is still lost by a fresh read, so a node that came back
+/// since the removal looked keeps its members.
+async fn retire_lost_node_members(
+    lost_node_members: &dyn crate::services::hosted_services::LostNodeMembers,
+    node_id: i32,
+    serving_containers: ServingContainers,
+) -> Result<Vec<String>, crate::services::hosted_services::MemberRetirementError> {
+    if serving_containers != ServingContainers::RecordLost {
+        return Ok(Vec::new());
+    }
+    let retired = lost_node_members
+        .retire_members_on_lost_node(node_id)
+        .await?;
+    Ok(describe_retired(&retired))
+}
+
+fn describe_retired(retired: &[crate::services::hosted_services::RetiredMember]) -> Vec<String> {
+    retired
+        .iter()
+        .map(crate::services::hosted_services::RetiredMember::describe)
+        .collect()
+}
+
+/// The problem for a removal that stopped because one of the node's cluster
+/// members was not retired (F-node-8): 409 when a safety rule kept it (its
+/// node came back, it is the confirmed primary, the cluster would lose
+/// quorum), 500 when something failed. The node was not removed; members
+/// already retired stay retired and are listed, and removing it again
+/// retries the rest.
+/// `problem` for a removal that failed after cluster members were already
+/// retired: those stay retired, so the answer names them, each with any
+/// manual monitor-drop command, as a successful removal would.
+fn with_retired_members(problem: Problem, retired: &[String]) -> Problem {
+    if retired.is_empty() {
+        problem
+    } else {
+        problem.with_value("retired_members", retired.to_vec())
+    }
+}
+
+fn member_retirement_problem(
+    error: &crate::services::hosted_services::MemberRetirementError,
+) -> Problem {
+    let (status, title) = if error.member_kept {
+        (StatusCode::CONFLICT, "Cluster Member Kept")
+    } else {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Cluster Members Not Retired",
+        )
+    };
+    problemdetails::new(status)
+        .with_title(title)
+        .with_detail(format!(
+            "{error}. The node was not removed; remove it again to retry."
+        ))
+        .with_value("node_id", error.node_id)
+        .with_value("retired_members", describe_retired(&error.retired))
 }
 
 /// The problem for a failed removal. A [`NodeError::StillServing`] refusal
@@ -4143,8 +4406,14 @@ async fn admin_drain_status(
         .await
         .map_err(Problem::from)?;
 
+    let hosted = app_state
+        .node_service
+        .hosted_services(node_id)
+        .await
+        .map_err(Problem::from)?;
+
     let unreachable = crate::services::node_service::node_is_unreachable(&node, chrono::Utc::now());
-    Ok(Json(drain_status(
+    Ok(Json(drain_status_hosting(
         node_id,
         node.name,
         node.status,
@@ -4155,6 +4424,7 @@ async fn admin_drain_status(
             replica_shortfall,
         },
         unreachable,
+        hosted,
     )))
 }
 
@@ -4177,7 +4447,51 @@ struct DrainCounts {
 /// so instead of reporting progress (ADR 057). An active node the control
 /// plane reaches with nothing serving from it is removed in one step, with
 /// no drain first.
+#[cfg(test)]
 fn drain_status(
+    node_id: i32,
+    node_name: String,
+    status: String,
+    counts: DrainCounts,
+    unreachable: bool,
+) -> DrainStatusResponse {
+    drain_status_hosting(node_id, node_name, status, counts, unreachable, Vec::new())
+}
+
+/// [`drain_status`] of a node that also hosts `hosted` managed services or
+/// cluster members (F-node-2). Draining does not move them, so the node is
+/// never removable while any remain, and the message names each one.
+fn drain_status_hosting(
+    node_id: i32,
+    node_name: String,
+    status: String,
+    counts: DrainCounts,
+    unreachable: bool,
+    hosted: Vec<crate::services::hosted_services::NodeHostedService>,
+) -> DrainStatusResponse {
+    let hosted_blocker =
+        crate::services::hosted_services::hosted_services_blocker(&node_name, &hosted);
+    let mut response = drain_progress(node_id, node_name, status, counts, unreachable);
+    if let Some(blocker) = hosted_blocker {
+        // Sandboxes are named first: their message already says the node
+        // cannot be removed. Otherwise a node that would be removable says
+        // what still holds it, and one still draining says so up front.
+        if response.remaining_sandboxes == 0 && response.can_remove {
+            response.message = blocker;
+        } else {
+            response.message = format!("{} {blocker}", response.message);
+        }
+        response.can_remove = false;
+    }
+    response.hosted_services = hosted
+        .into_iter()
+        .map(HostedServiceResponse::from)
+        .collect();
+    response
+}
+
+/// Drain progress from the containers and sandboxes on the node alone.
+fn drain_progress(
     node_id: i32,
     node_name: String,
     status: String,
@@ -4250,6 +4564,7 @@ fn drain_status(
         replica_shortfall,
         drain_complete,
         can_remove,
+        hosted_services: Vec::new(),
         message,
     }
 }
@@ -4354,7 +4669,7 @@ async fn proxy_edge_query(
         return Ok(serde_json::json!([]));
     }
 
-    let client = reqwest::Client::builder()
+    let client = temps_core::http_client::client_builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .map_err(|e| {
@@ -4543,6 +4858,9 @@ impl From<NodeError> for Problem {
                     .with_value("node_name", node_name.clone())
                     .with_value("placements", placements)
             }
+            NodeError::LabelRequestChanged { .. } => problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Label Request Changed")
+                .with_detail(error.to_string()),
             NodeError::NotFound { ref name } => problemdetails::new(StatusCode::NOT_FOUND)
                 .with_title("Node Not Found")
                 .with_detail(format!("Node '{}' not found", name)),
@@ -4604,6 +4922,14 @@ impl From<NodeError> for Problem {
                     .with_value("node_name", node_name.clone())
                     .with_value("services", services)
             }
+            NodeError::ReachableAgain {
+                node_id,
+                ref node_name,
+            } => problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Node Reachable Again")
+                .with_detail(error.to_string())
+                .with_value("node_id", node_id)
+                .with_value("node_name", node_name.clone()),
             NodeError::StillServing {
                 node_id,
                 ref node_name,
@@ -4625,13 +4951,24 @@ impl From<NodeError> for Problem {
                 .with_value("node_id", node_id)
                 .with_value("node_name", node_name.clone())
                 .with_value("compose_stacks", count),
-            NodeError::IdentityConflict { ref name } => problemdetails::new(StatusCode::CONFLICT)
-                .with_title("Node Identity Conflict")
-                .with_detail(format!(
-                    "Node '{}' is currently active; re-registering a different identity requires \
-                     proof of the current token, or the node must be drained/removed first",
-                    name
-                )),
+            NodeError::IdentityConflict {
+                ref name,
+                node_id,
+                ref status,
+                ref suggested_name,
+            } => {
+                let detail = error.to_string();
+                let problem = problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Node Identity Conflict")
+                    .with_detail(detail)
+                    .with_value("node_name", name.clone())
+                    .with_value("node_id", node_id)
+                    .with_value("node_status", status.clone());
+                match suggested_name {
+                    Some(suggested) => problem.with_value("suggested_name", suggested.clone()),
+                    None => problem,
+                }
+            }
             NodeError::IdentityClaimed {
                 ref claimed,
                 ref owner,
@@ -4768,6 +5105,7 @@ mod join_telemetry_tests {
 
 #[cfg(test)]
 mod tests {
+
     #[test]
     fn a_reported_network_id_outside_24_bits_is_dropped() {
         assert_eq!(super::reported_vxlan_vni(1, None), None);
@@ -5013,6 +5351,157 @@ mod tests {
                 problem.body.get("unremoved_containers"),
                 Some(&serde_json::json!([line]))
             );
+        }
+    }
+
+    /// F-node-8: removing a gone host retires its cluster members.
+    mod lost_node_member_retirement {
+        use super::super::{
+            member_retirement_problem, retire_lost_node_members, with_retired_members,
+        };
+        use crate::handlers::wireguard_mesh::admin_test_support::RecordingLostNodeMembers;
+        use crate::services::hosted_services::RetiredMember;
+        use crate::services::node_service::NodeError;
+        use crate::services::node_service::ServingContainers;
+        use axum::http::StatusCode;
+        use temps_core::problemdetails::Problem;
+
+        fn retired(member: &str, monitor_drop_error: Option<&str>) -> RetiredMember {
+            RetiredMember {
+                service_id: 7,
+                service_name: "orders".to_string(),
+                member: member.to_string(),
+                monitor_drop_error: monitor_drop_error.map(str::to_string),
+            }
+        }
+
+        #[tokio::test]
+        async fn a_forced_removal_of_a_gone_host_retires_and_names_its_members() {
+            let members = RecordingLostNodeMembers {
+                retired: vec![
+                    retired("orders-node-2", None),
+                    retired(
+                        "orders-node-3",
+                        Some("the monitor did not answer within 20s"),
+                    ),
+                ],
+                ..Default::default()
+            };
+
+            let notes = retire_lost_node_members(&members, 4, ServingContainers::RecordLost)
+                .await
+                .expect("retired");
+
+            assert_eq!(*members.asked.lock().unwrap(), vec![4]);
+            assert_eq!(notes.len(), 2, "{notes:?}");
+            assert!(notes[0].contains("'orders-node-2'"), "{}", notes[0]);
+            assert!(
+                notes[0].contains("dropped from its cluster's monitor"),
+                "{}",
+                notes[0]
+            );
+            assert!(
+                notes[1].contains("did not answer within 20s"),
+                "{}",
+                notes[1]
+            );
+            assert!(
+                notes[1].contains("pg_autoctl drop node --force --name orders-node-3"),
+                "{}",
+                notes[1]
+            );
+        }
+
+        /// A reachable node moves its members first; its removal never
+        /// retires them.
+        #[tokio::test]
+        async fn a_reachable_node_retires_nothing() {
+            let members = RecordingLostNodeMembers {
+                retired: vec![retired("orders-node-2", None)],
+                ..Default::default()
+            };
+
+            let notes = retire_lost_node_members(&members, 4, ServingContainers::Refuse)
+                .await
+                .expect("nothing to do");
+
+            assert!(notes.is_empty());
+            assert!(members.asked.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_failed_retirement_stops_the_removal_with_a_500_naming_the_node() {
+            let members = RecordingLostNodeMembers {
+                fail: true,
+                ..Default::default()
+            };
+
+            let error = retire_lost_node_members(&members, 4, ServingContainers::RecordLost)
+                .await
+                .expect_err("refused");
+            let problem = member_retirement_problem(&error);
+
+            assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+            let body = serde_json::to_string(&problem.body).unwrap();
+            assert!(body.contains("Cluster Members Not Retired"), "{body}");
+            assert!(body.contains("monitor lookup failed"), "{body}");
+            assert!(body.contains("was not removed"), "{body}");
+            assert_eq!(problem.body.get("node_id"), Some(&serde_json::json!(4)));
+        }
+
+        /// A node that heartbeats again partway through keeps the members
+        /// not yet retired: the removal stops with a 409 that names the
+        /// member kept and lists the ones already retired.
+        #[tokio::test]
+        async fn a_node_that_came_back_mid_retirement_keeps_the_rest_with_a_409() {
+            let members = RecordingLostNodeMembers {
+                retired: vec![retired("orders-node-2", None)],
+                fail: true,
+                kept: true,
+                ..Default::default()
+            };
+
+            let error = retire_lost_node_members(&members, 4, ServingContainers::RecordLost)
+                .await
+                .expect_err("kept");
+            let problem = member_retirement_problem(&error);
+
+            assert_eq!(problem.status_code, StatusCode::CONFLICT);
+            let body = serde_json::to_string(&problem.body).unwrap();
+            assert!(body.contains("Cluster Member Kept"), "{body}");
+            assert!(body.contains("reachable again"), "{body}");
+            assert!(body.contains("was not removed"), "{body}");
+            let listed = problem.body.get("retired_members").expect("listed");
+            assert!(listed.to_string().contains("orders-node-2"), "{listed}");
+        }
+
+        /// Members retired before the removal itself was refused stay
+        /// retired: the refusal names them, with their manual monitor-drop
+        /// command, and says nothing of retirement when there were none.
+        #[test]
+        fn a_refusal_after_retirement_names_the_members_retired() {
+            let refusal = || {
+                Problem::from(NodeError::ReachableAgain {
+                    node_id: 4,
+                    node_name: "worker-4".to_string(),
+                })
+            };
+            let notes = vec![
+                "postgres 'orders' (id 4) member 'orders-node-2': run `pg_autoctl drop node \
+                 --force` on the monitor"
+                    .to_string(),
+            ];
+
+            let problem = with_retired_members(refusal(), &notes);
+
+            assert_eq!(problem.status_code, StatusCode::CONFLICT);
+            assert_eq!(
+                problem.body.get("retired_members"),
+                Some(&serde_json::json!(notes))
+            );
+            assert!(!with_retired_members(refusal(), &[])
+                .body
+                .contains_key("retired_members"));
         }
     }
 
@@ -5291,6 +5780,113 @@ mod tests {
         assert!(!gone.can_remove);
     }
 
+    fn ha_member(node_id: i32) -> crate::services::hosted_services::NodeHostedService {
+        crate::services::hosted_services::NodeHostedService {
+            node_id,
+            service_id: 12,
+            service_name: "orders-db".to_string(),
+            service_type: "postgres".to_string(),
+            member: Some("orders-db-node-2".to_string()),
+            member_role: Some("replica".to_string()),
+        }
+    }
+
+    /// F-node-2: a drained node with an HA member still on it is not
+    /// removable, and the status names the member and how to move it.
+    #[test]
+    fn a_drained_node_with_an_ha_member_cannot_be_removed() {
+        let drained = drain_status_hosting(
+            4,
+            "worker-4".into(),
+            "drained".into(),
+            counts(0, 0, 0),
+            false,
+            vec![ha_member(4)],
+        );
+        assert!(drained.drain_complete);
+        assert!(!drained.can_remove);
+        assert_eq!(drained.hosted_services.len(), 1);
+        assert_eq!(
+            drained.hosted_services[0].description,
+            "postgres 'orders-db' (id 12) member 'orders-db-node-2' (replica)"
+        );
+        assert!(
+            drained.message.contains("member 'orders-db-node-2'")
+                && drained.message.contains("Members tab"),
+            "{}",
+            drained.message
+        );
+        assert!(
+            !drained.message.contains("can be safely"),
+            "{}",
+            drained.message
+        );
+
+        // Empty of members it is removable again, with the usual message.
+        let empty = drain_status_hosting(
+            4,
+            "worker-4".into(),
+            "drained".into(),
+            counts(0, 0, 0),
+            false,
+            Vec::new(),
+        );
+        assert!(empty.can_remove && empty.hosted_services.is_empty());
+
+        // An offline node and an empty active one are held the same way.
+        for (status, unreachable) in [("offline", true), ("active", false)] {
+            let held = drain_status_hosting(
+                4,
+                "worker-4".into(),
+                status.into(),
+                counts(0, 0, 0),
+                unreachable,
+                vec![ha_member(4)],
+            );
+            assert!(!held.can_remove, "{status}");
+        }
+    }
+
+    /// Still draining, the status says up front which members it will not
+    /// move; with sandboxes too, the sandbox message comes first.
+    #[test]
+    fn a_draining_node_names_the_members_it_will_not_move() {
+        let draining = drain_status_hosting(
+            4,
+            "worker-4".into(),
+            "draining".into(),
+            counts(2, 2, 0),
+            false,
+            vec![ha_member(4)],
+        );
+        assert!(draining.message.starts_with("Draining: 2 container(s)"));
+        assert!(
+            draining.message.contains("orders-db-node-2"),
+            "{}",
+            draining.message
+        );
+
+        let sandboxes = drain_status_hosting(
+            4,
+            "worker-4".into(),
+            "drained".into(),
+            counts(0, 0, 1),
+            false,
+            vec![ha_member(4)],
+        );
+        assert!(!sandboxes.can_remove);
+        assert!(
+            sandboxes.message.contains("sandbox"),
+            "{}",
+            sandboxes.message
+        );
+        assert!(
+            sandboxes.message.contains("orders-db-node-2"),
+            "{}",
+            sandboxes.message
+        );
+    }
+
     /// A drain whose node stopped heartbeating can never move its
     /// containers; the status says so and points at removing it anyway.
     #[test]
@@ -5462,6 +6058,7 @@ mod tests {
             overlay_ready_cidr: None,
             overlay_remediation: None,
             overlay_network_name: None,
+            reported_labels: None,
             overlay_vxlan_vni: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
@@ -5650,6 +6247,22 @@ mod tests {
         encryption_service: Arc<temps_core::EncryptionService>,
         test_db_for_enrollment: Arc<sea_orm::DatabaseConnection>,
     ) -> axum::Router {
+        make_app_with_audit(
+            db,
+            config_service,
+            encryption_service,
+            test_db_for_enrollment,
+            Arc::new(RecordingAuditLogger::default()),
+        )
+    }
+
+    fn make_app_with_audit(
+        db: Arc<sea_orm::DatabaseConnection>,
+        config_service: Arc<temps_config::ConfigService>,
+        encryption_service: Arc<temps_core::EncryptionService>,
+        test_db_for_enrollment: Arc<sea_orm::DatabaseConnection>,
+        audit_service: Arc<RecordingAuditLogger>,
+    ) -> axum::Router {
         let node_service = Arc::new(NodeService::new(db.clone()));
         let app_state = Arc::new(NodeAppState {
             node_service,
@@ -5663,8 +6276,9 @@ mod tests {
                 test_db_for_enrollment,
             )),
             alarm_service: None,
-            audit_service: Arc::new(RecordingAuditLogger::default()),
+            audit_service,
             metrics_store: None,
+            service_address_follower: None,
         });
         // The production router is served with connect info; tests use `oneshot`
         // (no peer address), so inject a mock so the `ConnectInfo` extractor
@@ -6920,6 +7534,74 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// The audit operations one heartbeat from a node carrying `stored` labels
+    /// and reporting `reported` (`None`: reports no labels) leaves behind.
+    async fn heartbeat_label_audits(
+        stored: serde_json::Value,
+        reported: Option<serde_json::Value>,
+    ) -> Vec<String> {
+        let mut node = sample_node();
+        node.token_hash = sha256_hex("test-token");
+        node.labels = stored;
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            // The token check, the heartbeat's read, its locked read when labels
+            // are reported, and its write.
+            .append_query_results((0..4).map(|_| vec![node.clone()]))
+            .into_connection();
+        let audit = Arc::new(RecordingAuditLogger::default());
+        let app = make_app_with_audit(
+            Arc::new(db),
+            config_service_with(AppSettings::default()),
+            Arc::new(
+                temps_core::EncryptionService::new("01234567890123456789012345678901").unwrap(),
+            ),
+            Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection()),
+            audit.clone(),
+        );
+        let mut body = serde_json::json!({ "capacity": {} });
+        if let Some(reported) = reported {
+            body["labels"] = reported;
+        }
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/internal/nodes/1/heartbeat")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer test-token")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let operations = audit.operations.lock().unwrap().clone();
+        operations
+    }
+
+    #[tokio::test]
+    async fn a_heartbeat_that_asks_for_other_labels_is_audited() {
+        assert_eq!(
+            heartbeat_label_audits(
+                serde_json::json!({ "region": "eu" }),
+                Some(serde_json::json!({ "region": "eu", "temps.sh/role": "builder" })),
+            )
+            .await,
+            ["NODE_LABELS_REQUESTED"]
+        );
+    }
+
+    /// Every heartbeat carries the labels, so only a change may be recorded.
+    #[tokio::test]
+    async fn a_heartbeat_with_the_same_or_no_labels_is_not_audited() {
+        let stored = serde_json::json!({ "region": "eu" });
+        for reported in [Some(stored.clone()), None] {
+            assert!(heartbeat_label_audits(stored.clone(), reported)
+                .await
+                .is_empty());
+        }
     }
 
     fn running_report(instance_id: i64) -> temps_workload::stream::InstanceReport {

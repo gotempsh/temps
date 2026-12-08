@@ -214,7 +214,7 @@ fn parse_builtin_ips() -> HashSet<IpAddr> {
 }
 
 async fn refresh_loop(ips: Arc<ArcSwap<HashSet<IpAddr>>>) {
-    let Ok(client) = reqwest::Client::builder()
+    let Ok(client) = temps_core::http_client::client_builder()
         .timeout(FETCH_TIMEOUT)
         .build()
         .map_err(|e| warn!("Bunny IP refresher disabled (HTTP client init failed): {e}"))

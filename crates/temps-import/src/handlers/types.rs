@@ -120,6 +120,14 @@ pub struct ExecuteImportRequest {
     pub main_branch: String,
     /// Dry run mode (don't create resources)
     pub dry_run: Option<bool>,
+    /// Whether to start the application once it is imported. Defaults to
+    /// `true`. With `false` everything else in the plan still happens
+    /// (project, environment, variables, services, domains, and the data that
+    /// can be copied), but no application container starts, and automatic
+    /// deploys are off until someone turns them on.
+    #[serde(default)]
+    #[schema(default = true)]
+    pub start: Option<bool>,
 }
 
 /// Response from import execution
@@ -149,6 +157,9 @@ pub enum ImportExecutionStatus {
     InProgress,
     /// Import completed successfully
     Completed,
+    /// Everything was imported and, as asked, the application was not started
+    #[serde(rename = "imported-not-started")]
+    ImportedNotStarted,
     /// Import failed
     Failed,
 }

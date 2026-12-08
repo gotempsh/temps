@@ -9,7 +9,8 @@ use temps_core::{DockerHandle, DockerUnavailable};
 use tracing::{debug, error, info};
 
 use crate::types::{
-    NetworkInterface, PlatformFeatures, PlatformInfo, PrivateIpInfo, PublicIpInfo, ServerMode,
+    NetworkInterface, PlatformFeatures, PlatformInfo, PlatformVersion, PrivateIpInfo, PublicIpInfo,
+    ServerMode,
 };
 
 // ---------------------------------------------------------------------------
@@ -80,6 +81,7 @@ pub struct PlatformInfoService {
     network_cache: Arc<RwLock<Option<CachedNetworkInfo>>>,
     cache_duration: Duration,
     features: PlatformFeatures,
+    version: PlatformVersion,
 }
 
 impl PlatformInfoService {
@@ -104,6 +106,7 @@ impl PlatformInfoService {
             network_cache: Arc::new(RwLock::new(None)),
             cache_duration: Duration::from_secs(600), // Cache for 10 minutes
             features: crate::types::PlatformFeatures::full(docker_present),
+            version: PlatformVersion::from_build(""),
         }
     }
 
@@ -131,6 +134,20 @@ impl PlatformInfoService {
         self
     }
 
+    /// Report `version` as the version this server runs. Called once at
+    /// startup with the build the host registered; without it the service
+    /// reports this crate's version.
+    pub fn with_version(mut self, version: PlatformVersion) -> Self {
+        self.version = version;
+        self
+    }
+
+    /// The version this server runs, as served by `GET /platform/version`.
+    /// A compile-time value: no Docker, database or network call.
+    pub fn version(&self) -> &PlatformVersion {
+        &self.version
+    }
+
     /// Capabilities of this process, as served by `GET /platform/features`.
     pub fn features(&self) -> &PlatformFeatures {
         &self.features
@@ -153,14 +170,7 @@ impl PlatformInfoService {
         let os_type = info.os_type.unwrap_or_else(|| "unknown".to_string());
         let architecture = info.architecture.unwrap_or_else(|| "unknown".to_string());
 
-        // Construct platform string in the format "os/arch"
-        let platform = format!("{}/{}", os_type.to_lowercase(), architecture.to_lowercase());
-
-        Ok(PlatformInfo {
-            os_type,
-            architecture,
-            platforms: vec![platform],
-        })
+        Ok(PlatformInfo::for_daemon(os_type, architecture))
     }
 
     pub async fn get_public_ip(&self) -> PublicIpInfo {
@@ -178,7 +188,7 @@ impl PlatformInfoService {
         info!("Fetching public IP address from external service");
 
         // Create HTTP client with timeout to prevent hanging
-        let client = match reqwest::Client::builder()
+        let client = match temps_core::http_client::client_builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(10))
             .build()
@@ -632,6 +642,14 @@ mod tests {
     // ------------------------------------------------------------------
     // get_platform_info — typed error for missing daemon
     // ------------------------------------------------------------------
+
+    #[test]
+    fn platform_info_carries_the_server_version() {
+        let info = PlatformInfo::for_daemon("Linux".into(), "x86_64".into());
+        assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
+        assert!(!info.version.is_empty());
+        assert_eq!(info.platforms, vec!["linux/x86_64".to_string()]);
+    }
 
     #[tokio::test]
     async fn platform_info_without_a_daemon_returns_typed_error() {

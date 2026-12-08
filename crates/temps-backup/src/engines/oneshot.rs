@@ -54,6 +54,7 @@ use bollard::query_parameters::{
 };
 use bollard::Docker;
 use futures::StreamExt;
+use temps_docker_util::helper_limits::{killed_helper_hint, with_helper_memory_limit};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -91,9 +92,11 @@ pub struct OneShotSpec {
     /// dump files from the container to a host directory the engine
     /// then uploads from.
     pub binds: Vec<String>,
-    /// `Some("host")` for host networking (control-plane case, talks to
-    /// 127.0.0.1:5432), `Some("temps-app-network")` for the user-defined
-    /// bridge (external services), `None` for default bridge.
+    /// Temps' own network for the control plane (`"host"`, or
+    /// `"container:<id>"` when Temps runs in a container; see
+    /// [`temps_docker_util::helper_network_mode`]),
+    /// `Some("temps-app-network")` for the user-defined bridge (external
+    /// services), `None` for default bridge.
     pub network_mode: Option<String>,
     /// Run-as-user. `Some("root")` is typical for sidecars that write
     /// to a host-owned bind mount.
@@ -322,6 +325,34 @@ async fn force_remove_container(docker: &Docker, name: &str) {
     }
 }
 
+/// The container's host settings: bounded in memory, so a dump that misbehaves
+/// cannot take the server or the user's workloads down with it.
+fn host_config(spec: &OneShotSpec, retain: bool) -> bollard::models::HostConfig {
+    with_helper_memory_limit(bollard::models::HostConfig {
+        // A retained container must outlive its command so the caller can
+        // copy its output out; its `RetainedContainer` guard removes it.
+        auto_remove: Some(!retain),
+        oom_score_adj: Some(-500),
+        network_mode: spec.network_mode.clone(),
+        binds: if spec.binds.is_empty() {
+            None
+        } else {
+            Some(spec.binds.clone())
+        },
+        ..Default::default()
+    })
+}
+
+/// `stderr` of a run that ended with `exit_code`, saying so when it was killed:
+/// the killed command itself reports nothing.
+fn stderr_with_kill_hint(stderr: String, exit_code: i64) -> String {
+    match killed_helper_hint(exit_code) {
+        Some(hint) if stderr.trim().is_empty() => hint,
+        Some(hint) => format!("{}\n{hint}", stderr.trim_end()),
+        None => stderr,
+    }
+}
+
 async fn run_one_shot_inner(
     docker: &Docker,
     spec: OneShotSpec,
@@ -337,19 +368,7 @@ async fn run_one_shot_inner(
         chrono::Utc::now().timestamp().to_string(),
     );
 
-    let host_config = bollard::models::HostConfig {
-        // A retained container must outlive its command so the caller can
-        // copy its output out; its `RetainedContainer` guard removes it.
-        auto_remove: Some(!retain),
-        oom_score_adj: Some(-500),
-        network_mode: spec.network_mode.clone(),
-        binds: if spec.binds.is_empty() {
-            None
-        } else {
-            Some(spec.binds.clone())
-        },
-        ..Default::default()
-    };
+    let host_config = host_config(&spec, retain);
 
     let create_body = bollard::models::ContainerCreateBody {
         image: Some(spec.image.clone()),
@@ -595,7 +614,7 @@ async fn run_one_shot_inner(
         OneShotResult {
             exit_code,
             stdout_tail: stdout_tail.into_string_lossy(),
-            stderr_tail: stderr_tail.into_string_lossy(),
+            stderr_tail: stderr_with_kill_hint(stderr_tail.into_string_lossy(), exit_code),
             stderr_watch_matched,
         },
         retained,
@@ -764,5 +783,48 @@ mod collector_tests {
             !flag.load(Ordering::Acquire),
             "the diagnostic after the break was never read, so it cannot have matched"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec() -> OneShotSpec {
+        OneShotSpec {
+            image: "postgres:18".to_string(),
+            name: "temps-pgdump-1".to_string(),
+            engine: "postgres_pgdump",
+            backup_id: 1,
+            entrypoint: vec!["sh".to_string()],
+            cmd: vec![],
+            env: vec![],
+            binds: vec![],
+            network_mode: Some("temps-network".to_string()),
+            user: None,
+            stderr_watch: None,
+        }
+    }
+
+    #[test]
+    fn every_one_shot_is_memory_limited() {
+        for retain in [false, true] {
+            let config = host_config(&spec(), retain);
+            assert_eq!(
+                config.memory,
+                Some(temps_docker_util::helper_limits::HELPER_MEMORY_BYTES)
+            );
+            assert_eq!(config.memory_swap, config.memory);
+            assert_eq!(config.auto_remove, Some(!retain));
+            assert_eq!(config.network_mode.as_deref(), Some("temps-network"));
+        }
+    }
+
+    #[test]
+    fn a_killed_run_says_so_in_its_stderr() {
+        let killed = stderr_with_kill_hint("pg_dump: dumping\n".to_string(), 137);
+        assert!(killed.starts_with("pg_dump: dumping\nthe container was killed"));
+        assert!(stderr_with_kill_hint(String::new(), 137).starts_with("the container was killed"));
+        assert_eq!(stderr_with_kill_hint("boom".to_string(), 1), "boom");
     }
 }

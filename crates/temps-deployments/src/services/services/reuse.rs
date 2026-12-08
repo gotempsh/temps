@@ -441,6 +441,11 @@ impl DeploymentService {
             let remote_plan = planner
                 .build_remote_environment_variables(project, local_environment_variables)
                 .await;
+            // A replica on the control plane reaches a linked service on a
+            // worker by its internal DNS name, not its container name.
+            if let Some(control_plane) = remote_plan.control_plane_variables {
+                builder = builder.environment_variables(control_plane);
+            }
             builder = builder
                 .remote_environment_variables(remote_plan.variables)
                 .cross_node_service_blockers(remote_plan.blockers);
@@ -673,6 +678,7 @@ impl DeploymentService {
                     temps_core::ForceRouteReloadJob {
                         environment_id: Some(environment_id),
                         deployment_id: Some(deployment_id),
+                        request_id: None,
                     },
                 ))
                 .await
@@ -764,6 +770,7 @@ impl DeploymentService {
                 temps_core::ForceRouteReloadJob {
                     environment_id: Some(environment_id),
                     deployment_id: previous_deployment_id,
+                    request_id: None,
                 },
             ))
             .await

@@ -101,7 +101,14 @@ impl TempsPlugin for DomainsPlugin {
                     repository.clone(),
                     encryption_service.clone(),
                 )
-                .with_telemetry(telemetry.clone()),
+                .with_telemetry(telemetry.clone())
+                // Console requests that create a DNS-01 order complete it
+                // through the zone's DNS provider, like the renewal scheduler.
+                .with_dns01_automation(
+                    dns_provider_service.clone(),
+                    dns_automation_gate.clone(),
+                    audit_service.clone(),
+                ),
             );
             // Register DomainService so the serve wiring layer can construct the
             // DiscoveredHostTlsProvisioner adapter (ADR-041 §8) without

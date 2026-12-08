@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from 'bun:test'
-import { buildLimitsRequest, ingressSettingsRequest, leaseSecsFlag } from './admin.js'
+import { buildLimitsRequest, ingressSettingsRequest, labelChangeLines, leaseSecsFlag } from './admin.js'
 import { registerNodesCommands } from './index.js'
 import { runWithApi } from '../../lib/mock-api.js'
 
@@ -58,6 +58,41 @@ describe('--lease', () => {
   })
 })
 
+describe('nodes approve-labels', () => {
+  const approve = 'POST /internal/nodes/3/labels/approve'
+  const asking = (reported_labels: unknown) => ({
+    'GET /internal/nodes/3': { id: 3, labels: { region: 'eu' }, reported_labels },
+    [approve]: { node_id: 3, labels: reported_labels },
+  })
+
+  test('names each label that is added, removed or changed', () => {
+    expect(labelChangeLines({ region: 'eu', zone: 'a', same: '1' }, { region: 'us', gpu: 'true', same: '1' })).toEqual([
+      '+ gpu=true',
+      'region: eu -> us',
+      '- zone=a',
+    ])
+    expect(labelChangeLines({ gpu: true }, { gpu: 'true' })).toEqual(['gpu: true -> "true"'])
+    expect(labelChangeLines(null, ['x'])).toEqual([])
+  })
+
+  test('sends exactly the labels the node asks for, no labels included', async () => {
+    for (const labels of [{ region: 'us', gpu: 'true' }, {}]) {
+      const run = await runWithApi(registerNodesCommands, ['nodes', 'approve-labels', '3', '--yes', '--json'], asking(labels))
+      expect(run.error).toBeUndefined()
+      expect(run.requests).toEqual(['GET /internal/nodes/3', approve])
+      expect(run.bodies).toEqual([{ request: approve, body: { labels } }])
+    }
+  })
+
+  test('approves nothing without a request or a terminal to confirm on', async () => {
+    const nothing = await runWithApi(registerNodesCommands, ['nodes', 'approve-labels', '3', '--yes'], asking(null))
+    expect(nothing.error?.message).toMatch(/asks for no other labels/)
+    const unattended = await runWithApi(registerNodesCommands, ['nodes', 'approve-labels', '3'], asking({ gpu: 'true' }), { stdin: '' })
+    expect(unattended.error?.message).toMatch(/not an interactive terminal/)
+    expect([...nothing.requests, ...unattended.requests]).not.toContain(approve)
+  })
+})
+
 describe('temps nodes (admin)', () => {
   const routes = {
     'GET /internal/nodes/3': { id: 3, name: 'worker-a' },
@@ -102,6 +137,18 @@ describe('temps nodes (admin)', () => {
     const run = await runWithApi(registerNodesCommands, ['nodes', ...argv, '--json'], routes)
     expect(run.error).toBeUndefined()
     expect(run.requests).toEqual(requests)
+  })
+
+  test('drain shows why a replacement shares a node or may be refused, and keeps JSON clean', async () => {
+    const note = 'deployment 3 of project 1 (environment 2): the replacement shares a node with one'
+    const platforms = 'Could not verify image platforms for shop/production (deployment 4); the redeploy may be refused.'
+    const draining = { ...routes, 'POST /internal/nodes/3/drain': { status: 'draining', warnings: [note, platforms] } }
+    const human = await runWithApi(registerNodesCommands, ['nodes', 'drain', '3', '--yes'], draining)
+    expect(human.error).toBeUndefined()
+    expect(`${human.stdout}\n${human.stderr}`).toContain(note)
+    expect(`${human.stdout}\n${human.stderr}`).toContain(platforms)
+    const json = await runWithApi(registerNodesCommands, ['nodes', 'drain', '3', '--yes', '--json'], draining)
+    expect(JSON.parse(json.stdout).warnings).toEqual([note, platforms])
   })
 
   test('drain and remove refuse without a terminal', async () => {

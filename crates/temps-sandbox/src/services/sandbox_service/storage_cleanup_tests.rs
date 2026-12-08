@@ -64,8 +64,13 @@ struct FakeProvider {
     egress_calls: Arc<Mutex<Vec<temps_sandbox_providers::SandboxEgressPolicy>>>,
     /// Refuse restricted policies, like a backend without allow-lists.
     fail_egress: bool,
+    /// How many stops fail before one works.
+    failing_stops: std::sync::atomic::AtomicUsize,
     /// `create` takes this long, like a first image build.
     create_delay: Option<Duration>,
+    /// `create` waits for a permit here before it finishes, so a test can
+    /// observe the create in progress for as long as it needs.
+    create_gate: Option<Arc<tokio::sync::Semaphore>>,
     /// The backends this host registered; `None` claims every one.
     backends: Option<Vec<SandboxBackend>>,
     /// Every command run in a sandbox with its environment, in order.
@@ -94,7 +99,9 @@ impl FakeProvider {
             alive_check_fails: Arc::new(AtomicBool::new(false)),
             egress_calls: Arc::new(Mutex::new(Vec::new())),
             fail_egress: false,
+            failing_stops: Default::default(),
             create_delay: None,
+            create_gate: None,
             backends: None,
             execs: Arc::new(Mutex::new(Vec::new())),
         }
@@ -124,6 +131,12 @@ impl SandboxProvider for FakeProvider {
     async fn create(&self, config: SandboxCreateConfig) -> Result<SandboxHandle, AgentError> {
         if let Some(delay) = self.create_delay {
             tokio::time::sleep(delay).await;
+        }
+        if let Some(gate) = &self.create_gate {
+            gate.acquire()
+                .await
+                .expect("the test never closes the create gate")
+                .forget();
         }
         if self.fail_create {
             return Err(AgentError::SandboxCreationFailed {
@@ -278,6 +291,16 @@ impl SandboxProvider for FakeProvider {
             .lock()
             .expect("lifecycle call mutex")
             .push("stop");
+        let order = std::sync::atomic::Ordering::SeqCst;
+        if self
+            .failing_stops
+            .try_update(order, order, |left| left.checked_sub(1))
+            .is_ok()
+        {
+            return Err(AgentError::Validation {
+                message: "the daemon is busy".to_string(),
+            });
+        }
         Ok(())
     }
 
@@ -1092,6 +1115,14 @@ async fn a_dead_vm_is_a_409_naming_the_backend_and_the_row_is_marked_stopped() {
     assert_eq!(problem.status_code, axum::http::StatusCode::CONFLICT);
     assert!(sql.contains("UPDATE"), "the row must be reconciled: {sql}");
     assert!(sql.contains("vm_lost"), "the event must be recorded: {sql}");
+    // The stop time is recorded: retention counts from it, and the VM may
+    // have sat untouched for long before it was found down.
+    let update = &sql[sql.find("UPDATE").expect("an UPDATE")..];
+    let set_clause = &update[..update.find("WHERE").expect("a conditional UPDATE")];
+    assert!(
+        set_clause.contains("last_activity_at"),
+        "marking a VM lost must set when it stopped: {set_clause}"
+    );
 }
 
 /// A liveness check that errors proves nothing about the VM, so the row
@@ -1439,8 +1470,15 @@ async fn a_stale_verdict_is_pinned_to_the_activity_timestamp_it_was_read_at() {
     .await;
 
     // The statement log is the Debug form of the transaction, so the
-    // quotes around identifiers are escaped.
-    assert!(sql.contains(r#"last_activity_at\" = $4"#), "{sql}");
+    // quotes around identifiers are escaped. The update also sets
+    // `last_activity_at` (the stop time), so the pin is looked for in the
+    // condition, not by parameter position.
+    let update = &sql[sql.find("UPDATE").expect("an UPDATE")..];
+    let condition = &update[update.find("WHERE").expect("a conditional UPDATE")..];
+    assert!(
+        condition.contains(r#"last_activity_at\" = $"#),
+        "the update must be pinned to the activity timestamp it read: {condition}"
+    );
     assert!(sql.contains("ChronoDateTimeUtc"), "{sql}");
     assert!(sql.contains(r#"String(Some("running"))"#), "{sql}");
 }
@@ -3006,6 +3044,40 @@ async fn destroying_a_sandbox_on_an_unreachable_worker_keeps_it() {
     let _ = std::fs::remove_dir_all(&data_root);
 }
 
+/// The stopped-sandbox retention destroys sandboxes nobody asked to
+/// destroy, so unlike a user's destroy it never marks a row destroyed
+/// while its container may still be running: a failed removal keeps the
+/// row and its files for a later pass.
+#[tokio::test]
+async fn retention_keeps_a_sandbox_whose_container_could_not_be_removed() {
+    let data_root = unique_data_root("retention-destroy-fails");
+    let dir = seed_work_dir(&data_root, PUBLIC_ID);
+    // No query result is queued: marking the row destroyed would fail the
+    // test with a database error instead of the provider's.
+    let db = MockDatabase::new(DatabaseBackend::Postgres).into_connection();
+    let mut provider = FakeProvider::new();
+    provider.fail_destroy = true;
+    let (service, _) = build_service(db, provider, data_root.clone());
+
+    let error = service
+        .destroy_row(
+            row(PUBLIC_ID, None),
+            false,
+            DestroyMode::Retention {
+                worker_deadline: std::time::Duration::from_secs(1),
+            },
+        )
+        .await
+        .expect_err("a removal that failed must not look like a destroy");
+
+    assert!(
+        matches!(error, SandboxError::Unavailable { .. }),
+        "expected the provider's error, got {error:?}"
+    );
+    assert!(dir.exists(), "a kept sandbox keeps its files");
+    let _ = std::fs::remove_dir_all(&data_root);
+}
+
 /// A worker that accepts the connection but never answers gives up at
 /// the deadline instead of holding the request for the provider's
 /// lifecycle timeout, and the sandbox is kept.
@@ -3615,6 +3687,57 @@ async fn restart_marks_stopped_a_sandbox_whose_restricted_policy_cannot_be_reapp
     let _ = std::fs::remove_dir_all(&data_root);
 }
 
+/// A row that says `running` keeps every later step from stopping compute that
+/// lost its policy, so one failed stop must not be the last attempt.
+#[tokio::test]
+async fn a_failed_stop_of_a_sandbox_without_its_egress_policy_is_retried() {
+    for (failing, marked) in [(2, true), (9, false)] {
+        let data_root = unique_data_root("egress-stop-retry");
+        let running = with_egress(
+            row_with(PUBLIC_ID, "ephemeral", "running"),
+            &restricted_egress(),
+        );
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![running.clone()]])
+                .append_query_results([vec![running.clone()]])
+                .append_query_results([vec![running]])
+                .append_query_results([vec![destroyed_event()]])
+                .into_connection(),
+        );
+        let provider = FakeProvider {
+            fail_egress: true,
+            failing_stops: failing.into(),
+            ..FakeProvider::new()
+        };
+        let lifecycle = provider.lifecycle_calls.clone();
+        let (service, _) = build_service_shared(db.clone(), provider, data_root.clone());
+        let row = service
+            .find_by_public_id(PUBLIC_ID, 1)
+            .await
+            .expect("sandbox");
+
+        service
+            .enforce_stored_egress_policy(&row)
+            .await
+            .expect_err("never runs with wider egress");
+
+        assert_eq!(
+            *lifecycle.lock().expect("calls"),
+            vec!["stop", "stop", "stop"]
+        );
+        drop(service);
+        let sql = format!(
+            "{:?}",
+            Arc::try_unwrap(db)
+                .expect("only handle")
+                .into_transaction_log()
+        );
+        assert_eq!(sql.contains(EGRESS_POLICY_REAPPLY_FAILED), marked, "{sql}");
+        let _ = std::fs::remove_dir_all(&data_root);
+    }
+}
+
 #[tokio::test]
 async fn resume_of_an_internet_sandbox_does_not_touch_its_policy() {
     let data_root = unique_data_root("egress-resume-internet");
@@ -4200,6 +4323,73 @@ async fn a_create_in_progress_reads_as_starting_until_it_ends() {
     let _ = std::fs::remove_dir_all(&data_root);
 }
 
+/// The placement overview counts a sandbox whose create is still running
+/// (row inserted as `running`, image still pulling) as starting, and as
+/// running once the create has finished.
+#[tokio::test]
+async fn placement_counts_a_create_in_progress_as_starting() {
+    let db = match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(error) if !temps_test_utils::docker_available().await => {
+            eprintln!("Docker unavailable, skipping placement starting test: {error}");
+            return;
+        }
+        Err(error) => panic!("the test database could not be prepared: {error}"),
+    };
+    db.connection()
+        .execute_unprepared(
+            "INSERT INTO users (id, name, email) VALUES (1, 'Owner', 'owner@example.com')",
+        )
+        .await
+        .expect("seed the owner");
+    let data_root = unique_data_root("placement-starting");
+    std::fs::create_dir_all(&data_root).expect("data root");
+    // The create stays in progress until the test opens the gate, however
+    // slow scheduling or the database is.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let mut provider = FakeProvider::new();
+    provider.create_gate = Some(Arc::clone(&gate));
+    let (service, _) = build_service_shared(db.connection_arc(), provider, data_root.clone());
+
+    let (held, hold) = tokio::sync::oneshot::channel::<()>();
+    let create = service.spawn_create(1, CreateSandboxRequest::default(), held);
+    let mut marked = false;
+    for _ in 0..500 {
+        if !service.creates_in_progress.snapshot().is_empty() {
+            marked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert!(marked, "the create should be marked in progress");
+
+    let control_plane = |overview: placement::PlacementOverview| {
+        overview
+            .nodes
+            .into_iter()
+            .find(|n| n.is_control_plane)
+            .expect("the control plane is always listed")
+    };
+    let during = control_plane(service.placement_overview().await.expect("overview"));
+    assert_eq!(during.starting_sandboxes, 1, "{during:?}");
+    assert_eq!(during.running_sandboxes, 0, "{during:?}");
+    assert_eq!(during.hosted_sandboxes, 1, "{during:?}");
+
+    gate.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(10), hold)
+        .await
+        .expect("the create must finish")
+        .expect_err("the held value is dropped, never sent");
+    create
+        .await
+        .expect("the create task must not panic")
+        .expect("the create must succeed");
+    let after = control_plane(service.placement_overview().await.expect("overview"));
+    assert_eq!(after.starting_sandboxes, 0, "{after:?}");
+    assert_eq!(after.running_sandboxes, 1, "{after:?}");
+    let _ = std::fs::remove_dir_all(&data_root);
+}
+
 /// Exec and filesystem calls on a sandbox still being created get a
 /// clear 409 instead of a wake attempt on a container that does not exist.
 #[tokio::test]
@@ -4646,6 +4836,17 @@ async fn a_link_that_cannot_be_given_credentials_is_removed_again() {
         .append_query_results([Vec::<sandbox_services::Model>::new()])
         .append_query_results([vec![link_row(1, 4, Some(9))]])
         .append_query_results([vec![link_row(1, 4, Some(9))]])
+        // The project still links the service.
+        .append_query_results([vec![project_services::Model {
+            id: 1,
+            project_id: 9,
+            service_id: 4,
+            database_provisioning_mode: "shared".to_string(),
+            custom_database_name: None,
+            env_aliases: serde_json::json!({}),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }]])
         .append_exec_results([sea_orm::MockExecResult {
             last_insert_id: 0,
             rows_affected: 1,

@@ -43,7 +43,7 @@ const user = await kv.get<{ name: string; plan: string }>('user:123');
 await kv.del('user:123');
 ```
 
-That's it. The `kv` singleton reads `TEMPS_API_URL` and `TEMPS_TOKEN` from your environment automatically.
+That's it. The `kv` singleton reads `TEMPS_API_URL` and `TEMPS_API_TOKEN` from your environment automatically; a Temps deployment is given both. The older `TEMPS_TOKEN` name is still read.
 
 ## Configuration
 
@@ -51,7 +51,7 @@ That's it. The `kv` singleton reads `TEMPS_API_URL` and `TEMPS_TOKEN` from your 
 
 ```bash
 TEMPS_API_URL=https://your-instance.temps.dev   # Your Temps API URL
-TEMPS_TOKEN=your-token                           # API key or deployment token
+TEMPS_API_TOKEN=your-token                           # API key or deployment token
 TEMPS_PROJECT_ID=42                              # Required for API keys, optional for deployment tokens
 ```
 

@@ -13,7 +13,10 @@ import {
   selectEnvironment,
   slugName,
   zipDirectory,
+  collectDropFiles,
+  describeSkipped,
 } from './drop'
+import { spawnSync } from 'node:child_process'
 
 const temporaryDirectories: string[] = []
 
@@ -29,6 +32,14 @@ async function fixtureDirectory(): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), 'temps-drop-test-'))
   temporaryDirectories.push(directory)
   return directory
+}
+
+async function archiveEntries(data: Buffer): Promise<string[]> {
+  const directory = await fixtureDirectory()
+  const path = join(directory, 'archive.zip')
+  await writeFile(path, data)
+  const listing = spawnSync('unzip', ['-Z1', path], { encoding: 'utf8' })
+  return listing.stdout.split('\n').filter(Boolean).sort()
 }
 
 describe('drop archive preparation', () => {
@@ -68,6 +79,74 @@ describe('drop archive preparation', () => {
     } finally {
       await archive.cleanup()
     }
+  })
+
+  test('leaves out what .gitignore and .tempsignore ignore, and reports it', async () => {
+    const directory = await fixtureDirectory()
+    await mkdir(join(directory, 'local-data/db'), { recursive: true })
+    await mkdir(join(directory, 'web/tmp'), { recursive: true })
+    await mkdir(join(directory, 'src'), { recursive: true })
+    await writeFile(join(directory, '.gitignore'), 'local-data/\n*.log\n!keep.log\n')
+    await writeFile(join(directory, '.tempsignore'), 'evidence.txt\n')
+    await writeFile(join(directory, 'web/.gitignore'), 'tmp/\n')
+    await writeFile(join(directory, 'index.html'), 'ok')
+    await writeFile(join(directory, 'src/app.js'), 'ok')
+    await writeFile(join(directory, 'local-data/db/rows.bin'), 'private')
+    await writeFile(join(directory, 'debug.log'), 'private')
+    await writeFile(join(directory, 'keep.log'), 'kept')
+    await writeFile(join(directory, 'evidence.txt'), 'private')
+    await writeFile(join(directory, 'web/tmp/cache.bin'), 'private')
+    await writeFile(join(directory, 'web/page.html'), 'ok')
+    // An ignored symbolic link is left out instead of failing the upload.
+    await symlink('/etc/passwd', join(directory, 'local-data/link'))
+
+    const archive = await zipDirectory(directory)
+    try {
+      expect(await archiveEntries(archive.data)).toEqual([
+        '.gitignore', '.tempsignore', 'index.html', 'keep.log', 'src/app.js',
+        'web/.gitignore', 'web/page.html',
+      ])
+      expect(archive.skipped).toEqual(['debug.log', 'evidence.txt', 'local-data/', 'web/tmp/'])
+      expect(describeSkipped(archive.skipped)).toContain('local-data/')
+    } finally {
+      await archive.cleanup()
+    }
+  })
+
+  test('an ignore file cannot re-include a secret', async () => {
+    const directory = await fixtureDirectory()
+    await writeFile(join(directory, '.gitignore'), '!.env\n!server.key\n')
+    await writeFile(join(directory, 'index.html'), 'ok')
+    await writeFile(join(directory, '.env'), 'TOKEN=secret')
+    await writeFile(join(directory, 'server.key'), 'secret')
+
+    const { files, skipped } = await collectDropFiles(directory)
+    expect(files).toEqual(['.gitignore', 'index.html'])
+    expect(skipped).toEqual(['.env', 'server.key'])
+  })
+
+  test('refuses a name with a carriage return instead of letting zip split it', async () => {
+    const directory = await fixtureDirectory()
+    await writeFile(join(directory, 'index.html'), 'ok')
+    await writeFile(join(directory, '.env'), 'TOKEN=secret')
+    await writeFile(join(directory, 'index.html\r.env'), 'decoy')
+
+    await expect(zipDirectory(directory)).rejects.toThrow('line break')
+  })
+
+  test('refuses a folder where everything is ignored', async () => {
+    const directory = await fixtureDirectory()
+    await writeFile(join(directory, '.gitignore'), '*\n')
+    await writeFile(join(directory, 'index.html'), 'ok')
+
+    await expect(zipDirectory(directory)).rejects.toThrow('Nothing to upload')
+  })
+
+  test('caps the left-out listing', () => {
+    const listing = describeSkipped(Array.from({ length: 25 }, (_, i) => `f${i}`), 20)
+    expect(listing).toContain('f19')
+    expect(listing).not.toContain('f20')
+    expect(listing).toContain('and 5 more')
   })
 })
 

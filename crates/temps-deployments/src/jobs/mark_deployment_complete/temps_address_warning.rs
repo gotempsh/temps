@@ -118,4 +118,173 @@ mod tests {
             .unwrap();
         assert!(runs_a_container_here(&context));
     }
+
+    /// The bug: with no external URL a deployment was given
+    /// `http://localho.st/api`, which inside its container is the container
+    /// itself. It is now given the internal URL, and a container created
+    /// with a deployment's spec calls it and gets an answer from the host.
+    /// A listener on every interface stands in for the Temps proxy, on the
+    /// port the server is configured with.
+    #[tokio::test]
+    async fn without_an_external_url_a_deployment_reaches_temps_from_its_container() {
+        use futures::StreamExt;
+        use sea_orm::{DatabaseBackend, MockDatabase};
+        use std::io::{Read, Write};
+        use std::sync::Arc;
+
+        let docker = match bollard::Docker::connect_with_defaults() {
+            Ok(docker) if docker.ping().await.is_ok() => docker,
+            _ => {
+                println!("Docker not available, skipping");
+                return;
+            }
+        };
+
+        // Stand-in for the Temps proxy, on every interface like the proxy.
+        let listener = std::net::TcpListener::bind("0.0.0.0:0").expect("bind stand-in API");
+        let port = listener.local_addr().expect("address").port();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten().take(4) {
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\ntemps-answers",
+                );
+            }
+        });
+
+        // An instance with no external URL, serving on that port.
+        let settings = temps_entities::settings::Model {
+            id: 1,
+            data: temps_config::AppSettings::default().to_json(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![settings]])
+            .into_connection();
+        let config = temps_config::ConfigService::new(
+            Arc::new(
+                temps_config::ServerConfig::new(
+                    format!("0.0.0.0:{port}"),
+                    "postgresql://unused".to_string(),
+                    None,
+                    None,
+                )
+                .expect("server config"),
+            ),
+            Arc::new(db),
+        );
+        let address = config.workload_api_address().await.expect("address");
+        assert!(
+            address.deploy_log_lines().is_empty(),
+            "the address given to containers must work: {:?}",
+            address.problem_reason()
+        );
+
+        let image = "busybox:1.36";
+        let mut pull = docker.create_image(
+            Some(
+                bollard::query_parameters::CreateImageOptionsBuilder::default()
+                    .from_image(image)
+                    .build(),
+            ),
+            None,
+            None,
+        );
+        while let Some(progress) = pull.next().await {
+            if let Err(error) = progress {
+                println!("Cannot pull {image}, skipping: {error}");
+                return;
+            }
+        }
+
+        let name = format!("temps-internal-url-test-{}", std::process::id());
+        let spec = temps_workload::InstanceSpec {
+            owner: temps_workload::WorkloadRef::new(temps_workload::WorkloadKind::Deployment, 1),
+            name: name.clone(),
+            image: image.to_string(),
+            platform: None,
+            env: vec![("TEMPS_API_URL".to_string(), address.api_url.clone())],
+            secret_files: vec![],
+            command: Some(vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                "wget -q -T 10 -O - \"$TEMPS_API_URL/ping\"".to_string(),
+            ]),
+            entrypoint: None,
+            workdir: None,
+            user: None,
+            ports: vec![],
+            restart: temps_workload::RestartPolicy::Never,
+            limits: temps_workload::InstanceLimits::default(),
+            log_rotation: None,
+            labels: Default::default(),
+            security: temps_workload::SecurityProfile::Trusted,
+            capabilities: vec![],
+        };
+        let body = temps_workload_docker::container_create_body(
+            &spec,
+            &temps_workload::Attachments::default(),
+            vec![],
+        );
+        docker
+            .create_container(
+                Some(
+                    bollard::query_parameters::CreateContainerOptionsBuilder::default()
+                        .name(&name)
+                        .build(),
+                ),
+                body,
+            )
+            .await
+            .expect("create container");
+        let outcome = async {
+            docker
+                .start_container(
+                    &name,
+                    None::<bollard::query_parameters::StartContainerOptions>,
+                )
+                .await
+                .map_err(|e| format!("start: {e}"))?;
+            let exit = docker
+                .wait_container(
+                    &name,
+                    None::<bollard::query_parameters::WaitContainerOptions>,
+                )
+                .next()
+                .await;
+            let mut logs = docker.logs(
+                &name,
+                Some(
+                    bollard::query_parameters::LogsOptionsBuilder::default()
+                        .stdout(true)
+                        .stderr(true)
+                        .build(),
+                ),
+            );
+            let mut output = String::new();
+            while let Some(Ok(chunk)) = logs.next().await {
+                output.push_str(&chunk.to_string());
+            }
+            Ok::<_, String>((exit, output))
+        }
+        .await;
+        let _ = docker
+            .remove_container(
+                &name,
+                Some(
+                    bollard::query_parameters::RemoveContainerOptionsBuilder::default()
+                        .force(true)
+                        .build(),
+                ),
+            )
+            .await;
+        let (exit, output) = outcome.expect("run container");
+        assert!(
+            output.contains("temps-answers"),
+            "TEMPS_API_URL={} did not answer from inside the container (exit {exit:?}): {output}",
+            address.api_url
+        );
+    }
 }

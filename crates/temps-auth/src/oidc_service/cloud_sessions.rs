@@ -662,7 +662,7 @@ mod tests {
     const KID: &str = "cloud-key-1";
 
     fn rsa_key(kid: &str) -> CoreRsaPrivateSigningKey {
-        let private = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).expect("rsa key");
+        let private = rsa::PrivateKey::new(&mut rand::rng(), 2048).expect("rsa key");
         let pem = private
             .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
             .expect("pem");

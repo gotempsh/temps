@@ -183,6 +183,25 @@ async fn apply_secrets_manager_layer(
 
 /// Build the OpenTelemetry SDK header-list value for a deployed project.
 ///
+/// The OTLP endpoint a deployment is given: where its error reports go too,
+/// under `/api/otel`. When the settings cannot be read, the one under the
+/// `TEMPS_API_URL` it already has.
+pub(super) async fn otlp_endpoint(
+    config_service: &temps_config::ConfigService,
+    api_url: &str,
+) -> String {
+    match config_service.workload_reporting_base_url().await {
+        Ok(base_url) => format!("{base_url}/api/otel"),
+        Err(error) => {
+            tracing::warn!(
+                %error, api_url,
+                "could not read where containers report to; telemetry goes to the API address"
+            );
+            format!("{api_url}/otel")
+        }
+    }
+}
+
 /// Header values in `OTEL_EXPORTER_OTLP_HEADERS` use URL encoding, so the
 /// space in the Bearer scheme must be encoded. The diagnostic slug uses an
 /// explicit hex transport header so Unicode and delimiter characters cannot
@@ -677,8 +696,23 @@ impl DeploymentEnvResolver {
                             "Got DSN for project {} environment {}: {}",
                             project.id, environment.id, project_dsn.dsn
                         );
-                        // Always add SENTRY_DSN for server-side usage
-                        env_vars_map.insert("SENTRY_DSN".to_string(), project_dsn.dsn.clone());
+                        // Always add SENTRY_DSN for server-side usage. The app's
+                        // server reports from inside its container: when the
+                        // public URL would point it at itself, it reports to the
+                        // internal URL. The browser variable below keeps the
+                        // public one.
+                        let server_dsn =
+                            match self.config_service.workload_reporting_base_url().await {
+                                Ok(server_base) if server_base != base_url => {
+                                    temps_error_tracking::sentry::build_dsn(
+                                        &server_base,
+                                        &project_dsn.public_key,
+                                        project.id,
+                                    )
+                                }
+                                _ => project_dsn.dsn.clone(),
+                            };
+                        env_vars_map.insert("SENTRY_DSN".to_string(), server_dsn);
 
                         let sentry_tunnel =
                             format!("/api{}", temps_error_tracking::SENTRY_TUNNEL_ROUTE_PATH);
@@ -738,7 +772,9 @@ impl DeploymentEnvResolver {
             project.id, environment.id
         );
 
-        match self.config_service.get_external_url_or_default().await {
+        // The external URL, or the internal URL when the external one is unset
+        // or names the machine itself and would point the container at itself.
+        match self.config_service.workload_api_base_url().await {
             Ok(base_url) => {
                 // Set the API URL - this is always available
                 env_vars_map.insert("TEMPS_API_URL".to_string(), format!("{}/api", base_url));
@@ -794,10 +830,9 @@ impl DeploymentEnvResolver {
         // without any manual configuration. Uses the same deployment token for auth.
         // See: https://opentelemetry.io/docs/specs/otel/configuration/sdk-environment-variables/
         if let Some(api_url) = env_vars_map.get("TEMPS_API_URL").cloned() {
-            // TEMPS_API_URL is "{base}/api", OTLP endpoint is "{base}/api/otel"
             env_vars_map.insert(
                 "OTEL_EXPORTER_OTLP_ENDPOINT".to_string(),
-                format!("{}/otel", api_url),
+                otlp_endpoint(&self.config_service, &api_url).await,
             );
             env_vars_map.insert(
                 "OTEL_EXPORTER_OTLP_PROTOCOL".to_string(),
@@ -859,7 +894,7 @@ mod tests {
     use super::{
         apply_deployment_owned_variables, apply_managed_service_bindings,
         apply_secrets_manager_layer, merge_environment_variable_layers,
-        merge_managed_service_environment, otel_exporter_headers,
+        merge_managed_service_environment, otel_exporter_headers, otlp_endpoint,
         select_effective_environment_variables, DeploymentEnvResolutionError,
     };
 
@@ -1421,6 +1456,55 @@ services:
         assert_eq!(
             resolved.get("TEMPS_ASSET_PREFIX").map(String::as_str),
             Some("/_temps/assets/deploy-compose")
+        );
+    }
+
+    /// Telemetry follows the public ingress URL: the external URL can be a
+    /// private address for operators that no container can connect to.
+    #[tokio::test]
+    async fn the_otlp_endpoint_is_on_the_public_ingress_when_one_is_set() {
+        let config = |db: sea_orm::MockDatabase| {
+            let server = temps_config::ServerConfig::new(
+                "127.0.0.1:3000".to_string(),
+                "postgres://localhost/test".to_string(),
+                None,
+                None,
+            )
+            .expect("server config");
+            temps_config::ConfigService::new(Arc::new(server), Arc::new(db.into_connection()))
+        };
+        let mock = || sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres);
+        let console = "https://console.internal.example:8443";
+        let endpoint = async |data: serde_json::Value| {
+            let now = chrono::Utc::now();
+            let row = temps_entities::settings::Model {
+                id: 1,
+                data,
+                created_at: now,
+                updated_at: now,
+            };
+            let config = config(mock().append_query_results([vec![row]]));
+            otlp_endpoint(&config, &format!("{console}/api")).await
+        };
+        assert_eq!(
+            endpoint(serde_json::json!({
+                "external_url": console,
+                "public_ingress_url": "https://hooks.example.com",
+            }))
+            .await,
+            "https://hooks.example.com/api/otel"
+        );
+        assert_eq!(
+            endpoint(serde_json::json!({ "external_url": console })).await,
+            format!("{console}/api/otel")
+        );
+
+        // Unreadable settings: the API address the deployment already has.
+        let config =
+            config(mock().append_query_errors([sea_orm::DbErr::Custom("gone".to_string())]));
+        assert_eq!(
+            otlp_endpoint(&config, &format!("{console}/api")).await,
+            format!("{console}/api/otel")
         );
     }
 

@@ -86,6 +86,12 @@ async fn capture(
         .expect("start the fake Engine API");
     // The network already exists, as on any running install.
     fake.respond(Method::GET, "/networks", 200, json!([{ "Name": NETWORK }]));
+    fake.respond(
+        Method::GET,
+        "/networks/bridge",
+        200,
+        json!({ "Name": "bridge" }),
+    );
     let runtime = runtime(Arc::new(fake.docker()));
     let error = runtime
         .deploy_container(req)

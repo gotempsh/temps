@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, beforeEach, describe, expect, test, spyOn } from 'bun:test'
+import { TOKEN_ENV_VAR } from './clients/codex.js'
 import { codexTokenExportLine, formatMcpAccess, mintedKeyName, originOf, registerMcpCommands } from './index.js'
 import * as ledger from './minted-keys.js'
 import { keyDigest, type MintedKey } from './minted-keys.js'
@@ -226,6 +227,14 @@ describe('the key an install replaces or leaves behind', () => {
     afterSettle?: string
     /** What Temps answers for other IDs than the recorded key's. */
     storedById?: Record<number, { status: number; name?: string; key_prefix?: string }>
+    /** What the instance says of each key the entry may send; any other is accepted. */
+    keys?: Record<string, 'rejected' | 'unknown'>
+    /** What the app answers to the removal of its entry (by default as `result`). */
+    removal?: { success: boolean; reason?: string }
+    /** What the app answers once its old entry was removed. */
+    reinstall?: { success: boolean; reason?: string }
+    /** The key TEMPS_MCP_AUTH_HEADER exports in this shell. */
+    exported?: string
     /** Logged in only through the environment (TEMPS_API_KEY), with no --url. */
     ambient?: boolean
   }
@@ -243,6 +252,8 @@ describe('the key an install replaces or leaves behind', () => {
     const printed: string[] = []
     const recordedAfter: (MintedKey | null)[] = []
     const clients: unknown[] = []
+    const checked: string[] = []
+    let removals = 0
     // A record is found by the key the entry sends, as on disk.
     ledgerSpies.mintedKeyFor.mockImplementation(async (_scope: string, installed: string | undefined) =>
       installed && options.recorded?.sha256 === keyDigest(installed) ? options.recorded : undefined,
@@ -296,16 +307,29 @@ describe('the key an install replaces or leaves behind', () => {
         clients.push(args)
       }) as never),
       spyOn(probe, 'probeMcpEndpoint').mockResolvedValue({ supported: true }),
+      spyOn(probe, 'checkMcpKey').mockImplementation(async (_url: string, key: string) => {
+        checked.push(key)
+        const state = options.keys?.[key] ?? 'accepted'
+        return state === 'unknown' ? { state, reason: 'connection refused' } : { state }
+      }),
       spyOn(adapter, 'isClientSupported').mockResolvedValue(true),
       spyOn(adapter, 'describeTarget').mockResolvedValue('test configuration'),
       spyOn(adapter, 'installedApiKey').mockImplementation(async () => sends),
       spyOn(adapter, 'addServer').mockImplementation(async (entry: { apiKey: string }) => {
-        if (outcome.success && !outcome.alreadyInstalled) {
+        const answer = removals > 0 ? (options.reinstall ?? { success: true }) : outcome
+        if (answer.success && !('alreadyInstalled' in answer && answer.alreadyInstalled)) {
           sends = options.unreadable ? undefined : (options.after ?? entry.apiKey)
         }
-        return outcome as never
+        return answer as never
       }),
-      spyOn(adapter, 'removeServer').mockResolvedValue(options.result ?? { success: true }),
+      spyOn(adapter, 'removeServer').mockImplementation(async () => {
+        const answer = options.removal ?? options.result ?? { success: true }
+        if (answer.success) {
+          removals += 1
+          sends = undefined
+        }
+        return answer as never
+      }),
       spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
         printed.push(args.join(' '))
       }),
@@ -341,12 +365,17 @@ describe('the key an install replaces or leaves behind', () => {
       }) as never),
     ]
     const previousExitCode = process.exitCode
+    const previousExport = process.env[TOKEN_ENV_VAR]
     try {
       process.exitCode = 0
+      if (options.exported === undefined) delete process.env[TOKEN_ENV_VAR]
+      else process.env[TOKEN_ENV_VAR] = options.exported
       const program = new Command().exitOverride()
       registerMcpCommands(program)
       await program.parseAsync(['mcp', ...argv], { from: 'user' })
       return {
+        checked,
+        removals,
         deleted,
         recordedAfter,
         settled,
@@ -356,6 +385,8 @@ describe('the key an install replaces or leaves behind', () => {
       }
     } finally {
       process.exitCode = previousExitCode ?? 0
+      if (previousExport === undefined) delete process.env[TOKEN_ENV_VAR]
+      else process.env[TOKEN_ENV_VAR] = previousExport
       spies.forEach((spy) => spy.mockRestore())
     }
   }
@@ -542,6 +573,108 @@ describe('the key an install replaces or leaves behind', () => {
     expect(recordedAfter).toEqual([])
   })
 
+  const ALREADY = { success: true, alreadyInstalled: true }
+
+  test('an entry already in place whose key still works is kept, and nothing is said of its key', async () => {
+    const { checked, removals, printed, exitCode } = await add({ before: 'tk_old_secret', result: ALREADY })
+    expect(checked).toEqual(['tk_old_secret'])
+    expect(removals).toBe(0)
+    expect(printed).toContain('already configured')
+    expect(printed).not.toContain('was not checked')
+    expect(exitCode).toBe(0)
+  })
+
+  test('an entry already in place whose key is rejected is replaced with the key just minted', async () => {
+    const { deleted, removals, recordedAfter, printed, exitCode } = await add({
+      recorded: OLD,
+      before: 'tk_old_secret',
+      result: ALREADY,
+      removal: { success: true },
+      keys: { tk_old_secret: 'rejected' },
+      stored: { status: 404 },
+    })
+    expect(removals).toBe(1)
+    // The new key is kept and recorded; the dead one is forgotten.
+    expect(deleted).toEqual([])
+    expect(recordedAfter).toEqual([expect.objectContaining({ id: 50, sha256: keyDigest('tk_new_secret') }), null])
+    expect(printed).toContain('no longer accepts')
+    expect(printed).not.toContain('already configured')
+    expect(exitCode).toBe(0)
+  })
+
+  test.each([
+    ['the old entry cannot be removed', { removal: { success: false, reason: 'the app refused' } }],
+    ['the new entry cannot be written', { removal: { success: true }, reinstall: { success: false, reason: 'no' } }],
+  ])('a rejected key fails the command when %s, and the key just minted is deleted', async (_, answers) => {
+    const { deleted, printed, exitCode } = await add({
+      before: 'tk_old_secret',
+      result: ALREADY,
+      keys: { tk_old_secret: 'rejected' },
+      ...answers,
+    })
+    expect(deleted).toEqual([50])
+    expect(printed).toContain('Failed to configure')
+    expect(exitCode).toBe(1)
+  })
+
+  test.each([['tk_old_secret'], ['tk_other_dead']])(
+    'a rejected key is never replaced with a supplied key that is rejected too (%s)',
+    async (supplied) => {
+      const { removals, deleted, printed, exitCode } = await run(
+        ['add', 'cursor', '--url', ORIGIN, '--api-key', supplied, '-y'],
+        {
+          before: 'tk_old_secret',
+          result: ALREADY,
+          keys: { tk_old_secret: 'rejected', tk_other_dead: 'rejected' },
+        },
+      )
+      expect(removals).toBe(0)
+      expect(deleted).toEqual([])
+      expect(printed).toContain('without --api-key')
+      expect(printed).not.toContain('tk_o')
+      expect(exitCode).toBe(1)
+    },
+  )
+
+  test('a key that cannot be checked is kept, and the command says it was not checked', async () => {
+    const offline = await add({ before: 'tk_old_secret', result: ALREADY, keys: { tk_old_secret: 'unknown' } })
+    expect(offline.removals).toBe(0)
+    expect(offline.printed).toContain('connection refused')
+    expect(offline.deleted).toEqual([50])
+    expect(offline.exitCode).toBe(0)
+    const unread = await add({ result: ALREADY })
+    expect(unread.checked).toEqual([])
+    expect(unread.printed).toContain('was not checked')
+  })
+
+  test('Codex already set up with a rejected key in this shell gets the key just minted to export', async () => {
+    const { checked, deleted, printed, exitCode } = await run(
+      ['add', 'codex', '--url', ORIGIN, '-y'],
+      {
+        result: ALREADY,
+        removal: { success: true },
+        unreadable: true,
+        exported: 'Bearer tk_old_secret',
+        keys: { tk_old_secret: 'rejected' },
+      },
+      'codex',
+    )
+    expect(checked).toEqual(['tk_old_secret'])
+    expect(deleted).toEqual([])
+    expect(printed).toContain("TEMPS_MCP_AUTH_HEADER='Bearer tk_new_secret'")
+    expect(exitCode).toBe(0)
+  })
+
+  test('Codex already set up with no key in this shell says its key was not checked', async () => {
+    const { checked, printed } = await run(
+      ['add', 'codex', '--url', ORIGIN, '-y'],
+      { result: ALREADY },
+      'codex',
+    )
+    expect(checked).toEqual([])
+    expect(printed).toContain('TEMPS_MCP_AUTH_HEADER is not set in this shell')
+  })
+
   test('a failed install deletes only the key just minted, and records nothing', async () => {
     const { deleted, recordedAfter } = await add({
       recorded: OLD,
@@ -669,6 +802,8 @@ describe('the key mcp add creates', () => {
         ]),
         spyOn(api, 'setupClient').mockResolvedValue(undefined),
         spyOn(probe, 'probeMcpEndpoint').mockResolvedValue({ supported: true }),
+        spyOn(probe, 'checkMcpKey').mockResolvedValue({ state: 'accepted' }),
+        spyOn(adapter, 'installedApiKey').mockResolvedValue('tk_installed'),
         spyOn(adapter, 'isClientSupported').mockResolvedValue(true),
         spyOn(adapter, 'describeTarget').mockResolvedValue('test configuration'),
         spyOn(console, 'log').mockImplementation(() => {}),
@@ -851,4 +986,43 @@ test('the Codex token export shows only a key this command minted', () => {
   const supplied = codexTokenExportLine(key, false)
   expect(supplied).not.toContain(key)
   expect(supplied).toContain('<your Temps API key>')
+})
+
+test('of two accounts on one instance, the one in use is the one a key is made with', async () => {
+  const { Command } = await import('commander')
+  const contexts = await import('../../config/contexts.js')
+  const api = await import('../../lib/api-client.js')
+  const probe = await import('./probe.js')
+  const url = 'https://temps.example.test'
+  const account = (name: string) => ({ name, url, apiKey: `key-of-${name}`, email: `${name}@example.test` })
+  const spies = [
+    spyOn(contexts, 'listContexts').mockResolvedValue([account('first'), account('second')]),
+    spyOn(contexts, 'getActiveContext').mockResolvedValue(account('second')),
+    spyOn(probe, 'probeMcpEndpoint').mockResolvedValue({ supported: false, reason: 'off' }),
+    spyOn(console, 'log').mockImplementation(() => {}),
+    spyOn(console, 'warn').mockImplementation(() => {}),
+  ]
+  const setup = spyOn(api, 'setupClient').mockResolvedValue(undefined)
+  try {
+    const program = new Command().exitOverride()
+    registerMcpCommands(program)
+    await program.parseAsync(['mcp', 'add', 'cursor', '--url', url, '-y'], { from: 'user' })
+    expect(setup).toHaveBeenCalledWith(url, 'key-of-second')
+  } finally {
+    setup.mockRestore()
+    spies.forEach((spy) => spy.mockRestore())
+  }
+})
+
+test('an app this system cannot have is not configured, rather than an error', async () => {
+  const { ClaudeDesktopAdapter } = await import('./clients/claude-desktop.js')
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform') as PropertyDescriptor
+  Object.defineProperty(process, 'platform', { value: 'linux' })
+  try {
+    const adapter = new ClaudeDesktopAdapter()
+    expect(await adapter.isServerInstalled()).toBe(false)
+    expect(await adapter.getServerUrl()).toBeNull()
+  } finally {
+    Object.defineProperty(process, 'platform', platform)
+  }
 })

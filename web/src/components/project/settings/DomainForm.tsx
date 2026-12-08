@@ -31,6 +31,7 @@ import {
 } from '@/components/ui/select'
 import { useSettings } from '@/hooks/useSettings'
 import { reservedHostnameReason } from '@/lib/reservedHostnames'
+import { initialEnvironment } from './domainFormEnvironment'
 import { buildDomainUpdateBody } from './domainUpdateBody'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation, useQuery } from '@tanstack/react-query'
@@ -56,6 +57,8 @@ interface DomainFormProps {
   onSuccess: () => void
   onCancel: () => void
   initialData?: CustomDomainResponse
+  /** The environment a new domain starts on; the first one when not given. */
+  defaultEnvironmentId?: number
   /** Project preset — when docker-compose, shows service selector */
   preset?: string | null
 }
@@ -86,6 +89,7 @@ export function DomainForm({
   onSuccess,
   onCancel,
   initialData,
+  defaultEnvironmentId,
   preset,
 }: DomainFormProps) {
   const isDockerCompose =
@@ -152,12 +156,11 @@ export function DomainForm({
     resolver: zodResolver(domainFormSchema),
     defaultValues: {
       domain: initialData?.domain ?? '',
-      environment:
-        (
-          initialData?.environment as unknown as DomainEnvironmentResponse
-        )?.id.toString() ??
-        environments?.[0]?.id.toString() ??
-        '',
+      environment: initialEnvironment(
+        (initialData?.environment as unknown as DomainEnvironmentResponse)?.id,
+        defaultEnvironmentId,
+        environments
+      ),
       redirectTo: initialData?.redirect_to ?? '',
       statusCode: initialData?.status_code ?? 301,
       serviceName: (initialData as any)?.service_name ?? '',

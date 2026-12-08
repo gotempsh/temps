@@ -645,6 +645,12 @@ pub async fn get_environment_variables(
     project_scope_guard!(auth, project_id);
     project_access_guard!(auth, project_id, state.project_access_checker);
 
+    // Variables are not removed with their project, so a missing or deleted
+    // project would otherwise list as `200 []`; it is a 404 naming the project.
+    state
+        .environment_service
+        .require_project(project_id)
+        .await?;
     let vars = state
         .env_var_service
         .get_environment_variables(project_id, params.environment_id)
@@ -774,8 +780,12 @@ pub async fn get_resolved_environment_variables(
     project_access_guard!(auth, project_id, state.project_access_checker);
 
     // The integration provider reports a missing project as an opaque error;
-    // settle it here so that reads as a 404, not a 500.
-    state.environment_service.get_project(project_id).await?;
+    // settle it here so that reads as a 404, not a 500. A deleted project is
+    // as gone as a missing one.
+    state
+        .environment_service
+        .require_project(project_id)
+        .await?;
 
     // Manual vars (already includes environment memberships).
     let manual = state
@@ -2922,7 +2932,12 @@ pub fn configure_routes() -> Router<Arc<AppState>> {
             "/projects/{project_id}/env-vars/resolved/{key}/value",
             get(get_resolved_environment_variable_value),
         )
-        // Secrets (file-mounted values at /run/secrets/<KEY>)
+        .merge(temps_auth::never_for_plugins(secret_routes(), "Secrets"))
+}
+
+/// Secrets (file-mounted values at `/run/secrets/<KEY>`).
+fn secret_routes() -> Router<Arc<AppState>> {
+    Router::new()
         .route(
             "/projects/{project_id}/secrets",
             get(list_project_secrets).post(create_project_secret),
@@ -4014,6 +4029,102 @@ mod tests {
                 .unwrap();
 
             assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+
+        async fn list(
+            db: sea_orm::DatabaseConnection,
+            uri: &str,
+        ) -> (StatusCode, HeaderMap, serde_json::Value) {
+            let mut request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+            request
+                .extensions_mut()
+                .insert(test_auth_context(temps_auth::Role::Admin));
+            let response = app(
+                Arc::new(db),
+                Arc::new(RecordingAuditLogger::default()),
+                None,
+            )
+            .oneshot(request)
+            .await
+            .unwrap();
+            let status = response.status();
+            let headers = response.headers().clone();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, headers, serde_json::from_slice(&bytes).unwrap())
+        }
+
+        /// A plugin granted every read permission still learns nothing about
+        /// the secrets of a project, while its variables stay readable.
+        #[tokio::test]
+        async fn secrets_are_never_read_by_a_plugin() {
+            for (uri, refused) in [
+                ("/projects/7/secrets", true),
+                ("/projects/7/secrets/3", true),
+                ("/projects/7/env-vars", false),
+            ] {
+                let (plugin, delegation) = test_auth_context(temps_auth::Role::Admin)
+                    .delegated_to_plugin(
+                        Permission::all(),
+                        Permission::all()
+                            .into_iter()
+                            .map(|permission| (permission, temps_auth::GrantedProjects::All)),
+                    );
+                let mut request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+                request.extensions_mut().insert(plugin);
+                let response = app(
+                    untouchable_db(),
+                    Arc::new(RecordingAuditLogger::default()),
+                    None,
+                )
+                .oneshot(request)
+                .await
+                .unwrap();
+                assert_eq!(response.status() == StatusCode::FORBIDDEN, refused, "{uri}");
+                assert_eq!(
+                    matches!(
+                        delegation.last_denial(),
+                        Some(temps_auth::DelegationDenial::NeverDelegable(_))
+                    ),
+                    refused,
+                    "{uri}"
+                );
+            }
+        }
+
+        /// A deleted (or never created) project's variables are a 404 naming
+        /// the project, as documented, not `200 []`. The live-project lookup
+        /// filters deleted rows in SQL, so it returns nothing for both.
+        #[tokio::test]
+        async fn variables_of_a_deleted_project_are_a_404_naming_it() {
+            for uri in ["/projects/999/env-vars", "/projects/999/env-vars/resolved"] {
+                let db = MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([Vec::<temps_entities::projects::Model>::new()])
+                    .into_connection();
+                let (status, headers, body) = list(db, uri).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+                assert!(is_problem(&headers), "{uri}");
+                assert!(
+                    body["detail"].as_str().unwrap_or_default().contains("999"),
+                    "{uri}: {body}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn variables_of_a_live_project_list() {
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([[std::collections::BTreeMap::from([(
+                    "id".to_string(),
+                    sea_orm::Value::Int(Some(7)),
+                )])]])
+                .append_query_results([Vec::<temps_entities::env_vars::Model>::new()])
+                .append_query_results([Vec::<temps_entities::env_var_environments::Model>::new()])
+                .into_connection();
+            let (status, _, body) = list(db, "/projects/7/env-vars").await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body, serde_json::json!([]));
         }
 
         #[tokio::test]

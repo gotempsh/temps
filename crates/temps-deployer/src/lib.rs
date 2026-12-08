@@ -47,6 +47,10 @@ pub const IMAGE_PROJECT_LABEL: &str = "sh.temps.image.project_id";
 pub type ImageImportStream =
     Pin<Box<dyn futures::Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send>>;
 
+/// Directory under the Temps data directory for the large files of a running
+/// deployment: checkouts, build contexts, images in transfer.
+pub const SCRATCH_DIR_NAME: &str = "deployment-scratch";
+
 pub mod build_gate;
 pub mod build_protocol;
 pub mod build_timings;
@@ -74,6 +78,7 @@ mod runtime_health_coordination;
 /// so it is also reachable here.
 pub use temps_core::docker_socket_grant;
 pub mod control_plane_reach;
+pub mod direct_dial;
 pub mod metadata_egress;
 pub mod platform;
 pub mod plugin;
@@ -223,6 +228,12 @@ pub enum BuilderError {
 
     #[error("IO error: {0}")]
     IoError(#[from] std::io::Error),
+
+    #[error("Failed to write the build context in '{path}': {source}")]
+    ScratchUnavailable {
+        path: String,
+        source: std::io::Error,
+    },
 
     #[error("Invalid context: {0}")]
     InvalidContext(String),

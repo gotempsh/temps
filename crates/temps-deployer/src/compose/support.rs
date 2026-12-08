@@ -75,11 +75,7 @@ impl ComposeExecutor {
                     available: false,
                     version: None,
                     missing_flags: Vec::new(),
-                    problem: Some(format!(
-                        "`docker compose version` failed ({}): {}. Install the Docker Compose v2 plugin, v{MIN_COMPOSE_VERSION} or newer.",
-                        output.status,
-                        sanitize_config_stderr(&output.stderr, &[])
-                    )),
+                    problem: Some(Self::probe_failure(output.status, &output.stderr)),
                 }
             }
             Err(error) => {
@@ -109,6 +105,30 @@ impl ComposeExecutor {
         })
         .unwrap_or_default();
         Self::compose_support_from(Some(version), &help)
+    }
+
+    /// Why `docker compose version` failed. A Docker CLI without the plugin
+    /// reads `compose` as an unknown command or rejects its flags and prints
+    /// its whole usage, which says nothing to an operator.
+    fn probe_failure(status: std::process::ExitStatus, stderr: &[u8]) -> String {
+        let text = String::from_utf8_lossy(stderr);
+        let plugin_missing = [
+            "is not a docker command",
+            "unknown command: docker compose",
+            "unknown flag: --short",
+            "unknown shorthand flag",
+        ]
+        .iter()
+        .any(|marker| text.contains(marker));
+        if plugin_missing {
+            return format!(
+                "The Docker Compose plugin is not installed on the Temps host, so Compose deployments will fail. Install v{MIN_COMPOSE_VERSION} or newer."
+            );
+        }
+        format!(
+            "`docker compose version` failed ({status}): {}. Install the Docker Compose v2 plugin, v{MIN_COMPOSE_VERSION} or newer.",
+            sanitize_config_stderr(stderr, &[])
+        )
     }
 
     /// Interpret probe output; separate from the probe so it can be tested.
@@ -285,6 +305,29 @@ mod tests {
 
         assert!(matches!(error, ComposeError::ComposeUnavailable { .. }));
         assert!(error.to_string().contains("compose is unavailable"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_failure_says_the_plugin_is_missing_instead_of_printing_docker_usage() {
+        use std::os::unix::process::ExitStatusExt;
+        let status = |code: i32| std::process::ExitStatus::from_raw(code << 8);
+
+        let usage = "unknown flag: --short\nSee 'docker --help'.\n\nUsage:  docker [OPTIONS] COMMAND\n\nCommon Commands:\n  run         Create and run a new container\n";
+        for stderr in [
+            usage,
+            "docker: 'compose' is not a docker command.\nSee 'docker --help'\n",
+            "docker: unknown command: docker compose\n",
+        ] {
+            let problem = ComposeExecutor::probe_failure(status(125), stderr.as_bytes());
+            assert!(problem.contains("not installed"), "{problem}");
+            assert!(problem.contains(MIN_COMPOSE_VERSION), "{problem}");
+            assert!(!problem.contains("Common Commands"), "{problem}");
+        }
+
+        let problem = ComposeExecutor::probe_failure(status(1), b"permission denied\n");
+        assert!(problem.contains("permission denied"), "{problem}");
+        assert!(!problem.contains("not installed"), "{problem}");
     }
 
     #[tokio::test]

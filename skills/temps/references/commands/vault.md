@@ -100,6 +100,8 @@ Create access service general
 
 Delete access service general
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `vault delete-service <service-id> [options]`
 
 **Options:**
@@ -187,6 +189,8 @@ Get access session general
 
 Revoke access session general
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `vault sessions revoke <session-id> [options]`
 
 **Options:**
@@ -246,6 +250,8 @@ Create access vault general
 ### `vault delete`
 
 Delete access vault general
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Usage:** `vault delete <vault-id> [options]`
 
@@ -323,6 +329,8 @@ Create access bundle general
 
 Delete access bundle general
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `vault delete-bundle <vault-id> <bundle-id> [options]`
 
 **Options:**
@@ -398,6 +406,8 @@ Create vault link
 
 Delete vault link
 
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
+
 **Usage:** `vault delete-link <vault-id> <link-id> [options]`
 
 **Options:**
@@ -465,6 +475,8 @@ Get access session
 ##### `vault project sessions revoke`
 
 Revoke access session
+
+**Run by the person, not the agent.** It removes, overwrites, revokes or reverts something. Follow the rules for destructive operations: the person names the exact target and runs it in their own terminal. Never add a flag that skips a confirmation.
 
 **Usage:** `vault project sessions revoke <session-id> [options]`
 

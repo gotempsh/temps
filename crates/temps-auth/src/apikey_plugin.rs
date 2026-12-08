@@ -111,7 +111,10 @@ impl TempsPlugin for ApiKeyPlugin {
             )
             .with_state(apikey_state);
 
-        Some(PluginRoutes::new(apikey_routes))
+        Some(PluginRoutes::new(temps_authz::never_for_plugins(
+            apikey_routes,
+            "API keys",
+        )))
     }
 
     fn openapi_schema(&self) -> Option<OpenApi> {

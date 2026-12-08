@@ -3,6 +3,7 @@
 
 //! Create, read, list, update and delete of managed services.
 
+use super::remote::expected_remote_container_name;
 use crate::externalsvc::{
     legacy_managed_instance_names, ExternalService, ManagedS3BackendKind,
     ManagedS3BackendSelection, ServiceConfig, ServiceType,
@@ -29,7 +30,7 @@ fn generated_schedule_loses_last_target(
 
 /// The operator's container behind an imported service, as import stamped it
 /// into the stored parameters. Managed services have no such parameter.
-fn imported_container_name(
+pub(super) fn imported_container_name(
     parameters: &std::collections::HashMap<String, serde_json::Value>,
 ) -> Option<&str> {
     parameters
@@ -46,6 +47,17 @@ fn worker_image_change_refusal(service_name: &str, node_id: i32) -> String {
          its container on this server's Docker, where it has none. Nothing was changed; take a \
          backup, create a service with the new image on the node and restore into it"
     )
+}
+
+/// A creation request resolved before anything is written; see
+/// [`ExternalServiceManager::validate_create_request`].
+struct CreationPlan {
+    strategy: Box<dyn parameter_strategies::ParameterStrategy>,
+    /// The validated backend of an S3-compatible service.
+    backend_selection: Option<ManagedS3BackendSelection>,
+    /// The request's parameters with environment overrides normalized, before
+    /// optional values are generated.
+    parameters: std::collections::HashMap<String, serde_json::Value>,
 }
 
 impl ExternalServiceManager {
@@ -105,29 +117,7 @@ impl ExternalServiceManager {
             request.members = resolve_cluster_members(&request.name, &request.members)?;
         }
 
-        #[allow(deprecated)]
-        if request.service_type == ServiceType::Minio {
-            return Err(ExternalServiceError::ParameterValidationFailed {
-                service_id: 0,
-                reason:
-                    "MinIO service creation is deprecated; create an S3 or RustFS service instead"
-                        .to_string(),
-            });
-        }
-
-        // For standalone services that would run locally, guard the profile
-        // contract BEFORE writing any database state. A cluster with only
-        // remote members is fine — that path spawns containers on worker nodes
-        // only; `initialize_cluster` catches any local member in a cluster
-        // created with mixed placement.
-        if request.node_id.is_none()
-            && request.topology != "cluster"
-            && !self.local_workloads_enabled
-        {
-            return Err(ExternalServiceError::LocalWorkloadsDisabled {
-                name: request.name.clone(),
-            });
-        }
+        self.ensure_local_placement_allowed(&request)?;
 
         // A cluster spanning the control plane and workers needs a
         // control-plane address the workers can reach. Cluster creation runs
@@ -144,84 +134,11 @@ impl ExternalServiceManager {
 
         let service_slug = Self::generate_slug(&request.name);
 
-        let backend_selection =
-            if matches!(request.service_type, ServiceType::S3 | ServiceType::Blob) {
-                let parameter_value = serde_json::to_value(&request.parameters).map_err(|e| {
-                    ExternalServiceError::InternalError {
-                        reason: format!("Failed to inspect managed S3 backend parameters: {}", e),
-                    }
-                })?;
-                let backend_selection =
-                    ManagedS3BackendSelection::from_parameters(&parameter_value).map_err(|e| {
-                        ExternalServiceError::ParameterValidationFailed {
-                            service_id: 0,
-                            reason: e.to_string(),
-                        }
-                    })?;
-                backend_selection
-                    .validate_for_service_create()
-                    .map_err(|e| ExternalServiceError::ParameterValidationFailed {
-                        service_id: 0,
-                        reason: e.to_string(),
-                    })?;
-                Some(backend_selection)
-            } else {
-                None
-            };
-
-        // The strategy key follows the engine that will run, not the stored
-        // service type: an S3 service on Garage is configured like Garage.
-        #[allow(deprecated)]
-        let strategy_key = match backend_selection
-            .as_ref()
-            .map(|selection| selection.backend)
-        {
-            Some(ManagedS3BackendKind::Minio) if request.service_type == ServiceType::S3 => {
-                ServiceType::Minio.to_string()
-            }
-            Some(ManagedS3BackendKind::Minio) => {
-                return Err(ExternalServiceError::ParameterValidationFailed {
-                    service_id: 0,
-                    reason: "managed S3 backend 'minio' is only supported for S3 services; use the default 'rustfs' backend for Blob services".to_string(),
-                });
-            }
-            Some(ManagedS3BackendKind::Garage) if request.service_type == ServiceType::Blob => {
-                // The built-in Blob service is wired to RustFS by its plugin,
-                // which would reinitialize a Garage-backed service as RustFS
-                // on every boot.
-                return Err(ExternalServiceError::ParameterValidationFailed {
-                    service_id: 0,
-                    reason: "managed S3 backend 'garage' is only supported for S3 services; the built-in Blob service runs on the default 'rustfs' backend".to_string(),
-                });
-            }
-            Some(ManagedS3BackendKind::Garage) => ManagedS3BackendKind::Garage.as_str().to_string(),
-            Some(ManagedS3BackendKind::Rustfs) | None => request.service_type.to_string(),
-        };
-
-        // Get the parameter strategy for the selected backend defaults. The
-        // stored service type remains the requested S3-compatible type.
-        let strategy = parameter_strategies::get_strategy(&strategy_key).ok_or(
-            ExternalServiceError::InvalidServiceType {
-                id: 0,
-                service_type: strategy_key.clone(),
-            },
-        )?;
-
-        // Validate required parameters
-        strategy
-            .validate_for_creation(&request.parameters)
-            .map_err(|reason| ExternalServiceError::ParameterValidationFailed {
-                service_id: 0,
-                reason,
-            })?;
-
-        // Auto-generate missing optional parameters
-        let mut parameters = request.parameters.clone();
-        Self::normalize_env_overrides_for_creation(
-            &strategy_key,
-            &request.topology,
-            &mut parameters,
-        )?;
+        let CreationPlan {
+            strategy,
+            backend_selection,
+            mut parameters,
+        } = Self::plan_creation(&request)?;
         strategy
             .auto_generate_missing(&mut parameters)
             .map_err(|reason| ExternalServiceError::InternalError { reason })?;
@@ -354,21 +271,42 @@ impl ExternalServiceManager {
             // Return immediately with "creating" status
             self.get_service_info(service.id).await
         } else {
-            // Standalone: initialize synchronously
-            let init_result = async {
-                self.ensure_new_local_service_resources_unused(&service)
-                    .await?;
-                // Before its first container, which looks the name up.
-                self.claim_healthcheck_container(service.id).await;
-                self.initialize_service(service.id).await
-            }
-            .await;
+            // Standalone: initialize synchronously. The flag says whether
+            // initialization got past the check that none of the service's
+            // container and volume names were in use, so that whatever a
+            // failure leaves under those names was created by this call.
+            let init_result = match self
+                .ensure_new_local_service_resources_unused(&service)
+                .await
+            {
+                Err(error) => Err((error, false)),
+                Ok(()) => {
+                    // Before its first container, which looks the name up.
+                    self.claim_healthcheck_container(service.id).await;
+                    self.initialize_service(service.id)
+                        .await
+                        .map_err(|error| (error, true))
+                }
+            };
 
-            if let Err(e) = init_result {
+            if let Err((e, created_resources)) = init_result {
                 error!(
                     "Service initialization failed for service {}: {}. Rolling back database record.",
                     service.id, e
                 );
+
+                // A start that failed after `init()` leaves the container
+                // (and its volumes) behind, and a retry under the same name
+                // would meet it. Removed while the row still holds the
+                // parameters the engine needs to name them. Local only: a
+                // remote service's resources are its worker's.
+                let leftover = if created_resources && service.node_id.is_none() {
+                    self.remove_unstarted_service_resources(&service)
+                        .await
+                        .err()
+                } else {
+                    None
+                };
 
                 if let Err(delete_err) = external_services::Entity::delete_by_id(service.id)
                     .exec(self.db.as_ref())
@@ -380,11 +318,201 @@ impl ExternalServiceManager {
                     );
                 }
 
-                return Err(Self::creation_failure(service.id, e));
+                let failure = Self::creation_failure(service.id, e);
+                if let Some((container, cleanup_error)) = leftover {
+                    return Err(ExternalServiceError::InitializationFailed {
+                        id: service.id,
+                        reason: format!(
+                            "{failure}; removing its container '{container}' and volumes failed too ({cleanup_error}), so remove them before creating service '{}' again",
+                            service.name
+                        ),
+                    });
+                }
+                return Err(failure);
             }
 
             self.get_service_info(service.id).await
         }
+    }
+
+    /// Refuse a standalone service that would run on this server when this
+    /// server runs no workloads, before any database state is written. A
+    /// cluster with only remote members is fine: that path spawns containers
+    /// on worker nodes only, and `initialize_cluster` catches any local member
+    /// in a cluster created with mixed placement.
+    fn ensure_local_placement_allowed(
+        &self,
+        request: &CreateExternalServiceRequest,
+    ) -> Result<(), ExternalServiceError> {
+        if request.node_id.is_none()
+            && request.topology != "cluster"
+            && !self.local_workloads_enabled
+        {
+            return Err(ExternalServiceError::LocalWorkloadsDisabled {
+                name: request.name.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Check a creation request the way [`Self::create_service`] does before
+    /// it writes anything: the engine is creatable here, the service would
+    /// run where workloads are allowed, and its parameters are valid for its
+    /// engine. Writes nothing and starts nothing, so a caller creating several
+    /// resources at once can refuse a bad request before creating any of
+    /// them. Name and container conflicts are still only known at creation.
+    pub fn validate_create_request(
+        &self,
+        request: &CreateExternalServiceRequest,
+    ) -> Result<(), ExternalServiceError> {
+        self.ensure_local_placement_allowed(request)?;
+        Self::plan_creation(request).map(|_| ())
+    }
+
+    /// Resolve what a creation request runs and validate its parameters,
+    /// without writing anything: the strategy follows the engine that will
+    /// run, not the stored service type (an S3 service on Garage is
+    /// configured like Garage).
+    fn plan_creation(
+        request: &CreateExternalServiceRequest,
+    ) -> Result<CreationPlan, ExternalServiceError> {
+        #[allow(deprecated)]
+        if request.service_type == ServiceType::Minio {
+            return Err(ExternalServiceError::ParameterValidationFailed {
+                service_id: 0,
+                reason:
+                    "MinIO service creation is deprecated; create an S3 or RustFS service instead"
+                        .to_string(),
+            });
+        }
+
+        let backend_selection =
+            if matches!(request.service_type, ServiceType::S3 | ServiceType::Blob) {
+                let parameter_value = serde_json::to_value(&request.parameters).map_err(|e| {
+                    ExternalServiceError::InternalError {
+                        reason: format!("Failed to inspect managed S3 backend parameters: {}", e),
+                    }
+                })?;
+                let backend_selection =
+                    ManagedS3BackendSelection::from_parameters(&parameter_value).map_err(|e| {
+                        ExternalServiceError::ParameterValidationFailed {
+                            service_id: 0,
+                            reason: e.to_string(),
+                        }
+                    })?;
+                backend_selection
+                    .validate_for_service_create()
+                    .map_err(|e| ExternalServiceError::ParameterValidationFailed {
+                        service_id: 0,
+                        reason: e.to_string(),
+                    })?;
+                Some(backend_selection)
+            } else {
+                None
+            };
+
+        // The strategy key follows the engine that will run, not the stored
+        // service type: an S3 service on Garage is configured like Garage.
+        #[allow(deprecated)]
+        let strategy_key = match backend_selection
+            .as_ref()
+            .map(|selection| selection.backend)
+        {
+            Some(ManagedS3BackendKind::Minio) if request.service_type == ServiceType::S3 => {
+                ServiceType::Minio.to_string()
+            }
+            Some(ManagedS3BackendKind::Minio) => {
+                return Err(ExternalServiceError::ParameterValidationFailed {
+                    service_id: 0,
+                    reason: "managed S3 backend 'minio' is only supported for S3 services; use the default 'rustfs' backend for Blob services".to_string(),
+                });
+            }
+            Some(ManagedS3BackendKind::Garage) if request.service_type == ServiceType::Blob => {
+                // The built-in Blob service is wired to RustFS by its plugin,
+                // which would reinitialize a Garage-backed service as RustFS
+                // on every boot.
+                return Err(ExternalServiceError::ParameterValidationFailed {
+                    service_id: 0,
+                    reason: "managed S3 backend 'garage' is only supported for S3 services; the built-in Blob service runs on the default 'rustfs' backend".to_string(),
+                });
+            }
+            Some(ManagedS3BackendKind::Garage) => ManagedS3BackendKind::Garage.as_str().to_string(),
+            Some(ManagedS3BackendKind::Rustfs) | None => request.service_type.to_string(),
+        };
+
+        // Get the parameter strategy for the selected backend defaults. The
+        // stored service type remains the requested S3-compatible type.
+        let strategy = parameter_strategies::get_strategy(&strategy_key).ok_or(
+            ExternalServiceError::InvalidServiceType {
+                id: 0,
+                service_type: strategy_key.clone(),
+            },
+        )?;
+
+        // Validate required parameters
+        strategy
+            .validate_for_creation(&request.parameters)
+            .map_err(|reason| ExternalServiceError::ParameterValidationFailed {
+                service_id: 0,
+                reason,
+            })?;
+
+        let mut parameters = request.parameters.clone();
+        Self::normalize_env_overrides_for_creation(
+            &strategy_key,
+            &request.topology,
+            &mut parameters,
+        )?;
+        Ok(CreationPlan {
+            strategy,
+            backend_selection,
+            parameters,
+        })
+    }
+
+    /// Remove the container and volumes a new local service's failed start
+    /// left behind. Only called once `ensure_new_local_service_resources_unused`
+    /// found none of their names in use, so everything under them was
+    /// created by the failed call. On failure, returns the container's name
+    /// with the error, for the caller's message.
+    async fn remove_unstarted_service_resources(
+        &self,
+        service: &external_services::Model,
+    ) -> Result<(), (String, ExternalServiceError)> {
+        let service_type = ServiceType::from_str(&service.service_type).map_err(|_| {
+            (
+                service.name.clone(),
+                ExternalServiceError::InvalidServiceType {
+                    id: service.id,
+                    service_type: service.service_type.clone(),
+                },
+            )
+        })?;
+        let parameters = self
+            .get_service_parameters(service.id)
+            .await
+            .map_err(|error| (service.name.clone(), error))?;
+        let instance = self
+            .create_service_instance_for_parameters(service.name.clone(), service_type, &parameters)
+            .map_err(|error| (service.name.clone(), error))?;
+        let container = instance.get_docker_container_name();
+        instance.remove().await.map_err(|error| {
+            (
+                container.clone(),
+                ExternalServiceError::from_engine(service.id, error, |reason| {
+                    ExternalServiceError::DeletionFailed {
+                        id: service.id,
+                        reason,
+                    }
+                }),
+            )
+        })?;
+        info!(
+            service_id = service.id,
+            container = %container,
+            "Removed the container and volumes of a service whose start failed"
+        );
+        Ok(())
     }
 
     /// The error to return when a new service failed to initialize and its
@@ -659,6 +787,7 @@ impl ExternalServiceManager {
         // its own panel + endpoint; if it stays in this map the React
         // `<dl>` renders the object directly and crashes the page.
         parameters.remove("resources");
+        super::service_addresses::hide_observation(&mut parameters);
         let service_type =
             ServiceType::from_str(&service_info.service_type.to_string()).map_err(|_| {
                 ExternalServiceError::InvalidServiceType {
@@ -873,6 +1002,9 @@ impl ExternalServiceManager {
         // engines' configurations read them as strings: a number sent here
         // used to be stored as is and break every later read of the service.
         stringify_numeric_ports(&mut update_params);
+        // The address's observation order is never the client's to set; an
+        // older detail response may still carry a stale copy.
+        super::service_addresses::hide_observation(&mut update_params);
         drop_unchanged_fixed_parameters(
             &mut update_params,
             &existing_params,
@@ -1034,7 +1166,77 @@ impl ExternalServiceManager {
     /// containers and volumes, through the node's agent for a service on a
     /// worker. An imported service is only forgotten; its container is the
     /// operator's.
-    pub async fn delete_service(&self, service_id: i32) -> Result<(), ExternalServiceError> {
+    ///
+    /// A container on a node that is offline is not waited for: the service
+    /// is deleted all the same and the container is returned as orphaned
+    /// (it is still on that host if the host exists).
+    pub async fn delete_service(
+        &self,
+        service_id: i32,
+    ) -> Result<ServiceDeletion, ExternalServiceError> {
+        self.delete_service_inner(service_id, None).await
+    }
+
+    /// IDs of the projects `service_id` is linked to, for authorizing an
+    /// operation that affects every one of them.
+    pub async fn linked_project_ids(
+        &self,
+        service_id: i32,
+    ) -> Result<Vec<i32>, ExternalServiceError> {
+        Ok(project_services::Entity::find()
+            .filter(project_services::Column::ServiceId.eq(service_id))
+            .all(self.db.as_ref())
+            .await?
+            .into_iter()
+            .map(|link| link.project_id)
+            .collect())
+    }
+
+    /// Delete a service together with its project links: the links go in the
+    /// same transaction as the service row, so either both are removed or
+    /// neither is. Storage credentials minted for linked projects are revoked
+    /// first, exactly as an unlink does, and a failure there changes nothing.
+    ///
+    /// `authorized_project_ids` are the projects the caller was authorized to
+    /// unlink. A link to any other project (one added since the caller
+    /// checked) refuses the deletion with `ServiceHasLinkedProjects`, checked
+    /// again inside the transaction, so no link is removed unauthorized.
+    pub async fn delete_service_and_links(
+        &self,
+        service_id: i32,
+        authorized_project_ids: &[i32],
+    ) -> Result<ServiceDeletion, ExternalServiceError> {
+        self.delete_service_inner(service_id, Some(authorized_project_ids.to_vec()))
+            .await
+    }
+
+    /// Refuse deleting service `service_id` while a pending or running
+    /// restore uses it as its source.
+    async fn refuse_active_restore<C: sea_orm::ConnectionTrait>(
+        db: &C,
+        name: &str,
+        service_id: i32,
+    ) -> Result<(), ExternalServiceError> {
+        if let Some(run) = temps_entities::restore_runs::Entity::find()
+            .filter(temps_entities::restore_runs::Column::SourceServiceId.eq(service_id))
+            .filter(temps_entities::restore_runs::Column::Status.is_in(["pending", "running"]))
+            .one(db)
+            .await?
+        {
+            return Err(ExternalServiceError::ServiceNameRestoreConflict {
+                name: name.to_string(),
+                restore_run_id: run.id,
+            });
+        }
+        Ok(())
+    }
+
+    async fn delete_service_inner(
+        &self,
+        service_id: i32,
+        authorized_project_ids: Option<Vec<i32>>,
+    ) -> Result<ServiceDeletion, ExternalServiceError> {
+        let mut deletion = ServiceDeletion::default();
         // Get service to check if it exists
         let service = self.get_service(service_id).await?;
         self.ensure_unambiguous_service_name(&service).await?;
@@ -1051,18 +1253,95 @@ impl ExternalServiceManager {
             .all(self.db.as_ref())
             .await?;
 
-        if !linked_projects.is_empty() {
+        let unauthorized_links = linked_projects
+            .iter()
+            .filter(|link| {
+                !authorized_project_ids
+                    .as_ref()
+                    .is_some_and(|ids| ids.contains(&link.project_id))
+            })
+            .count();
+        if unauthorized_links > 0 {
             return Err(ExternalServiceError::ServiceHasLinkedProjects {
                 service_id,
-                project_count: linked_projects.len(),
+                project_count: unauthorized_links,
             });
         }
+        // Refuse a delete a restore still needs before revoking anything, so
+        // a delete that is going to be refused takes no project's storage
+        // access. Checked again under the row lock below.
+        Self::refuse_active_restore(self.db.as_ref(), &service.name, service_id).await?;
 
-        // Load cluster members BEFORE deleting DB records (needed for container cleanup)
+        // Every node the deletion touches is resolved first, so a failed
+        // lookup leaves the service intact and the delete retryable.
         let members = service_members::Entity::find()
             .filter(service_members::Column::ServiceId.eq(service_id))
             .all(self.db.as_ref())
             .await?;
+        let lost_nodes = self
+            .lost_nodes(
+                service
+                    .node_id
+                    .into_iter()
+                    .chain(members.iter().filter_map(|member| member.node_id)),
+            )
+            .await?;
+        let service_node_lost = service
+            .node_id
+            .and_then(|node_id| lost_nodes.get(&node_id).cloned());
+
+        // Credentials minted for a linked project must not outlive its link
+        // (see `unlink_service_from_project`): revoke them before anything is
+        // removed. Revocation is not undone when a later step fails, but it
+        // is not lost either: a project still linked gets credentials again
+        // the next time its environments resolve their runtime variables
+        // (its next deployment), and deleting again revokes and finishes.
+        //
+        // On an offline node the agent cannot revoke anything. The
+        // credentials exist only in the service's container there, which is
+        // recorded as orphaned below, so they are left with it.
+        let revocation_skipped = match &service_node_lost {
+            Some(_) if !linked_projects.is_empty() => {
+                self.managed_s3_revocation_needs_agent(&service).await?
+            }
+            _ => false,
+        };
+        let mut revoked = Vec::new();
+        for link in &linked_projects {
+            if revocation_skipped {
+                deletion
+                    .unrevoked_credential_project_ids
+                    .push(link.project_id);
+                continue;
+            }
+            if let Err(error) = self.revoke_managed_s3_credentials(&service, link).await {
+                return Err(ExternalServiceError::InternalError {
+                    reason: partial_revocation_reason(
+                        service_id,
+                        link.project_id,
+                        &revoked,
+                        &error,
+                    ),
+                });
+            }
+            revoked.push(link.project_id);
+        }
+
+        if let Some(lost) = &service_node_lost {
+            if !deletion.unrevoked_credential_project_ids.is_empty() {
+                warn!(
+                    service_id,
+                    node_id = lost.node_id,
+                    node_name = %lost.node_name,
+                    projects = ?deletion.unrevoked_credential_project_ids,
+                    "Node is offline; the linked projects' storage credentials were not revoked \
+                     and stay valid only against the service's orphaned container there"
+                );
+            }
+        }
+
+        // Cluster members were loaded above, before any record is deleted
+        // (needed for container cleanup).
         let is_cluster = !members.is_empty();
 
         // Fetch parameters BEFORE deleting the DB row -- they're needed below to
@@ -1080,6 +1359,26 @@ impl ExternalServiceManager {
             .then(|| imported_container_name(&parameters))
             .flatten();
 
+        // What a standalone service leaves on its lost node, named before
+        // anything is deleted so a failure here leaves the delete retryable.
+        let lost_container = match &service_node_lost {
+            Some(lost) if !is_cluster && imported_container.is_none() => {
+                let (container_name, legacy_container_name) = expected_remote_container_name(
+                    service_id,
+                    &service.name,
+                    service_type_enum,
+                    &parameters,
+                )?;
+                Some(OrphanedServiceContainer {
+                    node_id: lost.node_id,
+                    node_name: lost.node_name.clone(),
+                    container_name,
+                    legacy_container_name,
+                })
+            }
+            _ => None,
+        };
+
         // Delete from database first
         self.db
             .transaction::<_, (), ExternalServiceError>(|txn| {
@@ -1092,22 +1391,22 @@ impl ExternalServiceManager {
                         .one(txn)
                         .await?
                         .ok_or(ExternalServiceError::ServiceNotFound { id: service_id })?;
-                    if let Some(run) = temps_entities::restore_runs::Entity::find()
-                        .filter(
-                            temps_entities::restore_runs::Column::SourceServiceId.eq(service_id),
-                        )
-                        .filter(
-                            temps_entities::restore_runs::Column::Status
-                                .is_in(["pending", "running"]),
-                        )
-                        .one(txn)
-                        .await?
-                    {
-                        return Err(ExternalServiceError::ServiceNameRestoreConflict {
-                            name: source.name,
-                            restore_run_id: run.id,
+                    // Re-checked under the row lock: a link created after the
+                    // check above must not be removed without authorization.
+                    let mut late_links = project_services::Entity::find()
+                        .filter(project_services::Column::ServiceId.eq(service_id));
+                    if let Some(ids) = &authorized_project_ids {
+                        late_links = late_links
+                            .filter(project_services::Column::ProjectId.is_not_in(ids.clone()));
+                    }
+                    let late_links = late_links.count(txn).await?;
+                    if late_links > 0 {
+                        return Err(ExternalServiceError::ServiceHasLinkedProjects {
+                            service_id,
+                            project_count: usize::try_from(late_links).unwrap_or(usize::MAX),
                         });
                     }
+                    Self::refuse_active_restore(txn, &source.name, service_id).await?;
                     // Auto-generated per-service schedules are lifecycle-owned
                     // by Temps. Disable one in the same transaction when its
                     // final target is removed; user-created schedules are left
@@ -1231,6 +1530,26 @@ impl ExternalServiceManager {
 
             for member in &members {
                 if let Some(node_id) = member.node_id {
+                    // An offline node's agent would only time out: record
+                    // the member's container as left on it instead.
+                    if let Some(lost) = lost_nodes.get(&node_id).cloned() {
+                        warn!(
+                            service_id,
+                            member_id = member.id,
+                            node_id,
+                            node_name = %lost.node_name,
+                            container = %member.container_name,
+                            "Node is offline; not removing the cluster member's container, \
+                             recording it as orphaned"
+                        );
+                        deletion.orphaned_containers.push(OrphanedServiceContainer {
+                            node_id,
+                            node_name: lost.node_name,
+                            container_name: member.container_name.clone(),
+                            legacy_container_name: None,
+                        });
+                        continue;
+                    }
                     match self.get_remote_client(node_id).await {
                         Ok(client) => {
                             if let Err(e) = client.remove_service(&member.container_name).await {
@@ -1300,11 +1619,7 @@ impl ExternalServiceManager {
             if !errors.is_empty() {
                 return Err(ExternalServiceError::DeletionFailed {
                     id: service_id,
-                    reason: format!(
-                        "Service deleted from database but {} container(s) failed to remove: {}",
-                        errors.len(),
-                        errors.join("; ")
-                    ),
+                    reason: cleanup_failure_reason(&errors, &deletion),
                 });
             }
         } else {
@@ -1316,6 +1631,18 @@ impl ExternalServiceManager {
                     container,
                     "Deregistered imported service; its container and volumes belong to the operator and were left in place"
                 );
+            } else if let Some(orphan) = lost_container {
+                // The node is offline: its agent would only time out after
+                // the record is already gone. Record what is left there.
+                warn!(
+                    service_id,
+                    node_id = orphan.node_id,
+                    node_name = %orphan.node_name,
+                    container = %orphan,
+                    "Node is offline; deleted the service without removing its container, \
+                     recording it as orphaned"
+                );
+                deletion.orphaned_containers.push(orphan);
             } else if let Some(node_id) = service.node_id {
                 let client = self.get_remote_client(node_id).await?;
                 let container_name = self
@@ -1399,7 +1726,7 @@ impl ExternalServiceManager {
             }
         }
 
-        Ok(())
+        Ok(deletion)
     }
 
     pub(super) async fn get_service_info(
@@ -1504,6 +1831,7 @@ impl ExternalServiceManager {
         // Get service info
         let service_info = self.get_service_info(service.id).await?;
         let mut parameters = self.get_service_parameters(service.id).await?;
+        super::service_addresses::hide_observation(&mut parameters);
         let service_type = ServiceType::from_str(&service_info.service_type.to_string())?;
 
         // Schema only — resolved statically so a service's detail page still
@@ -1562,6 +1890,52 @@ fn same_parameter_value(stored: &serde_json::Value, sent: &serde_json::Value) ->
         }
     }
     stored == sent || scalar_text(stored).is_some_and(|text| Some(text) == scalar_text(sent))
+}
+
+/// Why a service delete stopped while revoking the storage credentials of
+/// `failed_project`. Credentials are revoked one environment at a time, so
+/// the failed project may have lost some of its environments' credentials
+/// already, and every project in `revoked` lost all of them. Each comes back
+/// when that project's environments next resolve their runtime variables.
+fn partial_revocation_reason(
+    service_id: i32,
+    failed_project: i32,
+    revoked: &[i32],
+    error: &ExternalServiceError,
+) -> String {
+    let mut affected = format!(
+        "project {failed_project} may already have lost the credentials of some of its environments"
+    );
+    if !revoked.is_empty() {
+        affected.push_str(&format!(", and projects {revoked:?} lost all of theirs"));
+    }
+    format!(
+        "Could not revoke the storage credentials of project {failed_project} on service {service_id}, so the service and its links were not deleted. {affected}; revoked credentials come back on a project's next deployment. Make sure the service is running and reachable, then delete again: {error}"
+    )
+}
+
+/// Why a deletion whose records are gone failed to remove some
+/// containers. It names what was left on offline nodes as well: the error
+/// replaces the [`ServiceDeletion`] that would have carried them, and a
+/// retry cannot find the deleted service again.
+fn cleanup_failure_reason(errors: &[String], deletion: &ServiceDeletion) -> String {
+    let mut reason = format!(
+        "Service deleted from database but {} container(s) failed to remove: {}",
+        errors.len(),
+        errors.join("; ")
+    );
+    if !deletion.orphaned_containers.is_empty() {
+        let orphaned: Vec<String> = deletion
+            .orphaned_containers
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        reason.push_str(&format!(
+            "; also left on offline nodes (remove them there if those hosts return): {}",
+            orphaned.join("; ")
+        ));
+    }
+    reason
 }
 
 #[cfg(test)]

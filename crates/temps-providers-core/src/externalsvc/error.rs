@@ -113,6 +113,12 @@ pub enum EngineError {
     #[error("Container '{container}': {reason}")]
     ContainerExec { container: String, reason: String },
 
+    /// The service's container could not connect to a backup or archive
+    /// target. Final: retrying only waits on the same target again, so the
+    /// operation fails at once and says which endpoint to fix.
+    #[error("{reason}")]
+    TargetUnreachable { service: String, reason: String },
+
     #[error("Docker operation failed: {0}")]
     Docker(#[from] bollard::errors::Error),
 
@@ -309,6 +315,9 @@ impl From<&EngineError> for Problem {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Service Connection Failed",
             ),
+            EngineError::TargetUnreachable { .. } => {
+                (StatusCode::BAD_GATEWAY, "Backup Target Unreachable")
+            }
             EngineError::OperationFailed { .. }
             | EngineError::EngineFailure { .. }
             | EngineError::ContainerExec { .. } => (

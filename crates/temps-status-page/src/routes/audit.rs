@@ -53,6 +53,10 @@ pub struct StatusPageMutationAudit {
     /// mutations that write one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_public: Option<bool>,
+    /// The status codes the monitor accepts after a mutation that sets them;
+    /// empty for the default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accepted_statuses: Option<Vec<String>>,
 }
 
 impl AuditOperation for StatusPageMutationAudit {
@@ -423,6 +427,7 @@ mod tests {
             monitor_id: Some(13),
             status: Some("resolved".to_string()),
             is_public: Some(true),
+            accepted_statuses: None,
         };
 
         assert_eq!(

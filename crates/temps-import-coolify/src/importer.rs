@@ -21,13 +21,14 @@ use temps_import_types::plan::{
 };
 use temps_import_types::sanitize_slug;
 use temps_import_types::{
-    BuildConfiguration, CredentialValidation, DataImplication, DataImplicationSeverity,
-    DeploymentStrategy, DomainAction, DomainPlan, DomainSnapshot, EnvironmentVariable, GitInfo,
-    ImportContext, ImportCredentials, ImportError, ImportOutcome, ImportPlan, ImportResult,
-    ImportSelector, ImportServiceProvider, ImportSource, ImporterCapabilities, ManualAction,
-    ManualActionTiming, MigrationStep, MigrationSummary, NetworkConfiguration, NetworkInfo,
-    NetworkMode, PortMapping, ProjectSnapshot, ResourceCounts, ResourceInfo, ResourceLimits,
-    RiskLevel, ServiceAction, ServicePlan, ServiceSnapshot, SnapshotServiceType, StepResourceType,
+    split_domain_routes, BuildConfiguration, CredentialValidation, DataImplication,
+    DataImplicationSeverity, DeploymentStrategy, DomainAction, DomainPlan, DomainRoute,
+    DomainSnapshot, EnvironmentVariable, ExcludedDomain, GitInfo, ImportContext, ImportCredentials,
+    ImportError, ImportOutcome, ImportPlan, ImportResult, ImportSelector, ImportServiceProvider,
+    ImportSource, ImporterCapabilities, ManualAction, ManualActionTiming, MigrationStep,
+    MigrationSummary, NetworkConfiguration, NetworkInfo, NetworkMode, PortMapping, ProjectSnapshot,
+    ResourceCounts, ResourceInfo, ResourceLimits, RiskLevel, RouteTarget, ServiceAction,
+    ServicePlan, ServiceSnapshot, SiblingWorkload, SnapshotServiceType, StepResourceType,
     StepResult, UnsupportedFeature, WorkloadDescriptor, WorkloadId, WorkloadImporter,
     WorkloadSnapshot, WorkloadStatus, WorkloadType,
 };
@@ -88,21 +89,10 @@ fn parse_ports(ports_exposes: Option<&str>) -> Vec<u16> {
 }
 
 /// Extract hostnames from Coolify's comma-separated `fqdn` URL list
-fn parse_fqdn_hosts(fqdn: Option<&str>) -> Vec<String> {
+fn fqdn_routes(fqdn: Option<&str>, target: &RouteTarget) -> Vec<DomainRoute> {
     fqdn.unwrap_or("")
         .split(',')
-        .filter_map(|raw| {
-            let raw = raw.trim();
-            if raw.is_empty() {
-                return None;
-            }
-            // Accept both full URLs and bare hosts
-            if let Ok(url) = url::Url::parse(raw) {
-                url.host_str().map(|h| h.to_string())
-            } else {
-                Some(raw.trim_matches('/').to_string())
-            }
-        })
+        .filter_map(|raw| DomainRoute::parse(raw, target.clone()))
         .collect()
 }
 
@@ -495,6 +485,38 @@ fn deployment_config(snapshot: &WorkloadSnapshot) -> DeploymentConfiguration {
     }
 }
 
+/// Domains of the picked application, and the ones its siblings serve.
+///
+/// Only the first kind may be planned: a custom domain registered on the
+/// project routes to the imported application, so a sibling's domain there
+/// would serve the wrong app.
+fn split_domains<'a>(
+    anchor: &CoolifyApplication,
+    siblings: impl Iterator<Item = &'a CoolifyApplication>,
+    environment_name: &str,
+) -> (Vec<DomainSnapshot>, Vec<ExcludedDomain>) {
+    let mut routes = fqdn_routes(anchor.fqdn.as_deref(), &RouteTarget::Picked);
+    for sibling in siblings {
+        routes.extend(fqdn_routes(
+            sibling.fqdn.as_deref(),
+            &RouteTarget::Other(sibling.name.clone()),
+        ));
+    }
+    let (own, excluded) = split_domain_routes(&routes);
+    let domains = own
+        .into_iter()
+        .map(|host| DomainSnapshot {
+            is_apex: host.chars().filter(|c| *c == '.').count() <= 1,
+            domain: host,
+            redirect_to: None,
+            redirect_status_code: None,
+            environment: Some(environment_name.to_string()),
+            verified: true,
+        })
+        .collect();
+    (domains, excluded)
+}
+
 // ---------------------------------------------------------------------------
 // Plan generation
 // ---------------------------------------------------------------------------
@@ -504,6 +526,7 @@ fn deployment_config(snapshot: &WorkloadSnapshot) -> DeploymentConfiguration {
 struct PlanExtras {
     services: Vec<ServiceSnapshot>,
     domains: Vec<DomainSnapshot>,
+    excluded_domains: Vec<ExcludedDomain>,
     additional_workloads: Vec<WorkloadSnapshot>,
     environment_name: String,
 }
@@ -818,12 +841,10 @@ impl CoolifyImporter {
             RiskLevel::Low
         };
 
-        let workload_count = 1 + additional_deployments.len();
         let summary = MigrationSummary {
             headline: format!(
-                "Migrate '{}' from Coolify: {} application(s), {} database(s), {} custom domain(s)",
+                "Migrate '{}' from Coolify: 1 application, {} database(s), {} custom domain(s)",
                 project_name,
-                workload_count,
                 service_plans.len(),
                 custom_domain_count
             ),
@@ -831,7 +852,7 @@ impl CoolifyImporter {
             resource_counts: ResourceCounts {
                 projects: 1,
                 environments: 1,
-                deployments: workload_count,
+                deployments: 1,
                 environment_variables: deployment.env_vars.len(),
                 services: service_plans.len(),
                 domains: custom_domain_count,
@@ -855,7 +876,7 @@ impl CoolifyImporter {
             PlanComplexity::High
         };
 
-        Ok(ImportPlan {
+        let mut plan = ImportPlan {
             version: "1.0".to_string(),
             source: ImportSource::Coolify.to_string(),
             source_id: source_id.to_string(),
@@ -883,6 +904,9 @@ impl CoolifyImporter {
             services: service_plans,
             domains: domain_plans,
             additional_deployments,
+            not_imported: vec![],
+            excluded_domains: vec![],
+            start_notice: None,
             steps,
             summary,
             metadata: PlanMetadata {
@@ -892,7 +916,18 @@ impl CoolifyImporter {
                 warnings: vec![],
             },
             cost_analysis: None,
-        })
+        };
+        plan.leave_out_workloads(extras.additional_workloads.iter().map(|workload| {
+            SiblingWorkload::import_again(
+                workload
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| workload.id.as_str().to_string()),
+                workload.id.as_str(),
+            )
+        }));
+        plan.leave_out_domains(extras.excluded_domains);
+        Ok(plan)
     }
 }
 
@@ -1104,22 +1139,13 @@ impl WorkloadImporter for CoolifyImporter {
             .map(db_to_service_snapshot)
             .collect();
 
-        let mut domains = Vec::new();
-        for app in applications
-            .iter()
-            .filter(|a| a.uuid == anchor.uuid || in_environment(a.environment_id))
-        {
-            for host in parse_fqdn_hosts(app.fqdn.as_deref()) {
-                domains.push(DomainSnapshot {
-                    is_apex: host.chars().filter(|c| *c == '.').count() <= 1,
-                    domain: host,
-                    redirect_to: None,
-                    redirect_status_code: None,
-                    environment: Some(environment_name.clone()),
-                    verified: true,
-                });
-            }
-        }
+        let (domains, excluded_domains) = split_domains(
+            anchor,
+            applications
+                .iter()
+                .filter(|a| a.uuid != anchor.uuid && in_environment(a.environment_id)),
+            &environment_name,
+        );
 
         let anchor_envs = client
             .application_envs(&anchor.uuid)
@@ -1144,6 +1170,7 @@ impl WorkloadImporter for CoolifyImporter {
             additional_workloads,
             services,
             domains,
+            excluded_domains,
             git_info,
             detected_framework: anchor.build_pack.clone(),
             source_metadata: serde_json::json!({
@@ -1172,6 +1199,7 @@ impl WorkloadImporter for CoolifyImporter {
         let extras = PlanExtras {
             services: snapshot.services.clone(),
             domains: snapshot.domains.clone(),
+            excluded_domains: snapshot.excluded_domains.clone(),
             additional_workloads: snapshot.additional_workloads.clone(),
             environment_name,
         };
@@ -1336,7 +1364,7 @@ async fn execute_plan(
                 })
                 .collect(),
         ),
-        automatic_deploy: true,
+        automatic_deploy: context.start_application,
         storage_service_ids: vec![],
         storage_service_env_aliases: Default::default(),
         storage_service_claim_ids: vec![],
@@ -1355,7 +1383,7 @@ async fn execute_plan(
     };
 
     let project = project_service
-        .create_project(create_project_request)
+        .create_imported_project(create_project_request, context.start_application)
         .await
         .map_err(|e| ImportError::ExecutionFailed(format!("Failed to create project: {}", e)))?;
 
@@ -1387,6 +1415,20 @@ async fn execute_plan(
         resource_id: environment.id,
         resource_name: environment.name.clone(),
     });
+
+    // Importing without starting ends here: there is no deployment to record,
+    // and a placeholder row would show up as one that is about to run.
+    if !context.start_application {
+        return Ok(ImportOutcome::not_started(
+            &context,
+            project.id,
+            environment.id,
+            warnings,
+            created_resources,
+            step_results,
+            start_time.elapsed().as_secs_f64(),
+        ));
+    }
 
     let deployment_slug =
         project_deployment_counters::allocate_deployment_slug(db, project.id, &project.slug)
@@ -1519,7 +1561,7 @@ mod tests {
             "git_repository": "heroku/node-js-getting-started",
             "git_branch": "main",
             "build_pack": "nixpacks",
-            "fqdn": "http://app-git-uuid.167.233.223.170.sslip.io",
+            "fqdn": "https://shop.example.com,http://app-git-uuid.192.0.2.10.sslip.io",
             "ports_exposes": "5006",
             "status": "running:unknown"
         }))
@@ -1585,24 +1627,8 @@ mod tests {
         // As if the git host had answered an anonymous clone (heroku's sample is public).
         let primary = app_to_snapshot(&anchor, &envs, Some(true));
         let additional = app_to_snapshot(&image_app(), &[], None);
-        let domains = vec![
-            DomainSnapshot {
-                domain: "whoami.example.com".to_string(),
-                is_apex: false,
-                redirect_to: None,
-                redirect_status_code: None,
-                environment: Some("production".to_string()),
-                verified: true,
-            },
-            DomainSnapshot {
-                domain: "app-git-uuid.167.233.223.170.sslip.io".to_string(),
-                is_apex: false,
-                redirect_to: None,
-                redirect_status_code: None,
-                environment: Some("production".to_string()),
-                verified: true,
-            },
-        ];
+        let (domains, excluded_domains) =
+            split_domains(&anchor, [image_app()].iter(), "production");
         ProjectSnapshot {
             id: WorkloadId::new("app-git-uuid"),
             name: "My first project".to_string(),
@@ -1610,6 +1636,7 @@ mod tests {
             additional_workloads: vec![additional],
             services: vec![db_to_service_snapshot(&lab_db())],
             domains,
+            excluded_domains,
             git_info: parse_git_info("heroku/node-js-getting-started", Some("main")),
             detected_framework: Some("nixpacks".to_string()),
             source_metadata: serde_json::json!({ ENVIRONMENT_NAME_KEY: "production" }),
@@ -1633,9 +1660,23 @@ mod tests {
     }
 
     #[test]
-    fn parses_fqdn_lists_into_hosts() {
-        let hosts = parse_fqdn_hosts(Some("https://whoami.example.com,http://x.1.2.3.4.sslip.io"));
-        assert_eq!(hosts, vec!["whoami.example.com", "x.1.2.3.4.sslip.io"]);
+    fn parses_fqdn_lists_into_routes() {
+        let routes = fqdn_routes(
+            Some("https://whoami.example.com,http://x.1.2.3.4.sslip.io, https://shop.example.com/api/,"),
+            &RouteTarget::Picked,
+        );
+        let parsed: Vec<(&str, &str)> = routes
+            .iter()
+            .map(|route| (route.host.as_str(), route.path.as_str()))
+            .collect();
+        assert_eq!(
+            parsed,
+            vec![
+                ("whoami.example.com", "/"),
+                ("x.1.2.3.4.sslip.io", "/"),
+                ("shop.example.com", "/api"),
+            ]
+        );
     }
 
     #[test]
@@ -1724,7 +1765,12 @@ mod tests {
         let plan = importer.generate_project_plan(project_snapshot()).unwrap();
 
         assert_eq!(plan.source, "coolify");
-        assert_eq!(plan.summary.resource_counts.deployments, 2);
+        // The sibling app is not deployed, so it is not counted.
+        assert_eq!(plan.summary.resource_counts.deployments, 1);
+        assert_eq!(
+            plan.summary.headline,
+            "Migrate 'My first project' from Coolify: 1 application, 1 database(s), 1 custom domain(s)"
+        );
         assert_eq!(plan.summary.resource_counts.services, 1);
         // Only the custom domain is imported; the sslip.io one is skipped
         assert_eq!(plan.summary.resource_counts.domains, 1);
@@ -1767,6 +1813,68 @@ mod tests {
             git.clone_url.as_deref(),
             Some("https://github.com/heroku/node-js-getting-started.git")
         );
+    }
+
+    #[test]
+    fn sibling_apps_are_listed_as_not_imported() {
+        let plan = CoolifyImporter::new()
+            .generate_project_plan(project_snapshot())
+            .unwrap();
+        assert_eq!(plan.not_imported.len(), 1);
+        let sibling = &plan.not_imported[0];
+        assert_eq!(sibling.name, "lab-whoami");
+        assert_eq!(sibling.workload_id.as_deref(), Some("app-image-uuid"));
+        assert!(sibling.how_to_move.contains("Run the import again"));
+        assert!(sibling.how_to_move.contains("Docker Compose project"));
+        assert!(plan.summary.manual_actions_required.iter().any(|action| {
+            action.description
+                == "Import sibling workload 'lab-whoami' as its own temps project: it is NOT imported by this plan"
+        }));
+    }
+
+    #[test]
+    fn a_sibling_apps_domains_are_left_out_and_reported() {
+        let plan = CoolifyImporter::new()
+            .generate_project_plan(project_snapshot())
+            .unwrap();
+        let planned: Vec<&str> = plan.domains.iter().map(|d| d.domain.as_str()).collect();
+        assert_eq!(
+            planned,
+            vec!["shop.example.com", "app-git-uuid.192.0.2.10.sslip.io"]
+        );
+        let left_out: Vec<(&str, Option<&str>)> = plan
+            .excluded_domains
+            .iter()
+            .map(|d| (d.domain.as_str(), d.belongs_to.as_deref()))
+            .collect();
+        assert_eq!(
+            left_out,
+            vec![
+                ("whoami.example.com", Some("lab-whoami")),
+                ("app-image-uuid.1.2.3.4.sslip.io", Some("lab-whoami")),
+            ]
+        );
+        assert!(plan.excluded_domains[0]
+            .reason
+            .contains("routes to 'lab-whoami'"));
+    }
+
+    #[test]
+    fn a_host_shared_by_path_goes_to_the_app_serving_its_root() {
+        let mut anchor = git_app();
+        anchor.fqdn = Some("https://example.com".to_string());
+        let mut sibling = image_app();
+        sibling.fqdn = Some("https://example.com/api".to_string());
+
+        let (domains, excluded) = split_domains(&anchor, [sibling.clone()].iter(), "production");
+        assert_eq!(domains.len(), 1);
+        assert!(excluded[0].reason.contains("'/api'"));
+
+        // Picking the app behind /api must not take the whole host.
+        let (domains, excluded) = split_domains(&sibling, [anchor].iter(), "production");
+        assert!(domains.is_empty());
+        assert_eq!(excluded[0].domain, "example.com");
+        assert!(excluded[0].reason.contains("/api"));
     }
 
     #[test]

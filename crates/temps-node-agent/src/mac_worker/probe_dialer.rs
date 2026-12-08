@@ -31,43 +31,74 @@ const SOCAT_CONNECTED: &[u8] = b"starting data transfer loop";
 /// Most of `socat`'s log read while waiting for the connection: a handful
 /// of short lines precede it.
 const CONNECT_LOG_LIMIT: usize = 4096;
-/// Backstop for an exec the agent no longer holds: `socat` gives up a
-/// connect, or a connection idle this long. A probe's own deadline is
-/// shorter, and dropping the connection kills the exec.
-const SOCAT_TIMEOUT_SECS: u64 = 30;
+/// How long `socat` tries to connect before it gives up.
+const SOCAT_CONNECT_TIMEOUT_SECS: u64 = 30;
+/// Backstop for a probe exec the agent no longer holds: `socat` closes a
+/// connection idle this long. A probe's own deadline is shorter, and
+/// dropping the connection kills the exec.
+const SOCAT_PROBE_IDLE_SECS: u64 = 30;
 
-/// Opens runtime health probe connections from the mesh sidecar in the
-/// Docker app's VM (see the module documentation).
+/// Opens connections from the mesh sidecar in the Docker app's VM (see the
+/// module documentation): runtime health probes, and the connections a
+/// loopback relay forwards.
 pub struct SidecarProbeDialer {
     endpoint: DockerEndpoint,
+    /// `socat -T`: close a connection idle this long; `None` never does.
+    idle_timeout_secs: Option<u64>,
 }
 
 impl SidecarProbeDialer {
+    /// A dialer for runtime health probes, whose connections close after
+    /// [`SOCAT_PROBE_IDLE_SECS`] without traffic.
     pub fn new(endpoint: DockerEndpoint) -> Self {
-        Self { endpoint }
+        Self {
+            endpoint,
+            idle_timeout_secs: Some(SOCAT_PROBE_IDLE_SECS),
+        }
+    }
+
+    /// A dialer for relayed service connections, which stay open while idle:
+    /// a database client sends nothing while the server runs a long
+    /// statement. The relay's client closing the connection ends the exec.
+    pub fn for_relay(endpoint: DockerEndpoint) -> Self {
+        Self {
+            endpoint,
+            idle_timeout_secs: None,
+        }
     }
 }
 
-/// The Docker CLI arguments, after `--host`, that connect the exec's
+/// The Docker CLI arguments, after `--host`, that connect a probe exec's
 /// stdin/stdout to `target` from inside the sidecar.
 pub fn probe_exec_args(target: SocketAddrV4) -> Vec<String> {
-    let timeout = SOCAT_TIMEOUT_SECS.to_string();
-    vec![
+    exec_args(target, Some(SOCAT_PROBE_IDLE_SECS))
+}
+
+/// [`probe_exec_args`] for a relayed connection: no inactivity limit.
+pub fn relay_exec_args(target: SocketAddrV4) -> Vec<String> {
+    exec_args(target, None)
+}
+
+fn exec_args(target: SocketAddrV4, idle_timeout_secs: Option<u64>) -> Vec<String> {
+    let mut args: Vec<String> = vec![
         "exec".into(),
         "-i".into(),
         SIDECAR_CONTAINER.into(),
         "socat".into(),
         "-d".into(),
         "-d".into(),
-        "-T".into(),
-        timeout.clone(),
-        "STDIO".into(),
-        format!(
-            "TCP4:{}:{},connect-timeout={timeout}",
-            target.ip(),
-            target.port()
-        ),
-    ]
+    ];
+    if let Some(idle) = idle_timeout_secs {
+        args.push("-T".into());
+        args.push(idle.to_string());
+    }
+    args.push("STDIO".into());
+    args.push(format!(
+        "TCP4:{}:{},connect-timeout={SOCAT_CONNECT_TIMEOUT_SECS}",
+        target.ip(),
+        target.port()
+    ));
+    args
 }
 
 #[async_trait]
@@ -83,7 +114,7 @@ impl ProbeDialer for SidecarProbeDialer {
         let mut child = Command::new(&self.endpoint.cli)
             .arg("--host")
             .arg(&self.endpoint.host)
-            .args(probe_exec_args(target))
+            .args(exec_args(target, self.idle_timeout_secs))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -221,6 +252,25 @@ mod tests {
         );
     }
 
+    // A relayed database connection waits silently while the server runs a
+    // long statement; `-T` would cut it after 30 seconds of that.
+    #[test]
+    fn a_relayed_connection_has_no_inactivity_limit_but_keeps_the_connect_timeout() {
+        assert_eq!(
+            relay_exec_args(target()),
+            [
+                "exec",
+                "-i",
+                "temps-mac-mesh",
+                "socat",
+                "-d",
+                "-d",
+                "STDIO",
+                "TCP4:10.201.0.2:32768,connect-timeout=30",
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn connected_only_once_socat_says_its_transfer_loop_started() {
         let log = b"2026/11/06 08:22:16 socat[1041] N reading from and writing to stdio\n\
@@ -318,6 +368,22 @@ mod tests {
         ];
         expected.extend(probe_exec_args(target()));
         assert_eq!(args.lines().collect::<Vec<_>>(), expected);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_relay_dialer_runs_the_exec_without_an_inactivity_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let dialer = SidecarProbeDialer::for_relay(fake_docker(dir.path(), "echo"));
+        let _connection = dialer.connect(target().into()).await.unwrap();
+        let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
+        let mut expected = vec![
+            "--host".to_string(),
+            "unix:///var/run/vm-docker.sock".to_string(),
+        ];
+        expected.extend(relay_exec_args(target()));
+        assert_eq!(args.lines().collect::<Vec<_>>(), expected);
+        assert!(!args.lines().any(|arg| arg == "-T"), "{args}");
     }
 
     #[cfg(unix)]

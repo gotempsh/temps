@@ -556,14 +556,10 @@ impl PostgresService {
         let schema = schemars::schema_for!(PostgresInputConfig);
         let mut schema_json = serde_json::to_value(schema).ok()?;
 
-        // `PostgresInputConfig` can deserialize absent values with defaults, but
-        // service creation deliberately requires callers to choose the database
-        // and username explicitly (see `PostgresParameterStrategy`). Schemars
-        // interprets serde defaults as "optional", so without this correction
-        // the public service-type schema contradicts the creation validator.
-        // The dashboard and AI both consume this schema; publishing the wrong
-        // required set makes them learn by failing POST /external-services.
-        schema_json["required"] = serde_json::json!(["database", "username"]);
+        // `database` and `username` are optional: creation applies the same
+        // serde defaults this schema documents (see `PostgresParameterStrategy`
+        // in temps-providers). The dashboard and AI both consume this schema,
+        // so it must not list as required what creation does not require.
 
         // Add metadata about which fields are editable
         if let Some(properties) = schema_json

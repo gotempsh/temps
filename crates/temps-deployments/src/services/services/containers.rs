@@ -711,9 +711,16 @@ impl DeploymentService {
         // Route to the worker that owns this container — calling the local
         // CP dockerd for a remote container would 404 silently, leaving the
         // container running while the UI thinks it stopped.
+        // The container gets the environment's stop timeout to finish its
+        // work after SIGTERM, as a superseded deployment's do.
+        let grace = crate::jobs::mark_deployment_complete::environment_stop_grace(
+            self.db.as_ref(),
+            environment_id,
+        )
+        .await;
         let deployer = self.deployer_for_node(container.node_id).await?;
         deployer
-            .stop_container(&container.container_id)
+            .stop_container_with_grace(&container.container_id, grace)
             .await
             .map_err(|e| DeploymentError::Other(format!("Failed to stop container: {}", e)))?;
 
@@ -734,6 +741,7 @@ impl DeploymentService {
                 temps_core::ForceRouteReloadJob {
                     environment_id: Some(environment_id),
                     deployment_id: Some(deployment_id),
+                    request_id: None,
                 },
             ))
             .await
@@ -788,6 +796,7 @@ impl DeploymentService {
                 temps_core::ForceRouteReloadJob {
                     environment_id: Some(environment_id),
                     deployment_id: Some(deployment_id),
+                    request_id: None,
                 },
             ))
             .await
@@ -821,9 +830,16 @@ impl DeploymentService {
         )
         .await?;
 
+        // A restart stops the container the way a stop does: with the
+        // environment's stop timeout.
+        let grace = crate::jobs::mark_deployment_complete::environment_stop_grace(
+            self.db.as_ref(),
+            environment_id,
+        )
+        .await;
         let deployer = self.deployer_for_node(container.node_id).await?;
         deployer
-            .stop_container(&container.container_id)
+            .stop_container_with_grace(&container.container_id, grace)
             .await
             .map_err(|e| DeploymentError::Other(format!("Failed to stop container: {}", e)))?;
 
@@ -847,6 +863,7 @@ impl DeploymentService {
                 temps_core::ForceRouteReloadJob {
                     environment_id: Some(environment_id),
                     deployment_id: Some(deployment_id),
+                    request_id: None,
                 },
             ))
             .await

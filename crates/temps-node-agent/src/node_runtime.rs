@@ -202,6 +202,7 @@ pub fn spawn(
     bind_address: crate::network_sync::SharedBindAddress,
     overlay_bridge_address: Arc<std::sync::RwLock<Option<std::net::IpAddr>>>,
     overlay_peers: crate::network_sync::SharedPeers,
+    node_endpoint: temps_network::primary_endpoint::NodeEndpointSlot,
 ) -> Result<Arc<NodeRuntime>, NodeRuntimeStartError> {
     let dir = node_runtime_dir(config)?;
     let link: Arc<dyn ControlPlaneLink> = Arc::new(HttpControlPlaneLink::new(config)?);
@@ -229,7 +230,10 @@ pub fn spawn(
                     .ok()
                     .and_then(|slot| slot.map(|ip| vec![ip.to_string()]))
                     .map(temps_deployer::docker::dns_with_fallback)
-            })),
+            }))
+            // This node's PostgreSQL HA primary endpoint name, as the legacy
+            // deployer gives it.
+            .with_node_hosts(temps_deployer::docker::node_endpoint_hosts(node_endpoint)),
     );
     let reconcile_now = Arc::new(tokio::sync::Notify::new());
     tokio::spawn(stream_loop(runtime.clone(), reconcile_now.clone()));

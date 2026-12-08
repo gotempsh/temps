@@ -10,6 +10,7 @@
 import type { Command } from 'commander'
 import { client } from '../../lib/api-client.js'
 import {
+  adminApproveNodeLabels,
   adminCheckNodePublicIngress,
   adminDrainNode,
   adminDrainStatus,
@@ -33,6 +34,8 @@ import type {
   UpdatePublicIngressSettingsRequest,
 } from '../../api/types.gen.js'
 import { call, confirmRisk, connect, output, parseIntegerFlag, type JsonOption } from '../../lib/command-kit.js'
+import { warning } from '../../ui/output.js'
+import { sanitizeTerminalText } from '../../ui/terminal.js'
 import { ValidationError } from '../../utils/errors.js'
 
 const WORKLOAD_MODES: readonly EnvironmentWorkloadMode[] = ['legacy', 'shadow', 'enforce']
@@ -121,6 +124,27 @@ export function leaseSecsFlag(raw: string): number | null {
   return secs
 }
 
+function labelMap(labels: unknown): Map<string, unknown> {
+  return labels && typeof labels === 'object' && !Array.isArray(labels) ? new Map(Object.entries(labels)) : new Map()
+}
+
+/** What approving `requested` changes, one line per label, sorted by key. */
+export function labelChangeLines(current: unknown, requested: unknown): string[] {
+  const before = labelMap(current)
+  const after = labelMap(requested)
+  const text = (value: unknown) => (typeof value === 'string' ? value : JSON.stringify(value))
+  return [...new Set([...before.keys(), ...after.keys()])].sort().flatMap((key) => {
+    const from = before.get(key)
+    const to = after.get(key)
+    if (!before.has(key)) return [`+ ${key}=${text(to)}`]
+    if (!after.has(key)) return [`- ${key}=${text(from)}`]
+    if (JSON.stringify(from) === JSON.stringify(to)) return []
+    // `true` and `"true"` are different labels.
+    const shown = text(from) === text(to) ? JSON.stringify : text
+    return [`${key}: ${shown(from)} -> ${shown(to)}`]
+  })
+}
+
 export function registerNodesAdminCommands(nodes: Command): void {
   nodes
     .command('show <node-id>')
@@ -130,6 +154,28 @@ export function registerNodesAdminCommands(nodes: Command): void {
       const node = nodeId(id)
       await connect()
       output(await call(`Could not read node ${node}`, () => adminGetNode({ client, path: { node_id: node } })), options, `Node ${node}`)
+    })
+
+  nodes
+    .command('approve-labels <node-id>')
+    .description('Approve the scheduling labels a worker asks for (it asks with `temps agent labels`)')
+    .option('-y, --yes', 'Approve whatever it asks for now, without showing it first')
+    .option('--json', 'Output in JSON format')
+    .action(async (id: string, options: JsonOption & { yes?: boolean }) => {
+      const node = nodeId(id)
+      await connect()
+      const current = await call(`Could not read node ${node}`, () => adminGetNode({ client, path: { node_id: node } }))
+      // `{}` is a request too: to have no labels.
+      const requested = current.reported_labels
+      if (requested === null || requested === undefined) {
+        throw new ValidationError(`Node ${node} asks for no other labels`)
+      }
+      const lines = [`Labels decide what is placed on node ${node}. It asks for:`, ...labelChangeLines(current.labels, requested).map(sanitizeTerminalText)]
+      if (!(await confirmRisk(lines, 'Approve these labels?', options.yes))) return
+      const result = await call(`Could not approve the labels of node ${node}`, () =>
+        adminApproveNodeLabels({ client, path: { node_id: node }, body: { labels: requested } }),
+      )
+      output(result, options, undefined, `Labels of node ${node} approved`)
     })
 
   nodes
@@ -161,6 +207,7 @@ export function registerNodesAdminCommands(nodes: Command): void {
     if (!(await confirmRisk([`Draining node ${node} redeploys every environment with replicas on it.`], `Drain node ${node}?`, options.yes))) return
     const result = await call(`Could not drain node ${node}`, () => adminDrainNode({ client, path: { node_id: node } }))
     output(result, options, undefined, `Node ${node} is draining. Follow it with: temps nodes drain ${node} --status`)
+    if (!options.json) for (const line of result.warnings ?? []) warning(sanitizeTerminalText(line))
   })
 
   nodes

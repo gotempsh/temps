@@ -3,10 +3,13 @@
 import { expect, test } from 'bun:test'
 import {
   emptyPluginGrants,
+  grantedApiPermissions,
+  pluginApiPermissionLabel,
   pluginGrantErrors,
   pluginGrantsBody,
   pluginGrantsSchema,
   pluginOutboundLabel,
+  withPermissionScope,
 } from './plugin-grants'
 
 test('new grants deny all host access and defaults are independent', () => {
@@ -86,7 +89,7 @@ test('where a plugin may change things is not sent without the permission to cha
     write_project_ids: null,
   })
   const kept = { ...stale, permissions: ['api_write' as const] }
-  expect(pluginGrantsBody(kept)).toBe(kept)
+  expect(pluginGrantsBody(kept)).toEqual(kept)
 })
 
 test('every validation message is shown once, whatever field it belongs to', () => {
@@ -122,4 +125,78 @@ test('the outbound profile of a plugin has a plain label', () => {
   expect(pluginOutboundLabel('none').label).toBe('No outbound access')
   // A profile this console does not know is not presented as closed.
   expect(pluginOutboundLabel('future').tone).toBe('open')
+})
+
+test('a permission limited to some services names at least one', () => {
+  for (const [override, path, message] of [
+    [
+      {
+        api_permissions: [
+          { permission: 'vulnerability_scans:read', project_ids: [] },
+        ],
+      },
+      'api_permissions',
+      'Choose at least one service for “Read vulnerability scans”, or turn it off.',
+    ],
+    [
+      {
+        permissions: ['events_read'],
+        permission_projects: [{ permission: 'events_read', project_ids: [] }],
+      },
+      'permission_projects',
+      'Choose at least one service for “Receive platform events”, or let it reach every service.',
+    ],
+  ] as const) {
+    const parsed = pluginGrantsSchema.safeParse({
+      ...emptyPluginGrants(),
+      ...override,
+    })
+    expect(parsed.error?.issues[0]).toMatchObject({ path: [path], message })
+  }
+  // A limit of a permission that is not allowed limits nothing.
+  expect(
+    pluginGrantsSchema.safeParse({
+      ...emptyPluginGrants(),
+      permission_projects: [{ permission: 'events_read', project_ids: [] }],
+    }).success
+  ).toBe(true)
+})
+
+test('a limit is not sent without the permission it limits', () => {
+  const limit = { permission: 'events_read', project_ids: [7] }
+  const values = { ...emptyPluginGrants(), permission_projects: [limit] }
+  expect(pluginGrantsBody(values).permission_projects).toEqual([])
+  expect(
+    pluginGrantsBody({ ...values, permissions: ['events_read'] })
+      .permission_projects
+  ).toEqual([limit])
+})
+
+test('the form starts from what is granted and changes one permission at a time', () => {
+  const request = { reason: '', kind: 'per_project' as const }
+  const granted = grantedApiPermissions([
+    { ...request, permission: 'emails:read', granted: true, project_ids: [7] },
+    { ...request, permission: 'logs:read', granted: false },
+    { ...request, permission: 'domains:read', granted: true },
+  ])
+  expect(granted).toEqual([
+    { permission: 'emails:read', project_ids: [7] },
+    { permission: 'domains:read', project_ids: null },
+  ])
+  expect(withPermissionScope(granted, 'emails:read', [7, 9])[0]).toEqual({
+    permission: 'emails:read',
+    project_ids: [7, 9],
+  })
+  expect(withPermissionScope(granted, 'emails:read', undefined)).toEqual([
+    { permission: 'domains:read', project_ids: null },
+  ])
+  expect(withPermissionScope(granted, 'logs:read', null)).toHaveLength(3)
+  expect(granted).toHaveLength(2)
+})
+
+test('a platform permission reads as what it is', () => {
+  expect(pluginApiPermissionLabel('vulnerability_scans:read')).toBe(
+    'Read vulnerability scans'
+  )
+  expect(pluginApiPermissionLabel('containers:exec')).toBe('containers:exec')
 })

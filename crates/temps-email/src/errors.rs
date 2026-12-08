@@ -40,6 +40,18 @@ pub enum EmailError {
     #[error("Email domain '{domain}' is not authorized for project {project_id}")]
     DomainNotAuthorized { domain: String, project_id: i32 },
 
+    #[error(
+        "Email domain '{domain}' (id {domain_id}) uses a {provider_type} provider, which cannot \
+         check that project {project_id} controls it, so the project cannot verify it itself: an \
+         administrator who has confirmed the domain's owner verifies it under Settings > Email"
+    )]
+    DomainControlUnprovable {
+        domain_id: i32,
+        domain: String,
+        project_id: i32,
+        provider_type: String,
+    },
+
     #[error("Project not found: {0}")]
     ProjectNotFound(i32),
 

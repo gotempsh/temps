@@ -21,6 +21,34 @@ pub struct NodeArchitectureChangedAudit {
     pub to: String,
 }
 
+/// A node asked for other scheduling labels than the ones it has (ADR-124).
+///
+/// Nothing changes until an operator approves them. Either someone ran
+/// `temps agent labels` on the worker, or something else speaks as it.
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeLabelsRequestedAudit {
+    pub context: AuditContext,
+    pub node_id: i32,
+    pub node_name: String,
+    /// Sorted by key; at most [`crate::services::node_label_changes::MAX_LABEL_CHANGES`].
+    pub changes: Vec<crate::services::node_label_changes::NodeLabelChange>,
+    /// Changed labels left out of `changes`.
+    pub omitted: usize,
+}
+
+/// An operator gave a node the scheduling labels it asked for (ADR-124). They
+/// decide which environments may be placed on it.
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeLabelsChangedAudit {
+    pub context: AuditContext,
+    pub node_id: i32,
+    pub node_name: String,
+    /// Sorted by key; at most [`crate::services::node_label_changes::MAX_LABEL_CHANGES`].
+    pub changes: Vec<crate::services::node_label_changes::NodeLabelChange>,
+    /// Changed labels left out of `changes`.
+    pub omitted: usize,
+}
+
 /// Cluster DNS was turned on because a worker joined and no operator had
 /// decided either way. A settings change no user made, so it is recorded with
 /// the node that caused it.
@@ -111,6 +139,10 @@ pub struct NodeRemovalAudit {
     /// Whether the removal was allowed to let go of serving containers:
     /// `force` on a node with no heartbeat for 90 seconds.
     pub node_unreachable: bool,
+    /// Cluster members retired with the node (F-node-8), each with whether
+    /// its cluster's monitor dropped it.
+    #[serde(default)]
+    pub retired_members: Vec<String>,
 }
 
 /// An operator drained a node: redeploys were queued elsewhere and the
@@ -332,6 +364,8 @@ macro_rules! impl_audit_operation {
 }
 
 impl_audit_operation!(NodeArchitectureChangedAudit, "NODE_ARCHITECTURE_CHANGED");
+impl_audit_operation!(NodeLabelsRequestedAudit, "NODE_LABELS_REQUESTED");
+impl_audit_operation!(NodeLabelsChangedAudit, "NODE_LABELS_CHANGED");
 impl_audit_operation!(
     ClusterDnsEnabledForWorkerAudit,
     "CLUSTER_DNS_ENABLED_FOR_WORKER"
@@ -406,6 +440,11 @@ mod node_audit_tests {
             ],
             lost_environments: vec!["environment 'prod' of project 'api'".to_string()],
             node_unreachable: true,
+            retired_members: vec![
+                "member 'orders-node-2' of service 'orders' (id 4), dropped from its cluster's \
+                 monitor"
+                    .to_string(),
+            ],
         };
         assert_eq!(audit.operation_type(), "NODE_REMOVAL");
         assert_eq!(AuditOperation::user_id(&audit), Some(3));
@@ -414,6 +453,9 @@ mod node_audit_tests {
         assert_eq!(json["node_id"], 7);
         assert_eq!(json["force"], true);
         assert_eq!(json["outcome"], "removed");
+        assert!(json["retired_members"][0]
+            .as_str()
+            .is_some_and(|line| line.contains("orders-node-2")));
         assert_eq!(json["containers_confirmed_gone"], 4);
         assert_eq!(json["containers_unconfirmed"], 2);
         assert_eq!(

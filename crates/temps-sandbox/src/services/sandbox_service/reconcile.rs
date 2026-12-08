@@ -104,7 +104,8 @@ impl SandboxService {
     }
 
     /// Move a `running` row whose VM the provider reports as down to `stopped`,
-    /// leaving `expires_at` and the rest of the row untouched, and record a
+    /// with `last_activity_at` set to now, leaving `expires_at` and the rest of
+    /// the row untouched, and record a
     /// `vm_lost` event naming the cause. Conditional on the row still being
     /// `running` *and* untouched since `row` was read, so it never overwrites a
     /// concurrent pause or destroy, nor a resume that landed after the probe
@@ -147,9 +148,15 @@ impl SandboxService {
             Ok(VmProbe::Down(_)) => {}
             Ok(VmProbe::Alive(_)) | Ok(VmProbe::Unknown(_)) | Err(_) => return false,
         }
+        // A stopped row's `last_activity_at` is when it stopped: the
+        // stopped-sandbox retention counts from it. The VM may have been
+        // running, untouched, for long before it was found down (a server
+        // outage), so its old activity time would let retention destroy it
+        // on the first pass.
         let changes = sandboxes::ActiveModel {
             id: Set(row.id),
             status: Set("stopped".to_string()),
+            last_activity_at: Set(chrono::Utc::now()),
             ..Default::default()
         };
         match row_status::update_when(

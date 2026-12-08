@@ -163,6 +163,7 @@ fn clone_repo_inner(
     let mut builder = RepoBuilder::new();
 
     let mut fetch_opts = FetchOptions::new();
+    fetch_opts.follow_redirects(git2::RemoteRedirect::None);
 
     if let Some(progress) = progress {
         let mut callbacks = RemoteCallbacks::new();
@@ -282,6 +283,7 @@ fn clone_repo_with_credentials_inner(
     }
 
     let mut fetch_opts = FetchOptions::new();
+    fetch_opts.follow_redirects(git2::RemoteRedirect::None);
     fetch_opts.remote_callbacks(callbacks);
 
     if let Some(branch) = branch {
@@ -465,6 +467,7 @@ pub async fn clone_ref(
         detail,
     };
 
+    let clone_url = super::clone_redirect::resolve_same_server_redirects(url, credentials).await;
     let mut init = git_command();
     init.args(["init", "--quiet", "--"]).arg(target);
     run_git(init, "initialize shallow checkout")
@@ -474,7 +477,7 @@ pub async fn clone_ref(
     remote
         .arg("-C")
         .arg(target)
-        .args(["remote", "add", "origin", url]);
+        .args(["remote", "add", "origin", clone_url.as_str()]);
     run_git(remote, "configure shallow checkout remote")
         .await
         .map_err(|e| clone_failed(url, e))?;
@@ -799,6 +802,7 @@ pub async fn sparse_clone_repo(
         reason,
     };
 
+    let clone_url = super::clone_redirect::resolve_same_server_redirects(url, credentials).await;
     let mut clone = git_command();
     clone
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -809,7 +813,7 @@ pub async fn sparse_clone_repo(
         clone.arg("--filter=blob:none");
     }
     apply_git_http_credentials(&mut clone, credentials);
-    clone.arg("--").arg(url).arg(target_dir);
+    clone.arg("--").arg(&clone_url).arg(target_dir);
 
     run_git(clone, &format!("clone {redacted_url} into {target}"))
         .await
@@ -892,6 +896,14 @@ pub async fn sparse_clone_repo(
 
 fn git_command() -> tokio::process::Command {
     let mut command = tokio::process::Command::new("git");
+    restrict_git_transports(&mut command);
+    // Redirects within the clone URL's own server were resolved beforehand.
+    command.args(["-c", "http.followRedirects=false"]);
+    // Unit tests use local repositories and a loopback git daemon as offline
+    // fixtures. This exception is absent from production builds; ext and
+    // other helpers remain denied.
+    #[cfg(test)]
+    command.env("GIT_ALLOW_PROTOCOL", "https:http:file:git");
     command.kill_on_drop(true);
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
@@ -900,6 +912,12 @@ fn git_command() -> tokio::process::Command {
         command.process_group(0);
     }
     command
+}
+
+/// Apply independently of user/system Git config, including URL rewrites and
+/// redirects. Git's child transport processes inherit this allowlist.
+fn restrict_git_transports(command: &mut tokio::process::Command) {
+    command.env("GIT_ALLOW_PROTOCOL", "https:http");
 }
 
 fn apply_git_http_credentials(
@@ -1101,6 +1119,154 @@ mod tests {
     use super::*;
     use git2::Signature;
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn production_transport_policy_refuses_local_and_ext_clones() {
+        for url in [
+            "file:///etc/passwd",
+            "/etc/passwd",
+            "ext::false",
+            "git://127.0.0.1/repository",
+        ] {
+            let target = TempDir::new().unwrap();
+            let mut command = git_command();
+            // Exercise the production policy rather than the fixture exception.
+            restrict_git_transports(&mut command);
+            let output = command
+                .arg("clone")
+                .arg(url)
+                .arg(target.path().join("checkout"))
+                .output()
+                .await
+                .unwrap();
+            assert!(!output.status.success());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("not allowed"), "{url}: {stderr}");
+            assert!(!target.path().join("checkout/.git").exists());
+        }
+    }
+
+    /// GitLab redirects a clone URL without `.git`; a repository cloned from
+    /// one must not fail because `git` follows no redirects.
+    #[tokio::test]
+    async fn cli_clones_follow_redirects_within_the_same_server() {
+        let mut server = mockito::Server::new_async().await;
+        let _redirect = server
+            .mock("GET", "/acme/app/info/refs?service=git-upload-pack")
+            .with_status(301)
+            .with_header(
+                "location",
+                "/acme/app.git/info/refs?service=git-upload-pack",
+            )
+            .expect_at_least(2)
+            .create_async()
+            .await;
+        // Once for the lookup of the redirect and once by `git` itself, for
+        // each of the two clones. The answer is not a repository.
+        let refs = server
+            .mock("GET", "/acme/app.git/info/refs?service=git-upload-pack")
+            .with_status(200)
+            .expect_at_least(4)
+            .create_async()
+            .await;
+        let url = format!("{}/acme/app", server.url());
+        let target = TempDir::new().unwrap();
+
+        assert!(
+            clone_ref(&url, &target.path().join("ref"), None, "refs/heads/main")
+                .await
+                .is_err()
+        );
+        assert!(sparse_clone_repo(
+            &url,
+            &target.path().join("sparse"),
+            "src",
+            Some("refs/heads/main"),
+            None
+        )
+        .await
+        .is_err());
+        refs.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn cli_clone_does_not_follow_http_redirects() {
+        let mut origin = mockito::Server::new_async().await;
+        let mut internal = mockito::Server::new_async().await;
+        let forbidden = internal
+            .mock("GET", mockito::Matcher::Any)
+            .expect(0)
+            .with_status(404)
+            .create_async()
+            .await;
+        let redirect = origin
+            .mock("GET", mockito::Matcher::Any)
+            .with_status(302)
+            .with_header(
+                "location",
+                &format!("{}/repository.git/info/refs", internal.url()),
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let target = TempDir::new().unwrap();
+        let mut command = git_command();
+        assert!(!command
+            .arg("clone")
+            .arg(format!("{}/repository.git", origin.url()))
+            .arg(target.path().join("cli"))
+            .output()
+            .await
+            .unwrap()
+            .status
+            .success());
+        redirect.assert_async().await;
+        forbidden.assert_async().await;
+    }
+
+    #[test]
+    fn libgit2_clones_refuse_cross_host_redirects() {
+        let mut origin = mockito::Server::new();
+        let mut internal = mockito::Server::new();
+        let forbidden = internal
+            .mock("GET", mockito::Matcher::Any)
+            .expect(0)
+            .with_status(403)
+            .create();
+        let redirect = origin
+            .mock("GET", mockito::Matcher::Any)
+            .with_status(302)
+            .with_header(
+                "location",
+                &format!(
+                    "{}/repository.git/info/refs",
+                    internal.url().replace("127.0.0.1", "localhost")
+                ),
+            )
+            .expect(2)
+            .create();
+        let target = TempDir::new().unwrap();
+        let Err(error) = clone_repo(
+            &format!("{}/repository.git", origin.url()),
+            &target.path().join("checkout"),
+            None,
+        ) else {
+            panic!("redirect must fail");
+        };
+        assert!(error.to_string().contains("cannot redirect"), "{error}");
+        let Err(error) = clone_repo_with_credentials(
+            &format!("{}/repository.git", origin.url()),
+            &target.path().join("authenticated"),
+            "example",
+            "unused",
+            None,
+        ) else {
+            panic!("authenticated redirect must fail");
+        };
+        assert!(error.to_string().contains("cannot redirect"), "{error}");
+        redirect.assert();
+        forbidden.assert();
+    }
 
     /// Create a local test repo with a commit, useful for testing checkout_ref
     /// without network access.

@@ -18,6 +18,8 @@ use crate::providers::{
 };
 use crate::services::ProviderService;
 
+mod project_scoped;
+
 /// Trigger the provider's own check, then read back per-record verification
 /// details. A free function taking `&dyn EmailProvider` (rather than a
 /// `DomainService` method) so it can be unit-tested against
@@ -142,11 +144,23 @@ impl DomainService {
                 .mx_record
                 .as_ref()
                 .and_then(|r| r.priority.map(|p| p as i16))),
-            provider_identity_id: Set(Some(identity.provider_identity_id)),
+            provider_identity_id: Set(Some(identity.provider_identity_id.clone())),
             ..Default::default()
         };
 
-        let result = domain.insert(self.db.as_ref()).await?;
+        let result = match domain.insert(self.db.as_ref()).await {
+            Ok(result) => result,
+            Err(e) => {
+                return Err(release_unstored_identity(
+                    self.db.as_ref(),
+                    provider_instance.as_ref(),
+                    &request,
+                    &identity.provider_identity_id,
+                    e,
+                )
+                .await)
+            }
+        };
 
         info!(
             "Created email domain {} with id: {}",
@@ -938,6 +952,76 @@ impl DomainService {
     }
 }
 
+/// The error for a sender domain whose identity `provider` created but whose
+/// row could not be stored, after releasing what nothing in Temps refers to.
+///
+/// When another row holds the domain the identity may be that row's (a
+/// provider keys identities by domain), so it is left alone and the domain is
+/// reported as taken. Any other insert error can be ambiguous: the row may
+/// have committed before the connection failed. So the domain is read back,
+/// and the identity this registration created is removed only when no row
+/// holds the domain; a row, or a read that fails too, keeps it. Removing it
+/// means registering the domain again does not meet an identity the provider
+/// says already exists and nothing here owns.
+async fn release_unstored_identity(
+    db: &impl sea_orm::ConnectionTrait,
+    provider: &dyn crate::providers::EmailProvider,
+    request: &CreateDomainRequest,
+    provider_identity_id: &str,
+    insert_error: sea_orm::DbErr,
+) -> EmailError {
+    if is_unique_violation(&insert_error) {
+        return EmailError::DomainAlreadyExists {
+            domain: request.domain.clone(),
+            provider_id: request.provider_id,
+        };
+    }
+    let stored = email_domains::Entity::find()
+        .filter(sea_orm::sea_query::Expr::cust_with_values(
+            "lower(rtrim(btrim(\"email_domains\".\"domain\"), '.')) = $1",
+            [request
+                .domain
+                .trim()
+                .trim_end_matches('.')
+                .to_ascii_lowercase()],
+        ))
+        .one(db)
+        .await;
+    match stored {
+        Ok(None) => {}
+        Ok(Some(row)) => {
+            warn!(
+                domain = %request.domain,
+                provider_id = request.provider_id,
+                domain_id = row.id,
+                "Keeping the provider identity of a sender domain: its insert reported an error, but a row holds the domain"
+            );
+            return EmailError::from(insert_error);
+        }
+        Err(read_error) => {
+            error!(
+                domain = %request.domain,
+                provider_id = request.provider_id,
+                error = %read_error,
+                "Keeping the provider identity of a sender domain: its insert failed and whether it was stored cannot be read"
+            );
+            return EmailError::from(insert_error);
+        }
+    }
+    if let Err(cleanup_error) = provider
+        .delete_identity(&request.domain, Some(provider_identity_id))
+        .await
+    {
+        error!(
+            domain = %request.domain,
+            provider_id = request.provider_id,
+            error = %cleanup_error,
+            "Removing the provider identity of a sender domain that could not be stored failed"
+        );
+    }
+    EmailError::from(insert_error)
+}
+
 /// True only for a genuine Postgres unique-constraint violation (SQLSTATE 23505).
 ///
 /// Does NOT match bare `DbErr::RecordNotInserted`: this insert never uses
@@ -962,6 +1046,107 @@ mod tests {
     use temps_core::EncryptionService;
     use temps_entities::email_providers;
     use temps_test_utils::TestDatabase;
+
+    fn unstored_request() -> CreateDomainRequest {
+        CreateDomainRequest {
+            provider_id: 3,
+            domain: "mail.example.test".to_string(),
+        }
+    }
+
+    fn stored_domain_row() -> email_domains::Model {
+        let now = chrono::Utc::now();
+        email_domains::Model {
+            id: 41,
+            provider_id: 3,
+            domain: "mail.example.test".to_string(),
+            status: "pending".to_string(),
+            spf_record_name: None,
+            spf_record_value: None,
+            dkim_selector: None,
+            dkim_record_name: None,
+            dkim_record_value: None,
+            mx_record_name: None,
+            mx_record_value: None,
+            mx_record_priority: None,
+            provider_identity_id: Some("identity-1".to_string()),
+            last_verified_at: None,
+            verification_error: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn deleted_identities(provider: &MockEmailProvider) -> usize {
+        provider
+            .delete_identity_count
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// A domain whose row is confirmed absent after its insert failed leaves
+    /// no identity behind, so it can be registered again.
+    #[tokio::test]
+    async fn an_identity_whose_domain_cannot_be_stored_is_removed_from_the_provider() {
+        let provider = MockEmailProvider::new();
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([Vec::<email_domains::Model>::new()])
+            .into_connection();
+
+        let error = release_unstored_identity(
+            &db,
+            &provider,
+            &unstored_request(),
+            "identity-1",
+            sea_orm::DbErr::Custom("connection reset while inserting".to_string()),
+        )
+        .await;
+
+        assert_eq!(deleted_identities(&provider), 1);
+        assert!(
+            error
+                .to_string()
+                .contains("connection reset while inserting"),
+            "{error}"
+        );
+    }
+
+    /// An insert can commit and still report an error (the connection drops
+    /// before the answer). The identity is kept when the domain is found
+    /// stored, and when whether it was stored cannot be read either.
+    #[tokio::test]
+    async fn an_identity_is_kept_when_its_domain_may_have_been_stored() {
+        let found = MockEmailProvider::new();
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([vec![stored_domain_row()]])
+            .into_connection();
+        let error = release_unstored_identity(
+            &db,
+            &found,
+            &unstored_request(),
+            "identity-1",
+            sea_orm::DbErr::Custom("connection reset after commit".to_string()),
+        )
+        .await;
+        assert_eq!(deleted_identities(&found), 0);
+        assert!(
+            error.to_string().contains("connection reset after commit"),
+            "{error}"
+        );
+
+        let unreadable = MockEmailProvider::new();
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_errors([sea_orm::DbErr::Custom("connection refused".to_string())])
+            .into_connection();
+        release_unstored_identity(
+            &db,
+            &unreadable,
+            &unstored_request(),
+            "identity-1",
+            sea_orm::DbErr::Custom("connection reset after commit".to_string()),
+        )
+        .await;
+        assert_eq!(deleted_identities(&unreadable), 0);
+    }
 
     // Helper to create a test encryption service
     fn create_test_encryption_service() -> Arc<EncryptionService> {

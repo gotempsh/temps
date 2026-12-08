@@ -46,7 +46,7 @@ use super::mariadb::{
 use super::postgres_walg_backup::{
     refuse_overlapping_backup_push, run_walg_exec, walg_identity_env, WalgBaseBackupError,
 };
-use super::worker_data::MultipartUpload;
+use super::s3_multipart::MultipartUpload;
 use super::{EngineError, S3Credentials, ServiceConfig, ServiceType};
 
 /// What WAL-G streams for a MariaDB base: `mariadb-backup --stream=mbstream`
@@ -64,12 +64,25 @@ const WALG_PREPARE_COMMAND: &str = "mariadb-backup --prepare --target-dir=/data"
 /// (split on newlines only, never globbed) after `--`, so a schema named
 /// like an option (`--host=...`) cannot redirect the dump, and the root
 /// password with it.
+///
+/// POSIX `sh` has no `pipefail`, and the pipeline's status is gzip's. So the
+/// dump's status leaves the pipeline on descriptor 3 (a file could be shared
+/// by two dumps of the same container) and either stage fails the script; a
+/// dump killed before it wrote a status reads as a failure.
 pub const DUMP_SHELL: &str = "if command -v mariadb-dump >/dev/null 2>&1; then dump=mariadb-dump; else dump=mysqldump; fi; \
      if command -v mariadb >/dev/null 2>&1; then client=mariadb; else client=mysql; fi; \
-     dbs=$($client -N -B -uroot -e \"SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN ('information_schema','mysql','performance_schema','sys') ORDER BY SCHEMA_NAME\"); \
-     if [ -z \"$dbs\" ]; then echo '-- No user databases to dump'; exit 0; fi; \
+     dbs=$($client -N -B -uroot -e \"SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN ('information_schema','mysql','performance_schema','sys') ORDER BY SCHEMA_NAME\") \
+     || { status=$?; echo \"temps: listing the databases failed with status $status\" >&2; exit \"$status\"; }; \
+     if [ -z \"$dbs\" ]; then echo '-- No user databases to dump' | gzip; exit $?; fi; \
      set -f; IFS='\n'; set -- $dbs; unset IFS; \
-     $dump --single-transaction --quick -uroot --databases -- \"$@\" | gzip";
+     exec 4>&1; \
+     status=$({ { $dump --single-transaction --quick -uroot --databases -- \"$@\" 3>&- 4>&-; echo $? >&3; } \
+     | gzip >&4 3>&- 4>&-; } 3>&1); \
+     gzip_status=$?; \
+     [ \"$status\" = 0 ] && status=$gzip_status; \
+     [ \"$status\" = 0 ] && exit 0; \
+     echo \"temps: the dump failed with status ${status:-unknown}, gzip with status $gzip_status\" >&2; \
+     exit \"${status:-1}\"";
 
 /// The file name every MariaDB dump key ends with.
 pub const DUMP_FILE_SUFFIX: &str = "dump.sql.gz";
@@ -421,7 +434,7 @@ pub async fn dump_backup(
     .await
     .map_err(|source| MariadbNodeError::Upload {
         service_id: dump.service_id,
-        source: Box::new(source),
+        source: Box::new(source.into()),
     })?;
     let mut stderr = String::new();
     loop {
@@ -442,7 +455,7 @@ pub async fn dump_backup(
                     upload.abort().await;
                     return Err(MariadbNodeError::Upload {
                         service_id: dump.service_id,
-                        source: Box::new(source),
+                        source: Box::new(source.into()),
                     });
                 }
             }
@@ -490,7 +503,7 @@ pub async fn dump_backup(
         .await
         .map_err(|source| MariadbNodeError::Upload {
             service_id: dump.service_id,
-            source: Box::new(source),
+            source: Box::new(source.into()),
         })
 }
 
@@ -950,6 +963,79 @@ mod tests {
             binlog_read_prefix(&walg_prefix("b", "fleet", "shop"), "b", "fleet", "shop"),
             binlog_key_prefix("fleet", "shop")
         );
+    }
+
+    /// Run [`DUMP_SHELL`] with the real `sh` against a stand-in client and
+    /// dump command.
+    fn run_dump_shell(client: &str, dump: &str) -> std::process::Output {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("dir");
+        for (name, body) in [("mariadb", client), ("mariadb-dump", dump)] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("executable");
+        }
+        std::process::Command::new("sh")
+            .args(["-c", DUMP_SHELL])
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin:/usr/local/bin", dir.path().display()),
+            )
+            .output()
+            .expect("run sh")
+    }
+
+    fn gunzip(compressed: &[u8]) -> String {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(compressed), &mut text)
+            .expect("valid gzip");
+        text
+    }
+
+    #[test]
+    fn a_complete_dump_names_every_database_and_succeeds() {
+        let output = run_dump_shell(
+            "printf 'shop\\n--host=evil\\n'",
+            "for a in \"$@\"; do echo \"[$a]\"; done",
+        );
+
+        assert!(output.status.success(), "{output:?}");
+        let dumped = gunzip(&output.stdout);
+        assert!(
+            dumped.ends_with("[--databases]\n[--]\n[shop]\n[--host=evil]\n"),
+            "{dumped}"
+        );
+    }
+
+    #[test]
+    fn a_failed_or_killed_dump_fails_although_gzip_succeeds() {
+        let client = "echo shop";
+        let failed = run_dump_shell(client, "echo partial; exit 3");
+        assert_eq!(failed.status.code(), Some(3), "{failed:?}");
+        let stderr = String::from_utf8_lossy(&failed.stderr);
+        assert!(stderr.contains("status 3, gzip with status 0"), "{stderr}");
+
+        let killed = run_dump_shell(client, "echo partial; kill -9 $$");
+        assert_eq!(killed.status.code(), Some(137), "{killed:?}");
+    }
+
+    /// A refused listing is not a server without databases.
+    #[test]
+    fn a_failed_listing_fails_the_dump() {
+        let output = run_dump_shell("echo denied >&2; exit 1", "echo unreachable");
+
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+    }
+
+    /// A restore gunzips whatever the dump is.
+    #[test]
+    fn a_server_without_databases_is_an_empty_gzipped_dump() {
+        let output = run_dump_shell("true", "echo unreachable");
+
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(gunzip(&output.stdout), "-- No user databases to dump\n");
     }
 
     /// PR #149 invariant: no credential in a command the node runs.

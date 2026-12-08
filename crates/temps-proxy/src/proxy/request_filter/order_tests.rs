@@ -17,6 +17,7 @@ use pingora_proxy::{ProxyHttp, Session};
 use sea_orm::{DatabaseBackend, DatabaseConnection, MockDatabase};
 use temps_core::admin_gate::{AdminGateConfig, AdminGateHandle, AdminGateSource};
 use temps_core::gate::{GateKind, GatePolicy, TempsGate};
+use temps_core::probe_auth::ResponseSource;
 use temps_core::{ProjectIpGate, RequestPolicyContext, RequestPolicyDecision, RequestPolicyGate};
 use temps_entities::deployment_config::{
     DeploymentConfig, PasswordProtectionConfig, RateLimitConfig, SecurityConfig,
@@ -55,12 +56,11 @@ struct Fixture {
     routes: Arc<CachedPeerTable>,
 }
 
-fn mock_db() -> Arc<DatabaseConnection> {
+fn mock_db(app_settings: temps_config::AppSettings) -> Arc<DatabaseConnection> {
     let now = chrono::Utc::now();
     let row = settings::Model {
         id: 1,
-        data: serde_json::to_value(temps_config::AppSettings::default())
-            .expect("settings serialize"),
+        data: serde_json::to_value(app_settings).expect("settings serialize"),
         created_at: now,
         updated_at: now,
     };
@@ -72,7 +72,11 @@ fn mock_db() -> Arc<DatabaseConnection> {
 }
 
 fn fixture_with(config: ProxyConfig) -> Fixture {
-    let db = mock_db();
+    fixture_with_settings(config, temps_config::AppSettings::default())
+}
+
+fn fixture_with_settings(config: ProxyConfig, app_settings: temps_config::AppSettings) -> Fixture {
+    let db = mock_db(app_settings);
     let server_config = temps_config::ServerConfig::new(
         "127.0.0.1:3000".to_string(),
         "postgresql://test@localhost/test".to_string(),
@@ -297,6 +301,7 @@ fn upstream() -> BackendType {
             tier: 0,
             capacity: None,
             check_health: false,
+            direct: None,
             pinned: None,
             address: "127.0.0.1:9".to_string(),
             container_id: None,
@@ -342,7 +347,7 @@ impl Fixture {
         self.lb.gate = Some(Arc::new(crate::handler::gate::ProxyGate::new(
             self.routes.clone(),
             Arc::new(temps_routes::gate::GateService::new(
-                mock_db(),
+                mock_db(temps_config::AppSettings::default()),
                 Arc::new(temps_core::EncryptionService::new_from_password(
                     "gate-test",
                 )),
@@ -587,7 +592,7 @@ async fn send(lb: &LoadBalancer, raw_request: &str, ip: &str) -> Reply {
         answered,
         head,
         body,
-        ctx,
+        ctx: *ctx,
         request,
     }
 }
@@ -666,6 +671,55 @@ async fn client_supplied_trust_headers_never_reach_the_app_or_the_log() {
     ] {
         assert!(!logged.contains_key(name), "{name} reached the request log");
     }
+}
+
+/// The uptime monitor asks whether the app answers, so the HTTPS redirect a
+/// visitor gets must not stand between its signed probe and the app: with no
+/// certificate for the host, the redirect leads nowhere and a running app
+/// would be recorded as down.
+#[tokio::test]
+async fn a_signed_probe_reaches_the_app_where_a_visitor_is_redirected_to_https() {
+    // The install is served over HTTPS, so plain HTTP for a project host is
+    // redirected, whether or not the host has a certificate.
+    let f = fixture_with_settings(
+        ProxyConfig::default(),
+        temps_config::AppSettings {
+            external_url: Some("https://console.example.com:8443".to_string()),
+            ..Default::default()
+        },
+    );
+    // The environment has no override of its own: it inherits the install's.
+    f.route_host(|_, env| env.force_https = None);
+
+    let visitor = send(&f.lb, &get("/health"), CLEAN_IP).await;
+    visitor.assert_answered("http_to_https_redirect", "301");
+
+    let key =
+        f.lb.config_service
+            .get_server_config()
+            .encryption_key
+            .clone();
+    let signed = |host: &str| {
+        format!(
+            "GET /health HTTP/1.1\r\nHost: {HOST}\r\n{}: {}\r\n\r\n",
+            temps_core::probe_auth::HEADER,
+            temps_core::probe_auth::sign(&key, host, temps_core::probe_auth::now()),
+        )
+    };
+    let probe = send(&f.lb, &signed(HOST), CLEAN_IP).await;
+    probe.assert_forwarded("routed");
+    // Letting it through keeps the credential out of the request log, as
+    // for any probe; `upstream_request_filter` drops it before the app.
+    let logged = probe
+        .ctx
+        .request_headers
+        .as_ref()
+        .expect("headers captured");
+    assert!(!logged.contains_key(temps_core::probe_auth::HEADER));
+
+    // A signature for another host is no probe of this one.
+    let forged = send(&f.lb, &signed("other.example.test"), CLEAN_IP).await;
+    forged.assert_answered("http_to_https_redirect", "301");
 }
 
 /// The header the status-host branch tags a request with cannot be supplied
@@ -783,6 +837,71 @@ async fn local_preview_follows_the_saved_gateway_port() {
         );
         f.lb.upstream_peer(&mut session, &mut ctx).await.unwrap();
         assert_eq!(ctx.upstream_host, Some(format!("127.0.0.1:{port}")));
+    }
+}
+
+/// A preview this host serves is answered, not forwarded, while the gateway is
+/// turned off: a complete 503 naming the setting (no body on `HEAD`), and the
+/// generic page when platform identity is hidden.
+#[tokio::test]
+async fn local_preview_with_the_gateway_turned_off_is_answered_with_its_page() {
+    let f = fixture();
+    let preview = "ws-7702c56bfb804b49-3000.localho.st";
+    let mut settings = temps_config::AppSettings::default();
+    settings.preview_gateway.enabled = false;
+    let host = crate::preview_auth::parse_preview_host(preview, "localho.st").unwrap();
+    f.lb.sandbox_lookup_cache.seed_public_local(&host.hex).await;
+    for (method, identity) in [("GET", true), ("HEAD", true), ("GET", false)] {
+        f.lb.expose_platform_identity
+            .store(identity, Ordering::Relaxed);
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        client
+            .write_all(format!("{method} / HTTP/1.1\r\nHost: {preview}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut session = Session::new_h1(Box::new(server) as pingora_core::protocols::Stream);
+        assert!(session.read_request().await.unwrap());
+        let mut ctx = f.lb.new_ctx();
+        ctx.method = method.to_string();
+        assert!(
+            f.lb.handle_preview_request(&mut session, &mut ctx, host.clone(), &settings)
+                .await
+                .unwrap(),
+            "must be answered, not forwarded"
+        );
+        drop(session);
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).await.unwrap();
+        let response = String::from_utf8(raw).unwrap();
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        let header = |name: &str| {
+            head.lines().find_map(|line| {
+                let (key, value) = line.split_once(": ")?;
+                key.eq_ignore_ascii_case(name).then(|| value.to_string())
+            })
+        };
+
+        let page = crate::proxy::preview_disabled_page(identity);
+        assert!(head.starts_with("HTTP/1.1 503 "), "{head}");
+        assert_eq!(ctx.routing_status, "preview_disabled");
+        assert_eq!(
+            header("content-type").as_deref(),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(
+            header("cache-control").as_deref(),
+            Some("private, no-store")
+        );
+        assert_eq!(
+            header("content-length"),
+            Some(page.len().to_string()),
+            "{method}"
+        );
+        assert_eq!(body, if method == "HEAD" { "" } else { page }, "{method}");
+        assert_eq!(
+            body.contains("Previews Turned Off"),
+            method == "GET" && identity
+        );
     }
 }
 
@@ -1400,6 +1519,50 @@ async fn on_demand_tls_answers_after_the_challenge_and_before_the_https_redirect
         .assert_answered("acme_challenge", "200");
 }
 
+/// The uptime probe asks whether the app answers. A certificate that is
+/// still being issued (or failed) is the visitor's answer, not the app's: a
+/// signed probe goes past it, a visitor and a forged probe do not.
+#[tokio::test]
+async fn a_signed_probe_reaches_the_app_while_its_certificate_is_being_issued() {
+    let f = fixture();
+    f.route_host(|_, env| env.force_https = Some(true));
+    let manager = OnDemandCertManager::new(
+        OnDemandCertConfig {
+            zone: "example.test".to_string(),
+            email: "ops@example.test".to_string(),
+            max_concurrent: 1,
+            hourly_cap: 1,
+            console_host: None,
+        },
+        f.routes.clone(),
+        Arc::new(NeverIssues),
+    );
+    manager.seed_state(vec![(HOST.to_string(), OnDemandCertState::Pending)]);
+    let key =
+        f.lb.config_service
+            .get_server_config()
+            .encryption_key
+            .clone();
+    let lb = f.lb.with_on_demand_cert_manager(manager, f.routes.clone());
+    let signed = |host: &str| {
+        format!(
+            "GET /health HTTP/1.1\r\nHost: {HOST}\r\n{}: {}\r\n\r\n",
+            temps_core::probe_auth::HEADER,
+            temps_core::probe_auth::sign(&key, host, temps_core::probe_auth::now()),
+        )
+    };
+
+    send(&lb, &get("/health"), CLEAN_IP)
+        .await
+        .assert_answered("on_demand_cert_provisioning", "503");
+    send(&lb, &signed(HOST), CLEAN_IP)
+        .await
+        .assert_forwarded("routed");
+    send(&lb, &signed("other.example.test"), CLEAN_IP)
+        .await
+        .assert_answered("on_demand_cert_provisioning", "503");
+}
+
 #[tokio::test]
 async fn the_https_redirect_answers_before_the_domain_redirect() {
     let f = fixture();
@@ -1461,7 +1624,7 @@ async fn send_on_socket(
         answered,
         head,
         body,
-        ctx,
+        ctx: *ctx,
         request,
     }
 }
@@ -1666,6 +1829,258 @@ async fn the_admin_gate_hands_a_denied_client_to_the_public_only_listener() {
     let reply = send(&lb, &get("/"), CLEAN_IP).await;
     reply.assert_forwarded("no_project");
     assert!(reply.ctx.public_surface_only);
+}
+
+// ── Unrouted application hosts ──────────────────────────────────────────────
+
+const APP_DOMAIN: &str = "apps.example.test";
+const CONSOLE_HOST: &str = "temps.apps.example.test";
+
+fn app_domain_fixture() -> Fixture {
+    fixture_with_settings(
+        ProxyConfig::default(),
+        temps_config::AppSettings {
+            external_url: Some(format!("https://{CONSOLE_HOST}")),
+            preview_domain: format!("*.{APP_DOMAIN}"),
+            ..temps_config::AppSettings::default()
+        },
+    )
+}
+
+/// A name under the application domain that routes to nothing is a 404, not
+/// the console, and without any admin gate configured.
+#[tokio::test]
+async fn an_unrouted_host_under_the_application_domain_is_a_404() {
+    let f = app_domain_fixture();
+    for host in ["gone.apps.example.test", "a.b.apps.example.test"] {
+        let reply = send(&f.lb, &get_on(host, "/"), CLEAN_IP).await;
+        reply.assert_answered("unrouted_application_host", "404");
+        assert!(
+            reply.head.contains("Cache-Control: no-store"),
+            "{}",
+            reply.head
+        );
+        assert!(!reply.ctx.public_surface_only);
+    }
+}
+
+/// The unrouted-application-host stage answers before the admin gate: with
+/// a gate that would hand this client to the public-only listener, an
+/// unrouted host under the application domain is still a 404, and a host
+/// outside it still meets the gate.
+#[tokio::test]
+async fn an_unrouted_application_host_is_refused_before_the_admin_gate() {
+    let f = fixture_with_settings(
+        ProxyConfig {
+            console_ingress_address: Some("127.0.0.1:1".to_string()),
+            ..ProxyConfig::default()
+        },
+        temps_config::AppSettings {
+            external_url: Some(format!("https://{CONSOLE_HOST}")),
+            preview_domain: format!("*.{APP_DOMAIN}"),
+            ..temps_config::AppSettings::default()
+        },
+    );
+    let lb = admin_gated(f.lb);
+
+    let refused = send(&lb, &get_on("gone.apps.example.test", "/"), CLEAN_IP).await;
+    refused.assert_answered("unrouted_application_host", "404");
+    assert!(!refused.ctx.public_surface_only);
+
+    let gated = send(&lb, &get_on("other.example.test", "/"), CLEAN_IP).await;
+    gated.assert_forwarded("no_project");
+    assert!(
+        gated.ctx.public_surface_only,
+        "a host outside the application domain still meets the admin gate"
+    );
+}
+
+/// First access by IP, the console's own host (even under the application
+/// domain), the domain's apex, the host containers use to reach Temps and
+/// any host outside the domain keep reaching the console.
+#[tokio::test]
+async fn hosts_that_are_not_application_hosts_still_reach_the_console() {
+    let f = app_domain_fixture();
+    for host in [
+        "203.0.113.10",
+        CONSOLE_HOST,
+        APP_DOMAIN,
+        "host.docker.internal",
+        "other.example.test",
+    ] {
+        send(&f.lb, &get_on(host, "/"), CLEAN_IP)
+            .await
+            .assert_forwarded("no_project");
+    }
+}
+
+/// The internal URL's host and the hosts the operator allows reach the
+/// console under the application domain; an unlisted name does not.
+#[tokio::test]
+async fn the_internal_host_and_allowed_hosts_reach_the_console() {
+    let f = fixture_with_settings(
+        ProxyConfig::default(),
+        temps_config::AppSettings {
+            external_url: Some(format!("https://{CONSOLE_HOST}")),
+            internal_url: Some(format!("https://temps-internal.{APP_DOMAIN}")),
+            preview_domain: format!("*.{APP_DOMAIN}"),
+            unrouted_hosts: temps_config::UnroutedHostSettings {
+                block: true,
+                allowed_hosts: vec![format!("workers.{APP_DOMAIN}")],
+            },
+            ..temps_config::AppSettings::default()
+        },
+    );
+    for host in [
+        "temps-internal.apps.example.test",
+        "workers.apps.example.test",
+    ] {
+        send(
+            &f.lb,
+            &get_on(host, "/api/internal/nodes/1/heartbeat"),
+            CLEAN_IP,
+        )
+        .await
+        .assert_forwarded("no_project");
+    }
+    send(&f.lb, &get_on("gone.apps.example.test", "/"), CLEAN_IP)
+        .await
+        .assert_answered("unrouted_application_host", "404");
+}
+
+/// With the block turned off every unrouted name reaches the console.
+#[tokio::test]
+async fn a_disabled_block_lets_unrouted_hosts_reach_the_console() {
+    let f = fixture_with_settings(
+        ProxyConfig::default(),
+        temps_config::AppSettings {
+            external_url: Some(format!("https://{CONSOLE_HOST}")),
+            preview_domain: format!("*.{APP_DOMAIN}"),
+            unrouted_hosts: temps_config::UnroutedHostSettings {
+                block: false,
+                allowed_hosts: Vec::new(),
+            },
+            ..temps_config::AppSettings::default()
+        },
+    );
+    send(&f.lb, &get_on("gone.apps.example.test", "/"), CLEAN_IP)
+        .await
+        .assert_forwarded("no_project");
+}
+
+/// A fresh install without an external URL answers its console on whatever
+/// name under the application domain the operator opens it with.
+#[tokio::test]
+async fn unrouted_hosts_reach_the_console_until_the_external_url_is_set() {
+    let f = fixture_with_settings(
+        ProxyConfig::default(),
+        temps_config::AppSettings {
+            preview_domain: format!("*.{APP_DOMAIN}"),
+            ..temps_config::AppSettings::default()
+        },
+    );
+    send(&f.lb, &get_on(CONSOLE_HOST, "/"), CLEAN_IP)
+        .await
+        .assert_forwarded("no_project");
+}
+
+/// A host the admin gate lists is not an application's, even under the
+/// application domain; the gate still applies to it.
+#[tokio::test]
+async fn a_host_the_admin_gate_lists_reaches_the_console() {
+    let f = app_domain_fixture();
+    let admin_host = format!("admin.{APP_DOMAIN}");
+    let gate = |networks: &[String]| {
+        AdminGateHandle::new(
+            AdminGateConfig::from_parts(
+                networks,
+                std::slice::from_ref(&admin_host),
+                false,
+                AdminGateSource::Db,
+            )
+            .expect("admin gate config"),
+        )
+    };
+    let lb = f.lb.with_admin_gate(gate(&[]));
+    send(&lb, &get_on(&admin_host, "/"), CLEAN_IP)
+        .await
+        .assert_forwarded("no_project");
+    send(&lb, &get_on("gone.apps.example.test", "/"), CLEAN_IP)
+        .await
+        .assert_answered("unrouted_application_host", "404");
+
+    let lb = lb.with_admin_gate(gate(&["192.0.2.99/32".to_string()]));
+    send(&lb, &get_on(&admin_host, "/"), CLEAN_IP)
+        .await
+        .assert_answered("admin_gate_denied", "404");
+}
+
+/// Public ingest under `/api/_temps` works from any host, as it does through
+/// the admin gate.
+#[tokio::test]
+async fn public_ingest_paths_are_not_refused_on_an_unrouted_application_host() {
+    let f = app_domain_fixture();
+    send(
+        &f.lb,
+        &get_on("gone.apps.example.test", "/api/_temps/event"),
+        CLEAN_IP,
+    )
+    .await
+    .assert_forwarded("no_project");
+}
+
+/// A worker keeps the address it joined with, so its calls reach the control
+/// plane on an unrouted application host. The console does not.
+#[tokio::test]
+async fn worker_calls_are_not_refused_on_an_unrouted_application_host() {
+    let f = app_domain_fixture();
+    let host = "gone.apps.example.test";
+    for path in [
+        "/api/internal/nodes/register",
+        "/api/internal/nodes/7/heartbeat",
+        "/api/internal/nodes/7/dns/changes?since=2",
+    ] {
+        send(&f.lb, &get_on(host, path), CLEAN_IP)
+            .await
+            .assert_forwarded("no_project");
+    }
+    for path in [
+        "/api/internal/nodes",
+        "/api/internal/nodes/7",
+        "/api/internal/nodes/7/drain",
+        "/api/internal/nodes/7/heartbeat/..%2f..%2f..%2fusers",
+        "/api/users",
+    ] {
+        send(&f.lb, &get_on(host, path), CLEAN_IP)
+            .await
+            .assert_answered("unrouted_application_host", "404");
+    }
+}
+
+/// Skipping the unrouted-host check skips nothing else: the admin gate still
+/// decides who may reach a worker's route.
+#[tokio::test]
+async fn worker_calls_on_an_unrouted_application_host_meet_the_admin_gate() {
+    let lb = admin_gated(app_domain_fixture().lb);
+    send(
+        &lb,
+        &get_on("gone.apps.example.test", "/api/internal/nodes/7/heartbeat"),
+        CLEAN_IP,
+    )
+    .await
+    .assert_answered("admin_gate_denied", "404");
+}
+
+/// A routed application host is forwarded to its application.
+#[tokio::test]
+async fn a_routed_host_under_the_application_domain_is_forwarded() {
+    let f = app_domain_fixture();
+    let host = "shop-production.apps.example.test";
+    f.routes
+        .insert_route_for_test(host, route_for(ENVIRONMENT, |_, _| {}));
+    send(&f.lb, &get_on(host, "/"), CLEAN_IP)
+        .await
+        .assert_forwarded("routed");
 }
 
 #[tokio::test]
@@ -2434,4 +2849,638 @@ async fn the_proxy_proves_who_it_is_only_to_a_signed_identity_probe() {
             reply.head
         );
     }
+}
+
+// ── Who answered a monitor's probe ──────────────────────────────────────────
+
+/// `raw` as a monitor of this installation sends it: signed for its host.
+fn signed(f: &Fixture, host: &str, raw: &str) -> String {
+    let token = temps_core::probe_auth::sign(
+        &f.lb.config_service.get_server_config().encryption_key,
+        host,
+        temps_core::probe_auth::now(),
+    );
+    raw.replacen(
+        "\r\n\r\n",
+        &format!("\r\n{}: {token}\r\n\r\n", temps_core::probe_auth::HEADER),
+        1,
+    )
+}
+
+fn source_in(head: &str) -> Option<ResponseSource> {
+    head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case(temps_core::probe_auth::RESPONSE_SOURCE_HEADER)
+            .then(|| ResponseSource::parse(value.trim()))?
+    })
+}
+
+/// Sends `raw` signed and unsigned: the same answer both times, named only
+/// to the signed one.
+async fn assert_answered_by(
+    f: &Fixture,
+    host: &str,
+    path: &str,
+    ip: &str,
+    routing_status: &str,
+    status_line: &str,
+    source: ResponseSource,
+) {
+    let raw = get_on(host, path);
+    let probe = send(&f.lb, &signed(f, host, &raw), ip).await;
+    probe.assert_answered(routing_status, status_line);
+    assert_eq!(source_in(&probe.head), Some(source), "{}", probe.head);
+    let visitor = send(&f.lb, &raw, ip).await;
+    visitor.assert_answered(routing_status, status_line);
+    assert!(
+        !visitor
+            .head
+            .to_ascii_lowercase()
+            .contains(temps_core::probe_auth::RESPONSE_SOURCE_HEADER),
+        "{}",
+        visitor.head
+    );
+}
+
+/// Every refusal the proxy answers itself is named as its own, whatever its
+/// status, so a monitor never takes one for the application's.
+#[tokio::test]
+async fn a_signed_probe_is_told_which_answers_are_not_the_applications() {
+    let mut f = fixture();
+    f.deny_all_ips();
+    f.route_host(|_, _| {});
+    assert_answered_by(
+        &f,
+        HOST,
+        "/api/health",
+        CLEAN_IP,
+        "project_ip_restricted",
+        "403",
+        ResponseSource::AccessRules,
+    )
+    .await;
+
+    let mut f = fixture();
+    f.fix_request_policy(POLICY_DENY);
+    f.route_host(|_, _| {});
+    assert_answered_by(
+        &f,
+        HOST,
+        "/",
+        CLEAN_IP,
+        "request_policy_denied",
+        "403",
+        ResponseSource::AccessRules,
+    )
+    .await;
+
+    let f = fixture().with_edge_rules(block_rule());
+    f.route_host(|_, _| {});
+    assert_answered_by(
+        &f,
+        HOST,
+        "/",
+        CLEAN_IP,
+        "edge_rule_blocked",
+        "403",
+        ResponseSource::EdgeRule,
+    )
+    .await;
+
+    let mut f = fixture();
+    enforcing_login_route(&mut f);
+    assert_answered_by(
+        &f,
+        HOST,
+        "/",
+        CLEAN_IP,
+        "ingress_login_required",
+        "403",
+        ResponseSource::SignIn,
+    )
+    .await;
+
+    let f = fixture();
+    f.route_host(|project, env| {
+        project.shield_mode = "selective".to_string();
+        password_walled(env);
+    });
+    assert_answered_by(
+        &f,
+        HOST,
+        "/",
+        SHIELD_BLOCKED_IP,
+        "shield_block",
+        "403",
+        ResponseSource::Shield,
+    )
+    .await;
+    assert_answered_by(
+        &f,
+        HOST,
+        "/",
+        CLEAN_IP,
+        "password_wall",
+        "200",
+        ResponseSource::Password,
+    )
+    .await;
+
+    let f = fixture();
+    f.route_host(|_, env| rate_limited(env));
+    send(&f.lb, &get("/"), CLEAN_IP).await;
+    assert_answered_by(
+        &f,
+        HOST,
+        "/",
+        CLEAN_IP,
+        "rate_limited",
+        "429",
+        ResponseSource::RateLimit,
+    )
+    .await;
+
+    let f = app_domain_fixture();
+    let gone = "gone.apps.example.test";
+    assert_answered_by(
+        &f,
+        gone,
+        "/",
+        CLEAN_IP,
+        "unrouted_application_host",
+        "404",
+        ResponseSource::NoRoute,
+    )
+    .await;
+}
+
+/// A sign-in or password page answers the same in front of a dead
+/// application, so a signed probe is told that nothing runs behind it. The
+/// visitor meets the same page either way.
+#[tokio::test]
+async fn a_signed_probe_is_told_when_nothing_runs_behind_the_gate() {
+    let unavailable = |configure: fn(&mut environments::Model)| {
+        let mut env = environment(ENVIRONMENT, PROJECT);
+        configure(&mut env);
+        temps_routes::UnavailableRoute {
+            project: Arc::new(project(PROJECT)),
+            environment: Arc::new(env),
+            deployment: Arc::new(deployment(1, PROJECT, ENVIRONMENT)),
+            reason: temps_routes::UnavailableReason::NoLiveBackend,
+        }
+    };
+
+    let f = fixture();
+    f.routes
+        .insert_unavailable_route_for_test(HOST, unavailable(password_walled));
+    assert_answered_by(
+        &f,
+        HOST,
+        "/",
+        CLEAN_IP,
+        "password_wall",
+        "200",
+        ResponseSource::NoBackend,
+    )
+    .await;
+
+    let mut f = fixture();
+    let mut env = environment(ENVIRONMENT, PROJECT);
+    env.ingress_mode = IngressMode::Enforce;
+    enforce_endpoint(&mut f, &env, vec![temps_login()]);
+    f.routes.insert_unavailable_route_for_test(
+        HOST,
+        unavailable(|env| env.ingress_mode = IngressMode::Enforce),
+    );
+    assert_answered_by(
+        &f,
+        HOST,
+        "/",
+        CLEAN_IP,
+        "ingress_login_required",
+        "403",
+        ResponseSource::NoBackend,
+    )
+    .await;
+
+    // A signed-in address decides before any route is looked up.
+    for (live, expected) in [(false, Some(ResponseSource::NoBackend)), (true, None)] {
+        let mut f = fixture();
+        f.sign_in_gate(HOST);
+        f.lb.route_table = Some(f.routes.clone());
+        f.routes
+            .insert_unavailable_route_for_test(HOST, unavailable(|_| {}));
+        if live {
+            f.route_host(|_, _| {});
+        }
+        let raw = get_on(HOST, "/");
+        let probe = send(&f.lb, &signed(&f, HOST, &raw), CLEAN_IP).await;
+        assert_eq!(source_in(&probe.head), expected, "{}", probe.head);
+        assert!(
+            probe
+                .head
+                .to_ascii_lowercase()
+                .contains(temps_core::gate::GATE_HEADER),
+            "{}",
+            probe.head
+        );
+        let visitor = send(&f.lb, &raw, CLEAN_IP).await;
+        assert_eq!(source_in(&visitor.head), None, "{}", visitor.head);
+    }
+}
+
+/// A response of the upstream the proxy really selects for `host`, as a
+/// signed or an unsigned client receives it.
+async fn forwarded_response(
+    f: &Fixture,
+    host: &str,
+    path: &str,
+    sign: bool,
+    mut response: pingora_http::ResponseHeader,
+) -> pingora_http::ResponseHeader {
+    let raw = get_on(host, path);
+    let raw = if sign { signed(f, host, &raw) } else { raw };
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    client.write_all(raw.as_bytes()).await.unwrap();
+    let mut session = Session::new_h1(Box::new(server) as pingora_core::protocols::Stream);
+    assert!(session.read_request().await.unwrap());
+    let mut ctx = f.lb.new_ctx();
+    f.lb.early_request_filter(&mut session, &mut ctx)
+        .await
+        .unwrap();
+    ctx.ip_address = Some(CLEAN_IP.to_string());
+    assert!(!f.lb.request_filter(&mut session, &mut ctx).await.unwrap());
+    f.lb.upstream_peer(&mut session, &mut ctx).await.unwrap();
+    f.lb.upstream_response_filter(&mut session, &mut response, &mut ctx)
+        .await
+        .unwrap();
+    response
+}
+
+fn forwarded_source(response: &pingora_http::ResponseHeader) -> Option<ResponseSource> {
+    ResponseSource::parse(
+        response
+            .headers
+            .get(temps_core::probe_auth::RESPONSE_SOURCE_HEADER)?
+            .to_str()
+            .unwrap(),
+    )
+}
+
+/// The application's own 404 and Temps' console answering the same path on a
+/// host with no route differ only in who answered, and the probe is told.
+#[tokio::test]
+async fn a_signed_probe_tells_the_applications_404_from_the_consoles() {
+    let f = fixture();
+    f.route_host(|_, _| {});
+    for status in [200, 301, 401, 404, 503] {
+        let response = pingora_http::ResponseHeader::build(status, None).unwrap();
+        let response = forwarded_response(&f, HOST, "/api/health", true, response).await;
+        assert_eq!(
+            forwarded_source(&response),
+            Some(ResponseSource::Application),
+            "HTTP {status}"
+        );
+    }
+
+    let response = pingora_http::ResponseHeader::build(404, None).unwrap();
+    let response =
+        forwarded_response(&f, "unrouted.example.test", "/api/health", true, response).await;
+    assert_eq!(forwarded_source(&response), Some(ResponseSource::NoRoute));
+}
+
+/// Temps' own API answers `/api/_temps` on an application's host.
+#[tokio::test]
+async fn temps_api_on_an_applications_host_is_not_the_application() {
+    let f = fixture();
+    let mut ctx = f.lb.new_ctx();
+    ctx.project = Some(Arc::new(project(PROJECT)));
+    ctx.upstream_host = Some("127.0.0.1:3000".into());
+    assert_eq!(f.lb.upstream_source(&ctx), ResponseSource::Platform);
+    ctx.upstream_host = Some("127.0.0.1:9".into());
+    assert_eq!(f.lb.upstream_source(&ctx), ResponseSource::Application);
+    // Nothing was selected: never the application.
+    ctx.upstream_host = None;
+    assert_eq!(f.lb.upstream_source(&ctx), ResponseSource::Platform);
+}
+
+/// Whatever the application sends, the header says what the proxy knows, and
+/// a visitor never sees it.
+#[tokio::test]
+async fn an_application_cannot_name_the_source_of_its_response() {
+    let f = fixture();
+    f.route_host(|_, _| {});
+    for forged in ["application", "access-rules", "no-route"] {
+        for (sign, expected) in [(true, Some(ResponseSource::Application)), (false, None)] {
+            let mut response = pingora_http::ResponseHeader::build(403, None).unwrap();
+            response
+                .insert_header(temps_core::probe_auth::RESPONSE_SOURCE_HEADER, forged)
+                .unwrap();
+            let response = forwarded_response(&f, HOST, "/", sign, response).await;
+            assert_eq!(
+                forwarded_source(&response),
+                expected,
+                "{forged} signed={sign}"
+            );
+        }
+    }
+}
+
+/// What the proxy does to one response header for a client that accepts gzip,
+/// in Pingora's order: `adjust_upstream_modules`, then the compression ctx.
+async fn compress_for_gzip_client(content_length: &str) -> pingora_http::ResponseHeader {
+    compress_for_client("gzip", content_length).await
+}
+
+/// The same for a client that sends `accept_encoding`.
+async fn compress_for_client(
+    accept_encoding: &str,
+    content_length: &str,
+) -> pingora_http::ResponseHeader {
+    compress_for_fields(&[accept_encoding], content_length).await
+}
+
+/// The same for a client that sends one `Accept-Encoding` field per entry,
+/// through `response_filter`, which writes what the client receives.
+async fn compress_for_fields(
+    accept_encoding: &[&str],
+    content_length: &str,
+) -> pingora_http::ResponseHeader {
+    let fixture = fixture();
+    let (mut client, server) = tokio::io::duplex(4096);
+    let fields: String = accept_encoding
+        .iter()
+        .map(|value| format!("Accept-Encoding: {value}\r\n"))
+        .collect();
+    client
+        .write_all(format!("GET / HTTP/1.1\r\nHost: {HOST}\r\n{fields}\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut session = Session::new_h1(Box::new(server) as pingora_core::protocols::Stream);
+    assert!(session.read_request().await.unwrap());
+    let request = session.req_header().clone();
+    session.upstream_compression.adjust_level(6);
+    session.upstream_compression.request_filter(&request);
+    let mut ctx = fixture.lb.new_ctx();
+
+    let mut response = pingora_http::ResponseHeader::build(200, None).unwrap();
+    response
+        .insert_header("Content-Type", "application/json")
+        .unwrap();
+    response
+        .insert_header("Content-Length", content_length)
+        .unwrap();
+    fixture
+        .lb
+        .adjust_upstream_modules(&mut session, &response, false, &mut ctx)
+        .await
+        .unwrap();
+    session
+        .upstream_compression
+        .response_header_filter(&mut response, false);
+    fixture
+        .lb
+        .response_filter(&mut session, &mut response, &mut ctx)
+        .await
+        .unwrap();
+    response
+}
+
+#[tokio::test]
+async fn a_small_response_reaches_the_client_uncompressed() {
+    let response = compress_for_gzip_client("512").await;
+    assert!(response.headers.get("content-encoding").is_none());
+    assert_eq!(response.headers.get("content-length").unwrap(), "512");
+}
+
+#[tokio::test]
+async fn a_response_of_1_kb_or_more_is_still_compressed() {
+    let response = compress_for_gzip_client("2338").await;
+    assert_eq!(response.headers.get("content-encoding").unwrap(), "gzip");
+}
+
+#[tokio::test]
+async fn a_small_response_is_compressed_for_a_client_that_refuses_identity() {
+    let response = compress_for_client("gzip, identity;q=0", "300").await;
+    assert_eq!(response.headers.get("content-encoding").unwrap(), "gzip");
+}
+
+/// A client may split `Accept-Encoding` over several fields; a refusal in the
+/// second one counts as much as in the first.
+#[tokio::test]
+async fn identity_refused_in_a_second_accept_encoding_field_still_compresses() {
+    let response = compress_for_fields(&["gzip", "identity;q=0"], "300").await;
+    assert_eq!(response.headers.get("content-encoding").unwrap(), "gzip");
+}
+
+/// The uncompressed small body depends on `Accept-Encoding` (a client that
+/// refuses identity gets it compressed), so a shared cache must key on it.
+#[tokio::test]
+async fn a_small_uncompressed_response_varies_on_accept_encoding() {
+    let response = compress_for_gzip_client("512").await;
+    assert!(response.headers.get("content-encoding").is_none());
+    let vary: Vec<_> = response.headers.get_all("vary").iter().collect();
+    assert_eq!(vary, ["Accept-Encoding"]);
+
+    // A compressed response carries Pingora's own Vary, once.
+    let response = compress_for_gzip_client("2338").await;
+    let vary: Vec<_> = response.headers.get_all("vary").iter().collect();
+    assert_eq!(vary.len(), 1, "{vary:?}");
+}
+
+#[tokio::test]
+async fn a_browser_gets_zstd_although_it_lists_gzip_first() {
+    let response = compress_for_client("gzip, deflate, br, zstd", "4096").await;
+    assert_eq!(response.headers.get("content-encoding").unwrap(), "zstd");
+}
+
+/// Records the level of every event emitted while it is the current
+/// subscriber, so a test can see what a call would have logged.
+#[derive(Default)]
+struct LevelRecorder {
+    levels: std::sync::Mutex<Vec<tracing::Level>>,
+    next_span: std::sync::atomic::AtomicU64,
+}
+
+impl tracing::Subscriber for LevelRecorder {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(self.next_span.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        self.levels
+            .lock()
+            .expect("level recorder lock")
+            .push(*event.metadata().level());
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// The per-request access line is DEBUG: at INFO every proxy thread wrote it
+/// to stdout under the stdout lock, which serialised the data plane. It still
+/// exists for an operator who turns on debug logging.
+#[tokio::test]
+async fn the_per_request_access_line_is_logged_at_debug_not_info() {
+    let fixture = fixture();
+    let mut ctx = fixture.lb.new_ctx();
+    ctx.method = "GET".to_string();
+    ctx.host = "app.example.test".to_string();
+    ctx.path = "/".to_string();
+    ctx.ip_address = Some("192.0.2.10".to_string());
+    let mut response = pingora_http::ResponseHeader::build(200, None).unwrap();
+
+    let recorder = Arc::new(LevelRecorder::default());
+    tracing::subscriber::with_default(recorder.clone(), || {
+        fixture.lb.add_response_timing(&mut response, &ctx).unwrap();
+    });
+
+    let levels = recorder.levels.lock().unwrap().clone();
+    assert!(
+        levels.iter().all(|level| *level > tracing::Level::INFO),
+        "a proxied response must log nothing at INFO or above, got {levels:?}"
+    );
+    assert!(levels.contains(&tracing::Level::DEBUG), "got {levels:?}");
+}
+
+/// A connect to a container's verified Docker network address fails: the
+/// retry goes to the same replica's published port, keeping its in-flight
+/// slot, instead of selecting a backend again (which could hand it another
+/// replica's direct address).
+#[tokio::test]
+async fn a_failed_direct_connect_retries_the_same_replicas_published_port() {
+    use temps_routes::direct_dial::{DirectBackend, DirectDial, DirectDialUsed};
+
+    let fixture = fixture();
+    let (mut client, server) = tokio::io::duplex(4096);
+    client
+        .write_all(format!("GET / HTTP/1.1\r\nHost: {HOST}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut session = Session::new_h1(Box::new(server) as pingora_core::protocols::Stream);
+    assert!(session.read_request().await.unwrap());
+    let mut ctx = fixture.lb.new_ctx();
+
+    let slot = Arc::new(DirectDial::default());
+    slot.set("172.17.0.2:3000".parse().unwrap());
+    let backend = DirectBackend {
+        slot: slot.clone(),
+        published: "127.0.0.1:32768".parse().unwrap(),
+    };
+    ctx.direct_dial = DirectDialUsed::pick(&backend, &[]);
+    // The first attempt selected this replica's container.
+    ctx.deployment = Some(Arc::new(deployment(1, PROJECT, ENVIRONMENT)));
+    ctx.container_id = Some("abc123def456".to_string());
+    ctx.container_name = Some("app-1".to_string());
+    let state = Arc::new(temps_routes::replica_policy::ReplicaState::default());
+    ctx.replica_in_flight = Some(temps_routes::replica_policy::InFlightGuard::acquire(
+        state.clone(),
+    ));
+
+    let peer =
+        pingora_core::upstreams::peer::HttpPeer::new("172.17.0.2:3000", false, String::new());
+    let error = pingora_core::Error::new(pingora_core::ErrorType::ConnectRefused);
+    let error = fixture
+        .lb
+        .fail_to_connect(&mut session, &peer, &mut ctx, error);
+    assert!(error.retry(), "a failed direct connect is retried");
+    assert_eq!(slot.get(), None, "the direct address is forgotten");
+    assert_eq!(
+        state.in_flight.load(Ordering::Relaxed),
+        1,
+        "the retry keeps the replica's in-flight slot"
+    );
+
+    let retry = fixture
+        .lb
+        .upstream_peer(&mut session, &mut ctx)
+        .await
+        .unwrap();
+    assert_eq!(
+        pingora_core::upstreams::peer::Peer::address(retry.as_ref()).to_string(),
+        "127.0.0.1:32768"
+    );
+    assert!(ctx.direct_dial.is_none());
+    assert!(ctx.direct_fallback.is_none());
+    assert_eq!(state.in_flight.load(Ordering::Relaxed), 1);
+    // The retry is logged against the same container, not the deployment.
+    assert_eq!(ctx.container_id.as_deref(), Some("abc123def456"));
+    assert_eq!(ctx.container_name.as_deref(), Some("app-1"));
+}
+
+/// An established connection to a container's Docker network address stops
+/// answering (the address went away, not the host): the replica stays in
+/// rotation and the request retries once on its published port, instead of
+/// the replica being ejected and the retry going to another one.
+#[tokio::test]
+async fn a_dead_direct_address_keeps_the_replica_and_retries_its_published_port() {
+    use temps_routes::direct_dial::{DirectBackend, DirectDial, DirectDialUsed};
+
+    let fixture = fixture();
+    let (mut client, server) = tokio::io::duplex(4096);
+    client
+        .write_all(format!("GET / HTTP/1.1\r\nHost: {HOST}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut session = Session::new_h1(Box::new(server) as pingora_core::protocols::Stream);
+    assert!(session.read_request().await.unwrap());
+    let mut ctx = fixture.lb.new_ctx();
+
+    let slot = Arc::new(DirectDial::default());
+    slot.set("172.17.0.2:3000".parse().unwrap());
+    let backend = DirectBackend {
+        slot: slot.clone(),
+        published: "127.0.0.1:32768".parse().unwrap(),
+    };
+    ctx.direct_dial = DirectDialUsed::pick(&backend, &[]);
+    let state = Arc::new(temps_routes::replica_policy::ReplicaState::default());
+    ctx.replica_in_flight = Some(temps_routes::replica_policy::InFlightGuard::acquire(
+        state.clone(),
+    ));
+
+    let peer =
+        pingora_core::upstreams::peer::HttpPeer::new("172.17.0.2:3000", false, String::new());
+    let error = pingora_core::Error::because(
+        pingora_core::ErrorType::ReadError,
+        "upstream",
+        std::io::Error::from(std::io::ErrorKind::TimedOut),
+    )
+    .into_up();
+    let error = fixture
+        .lb
+        .error_while_proxy(&peer, &mut session, error, &mut ctx, false);
+    assert!(error.retry(), "an idempotent request is replayed");
+    assert!(!state.out_of_rotation(), "the replica stays in rotation");
+    assert_eq!(slot.get(), None, "the direct address is forgotten");
+    assert_eq!(state.in_flight.load(Ordering::Relaxed), 1);
+
+    let retry = fixture
+        .lb
+        .upstream_peer(&mut session, &mut ctx)
+        .await
+        .unwrap();
+    assert_eq!(
+        pingora_core::upstreams::peer::Peer::address(retry.as_ref()).to_string(),
+        "127.0.0.1:32768"
+    );
+
+    // The published port failing the same way is the replica's host: that
+    // one is counted against it.
+    let peer =
+        pingora_core::upstreams::peer::HttpPeer::new("127.0.0.1:32768", false, String::new());
+    let error = pingora_core::Error::because(
+        pingora_core::ErrorType::ReadError,
+        "upstream",
+        std::io::Error::from(std::io::ErrorKind::TimedOut),
+    )
+    .into_up();
+    let error = fixture
+        .lb
+        .error_while_proxy(&peer, &mut session, error, &mut ctx, false);
+    assert!(!error.retry(), "a request is replayed once");
+    assert!(state.out_of_rotation());
 }

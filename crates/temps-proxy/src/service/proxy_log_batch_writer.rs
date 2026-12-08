@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use temps_core::retry::RetryConfig;
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TryRecvError;
+use tokio::sync::{mpsc, Notify};
 use tracing::{debug, error, info, warn};
 
 use super::proxy_log_service::{CreateProxyLogRequest, ProxyLogServiceError};
@@ -26,13 +27,35 @@ const CHANNEL_CAPACITY: usize = 8192;
 /// Rows that trigger an early flush. Bounds the batch at ~8 MB (4 KB/row).
 const MAX_BATCH_SIZE: usize = 2_000;
 
-/// Maximum tracking events drained per receive (visitors + sessions are
-/// lighter weight).
-const MAX_TRACKING_BATCH_SIZE: usize = 512;
-
 /// Tracking events that trigger an early flush, so a burst of new visitors
 /// cannot grow the tracking batch without bound between timer ticks.
-const MAX_TRACKING_BUFFERED: usize = 8 * MAX_TRACKING_BATCH_SIZE;
+const MAX_TRACKING_BUFFERED: usize = 4_096;
+
+/// Batch writes that may run at once. The writer used to await each insert
+/// before receiving again, so its throughput was one batch per insert round
+/// trip (about 4,000-6,000 rows/s against TimescaleDB) and everything above
+/// that was shed at the channel. Writing up to this many batches in parallel
+/// keeps the channel draining while earlier inserts run.
+///
+/// Memory: each write in flight holds one batch (at most [`MAX_BATCH_SIZE`]
+/// rows, ~2.5 MB), so at most ~10 MB beyond the channel. When all slots are
+/// busy the writer waits for one, the channel fills and entries are shed and
+/// counted exactly as before. Each write uses one pooled database connection.
+const MAX_CONCURRENT_WRITES: usize = 4;
+
+/// How often the writer drains both channels.
+///
+/// The writer does not await `recv()`: a parked receiver makes every
+/// `try_send` on the request path wake it, which is a cross-thread wakeup (an
+/// eventfd write and a futex) per request. Draining on a tick costs ten
+/// wakeups a second whatever the traffic. A burst that fills half a channel
+/// before the tick wakes the writer early through [`Backlog`], so the drain
+/// rate is not capped at `CHANNEL_CAPACITY` per tick.
+const DRAIN_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Free channel slots below which a sender wakes the writer instead of
+/// leaving the entry for the next [`DRAIN_INTERVAL`] tick.
+const WAKE_BELOW_FREE: usize = CHANNEL_CAPACITY / 2;
 
 /// How long to wait before flushing a partial batch.
 ///
@@ -73,13 +96,34 @@ const CACHE_TTL: Duration = Duration::from_secs(3600); // 1 hour
 pub struct TrackingBatchHandle {
     sender: mpsc::Sender<TrackingEvent>,
     dropped: Arc<AtomicU64>,
+    backlog: Arc<Backlog>,
+}
+
+/// Wakes the writer before its next tick when a channel is filling up.
+///
+/// Senders only touch it once a channel has less than [`WAKE_BELOW_FREE`]
+/// free slots, so at normal load a send never wakes the writer.
+#[derive(Default)]
+struct Backlog {
+    notify: Notify,
+}
+
+impl Backlog {
+    /// Called after a successful send with the channel's free slots.
+    fn sent(&self, free: usize) {
+        if free < WAKE_BELOW_FREE {
+            self.notify.notify_one();
+        }
+    }
 }
 
 impl TrackingBatchHandle {
     /// Enqueue a tracking event. Non-blocking — drops the event if the channel
     /// is full (fail-open, load-shedding), matching the proxy-log handle.
     pub fn send(&self, event: TrackingEvent) {
-        if self.sender.try_send(event).is_err() {
+        if self.sender.try_send(event).is_ok() {
+            self.backlog.sent(self.sender.capacity());
+        } else {
             let total = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
             if total == 1 || total.is_multiple_of(DROP_LOG_EVERY) {
                 warn!(
@@ -143,6 +187,7 @@ pub struct ProxyLogBatchHandle {
     sender: mpsc::Sender<CreateProxyLogRequest>,
     dropped: Arc<AtomicU64>,
     metrics: Arc<ProxyMetrics>,
+    backlog: Arc<Backlog>,
 }
 
 impl ProxyLogBatchHandle {
@@ -171,7 +216,9 @@ impl ProxyLogBatchHandle {
     pub fn send_or_drop(&self, mut request: CreateProxyLogRequest) {
         redaction::redact_log_entry(&mut request);
 
-        if self.sender.try_send(request).is_err() {
+        if self.sender.try_send(request).is_ok() {
+            self.backlog.sent(self.sender.capacity());
+        } else {
             self.metrics.record_log_entries_shed(1);
             let total = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
             if total == 1 || total.is_multiple_of(DROP_LOG_EVERY) {
@@ -200,8 +247,9 @@ impl ProxyLogBatchHandle {
 ///    Proxy-log rows get `visitor_id`/`session_id` FK values populated from the
 ///    cache when available.
 ///
-/// Both channels are consumed by a single `tokio::select!` loop so there is only
-/// one writer task. Persistence is fail-open: errors are logged and the batch is
+/// Both channels are drained by a single loop, on a [`DRAIN_INTERVAL`] tick or
+/// when a sender reports a backlog, so there is only one writer task and the
+/// request path does not wake it per entry. Persistence is fail-open: errors are logged and the batch is
 /// dropped; live traffic is never blocked and this task never panics.
 pub struct ProxyLogBatchWriter {
     /// Database connection for raw visitor/session upserts and geo-IP enrichment.
@@ -220,6 +268,32 @@ pub struct ProxyLogBatchWriter {
     /// Counters for batch-write retries and drops, sampled by
     /// `ProxyMetricsSampler`. Atomics only; updated from this task.
     metrics: Arc<ProxyMetrics>,
+    /// Shared with both handles; signalled when a channel is half full.
+    backlog: Arc<Backlog>,
+}
+
+/// What a drain left behind in a channel.
+#[derive(Debug, PartialEq, Eq)]
+enum Drained {
+    /// The channel is empty for now.
+    Empty,
+    /// The batch reached its limit; the channel may hold more.
+    Full,
+    /// Every sender is gone and the channel is empty.
+    Closed,
+}
+
+/// Move entries from `receiver` into `batch` until it holds `limit`, the
+/// channel is empty, or the channel is closed.
+fn drain<T>(receiver: &mut mpsc::Receiver<T>, batch: &mut Vec<T>, limit: usize) -> Drained {
+    while batch.len() < limit {
+        match receiver.try_recv() {
+            Ok(entry) => batch.push(entry),
+            Err(TryRecvError::Empty) => return Drained::Empty,
+            Err(TryRecvError::Disconnected) => return Drained::Closed,
+        }
+    }
+    Drained::Full
 }
 
 impl ProxyLogBatchWriter {
@@ -233,15 +307,18 @@ impl ProxyLogBatchWriter {
     ) -> (ProxyLogBatchHandle, TrackingBatchHandle, Self) {
         let (sender, receiver) = mpsc::channel(CHANNEL_CAPACITY);
         let (tracking_sender, tracking_receiver) = mpsc::channel(CHANNEL_CAPACITY);
+        let backlog = Arc::new(Backlog::default());
 
         let log_handle = ProxyLogBatchHandle {
             sender,
             dropped: Arc::new(AtomicU64::new(0)),
             metrics: Arc::new(ProxyMetrics::default()),
+            backlog: Arc::clone(&backlog),
         };
         let tracking_handle = TrackingBatchHandle {
             sender: tracking_sender,
             dropped: Arc::new(AtomicU64::new(0)),
+            backlog: Arc::clone(&backlog),
         };
 
         let visitor_id_cache = Cache::builder()
@@ -262,6 +339,7 @@ impl ProxyLogBatchWriter {
             visitor_id_cache,
             session_id_cache,
             metrics: Arc::new(ProxyMetrics::default()),
+            backlog,
         };
         (log_handle, tracking_handle, writer)
     }
@@ -284,83 +362,106 @@ impl ProxyLogBatchWriter {
             FLUSH_INTERVAL.as_millis()
         );
 
-        let mut proxy_log_batch: Vec<CreateProxyLogRequest> = Vec::with_capacity(MAX_BATCH_SIZE);
-        let mut tracking_batch: Vec<TrackingEvent> = Vec::with_capacity(MAX_TRACKING_BATCH_SIZE);
-        let mut interval = tokio::time::interval(FLUSH_INTERVAL);
-        // Skip the first (immediate) tick so we don't flush an empty batch on startup.
-        interval.reset();
+        // Grown to what the traffic needs: full-size batches are 2.5 MB that a
+        // quiet instance never fills.
+        let mut proxy_log_batch: Vec<CreateProxyLogRequest> = Vec::new();
+        let mut tracking_batch: Vec<TrackingEvent> = Vec::new();
+        let mut writes = BatchWrites::new(MAX_CONCURRENT_WRITES);
+        let mut tick = tokio::time::interval(DRAIN_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_flush = tokio::time::Instant::now();
 
         loop {
             tokio::select! {
-                // Proxy log channel
-                result = self.receiver.recv() => {
-                    match result {
-                        Some(entry) => {
-                            proxy_log_batch.push(entry);
-                            // Drain additional entries without blocking
-                            while proxy_log_batch.len() < MAX_BATCH_SIZE {
-                                match self.receiver.try_recv() {
-                                    Ok(e) => proxy_log_batch.push(e),
-                                    Err(_) => break,
-                                }
-                            }
-                            if proxy_log_batch.len() >= MAX_BATCH_SIZE {
-                                self.flush_all(&mut tracking_batch, &mut proxy_log_batch).await;
-                            }
-                        }
-                        None => {
-                            // Channel closed — flush and exit
-                            self.flush_all(&mut tracking_batch, &mut proxy_log_batch).await;
-                            info!("Proxy log batch writer shutting down (log channel closed)");
-                            return;
-                        }
+                _ = tick.tick() => {}
+                _ = self.backlog.notify.notified() => {}
+            }
+
+            // Bounded rounds, so a busy channel never keeps the writer from
+            // reading the other one: each round takes at most one log batch,
+            // then the tracking events queued so far.
+            let logs_closed = loop {
+                let logs = drain(&mut self.receiver, &mut proxy_log_batch, MAX_BATCH_SIZE);
+                // A request sends its tracking event before its log entry,
+                // and the channel is FIFO, so every event those entries
+                // refer to is among the next `CHANNEL_CAPACITY` queued.
+                // Reading them now, after the logs, is what lets
+                // `flush_all` resolve visitor and session ids.
+                self.drain_tracking(&mut tracking_batch, CHANNEL_CAPACITY)
+                    .await;
+                match logs {
+                    Drained::Empty => break false,
+                    Drained::Closed => break true,
+                    Drained::Full => {
+                        self.flush_all(&mut tracking_batch, &mut proxy_log_batch, &mut writes)
+                            .await;
+                        last_flush = tokio::time::Instant::now();
                     }
                 }
-                // Tracking channel
-                result = self.tracking_receiver.recv() => {
-                    match result {
-                        Some(event) => {
-                            tracking_batch.push(event);
-                            // Drain additional events without blocking
-                            let drain_limit = tracking_batch.len() + MAX_TRACKING_BATCH_SIZE;
-                            while tracking_batch.len() < drain_limit {
-                                match self.tracking_receiver.try_recv() {
-                                    Ok(e) => tracking_batch.push(e),
-                                    Err(_) => break,
-                                }
-                            }
-                            if tracking_batch.len() >= MAX_TRACKING_BUFFERED {
-                                self.flush_all(&mut tracking_batch, &mut proxy_log_batch).await;
-                            }
-                        }
-                        None => {
-                            // Tracking channel closed (unusual) — keep running for proxy logs
-                            debug!("Tracking channel closed");
-                        }
-                    }
+            };
+
+            if logs_closed {
+                self.flush_all(&mut tracking_batch, &mut proxy_log_batch, &mut writes)
+                    .await;
+                writes.finish().await;
+                info!("Proxy log batch writer shutting down (log channel closed)");
+                return;
+            }
+
+            if last_flush.elapsed() >= FLUSH_INTERVAL {
+                if !tracking_batch.is_empty() || !proxy_log_batch.is_empty() {
+                    self.flush_all(&mut tracking_batch, &mut proxy_log_batch, &mut writes)
+                        .await;
                 }
-                // Periodic flush timer
-                _ = interval.tick() => {
-                    if !tracking_batch.is_empty() || !proxy_log_batch.is_empty() {
-                        self.flush_all(&mut tracking_batch, &mut proxy_log_batch).await;
-                    }
-                }
+                last_flush = tokio::time::Instant::now();
+            }
+        }
+    }
+
+    /// Read up to `limit` queued tracking events, writing them in batches of
+    /// [`MAX_TRACKING_BUFFERED`]. Only tracking rows are written here: log
+    /// entries already read may refer to events still in the channel, so
+    /// they wait for `flush_all`. A closed channel reads as empty.
+    async fn drain_tracking(&mut self, batch: &mut Vec<TrackingEvent>, limit: usize) {
+        let mut read = 0;
+        while read < limit {
+            if batch.len() >= MAX_TRACKING_BUFFERED {
+                self.flush_tracking_batch(batch).await;
+            }
+            let before = batch.len();
+            let room = (MAX_TRACKING_BUFFERED - before).min(limit - read);
+            let state = drain(&mut self.tracking_receiver, batch, before + room);
+            read += batch.len() - before;
+            if state != Drained::Full {
+                return;
             }
         }
     }
 
     /// Flush tracking events first (to populate the cache), then proxy log entries
     /// (so FK ids are available from the cache).
+    ///
+    /// The tracking upserts and the proxy-log enrichment run here, in order;
+    /// only the proxy-log insert is handed to `writes` to run in parallel, so
+    /// a batch's visitor/session ids are always resolved after the tracking
+    /// rows they refer to were written.
     async fn flush_all(
         &self,
         tracking_batch: &mut Vec<TrackingEvent>,
         proxy_log_batch: &mut Vec<CreateProxyLogRequest>,
+        writes: &mut BatchWrites,
     ) {
         if !tracking_batch.is_empty() {
             self.flush_tracking_batch(tracking_batch).await;
         }
         if !proxy_log_batch.is_empty() {
-            self.flush_batch(proxy_log_batch).await;
+            self.prepare_batch(proxy_log_batch).await;
+            let entries = std::mem::take(proxy_log_batch);
+            let storage = Arc::clone(&self.storage);
+            let metrics = Arc::clone(&self.metrics);
+            writes
+                .start(async move { persist_batch(storage.as_ref(), &metrics, &entries).await })
+                .await;
         }
     }
 
@@ -545,50 +646,25 @@ impl ProxyLogBatchWriter {
             .map_err(|e| sea_orm::DbErr::Type(format!("session.id: {e:?}")))
     }
 
+    #[cfg(test)]
     async fn flush_batch(&self, batch: &mut Vec<CreateProxyLogRequest>) {
         if batch.is_empty() {
             return;
         }
 
-        let count = batch.len();
-        debug!("Flushing batch of {} proxy log entries", count);
+        self.prepare_batch(batch).await;
+        persist_batch(self.storage.as_ref(), &self.metrics, batch).await;
+        batch.clear();
+    }
 
-        // Enrich entries (UA parsing, bot detection, geo lookup) off the hot path.
-        // Also resolve UUID → i32 FKs from the moka cache.
+    /// Enrich entries (UA parsing, bot detection, geo lookup) off the hot
+    /// path, and resolve UUID → i32 FKs from the moka cache.
+    async fn prepare_batch(&self, batch: &mut [CreateProxyLogRequest]) {
+        debug!("Flushing batch of {} proxy log entries", batch.len());
         for entry in batch.iter_mut() {
             self.enrich_entry(entry).await;
             self.resolve_tracking_ids(entry).await;
         }
-
-        // Persist via the configured storage backend. A deadlock or
-        // serialization failure is retried (bounded, with backoff) because the
-        // statement was rolled back and re-running it is the documented
-        // remedy; anything else, or an exhausted budget, FAILS OPEN: we log,
-        // count the loss and drop the batch -- we never block live traffic and
-        // never panic (this task is off the Pingora hot path, but the backend
-        // could be down, e.g. ClickHouse unreachable).
-        let retry = RetryConfig::new(WRITE_MAX_ATTEMPTS)
-            .with_base_delay(WRITE_RETRY_BASE_DELAY)
-            .with_max_delay(WRITE_RETRY_MAX_DELAY);
-        let entries: &[CreateProxyLogRequest] = batch.as_slice();
-        if let Err(e) = write_batch_with_retry(
-            || self.storage.write_batch(entries),
-            &retry,
-            &self.metrics,
-            count,
-        )
-        .await
-        {
-            self.metrics.record_log_batch_dropped(count as u64);
-            error!(
-                entries = count,
-                error = ?e,
-                "Failed to persist {} proxy log entries (dropping batch)",
-                count
-            );
-        }
-
-        batch.clear();
     }
 
     /// Resolve visitor_uuid / session_uuid → i32 ids from the moka cache,
@@ -657,6 +733,85 @@ impl ProxyLogBatchWriter {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Persist one prepared batch via the configured storage backend. A deadlock
+/// or serialization failure is retried (bounded, with backoff) because the
+/// statement was rolled back and re-running it is the documented remedy;
+/// anything else, or an exhausted budget, FAILS OPEN: we log, count the loss
+/// and drop the batch -- we never block live traffic and never panic (this
+/// runs off the Pingora hot path, but the backend could be down, e.g.
+/// ClickHouse unreachable).
+async fn persist_batch(
+    storage: &dyn ProxyLogStorage,
+    metrics: &ProxyMetrics,
+    entries: &[CreateProxyLogRequest],
+) {
+    let count = entries.len();
+    let retry = RetryConfig::new(WRITE_MAX_ATTEMPTS)
+        .with_base_delay(WRITE_RETRY_BASE_DELAY)
+        .with_max_delay(WRITE_RETRY_MAX_DELAY);
+    if let Err(e) =
+        write_batch_with_retry(|| storage.write_batch(entries), &retry, metrics, count).await
+    {
+        metrics.record_log_batch_dropped(count as u64);
+        error!(
+            entries = count,
+            error = ?e,
+            "Failed to persist {} proxy log entries (dropping batch)",
+            count
+        );
+    }
+}
+
+/// Batch writes running in parallel, at most `limit` at a time.
+struct BatchWrites {
+    running: tokio::task::JoinSet<()>,
+    limit: usize,
+}
+
+impl BatchWrites {
+    fn new(limit: usize) -> Self {
+        Self {
+            running: tokio::task::JoinSet::new(),
+            limit: limit.max(1),
+        }
+    }
+
+    /// Start `write`, first waiting for a slot when `limit` writes are
+    /// already running. While it waits the writer receives nothing, so the
+    /// bounded channel fills and sheds: the backpressure the writer always
+    /// had, now reached at `limit` inserts in flight instead of one.
+    async fn start<F>(&mut self, write: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        while let Some(finished) = self.running.try_join_next() {
+            Self::report(finished);
+        }
+        while self.running.len() >= self.limit {
+            match self.running.join_next().await {
+                Some(finished) => Self::report(finished),
+                None => break,
+            }
+        }
+        self.running.spawn(write);
+    }
+
+    /// Wait for every running write, so a shutdown persists what it accepted.
+    async fn finish(&mut self) {
+        while let Some(finished) = self.running.join_next().await {
+            Self::report(finished);
+        }
+    }
+
+    fn report(finished: Result<(), tokio::task::JoinError>) {
+        if let Err(error) = finished {
+            // persist_batch never panics by design; a panic or cancellation
+            // here lost one batch, which its error makes visible.
+            error!(%error, "A proxy log batch write task did not complete; its entries were lost");
         }
     }
 }
@@ -774,6 +929,116 @@ mod tests {
             value(crate::metrics::METRIC_LOG_BATCHES_DROPPED),
             value(crate::metrics::METRIC_LOG_ENTRIES_DROPPED),
         )
+    }
+
+    /// A write that records how many writes run at once and finishes only
+    /// when the test releases it.
+    async fn gated_write(
+        gate: Arc<tokio::sync::Semaphore>,
+        running: Arc<AtomicU64>,
+        peak: Arc<AtomicU64>,
+        done: Arc<AtomicU64>,
+    ) {
+        let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+        peak.fetch_max(now, Ordering::SeqCst);
+        let _permit = gate.acquire().await.expect("gate stays open");
+        running.fetch_sub(1, Ordering::SeqCst);
+        done.fetch_add(1, Ordering::SeqCst);
+    }
+
+    // The writer must keep receiving while inserts run: several batches are
+    // written at once, never more than the limit.
+    #[tokio::test]
+    async fn batch_writes_run_in_parallel_up_to_the_limit() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let (running, peak, done) = (
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+        );
+        let mut writes = BatchWrites::new(4);
+
+        for _ in 0..4 {
+            writes
+                .start(gated_write(
+                    gate.clone(),
+                    running.clone(),
+                    peak.clone(),
+                    done.clone(),
+                ))
+                .await;
+        }
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            running.load(Ordering::SeqCst),
+            4,
+            "four batches must be written at once, not one after another"
+        );
+
+        // A fifth write waits for a slot instead of exceeding the limit.
+        {
+            let fifth = writes.start(gated_write(
+                gate.clone(),
+                running.clone(),
+                peak.clone(),
+                done.clone(),
+            ));
+            tokio::pin!(fifth);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), &mut fifth)
+                    .await
+                    .is_err(),
+                "with every slot busy the next write must wait"
+            );
+
+            gate.add_permits(1);
+            tokio::time::timeout(Duration::from_secs(5), &mut fifth)
+                .await
+                .expect("a finished write frees a slot");
+        }
+        gate.add_permits(4);
+        writes.finish().await;
+
+        assert_eq!(peak.load(Ordering::SeqCst), 4, "never more than the limit");
+        assert_eq!(done.load(Ordering::SeqCst), 5);
+    }
+
+    // Shutdown must not return while accepted batches are still being written.
+    #[tokio::test]
+    async fn finishing_waits_for_every_running_write() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let (running, peak, done) = (
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+        );
+        let mut writes = BatchWrites::new(4);
+        for _ in 0..3 {
+            writes
+                .start(gated_write(
+                    gate.clone(),
+                    running.clone(),
+                    peak.clone(),
+                    done.clone(),
+                ))
+                .await;
+        }
+
+        let finish = writes.finish();
+        tokio::pin!(finish);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut finish)
+                .await
+                .is_err(),
+            "finish must wait for writes still running"
+        );
+        gate.add_permits(3);
+        tokio::time::timeout(Duration::from_secs(5), &mut finish)
+            .await
+            .expect("finish returns once every write completed");
+        assert_eq!(done.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]
@@ -914,6 +1179,164 @@ mod tests {
         let received = writer.receiver.try_recv();
         assert!(received.is_ok());
         assert_eq!(received.unwrap().path, "/");
+    }
+
+    fn make_tracking_event(visitor: &str, session: &str) -> TrackingEvent {
+        TrackingEvent {
+            visitor_uuid: visitor.to_string(),
+            session_uuid: session.to_string(),
+            project_id: 1,
+            environment_id: Some(1),
+            last_seen: Utc::now(),
+            client_ip: None,
+            user_agent: None,
+            is_crawler: false,
+            crawler_name: None,
+            is_new_session: false,
+            session_referrer: None,
+            session_referrer_hostname: None,
+            session_utm_source: None,
+            session_utm_medium: None,
+            session_utm_campaign: None,
+            session_utm_content: None,
+            session_utm_term: None,
+            session_channel: None,
+            attribution: FirstVisitAttribution::default(),
+        }
+    }
+
+    /// Whether `backlog` holds a wake-up for the writer, consuming it.
+    async fn writer_was_woken(backlog: &Backlog) -> bool {
+        tokio::time::timeout(Duration::ZERO, backlog.notify.notified())
+            .await
+            .is_ok()
+    }
+
+    fn test_writer() -> (
+        ProxyLogBatchHandle,
+        TrackingBatchHandle,
+        ProxyLogBatchWriter,
+    ) {
+        let db = Arc::new(DatabaseConnection::default());
+        let ip_service = create_test_ip_service(db.clone());
+        let storage = create_test_storage(db.clone(), ip_service.clone());
+        ProxyLogBatchWriter::new(db, ip_service, storage)
+    }
+
+    /// A send into a mostly empty channel must not wake the writer: that
+    /// wake-up was a cross-thread eventfd write and futex on every request.
+    /// Past half full, a send wakes it so a burst drains before the tick.
+    #[tokio::test]
+    async fn only_a_backlog_wakes_the_writer() {
+        let (handle, tracking, writer) = test_writer();
+
+        handle.send_or_drop(make_test_log_request("/"));
+        assert!(!writer_was_woken(&writer.backlog).await);
+
+        for _ in 0..WAKE_BELOW_FREE {
+            handle.send_or_drop(make_test_log_request("/"));
+        }
+        assert_eq!(handle.dropped_total(), 0);
+        assert!(writer_was_woken(&writer.backlog).await);
+        assert!(!writer_was_woken(&writer.backlog).await);
+
+        // The tracking channel is its own queue with the same rule.
+        tracking.send(make_tracking_event("v-1", "s-1"));
+        assert!(!writer_was_woken(&writer.backlog).await);
+    }
+
+    #[tokio::test]
+    async fn drain_stops_at_the_limit_when_empty_and_when_closed() {
+        let (sender, mut receiver) = mpsc::channel(8);
+        for value in 0..5 {
+            sender.try_send(value).unwrap();
+        }
+        let mut batch = Vec::new();
+        assert_eq!(drain(&mut receiver, &mut batch, 3), Drained::Full);
+        assert_eq!(batch, vec![0, 1, 2]);
+        assert_eq!(drain(&mut receiver, &mut batch, 10), Drained::Empty);
+        assert_eq!(batch, vec![0, 1, 2, 3, 4]);
+        sender.try_send(5).unwrap();
+        drop(sender);
+        assert_eq!(drain(&mut receiver, &mut batch, 10), Drained::Closed);
+        assert_eq!(batch, vec![0, 1, 2, 3, 4, 5]);
+    }
+
+    /// A round reads at most its bound of tracking events, writing them in
+    /// batches as it goes, so a tracking channel that keeps refilling cannot
+    /// keep the writer from the log channel; log entries already read stay
+    /// in their batch for `flush_all`.
+    #[tokio::test]
+    async fn a_tracking_round_reads_at_most_its_bound() {
+        let (_handle, tracking, mut writer) = test_writer();
+        for i in 0..CHANNEL_CAPACITY {
+            tracking.send(make_tracking_event(&format!("v-{i}"), &format!("s-{i}")));
+        }
+        assert_eq!(tracking.dropped_total(), 0);
+
+        let mut batch = Vec::new();
+        let bound = MAX_TRACKING_BUFFERED + 100;
+        writer.drain_tracking(&mut batch, bound).await;
+        // One full batch was written; the next 100 are waiting in `batch`.
+        assert_eq!(batch.len(), 100);
+        assert_eq!(writer.tracking_receiver.len(), CHANNEL_CAPACITY - bound);
+
+        writer.drain_tracking(&mut batch, CHANNEL_CAPACITY).await;
+        assert!(writer.tracking_receiver.is_empty());
+    }
+
+    /// Log entries and the tracking events queued before them are read in
+    /// the same round, so the visitor and session rows are written before
+    /// the entries that refer to them.
+    #[tokio::test(start_paused = true)]
+    async fn one_tick_reads_logs_and_the_tracking_queued_before_them() {
+        let (handle, tracking, writer) = test_writer();
+        let task = tokio::spawn(writer.run());
+        tokio::time::sleep(Duration::from_millis(1)).await;
+
+        for i in 0..MAX_BATCH_SIZE + 10 {
+            tracking.send(make_tracking_event(&format!("v-{i}"), &format!("s-{i}")));
+            handle.send_or_drop(make_test_log_request("/"));
+        }
+        tokio::time::sleep(DRAIN_INTERVAL).await;
+        assert_eq!(handle.sender.capacity(), CHANNEL_CAPACITY);
+        assert_eq!(tracking.sender.capacity(), CHANNEL_CAPACITY);
+
+        drop(handle);
+        tokio::time::timeout(DRAIN_INTERVAL * 2, task)
+            .await
+            .expect("the writer exits once the log channel closes")
+            .expect("the writer does not panic");
+    }
+
+    /// The writer picks entries up on its tick, without a send waking it,
+    /// and still flushes and exits when the log handle goes away.
+    #[tokio::test(start_paused = true)]
+    async fn the_writer_drains_on_its_tick_and_stops_when_the_handle_is_dropped() {
+        let (handle, tracking, writer) = test_writer();
+        let task = tokio::spawn(writer.run());
+        // Let the writer take its first, immediate tick.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+
+        for _ in 0..3 {
+            handle.send_or_drop(make_test_log_request("/"));
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(handle.sender.capacity(), CHANNEL_CAPACITY - 3);
+
+        tokio::time::sleep(DRAIN_INTERVAL).await;
+        assert_eq!(handle.sender.capacity(), CHANNEL_CAPACITY);
+
+        // A closed tracking channel must not stop or spin the writer.
+        drop(tracking);
+        tokio::time::sleep(DRAIN_INTERVAL * 3).await;
+        assert!(!task.is_finished());
+
+        drop(handle);
+        tokio::time::timeout(DRAIN_INTERVAL * 2, task)
+            .await
+            .expect("the writer exits once the log channel closes")
+            .expect("the writer does not panic");
     }
 
     #[tokio::test]
@@ -1654,9 +2077,8 @@ mod tests {
                 ))
             }
 
-            /// The handles are returned so the caller keeps both channels open:
-            /// a dropped tracking handle makes the writer's `select!` spin on
-            /// the closed channel.
+            /// The handles are returned so the caller keeps both channels
+            /// open: dropping the log handle shuts the writer down.
             fn writer(
                 &self,
             ) -> (

@@ -9,7 +9,7 @@
 //! alert rules) do not care where the tree came from.
 
 use std::path::{Path, PathBuf};
-use temps_core::TempsConfig;
+use temps_core::{TempsConfig, UnknownConfigKey};
 use thiserror::Error;
 
 use super::build_image::read_confined_control_file;
@@ -40,6 +40,9 @@ pub enum TempsYamlLookup {
     Found {
         path: PathBuf,
         config: Box<TempsConfig>,
+        /// Top-level keys no setting reads, so what they hold is ignored
+        /// (`crons:` for `cron:`). Reported, never an error.
+        unknown_keys: Vec<UnknownConfigKey>,
     },
 }
 
@@ -74,6 +77,7 @@ pub fn read_temps_yaml(
     Ok(TempsYamlLookup::Found {
         path,
         config: Box::new(config),
+        unknown_keys: TempsConfig::unknown_top_level_keys(&contents),
     })
 }
 

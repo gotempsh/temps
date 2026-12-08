@@ -552,6 +552,9 @@ impl ProxyCommand {
             // Private addresses on the control plane are served by the
             // single-process `temps serve` only (ADR-115 D7).
             private_ingress: None,
+            // Nothing in this process waits for it: the self-updater runs in
+            // the console process.
+            listeners_bound: None,
         };
         let listener = Arc::new(temps_routes::RouteTableListener::new(
             route_table.clone(),

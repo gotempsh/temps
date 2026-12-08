@@ -122,6 +122,11 @@ impl DeploymentsPlugin {
                      Docker's embedded DNS even when cluster DNS is enabled"
                 ),
             }
+            // The same host entries the legacy deployer gives its containers
+            // (the PostgreSQL HA primary endpoint).
+            config.node_hosts = context
+                .get_service::<temps_workload::HostsSource>()
+                .map(|hosts| hosts.as_ref().clone());
         }
         let placement = context.get_service::<crate::services::WorkloadPlacementService>();
 
@@ -466,6 +471,10 @@ impl TempsPlugin for DeploymentsPlugin {
             );
             // Register so other plugins (e.g. workspace) can resolve it via the service registry.
             context.register_service(deployment_token_service.clone());
+            // Mints the `TEMPS_API_TOKEN` of project-attached workspace sandboxes.
+            let sandbox_api_tokens: Arc<dyn temps_core::SandboxApiTokenIssuer> =
+                deployment_token_service.clone();
+            context.register_service(sandbox_api_tokens);
 
             // Create DatabaseCronConfigService to manage cron jobs
             let database_cron_service = Arc::new(
@@ -625,6 +634,17 @@ impl TempsPlugin for DeploymentsPlugin {
                 .with_config_service(config_service.clone())
                 .with_orphan_sweeper(orphan_sweeper),
             );
+            // Checkouts that older versions left in /tmp. In the background:
+            // the first sweep may delete gigabytes and must not delay startup.
+            #[cfg(target_os = "linux")]
+            crate::scratch::sweep::ScratchSweeper::new(
+                &crate::scratch::DeploymentScratchRoot::new(&config_service.data_dir()),
+                Arc::new(crate::scratch::sweep::DockerContainerMounts::new(
+                    docker_handle.clone(),
+                )),
+                Arc::new(crate::scratch::sweep::DatabaseRecords::new(db.clone())),
+            )
+            .spawn();
             // The cleanup scheduler prunes images, containers and build cache
             // on THIS host's Docker daemon. With no local workloads there is
             // nothing of ours on it to prune, so the nightly sweep would only
@@ -673,12 +693,14 @@ impl TempsPlugin for DeploymentsPlugin {
             // compose executor as "nothing Compose-managed to sweep" and
             // skips it, rather than needing an `Option` threaded through.
             if let Some(docker) = docker_handle.cloned() {
-                deployment_service.set_compose_executor(Arc::new(
-                    temps_deployer::compose::ComposeExecutor::new(
-                        docker,
-                        config_service.data_dir(),
-                    ),
-                ));
+                let mut executor = temps_deployer::compose::ComposeExecutor::new(
+                    docker,
+                    config_service.data_dir(),
+                );
+                if let Some(hosts) = context.get_service::<temps_workload::HostsSource>() {
+                    executor = executor.with_node_hosts(hosts.as_ref().clone());
+                }
+                deployment_service.set_compose_executor(Arc::new(executor));
             } else {
                 tracing::info!(
                     "local workloads are disabled for this process; Compose-managed \
@@ -1022,6 +1044,13 @@ impl TempsPlugin for DeploymentsPlugin {
             runtime_health
                 .set_alarm_service(context.require_service::<temps_monitoring::AlarmService>());
             runtime_health.start();
+            // A failover recovery redeploy that fails raises an alarm instead
+            // of leaving the environment down without a word.
+            std::sync::Arc::new(crate::services::FailoverRecoveryAlarms::new(
+                context.require_service::<sea_orm::DatabaseConnection>(),
+                context.require_service::<temps_monitoring::AlarmService>(),
+            ))
+            .spawn(context.require_service::<dyn temps_core::JobQueue>());
             wire_egress_recording(context).await;
             // Runs after every plugin has registered its services, so this
             // is the first point at which an optional DeploymentGate (e.g.
@@ -1226,7 +1255,7 @@ impl TempsPlugin for DeploymentsPlugin {
         let workflow_planner = Arc::new(WorkflowPlanner::new(
             db.clone(),
             log_service.clone(),
-            external_service_manager,
+            external_service_manager.clone(),
             config_service.clone(),
             dsn_service,
             encryption_service,
@@ -1448,6 +1477,11 @@ impl TempsPlugin for DeploymentsPlugin {
                 config_service.clone(),
                 encryption_service.clone(),
             )),
+            lost_node_members: Arc::new(
+                crate::services::lost_node_members::ManagedLostNodeMembers::new(
+                    external_service_manager.clone(),
+                ),
+            ),
         });
         let ci_admin_routes = handlers::ci_dispatch::admin_routes().with_state(Arc::new(
             handlers::ci_dispatch::CiAdminState {
@@ -1656,6 +1690,9 @@ impl TempsPlugin for DeploymentsPlugin {
         nodes_schema
             .merge(<handlers::node_operations::NodeOperationsApiDoc as UtoimaOpenApi>::openapi());
         nodes_schema.merge(<handlers::cluster_dns::ClusterDnsApiDoc as UtoimaOpenApi>::openapi());
+        nodes_schema.merge(
+            <handlers::primary_endpoints::PrimaryEndpointsApiDoc as UtoimaOpenApi>::openapi(),
+        );
         let node_state_schema = <handlers::node_state::NodeStateApiDoc as UtoimaOpenApi>::openapi();
         let deployment_tokens_schema =
             <handlers::deployment_tokens::DeploymentTokensApiDoc as UtoimaOpenApi>::openapi();

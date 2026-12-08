@@ -11,6 +11,7 @@
 //! - `naming`: display-name validation, slug generation and renames
 //! - `guards`: reserved-slug claims, Docker-socket grants and tenant ceilings
 //! - `queries`: project reads, search, pagination and statistics
+//! - `live_status`: whether each listed project serves a deployment now
 //! - `project_settings`: project, deployment and Compose-security settings updates
 //! - `git_settings`: Git source updates
 //! - `source_directory`: project root-directory validation
@@ -32,8 +33,8 @@ use tracing::{error, info, warn};
 
 use sea_orm::{
     prelude::Uuid, sea_query::LockType, ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait,
-    DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect,
-    RelationTrait, Set, Statement, TransactionTrait,
+    DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, QuerySelect, RelationTrait, Set,
+    Statement, TransactionTrait,
 };
 use temps_core::{
     ForceRouteReloadJob, Job, ProjectCreatedJob, ProjectDeletedJob, ProjectUpdatedJob,
@@ -65,6 +66,7 @@ mod delivery;
 mod git_settings;
 mod guards;
 mod hosting;
+mod live_status;
 mod naming;
 mod pipeline;
 mod presets;
@@ -78,6 +80,7 @@ mod webhooks;
 use super::{compose_security, data_purge, types};
 use delivery::{chosen_delivery_provider, delivery_provider_label};
 use git_settings::would_desync_git_url;
+pub use live_status::EnvironmentLiveStatus;
 use naming::{slugify, validate_project_name};
 use presets::{
     apply_resolved_preset, compose_public_ports, fold_top_level_build_settings_onto_stored,
@@ -107,6 +110,21 @@ pub enum ProjectOrder {
     /// Newest first, deployed or not: what a caller watching for a project
     /// just created reads, since it may not have deployed yet.
     Created,
+}
+
+/// Which projects a list may contain, applied to its total as well.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProjectVisibility<'a> {
+    /// Projects the caller may not see.
+    pub hidden: &'a [i32],
+    /// The only projects the list may contain, when it is limited to some.
+    pub only: Option<&'a [i32]>,
+}
+
+impl<'a> ProjectVisibility<'a> {
+    pub fn excluding(hidden: &'a [i32]) -> Self {
+        Self { hidden, only: None }
+    }
 }
 
 /// Optional group membership filter for [`ProjectService::get_projects_paginated_excluding_search`].

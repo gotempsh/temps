@@ -42,7 +42,7 @@ pub(crate) fn deployment_token_may_access(token_project_id: i32, project_ids: &[
 }
 
 fn caller_is_instance_admin(auth: &temps_auth::AuthContext) -> bool {
-    auth.is_admin() || auth.has_role(&temps_auth::Role::PlatformAdmin)
+    auth.bypasses_project_membership()
 }
 
 fn access_denied(what: &str, id: i32, operation: &str) -> Problem {
@@ -152,6 +152,150 @@ pub(crate) async fn require_services_access(
     }
 
     Ok(scopes)
+}
+
+/// Deny unless the caller may act on **every** project linked to each of
+/// `service_ids`.
+///
+/// A whole-server backup or restore reads or writes the data of every
+/// project linked to the server, so on a server shared by several projects
+/// (one database each) access to one of them is not enough: an owner of one
+/// app could otherwise restore the shared server into a new service and read
+/// every other app's data. A server linked to one project behaves exactly
+/// like [`require_services_access`]; a shared one needs access to all of its
+/// projects, which in practice means an instance administrator. A service
+/// linked to no project stays administrator-only.
+pub(crate) async fn require_whole_services_access(
+    app_state: &BackupAppState,
+    auth: &temps_auth::AuthContext,
+    service_ids: &[i32],
+    required_permission: Permission,
+    what: &str,
+    operation: &str,
+) -> Result<(), Problem> {
+    if caller_is_instance_admin(auth) {
+        return Ok(());
+    }
+    let token_project_id = auth.project_id();
+    if token_project_id.is_none() && app_state.project_access_checker.is_none() {
+        return Ok(());
+    }
+    let scopes = app_state
+        .backup_service
+        .project_scopes_for_services(service_ids)
+        .await
+        .map_err(Problem::from)?;
+    let decisions = match token_project_id {
+        Some(project_id) => scopes
+            .iter()
+            .flat_map(|scope| scope.project_ids.iter().copied())
+            .map(|candidate| (candidate, candidate == project_id))
+            .collect(),
+        None => {
+            let checker = app_state
+                .project_access_checker
+                .as_deref()
+                .ok_or_else(|| authorization_configuration_error(what, operation))?;
+            project_permission_decisions(
+                checker,
+                auth.user_id(),
+                scopes
+                    .iter()
+                    .flat_map(|scope| scope.project_ids.iter().copied()),
+                required_permission,
+                what,
+                operation,
+            )
+            .await?
+        }
+    };
+    for scope in &scopes {
+        if !whole_service_granted(&scope.project_ids, &decisions) {
+            return Err(whole_service_denied(what, scope, operation));
+        }
+    }
+    Ok(())
+}
+
+/// Every project linked to the service is granted, and there is at least
+/// one: an unlinked service belongs to the administrators.
+fn whole_service_granted(project_ids: &[i32], decisions: &BTreeMap<i32, bool>) -> bool {
+    !project_ids.is_empty()
+        && project_ids
+            .iter()
+            .all(|project_id| decisions.get(project_id) == Some(&true))
+}
+
+fn whole_service_denied(what: &str, scope: &ServiceProjectScope, operation: &str) -> Problem {
+    let detail = if scope.project_ids.len() > 1 {
+        format!(
+            "The {what} ({}) is shared by {} projects, so a whole-server {operation} needs \
+             access to every one of them. Back up or restore your project's own database \
+             with /projects/{{project_id}}/databases instead",
+            scope.service_id,
+            scope.project_ids.len()
+        )
+    } else {
+        format!(
+            "You do not have access to the {what} ({}) involved in this {operation}",
+            scope.service_id
+        )
+    };
+    problemdetails::new(StatusCode::FORBIDDEN)
+        .with_title("Insufficient Permissions")
+        .with_detail(detail)
+}
+
+/// Deny unless the caller holds `required_permission` on every one of
+/// `project_ids` (other projects that share a database with the one in the
+/// route). Instance administrators and plain OSS pass; a deployment token
+/// passes only for its own project.
+pub(crate) async fn require_permission_on_projects(
+    project_access_checker: Option<&dyn temps_core::ProjectAccessChecker>,
+    auth: &temps_auth::AuthContext,
+    project_ids: &[i32],
+    required_permission: Permission,
+    resource: &str,
+    operation: &str,
+) -> Result<(), Problem> {
+    if project_ids.is_empty() || caller_is_instance_admin(auth) {
+        return Ok(());
+    }
+    let denied = || {
+        problemdetails::new(StatusCode::FORBIDDEN)
+            .with_title("Insufficient Permissions")
+            .with_detail(format!(
+                "The {resource} is shared with projects {project_ids:?}; to {operation} it you \
+                 need the {required_permission} permission in each of them"
+            ))
+    };
+    if let Some(token_project_id) = auth.project_id() {
+        return if project_ids.iter().all(|id| *id == token_project_id) {
+            Ok(())
+        } else {
+            Err(denied())
+        };
+    }
+    let Some(checker) = project_access_checker else {
+        return Ok(());
+    };
+    let decisions = project_permission_decisions(
+        checker,
+        auth.user_id(),
+        project_ids.iter().copied(),
+        required_permission,
+        resource,
+        operation,
+    )
+    .await?;
+    if project_ids
+        .iter()
+        .all(|project_id| decisions.get(project_id) == Some(&true))
+    {
+        Ok(())
+    } else {
+        Err(denied())
+    }
 }
 
 /// The projects linked to `service_id` whose names the caller may see.
@@ -1352,5 +1496,142 @@ mod tests {
         .expect_err("coarse fallback error must fail closed");
 
         assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    // ── Whole-server backups and restores of a shared server ─────────────
+
+    fn link(service_id: i32, project_id: i32) -> temps_entities::project_services::Model {
+        let now = chrono::Utc::now();
+        temps_entities::project_services::Model {
+            id: project_id,
+            project_id,
+            service_id,
+            database_provisioning_mode: "project".to_string(),
+            custom_database_name: None,
+            env_aliases: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    /// The state for a service linked to `projects`, for a team member with
+    /// `backups:*` in each project of `granted`.
+    fn whole_server_state(
+        projects: &[i32],
+        granted: &[i32],
+    ) -> std::sync::Arc<crate::handlers::types::BackupAppState> {
+        let db = std::sync::Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([projects
+                    .iter()
+                    .map(|project_id| link(17, *project_id))
+                    .collect::<Vec<_>>()])
+                .into_connection(),
+        );
+        let every_backup_permission = Some(vec![
+            Permission::BackupsRead.to_string(),
+            Permission::BackupsCreate.to_string(),
+            Permission::BackupsWrite.to_string(),
+        ]);
+        let checker = permission_batch_checker(
+            projects
+                .iter()
+                .map(|project_id| {
+                    let permissions = if granted.contains(project_id) {
+                        every_backup_permission.clone()
+                    } else {
+                        Some(Vec::new())
+                    };
+                    (*project_id, permissions)
+                })
+                .collect(),
+            BTreeMap::new(),
+        );
+        crate::handlers::test_support::test_state(
+            db,
+            std::sync::Arc::new(crate::handlers::test_support::RecordingAuditLogger::default()),
+            Some(std::sync::Arc::new(checker)),
+        )
+    }
+
+    async fn whole_server(
+        state: &crate::handlers::types::BackupAppState,
+        auth: &temps_auth::AuthContext,
+    ) -> Result<(), Problem> {
+        require_whole_services_access(
+            state,
+            auth,
+            &[17],
+            Permission::BackupsWrite,
+            "external service",
+            "restore",
+        )
+        .await
+    }
+
+    fn member() -> temps_auth::AuthContext {
+        temps_auth::AuthContext::new_session(nv1_user(), temps_auth::Role::User)
+    }
+
+    #[tokio::test]
+    async fn a_member_of_one_project_cannot_restore_a_whole_shared_server() {
+        let problem = whole_server(&whole_server_state(&[7, 8], &[7]), &member())
+            .await
+            .expect_err("the server also holds project 8's data");
+        assert_eq!(problem.status_code, StatusCode::FORBIDDEN);
+        let detail = problem.body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("shared by 2 projects"), "{detail}");
+        assert!(
+            detail.contains("/projects/{project_id}/databases"),
+            "{detail}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_member_of_every_linked_project_may_restore_the_whole_server() {
+        assert!(
+            whole_server(&whole_server_state(&[7, 8], &[7, 8]), &member())
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_linked_to_one_project_stays_that_projects() {
+        assert!(whole_server(&whole_server_state(&[7], &[7]), &member())
+            .await
+            .is_ok());
+        assert!(whole_server(&whole_server_state(&[7], &[]), &member())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn a_server_linked_to_no_project_is_for_administrators() {
+        assert!(whole_server(&whole_server_state(&[], &[]), &member())
+            .await
+            .is_err());
+        let admin = temps_auth::AuthContext::new_session(nv1_user(), temps_auth::Role::Admin);
+        assert!(whole_server(&whole_server_state(&[7, 8], &[]), &admin)
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_deployment_token_cannot_restore_a_shared_server() {
+        let token = temps_auth::AuthContext::new_deployment_token(
+            7,
+            None,
+            None,
+            1,
+            "deploy".to_string(),
+            vec![temps_entities::deployment_tokens::DeploymentTokenPermission::FullAccess],
+        );
+        assert!(whole_server(&whole_server_state(&[7, 8], &[]), &token)
+            .await
+            .is_err());
+        assert!(whole_server(&whole_server_state(&[7], &[]), &token)
+            .await
+            .is_ok());
     }
 }

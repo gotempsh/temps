@@ -978,6 +978,14 @@ impl TempsPlugin for AgentsPlugin {
                                 "validate existing sandbox isolation: {error}"
                             ))
                         })?;
+                    // Data networks of sandboxes that no longer exist: best
+                    // effort, so after start-up rather than before it.
+                    tokio::spawn({
+                        let provider = provider.clone();
+                        async move {
+                            provider.release_orphaned_data_networks().await;
+                        }
+                    });
                     tracing::info!(
                         "Docker sandbox provider initialized (image built on demand at first agent run)"
                     );

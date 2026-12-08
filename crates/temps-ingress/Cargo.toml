@@ -19,11 +19,13 @@ temps-routes = { path = "../temps-routes" }
 temps-config = { path = "../temps-config" }
 temps-domains = { path = "../temps-domains" }
 temps-projects = { path = "../temps-projects" }
+temps-alarms = { path = "../temps-alarms" }
 
 async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true
 chrono.workspace = true
+futures.workspace = true
 uuid.workspace = true
 hex.workspace = true
 rand.workspace = true

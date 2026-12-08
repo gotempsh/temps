@@ -16,11 +16,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
+use futures::future::join_all;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, Set,
+    QueryOrder, QuerySelect, Set,
 };
 use serde_json::Value;
+
+use super::probe_cache::{ProbeMode, Probes};
 use temps_config::ConfigService;
 use temps_core::public_hostname::PublicHostnameStrategy;
 use temps_core::tailnet::TailscaleReport;
@@ -53,6 +56,7 @@ use tracing::{info, warn};
 
 use super::access::{self as access_api, AccessPolicyAnswer, ACCESS_TUNNEL_ONLY};
 use super::access_service::AccessProviderService;
+use super::certificate_check;
 use super::compute::{
     address_reachability, control_plane_origin, is_local_only, needs_lookup, overall_state,
     summary, AddressFacts, AddressInput, ControlPlaneHost, ControlPlaneOrigin, DirectIngress,
@@ -115,7 +119,10 @@ const CHOICE_ORDER: [(Audience, GateKind); 5] = [
 /// How often orphaned runs are reconciled and expired plans purged.
 pub const RECONCILE_EVERY: Duration = Duration::from_secs(60);
 const RECOVERING: &str = "Recovering an interrupted setup: Temps is checking what its unfinished \
-                          steps made before it can be resumed or undone.";
+                              steps made before it can be resumed or undone.";
+
+/// The states of a run something is carrying, or must recover.
+const UNFINISHED: [&str; 3] = ["running", "undoing", "recovering"];
 
 #[derive(Debug, Error)]
 pub enum ReachabilityError {
@@ -131,6 +138,8 @@ pub enum ReachabilityError {
     Database(#[from] sea_orm::DbErr),
     #[error("Could not read the settings: {0}")]
     Settings(String),
+    #[error("Could not read the settings: {0}")]
+    Config(#[from] temps_config::ConfigServiceError),
     #[error("Could not read this Temps install's id, which marks what it owns: {0}")]
     InstallId(String),
     /// The plan no longer matches the cluster: nothing was created, and
@@ -168,6 +177,7 @@ impl From<ReachabilityError> for temps_core::problemdetails::Problem {
             | ReachabilityError::Stale { .. }
             | ReachabilityError::Database(_)
             | ReachabilityError::Settings(_)
+            | ReachabilityError::Config(_)
             | ReachabilityError::InstallId(_) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "Reachability Error")
             }
@@ -196,6 +206,75 @@ pub struct ReachabilityDeps {
     pub public_address: Arc<dyn temps_core::server_public_address::ServerPublicAddress>,
 }
 
+/// A run's or an undo's hold on its environment, from before it changes
+/// anything until it is over. Dropping it, however that ends (done, failed,
+/// panicked, or cancelled with its request while starting), frees the
+/// environment for other runs and forgets the answers cached for it: what
+/// changed answers differently now. A run left `running` by one that ended
+/// early is then the reconciler's to recover.
+struct EnvironmentClaim {
+    active: Arc<Mutex<HashSet<i32>>>,
+    probes: Arc<Probes>,
+    environment_id: i32,
+}
+
+impl EnvironmentClaim {
+    /// Hold the environment for a new run, a resume or an undo. `busy` says
+    /// what is holding it when something is.
+    ///
+    /// Held before looking for an unfinished run, so a run that is still
+    /// going answers `busy`; one nothing carries any more (cancelled while it
+    /// was being recorded, or cut off by a restart) is refused until the
+    /// reconciler has settled what it made. Starting before that could make
+    /// the same things twice, and would keep the reconciler away from it.
+    async fn for_run(
+        db: &sea_orm::DatabaseConnection,
+        active: &Arc<Mutex<HashSet<i32>>>,
+        probes: &Arc<Probes>,
+        environment_id: i32,
+        busy: &str,
+    ) -> Result<Self, ReachabilityError> {
+        let claim = Self::take(active, probes, environment_id)?
+            .ok_or_else(|| ReachabilityError::Conflict(busy.to_string()))?;
+        let unfinished = reachability_runs::Entity::find()
+            .filter(reachability_runs::Column::EnvironmentId.eq(environment_id))
+            .filter(reachability_runs::Column::State.is_in(UNFINISHED))
+            .one(db)
+            .await?;
+        if unfinished.is_some() {
+            return Err(ReachabilityError::Conflict(format!(
+                "{RECOVERING} Try again in a minute."
+            )));
+        }
+        Ok(claim)
+    }
+
+    /// Hold the environment, unless something already does.
+    fn take(
+        active: &Arc<Mutex<HashSet<i32>>>,
+        probes: &Arc<Probes>,
+        environment_id: i32,
+    ) -> Result<Option<Self>, ReachabilityError> {
+        let mut held = active
+            .lock()
+            .map_err(|_| ReachabilityError::Conflict("Try again in a moment.".into()))?;
+        Ok(held.insert(environment_id).then(|| Self {
+            active: Arc::clone(active),
+            probes: Arc::clone(probes),
+            environment_id,
+        }))
+    }
+}
+
+impl Drop for EnvironmentClaim {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.active.lock() {
+            active.remove(&self.environment_id);
+        }
+        self.probes.forget_environment(self.environment_id);
+    }
+}
+
 pub struct ReachabilityService {
     pub(super) deps: Arc<ReachabilityDeps>,
     http: reqwest::Client,
@@ -206,6 +285,9 @@ pub struct ReachabilityService {
     timing: Timing,
     /// The providers whose steps runs hand over (ADR-117 D3).
     providers: ProviderRegistry,
+    /// What addresses answered lately, for reads of an environment's
+    /// reachability (see [`super::probe_cache`]).
+    probes: Arc<Probes>,
 }
 
 /// The environment and project a request is about.
@@ -233,7 +315,7 @@ pub(super) struct Gathered {
 
 impl ReachabilityService {
     pub fn new(deps: ReachabilityDeps) -> Self {
-        let http = reqwest::Client::builder()
+        let http = temps_core::http_client::client_builder()
             .timeout(Duration::from_secs(20))
             .build()
             .unwrap_or_default();
@@ -244,6 +326,7 @@ impl ReachabilityService {
             active: Arc::new(Mutex::new(HashSet::new())),
             timing: Timing::default(),
             providers: ProviderRegistry::builtin(),
+            probes: Arc::new(Probes::default()),
         }
     }
 
@@ -296,7 +379,7 @@ impl ReachabilityService {
             Err(error) => warn!(%error, "could not purge expired reachability plans"),
         }
         let orphans = match reachability_runs::Entity::find()
-            .filter(reachability_runs::Column::State.is_in(["running", "undoing", "recovering"]))
+            .filter(reachability_runs::Column::State.is_in(UNFINISHED))
             .all(db)
             .await
         {
@@ -461,11 +544,7 @@ impl ReachabilityService {
     }
 
     pub(super) async fn settings(&self) -> Result<temps_config::AppSettings, ReachabilityError> {
-        self.deps
-            .config
-            .get_settings()
-            .await
-            .map_err(|e| ReachabilityError::Settings(e.to_string()))
+        Ok(self.deps.config.get_settings().await?)
     }
 
     /// Every address attached to the environment: the generated hostname,
@@ -978,83 +1057,189 @@ impl ReachabilityService {
         facts
     }
 
+    /// Judge each of `addresses`. The network checks of different addresses
+    /// run at once, so a read waits for the slowest one, not for their sum;
+    /// `mode` says whether a recent answer `environment_id` was given may
+    /// stand in for one (see [`super::probe_cache`]).
     pub(super) async fn judge(
         &self,
+        environment_id: i32,
         addresses: &[AddressInput],
         directs: &[DirectIngress],
         deployed: bool,
         environment_name: &str,
+        mode: ProbeMode,
     ) -> Vec<AddressReachability> {
         let hosts: Vec<String> = addresses.iter().map(|a| a.address.clone()).collect();
         let tunnels = self.tunnel_states(&hosts).await;
         let managed = self.temps_managed(&hosts).await;
         let privates = self.private_facts(addresses).await;
-        let mut verdicts = Vec::with_capacity(addresses.len());
-        for input in addresses {
-            let tunnel = tunnels.get(&input.address).cloned();
-            let resolution = if needs_lookup(&input.address, deployed, tunnel.as_ref()) {
-                match resolve(&input.address).await {
-                    Ok(ips) if ips.is_empty() => Resolution::NoRecord,
-                    Ok(ips) => Resolution::Ips(ips),
-                    Err(error) => Resolution::Failed(error),
-                }
-            } else {
-                Resolution::Skipped
-            };
-            let facts = AddressFacts {
-                input: input.clone(),
-                tunnel,
-                resolution,
-                temps_managed_dns: managed.contains(&input.address),
-                private: privates.get(&input.address).cloned(),
-            };
-            let mut verdict = address_reachability(&facts, directs, deployed, environment_name);
-            // DNS cannot tell for an address behind a CDN or proxy: ask it.
-            if super::forward_check::applies(&verdict, &facts.resolution) {
-                let probe = super::forward_check::probe(
-                    &verdict.address,
-                    &self.deps.config.get_server_config().encryption_key,
-                )
-                .await;
-                verdict = super::forward_check::judged(verdict, probe);
-            }
-            verdicts.push(verdict);
-        }
-        // ADR 065 D10: a signed-in address is reachable only when what
-        // answers there is its gate.
+        let key = self.deps.config.get_server_config().encryption_key.clone();
+        // ADR 065 D10 and ADR 070 D4 settings, read once: each address then
+        // runs all its checks in one future, so no address waits on
+        // another's DNS before its gate or plain-HTTP check.
         let gates = self.signed_in_gates(&hosts).await;
-        for verdict in &mut verdicts {
-            let Some((gate, team_domain)) = gates.get(&verdict.address) else {
-                continue;
-            };
-            if verdict.audience == Audience::SignedIn
-                && verdict.state == super::model::ReachState::Reachable
-            {
-                let probe = super::gate_check::probe(
-                    &verdict.address,
-                    *gate,
-                    team_domain.as_deref(),
-                    &self.deps.config.get_server_config().encryption_key,
-                )
-                .await;
-                *verdict = super::gate_check::judged(verdict.clone(), probe);
-            }
-        }
-        // ADR 070 D4: what a tunnel address answers on plain HTTP, against
-        // what the user chose for it.
         let policies = self.http_policies(&hosts).await;
-        for verdict in &mut verdicts {
-            if super::http_check::applies(verdict) {
-                let policy = policies.get(&verdict.address).copied();
-                let probe = if super::http_check::wants_probe(policy) {
-                    Some(super::http_check::probe(&verdict.address).await)
+        let judged = join_all(addresses.iter().map(|input| {
+            let tunnel = tunnels.get(&input.address).cloned();
+            let temps_managed_dns = managed.contains(&input.address);
+            let private = privates.get(&input.address).cloned();
+            let gate = gates.get(&input.address).cloned();
+            let policy = policies.get(&input.address).copied();
+            let key = key.clone();
+            async move {
+                let resolution = if needs_lookup(&input.address, deployed, tunnel.as_ref()) {
+                    match self
+                        .probes
+                        .lookup(environment_id, &input.address, mode)
+                        .await
+                    {
+                        Ok(ips) if ips.is_empty() => Resolution::NoRecord,
+                        Ok(ips) => Resolution::Ips(ips),
+                        Err(error) => Resolution::Failed(error),
+                    }
                 } else {
-                    None
+                    Resolution::Skipped
                 };
-                *verdict = super::http_check::judged(verdict.clone(), policy, probe);
+                let facts = AddressFacts {
+                    input: input.clone(),
+                    tunnel,
+                    resolution,
+                    temps_managed_dns,
+                    private,
+                };
+                let verdict = address_reachability(&facts, directs, deployed, environment_name);
+                // DNS cannot tell for an address behind a CDN or proxy: ask it.
+                let mut verdict = if super::forward_check::applies(&verdict, &facts.resolution) {
+                    let probe = self
+                        .probes
+                        .forward(environment_id, &verdict.address, &key, mode)
+                        .await;
+                    super::forward_check::judged(verdict, probe)
+                } else {
+                    verdict
+                };
+                // ADR 065 D10: a signed-in address is reachable only when
+                // what answers there is its gate. Before the plain-HTTP
+                // check, so a failed gate is what the address reports.
+                if let Some((gate, team_domain)) = gate {
+                    if verdict.audience == Audience::SignedIn
+                        && verdict.state == super::model::ReachState::Reachable
+                    {
+                        let probe = self
+                            .probes
+                            .gate(
+                                environment_id,
+                                &verdict.address,
+                                gate,
+                                team_domain,
+                                &key,
+                                mode,
+                            )
+                            .await;
+                        verdict = super::gate_check::judged(verdict, probe);
+                    }
+                }
+                // ADR 070 D4: what a tunnel address answers on plain HTTP,
+                // against what the user chose for it.
+                if super::http_check::applies(&verdict) {
+                    let probe = if super::http_check::wants_probe(policy) {
+                        Some(
+                            self.probes
+                                .plain_http(environment_id, &verdict.address, mode)
+                                .await,
+                        )
+                    } else {
+                        None
+                    };
+                    verdict = super::http_check::judged(verdict, policy, probe);
+                }
+                (verdict, facts.resolution)
+            }
+        }))
+        .await;
+        self.judge_certificates(environment_id, judged, directs)
+            .await
+    }
+
+    /// The last word on the addresses Temps serves over HTTPS itself:
+    /// whether the certificate it answers with lets a visitor in
+    /// ([`super::certificate_check`]). Read from what is stored, in one
+    /// query, and only when some address is served that way. When it cannot
+    /// be read, an address whose certificate would have been judged is one
+    /// Temps cannot tell about just now: a database blip neither turns it
+    /// not reachable nor ends an outage its certificate opened.
+    async fn judge_certificates(
+        &self,
+        environment_id: i32,
+        judged: Vec<(AddressReachability, Resolution)>,
+        directs: &[DirectIngress],
+    ) -> Vec<AddressReachability> {
+        let unjudged = |judged: Vec<(AddressReachability, Resolution)>| {
+            judged.into_iter().map(|(verdict, _)| verdict).collect()
+        };
+        if !certificate_check::served_by_temps(&judged) {
+            return unjudged(judged);
+        }
+        let install = match self.certificate_install(environment_id).await {
+            Ok(install) => install,
+            Err(error) => {
+                warn!(%error, "could not tell who ends TLS; certificates were not judged");
+                return certificate_check::unread(judged, None, directs);
+            }
+        };
+        let hosts: Vec<String> = judged
+            .iter()
+            .map(|(verdict, _)| verdict.address.clone())
+            .collect();
+        let db = self.deps.db.as_ref();
+        let customs = certificate_check::custom_domains_judged(&judged, &install);
+        let read = async {
+            Ok::<_, sea_orm::DbErr>((
+                certificate_check::stored_certificates(db, &hosts).await?,
+                certificate_check::custom_domains_added(db, &customs).await?,
+            ))
+        };
+        match read.await {
+            Ok((rows, added)) => {
+                certificate_check::judge_all(judged, &install, directs, &rows, &added, Utc::now())
+            }
+            Err(error) => {
+                warn!(%error, "could not read the stored certificates; they were not judged");
+                certificate_check::unread(judged, Some(&install), directs)
             }
         }
-        verdicts
+    }
+
+    /// Who ends TLS on this install, and how the environment's generated
+    /// hosts are served.
+    async fn certificate_install(
+        &self,
+        environment_id: i32,
+    ) -> Result<certificate_check::Install, ReachabilityError> {
+        let settings = self.settings().await?;
+        let external_tls = self.deps.config.external_tls_enabled().await?;
+        let external_url = settings.external_url.as_deref();
+        // Only an install that links its apps over plain HTTP has to ask
+        // the environment whether it redirects to HTTPS all the same.
+        let generated_links_https = certificate_check::generated_hosts_use_https(external_url);
+        let force_https = if generated_links_https {
+            None
+        } else {
+            environments::Entity::find_by_id(environment_id)
+                .select_only()
+                .column(environments::Column::ForceHttps)
+                .into_tuple::<Option<bool>>()
+                .one(self.deps.db.as_ref())
+                .await?
+                .flatten()
+        };
+        Ok(certificate_check::Install {
+            external_tls,
+            on_demand: settings.on_demand_zone().ok(),
+            generated: certificate_check::generated_hosts(external_url, force_https),
+            generated_links_https,
+        })
     }
 
     /// The recorded HTTPS-only choice of each of `hosts` that has one
@@ -1176,10 +1361,12 @@ impl ReachabilityService {
         let directs = self.directs(&settings).await;
         let addresses = self
             .judge(
+                environment_id,
                 &gathered.addresses,
                 &directs,
                 gathered.deployed,
                 &scope.environment.name,
+                ProbeMode::Cached,
             )
             .await;
         let state = overall_state(&addresses);
@@ -1994,6 +2181,31 @@ impl ReachabilityService {
                             "DNS provider {id} is not an active Cloudflare account."
                         )));
                     }
+                    // D8 for a saved token: a DNS-only one cannot create the
+                    // tunnel, and this option has no field for another, so
+                    // refuse before anything starts rather than fail at
+                    // Cloudflare halfway through the run.
+                    let provider = self
+                        .deps
+                        .dns_providers
+                        .get(id)
+                        .await
+                        .map_err(IngressError::from)?;
+                    let credentials = self
+                        .deps
+                        .dns_providers
+                        .cloudflare_credentials(&provider)
+                        .map_err(IngressError::from)?;
+                    let checked =
+                        check_token(&self.http, &credentials.api_token, Some(&zone)).await;
+                    if let Some(refusal) = checked.saved_token_tunnel_refusal(&provider.name) {
+                        info!(
+                            dns_provider_id = id,
+                            %zone,
+                            "refused a new tunnel: the saved Cloudflare token lacks the tunnel permission"
+                        );
+                        return Err(ReachabilityError::Validation(refusal));
+                    }
                     Some(id)
                 };
                 let domain = tunnel_domain_for(&address, &zone);
@@ -2201,7 +2413,7 @@ impl ReachabilityService {
             ));
         }
 
-        self.claim(environment_id, &scope.environment.name).await?;
+        let claim = self.claim(environment_id, &scope.environment.name).await?;
         // The plan is used once: a second apply of it gets a new plan.
         let used = reachability_plans::Entity::update_many()
             .col_expr(
@@ -2215,15 +2427,12 @@ impl ReachabilityService {
         match used {
             Ok(done) if done.rows_affected == 1 => {}
             Ok(_) => {
-                self.release(environment_id);
+                drop(claim);
                 return Err(self
                     .stale(&scope, &facts, user_id, "That plan was already applied.")
                     .await);
             }
-            Err(error) => {
-                self.release(environment_id);
-                return Err(error.into());
-            }
+            Err(error) => return Err(error.into()),
         }
         let record = RunRecord::new(&input.steps);
         let now = Utc::now();
@@ -2250,24 +2459,12 @@ impl ReachabilityService {
         }
         .insert(db)
         .await;
-        let row = match inserted {
-            Ok(row) => row,
-            Err(error) => {
-                self.release(environment_id);
-                return Err(error.into());
-            }
-        };
+        let row = inserted?;
         input.run_id = row.id;
         // What a resume needs; the token is never part of it.
         let mut with_context: reachability_runs::ActiveModel = row.clone().into();
         with_context.context = Set(serde_json::to_value(&input).unwrap_or(Value::Null));
-        let row = match with_context.update(db).await {
-            Ok(row) => row,
-            Err(error) => {
-                self.release(environment_id);
-                return Err(error.into());
-            }
-        };
+        let row = with_context.update(db).await?;
         info!(
             run_id = row.id,
             project_id,
@@ -2276,7 +2473,7 @@ impl ReachabilityService {
             "starting a reachability run"
         );
         let view = run_view(&row);
-        self.spawn(input, None);
+        self.spawn(claim, input, None);
         Ok(view)
     }
 
@@ -2496,41 +2693,31 @@ impl ReachabilityService {
             .unwrap_or(base))
     }
 
-    /// One run at a time per environment, and none while one is recovering.
-    async fn claim(&self, environment_id: i32, name: &str) -> Result<(), ReachabilityError> {
-        let recovering = reachability_runs::Entity::find()
-            .filter(reachability_runs::Column::EnvironmentId.eq(environment_id))
-            .filter(reachability_runs::Column::State.eq(RunState::Recovering.as_str()))
-            .one(self.deps.db.as_ref())
-            .await?;
-        if recovering.is_some() {
-            return Err(ReachabilityError::Conflict(format!(
-                "{RECOVERING} Try again in a minute."
-            )));
-        }
-        let mut active = self
-            .active
-            .lock()
-            .map_err(|_| ReachabilityError::Conflict("Try again in a moment.".into()))?;
-        if !active.insert(environment_id) {
-            return Err(ReachabilityError::Conflict(format!(
-                "{name} is already being set up. Wait for that run to finish."
-            )));
-        }
-        Ok(())
+    /// One run at a time per environment, and none while one is unfinished.
+    async fn claim(
+        &self,
+        environment_id: i32,
+        name: &str,
+    ) -> Result<EnvironmentClaim, ReachabilityError> {
+        EnvironmentClaim::for_run(
+            self.deps.db.as_ref(),
+            &self.active,
+            &self.probes,
+            environment_id,
+            &format!("{name} is already being set up. Wait for that run to finish."),
+        )
+        .await
     }
 
-    /// Carry out `input` in the background: from the start, or on from
-    /// `record`.
-    fn spawn(&self, input: RunInput, record: Option<RunRecord>) {
+    /// Carry out `input` in the background, holding `claim` until it is
+    /// over: from the start, or on from `record`.
+    fn spawn(&self, claim: EnvironmentClaim, input: RunInput, record: Option<RunRecord>) {
         let ops = self.ops(Some(input.project_id), Some(input.environment_id));
         let sink = DbSink {
             db: self.deps.db.clone(),
             run_id: input.run_id,
         };
-        let active = self.active.clone();
         let timing = self.timing;
-        let environment_id = input.environment_id;
         tokio::spawn(async move {
             let record = match record {
                 None => execute(&input, &ops, &sink, timing).await,
@@ -2541,9 +2728,7 @@ impl ReachabilityService {
                 state = record.state.as_str(),
                 "reachability run finished"
             );
-            if let Ok(mut active) = active.lock() {
-                active.remove(&environment_id);
-            }
+            drop(claim);
         });
     }
 
@@ -2652,32 +2837,20 @@ impl ReachabilityService {
             let credential = self.tailnet.pasted_credential(answer, true).await?;
             input.tailscale_credential = Some(credential);
         }
-        self.claim(environment_id, &scope.environment.name).await?;
+        let claim = self.claim(environment_id, &scope.environment.name).await?;
         let mut active: reachability_runs::ActiveModel = row.into();
         active.state = Set(RunState::Running.as_str().to_string());
         active.error = Set(None);
         active.updated_at = Set(Utc::now());
         active.finished_at = Set(None);
-        let row = match active.update(self.deps.db.as_ref()).await {
-            Ok(row) => row,
-            Err(error) => {
-                self.release(environment_id);
-                return Err(error.into());
-            }
-        };
+        let row = active.update(self.deps.db.as_ref()).await?;
         info!(
             run_id,
             project_id, environment_id, "resuming a reachability run"
         );
         let view = run_view(&row);
-        self.spawn(input, Some(record));
+        self.spawn(claim, input, Some(record));
         Ok(view)
-    }
-
-    fn release(&self, environment_id: i32) {
-        if let Ok(mut active) = self.active.lock() {
-            active.remove(&environment_id);
-        }
     }
 
     async fn find_run(
@@ -2757,17 +2930,16 @@ impl ReachabilityService {
                 "Nothing is left to undo: everything this run created is already gone.".into(),
             ));
         }
-        {
-            let mut active = self
-                .active
-                .lock()
-                .map_err(|_| ReachabilityError::Conflict("Try again in a moment.".into()))?;
-            if !active.insert(environment_id) {
-                return Err(ReachabilityError::Conflict(
-                    "Another run on this environment is going. Wait for it to finish.".into(),
-                ));
-            }
-        }
+        // Held until the undo ends: done, failed, or cancelled with its
+        // request after removing some of what the run created.
+        let claim = EnvironmentClaim::for_run(
+            self.deps.db.as_ref(),
+            &self.active,
+            &self.probes,
+            environment_id,
+            "Another run on this environment is going. Wait for it to finish.",
+        )
+        .await?;
         let ops = self.ops(row.project_id, row.environment_id);
         let mut journal = record.journal.clone();
         let sink = DbSink {
@@ -2775,7 +2947,7 @@ impl ReachabilityService {
             run_id: row.id,
         };
         let outcome = undo(&mut journal, &ops, row.id, &sink).await;
-        self.release(environment_id);
+        drop(claim);
         let mut all = record.undo.clone();
         let failed: Vec<String> = outcome
             .results
@@ -3026,7 +3198,7 @@ fn password_protected(project: &projects::Model, environment: &environments::Mod
 }
 
 pub async fn private_rule(
-    db: &DatabaseConnection,
+    db: &sea_orm::DatabaseConnection,
     project_id: i32,
     environment_id: i32,
 ) -> Result<Option<PrivateAllowList>, sea_orm::DbErr> {
@@ -3713,9 +3885,7 @@ impl RunOps for LiveOps {
 
     async fn certificate_exists(&self, host: &str) -> Result<bool, String> {
         let mut names = vec![host.to_string()];
-        if let Some((_, parent)) = host.split_once('.') {
-            names.push(format!("*.{parent}"));
-        }
+        names.extend(domains::wildcard_covering(host));
         Ok(domains::Entity::find()
             .filter(domains::Column::Domain.is_in(names))
             .filter(domains::Column::Status.starts_with("active"))
@@ -3784,6 +3954,7 @@ impl RunOps for LiveOps {
             active: Arc::new(Mutex::new(HashSet::new())),
             timing: Timing::default(),
             providers: self.providers.clone(),
+            probes: Arc::new(Probes::default()),
         };
         let directs = match service.settings().await {
             Ok(settings) => service.directs(&settings).await,
@@ -3817,7 +3988,14 @@ impl RunOps for LiveOps {
                 }),
         };
         service
-            .judge(&[input], &directs, true, "the environment")
+            .judge(
+                self.environment_id.unwrap_or_default(),
+                &[input],
+                &directs,
+                true,
+                "the environment",
+                ProbeMode::Fresh,
+            )
             .await
             .into_iter()
             .next()
@@ -5004,5 +5182,121 @@ mod tests {
             ways_in.check_move_off("unrelated.example.com").await,
             Ok(())
         );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_undo_frees_its_environment() {
+        let active = Arc::new(Mutex::new(HashSet::from([7, 8])));
+        let undo = {
+            let claim = EnvironmentClaim {
+                active: Arc::clone(&active),
+                probes: Arc::new(Probes::default()),
+                environment_id: 7,
+            };
+            async move {
+                // The request goes away while the undo waits here.
+                std::future::pending::<()>().await;
+                drop(claim);
+            }
+        };
+        let cancelled = tokio::time::timeout(Duration::from_millis(10), undo).await;
+        assert!(cancelled.is_err(), "the undo should still be waiting");
+
+        let active = active.lock().expect("active environments");
+        assert!(
+            !active.contains(&7),
+            "a cancelled undo kept its environment busy"
+        );
+        assert!(
+            active.contains(&8),
+            "another environment's run was freed too"
+        );
+    }
+
+    /// A run holds its environment from the claim, through the writes that
+    /// record it, to the end of the task that carries it out.
+    #[tokio::test]
+    async fn a_run_frees_its_environment_however_it_ends() {
+        let active = Arc::new(Mutex::new(HashSet::new()));
+        let probes = Arc::new(Probes::default());
+        let take = || EnvironmentClaim::take(&active, &probes, 7).expect("lock");
+
+        // Cancelled with its request while it is being recorded.
+        let claim = take().expect("free");
+        assert!(take().is_none(), "one run at a time");
+        let start = async move {
+            std::future::pending::<()>().await;
+            drop(claim);
+        };
+        assert!(tokio::time::timeout(Duration::from_millis(10), start)
+            .await
+            .is_err());
+
+        // A write fails before the run starts.
+        let start = {
+            let claim = take().expect("a cancelled start kept its environment busy");
+            async move {
+                let _claim = claim;
+                Err::<(), _>("the database went away")
+            }
+        };
+        assert!(start.await.is_err());
+
+        // The task carrying it out panics.
+        let claim = take().expect("a failed start kept its environment busy");
+        let run = tokio::spawn(async move {
+            let _claim = claim;
+            panic!("a step panicked");
+        });
+        assert!(run.await.is_err());
+        assert!(take().is_some(), "a panicked run kept its environment busy");
+    }
+
+    /// A run cancelled after its row was written leaves the row `running`
+    /// with nothing carrying it: the next one waits for the reconciler.
+    #[tokio::test]
+    async fn an_environment_with_an_unfinished_run_nothing_carries_is_not_claimed() {
+        let active = Arc::new(Mutex::new(HashSet::new()));
+        let probes = Arc::new(Probes::default());
+        for state in UNFINISHED {
+            assert!(RunState::parse(state).is_active(), "{state}");
+            let mut orphan = run_row(serde_json::json!([]), serde_json::json!([]));
+            orphan.state = state.to_string();
+            let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![orphan]])
+                .into_connection();
+            let refused = EnvironmentClaim::for_run(&db, &active, &probes, 1, "busy")
+                .await
+                .err();
+            assert!(
+                matches!(
+                    &refused,
+                    Some(ReachabilityError::Conflict(why)) if why.starts_with(RECOVERING)
+                ),
+                "{state}: {refused:?}"
+            );
+            // Not kept: the reconciler skips an environment something holds.
+            assert!(active.lock().expect("lock").is_empty(), "{state}");
+        }
+
+        // Once it is settled the environment is free, and held while one runs.
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([Vec::<reachability_runs::Model>::new()])
+            .into_connection();
+        let claim = EnvironmentClaim::for_run(&db, &active, &probes, 1, "busy")
+            .await
+            .expect("free");
+        let refused = EnvironmentClaim::for_run(&db, &active, &probes, 1, "busy")
+            .await
+            .err();
+        assert!(
+            matches!(&refused, Some(ReachabilityError::Conflict(why)) if why == "busy"),
+            "{refused:?}"
+        );
+        drop(claim);
+        let log = format!("{:?}", db.into_transaction_log());
+        for state in UNFINISHED {
+            assert!(log.contains(state), "{log}");
+        }
     }
 }

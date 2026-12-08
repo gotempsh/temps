@@ -43,7 +43,7 @@ temps-test-utils = { path = "../temps-test-utils" }
 sea-orm-migration = { workspace = true }
 temps-migrations = { path = "../temps-migrations" }
 tower = { workspace = true }
-rsa = { workspace = true, features = ["pem"] }
+rsa = { workspace = true }
 
 [lints]
 workspace = true

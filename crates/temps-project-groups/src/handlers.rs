@@ -15,7 +15,6 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use temps_authz::permissions::Role;
 use temps_authz::{permission_guard, project_permission_guard, RequireAuth};
 use temps_core::error_builder::ErrorBuilder;
 use temps_core::problemdetails::Problem;
@@ -456,7 +455,7 @@ async fn hidden_projects_for(
     project_access_checker: &Option<Arc<dyn ProjectAccessChecker>>,
     auth: &temps_authz::context::AuthContext,
 ) -> Result<HashSet<i32>, Problem> {
-    if auth.is_admin() || auth.has_role(&Role::PlatformAdmin) {
+    if auth.bypasses_project_membership() {
         return Ok(HashSet::new());
     }
     let Some(checker) = project_access_checker.as_ref() else {
@@ -2247,6 +2246,7 @@ pub struct ProjectGroupsApiDoc;
 mod tests {
     use super::*;
     use temps_authz::context::AuthContext;
+    use temps_authz::permissions::Role;
 
     fn user_auth(role: Role) -> AuthContext {
         AuthContext::new_session(

@@ -608,6 +608,18 @@ pub(crate) fn image_preparation_for(
 }
 
 pub(crate) fn preview_test_service_with_db(db: Arc<DatabaseConnection>) -> SandboxService {
+    preview_test_service_with_db_and_nodes(
+        db,
+        Arc::new(crate::services::registry::ControlPlaneOnly),
+    )
+}
+
+/// [`preview_test_service_with_db`] with the registry finding each
+/// sandbox's node through `nodes`.
+pub(crate) fn preview_test_service_with_db_and_nodes(
+    db: Arc<DatabaseConnection>,
+    nodes: Arc<dyn crate::services::registry::SandboxNodeLookup>,
+) -> SandboxService {
     let platform_config = Arc::new(ConfigService::new(
         Arc::new(test_server_config()),
         db.clone(),
@@ -619,9 +631,10 @@ pub(crate) fn preview_test_service_with_db(db: Arc<DatabaseConnection>) -> Sandb
         platform_config.clone(),
         Arc::new(temps_core::NoopAuditLogger),
     ));
-    let registry = Arc::new(StandaloneSandboxRegistry::local_only(Arc::new(
-        temps_sandbox_providers::local::LocalSandboxProvider::new(),
-    )));
+    let registry = Arc::new(StandaloneSandboxRegistry::new(
+        Arc::new(temps_sandbox_providers::local::LocalSandboxProvider::new()),
+        nodes,
+    ));
     SandboxService::new(
         db.clone(),
         registry,
@@ -1238,6 +1251,64 @@ async fn extend_timeout_pushes_the_deadline_forward_and_records_an_event() {
     let statements = statements_of(service, db);
     assert!(statements.contains("expires_at"), "log: {statements}");
     assert!(statements.contains("timeout_extended"), "log: {statements}");
+}
+
+/// Retention destroys a stopped sandbox under its start lock; a resize,
+/// which a stopped Firecracker sandbox accepts, waits for that lock instead
+/// of growing a disk the retention is deleting.
+#[tokio::test]
+async fn resize_sandbox_waits_for_the_sandbox_start_lock() {
+    let row = agent_run_row(None);
+    let (service, _db) = preview_test_service(vec![vec![row]]);
+
+    let held = service.lock_start("sbx_deadbeef01234567").await;
+    let resizing = {
+        let service = service.clone();
+        tokio::spawn(async move {
+            service
+                .resize_sandbox("sbx_deadbeef01234567", 1, 2048)
+                .await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        !resizing.is_finished(),
+        "a resize must wait while the sandbox's start lock is held"
+    );
+    drop(held);
+    // What the resize then answers does not matter here, only that it
+    // proceeds once the lock is released.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), resizing)
+        .await
+        .expect("the resize proceeds once the lock is released")
+        .expect("the resize task must not panic");
+}
+
+/// Retention destroys a sandbox under its start lock; an extension waits
+/// for that lock instead of succeeding on a sandbox about to be removed.
+#[tokio::test]
+async fn extend_timeout_waits_for_the_sandbox_start_lock() {
+    let row = agent_run_row(None);
+    let mut updated = row.clone();
+    updated.expires_at = row.expires_at + chrono::Duration::seconds(600);
+    let (service, _db) = preview_test_service(vec![vec![row], vec![updated]]);
+
+    let held = service.lock_start("sbx_deadbeef01234567").await;
+    let extending = {
+        let service = service.clone();
+        tokio::spawn(async move { service.extend_timeout("sbx_deadbeef01234567", 1, 600).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        !extending.is_finished(),
+        "an extension must wait while the sandbox's start lock is held"
+    );
+    drop(held);
+    tokio::time::timeout(std::time::Duration::from_secs(5), extending)
+        .await
+        .expect("the extension finishes once the lock is released")
+        .expect("the extension task must not panic")
+        .expect("the owner may extend a live sandbox");
 }
 
 #[tokio::test]

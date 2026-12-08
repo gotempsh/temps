@@ -259,6 +259,61 @@ impl JobProcessorService {
         Ok(Some(permit))
     }
 
+    /// Whether a recovery of `source_deployment_id` is stale, read in
+    /// `transaction` with `environment`'s row locked: `Some` (with the newer
+    /// in-flight generation, if that is why) when the environment no longer
+    /// serves the source, the source is gone or paused, or a newer
+    /// generation is already on its way; `None` when the recovery may create
+    /// its generation. A paused source is resumed by its operator, never
+    /// recovered.
+    async fn stale_recovery(
+        transaction: &sea_orm::DatabaseTransaction,
+        project_id: i32,
+        environment_id: i32,
+        environment: &environments::Model,
+        source_deployment_id: i32,
+    ) -> Result<Option<Option<i32>>, (&'static str, sea_orm::DbErr)> {
+        if environment.current_deployment_id != Some(source_deployment_id) {
+            return Ok(Some(None));
+        }
+        let Some(source) = deployments::Entity::find_by_id(source_deployment_id)
+            .filter(deployments::Column::ProjectId.eq(project_id))
+            .filter(deployments::Column::EnvironmentId.eq(environment_id))
+            .one(transaction)
+            .await
+            .map_err(|error| ("load recovery source for", error))?
+        else {
+            return Ok(Some(Some(source_deployment_id)));
+        };
+        let newer_deployment_id = deployments::Entity::find()
+            .filter(deployments::Column::ProjectId.eq(project_id))
+            .filter(deployments::Column::EnvironmentId.eq(environment_id))
+            .filter(deployments::Column::State.is_in(vec![
+                "pending",
+                "running",
+                "deploying",
+                "built",
+                "ready",
+            ]))
+            .filter(
+                Condition::any()
+                    .add(deployments::Column::CreatedAt.gt(source.created_at))
+                    .add(
+                        Condition::all()
+                            .add(deployments::Column::CreatedAt.eq(source.created_at))
+                            .add(deployments::Column::Id.gt(source.id)),
+                    ),
+            )
+            .order_by_desc(deployments::Column::CreatedAt)
+            .order_by_desc(deployments::Column::Id)
+            .one(transaction)
+            .await
+            .map_err(|error| ("check newer in-flight generations before recovering", error))?
+            .map(|deployment| deployment.id);
+        Ok((newer_deployment_id.is_some() || source.state == "paused")
+            .then_some(newer_deployment_id))
+    }
+
     /// Serialize deployment generation changes on the environment row. Every
     /// caller, including ordinary webhooks and manual deploys, takes the same
     /// lock so the order in which jobs supersede each other is deterministic.
@@ -279,6 +334,21 @@ impl JobProcessorService {
             }
         };
 
+        // A recovery replaces the deployment it recovers: it must not start
+        // over one a pause stopped after the recovery was queued. Pause and
+        // resume hold the environment's lifecycle lock while they change the
+        // deployment's state, so the source's state read below under it is
+        // still true when the new generation is created. Taken before the
+        // transaction, so nothing waits for it while holding a row lock.
+        let _recovery_lifecycle = match recovery_of_deployment_id {
+            Some(_) => Some(
+                crate::jobs::mark_deployment_complete::environment_lifecycle_lock(environment_id)
+                    .lock_owned()
+                    .await,
+            ),
+            None => None,
+        };
+
         let transaction = db
             .begin()
             .await
@@ -293,53 +363,15 @@ impl JobProcessorService {
         .map_err(|error| creation_error("lock environment before creating", error))?;
 
         if let Some(source_deployment_id) = recovery_of_deployment_id {
-            let mut newer_deployment_id = None;
-            if environment.current_deployment_id == Some(source_deployment_id) {
-                let source = deployments::Entity::find_by_id(source_deployment_id)
-                    .filter(deployments::Column::ProjectId.eq(project_id))
-                    .filter(deployments::Column::EnvironmentId.eq(environment_id))
-                    .one(&transaction)
-                    .await
-                    .map_err(|error| creation_error("load recovery source for", error))?;
-
-                if let Some(source) = source {
-                    newer_deployment_id = deployments::Entity::find()
-                        .filter(deployments::Column::ProjectId.eq(project_id))
-                        .filter(deployments::Column::EnvironmentId.eq(environment_id))
-                        .filter(deployments::Column::State.is_in(vec![
-                            "pending",
-                            "running",
-                            "deploying",
-                            "built",
-                            "ready",
-                        ]))
-                        .filter(
-                            Condition::any()
-                                .add(deployments::Column::CreatedAt.gt(source.created_at))
-                                .add(
-                                    Condition::all()
-                                        .add(deployments::Column::CreatedAt.eq(source.created_at))
-                                        .add(deployments::Column::Id.gt(source.id)),
-                                ),
-                        )
-                        .order_by_desc(deployments::Column::CreatedAt)
-                        .order_by_desc(deployments::Column::Id)
-                        .one(&transaction)
-                        .await
-                        .map_err(|error| {
-                            creation_error(
-                                "check newer in-flight generations before recovering",
-                                error,
-                            )
-                        })?
-                        .map(|deployment| deployment.id);
-                } else {
-                    newer_deployment_id = Some(source_deployment_id);
-                }
-            }
-
-            if environment.current_deployment_id != Some(source_deployment_id)
-                || newer_deployment_id.is_some()
+            if let Some(newer_deployment_id) = Self::stale_recovery(
+                &transaction,
+                project_id,
+                environment_id,
+                &environment,
+                source_deployment_id,
+            )
+            .await
+            .map_err(|(operation, error)| creation_error(operation, error))?
             {
                 let current_deployment_id = environment.current_deployment_id;
                 transaction.commit().await.map_err(|error| {
@@ -1421,11 +1453,10 @@ WHERE d.id = a.deployment_id
                         "Failed to plan jobs for image deployment {}: {}",
                         deployment.id, e
                     );
-                    if let Err(e2) = JobProcessorService::update_deployment_status_with_message(
-                        &db,
+                    if let Err(e2) = Self::mark_failed(
+                        &workflow_executor,
                         deployment.id,
-                        PipelineStatus::Failed,
-                        Some(format!("Failed to plan image deployment: {}", e)),
+                        format!("Failed to plan image deployment: {}", e),
                     )
                     .await
                     {
@@ -1674,14 +1705,13 @@ WHERE d.id = a.deployment_id
                     "Failed to plan uploaded-source redeploy {} of deployment {}: {}",
                     deployment.id, job.source_deployment_id, error
                 );
-                Self::update_deployment_status_with_message(
-                    &db,
+                Self::mark_failed(
+                    &workflow_executor,
                     deployment.id,
-                    PipelineStatus::Failed,
-                    Some(format!(
+                    format!(
                         "Failed to plan the redeploy of uploaded-source deployment {}: {error}",
                         job.source_deployment_id
-                    )),
+                    ),
                 )
                 .await?;
             }
@@ -1724,6 +1754,24 @@ WHERE d.id = a.deployment_id
             author: commit.author,
             commit_json,
         })
+    }
+
+    /// Record a deployment that failed before its workflow ran as failed,
+    /// publishing `DeploymentFailed` like every other failure (see
+    /// [`WorkflowExecutionService::mark_deployment_failed`]).
+    async fn mark_failed(
+        workflow_executor: &WorkflowExecutionService,
+        deployment_id: i32,
+        reason: String,
+    ) -> Result<(), JobProcessorError> {
+        workflow_executor
+            .mark_deployment_failed(deployment_id, reason)
+            .await
+            .map_err(|e| {
+                JobProcessorError::DatabaseError(format!(
+                    "Failed to record deployment {deployment_id} as failed: {e}"
+                ))
+            })
     }
 
     pub async fn update_deployment_status(
@@ -1909,13 +1957,7 @@ WHERE d.id = a.deployment_id
                     "Deployment already reached a terminal state; not overwriting it with failed"
                 );
             } else if let Err(update_err) =
-                JobProcessorService::update_deployment_status_with_message(
-                    db,
-                    deployment_id,
-                    PipelineStatus::Failed,
-                    Some(error_message),
-                )
-                .await
+                Self::mark_failed(workflow_executor, deployment_id, error_message).await
             {
                 error!("Failed to update deployment status: {}", update_err);
                 return Err(update_err);
@@ -2820,11 +2862,10 @@ async fn process_git_push_event(
                     "Failed to create jobs for deployment {}: {}",
                     deployment_id, error_message
                 );
-                if let Err(update_err) = JobProcessorService::update_deployment_status_with_message(
-                    &db,
+                if let Err(update_err) = JobProcessorService::mark_failed(
+                    &workflow_executor,
                     deployment_id,
-                    PipelineStatus::Failed,
-                    Some(error_message),
+                    error_message,
                 )
                 .await
                 {
@@ -3166,6 +3207,74 @@ mod tests {
         let mut active: environments::ActiveModel = environment.into();
         active.current_deployment_id = Set(Some(deployment_id));
         active.update(db).await.expect("set current deployment");
+    }
+
+    /// A recovery queued before its source was paused finds it paused when
+    /// it runs: it creates nothing, so the pause holds.
+    #[tokio::test]
+    async fn test_create_deployment_recovery_of_a_paused_deployment_is_stale() {
+        if !database_integration_tests_available().await {
+            eprintln!("Docker unavailable; skipping paused recovery generation-fence test");
+            return;
+        }
+        let test_db = TestDatabase::with_migrations()
+            .await
+            .expect("create test database");
+        let db = test_db.connection_arc();
+        let (project_id, environment_id) = setup_git_push_test_data(db.as_ref())
+            .await
+            .expect("seed project and environment");
+        let now = Utc::now();
+        let source = generation_model(
+            project_id,
+            environment_id,
+            "source",
+            "paused",
+            "source-commit",
+            now,
+        )
+        .insert(db.as_ref())
+        .await
+        .expect("insert paused recovery source");
+        set_current_deployment(db.as_ref(), environment_id, source.id).await;
+
+        let outcome = JobProcessorService::create_deployment_with_generation_fence(
+            db.as_ref(),
+            project_id,
+            environment_id,
+            Some(source.id),
+            DeploymentDuplicateKey::Commit("recovery-commit".to_string()),
+            generation_model(
+                project_id,
+                environment_id,
+                "paused-recovery",
+                "pending",
+                "recovery-commit",
+                now + chrono::Duration::seconds(1),
+            ),
+        )
+        .await
+        .expect("paused recovery validation must succeed");
+
+        match outcome {
+            DeploymentCreationOutcome::StaleRecovery {
+                source_deployment_id,
+                current_deployment_id,
+                newer_deployment_id,
+            } => {
+                assert_eq!(source_deployment_id, source.id);
+                assert_eq!(current_deployment_id, Some(source.id));
+                assert_eq!(newer_deployment_id, None);
+            }
+            _ => panic!("a paused source must make its recovery stale"),
+        }
+        let rows = deployments::Entity::find()
+            .filter(deployments::Column::EnvironmentId.eq(environment_id))
+            .all(db.as_ref())
+            .await
+            .expect("reload deployment generations");
+        assert_eq!(rows.len(), 1, "a stale recovery creates no row");
+        assert_eq!(rows[0].state, "paused");
     }
 
     #[tokio::test]

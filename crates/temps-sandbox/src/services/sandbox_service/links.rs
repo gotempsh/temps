@@ -30,18 +30,12 @@ impl SandboxService {
         // sandbox data network at issuance time so API-created sandboxes get
         // the same behavior as application workspaces, including services
         // linked after the sandbox itself was created.
-        self.synchronize_data_network(user_id, sandbox_public_id, &[project_id])
+        let containers = self
+            .synchronize_data_network(user_id, sandbox_public_id, &[project_id])
             .await?;
-        let environments = environments::Entity::find()
-            .filter(environments::Column::ProjectId.eq(project_id))
-            .filter(environments::Column::DeletedAt.is_null())
-            .order_by_asc(environments::Column::CreatedAt)
-            .all(self.db.as_ref())
-            .await?;
-        let environment = environments
-            .iter()
-            .find(|environment| environment.name.eq_ignore_ascii_case("production"))
-            .or_else(|| environments.first())
+        let environment = self
+            .attached_environment(project_id)
+            .await?
             .ok_or_else(|| SandboxError::RuntimeEnvironmentNotFound {
                 sandbox_id: sandbox_public_id.to_string(),
                 project_id,
@@ -95,6 +89,9 @@ impl SandboxService {
                 }
             })?;
         }
+        // The credentials name the containers by host; without this a client
+        // that honours the sandbox's HTTP proxy would be refused by it.
+        super::data_network::bypass_proxy_for_data_services(&mut variables, &containers);
         let mut variable_names = variables.keys().cloned().collect::<Vec<_>>();
         variable_names.sort();
         self.record_event(
@@ -253,7 +250,8 @@ impl SandboxService {
         self.rebuild_scoped(&row).await
     }
 
-    /// Remove every link of `sandbox_public_id` made through `project_id`.
+    /// Remove every link of `sandbox_public_id` made through `project_id`, and
+    /// the connection to its services if it is the sandbox's own project.
     /// Returns the services that were unlinked.
     pub async fn unlink_project(
         &self,
@@ -271,20 +269,25 @@ impl SandboxService {
             .filter(|link| link.project_id == Some(project_id))
             .map(|link| link.service_id)
             .collect::<Vec<_>>();
+        if row.project_id == Some(project_id) {
+            // Or the rebuild would give it the project's services again.
+            self.record_data_network_left(&row).await?;
+        }
         self.delete_links(row.id, &removed).await?;
         let runtime = self.rebuild_scoped(&row).await?;
         Ok((removed, runtime))
     }
 
     /// The variables for running a command in `sandbox_public_id`, resolved
-    /// fresh from its links and without touching the network.
+    /// fresh from its links. The network is left alone unless a container is
+    /// dialled by an alias, which one attached by an earlier version lacks.
     pub async fn scoped_runtime_variables(
         &self,
         user_id: i32,
         sandbox_public_id: &str,
     ) -> Result<ScopedRuntime, SandboxError> {
         let row = self.find_by_public_id(sandbox_public_id, user_id).await?;
-        self.issue_scoped(&row).await
+        self.issue_scoped(&row, None).await
     }
 
     async fn delete_links(&self, sandbox_id: i32, service_ids: &[i32]) -> Result<(), SandboxError> {
@@ -301,8 +304,8 @@ impl SandboxService {
 
     /// Rebuild the private network from the links, then issue the variables.
     async fn rebuild_scoped(&self, row: &sandboxes::Model) -> Result<ScopedRuntime, SandboxError> {
-        self.rebuild_network(row).await?;
-        self.issue_scoped(row).await
+        let containers = self.rebuild_network(row).await?;
+        self.issue_scoped(row, Some(containers)).await
     }
 
     pub(super) fn credentials_provider(
@@ -315,12 +318,46 @@ impl SandboxService {
             })
     }
 
-    async fn issue_scoped(&self, row: &sandboxes::Model) -> Result<ScopedRuntime, SandboxError> {
+    /// Make sure the aliases `containers` are dialled by exist on the sandbox's
+    /// data network. Application workspaces are reconciled by their own path,
+    /// across all their projects.
+    async fn install_service_aliases(
+        &self,
+        row: &sandboxes::Model,
+        containers: &[String],
+    ) -> Result<(), SandboxError> {
+        let aliased = containers
+            .iter()
+            .any(|name| temps_core::sandbox_host_name(name) != name.as_str());
+        if aliased && managed_application_id_from_name(&row.name).is_none() {
+            let _sandbox_mutation = self.lock_application_workspace(&row.public_id).await;
+            self.rebuild_network(row).await?;
+        }
+        Ok(())
+    }
+
+    /// Issue the variables for the sandbox's links. `containers` are the ones
+    /// on its data network, which the variables let clients dial directly;
+    /// `None` resolves them from the links, touching the network only to give
+    /// a container the alias its credentials name it by.
+    async fn issue_scoped(
+        &self,
+        row: &sandboxes::Model,
+        containers: Option<Vec<String>>,
+    ) -> Result<ScopedRuntime, SandboxError> {
         let mut runtime = ScopedRuntime::default();
         let links = self.linked_services_of(row.id).await?;
         if links.is_empty() {
             return Ok(runtime);
         }
+        let containers = match containers {
+            Some(containers) => containers,
+            None => {
+                let containers = self.containers_of_links(row, &links).await?;
+                self.install_service_aliases(row, &containers).await?;
+                containers
+            }
+        };
         let provider = self.credentials_provider()?;
         for link in &links {
             let scope = temps_core::SandboxScope {
@@ -348,6 +385,12 @@ impl SandboxService {
                 }
             })?;
             runtime.connected_service_ids.push(link.service_id);
+        }
+        if !runtime.connected_service_ids.is_empty() {
+            super::data_network::bypass_proxy_for_data_services(
+                &mut runtime.variables,
+                &containers,
+            );
         }
         let mut variable_names = runtime.variable_names();
         variable_names.sort();

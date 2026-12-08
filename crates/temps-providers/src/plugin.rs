@@ -78,6 +78,9 @@ impl TempsPlugin for ProvidersPlugin {
             // leaves local cluster members on Docker's embedded DNS.
             if let Some(slot) = context.get_service::<std::sync::RwLock<Option<std::net::IpAddr>>>()
             {
+                // Standalone PostgreSQL containers on this host get the same
+                // resolver, on every path that creates one.
+                temps_providers_core::cluster_dns::register(slot.clone());
                 external_service_manager = external_service_manager.with_cluster_dns_slot(slot);
             }
             // ADR-102: the one place a worker's S3 credential is derived,
@@ -87,8 +90,11 @@ impl TempsPlugin for ProvidersPlugin {
                 encryption_service.clone(),
             ));
             context.register_service(worker_credentials.clone());
-            let external_service_manager =
-                Arc::new(external_service_manager.with_worker_credentials(worker_credentials));
+            let external_service_manager = Arc::new(
+                external_service_manager
+                    .with_worker_credentials(worker_credentials)
+                    .with_primary_endpoints(register_primary_endpoints(context)),
+            );
             context.register_service(external_service_manager.clone());
             let workflow_journal: Arc<dyn temps_core::workflow_journal::ManagedWorkflowJournal> =
                 Arc::new(crate::workflow_journal::PostgresWorkflowJournal::new(
@@ -229,6 +235,58 @@ impl TempsPlugin for ProvidersPlugin {
                     .await;
             });
 
+            // Cluster members on this host (the control plane) have no node
+            // and send no heartbeat, so nothing else keeps their DNS records
+            // on the address their containers hold: after a reboot a
+            // member's name could name another project's container.
+            let manager_for_members = external_service_manager.clone();
+            tokio::spawn(async move {
+                let mut tick =
+                    tokio::time::interval(crate::services::CONTROL_PLANE_MEMBER_FOLLOW_INTERVAL);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                // A persistent failure is reported once, not every tick.
+                let mut last_failure: Option<String> = None;
+                loop {
+                    tick.tick().await;
+                    match manager_for_members
+                        .follow_control_plane_member_addresses()
+                        .await
+                    {
+                        Ok(followed) => {
+                            if last_failure.take().is_some() {
+                                tracing::info!(
+                                    "following the control plane's cluster member addresses \
+                                     works again"
+                                );
+                            }
+                            if let Some(change) =
+                                followed.filter(|f| *f != temps_dns::MemberFollow::default())
+                            {
+                                tracing::info!(
+                                    moved = change.moved,
+                                    withdrawn = change.withdrawn,
+                                    republished = change.republished,
+                                    "control-plane cluster member records follow their containers"
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            let message = error.to_string();
+                            if last_failure.as_deref() != Some(message.as_str()) {
+                                tracing::warn!(
+                                    error = %message,
+                                    "could not follow or repair the control plane's cluster \
+                                     member addresses; retrying every interval"
+                                );
+                            } else {
+                                tracing::debug!(error = %message, "member address follow still failing");
+                            }
+                            last_failure = Some(message);
+                        }
+                    }
+                }
+            });
+
             // Multi-node networking can be enabled or repaired while the
             // control plane keeps running (`temps network setup-multi-node`).
             // Re-publish standalone service records periodically so existing
@@ -306,6 +364,43 @@ impl TempsPlugin for ProvidersPlugin {
                      are refused (no scoped credential can be minted)"
                 ),
             }
+
+            // The control plane's own PostgreSQL HA primary endpoints, for
+            // the apps it runs. The deployer registers the slot only where
+            // local workloads run; without it no app here could use them.
+            if let Some(slot) =
+                context.get_service::<temps_network::primary_endpoint::NodeEndpointSlot>()
+            {
+                let table = context
+                    .require_service::<temps_network::primary_endpoint::PrimaryEndpointTable>();
+                // Apps get the endpoint in their variables only once this
+                // forwarder listens (and every worker's does), and never
+                // while this node enforces network policy.
+                table.serve_control_plane(slot.as_ref().clone());
+                crate::services::primary_endpoint_policy::follow_control_plane_policy(
+                    context.require_service::<sea_orm::DatabaseConnection>(),
+                    table.clone(),
+                )
+                .await;
+                match context.require_service::<temps_core::DockerHandle>().get() {
+                    Some(docker) => {
+                        temps_network::primary_endpoint::spawn_node_endpoints(
+                            docker.clone(),
+                            temps_core::NETWORK_NAME.clone(),
+                            slot.as_ref().clone(),
+                            table.control_plane(),
+                            temps_network::resolver_access::ResolverAccessOwner::ControlPlaneEndpoints,
+                        );
+                    }
+                    None => {
+                        slot.publish(temps_network::primary_endpoint::EndpointState::NotServed);
+                        tracing::debug!(
+                            "No Docker daemon on this control plane; it serves no PostgreSQL HA \
+                             primary endpoints"
+                        );
+                    }
+                }
+            }
             Ok(())
         })
     }
@@ -381,6 +476,8 @@ impl TempsPlugin for ProvidersPlugin {
             crate::handlers::workload_handlers::configure_routes().with_state(app_state.clone());
         let server_tls_routes =
             crate::handlers::server_tls_handlers::configure_routes().with_state(app_state.clone());
+        let cluster_dns_routes =
+            crate::handlers::cluster_dns_handlers::configure_routes().with_state(app_state.clone());
         let archive_target_routes = crate::handlers::archive_target_handlers::configure_routes()
             .with_state(app_state.clone());
         let link_database_routes = crate::handlers::link_database_handlers::configure_routes()
@@ -400,6 +497,7 @@ impl TempsPlugin for ProvidersPlugin {
             .merge(data_import_routes)
             .merge(workload_routes)
             .merge(server_tls_routes)
+            .merge(cluster_dns_routes)
             .merge(archive_target_routes)
             .merge(link_database_routes)
             .merge(healthcheck_routes);
@@ -417,6 +515,8 @@ impl TempsPlugin for ProvidersPlugin {
         let workload = <WorkloadModeApiDoc as OpenApiTrait>::openapi();
         use crate::handlers::server_tls_handlers::ServerTlsApiDoc;
         let server_tls = <ServerTlsApiDoc as OpenApiTrait>::openapi();
+        use crate::handlers::cluster_dns_handlers::ClusterDnsApiDoc;
+        let cluster_dns = <ClusterDnsApiDoc as OpenApiTrait>::openapi();
         use crate::handlers::archive_target_handlers::ArchiveTargetApiDoc;
         let archive_target = <ArchiveTargetApiDoc as OpenApiTrait>::openapi();
         use crate::handlers::healthcheck_handlers::HealthcheckApiDoc;
@@ -430,12 +530,24 @@ impl TempsPlugin for ProvidersPlugin {
                 data_import,
                 workload,
                 server_tls,
+                cluster_dns,
                 archive_target,
                 healthcheck,
                 link_database,
             ],
         ))
     }
+}
+
+/// The process's table of cluster primaries: each cluster's role reconciler
+/// records its primary there, and the control plane's forwarder and the
+/// node API (for workers) read it.
+fn register_primary_endpoints(
+    context: &ServiceRegistrationContext,
+) -> Arc<temps_network::primary_endpoint::PrimaryEndpointTable> {
+    let table = Arc::new(temps_network::primary_endpoint::PrimaryEndpointTable::new());
+    context.register_service(table.clone());
+    table
 }
 
 #[cfg(test)]

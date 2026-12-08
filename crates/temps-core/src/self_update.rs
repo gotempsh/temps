@@ -312,6 +312,25 @@ pub struct ReleaseCheckResult {
     /// False on a channel whose newest release is older — which is normal and
     /// expected right after switching a nightly box onto stable.
     pub update_available: bool,
+    /// How `latest_version` relates to the running build. `update_available`
+    /// is false for three different reasons, which must not all read as "up
+    /// to date".
+    pub comparison: ReleaseComparison,
+}
+
+/// How the newest release on a channel relates to the running build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseComparison {
+    /// The running build is the channel's newest release.
+    UpToDate,
+    /// The channel's newest release is newer than the running build.
+    UpdateAvailable,
+    /// The running build is newer than the channel's newest release: nothing
+    /// on the channel can be installed without a downgrade.
+    AheadOfChannel,
+    /// Nothing known orders the two, so nothing is offered.
+    Undetermined,
 }
 
 /// The database-backed half of the update policy.

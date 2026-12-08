@@ -19,6 +19,7 @@ temps-entities = { path = "../temps-entities" }
 
 sea-orm = { workspace = true }
 serde = { workspace = true }
+temps-database = { path = "../temps-database" }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

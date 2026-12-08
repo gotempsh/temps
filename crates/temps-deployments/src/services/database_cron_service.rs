@@ -31,7 +31,7 @@ use crate::services::cron_jobs::{
 };
 use crate::services::deployment_token_service::DeploymentTokenService;
 use temps_core::CronConcurrencyPolicy;
-use temps_entities::{environments, projects};
+use temps_entities::{environments, nodes, projects};
 use temps_workload_plane::{ApplyRequest, Owner, WorkloadPlane};
 
 #[derive(Error, Debug)]
@@ -63,6 +63,20 @@ pub enum CronServiceError {
 
     #[error("No active deployment found for environment {env_id}")]
     NoActiveDeployment { env_id: i32 },
+
+    /// The deployment has replicas, but none the control plane can call:
+    /// none publishes a port, or every one is on a node whose row is gone.
+    #[error(
+        "Cron {cron_id} was not run: none of the {replicas} replica(s) of deployment \
+         {deployment_id} (environment {env_id}) has an address the control plane can call \
+         (a published port on its node)"
+    )]
+    NoReachableReplica {
+        cron_id: i32,
+        deployment_id: i32,
+        env_id: i32,
+        replicas: usize,
+    },
 
     /// A stored HTTP cron whose path would not stay on the app's own address.
     /// The row is kept but never run; the repository's `.temps.yaml` has to be
@@ -127,6 +141,20 @@ const MIN_SCHEDULER_SLEEP: Duration = Duration::from_secs(1);
 /// provider can keep the task alive.
 const ALARM_DELIVERY_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How long connecting to a replica for an HTTP cron may take. A replica on
+/// a node that stopped answering fails within this, with the cause, instead
+/// of the operating system's much longer connect timeout.
+const CRON_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Upper bound on one HTTP cron request, answer included. Crons run in
+/// batches the scheduler waits for, so a request that never completes (a
+/// pooled connection to a node that died) would otherwise hold back every
+/// later cron.
+const CRON_REQUEST_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// Node status of a node whose heartbeats stopped.
+const NODE_STATUS_OFFLINE: &str = "offline";
+
 /// Database-backed cron configuration service
 pub struct DatabaseCronConfigService {
     db: Arc<DatabaseConnection>,
@@ -172,8 +200,10 @@ impl DatabaseCronConfigService {
     ) -> Result<Self, CronServiceError> {
         // A 3xx answer is recorded as the cron's result. Following it would
         // send the request, and the deployment token, wherever the app points.
-        let http_client = reqwest::Client::builder()
+        let http_client = temps_core::http_client::client_builder()
             .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CRON_CONNECT_TIMEOUT)
+            .timeout(CRON_REQUEST_TIMEOUT)
             .build()
             .map_err(|error| CronServiceError::HttpClient {
                 reason: error.to_string(),
@@ -751,19 +781,33 @@ impl DatabaseCronConfigService {
             }
 
             // Execute the cron. The address is resolved once, so the URL that
-            // is recorded is the URL that was called.
-            let base_url = self.get_deployment_url(cron).await?;
+            // is recorded is the URL that was called. A cron with no replica
+            // to call is recorded and alarmed like any failed run, with why.
             let start_time = std::time::Instant::now();
-            let (result, url) = match Self::cron_request_url(cron, &base_url) {
-                Ok(target) => {
-                    let url = target.to_string();
-                    (self.execute_cron(cron, &url).await, url)
+            let (result, url) = match self.get_deployment_url(cron).await {
+                Ok(base_url) => match Self::cron_request_url(cron, &base_url) {
+                    Ok(target) => {
+                        let url = target.to_string();
+                        (self.execute_cron(cron, &url).await, url)
+                    }
+                    Err(refusal) => {
+                        // The path no longer passes. Nothing is sent; the row
+                        // stays so the failure is visible next to the cron.
+                        error!("{refusal}");
+                        (Err(refusal), base_url)
+                    }
+                },
+                Err(CronServiceError::DatabaseError(e)) => {
+                    return Err(CronServiceError::DatabaseError(e))
                 }
-                Err(refusal) => {
-                    // The path no longer passes. Nothing is sent; the row stays
-                    // so the failure is visible next to the cron.
-                    error!("{refusal}");
-                    (Err(refusal), base_url)
+                Err(unresolved) => {
+                    warn!(
+                        cron_id = cron.id,
+                        project_id = cron.project_id,
+                        environment_id = cron.environment_id,
+                        "Cron has no replica to call: {unresolved}"
+                    );
+                    (Err(unresolved), String::new())
                 }
             };
             let execution_time = start_time.elapsed().as_millis() as i32;
@@ -1171,53 +1215,59 @@ impl DatabaseCronConfigService {
         }
     }
 
+    /// The address an HTTP cron calls: a replica of the environment's
+    /// current deployment (its newest one when none is marked current), at
+    /// the address the control plane reaches it on.
+    ///
+    /// A replica on a worker publishes its port on that node's routable
+    /// address (`nodes::Model::data_address`, the mesh address for a node
+    /// that joined with a public one), not on the control plane's loopback,
+    /// so it is called there. Replicas on nodes that are not offline come
+    /// first; among those the choice is stable per deployment.
     async fn get_deployment_url(&self, cron: &crons::Model) -> Result<String, CronServiceError> {
-        // Get the first deployment for this environment
-        let deployment = deployments::Entity::find()
-            .filter(deployments::Column::EnvironmentId.eq(cron.environment_id))
-            .order_by_desc(deployments::Column::CreatedAt)
+        let no_deployment = || CronServiceError::NoActiveDeployment {
+            env_id: cron.environment_id,
+        };
+        let current = environments::Entity::find_by_id(cron.environment_id)
             .one(self.db.as_ref())
             .await?
-            .ok_or_else(|| CronServiceError::NoActiveDeployment {
-                env_id: cron.environment_id,
-            })?;
-
-        // Get deployment containers for this deployment
-        let containers = deployment_containers::Entity::find()
-            .filter(deployment_containers::Column::DeploymentId.eq(deployment.id))
-            .filter(deployment_containers::Column::DeletedAt.is_null())
-            .all(self.db.as_ref())
-            .await?;
-
-        // Pick a random container if there's more than one, otherwise use the first
-        // Use deployment ID as seed for consistent selection per deployment
-        let container = if containers.len() > 1 {
-            use rand::prelude::IndexedRandom;
-            use rand::SeedableRng;
-            let mut rng = rand::rngs::StdRng::seed_from_u64(deployment.id as u64);
-            containers.choose(&mut rng)
-        } else {
-            containers.first()
+            .and_then(|environment| environment.current_deployment_id);
+        let deployment_id = match current {
+            Some(deployment_id) => deployment_id,
+            None => {
+                deployments::Entity::find()
+                    .filter(deployments::Column::EnvironmentId.eq(cron.environment_id))
+                    .order_by_desc(deployments::Column::CreatedAt)
+                    .one(self.db.as_ref())
+                    .await?
+                    .ok_or_else(no_deployment)?
+                    .id
+            }
+        };
+        let replicas: Vec<(deployment_containers::Model, Option<nodes::Model>)> =
+            deployment_containers::Entity::find()
+                .filter(deployment_containers::Column::DeploymentId.eq(deployment_id))
+                .filter(deployment_containers::Column::DeletedAt.is_null())
+                .find_also_related(nodes::Entity)
+                .order_by_asc(deployment_containers::Column::Id)
+                .all(self.db.as_ref())
+                .await?;
+        if replicas.is_empty() {
+            return Err(no_deployment());
         }
-        .ok_or_else(|| CronServiceError::NoActiveDeployment {
-            env_id: cron.environment_id,
-        })?;
-
-        // Use deployment mode to determine the correct host/port for container access
-        let container_port =
-            container
-                .container_port
-                .ok_or(CronServiceError::NoActiveDeployment {
-                    env_id: cron.environment_id,
-                })?;
-        let host_port = container.host_port.unwrap_or(container_port) as u16;
-        let url = temps_core::DeploymentMode::build_container_url(
-            &container.container_name,
-            container_port as u16,
-            host_port,
-            None,
-        );
-        Ok(url)
+        let candidates: Vec<CronReplica> = replicas
+            .iter()
+            .filter_map(|(container, node)| CronReplica::of(container, node.as_ref()))
+            .collect();
+        let replica = pick_cron_replica(&candidates, deployment_id).ok_or(
+            CronServiceError::NoReachableReplica {
+                cron_id: cron.id,
+                deployment_id,
+                env_id: cron.environment_id,
+                replicas: replicas.len(),
+            },
+        )?;
+        Ok(replica.url())
     }
 
     /// The URL an HTTP cron calls: `cron.path` on the app's address `base`.
@@ -1271,7 +1321,7 @@ impl DatabaseCronConfigService {
             .map_err(|e| CronServiceError::ExecutionError {
                 cron_id: cron.id,
                 url: url.clone(),
-                message: format!("request failed: {}", e),
+                message: format!("request failed: {}", request_failure(&e)),
             })?;
 
         if !response.status().is_success() {
@@ -1287,9 +1337,369 @@ impl DatabaseCronConfigService {
     }
 }
 
+/// A replica an HTTP cron can call, and where.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CronReplica {
+    /// `host:port` (or the local container endpoint) to call.
+    authority: String,
+    /// Its node is marked offline: called only when no other replica is.
+    node_offline: bool,
+}
+
+impl CronReplica {
+    /// Where the control plane reaches `container`: on its node's routable
+    /// address and published host port when it runs on a worker, otherwise
+    /// the local endpoint for this runtime. `None` when it cannot be called
+    /// (no routed port, a worker replica that publishes none, or a node row
+    /// that is gone).
+    fn of(container: &deployment_containers::Model, node: Option<&nodes::Model>) -> Option<Self> {
+        let container_port = u16::try_from(container.container_port?).ok()?;
+        match (container.node_id, node) {
+            (None, _) => {
+                let host_port = container
+                    .host_port
+                    .and_then(|port| u16::try_from(port).ok())
+                    .unwrap_or(container_port);
+                let (host, port) = temps_core::DeploymentMode::get_effective_host_port(
+                    &container.container_name,
+                    container_port,
+                    host_port,
+                );
+                Some(Self {
+                    authority: format!("{host}:{port}"),
+                    node_offline: false,
+                })
+            }
+            (Some(_), Some(node)) => {
+                let host_port = u16::try_from(container.host_port?).ok()?;
+                let authority = match node.data_address().parse::<std::net::IpAddr>() {
+                    Ok(ip) => std::net::SocketAddr::new(ip, host_port).to_string(),
+                    Err(_) => format!("{}:{host_port}", node.data_address()),
+                };
+                Some(Self {
+                    authority,
+                    node_offline: node.status == NODE_STATUS_OFFLINE,
+                })
+            }
+            (Some(_), None) => None,
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}", self.authority)
+    }
+}
+
+/// A replica to call: one on a node that is not offline when there is one,
+/// chosen stably per deployment so successive runs hit the same replica.
+fn pick_cron_replica(candidates: &[CronReplica], deployment_id: i32) -> Option<&CronReplica> {
+    let online: Vec<&CronReplica> = candidates.iter().filter(|r| !r.node_offline).collect();
+    let pool: Vec<&CronReplica> = if online.is_empty() {
+        candidates.iter().collect()
+    } else {
+        online
+    };
+    if pool.is_empty() {
+        return None;
+    }
+    let index = usize::try_from(deployment_id.unsigned_abs()).unwrap_or(0) % pool.len();
+    pool.get(index).copied()
+}
+
+/// A failed request with every cause in its chain ("error sending request
+/// for url (...): client error (Connect): tcp connect error: No route to
+/// host"), so the alarm names what actually happened.
+fn request_failure(error: &reqwest::Error) -> String {
+    let mut described = error.to_string();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        let cause_text = cause.to_string();
+        if !described.contains(&cause_text) {
+            described.push_str(": ");
+            described.push_str(&cause_text);
+        }
+        source = cause.source();
+    }
+    if error.is_timeout() {
+        described.push_str(" (timed out)");
+    }
+    described
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn replica_row(
+        node_id: Option<i32>,
+        container_port: Option<i32>,
+        host_port: Option<i32>,
+    ) -> deployment_containers::Model {
+        serde_json::from_value(serde_json::json!({
+            "id": 1,
+            "deployment_id": 12,
+            "node_id": node_id,
+            "container_id": "replica",
+            "container_name": "shop-web-1",
+            "container_port": container_port,
+            "host_port": host_port,
+            "health_state": "unknown",
+            "deployed_at": "2026-01-01T00:00:00Z",
+            "created_at": "2026-01-01T00:00:00Z",
+        }))
+        .expect("container fixture matches the entity")
+    }
+
+    fn worker(status: &str, private_address: &str) -> nodes::Model {
+        serde_json::from_value(serde_json::json!({
+            "id": 4,
+            "name": "worker",
+            "token_hash": "unused",
+            "address": "https://192.0.2.40:3100",
+            "private_address": private_address,
+            "role": "worker",
+            "status": status,
+            "labels": {},
+            "capacity": {},
+            "dns_resolver_consecutive_failures": 0,
+            "public_ingress_enabled": false,
+            "public_ingress_unsupported_reasons": [],
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z",
+        }))
+        .expect("node fixture matches the entity")
+    }
+
+    /// The reported failure: a cron's replica ran on a worker, and the
+    /// control plane called `127.0.0.1:<its host port>` on itself. A worker
+    /// replica is called on its node's address; a local one as before.
+    #[test]
+    fn a_worker_replica_is_called_on_its_nodes_address() {
+        let on_worker = CronReplica::of(
+            &replica_row(Some(4), Some(3000), Some(41001)),
+            Some(&worker("active", "10.30.0.7")),
+        )
+        .expect("callable");
+        assert_eq!(on_worker.url(), "http://10.30.0.7:41001");
+        assert!(!on_worker.node_offline);
+
+        // A worker replica that publishes no port, or whose node row is
+        // gone, cannot be called from here.
+        assert_eq!(
+            CronReplica::of(
+                &replica_row(Some(4), Some(3000), None),
+                Some(&worker("active", "10.30.0.7"))
+            ),
+            None
+        );
+        assert_eq!(
+            CronReplica::of(&replica_row(Some(4), Some(3000), Some(41001)), None),
+            None
+        );
+        assert_eq!(
+            CronReplica::of(&replica_row(None, None, Some(41001)), None),
+            None
+        );
+        // A replica on the control plane keeps its local endpoint.
+        let local =
+            CronReplica::of(&replica_row(None, Some(3000), Some(41001)), None).expect("callable");
+        assert!(!local.node_offline);
+    }
+
+    #[test]
+    fn a_replica_on_an_offline_node_is_called_only_when_no_other_is() {
+        let down = CronReplica {
+            authority: "10.30.0.8:41002".into(),
+            node_offline: true,
+        };
+        let up = CronReplica {
+            authority: "10.30.0.7:41001".into(),
+            node_offline: false,
+        };
+        for deployment_id in 0..4 {
+            assert_eq!(
+                pick_cron_replica(&[down.clone(), up.clone()], deployment_id),
+                Some(&up)
+            );
+        }
+        assert_eq!(
+            pick_cron_replica(std::slice::from_ref(&down), 3),
+            Some(&down)
+        );
+        assert_eq!(pick_cron_replica(&[], 3), None);
+    }
+
+    #[tokio::test]
+    async fn a_failed_request_names_its_cause() {
+        // A port nothing listens on: the connection is refused.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        drop(listener);
+        let error = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{port}/api/cron"))
+            .send()
+            .await
+            .expect_err("nothing listens there");
+        let described = request_failure(&error);
+        assert!(
+            described.len() > error.to_string().len(),
+            "the cause chain is appended: {described}"
+        );
+        assert!(described.to_lowercase().contains("connect"), "{described}");
+    }
+
+    /// End to end on a real database: the cron of an environment whose
+    /// replicas run on workers resolves to the online worker's address, and
+    /// one with no replica it can call is recorded as a failed run with the
+    /// reason, not skipped.
+    #[tokio::test]
+    async fn a_cron_calls_a_replica_on_another_node_and_records_why_it_cannot() {
+        let Ok(test_db) = TestDatabase::with_migrations().await else {
+            println!("Docker not available, skipping");
+            return;
+        };
+        let db = test_db.connection_arc();
+        let (project, environment) = create_test_project_and_environment(db.as_ref())
+            .await
+            .expect("fixtures");
+        let deployment = deployments::ActiveModel {
+            project_id: Set(project.id),
+            environment_id: Set(environment.id),
+            slug: Set("cron-worker-deployment".to_string()),
+            state: Set("deployed".to_string()),
+            metadata: Set(Some(deployments::DeploymentMetadata::default())),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("deployment insert");
+        let node = |name: &'static str, status: &'static str, address: &'static str| {
+            nodes::ActiveModel {
+                name: Set(name.into()),
+                token_hash: Set("unused".into()),
+                token_encrypted: Set(None),
+                address: Set(format!("https://{address}:3100")),
+                private_address: Set(address.into()),
+                role: Set("worker".into()),
+                status: Set(status.into()),
+                labels: Set(serde_json::json!({})),
+                capacity: Set(serde_json::json!({})),
+                dns_resolver_consecutive_failures: Set(0),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+        };
+        let down = node("worker-down", "offline", "10.30.0.8")
+            .await
+            .expect("node insert");
+        let up = node("worker-up", "active", "10.30.0.7")
+            .await
+            .expect("node insert");
+        for (node_id, host_port) in [(down.id, 41002), (up.id, 41001)] {
+            deployment_containers::ActiveModel {
+                deployment_id: Set(deployment.id),
+                node_id: Set(Some(node_id)),
+                container_id: Set(format!("replica-{node_id}")),
+                container_name: Set(format!("shop-web-{node_id}")),
+                container_port: Set(Some(3000)),
+                host_port: Set(Some(host_port)),
+                deployed_at: Set(Utc::now()),
+                created_at: Set(Utc::now()),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .expect("container insert");
+        }
+        let cron = insert_cron(
+            db.as_ref(),
+            project.id,
+            environment.id,
+            "*/5 * * * *",
+            Some(Utc::now() - chrono::Duration::minutes(1)),
+        )
+        .await;
+        let service = cron_service(&db);
+        assert_eq!(
+            service.get_deployment_url(&cron).await.expect("resolves"),
+            "http://10.30.0.7:41001"
+        );
+
+        // A newer deployment is called while none is marked current, and
+        // the environment's current one once it is, even when it is older.
+        let newer = deployments::ActiveModel {
+            project_id: Set(project.id),
+            environment_id: Set(environment.id),
+            slug: Set("cron-worker-deployment-newer".to_string()),
+            state: Set("deployed".to_string()),
+            metadata: Set(Some(deployments::DeploymentMetadata::default())),
+            created_at: Set(Utc::now() + chrono::Duration::seconds(5)),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("newer deployment insert");
+        deployment_containers::ActiveModel {
+            deployment_id: Set(newer.id),
+            node_id: Set(Some(up.id)),
+            container_id: Set("replica-newer".to_string()),
+            container_name: Set("shop-web-newer".to_string()),
+            container_port: Set(Some(3000)),
+            host_port: Set(Some(41003)),
+            deployed_at: Set(Utc::now()),
+            created_at: Set(Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("container insert");
+        assert_eq!(
+            service.get_deployment_url(&cron).await.expect("resolves"),
+            "http://10.30.0.7:41003",
+            "the newest deployment while none is current"
+        );
+        environments::Entity::update_many()
+            .col_expr(
+                environments::Column::CurrentDeploymentId,
+                Expr::value(Some(deployment.id)),
+            )
+            .filter(environments::Column::Id.eq(environment.id))
+            .exec(db.as_ref())
+            .await
+            .expect("mark current");
+        assert_eq!(
+            service.get_deployment_url(&cron).await.expect("resolves"),
+            "http://10.30.0.7:41001",
+            "the environment's current deployment"
+        );
+
+        // No replica publishes a port any more: the run is recorded as
+        // failed, with the reason, instead of returning before it.
+        deployment_containers::Entity::update_many()
+            .col_expr(
+                deployment_containers::Column::HostPort,
+                Expr::value(Option::<i32>::None),
+            )
+            .filter(deployment_containers::Column::DeploymentId.eq(deployment.id))
+            .exec(db.as_ref())
+            .await
+            .expect("clear ports");
+        let _ = service.process_cron(&cron, Utc::now()).await;
+        let executions = cron_executions::Entity::find()
+            .filter(cron_executions::Column::CronId.eq(cron.id))
+            .all(db.as_ref())
+            .await
+            .expect("executions");
+        assert_eq!(executions.len(), 1, "{executions:?}");
+        let error = executions[0].error_message.as_deref().unwrap_or_default();
+        assert!(
+            error.contains("none of the 2 replica(s)"),
+            "the recorded failure names the cause: {error}"
+        );
+    }
 
     /// The scheduler must ask the database for the crons that are due, not
     /// for the whole table. A regression here is silent — crons still fire —

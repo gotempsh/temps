@@ -7,6 +7,7 @@ import { useEffect, useRef } from 'react'
 import { Link, useLocation, useSearchParams } from 'react-router'
 import {
   getProjectBySlugOptions,
+  getProjectsMonitorHealthOptions,
   listCustomDomainsForProjectOptions,
 } from '@/api/client/@tanstack/react-query.gen'
 import {
@@ -22,7 +23,7 @@ import {
   SidebarMenuSubItem,
   SidebarSeparator,
 } from '@/components/ui/sidebar'
-import { countedState, domainState } from '@/lib/entity-tree'
+import { domainState, domainsRowState } from '@/lib/entity-tree'
 import { ENVIRONMENT_PARAM } from '@/lib/project-environment-selection'
 import { projectRoot } from '@/lib/project-navigation'
 import { scrollElementIntoView } from '@/lib/scroll-to-element'
@@ -63,6 +64,21 @@ export function ServiceViewRows({
     enabled: service.id !== undefined && service.source_type !== 'external',
   })
   const domainList = domains.data?.domains ?? []
+  // Whether visitors can get to it, for the environment the tree's own
+  // state is about (production). Read from what reachability last judged;
+  // it never resolves a name for this row.
+  const servedHere =
+    service.id !== undefined && service.source_type !== 'external'
+  const health = useQuery({
+    ...getProjectsMonitorHealthOptions({
+      query: { project_ids: String(service.id ?? 0) },
+    }),
+    staleTime: 60_000,
+    refetchInterval: 60_000,
+    retry: false,
+    enabled: servedHere,
+  })
+  const reach = health.data?.projects[String(service.id ?? 0)]?.reachable
   const domainsUrl = `${projectRoot(service.slug)}/domains`
   // Like every view's link, it keeps the environment chosen in the bar.
   const [searchParams] = useSearchParams()
@@ -72,7 +88,7 @@ export function ServiceViewRows({
     : ''
   // With its own row, the Domains page is marked there, not on the
   // Overview that holds it as a tab.
-  const onDomains = domainList.length > 0 && pathname === domainsUrl
+  const onDomains = servedHere && pathname === domainsUrl
   const shown = onDomains ? 'domains' : listed.find((view) => view.active)?.key
   const list = useRef<HTMLLIElement>(null)
   // In a long tree, or a drawer just opened, the view shown may be below
@@ -128,11 +144,14 @@ export function ServiceViewRows({
           </DropdownMenu>
         </SidebarMenuSubItem>
       )}
-      {/* Its custom domains, once it has any: one row, whatever their
-          number, so each hostname is read in full on their page. A
-          hostname fails on its own (DNS not pointed yet, a certificate
-          pending), so the row says how many are in trouble. */}
-      {domainList.length > 0 && (
+      {/* Where visitors get to it: always one row, whatever the number of
+          addresses, so each hostname is read in full on their page. It is
+          there before any domain is added, saying the app only opens on
+          this computer: what is not set up is shown, not hidden. A domain
+          in trouble that the route does not account for (a certificate
+          whose renewal failed, a redirect domain not pointed yet) is still
+          counted on the row. */}
+      {servedHere && (
         <SidebarMenuSubItem>
           <SidebarMenuSubButton asChild isActive={onDomains}>
             <Link
@@ -151,9 +170,9 @@ export function ServiceViewRows({
               <Globe aria-hidden="true" />
               <span className="shrink-0">Domains</span>
               <RowState
-                state={countedState(
-                  domainList.map((domain) => domainState(domain.status)),
-                  'Active'
+                state={domainsRowState(
+                  reach,
+                  domainList.map((domain) => domainState(domain.status))
                 )}
               />
             </Link>

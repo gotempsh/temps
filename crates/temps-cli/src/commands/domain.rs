@@ -671,7 +671,7 @@ async fn execute_add(cmd: AddDomainCommand) -> anyhow::Result<()> {
     );
     println!();
 
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let url = api_url(&cmd.api_url, "/domains");
 
     let request = CreateDomainRequest {
@@ -909,7 +909,7 @@ fn colorize_domain_status(status: &str) -> colored::ColoredString {
 // ========================================
 
 async fn execute_list_api(cmd: ListDomainsApiCommand) -> anyhow::Result<()> {
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let url = api_url(&cmd.api_url, "/domains");
 
     let response = client
@@ -1057,7 +1057,7 @@ async fn execute_list_api(cmd: ListDomainsApiCommand) -> anyhow::Result<()> {
 // ========================================
 
 async fn execute_show(cmd: ShowDomainCommand) -> anyhow::Result<()> {
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let path = match (cmd.id, cmd.domain.as_deref()) {
         (Some(id), None) => format!("/domains/{id}"),
         (None, Some(domain)) => format!("/domains/by-host/{}", urlencoding::encode(domain)),
@@ -1138,7 +1138,7 @@ async fn execute_delete(cmd: DeleteDomainCommand) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let url = api_url(
         &cmd.api_url,
         &format!("/domains/{}", urlencoding::encode(&cmd.domain)),
@@ -1186,7 +1186,7 @@ async fn execute_provision(cmd: ProvisionDomainCommand) -> anyhow::Result<()> {
     );
     println!();
 
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let url = api_url(
         &cmd.api_url,
         &format!("/domains/{}/provision", urlencoding::encode(&cmd.domain)),
@@ -1254,7 +1254,7 @@ async fn execute_provision(cmd: ProvisionDomainCommand) -> anyhow::Result<()> {
 // ========================================
 
 async fn execute_cert_status(cmd: CertStatusCommand) -> anyhow::Result<()> {
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let url = api_url(
         &cmd.api_url,
         &format!(
@@ -1433,7 +1433,7 @@ async fn execute_order_create(cmd: OrderCreateCommand) -> anyhow::Result<()> {
         cmd.domain_id
     );
 
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let url = api_url(&cmd.api_url, &format!("/domains/{}/order", cmd.domain_id));
 
     let response = client
@@ -1497,7 +1497,7 @@ async fn execute_order_create(cmd: OrderCreateCommand) -> anyhow::Result<()> {
 // ========================================
 
 async fn execute_order_show(cmd: OrderShowCommand) -> anyhow::Result<()> {
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let url = api_url(&cmd.api_url, &format!("/domains/{}/order", cmd.domain_id));
 
     let response = client
@@ -1660,7 +1660,7 @@ async fn execute_order_cancel(cmd: OrderCancelCommand) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let url = api_url(&cmd.api_url, &format!("/domains/{}/order", cmd.domain_id));
 
     println!(
@@ -1709,7 +1709,7 @@ async fn execute_order_finalize(cmd: OrderFinalizeCommand) -> anyhow::Result<()>
         cmd.domain_id
     );
 
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let url = api_url(
         &cmd.api_url,
         &format!("/domains/{}/order/finalize", cmd.domain_id),
@@ -1762,7 +1762,7 @@ async fn execute_order_finalize(cmd: OrderFinalizeCommand) -> anyhow::Result<()>
 // ========================================
 
 async fn execute_order_list(cmd: OrderListCommand) -> anyhow::Result<()> {
-    let client = reqwest::Client::new();
+    let client = temps_core::http_client::client();
     let url = api_url(&cmd.api_url, "/orders");
 
     let response = client

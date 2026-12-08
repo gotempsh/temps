@@ -163,6 +163,13 @@ pub struct AgentCommand {
     #[arg(long)]
     pub disable_state_stream: bool,
 
+    /// Mac worker only (ADR-123): the Linux `temps` build the edge container
+    /// in the Docker app's VM runs, instead of the release of this agent's
+    /// version. Saved, so later starts use it too. For builds that are not a
+    /// release.
+    #[arg(long, value_name = "PATH")]
+    pub edge_binary: Option<std::path::PathBuf>,
+
     #[command(subcommand)]
     pub service: Option<AgentSubcommand>,
 }
@@ -179,6 +186,50 @@ pub enum AgentSubcommand {
     /// `temps.sh/role=dedicated` (ADR-091)
     #[command(subcommand)]
     Labels(super::agent_labels::AgentLabelsCommand),
+    /// Remove everything joining set up on this machine: the agent service,
+    /// mesh interface, overlay bridge and VXLAN device, nftables tables,
+    /// overlay Docker network and the agent's keys and config
+    Leave(super::agent_leave::LeaveArgs),
+    /// Run only the edge (routes, Shield, tunnels), from `agent.json` in
+    /// `TEMPS_DATA_DIR`: what a Mac worker's edge container runs (ADR-123)
+    #[command(hide = true)]
+    Edge(super::agent_edge::AgentEdgeCommand),
+    /// Run the node's standby DNS resolver, which answers containers while
+    /// the agent is down. The agent starts it.
+    #[command(hide = true)]
+    DnsStandby(super::agent_dns_standby::AgentDnsStandbyCommand),
+}
+
+/// Take the agent lock for this data directory, held for as long as the
+/// agent runs. Another holder (a second agent, or `temps agent leave`
+/// cleaning this data directory up) stops this one before it touches
+/// anything. A lock that cannot be taken at all only warns: `leave` then
+/// sees this agent in the process list.
+fn take_agent_lock(path: &std::path::Path) -> anyhow::Result<Option<std::fs::File>> {
+    match super::process_lock::hold(path) {
+        Ok(Some(lock)) => Ok(Some(lock)),
+        Ok(None) => {
+            let holder = match super::process_lock::probe(path) {
+                super::process_lock::LockState::Held { pid: Some(pid) } => format!("process {pid}"),
+                _ => "another process".to_string(),
+            };
+            anyhow::bail!(
+                "{holder} holds {} (another temps agent, or `temps agent leave` removing this \
+                 data directory); this agent did not start. Stop the other agent, or wait for \
+                 `leave` to finish",
+                path.display()
+            )
+        }
+        Err(error) => {
+            tracing::warn!(
+                lock = %path.display(),
+                error = %error,
+                "could not take the agent lock; `temps agent leave` falls back to the process \
+                 list to see this agent"
+            );
+            Ok(None)
+        }
+    }
 }
 
 impl AgentCommand {
@@ -187,13 +238,32 @@ impl AgentCommand {
             Some(AgentSubcommand::Service(command)) => return command.execute(),
             Some(AgentSubcommand::Ingress(command)) => return command.execute(),
             Some(AgentSubcommand::Labels(command)) => return command.execute(),
+            Some(AgentSubcommand::Leave(command)) => return command.execute(),
+            Some(AgentSubcommand::Edge(command)) => return command.execute(),
+            Some(AgentSubcommand::DnsStandby(command)) => return command.execute(),
             None => {}
         }
         // A Mac worker (ADR 090): pin the Docker app `temps join` recorded
         // before anything connects to Docker, while this process is still
         // single-threaded.
         #[cfg(target_os = "macos")]
-        let mac_worker = prepare_mac_worker()?;
+        let mac_worker = prepare_mac_worker(self.edge_binary.as_deref())?;
+        #[cfg(not(target_os = "macos"))]
+        if let Some(path) = &self.edge_binary {
+            anyhow::bail!(
+                "--edge-binary {} is for a Mac worker; this agent runs its edge in-process",
+                path.display()
+            );
+        }
+        // A root agent writes its keys, lock and state in its data
+        // directory: as for `temps join`, only one root controls.
+        super::agent_labels::check_join_target(&agent_data_dir().join("agent.json")).map_err(
+            |error| anyhow::anyhow!("The agent will not start with this data directory: {error}"),
+        )?;
+        // F-node-7: held for as long as this agent runs, so `temps agent
+        // leave` sees a running agent whatever the binary is called.
+        let _agent_lock =
+            take_agent_lock(&agent_data_dir().join(super::process_lock::AGENT_LOCK_FILE))?;
         let available_parallelism = std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(1);
@@ -209,6 +279,16 @@ impl AgentCommand {
         rt.block_on(async move {
             let disable_state_stream = self.disable_state_stream;
             let config = self.resolve_config()?;
+            // F-node-7: the control plane removed this node; stop at once
+            // with the same explanation, instead of retrying against it.
+            if let Some(removed) = temps_node_agent::node_removed::recorded(
+                &agent_data_dir(),
+                config.node_id,
+                &config.control_plane_url,
+            ) {
+                eprintln!("{}", removed.explanation());
+                return Ok(());
+            }
             let labels = self.labels_settings();
 
             #[cfg(target_os = "macos")]
@@ -310,6 +390,9 @@ impl AgentCommand {
                     temps_node_agent::network_sync::initial_bind_address(Some(&host_bind_address)),
                 ));
 
+            // Where this node's PostgreSQL HA primary endpoints listen once
+            // the agent serves them; app containers get the name from it.
+            let node_endpoint = temps_network::primary_endpoint::NodeEndpointSlot::new();
             let mut runtime_builder = temps_deployer::docker::DockerRuntime::new(
                 Arc::new(docker.clone()),
                 true,
@@ -317,7 +400,10 @@ impl AgentCommand {
             )
             .with_host_bind_slot(host_bind_slot.clone())
             .with_docker_socket_grant(docker_socket_grant.clone())
-            .with_overlay_dns_slot(overlay_bridge_address.clone());
+            .with_overlay_dns_slot(overlay_bridge_address.clone())
+            .with_node_hosts(temps_deployer::docker::node_endpoint_hosts(
+                node_endpoint.clone(),
+            ));
             match overlay_network {
                 Some(name) if name.is_empty() => {}
                 Some(name) => {
@@ -359,20 +445,7 @@ impl AgentCommand {
                 }
             });
 
-            // Internal-zone route store (Option 1 sync). Hydrated from
-            // disk so the agent serves correctly across restarts even
-            // when the CP is briefly unreachable. The sync client below
-            // long-polls the CP and applies snapshots into this store;
-            // the internal edge proxy reads from it on every request.
-            let route_snapshot_path = agent_data_dir().join("routes").join("snapshot.json");
-            let route_store = Arc::new(temps_node_agent::route_store::RouteStore::new(
-                route_snapshot_path,
-            ));
-            route_store.load_from_disk();
-
-            // Spawn the long-poll sync client. Shutdown is wired to the
-            // global notifier passed below; if the agent server exits,
-            // the client stops on the next round.
+            // Stopped when the agent server exits.
             let route_sync_shutdown = Arc::new(tokio::sync::Notify::new());
 
             // Cloud-metadata egress guard: installed at start rather than on
@@ -385,28 +458,6 @@ impl AgentCommand {
                 ),
             );
 
-            match temps_node_agent::route_sync_client::RouteSyncClient::new_with_ca(
-                config.control_plane_url.clone(),
-                config.node_id,
-                config.token.clone(),
-                route_store.clone(),
-                route_sync_shutdown.clone(),
-                temps_node_agent::control_plane_ca(&config),
-            ) {
-                Ok(client) => {
-                    tokio::spawn(async move {
-                        client.run().await;
-                    });
-                    tracing::info!("route sync client started");
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "failed to start route sync client; internal proxy will return 503"
-                    );
-                }
-            }
-
             // Network policy: the same enforcer as node 0, fed by the
             // control plane. In `legacy` (the default) a pass is one
             // request and nothing else. Its DNS view is shared with the
@@ -414,7 +465,8 @@ impl AgentCommand {
             // answers restricted workloads from it.
             let dns_policy = temps_dns::open_dns_policy_slot();
             match temps_node_agent::with_control_plane_trust(
-                reqwest::Client::builder().timeout(std::time::Duration::from_secs(30)),
+                temps_core::http_client::client_builder()
+                    .timeout(std::time::Duration::from_secs(30)),
                 temps_node_agent::control_plane_ca(&config),
             )
             .build()
@@ -428,6 +480,7 @@ impl AgentCommand {
                         docker.clone(),
                         dns_policy.clone(),
                         &agent_data_dir(),
+                        node_endpoint.clone(),
                     ) {
                         tracing::warn!(error = %e, "network policy enforcer could not start");
                     }
@@ -438,105 +491,44 @@ impl AgentCommand {
                 ),
             }
 
-            // netwatch on this node (ADR 066 D12), when TEMPS_NETWATCH turns
-            // it on: its bans join this node's lists.
-            route_store
-                .shield()
-                .start_netwatch(temps_node_agent::shield::NetwatchConfig::from_env());
-
-            // Shield on the public ingress (ADR 066 D10): the snapshot and
-            // keys the control plane names in the route snapshot, and the
-            // events this node's ingress records.
-            match temps_node_agent::control_plane_client_builder(&config)
-                .timeout(std::time::Duration::from_secs(60))
-                .build()
-            {
-                Ok(http) => {
-                    temps_node_agent::shield::sync::start(
-                        temps_node_agent::shield::sync::ShieldSyncConfig {
-                            control_plane_url: config.control_plane_url.clone(),
-                            node_id: config.node_id,
-                            node_token: config.token.clone(),
-                            http,
-                            private_key_b64: config.public_ingress_private_key.clone(),
-                            // Where the ingress manager saves the key it
-                            // provisions when `temps join` gave none.
-                            key_file: Some(agent_data_dir().join("public-ingress.key")),
-                            uploader: Default::default(),
-                        },
-                        route_store.shield().clone(),
+            // The edge (ADR-123): routes, Shield, the signed-in gate, public
+            // ingress and ingress connectors. It dials workloads on this
+            // node's mesh address, so it runs where that address is local:
+            // in this process on Linux, in a container in the Docker app's
+            // VM on a Mac worker.
+            #[cfg(target_os = "macos")]
+            let edge_in_vm = mac_worker.clone();
+            #[cfg(not(target_os = "macos"))]
+            let edge_in_vm: Option<temps_node_agent::mac_worker::MacWorker> = None;
+            let route_store = match edge_in_vm {
+                Some(worker) => {
+                    tokio::spawn(super::agent_edge::supervise_mac_edge(
+                        worker,
+                        config.clone(),
+                        // `--public-ingress-address` pins the mode for this
+                        // run: agent.json changes must not override it.
+                        self.public_ingress_address.is_some(),
+                        agent_data_dir(),
                         route_sync_shutdown.clone(),
-                    );
+                    ));
+                    None
                 }
-                Err(e) => tracing::warn!(
-                    error = %e,
-                    "could not start Shield sync; Shield routes on this node will answer 503"
+                None => Some(
+                    temps_node_agent::edge::start(
+                        &config,
+                        temps_node_agent::edge::EdgeOptions {
+                            data_dir: agent_data_dir(),
+                            origin: temps_node_agent::connectors::OriginListen::default(),
+                            public_ingress: temps_node_agent::edge::PublicIngress::Listen {
+                                pinned: self.public_ingress_address.is_some(),
+                                docker: Some(docker.clone()),
+                            },
+                        },
+                        route_sync_shutdown.clone(),
+                    )
+                    .routes,
                 ),
-            }
-
-            // Signed-in addresses (ADR 065 D8): the ingress redeems sign-in
-            // codes and revokes sessions over this node's token channel.
-            match temps_node_agent::gate::GateChannel::new(
-                config.control_plane_url.clone(),
-                config.node_id,
-                config.token.clone(),
-                config.node_name.clone(),
-                temps_node_agent::control_plane_ca(&config),
-            ) {
-                Ok(channel) => temps_node_agent::gate::install(channel),
-                Err(e) => tracing::warn!(
-                    error = %e,
-                    "could not build the signed-in gate channel; signed-in addresses on this \
-                     node will say sign-in is unavailable"
-                ),
-            }
-
-            // Direct worker ingress (ADR 058 D7): the worker's own mode
-            // (`temps agent ingress`) decides whether and where it listens.
-            temps_node_agent::public_ingress_manager::start(
-                temps_node_agent::public_ingress_manager::ManagerConfig {
-                    private_key_b64: config.public_ingress_private_key.clone(),
-                    data_dir: agent_data_dir(),
-                    control_plane_url: config.control_plane_url.clone(),
-                    control_plane_ca: temps_node_agent::control_plane_ca(&config),
-                    node_id: config.node_id,
-                    node_token: config.token.clone(),
-                    ingress: config.local_ingress(),
-                    pinned: self.public_ingress_address.is_some(),
-                    config_path: agent_data_dir().join("agent.json"),
-                    docker: Some(docker.clone()),
-                },
-                route_store.clone(),
-                route_sync_shutdown.clone(),
-                route_store.public_ingress_snapshot().listen,
-            );
-
-            // Ingress connectors (ADR 058): tunnels such as Cloudflare Tunnel
-            // the control plane assigns to this node. Saved specs start even
-            // while the control plane is unreachable.
-            {
-                let supervisor = temps_node_agent::connectors::ConnectorSupervisor::new(
-                    agent_data_dir(),
-                    route_store.clone(),
-                    route_sync_shutdown.clone(),
-                );
-                match temps_node_agent::connectors::sync::ConnectorSync::new(
-                    config.control_plane_url.clone(),
-                    config.node_id,
-                    config.token.clone(),
-                    temps_node_agent::control_plane_ca(&config),
-                    supervisor,
-                    agent_data_dir(),
-                    route_sync_shutdown.clone(),
-                ) {
-                    Ok(sync) => {
-                        tokio::spawn(sync.run());
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "ingress connector sync could not start")
-                    }
-                }
-            }
+            };
 
             // Internal routing on the overlay bridge gateway (ADR-098).
             // Watches two sources for the bridge IP, taking whichever
@@ -554,9 +546,8 @@ impl AgentCommand {
             // Without (2) the proxy would refuse to bind whenever the
             // agent reboots while the CP is down, which is exactly when
             // serving stale-but-correct routes from disk matters most.
-            {
+            if let Some(store) = route_store {
                 let bridge_slot = overlay_bridge_address.clone();
-                let store = route_store.clone();
                 let proxy_docker = docker.clone();
                 let proxy_shutdown = route_sync_shutdown.clone();
                 let saved_bridge = saved_overlay_bridge(config.overlay_network_name.as_deref());
@@ -591,17 +582,21 @@ impl AgentCommand {
                     // keeps its port. Without the redirect the agent falls
                     // back to binding port 80 directly. Supervised for the
                     // agent's lifetime; each pass rides on the heartbeat.
+                    // The agent's public ingress names one interface, never
+                    // 0.0.0.0 or ::, so it never needs the bridge's port 80.
                     temps_node_agent::internal_routing::supervise(
                         bridge_ip,
                         store,
                         proxy_docker,
                         proxy_shutdown,
+                        temps_node_agent::internal_routing::DirectFallback::Allowed,
+                        temps_node_agent::internal_redirect::TABLE,
                     )
                     .await;
                 });
             }
 
-            temps_node_agent::server::start_agent_server_with(
+            let served = temps_node_agent::server::start_agent_server_with(
                 deployer,
                 builder,
                 Some(docker),
@@ -611,6 +606,7 @@ impl AgentCommand {
                     overlay_peers,
                     host_bind_address: host_bind_slot,
                     dns_policy,
+                    node_endpoint,
                 },
                 docker_socket_grant,
                 temps_node_agent::server::AgentServerOptions {
@@ -624,12 +620,19 @@ impl AgentCommand {
                     },
                 },
             )
-            .await
-            .map_err(|e| anyhow::anyhow!("Agent server error: {}", e))?;
-
+            .await;
             // Best-effort shutdown of the sync client on agent exit.
             route_sync_shutdown.notify_waiters();
-            Ok(())
+            match served {
+                Ok(()) => Ok(()),
+                // F-node-7: a clean stop, so a service manager that restarts
+                // the agent only on failure leaves it stopped.
+                Err(removed @ temps_node_agent::AgentError::NodeRemoved { .. }) => {
+                    eprintln!("{removed}");
+                    Ok(())
+                }
+                Err(e) => Err(anyhow::anyhow!("Agent server error: {}", e)),
+            }
         })
     }
 
@@ -888,13 +891,27 @@ impl AgentCommand {
 /// Load this Mac's worker record, pin its Docker app for every component
 /// of the agent, and refuse a Mac that never joined as a Mac worker.
 #[cfg(target_os = "macos")]
-fn prepare_mac_worker() -> anyhow::Result<Option<temps_node_agent::mac_worker::MacWorker>> {
+fn prepare_mac_worker(
+    edge_binary: Option<&std::path::Path>,
+) -> anyhow::Result<Option<temps_node_agent::mac_worker::MacWorker>> {
     use temps_node_agent::mac_worker::MacWorker;
 
     let data_dir = agent_data_dir();
-    let Some(worker) = MacWorker::load(&data_dir)? else {
+    let Some(mut worker) = MacWorker::load(&data_dir)? else {
+        if let Some(path) = edge_binary {
+            anyhow::bail!(
+                "--edge-binary {} is for a Mac worker, and this Mac has not joined as one",
+                path.display()
+            );
+        }
         return Ok(None);
     };
+    if let Some(path) = edge_binary {
+        let path = std::fs::canonicalize(path)
+            .map_err(|error| anyhow::anyhow!("--edge-binary {}: {error}", path.display()))?;
+        worker.edge_binary = Some(path);
+        worker.save(&data_dir)?;
+    }
     temps_wireguard::vm::set_docker_endpoint(worker.endpoint())?;
     temps_node_agent::mac_worker::set_running(&worker);
     // bollard and the deployer read DOCKER_HOST. This is the endpoint `temps
@@ -986,6 +1003,30 @@ async fn read_bridge_ip_from_kernel(iface: &str) -> Option<std::net::IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A second agent, or `temps agent leave` holding the lock while it
+    /// removes this data directory, stops the agent before it starts.
+    #[test]
+    fn an_agent_whose_lock_is_held_does_not_start() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(super::super::process_lock::AGENT_LOCK_FILE);
+        let held = super::super::process_lock::hold(&path)
+            .expect("hold")
+            .expect("free");
+        let refused = take_agent_lock(&path).expect_err("held elsewhere");
+        assert!(refused.to_string().contains("did not start"), "{refused}");
+        drop(held);
+        // A process another test spawns meanwhile shares the lock's open
+        // file until it execs: wait for that brief hold to end.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while super::super::process_lock::probe(&path)
+            != super::super::process_lock::LockState::Free
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(take_agent_lock(&path).expect("take").is_some());
+    }
 
     /// Another overlay name chosen at join must be what a cold start looks
     /// for: the default bridge may be another Temps install's (ADR-098).

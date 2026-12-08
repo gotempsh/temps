@@ -64,6 +64,11 @@ export type AccessCapabilityState = 'available' | 'integration_unavailable';
  */
 export type AccessDifference = {
     /**
+     * Platform permissions the update newly asks to read with, and why.
+     * Approving the update does not grant them.
+     */
+    added_api_permissions: Array<ApiPermissionRequest>;
+    /**
      * Classes of delegated API calls the update newly intends to make.
      */
     added_capabilities: Array<PluginCapability>;
@@ -84,6 +89,11 @@ export type AccessDifference = {
      * Whether the update asks for anything the approved build did not.
      */
     asks_for_more: boolean;
+    /**
+     * Platform permissions the update no longer asks for. They are taken
+     * away when it is approved.
+     */
+    removed_api_permissions: Array<string>;
     /**
      * Permissions the update no longer asks for.
      */
@@ -1245,6 +1255,20 @@ export type AgentSandboxSettings = {
      * available — otherwise Docker is used.
      */
     sandbox_backend?: string | null;
+    /**
+     * Days an *ephemeral* sandbox may stay stopped before Temps destroys it,
+     * counted from when it stopped (idle expiry, or a pause through
+     * `POST /v1/sandboxes/{id}/pause`; `POST /v1/sandboxes/{id}/stop`
+     * destroys a sandbox at once). A sandbox paused before its idle deadline
+     * is also kept until that deadline is this many days old, so it can stay
+     * stopped longer than the period. An ephemeral sandbox cannot be used
+     * while stopped, only resumed, so one left stopped keeps its container,
+     * volumes and work directory for nothing. Workspace sandboxes, AI
+     * application workspaces and agent-run sandboxes are never destroyed by
+     * this. Omitted from a settings save, the stored value is kept; `null`
+     * means the default of 7 days; `0` keeps stopped sandboxes forever.
+     */
+    stopped_sandbox_retention_days?: number | null;
 };
 
 /**
@@ -1283,6 +1307,12 @@ export type AgentSandboxSettingsMasked = {
     };
     runtime: string;
     sandbox_backend: string;
+    /**
+     * Days a stopped ephemeral sandbox is kept before it is destroyed;
+     * `null` = the default (7), `0` = keep stopped sandboxes forever.
+     * Workspace sandboxes are never destroyed by this.
+     */
+    stopped_sandbox_retention_days?: number | null;
 };
 
 export type AggregateResponse = {
@@ -2438,6 +2468,21 @@ export type ApiKeyResponse = {
 };
 
 /**
+ * A platform permission a plugin asks for.
+ */
+export type ApiPermissionRequest = {
+    /**
+     * The name of the permission, such as `vulnerability_scans:read`.
+     */
+    permission: string;
+    /**
+     * What the plugin needs it for, in a sentence. Shown to the
+     * administrator who decides.
+     */
+    reason?: string;
+};
+
+/**
  * A single route entry in the top-routes breakdown.
  *
  * Routes are grouped by raw `(method, path)` — no template normalization.
@@ -2949,6 +2994,11 @@ export type AppSettings = {
      * client IP headers. Stored in the settings row; empty trusts no extra peers.
      */
     trusted_proxy_cidrs?: Array<string>;
+    /**
+     * What a hostname under `preview_domain` that no application uses
+     * answers: a 404, or the console for the hosts listed here.
+     */
+    unrouted_hosts?: UnroutedHostSettings;
 };
 
 /**
@@ -3168,6 +3218,11 @@ export type AppSettingsResponse = {
      * Inbound proxy IP addresses/CIDRs trusted for forwarded client IP headers.
      */
     trusted_proxy_cidrs: Array<string>;
+    /**
+     * What a hostname under `preview_domain` that no application uses
+     * answers, and the hostnames that still reach Temps.
+     */
+    unrouted_hosts: UnroutedHostSettings;
 };
 
 export type AppStartWorkflowRunResponse = {
@@ -3424,6 +3479,22 @@ export type ApplyServiceHealthcheckResponse = {
     service_id: number;
 };
 
+export type ApproveNodeLabelsRequest = {
+    /**
+     * The node's `reported_labels` as they were shown. The approval is refused
+     * when the node asks for anything else by now.
+     */
+    labels: unknown;
+};
+
+export type ApproveNodeLabelsResponse = {
+    /**
+     * The labels the node has now.
+     */
+    labels: unknown;
+    node_id: number;
+};
+
 /**
  * The update an administrator reviewed and approves.
  */
@@ -3606,6 +3677,16 @@ export type Assignee = {
 export type AttachEnvironmentVolumeRequest = {
     mount_path: string;
     read_only?: boolean;
+};
+
+/**
+ * Request body for `PUT /v1/sandboxes/{id}/project`.
+ */
+export type AttachSandboxProjectBody = {
+    /**
+     * The project to attach. The caller needs access to it.
+     */
+    project_id: number;
 };
 
 /**
@@ -4160,6 +4241,24 @@ export type AutofixerRunWithLogsResponse = {
     run: AutofixerRunResponse;
 };
 
+/**
+ * Whether a sandbox created without a node could be placed right now, and
+ * why not. Shown on the placement settings so an allow-list that leaves
+ * automatic placement nowhere to go (only dedicated workers, say) is caught
+ * when it is saved rather than on the next create.
+ */
+export type AutomaticPlacement = {
+    /**
+     * A create that names no node would find a node.
+     */
+    available: boolean;
+    /**
+     * Why it would not, phrased as the create would fail; `null` when
+     * `available`.
+     */
+    reason?: string | null;
+};
+
 export type AvailableAiProviderDto = {
     /**
      * `configured_key` for an encrypted gateway key.
@@ -4421,6 +4520,21 @@ export type BackupScheduleResponse = {
      */
     target_all_services: boolean;
     updated_at: string;
+};
+
+/**
+ * Whether this Temps can keep backups. Needs no administrator to read.
+ */
+export type BackupStorageStatus = {
+    configured: boolean;
+    /**
+     * What is missing, when not configured.
+     */
+    reason?: string | null;
+    /**
+     * Where an administrator configures it, when not configured.
+     */
+    setup_path?: string | null;
 };
 
 /**
@@ -6292,6 +6406,14 @@ export type CloudSettings = {
      */
     notifications_enabled?: boolean;
     /**
+     * The `external_url` Temps Cloud last supplied to a control plane it
+     * hosts (ADR-045). While `external_url` still holds it, Cloud may replace
+     * it; a value the operator chose is never touched. Written only by
+     * `ConfigService::apply_cloud_external_url`. `None` on a self-hosted
+     * instance.
+     */
+    supplied_external_url?: string | null;
+    /**
      * ADR-042 §6.3: how far a project's shipped bytes may exceed its pre-send
      * estimate before the bulk activation stops that project.
      *
@@ -6529,6 +6651,17 @@ export type ClusterCapacity = {
 };
 
 /**
+ * What the operator can do about a container that cannot resolve overlay
+ * names. Nothing is done on their behalf.
+ */
+export type ClusterDnsAction = 'recreate_container' | 'stop_and_start_service';
+
+/**
+ * Whether a service's container resolves overlay names.
+ */
+export type ClusterDnsReadiness = 'disabled' | 'not_needed' | 'ready' | 'created_before_cluster_dns' | 'unknown';
+
+/**
  * `GET /cluster/dns/resolvers`.
  */
 export type ClusterDnsResolversResponse = {
@@ -6636,6 +6769,12 @@ export type ClusterHealthReportResponse = {
      * ISO-8601 wall-clock when the report was generated.
      */
     checked_at: string;
+    /**
+     * Members Temps made read-only because the failover monitor is demoting
+     * them while they still reported a writable state, so they could take
+     * no write the new primary would lose.
+     */
+    fenced_members?: Array<FencedMemberStatus>;
     members: Array<ClusterMemberHealthResponse>;
     /**
      * Set when the monitor itself was unreachable. UI shows a banner.
@@ -6651,6 +6790,7 @@ export type ClusterHealthReportResponse = {
      * then this is `not_protected`.
      */
     protection: ClusterProtectionResponse;
+    switchover?: SwitchoverStatus | null;
 };
 
 /**
@@ -9224,6 +9364,31 @@ export type CreateDashboardRequest = {
     project_id: number;
 };
 
+/**
+ * Which database to back up now.
+ */
+export type CreateDatabaseBackupRequest = {
+    /**
+     * The database's name, as `GET /projects/{project_id}/databases` lists it.
+     */
+    database: string;
+    service_id: number;
+};
+
+export type CreateDatabaseBackupScheduleRequest = {
+    /**
+     * Six fields, seconds first, in UTC, at most hourly (`0 0 3 * * *`).
+     */
+    cron_expression: string;
+    database: string;
+    enabled?: boolean;
+    /**
+     * Days each scheduled dump is kept, 1 to 3650.
+     */
+    retention_days: number;
+    service_id: number;
+};
+
 export type CreateDeliveryProfileRequest = {
     bunny_api_key?: SecretString | null;
     bunny_pull_zone_id?: number | null;
@@ -9715,10 +9880,7 @@ export type CreateIntegrationBody = {
      * Registered provider name, e.g. "stripe".
      */
     provider: string;
-    /**
-     * Signing secret from the provider's dashboard.
-     */
-    signing_secret: SecretString;
+    signing_secret?: SecretString | null;
 };
 
 export type CreateInternalAccessGrantRequest = {
@@ -9909,6 +10071,12 @@ export type CreateMetricAlertRequest = {
 
 export type CreateMonitorRequest = {
     /**
+     * Status codes that count as healthy: codes (`"401"`), classes (`"2xx"`)
+     * and inclusive ranges (`"200-299"`), at most 10. Omitted or empty means
+     * the default, any response below 500.
+     */
+    accepted_statuses?: Array<string> | null;
+    /**
      * How often to probe, in seconds. Defaults to 60 when omitted.
      *
      * **Clamped, not rejected**: values below 30 are stored as 30 and
@@ -10098,6 +10266,21 @@ export type CreateProjectAccessRequest = {
 };
 
 /**
+ * Request body for registering a new sender domain for one project.
+ */
+export type CreateProjectEmailDomainRequest = {
+    /**
+     * Domain name, registered for this project only (e.g., "updates.example.com")
+     */
+    domain: string;
+    /**
+     * Provider that registers the domain. Optional when exactly one active
+     * provider is configured.
+     */
+    provider_id?: number | null;
+};
+
+/**
  * Request to create a project from a template
  *
  * Supports three deploy modes:
@@ -10251,6 +10434,37 @@ export type CreateProjectGroupRequest = {
     slug?: string | null;
 };
 
+/**
+ * A managed service (a database, a cache, object storage) to create with a
+ * new project and link to it, so one request sets up the project and what
+ * it needs. If any part of the request fails, the project and every service
+ * it created are removed.
+ */
+export type CreateProjectManagedService = {
+    /**
+     * Variable aliases for the service's link: app name → injected name,
+     * such as `{"DATABASE_URL": "POSTGRES_URL"}`.
+     */
+    env_aliases?: {
+        [key: string]: string;
+    };
+    /**
+     * Name of the new service; no other service may have it.
+     */
+    name: string;
+    /**
+     * Service-type-specific configuration, as for
+     * `POST /external-services`. Read
+     * `GET /external-services/types/{service_type}/parameters` for the
+     * schema; credentials it marks as generated may be left out.
+     */
+    parameters?: {
+        [key: string]: unknown;
+    };
+    service_type: CreatableServiceTypeRoute;
+    version?: string | null;
+};
+
 export type CreateProjectRequest = {
     automatic_deploy?: boolean | null;
     /**
@@ -10313,6 +10527,17 @@ export type CreateProjectRequest = {
     is_public_repo?: boolean | null;
     is_web_app?: boolean | null;
     main_branch?: string;
+    /**
+     * Managed services to create with the project and link to it, in one
+     * request: if a service fails to start, or a variable or link cannot be
+     * written, the project and every service created for it are removed. If
+     * a removal fails as well, the error names each project or service left
+     * behind, to delete before retrying. Needs `external_services:create` and
+     * `external_services:write`. Standalone services on this server only;
+     * create a cluster or a service on a worker node on its own and link it
+     * with `storage_service_ids`. Only accepted on creation.
+     */
+    managed_services?: Array<CreateProjectManagedService>;
     name: string;
     /**
      * Build output directory; the same setting as `preset_config.outputDir`.
@@ -10469,11 +10694,14 @@ export type CreateRouteRequest = {
 export type CreateS3SourceRequest = {
     /**
      * Access key ID of the bucket's credentials, for example `AKIA...` on AWS.
+     * Required, except with `backing_service_id`: left out together with
+     * `secret_key`, the managed service's own keys are used.
      */
-    access_key_id: SecretString;
+    access_key_id?: SecretString;
     /**
      * Managed RustFS/S3 service that supplies this destination. When set,
-     * schedules using this source can never target that service itself.
+     * schedules using this source can never target that service itself,
+     * and a missing endpoint, region and key pair are taken from it.
      */
     backing_service_id?: number | null;
     bucket_name: string;
@@ -10482,6 +10710,9 @@ export type CreateS3SourceRequest = {
      * Optional endpoint for S3-compatible services like MinIO or RustFS,
      * with or without a scheme. Stored with an explicit scheme: without
      * one, `use_tls` decides it (plain `http://` when that is unset too).
+     * With `backing_service_id` and no endpoint, the address the control
+     * plane reaches the managed service at is used; backups that run in a
+     * container reach it by its internal name instead, unless both run on the control plane.
      */
     endpoint?: string | null;
     /**
@@ -10495,12 +10726,17 @@ export type CreateS3SourceRequest = {
      */
     is_default?: boolean | null;
     name: string;
-    region: string;
+    /**
+     * Region of the bucket. Required, except with `backing_service_id`,
+     * where it defaults to `us-east-1` (what Temps-managed stores answer to).
+     */
+    region?: string;
     /**
      * Secret access key that goes with the access key ID. Shown once by the
-     * provider; stored encrypted and never returned.
+     * provider; stored encrypted and never returned. Left out with
+     * `access_key_id` when `backing_service_id` supplies them.
      */
-    secret_key: SecretString;
+    secret_key?: SecretString;
     /**
      * Whether the endpoint is reached over TLS. Only needed for an endpoint
      * entered without a scheme; one that conflicts with the endpoint's
@@ -11185,6 +11421,12 @@ export type CrossProjectTraceResponse = {
 
 export type CurrentStatusResponse = {
     avg_response_time_ms?: number | null;
+    /**
+     * Status of the latest check: "operational", "degraded",
+     * "partial_outage", "major_outage" or "no_address". "unknown" when there
+     * is no check, or when the latest one could not verify the application;
+     * `last_check_message` then says why.
+     */
     current_status: string;
     /**
      * Seconds of the window covered by a non-operational check result.
@@ -11192,6 +11434,15 @@ export type CurrentStatusResponse = {
     downtime_seconds: number;
     ip_access_block?: UptimeMonitorIpBlock | null;
     last_check_at?: string | null;
+    /**
+     * The status code the application answered the latest check with.
+     */
+    last_check_http_status?: number | null;
+    /**
+     * Why the latest check has its status, for every status. `null` when
+     * there is nothing to say, such as a 200.
+     */
+    last_check_message?: string | null;
     monitor_id: number;
     /**
      * Seconds of the window covered by a check result.
@@ -11560,6 +11811,83 @@ export type DataImportSpec = {
     source_url_example: string;
 };
 
+export type DatabaseBackupListResponse = {
+    backups: Array<DatabaseBackupResponse>;
+    page: number;
+    page_size: number;
+    total: number;
+};
+
+/**
+ * One dump of one database.
+ */
+export type DatabaseBackupResponse = {
+    created_at: string;
+    created_by?: number | null;
+    database: string;
+    /**
+     * `postgres` or `mariadb`.
+     */
+    engine: string;
+    error_message?: string | null;
+    /**
+     * When the schedule's retention deletes it; `None` for a manual backup,
+     * kept until deleted.
+     */
+    expires_at?: string | null;
+    finished_at?: string | null;
+    /**
+     * `pg_custom` (`pg_dump -Fc`, restore with `pg_restore`) or `sql_gzip`
+     * (gzipped SQL).
+     */
+    format: string;
+    id: number;
+    project_id: number;
+    schedule_id?: number | null;
+    service_id: number;
+    size_bytes?: number | null;
+    started_at?: string | null;
+    /**
+     * `pending`, `running`, `completed`, `failed`, or `deleting` while its
+     * stored dump is being deleted. A `deleting` dump is never restored or
+     * downloaded. A delete that did not finish (interrupted, or storage did
+     * not answer) is retried by retention, or by deleting the dump again,
+     * once an hour has passed since it started; until then deleting it
+     * again returns 409. It stays `deleting` while its storage cannot be
+     * reached.
+     */
+    status: string;
+    /**
+     * `manual` or `scheduled`.
+     */
+    trigger: string;
+};
+
+export type DatabaseBackupScheduleListResponse = {
+    page: number;
+    page_size: number;
+    schedules: Array<DatabaseBackupScheduleResponse>;
+    total: number;
+};
+
+export type DatabaseBackupScheduleResponse = {
+    created_at: string;
+    created_by?: number | null;
+    /**
+     * Six fields, seconds first, in UTC (`0 0 3 * * *`: daily at 03:00).
+     */
+    cron_expression: string;
+    database: string;
+    enabled: boolean;
+    id: number;
+    last_run_at?: string | null;
+    next_run_at?: string | null;
+    project_id: number;
+    retention_days: number;
+    service_id: number;
+    updated_at: string;
+};
+
 /**
  * A managed database for the template: one that exists, or a new one.
  */
@@ -11573,6 +11901,11 @@ export type DatabaseChoice = {
     name?: string | null;
     type: 'create';
 };
+
+/**
+ * The database engines a single database can be dumped from.
+ */
+export type DatabaseEngine = 'postgres' | 'mariadb';
 
 /**
  * Response for the per-database metrics breakdown.
@@ -11654,6 +11987,41 @@ export type DatabaseOptionResponse = {
  * project-to-service link.
  */
 export type DatabaseProvisioningMode = 'project' | 'project_environment' | 'custom';
+
+export type DatabaseRestoreListResponse = {
+    page: number;
+    page_size: number;
+    restores: Array<DatabaseRestoreResponse>;
+    total: number;
+};
+
+/**
+ * One dump loaded into a database on the same server.
+ */
+export type DatabaseRestoreResponse = {
+    /**
+     * `None` once the dump was deleted.
+     */
+    backup_id?: number | null;
+    created_at: string;
+    created_by?: number | null;
+    error_message?: string | null;
+    finished_at?: string | null;
+    id: number;
+    /**
+     * An existing database was replaced.
+     */
+    overwrite: boolean;
+    project_id: number;
+    service_id: number;
+    source_database: string;
+    started_at?: string | null;
+    /**
+     * `pending`, `running`, `completed` or `failed`.
+     */
+    status: string;
+    target_database: string;
+};
 
 /**
  * Whether datacenter traffic can be detected on this instance at all.
@@ -12110,10 +12478,15 @@ export type DeploymentConfig = {
      */
     sseIdleTimeoutSeconds?: number | null;
     /**
-     * How long, in seconds, a superseded deployment's containers get to
-     * finish in-flight work after SIGTERM before they are killed, once a new
-     * deployment has gone live. Raise it for long requests (uploads,
-     * exports, streaming responses, WebSockets).
+     * How long, in seconds, a deployment's containers get to finish
+     * in-flight work after their stop signal (SIGTERM unless the image sets
+     * `STOPSIGNAL`) before they are killed: once a new deployment (a
+     * redeploy or rollback) has gone live, and when a user stops, restarts,
+     * pauses or tears them down. Idle sleep, the paused-deployment sweep and
+     * the cleanup of a deployment that never went live keep the 10-second
+     * default; deleting the project removes its containers without waiting.
+     * Raise it for long requests or jobs (uploads, exports, builds,
+     * streaming responses, WebSockets).
      * An override is 1 to 3600 seconds. Absent on a project means the
      * platform default of 10 seconds; absent on an environment means it
      * inherits the project's value, else the platform default.
@@ -12328,7 +12701,7 @@ export type DeploymentEnvironmentResponse = {
  * Allowlisted failure codes. Wire values are `snake_case` and stable; add new
  * variants rather than renaming existing ones.
  */
-export type DeploymentFailureCode = 'out_of_memory' | 'disk_exhausted' | 'timeout' | 'health_check_failed' | 'repository_authentication' | 'repository_not_found' | 'repository_clone' | 'dns_resolution' | 'network_connection' | 'dependency_lockfile_out_of_sync' | 'dependency_resolution' | 'dependency_download' | 'runtime_version_unsupported' | 'missing_build_script' | 'compile_error' | 'dockerfile_invalid' | 'base_image_pull' | 'image_missing' | 'static_output_missing' | 'port_unavailable' | 'permission_denied' | 'invalid_configuration' | 'container_start' | 'build_error' | 'platform_internal' | 'cancelled' | 'build_timeout' | 'source_timeout' | 'image_pull_timeout' | 'health_check_timeout' | 'app_not_listening' | 'container_exited' | 'image_not_found' | 'registry_authentication' | 'registry_rate_limited' | 'image_platform_mismatch' | 'compose_file_invalid' | 'compose_variable_missing' | 'compose_policy_rejected' | 'compose_build_failed' | 'compose_up_failed' | 'compose_unavailable' | 'volume_mount' | 'route_activation' | 'registry_unavailable' | 'image_pull_failed' | 'dockerfile_copy_not_found' | 'static_output_rejected' | 'build_node_unreachable' | 'static_deploy_failed' | 'entrypoint_needs_capability' | 'unknown';
+export type DeploymentFailureCode = 'out_of_memory' | 'disk_exhausted' | 'timeout' | 'health_check_failed' | 'repository_authentication' | 'repository_not_found' | 'repository_clone' | 'dns_resolution' | 'network_connection' | 'dependency_lockfile_out_of_sync' | 'dependency_resolution' | 'dependency_download' | 'runtime_version_unsupported' | 'missing_build_script' | 'compile_error' | 'dockerfile_invalid' | 'base_image_pull' | 'image_missing' | 'static_output_missing' | 'port_unavailable' | 'permission_denied' | 'invalid_configuration' | 'container_start' | 'build_error' | 'platform_internal' | 'cancelled' | 'build_timeout' | 'source_timeout' | 'image_pull_timeout' | 'health_check_timeout' | 'app_not_listening' | 'container_exited' | 'image_not_found' | 'registry_authentication' | 'registry_rate_limited' | 'image_platform_mismatch' | 'compose_file_invalid' | 'compose_variable_missing' | 'compose_policy_rejected' | 'compose_build_failed' | 'compose_up_failed' | 'compose_unavailable' | 'volume_mount' | 'route_activation' | 'registry_unavailable' | 'image_pull_failed' | 'dockerfile_copy_not_found' | 'static_output_rejected' | 'build_node_unreachable' | 'static_deploy_failed' | 'entrypoint_needs_capability' | 'compose_volumes_in_checkout' | 'unknown';
 
 /**
  * API view of a failed deployment's classification.
@@ -12742,6 +13115,18 @@ export type DigestSections = {
     funnels?: boolean;
     performance?: boolean;
     projects?: boolean;
+};
+
+/**
+ * One person's direct access to a project.
+ */
+export type DirectAccessResponse = {
+    created_at: string;
+    granted_by?: ProjectUserSummary | null;
+    project_id: number;
+    role: TeamRole;
+    updated_at: string;
+    user: ProjectUserSummary;
 };
 
 /**
@@ -14257,6 +14642,13 @@ export type DrainNodeResponse = {
      */
     replica_shortfall?: number;
     status: string;
+    /**
+     * What the operator should know about how workloads moved: a replacement
+     * that shares a node with another replica because the configured
+     * replicas cannot all run on separate eligible nodes (anti-affinity is a
+     * preference), or a redeploy whose image platforms could not be verified.
+     */
+    warnings?: Array<string>;
 };
 
 /**
@@ -14264,7 +14656,8 @@ export type DrainNodeResponse = {
  */
 export type DrainStatusResponse = {
     /**
-     * Can the node be safely removed?
+     * Can the node be safely removed? Never while it hosts sandboxes or
+     * managed services (`hosted_services`).
      */
     can_remove: boolean;
     /**
@@ -14272,6 +14665,12 @@ export type DrainStatusResponse = {
      * deployments may still be converging asynchronously on other nodes.
      */
     drain_complete: boolean;
+    /**
+     * Managed services and cluster members still on the node. Draining does
+     * not move them; each has to be moved or deleted before the node can be
+     * removed.
+     */
+    hosted_services?: Array<HostedServiceResponse>;
     message: string;
     node_id: number;
     node_name: string;
@@ -15618,6 +16017,53 @@ export type EnvironmentInfo = {
 export type EnvironmentIngressMode = 'legacy' | 'shadow' | 'enforce';
 
 /**
+ * Whether one long-lived (non-preview) environment of a project serves a
+ * deployment now, and which one.
+ */
+export type EnvironmentLiveStatus = {
+    /**
+     * The environment's current deployment, live or not. `null` when it has
+     * never had one, or it was removed.
+     */
+    deployment_id?: number | null;
+    /**
+     * State of `deployment_id` (`completed`, `deployed`, `paused`,
+     * `stopped`, ...).
+     */
+    deployment_state?: string | null;
+    environment_id: number;
+    environment_name: string;
+    environment_slug: string;
+    /**
+     * When the current deployment became ready to serve (its `ready_at`,
+     * else when its deploy finished). A redeploy, rollback or promotion
+     * makes a new current deployment, so this is usually when what is
+     * online last changed. When a failed readiness check puts the previous
+     * deployment back, that deployment keeps its original time, which can
+     * predate its return.
+     */
+    live_since?: string | null;
+    /**
+     * The environment's current deployment is live (`deployed` or
+     * `completed`). An environment asleep on demand is still online: the
+     * next request wakes it.
+     */
+    online: boolean;
+    /**
+     * The environment Temps treats as the project's production: the one
+     * named `production`, else the oldest. Exactly one per project.
+     */
+    production: boolean;
+    /**
+     * The environment's stored on-demand sleep flag: when set, its
+     * containers were stopped for inactivity and start on the next request.
+     * It can be set with nothing to wake (no current deployment), so read it
+     * together with `online`.
+     */
+    sleeping: boolean;
+};
+
+/**
  * Everything about one environment's addresses.
  */
 export type EnvironmentReachability = {
@@ -16834,6 +17280,32 @@ export type EvictionUnconfirmedContainer = {
     sandbox_id: string;
 };
 
+/**
+ * A domain found next to the imported workload that is **not** planned for
+ * its project, because it serves a different workload or because what it
+ * serves could not be determined. Also lists the paths of a planned domain
+ * that another workload serves.
+ */
+export type ExcludedDomain = {
+    /**
+     * The workload it routes to on the source platform, when known
+     */
+    belongs_to?: string | null;
+    /**
+     * Full domain name
+     */
+    domain: string;
+    /**
+     * Why it is not planned for this project
+     */
+    reason: string;
+    /**
+     * What to do about it, unless it simply moves with the workload it
+     * belongs to
+     */
+    what_to_do?: string | null;
+};
+
 export type ExecBody = {
     cmd: Array<string>;
     cwd?: string | null;
@@ -16880,6 +17352,14 @@ export type ExecuteImportRequest = {
      * Session ID from plan creation
      */
     session_id: string;
+    /**
+     * Whether to start the application once it is imported. Defaults to
+     * `true`. With `false` everything else in the plan still happens
+     * (project, environment, variables, services, domains, and the data that
+     * can be copied), but no application container starts, and automatic
+     * deploys are off until someone turns them on.
+     */
+    start?: boolean | null;
 };
 
 /**
@@ -17338,6 +17818,16 @@ export type FeedbackView = {
 };
 
 /**
+ * A member Temps made read-only because the monitor is demoting it while
+ * it still reports a writable state.
+ */
+export type FencedMemberStatus = {
+    member: string;
+    reason: string;
+    since: string;
+};
+
+/**
  * One answer a [`FieldKind::Choice`] field offers.
  */
 export type FieldChoice = {
@@ -17481,7 +17971,7 @@ export type Finding = {
 /**
  * What a finding on an address is about (ADR 070 D4).
  */
-export type FindingKind = 'plain_http_served' | 'plain_http_not_chosen' | 'plain_http_allowed';
+export type FindingKind = 'plain_http_served' | 'plain_http_not_chosen' | 'plain_http_allowed' | 'certificate_expiring';
 
 /**
  * How much a finding matters.
@@ -19286,6 +19776,17 @@ export type GoalResponse = {
 };
 
 /**
+ * Give one person access to a project.
+ */
+export type GrantDirectAccessRequest = {
+    /**
+     * No higher than the caller's own role on the project.
+     */
+    role: TeamRole;
+    user_id: number;
+};
+
+/**
  * Observed worker enforcement, independent of the requested authorization.
  */
 export type GrantEnforcement = 'not_requested' | 'pending' | 'active' | 'stopping' | 'stopped';
@@ -19970,7 +20471,8 @@ export type HeartbeatApiRequest = {
         [key: string]: unknown;
     }> | null;
     /**
-     * Updated node labels for scheduling (allows runtime label changes).
+     * The node's scheduling labels. Others than its own are only a request
+     * (ADR-124).
      */
     labels?: unknown;
     /**
@@ -19983,6 +20485,7 @@ export type HeartbeatApiRequest = {
      * when the set changes. Absent from older agents.
      */
     overlay_addresses?: Array<OverlayAddressReport> | null;
+    overlay_addresses_observed?: ObservationStamp | null;
     /**
      * The VXLAN network ID this node's overlay follows (ADR 062): that of
      * the last peer list it acted on. Absent from older agents, which run
@@ -20002,6 +20505,17 @@ export type HeartbeatResponse = {
      * Absent from older servers, which agents read as `false`.
      */
     instances_accepted: boolean;
+    /**
+     * Whether the labels in this heartbeat are not the node's own: they are
+     * used only once an operator approves them (ADR-124). Absent from older
+     * servers, which apply what a heartbeat reports.
+     */
+    labels_pending: boolean;
+    /**
+     * Why the labels in this heartbeat are not kept for approval. Absent when
+     * they are.
+     */
+    labels_refused?: string | null;
     message: string;
     status: string;
 };
@@ -20146,6 +20660,33 @@ export type HostImagePreparation = {
      * Why the status could not be read.
      */
     status_error?: string | null;
+};
+
+/**
+ * A managed service on a node, or a member of one, that draining does not
+ * move: the node cannot be removed while any remain (F-node-2).
+ */
+export type HostedServiceResponse = {
+    /**
+     * One line naming it, e.g. `postgres 'orders' (id 4) member
+     * 'orders-node-2' (replica)`.
+     */
+    description: string;
+    /**
+     * The cluster member's container on the node; absent for a service that
+     * runs on the node as a whole.
+     */
+    member?: string | null;
+    /**
+     * The member's role in its cluster (`primary`, `replica`, `monitor`).
+     */
+    member_role?: string | null;
+    service_id: number;
+    service_name: string;
+    /**
+     * `postgres`, `redis`, ...
+     */
+    service_type: string;
 };
 
 /**
@@ -20773,7 +21314,7 @@ export type ImportEmailDomainRequest = {
 /**
  * Import execution status
  */
-export type ImportExecutionStatus = 'pending' | 'inprogress' | 'completed' | 'failed';
+export type ImportExecutionStatus = 'pending' | 'inprogress' | 'completed' | 'imported-not-started' | 'failed';
 
 /**
  * Request to import a Docker container as a managed service
@@ -20880,12 +21421,17 @@ export type ImportOutcomeResponse = {
  */
 export type ImportPlan = {
     /**
-     * Additional deployments (workers, cron jobs, etc.)
+     * Configuration of the sibling workloads found next to the imported one.
+     *
+     * Informational only: executing the plan deploys `deployment` (unless it
+     * is executed with `start: false`) and nothing from this list. [`Self::not_imported`] names each sibling and says how
+     * to move it. Kept for clients that already read it.
      */
     additional_deployments?: Array<DeploymentConfiguration>;
     cost_analysis?: CostAnalysis | null;
     /**
-     * Primary deployment configuration
+     * Primary deployment configuration. Its variables are copied either way;
+     * it is deployed unless the plan is executed with `start: false`
      */
     deployment: DeploymentConfiguration;
     /**
@@ -20897,9 +21443,17 @@ export type ImportPlan = {
      */
     environment: EnvironmentConfiguration;
     /**
+     * Domains found on the source that are not planned for this project
+     */
+    excluded_domains?: Array<ExcludedDomain>;
+    /**
      * Plan metadata
      */
     metadata: PlanMetadata;
+    /**
+     * Sibling workloads that are not imported, by name
+     */
+    not_imported?: Array<NotImportedWorkload>;
     /**
      * Project configuration
      */
@@ -20918,6 +21472,11 @@ export type ImportPlan = {
      * Source workload / project ID in the source system
      */
     source_id: string;
+    /**
+     * What starting the application means, shown before execution. Executing
+     * without starting it (`start: false`) avoids it.
+     */
+    start_notice?: string | null;
     /**
      * Ordered list of migration steps that will be executed.
      *
@@ -21748,11 +22307,20 @@ export type InstantiationTarget = {
 export type IntegrationResponse = {
     config?: ProviderConfig | null;
     created_at: string;
+    /**
+     * Whether a signing secret is stored. The secret itself is never
+     * returned.
+     */
     has_secret: boolean;
     id: number;
     last_event_at?: string | null;
     project_id: number;
     provider: string;
+    /**
+     * `awaiting_secret` (created without a signing secret; every delivery
+     * is refused until one is set), `pending` (no event received yet),
+     * `active` or `disabled`.
+     */
     status: string;
     /**
      * Relative path the UI can display and copy. The frontend builds
@@ -22772,6 +23340,17 @@ export type ListOrdersResponse = {
 export type ListPresetsResponse = {
     presets: Array<PresetResponse>;
     total: number;
+};
+
+export type ListProjectPeopleQuery = {
+    /**
+     * 1-indexed page.
+     */
+    page?: number | null;
+    /**
+     * Default 20, max 100.
+     */
+    page_size?: number | null;
 };
 
 /**
@@ -24669,6 +25248,12 @@ export type MonitorLocationResults = {
 };
 
 export type MonitorResponse = {
+    /**
+     * Status codes an environment monitor counts as healthy. Empty means the
+     * default, any response below 500; always empty for a monitor of a
+     * target outside Temps, which has `check.expected_status`.
+     */
+    accepted_statuses: Array<string>;
     check?: MonitorCheckView | null;
     check_interval_seconds: number;
     /**
@@ -24949,6 +25534,37 @@ export type MxResult = {
      * List of MX records for the domain
      */
     records: Array<string>;
+};
+
+/**
+ * What the caller may do on a project.
+ */
+export type MyProjectAccessResponse = {
+    /**
+     * Whether they may give, change and take away people's access.
+     */
+    can_manage_access: boolean;
+    /**
+     * Whether they created the project.
+     */
+    is_creator: boolean;
+    /**
+     * Instance administrators are not limited by project roles.
+     */
+    is_instance_admin: boolean;
+    /**
+     * Every project permission the caller holds here: what their instance
+     * role allows, narrowed by their project role when the project is
+     * restricted. This is what the API enforces.
+     */
+    permissions: Array<string>;
+    project_id: number;
+    /**
+     * Whether the project has any grant. An unrestricted project is open
+     * to everyone under their instance role.
+     */
+    restricted: boolean;
+    role?: TeamRole | null;
 };
 
 /**
@@ -25484,6 +26100,12 @@ export type NodeInfoResponse = {
      */
     compute_cidr?: string | null;
     created_at: string;
+    /**
+     * Managed services and cluster members on this node (F-node-2).
+     * Draining does not move them: a node with any cannot be removed. `None`
+     * for the control plane, or when they could not be read.
+     */
+    hosted_services?: Array<HostedServiceResponse> | null;
     id: number;
     labels: unknown;
     last_heartbeat?: string | null;
@@ -25527,6 +26149,12 @@ export type NodeInfoResponse = {
     public_ingress_running?: boolean | null;
     public_ingress_unsupported_reasons: Array<string>;
     public_ingress_unsupported_route_count?: number | null;
+    /**
+     * Labels the node asks for instead of `labels`, unused until they are
+     * approved (`POST /internal/nodes/{node_id}/labels/approve`). `None` when
+     * it asks for none.
+     */
+    reported_labels?: unknown;
     role: string;
     /**
      * Containers on this node that a deployment still uses: a node with
@@ -25921,6 +26549,30 @@ export type NodeStateStatusResponse = {
 };
 
 /**
+ * A workload next to the imported one on the source platform that executing
+ * the plan does **not** create.
+ */
+export type NotImportedWorkload = {
+    /**
+     * What to do to move it
+     */
+    how_to_move: string;
+    /**
+     * Name on the source platform
+     */
+    name: string;
+    /**
+     * Why it is not imported
+     */
+    reason: string;
+    /**
+     * Workload ID to pick in a second import, when the source lists this
+     * workload on its own
+     */
+    workload_id?: string | null;
+};
+
+/**
  * Whether a notification of one severity would reach anyone, with the
  * console page that fixes it when it would not.
  */
@@ -26117,6 +26769,22 @@ export type ObservabilityRetentionSettings = {
      * Retain proxy request logs for this many days.
      */
     proxy_logs_days?: number;
+};
+
+/**
+ * When, in the reporting agent process's own order, an overlay address
+ * was observed: two stamps of one agent process (`boot`) are ordered by
+ * `seq`, and a stamp from another process counts as the newer one.
+ */
+export type ObservationStamp = {
+    /**
+     * The agent process that observed it, chosen at random when it starts.
+     */
+    boot: string;
+    /**
+     * The observation's place among that process's observations.
+     */
+    seq: number;
 };
 
 /**
@@ -28401,12 +29069,21 @@ export type PlacementNode = {
      */
     eligible: boolean;
     /**
+     * Every sandbox the node holds that is not destroyed: running, stopped
+     * and starting.
+     */
+    hosted_sandboxes: number;
+    /**
      * Node id; `0` for the control plane.
      */
     id: number;
     is_control_plane: boolean;
     /**
-     * Sandboxes currently hosted on the node (not destroyed).
+     * Deprecated: the same number as `hosted_sandboxes`. It counts stopped
+     * sandboxes too, which the name did not say; read `running_sandboxes`
+     * and `stopped_sandboxes` instead.
+     *
+     * @deprecated
      */
     live_sandboxes: number;
     name: string;
@@ -28415,10 +29092,33 @@ export type PlacementNode = {
      */
     reason?: string | null;
     /**
+     * Sandboxes on the node whose compute is running.
+     */
+    running_sandboxes: number;
+    /**
+     * Sandboxes on the node still being created: the image is being pulled
+     * or the container started. Their rows already say `running`, so they
+     * are counted here instead of in `running_sandboxes`.
+     */
+    starting_sandboxes?: number;
+    /**
      * Node status (`active`, `offline`, `draining`, …). Always `active`
      * for the control plane.
      */
     status: string;
+    /**
+     * Sandboxes on the node that are stopped: they keep their files and
+     * placement and can be resumed, but use no CPU or memory.
+     */
+    stopped_sandboxes: number;
+    /**
+     * Whether the node would take a sandbox created without a node, were it
+     * allowed: `false` for a dedicated worker, a control plane that runs no
+     * workloads, and a node that cannot take sandboxes right now (offline,
+     * build-only, being evicted). Lets a client tell, before saving an
+     * allow-list, whether sandboxes created without a node would fail.
+     */
+    takes_unrequested_sandboxes?: boolean;
 };
 
 /**
@@ -28711,6 +29411,11 @@ export type PlatformInfo = {
      * List of supported platforms in "os/arch" format (e.g., ["linux/amd64"])
      */
     platforms: Array<string>;
+    /**
+     * Version of the Temps server answering (e.g., "0.1.0-beta.67"), so a
+     * client can check "is this server new enough" with any key.
+     */
+    version: string;
 };
 
 export type PluginActorInfo = {
@@ -28728,6 +29433,25 @@ export type PluginAiCapability = {
     setup_path: string;
 };
 
+/**
+ * The version of the Temps server answering, as `GET /platform/version`
+ * reports it.
+ */
+export type PlatformVersion = {
+    /**
+     * The full build string: the tag, the commit, and when it was built,
+     * e.g. `v0.1.0-beta.67 (1a2b3c4) built 2026-01-25 12:34:56 UTC`.
+     * Diagnostic only; compare `version`, not this.
+     */
+    build: string;
+    /**
+     * The release this server runs, e.g. `v0.1.0-beta.67`: the tag the
+     * update check and `temps upgrade` compare. A build between releases
+     * reports the release it was built after.
+     */
+    version: string;
+};
+
 export type PluginAiToolsResponse = {
     actor_id: string;
     enabled: boolean;
@@ -28737,6 +29461,36 @@ export type PluginAiToolsResponse = {
     installation_revision: string;
     tools: Array<AiToolInfo>;
 };
+
+/**
+ * A platform permission a plugin asks for, and what it was given of it.
+ */
+export type PluginApiPermission = {
+    granted: boolean;
+    kind: PluginApiPermissionKind;
+    /**
+     * The name of the permission, such as `vulnerability_scans:read`.
+     */
+    permission: string;
+    /**
+     * The only projects it reaches, when it is granted for some. Absent
+     * while `granted`: every project.
+     */
+    project_ids?: Array<number> | null;
+    /**
+     * What the plugin says it needs it for.
+     */
+    reason: string;
+    /**
+     * Why it cannot be granted, when it cannot.
+     */
+    unavailable_reason?: string | null;
+};
+
+/**
+ * Whether a platform permission a plugin asks for can be granted.
+ */
+export type PluginApiPermissionKind = 'per_project' | 'whole_installation' | 'never' | 'unknown';
 
 /**
  * What a plugin is allowed to do with the platform API over the channel.
@@ -28751,6 +29505,17 @@ export type PluginCapability = 'api_read' | 'api_write';
 export type PluginGrantConfig = {
     ai_daily_call_limit: number;
     ai_max_output_tokens: number;
+    /**
+     * The platform read permissions granted, each with the projects it
+     * reaches. Absent in a request: keep what is granted.
+     */
+    api_permissions?: Array<PluginPermissionScope> | null;
+    /**
+     * Limits for entries of `permissions` that read project data. One that
+     * is not listed reaches every project. Absent in a request: keep the
+     * limits that are set.
+     */
+    permission_projects?: Array<PluginPermissionScope> | null;
     permissions: Array<PluginHostPermission>;
     /**
      * What a plugin granted `api_write` may change. Empty: nothing.
@@ -28770,19 +29535,39 @@ export type PluginGrantsResponse = {
     actor: PluginActorInfo;
     ai: PluginAiCapability;
     /**
+     * The platform permissions the plugin asks to read with, what for, and
+     * what an administrator granted of each.
+     */
+    api_permissions: Array<PluginApiPermission>;
+    /**
      * The platform events the plugin asks to receive.
      */
     events: Array<string>;
     /**
+     * The entries of `requested_permissions` that can be limited to some
+     * projects.
+     */
+    limitable_permissions: Array<PluginHostPermission>;
+    /**
      * What the plugin's container may connect to.
      */
     outbound_network: PluginOutboundNetwork;
+    /**
+     * Limits of entries of `permissions` to some projects. One that is not
+     * listed reaches every project.
+     */
+    permission_projects: Array<PluginPermissionScope>;
     permissions: Array<PluginHostPermission>;
     /**
      * Routes of the plugin that anyone can open without signing in.
      */
     public_paths: Array<string>;
     requested_permissions: Array<PluginHostPermission>;
+    /**
+     * Send it back with a change to refuse the change if the grants were
+     * changed in the meantime.
+     */
+    revision: string;
     /**
      * What a plugin granted `api_write` may change. Empty: nothing.
      */
@@ -28794,6 +29579,23 @@ export type PluginGrantsResponse = {
 };
 
 /**
+ * A change of a plugin's grants.
+ */
+export type PluginGrantsUpdate = PluginGrantConfig & {
+    /**
+     * The `revision` the change was decided on. When given, the change is
+     * refused with 409 if the grants were changed since, instead of undoing
+     * that change. Required, or the change is refused with 400, when it
+     * names any platform permission (a non-empty `api_permissions`), or
+     * sends `permission_projects` at all, even an empty or unchanged list,
+     * while `permissions` is not empty: a limit left out of that list is
+     * removed, and its permission then reaches every project. Otherwise,
+     * when absent, the change replaces whatever is granted.
+     */
+    revision?: string | null;
+};
+
+/**
  * Host-owned permissions granted to one durable external-plugin actor.
  */
 export type PluginHostPermission = 'ai_generate' | 'projects_read' | 'environments_read' | 'deployments_read' | 'api_read' | 'api_write' | 'events_read';
@@ -28802,6 +29604,18 @@ export type PluginHostPermission = 'ai_generate' | 'projects_read' | 'environmen
  * The complete plugin manifest — the handshake contract.
  */
 export type PluginManifest = {
+    /**
+     * Platform permissions the plugin wants to read with, each with the
+     * reason an administrator is shown.
+     *
+     * Any read permission of the platform can be named, so a plugin does not
+     * wait for a Temps release to read a new kind of data. These are requests
+     * too: nothing is readable until an administrator grants it, for every
+     * project or for chosen ones, and a call still runs with the permissions
+     * of the user it is made for. A name this platform does not know is shown
+     * as unavailable and changes nothing else.
+     */
+    api_permissions?: Array<ApiPermissionRequest>;
     /**
      * What this plugin may do with the platform's own API over the channel.
      *
@@ -28937,6 +29751,22 @@ export type PluginPageResponse = {
      * some hours and ends when the session does.
      */
     path: string;
+};
+
+/**
+ * The projects a permission reaches.
+ */
+export type PluginPermissionScope = {
+    /**
+     * The permission: a platform permission such as
+     * `vulnerability_scans:read`, or a host permission such as
+     * `projects_read`.
+     */
+    permission: string;
+    /**
+     * The only projects it reaches. Null: every project.
+     */
+    project_ids?: Array<number> | null;
 };
 
 /**
@@ -29455,6 +30285,50 @@ export type PrimaryAddress = {
 };
 
 /**
+ * One cluster's stable primary endpoint as a worker serves it.
+ */
+export type PrimaryEndpointResponse = {
+    /**
+     * The fixed port the endpoint listens on, on every node.
+     */
+    listen_port: number;
+    service_id: number;
+    upstream?: PrimaryUpstreamResponse | null;
+};
+
+export type PrimaryEndpointsResponse = {
+    endpoints: Array<PrimaryEndpointResponse>;
+    /**
+     * `false` until the control plane has started every cluster's
+     * reconciler since it started: the worker changes nothing meanwhile.
+     */
+    loaded: boolean;
+    /**
+     * Clusters whose primary is not known yet: the worker keeps the
+     * endpoint it has for each.
+     */
+    pending: Array<number>;
+};
+
+/**
+ * Where one cluster's connections go from a worker.
+ */
+export type PrimaryUpstreamResponse = {
+    /**
+     * The address a worker dials: the member's node address.
+     */
+    host: string;
+    /**
+     * The primary member's container name.
+     */
+    member: string;
+    /**
+     * The member's published port.
+     */
+    port: number;
+};
+
+/**
  * What a `tailnet_users` entry names (ADR 065 D6).
  */
 export type PrincipalKind = 'login' | 'tag';
@@ -29678,6 +30552,42 @@ export type ProjectAccessResponse = {
     updated_at: string;
 };
 
+export type ProjectAiUsageQuery = {
+    /**
+     * ISO 8601 start time (defaults to 24h ago)
+     */
+    from?: string | null;
+    /**
+     * ISO 8601 end time (defaults to now)
+     */
+    to?: string | null;
+};
+
+/**
+ * What one project's apps used through the AI gateway, and the limits that
+ * apply to it.
+ */
+export type ProjectAiUsageResponse = {
+    /**
+     * Start of the window `usage` covers.
+     */
+    from: string;
+    /**
+     * The project's limits as stored and as enforced, and its spend so far
+     * this UTC month.
+     */
+    limits: ProjectLimitsResponse;
+    project_id: number;
+    /**
+     * End of the window `usage` covers.
+     */
+    to: string;
+    /**
+     * Requests made with the project's deployment tokens in the window.
+     */
+    usage: UsageSummary;
+};
+
 /**
  * Analytics traffic settings for a project.
  */
@@ -29871,6 +30781,46 @@ export type ProjectDashboardAnalytics = {
      * Unique visitor count in the current time range
      */
     unique_visitors: number;
+};
+
+/**
+ * One database the project reads from a server it is linked to.
+ */
+export type ProjectDatabaseResponse = {
+    /**
+     * The database's name on the server.
+     */
+    database: string;
+    engine: DatabaseEngine;
+    /**
+     * Set when the link gives each environment its own database.
+     */
+    environment_id?: number | null;
+    environment_name?: string | null;
+    service_id: number;
+    service_name: string;
+    /**
+     * `postgres` or `mariadb`.
+     */
+    service_type: string;
+    /**
+     * Other projects whose link gives them this same database. Backing it
+     * up, restoring over it or scheduling it needs the permission in each.
+     */
+    shared_with_project_ids: Array<number>;
+    /**
+     * Whether this database can be backed up on its own here.
+     */
+    supported: boolean;
+    /**
+     * Why not, when `supported` is false.
+     */
+    unsupported_reason?: string | null;
+};
+
+export type ProjectDatabasesResponse = {
+    databases: Array<ProjectDatabaseResponse>;
+    storage: BackupStorageStatus;
 };
 
 export type ProjectDeliverySettingsResponse = {
@@ -30128,18 +31078,23 @@ export type ProjectLimitsResponse = {
  */
 export type ProjectMonitorHealth = {
     project_id: number;
+    reachable?: ReachSummary | null;
     /**
      * Short, credential-free explanation of the worker observation.
      */
     runtime_reason?: string | null;
     /**
-     * Worker runtime health when external uptime has no address to check.
+     * Runtime health of the containers when no uptime check runs
+     * ("no_address" or "not_applicable") and something observes them.
      */
     runtime_status?: string | null;
     /**
      * Overall status: "operational", "degraded", "down", "not_deployed"
      * (monitors exist but the environment has no deployment to check yet),
-     * or "no_monitors"
+     * "no_address" (nobody can reach the environment yet), "not_applicable"
+     * (it runs a background worker with no port, so there is no uptime check
+     * to run), "unknown" (the latest check of every checked monitor could not
+     * verify the application, so it is neither up nor down), or "no_monitors"
      */
     status: string;
 };
@@ -30148,6 +31103,53 @@ export type ProjectMonitorHealth = {
  * How a project list is ordered.
  */
 export type ProjectOrder = 'last_deployed' | 'created';
+
+/**
+ * Who can reach a project.
+ */
+export type ProjectPeopleResponse = {
+    created_by?: ProjectUserSummary | null;
+    page: number;
+    page_size: number;
+    /**
+     * Newest access first.
+     */
+    people: Array<ProjectPersonResponse>;
+    project_id: number;
+    /**
+     * `false` while the project has no grant: then everyone on this Temps
+     * may reach it under their instance role, and `people` is empty.
+     */
+    restricted: boolean;
+    total: number;
+};
+
+/**
+ * Someone who can reach a project, and how.
+ */
+export type ProjectPersonResponse = {
+    direct_role?: TeamRole | null;
+    granted_by?: ProjectUserSummary | null;
+    role?: TeamRole | null;
+    /**
+     * When they first had access.
+     */
+    since: string;
+    /**
+     * Teams (other than direct access) through which they reach it.
+     */
+    teams: Array<ProjectPersonTeam>;
+    user: ProjectUserSummary;
+};
+
+/**
+ * A team through which someone reaches a project.
+ */
+export type ProjectPersonTeam = {
+    role?: TeamRole | null;
+    team_id: number;
+    team_name: string;
+};
 
 export type ProjectPresetResponse = {
     /**
@@ -30237,6 +31239,15 @@ export type ProjectResponse = {
      * Enable automatic preview environment creation for each branch
      */
     enable_preview_environments: boolean;
+    /**
+     * Each long-lived (non-preview) environment, production first, with
+     * whether it serves a deployment now and since when, so a list can say
+     * which projects are online without a call per project.
+     *
+     * Populated on the project list (`GET /projects`) only; absent on the
+     * single-project responses, where the environments endpoints say more.
+     */
+    environment_status?: Array<EnvironmentLiveStatus> | null;
     /**
      * Opt-in to native error-tracking source context (false = off). When on,
      * Temps stores uploaded source files and shows source code in stack traces.
@@ -30599,6 +31610,18 @@ export type ProjectUsageQueryParams = {
      * ISO 8601 end time (defaults to now)
      */
     to?: string | null;
+};
+
+/**
+ * The few things anyone who may see or share a project learns about a
+ * person: never their email or anything about their account.
+ */
+export type ProjectUserSummary = {
+    id: number;
+    /**
+     * Display name.
+     */
+    name: string;
 };
 
 /**
@@ -32017,6 +33040,37 @@ export type ReachNaming = 'wildcard' | 'per_app';
 export type ReachState = 'reachable' | 'not_reachable' | 'checking' | 'unknown';
 
 /**
+ * "Can a visitor get to it?", beside "does the app answer?" (the uptime
+ * monitor). Counted over the addresses visitors could use: an address that
+ * only opens on this computer is left out once the environment has another.
+ */
+export type ReachSummary = {
+    /**
+     * How many of `total` are reachable.
+     */
+    reachable: number;
+    /**
+     * What reachability said about one address: the first that is not
+     * reachable when there is one, otherwise the first Temps is still
+     * checking or cannot tell about, and for `local_only` the first address
+     * of the environment. `None` when every address is reachable. A
+     * certificate is part of it: for an address this server serves over
+     * HTTPS itself, one that is missing or expired is the reason.
+     */
+    reason?: string | null;
+    state: ReachSummaryState;
+    /**
+     * How many addresses were counted.
+     */
+    total: number;
+};
+
+/**
+ * Whether visitors can get to an environment, over all its addresses.
+ */
+export type ReachSummaryState = 'reachable' | 'partly_reachable' | 'not_reachable' | 'local_only' | 'unknown';
+
+/**
  * How traffic gets in.
  */
 export type ReachWay = 'tunnel' | 'direct' | 'tailnet_domain' | 'tailnet_name';
@@ -32628,6 +33682,12 @@ export type ReleaseCheckResult = {
      */
     channel: string;
     /**
+     * How `latest_version` relates to the running build. `update_available`
+     * is false for three different reasons, which must not all read as "up
+     * to date".
+     */
+    comparison: ReleaseComparison;
+    /**
      * Version tag of the running binary.
      */
     current_version: string;
@@ -32646,6 +33706,11 @@ export type ReleaseCheckResult = {
      */
     update_available: boolean;
 };
+
+/**
+ * How the newest release on a channel relates to the running build.
+ */
+export type ReleaseComparison = 'up_to_date' | 'update_available' | 'ahead_of_channel' | 'undetermined';
 
 /**
  * The deployment a release was first shipped by, when Temps deployed it.
@@ -32821,6 +33886,13 @@ export type RemoveNodeResponse = {
      * nodes they still target.
      */
     placements_updated?: Array<NodePlacementReference>;
+    /**
+     * Cluster members of managed services that ran on the node, retired with
+     * it when it was removed as gone (`force=true` on an unreachable node,
+     * F-node-8): dropped from their cluster's monitor and deleted. Add a
+     * member on another node to restore each cluster's redundancy.
+     */
+    retired_members?: Array<string>;
 };
 
 export type RenameApplicationRequest = {
@@ -33575,6 +34647,24 @@ export type RestoreCapabilitiesResponse = RestoreCapabilities & {
      * pre-fill into the UI dialog; the user can edit before submitting.
      */
     suggested_new_service_name: string;
+};
+
+/**
+ * Where to restore a dump. By default into a new database named
+ * `<database>_restored_<YYYYMMDDHHMMSS>`; an existing database is never
+ * replaced unless `overwrite` is true.
+ */
+export type RestoreDatabaseBackupRequest = {
+    /**
+     * Replace `target_database` if it exists. Allowed only for one of this
+     * project's own databases that no other project shares; its current
+     * data is lost.
+     */
+    overwrite?: boolean;
+    /**
+     * The database to restore into, on the server the dump came from.
+     */
+    target_database?: string | null;
 };
 
 /**
@@ -34378,9 +35468,18 @@ export type RuntimeHealthSummary = {
 export type RuntimeProbeDisplay = {
     description: string;
     desired_replicas: number;
+    /**
+     * Status an HTTP probe expects. `None` unless `kind` is `http`.
+     */
+    expected_status?: number | null;
     failure_threshold: number;
     interval_seconds: number;
     kind: string;
+    /**
+     * Path an HTTP probe requests, without its query string (a query can
+     * carry a token, so it is never returned). `None` unless `kind` is `http`.
+     */
+    path?: string | null;
     recovery_threshold: number;
     required_healthy: number;
     source: string;
@@ -34406,17 +35505,33 @@ export type RuntimeWorkloadMetadata = {
 };
 
 /**
+ * Where an S3 connection test ran.
+ */
+export type S3ConnectionCheckOrigin = 'control_plane' | 'service_container';
+
+/**
  * Response body for an S3 connection test.
  */
 export type S3ConnectionTestResponse = {
     /**
-     * Human-readable message (success confirmation or error detail).
+     * Where the connection was checked from.
+     */
+    checked_from: S3ConnectionCheckOrigin;
+    /**
+     * Human-readable message (success confirmation or error detail),
+     * saying where the connection was checked from.
      */
     message: string;
     /**
-     * Whether the connection and credentials worked.
+     * Whether the connection and credentials worked, from everywhere that
+     * was checked.
      */
     ok: boolean;
+    /**
+     * With `service_id`: the endpoint that service's backups use, which is
+     * the managed store's internal name unless both run on the control plane.
+     */
+    service_endpoint?: string | null;
 };
 
 /**
@@ -34493,6 +35608,36 @@ export type SandboxAccessPolicy = {
     path_prefixes: Array<string>;
     provider?: AccessServiceProvider | null;
 };
+
+/**
+ * How the caller reaches a sandbox.
+ */
+export type SandboxAccessResponse = {
+    /**
+     * What the caller may do with this credential: `read` (see it, read
+     * files and logs, open its preview), `write` (write files, pause,
+     * resume, restart, extend, snapshot, mint an expiring preview link),
+     * `exec` (run commands, open a terminal) and `manage` (destroy it).
+     * Both what the sandbox allows the caller (the creator: all four; a
+     * project member: what their project role allows) and what the
+     * credential's scopes allow, so a read-only API key reports `read` only.
+     * Taking a snapshot needs the `sandboxes:write` scope itself: a key
+     * that reports `write` through the older `projects:write` scope alone
+     * can do everything else `write` lists, but not snapshot.
+     */
+    actions: Array<SandboxAction>;
+    /**
+     * `false` for the sandbox's creator. `true` when the caller is someone
+     * else who reaches this workspace through a team grant on its project.
+     */
+    shared: boolean;
+};
+
+/**
+ * What a caller wants to do with a sandbox. Ordered from least to most
+ * privileged only for display; each action has its own permission set.
+ */
+export type SandboxAction = 'read' | 'write' | 'exec' | 'manage';
 
 /**
  * Which isolation backend a sandbox runs on (ADR-029, ADR-050). Docker
@@ -34644,7 +35789,9 @@ export type SandboxEvent = {
      * Machine-readable operation (`created`, `stopped`, `resumed`,
      * `restarted`, `timeout_extended`, `resized`, `preview_password_set`,
      * `preview_password_cleared`, `preview_share_link_created`, `source_seeded`,
-     * `destroyed`).
+     * `destroyed`, `destroyed_by_retention`). `destroyed_by_retention` is the
+     * stopped-sandbox retention pass, not a user; its detail carries
+     * `stopped_at` and `idle_deadline`.
      */
     event_type: string;
 };
@@ -34724,6 +35871,7 @@ export type SandboxImagePreparationResponse = {
  * the SDK's zod validator rejects missing required fields.
  */
 export type SandboxInner = {
+    access?: SandboxAccessResponse | null;
     /**
      * Agent run this sandbox executes (autofixer / workflow agent).
      * `None` for sandboxes created via this API.
@@ -34775,6 +35923,19 @@ export type SandboxInner = {
      */
     node_name: string;
     /**
+     * The Temps user who created the sandbox (temps-native). A workspace
+     * shared through its project shows its creator here, not the caller.
+     */
+    owner_user_id?: number | null;
+    /**
+     * The name of that user, on a workspace shared with the caller through
+     * its project (`access.shared`), so a client can say whose it is
+     * (temps-native). Absent on the caller's own sandboxes, when the
+     * creator no longer has access to the project, and when their user is
+     * gone.
+     */
+    owner_name?: string | null;
+    /**
      * Who may open the preview URLs: `temps_login` (a signed-in Temps user
      * who may read this sandbox; the default), `password` (whoever knows the
      * preview password) or `public` (anyone).
@@ -34796,6 +35957,20 @@ export type SandboxInner = {
      * Creation time as Unix epoch milliseconds.
      */
     requestedAt: number;
+    /**
+     * When this sandbox becomes eligible to be destroyed, with its files,
+     * because it has stayed stopped for the stopped-sandbox retention
+     * period (`agent_sandbox.stopped_sandbox_retention_days`) and was not
+     * resumed (temps-native, ISO 8601). It is destroyed on a retention pass
+     * after that time: passes run every 15 minutes and take at most 25
+     * sandboxes each, and a worker that does not answer delays it further.
+     * `null` when the retention will not destroy it (it is running, a
+     * workspace, an agent run's or an AI application workspace, or the
+     * retention is set to 0), and also when the date could not be worked
+     * out because the retention setting or its start could not be read; in
+     * that case `null` does not mean the sandbox is kept.
+     */
+    retention_destroys_at?: string | null;
     runtime: string;
     /**
      * Repo the work dir was seeded from. Never carries credentials.
@@ -34871,6 +36046,14 @@ export type SandboxPlacementResponse = {
      */
     allowed_node_ids?: Array<number> | null;
     /**
+     * Whether a sandbox created without a node can be placed under this
+     * allow-list. `available: false` with a reason when, for example, every
+     * allowed node is a dedicated worker that only takes sandboxes that
+     * request it: such a save is kept, since creates that name a node still
+     * work, but every create without one fails.
+     */
+    automatic_placement: AutomaticPlacement;
+    /**
      * Every node (control plane first) with its placement state.
      */
     nodes: Array<PlacementNode>;
@@ -34885,6 +36068,21 @@ export type SandboxPlacementResponse = {
  * these, so `Public` plus an allow-list means "anyone from these networks".
  */
 export type SandboxPreviewAccess = 'temps_login' | 'password' | 'public';
+
+/**
+ * The sandbox's project after the call.
+ */
+export type SandboxProjectResponse = {
+    /**
+     * `false` when the sandbox already had this project: nothing changed.
+     */
+    changed: boolean;
+    /**
+     * Sandbox public id (`sbx_...`).
+     */
+    id: string;
+    project_id: number;
+};
 
 export type SandboxResourceHints = {
     /**
@@ -36273,6 +37471,43 @@ export type ServiceCatalogEntry = {
     provider?: AccessServiceProvider | null;
     reason?: string | null;
     supported: boolean;
+};
+
+/**
+ * Whether service `service_id`'s container can use cluster DNS, and if not,
+ * why and what to do.
+ */
+export type ServiceClusterDnsStatus = {
+    action?: ClusterDnsAction | null;
+    checked_at: string;
+    /**
+     * `AppSettings.cluster_dns.enabled`.
+     */
+    cluster_dns_enabled: boolean;
+    /**
+     * Whether the container resolves `*.temps.local`.
+     */
+    cluster_dns_ready: boolean;
+    /**
+     * The container that was inspected; `None` when none was.
+     */
+    container_name?: string | null;
+    /**
+     * The worker the service runs on; `None` for the control plane.
+     */
+    node_id?: number | null;
+    /**
+     * The node's name, or "the control plane".
+     */
+    node_name: string;
+    /**
+     * Why the container cannot use cluster DNS, naming the service and the
+     * node. `None` when it can.
+     */
+    reason?: string | null;
+    service_id: number;
+    service_name: string;
+    state: ClusterDnsReadiness;
 };
 
 /**
@@ -39267,6 +40502,13 @@ export type StatusPageListResponse = {
  */
 export type StatusPageMonitorInput = {
     /**
+     * Show an outage while visitors cannot reach the monitor's environment,
+     * even though the app answers. Only a managed monitor of an environment
+     * has it; it is ignored for any other. Omit to keep what the page has
+     * for this monitor; a monitor new to the page starts with it on.
+     */
+    counts_unreachable?: boolean | null;
+    /**
      * Public name shown instead of the monitor's internal name, e.g. "API".
      */
     display_name: string;
@@ -39281,6 +40523,13 @@ export type StatusPageMonitorInput = {
 };
 
 export type StatusPageMonitorResponse = {
+    /**
+     * Whether the page shows an outage while visitors cannot reach the
+     * monitor's environment, even though the app answers. `None` for a
+     * monitor it does not apply to: one created by hand probes the address
+     * visitors use itself.
+     */
+    counts_unreachable?: boolean | null;
     /**
      * The name shown on the public page.
      */
@@ -39969,6 +41218,37 @@ export type SuspectCommitsView = {
     reason?: string | null;
 };
 
+/**
+ * Where a switchover stands, as the console and the API show it.
+ */
+export type SwitchoverPhase = 'preflight' | 'fence' | 'catch_up' | 'promote' | 'waiting_for_promotion' | 'completed' | 'refused' | 'failed' | 'abandoned' | 'abandoned_read_only' | 'stalled';
+
+/**
+ * The last switchover of a cluster.
+ */
+export type SwitchoverStatus = {
+    /**
+     * What happened, in a sentence the operator can act on.
+     */
+    detail: string;
+    /**
+     * The WAL position (`pg_lsn`) every write the old primary acknowledged
+     * ends at or below; the target had flushed it before the promotion.
+     */
+    fence_lsn?: string | null;
+    phase: SwitchoverPhase;
+    /**
+     * The primary it replaces, once the preflight found it.
+     */
+    previous_primary?: string | null;
+    started_at: string;
+    /**
+     * The member being promoted.
+     */
+    target: string;
+    updated_at: string;
+};
+
 export type SyncedRepositoryListQuery = {
     direction?: string | null;
     git_provider_connection_id?: number | null;
@@ -40166,6 +41446,12 @@ export type TeamResponse = {
     description?: string | null;
     id: number;
     name: string;
+    /**
+     * Set when this team holds that project's direct access: the people
+     * its owners shared it with, managed through
+     * `/projects/{project_id}/access/users`.
+     */
+    project_id?: number | null;
     slug: string;
     updated_at: string;
 };
@@ -41893,6 +43179,27 @@ export type UnpricedModelReport = {
 };
 
 /**
+ * What the proxy does with a hostname under the application (preview) domain
+ * that routes to nothing.
+ */
+export type UnroutedHostSettings = {
+    /**
+     * Further hostnames under the application domain that keep reaching
+     * Temps while `block` is on, e.g. an extra address workers use. Exact
+     * names, without scheme or port.
+     */
+    allowed_hosts?: Array<string>;
+    /**
+     * Answer 404 on such a hostname instead of serving the Temps console
+     * and API on it. Temps' own hostnames (the console, internal and public
+     * ingress URLs, the domain's apex and the admin gate's allowed hosts)
+     * are never blocked. Takes effect once the external URL is set: until
+     * then any of these names may be the console's.
+     */
+    block?: boolean;
+};
+
+/**
  * A feature from the source platform that cannot be migrated
  */
 export type UnsupportedFeature = {
@@ -42395,6 +43702,12 @@ export type UpdateDashboardRequest = {
     name?: string | null;
 };
 
+export type UpdateDatabaseBackupScheduleRequest = {
+    cron_expression?: string | null;
+    enabled?: boolean | null;
+    retention_days?: number | null;
+};
+
 export type UpdateDeploymentConfigRequest = {
     automaticDeploy?: boolean | null;
     buildLocation?: BuildLocation | null;
@@ -42449,10 +43762,14 @@ export type UpdateDeploymentConfigRequest = {
      */
     sseIdleTimeoutSeconds?: number | null;
     /**
-     * How long, in seconds (1-3600), the previous deployment's containers get
-     * to finish in-flight requests after SIGTERM, once a new deployment is
-     * live, before they are killed. Absent leaves the current value
-     * unchanged; the platform default is 10 seconds.
+     * How long, in seconds (1-3600), a deployment's containers get to finish
+     * in-flight work after their stop signal (SIGTERM unless the image sets
+     * `STOPSIGNAL`) before they are killed: the previous deployment once a
+     * new one is live, and a deployment a user stops, restarts, pauses or
+     * tears down. Idle sleep and cleanup of a deployment that never went
+     * live keep 10 seconds; deleting the project removes its containers
+     * without waiting. Absent leaves the current value unchanged; the
+     * platform default is 10 seconds.
      */
     stopTimeoutSeconds?: number | null;
     /**
@@ -42481,6 +43798,13 @@ export type UpdateDeploymentTokenRequest = {
      * list is refused.
      */
     permissions?: Array<string> | null;
+};
+
+/**
+ * Change a person's role on a project.
+ */
+export type UpdateDirectAccessRequest = {
+    role: TeamRole;
 };
 
 /**
@@ -42686,11 +44010,15 @@ export type UpdateEnvironmentSettingsRequest = {
      */
     sse_idle_timeout_seconds?: number | null;
     /**
-     * Override how long, in seconds (1-3600), this environment's previous
-     * deployment gets to finish in-flight requests after SIGTERM, once a new
-     * deployment is live, before it is killed. Absent leaves the current
-     * value unchanged. Send JSON `null` to clear the override (inherit the
-     * project value, else 10 seconds).
+     * Override how long, in seconds (1-3600), this environment's containers
+     * get to finish in-flight work after their stop signal (SIGTERM unless
+     * the image sets `STOPSIGNAL`) before they are killed: the previous
+     * deployment once a new one is live, and a deployment a user stops,
+     * restarts, pauses or tears down. Idle sleep and cleanup of a deployment
+     * that never went live keep 10 seconds; deleting the project removes its
+     * containers without waiting. Absent leaves the current value
+     * unchanged. Send JSON `null` to clear the override (inherit the project
+     * value, else 10 seconds).
      */
     stop_timeout_seconds?: number | null;
     /**
@@ -43097,6 +44425,14 @@ export type UpdateMetricAlertRequest = {
  * and uptime history are kept.
  */
 export type UpdateMonitorRequest = {
+    /**
+     * Status codes that count as healthy: codes (`"401"`), classes (`"2xx"`)
+     * and inclusive ranges (`"200-299"`), at most 10. Replaces the stored
+     * list; an empty list goes back to the default, any response below 500.
+     * Only for an environment monitor: a monitor of a target outside Temps
+     * sets `check.expected_status`.
+     */
+    accepted_statuses?: Array<string> | null;
     /**
      * How often to probe, in seconds. **Clamped, not rejected**, exactly
      * like on create: values below 30 are stored as 30 and non-positive
@@ -43572,7 +44908,8 @@ export type UpdateSavedSearchRequest = {
 export type UpdateSecretBody = {
     /**
      * New signing secret from the provider's dashboard. Encrypted at
-     * rest; never returned in any API response.
+     * rest; never returned in any API response. Surrounding whitespace is
+     * removed; an empty value is rejected.
      */
     signing_secret: SecretString;
 };
@@ -44031,6 +45368,10 @@ export type UpsertSecretRequest = {
 
 export type UptimeDataPoint = {
     error_message?: string | null;
+    /**
+     * The status code the application answered with, when it did.
+     */
+    http_status?: number | null;
     response_time_ms?: number | null;
     status: string;
     timestamp: string;
@@ -44285,6 +45626,20 @@ export type UsageSummary = {
      * is unpriced, rather than as free.
      */
     unpriced_requests: number;
+};
+
+/**
+ * Exactly one of `email` or `name`, matched exactly (case-insensitively).
+ */
+export type UserLookupQuery = {
+    /**
+     * The person's email address.
+     */
+    email?: string | null;
+    /**
+     * The person's display name. Refused when more than one user has it.
+     */
+    name?: string | null;
 };
 
 export type UserResponse = {
@@ -46575,6 +47930,11 @@ export type AppSettingsWritable = {
      * client IP headers. Stored in the settings row; empty trusts no extra peers.
      */
     trusted_proxy_cidrs?: Array<string>;
+    /**
+     * What a hostname under `preview_domain` that no application uses
+     * answers: a 404, or the console for the hosts listed here.
+     */
+    unrouted_hosts?: UnroutedHostSettings;
 };
 
 export type CiExecutorSettingsWritable = {
@@ -46779,10 +48139,6 @@ export type GetPlatformInfoErrors = {
      * Unauthorized
      */
     401: unknown;
-    /**
-     * Insufficient permissions
-     */
-    403: unknown;
     /**
      * Docker daemon unavailable in this profile
      */
@@ -57345,13 +58701,27 @@ export type SetDefaultS3SourceResponse = SetDefaultS3SourceResponses[keyof SetDe
 export type TestS3SourceConnectionData = {
     body?: never;
     path: {
+        /**
+         * S3 source ID
+         */
         id: number;
     };
-    query?: never;
+    query?: {
+        /**
+         * Also check the connection from inside this PostgreSQL service's
+         * container, on its node: where its WAL-G backups connect from. Other
+         * engines upload from the control plane and are refused with 400.
+         */
+        service_id?: number | null;
+    };
     url: '/backups/s3-sources/{id}/test';
 };
 
 export type TestS3SourceConnectionErrors = {
+    /**
+     * The service cannot be checked from (not PostgreSQL, a cluster, or local workloads are disabled)
+     */
+    400: ProblemDetails;
     /**
      * Unauthorized
      */
@@ -57361,7 +58731,7 @@ export type TestS3SourceConnectionErrors = {
      */
     403: ProblemDetails;
     /**
-     * S3 source not found
+     * S3 source or service not found
      */
     404: ProblemDetails;
     /**
@@ -62170,7 +63540,7 @@ export type SendEmailErrors = {
      */
     401: unknown;
     /**
-     * Insufficient permissions
+     * Insufficient permissions, or a deployment token sending from a domain not granted to its project while an email provider is configured
      */
     403: unknown;
     /**
@@ -62185,7 +63555,7 @@ export type SendEmailErrors = {
 
 export type SendEmailResponses = {
     /**
-     * Email sent successfully
+     * Email sent, or captured without delivery (`status` says which; with no email provider configured every email is captured)
      */
     201: SendEmailResponseBody;
 };
@@ -63081,15 +64451,31 @@ export type DeleteServiceData = {
          */
         id: number;
     };
-    query?: never;
+    query?: {
+        /**
+         * Also unlink the service from every project it is linked to, in the
+         * same transaction. Needs `external_services:write` on each of those
+         * projects (what unlinking one requires). Without it a linked service
+         * is refused with 400.
+         */
+        unlink?: boolean;
+    };
     url: '/external-services/{id}';
 };
 
 export type DeleteServiceErrors = {
     /**
-     * Cannot delete: service is still linked to projects
+     * Cannot delete: service is still linked to projects (pass unlink=true)
      */
     400: unknown;
+    /**
+     * Authentication required
+     */
+    401: unknown;
+    /**
+     * Insufficient permission to delete this service, or to unlink it from a linked project
+     */
+    403: unknown;
     /**
      * Service not found
      */
@@ -63184,6 +64570,48 @@ export type UpdateServiceResponses = {
 };
 
 export type UpdateServiceResponse = UpdateServiceResponses[keyof UpdateServiceResponses];
+
+export type GetServiceClusterDnsData = {
+    body?: never;
+    path: {
+        /**
+         * External service ID
+         */
+        id: number;
+    };
+    query?: never;
+    url: '/external-services/{id}/cluster-dns';
+};
+
+export type GetServiceClusterDnsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Service not found
+     */
+    404: ProblemDetails;
+    /**
+     * The service or the settings could not be read
+     */
+    500: ProblemDetails;
+};
+
+export type GetServiceClusterDnsError = GetServiceClusterDnsErrors[keyof GetServiceClusterDnsErrors];
+
+export type GetServiceClusterDnsResponses = {
+    /**
+     * Whether the container resolves overlay addresses, and if not why and what to do
+     */
+    200: ServiceClusterDnsStatus;
+};
+
+export type GetServiceClusterDnsResponse = GetServiceClusterDnsResponses[keyof GetServiceClusterDnsResponses];
 
 export type GetClusterHealthData = {
     body?: never;
@@ -64007,21 +65435,23 @@ export type PromoteClusterMemberErrors = {
      */
     404: unknown;
     /**
-     * This process has no local Docker daemon to run the promotion on, or the member's node stayed busy (another operation owned its container) and ran nothing: retry
+     * Switchover refused because the cluster is not in a state that keeps every acknowledged write (nothing changed), or it stopped part way (`detail` says whether the primary is writable), or the member's node stayed busy and ran nothing: retry
      */
     409: unknown;
     /**
-     * pg_autoctl perform promotion failed
+     * Internal error
      */
     500: unknown;
 };
 
 export type PromoteClusterMemberResponses = {
     /**
-     * Promotion initiated
+     * The promotion was requested, not yet confirmed: the old primary is read-only, and `detail` says whether the monitor's answer was lost. Follow the outcome in the cluster health report's `switchover`
      */
-    202: unknown;
+    202: SwitchoverStatus;
 };
+
+export type PromoteClusterMemberResponse = PromoteClusterMemberResponses[keyof PromoteClusterMemberResponses];
 
 export type ExternalServiceMetricsGetRangeData = {
     body?: never;
@@ -71124,6 +72554,50 @@ export type NodeInstanceEnvResponses = {
 
 export type NodeInstanceEnvResponse = NodeInstanceEnvResponses[keyof NodeInstanceEnvResponses];
 
+export type AdminApproveNodeLabelsData = {
+    body: ApproveNodeLabelsRequest;
+    path: {
+        /**
+         * Worker node ID
+         */
+        node_id: number;
+    };
+    query?: never;
+    url: '/internal/nodes/{node_id}/labels/approve';
+};
+
+export type AdminApproveNodeLabelsErrors = {
+    /**
+     * Not signed in
+     */
+    401: unknown;
+    /**
+     * Missing the settings:write permission
+     */
+    403: unknown;
+    /**
+     * Node not found
+     */
+    404: unknown;
+    /**
+     * The node does not ask for these labels any more; nothing was changed
+     */
+    409: unknown;
+    /**
+     * The labels could not be saved
+     */
+    500: unknown;
+};
+
+export type AdminApproveNodeLabelsResponses = {
+    /**
+     * The node has the labels it asked for
+     */
+    200: ApproveNodeLabelsResponse;
+};
+
+export type AdminApproveNodeLabelsResponse = AdminApproveNodeLabelsResponses[keyof AdminApproveNodeLabelsResponses];
+
 export type ListPeersData = {
     body?: never;
     path: {
@@ -71239,6 +72713,48 @@ export type WireguardMeshHandshakesReportResponses = {
 };
 
 export type WireguardMeshHandshakesReportResponse = WireguardMeshHandshakesReportResponses[keyof WireguardMeshHandshakesReportResponses];
+
+export type ListPrimaryEndpointsData = {
+    body?: never;
+    path: {
+        /**
+         * Node ID
+         */
+        node_id: number;
+    };
+    query?: {
+        /**
+         * The endpoint ports the worker listens on now, comma-separated. A
+         * cluster whose port is not listed is not served by this worker.
+         */
+        listening?: string | null;
+    };
+    url: '/internal/nodes/{node_id}/postgres/primary-endpoints';
+};
+
+export type ListPrimaryEndpointsErrors = {
+    /**
+     * A listening port is not a port number
+     */
+    400: unknown;
+    /**
+     * Missing or invalid node token
+     */
+    401: unknown;
+    /**
+     * Node not found
+     */
+    404: unknown;
+};
+
+export type ListPrimaryEndpointsResponses = {
+    /**
+     * Every cluster's endpoint port and current primary
+     */
+    200: PrimaryEndpointsResponse;
+};
+
+export type ListPrimaryEndpointsResponse = ListPrimaryEndpointsResponses[keyof ListPrimaryEndpointsResponses];
 
 export type AdminSetNodePublicIngressData = {
     body: SetNodePublicIngressRequest;
@@ -79103,6 +80619,29 @@ export type GetPublicIpResponses = {
 
 export type GetPublicIpResponse = GetPublicIpResponses[keyof GetPublicIpResponses];
 
+export type GetPlatformVersionData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/platform/version';
+};
+
+export type GetPlatformVersionErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+};
+
+export type GetPlatformVersionResponses = {
+    /**
+     * The version of this server
+     */
+    200: PlatformVersion;
+};
+
+export type GetPlatformVersionResponse = GetPlatformVersionResponses[keyof GetPlatformVersionResponses];
+
 export type ListPresetsData = {
     body?: never;
     path?: never;
@@ -80242,15 +81781,15 @@ export type CreateProjectData = {
 
 export type CreateProjectErrors = {
     /**
-     * Invalid input
+     * Invalid input, including an invalid managed service or variable; nothing was created
      */
     400: unknown;
     /**
-     * Insufficient permissions, or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045)
+     * Insufficient permissions: `projects:create`, plus `environments:create` for variables, `external_services:write` for linked services and `external_services:create` for managed services; or the slug is reserved for host Docker access and only an instance admin may claim it (ADR 045)
      */
     403: unknown;
     /**
-     * Expected project slug is already in use
+     * Expected project slug, or a managed service name, is already in use
      */
     409: unknown;
     /**
@@ -80258,14 +81797,14 @@ export type CreateProjectErrors = {
      */
     428: unknown;
     /**
-     * Internal server error
+     * Internal server error. A failure after the project was inserted removes it and every service the request created; the detail says if anything could not be removed
      */
     500: unknown;
 };
 
 export type CreateProjectResponses = {
     /**
-     * Project created successfully
+     * Project created successfully, with its variables, service links and any managed services it asked for
      */
     200: ProjectResponse;
 };
@@ -80445,7 +81984,7 @@ export type DeleteProjectErrors = {
      */
     404: unknown;
     /**
-     * Project still has CDN delivery bindings, or containers on a node that can't be reached right now; remove the bindings, or bring the node back or remove it, and retry
+     * Project still has CDN delivery bindings, containers on a node that can't be reached right now, or concurrent work that kept conflicting with the final delete (its rows were not removed, but its containers and archives may already be; it is answered as not found meanwhile, and deleting it again finishes it); remove the bindings, or bring the node back or remove it, and retry
      */
     409: unknown;
     /**
@@ -80505,7 +82044,7 @@ export type UpdateProjectData = {
 
 export type UpdateProjectErrors = {
     /**
-     * Invalid update, such as storage variable aliases, which are set on the service link
+     * Invalid update, such as storage variable aliases, which are set on the service link, or managed services, which are only created with a new project
      */
     400: unknown;
     /**
@@ -81793,6 +83332,248 @@ export type CreateAccessSessionResponses = {
 
 export type CreateAccessSessionResponse = CreateAccessSessionResponses[keyof CreateAccessSessionResponses];
 
+export type LookupProjectUserData = {
+    body?: never;
+    path: {
+        project_id: number;
+    };
+    query?: {
+        /**
+         * The person's email address.
+         */
+        email?: string;
+        /**
+         * The person's display name. Refused when more than one user has it.
+         */
+        name?: string;
+    };
+    url: '/projects/{project_id}/access/lookup';
+};
+
+export type LookupProjectUserErrors = {
+    /**
+     * Neither or both of `email` and `name` given
+     */
+    400: unknown;
+    /**
+     * Not signed in
+     */
+    401: unknown;
+    /**
+     * You may not manage this project's access
+     */
+    403: unknown;
+    /**
+     * Project not found, or no user matches
+     */
+    404: unknown;
+    /**
+     * More than one user has that name (or email)
+     */
+    409: unknown;
+};
+
+export type LookupProjectUserResponses = {
+    /**
+     * The person
+     */
+    200: ProjectUserSummary;
+};
+
+export type LookupProjectUserResponse = LookupProjectUserResponses[keyof LookupProjectUserResponses];
+
+export type GetMyProjectAccessData = {
+    body?: never;
+    path: {
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/access/me';
+};
+
+export type GetMyProjectAccessErrors = {
+    /**
+     * Not signed in
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or no access to this project
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+};
+
+export type GetMyProjectAccessResponses = {
+    /**
+     * Your access to the project
+     */
+    200: MyProjectAccessResponse;
+};
+
+export type GetMyProjectAccessResponse = GetMyProjectAccessResponses[keyof GetMyProjectAccessResponses];
+
+export type ListProjectPeopleData = {
+    body?: never;
+    path: {
+        project_id: number;
+    };
+    query?: {
+        /**
+         * 1-indexed page.
+         */
+        page?: number;
+        /**
+         * Default 20, max 100.
+         */
+        page_size?: number;
+    };
+    url: '/projects/{project_id}/access/users';
+};
+
+export type ListProjectPeopleErrors = {
+    /**
+     * Not signed in
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions or no access to this project
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+};
+
+export type ListProjectPeopleResponses = {
+    /**
+     * People with access
+     */
+    200: ProjectPeopleResponse;
+};
+
+export type ListProjectPeopleResponse = ListProjectPeopleResponses[keyof ListProjectPeopleResponses];
+
+export type GrantDirectAccessData = {
+    body: GrantDirectAccessRequest;
+    path: {
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/access/users';
+};
+
+export type GrantDirectAccessErrors = {
+    /**
+     * Invalid request
+     */
+    400: unknown;
+    /**
+     * Not signed in
+     */
+    401: unknown;
+    /**
+     * You may not manage this project's access, or the role is above your own
+     */
+    403: unknown;
+    /**
+     * Project or user not found
+     */
+    404: unknown;
+    /**
+     * The person already has direct access (`project-direct-access-exists`; change it with PATCH), or, for anyone but an instance administrator, the grant would restrict the project with no owner (`project-last-owner`, as when a creator gives themselves a role below owner)
+     */
+    409: unknown;
+};
+
+export type GrantDirectAccessResponses = {
+    /**
+     * Access given
+     */
+    201: DirectAccessResponse;
+};
+
+export type GrantDirectAccessResponse = GrantDirectAccessResponses[keyof GrantDirectAccessResponses];
+
+export type RevokeDirectAccessData = {
+    body?: never;
+    path: {
+        project_id: number;
+        user_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/access/users/{user_id}';
+};
+
+export type RevokeDirectAccessErrors = {
+    /**
+     * Not signed in
+     */
+    401: unknown;
+    /**
+     * You may not manage this project's access, or their role is above your own
+     */
+    403: unknown;
+    /**
+     * Project not found, or the person has no direct access
+     */
+    404: unknown;
+    /**
+     * The change would take away the last owner of a restricted project (`project-last-owner`); never for an instance administrator
+     */
+    409: unknown;
+};
+
+export type RevokeDirectAccessResponses = {
+    /**
+     * Access taken away
+     */
+    204: void;
+};
+
+export type RevokeDirectAccessResponse = RevokeDirectAccessResponses[keyof RevokeDirectAccessResponses];
+
+export type UpdateDirectAccessData = {
+    body: UpdateDirectAccessRequest;
+    path: {
+        project_id: number;
+        user_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/access/users/{user_id}';
+};
+
+export type UpdateDirectAccessErrors = {
+    /**
+     * Not signed in
+     */
+    401: unknown;
+    /**
+     * You may not manage this project's access, or a role involved is above your own
+     */
+    403: unknown;
+    /**
+     * Project not found, or the person has no direct access
+     */
+    404: unknown;
+    /**
+     * The change would take away the last owner of a restricted project (`project-last-owner`); never for an instance administrator
+     */
+    409: unknown;
+};
+
+export type UpdateDirectAccessResponses = {
+    /**
+     * Role changed
+     */
+    200: DirectAccessResponse;
+};
+
+export type UpdateDirectAccessResponse = UpdateDirectAccessResponses[keyof UpdateDirectAccessResponses];
+
 export type RevokeProjectAccessData = {
     body?: never;
     path: {
@@ -81812,6 +83593,10 @@ export type RevokeProjectAccessErrors = {
      * Grant not found
      */
     404: unknown;
+    /**
+     * Revoking it would take away the project's last owner (`project-last-owner`); never for an instance administrator
+     */
+    409: unknown;
 };
 
 export type RevokeProjectAccessResponses = {
@@ -81872,6 +83657,10 @@ export type UpdateProjectAccessErrors = {
      * Project not found, or the team has no grant on it
      */
     404: unknown;
+    /**
+     * The change would take away the project's last owner (`project-last-owner`); never for an instance administrator
+     */
+    409: unknown;
 };
 
 export type UpdateProjectAccessResponses = {
@@ -83070,6 +84859,57 @@ export type GetChatReadinessResponses = {
 };
 
 export type GetChatReadinessResponse = GetChatReadinessResponses[keyof GetChatReadinessResponses];
+
+export type GetProjectAiUsageData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: {
+        /**
+         * ISO 8601 start time (defaults to 24h ago)
+         */
+        from?: string;
+        /**
+         * ISO 8601 end time (defaults to now)
+         */
+        to?: string;
+    };
+    url: '/projects/{project_id}/ai/usage';
+};
+
+export type GetProjectAiUsageErrors = {
+    /**
+     * Invalid time range
+     */
+    400: ProblemDetails;
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * The caller may not read this project
+     */
+    403: ProblemDetails;
+    /**
+     * Usage or limits could not be read
+     */
+    500: ProblemDetails;
+};
+
+export type GetProjectAiUsageError = GetProjectAiUsageErrors[keyof GetProjectAiUsageErrors];
+
+export type GetProjectAiUsageResponses = {
+    /**
+     * The project's AI usage in the window, its limits and this month's spend
+     */
+    200: ProjectAiUsageResponse;
+};
+
+export type GetProjectAiUsageResponse = GetProjectAiUsageResponses[keyof GetProjectAiUsageResponses];
 
 export type ListProjectAlarmsData = {
     body?: never;
@@ -86453,6 +88293,631 @@ export type LinkCustomDomainToCertificateResponses = {
 
 export type LinkCustomDomainToCertificateResponse = LinkCustomDomainToCertificateResponses[keyof LinkCustomDomainToCertificateResponses];
 
+export type ListProjectDatabasesData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/databases';
+};
+
+export type ListProjectDatabasesErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type ListProjectDatabasesError = ListProjectDatabasesErrors[keyof ListProjectDatabasesErrors];
+
+export type ListProjectDatabasesResponses = {
+    /**
+     * The project's databases
+     */
+    200: ProjectDatabasesResponse;
+};
+
+export type ListProjectDatabasesResponse = ListProjectDatabasesResponses[keyof ListProjectDatabasesResponses];
+
+export type ListDatabaseBackupSchedulesData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: {
+        /**
+         * Page, from 1.
+         */
+        page?: number;
+        /**
+         * Rows per page, 1 to 100 (default 20).
+         */
+        page_size?: number;
+    };
+    url: '/projects/{project_id}/databases/backup-schedules';
+};
+
+export type ListDatabaseBackupSchedulesErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type ListDatabaseBackupSchedulesError = ListDatabaseBackupSchedulesErrors[keyof ListDatabaseBackupSchedulesErrors];
+
+export type ListDatabaseBackupSchedulesResponses = {
+    /**
+     * A page of schedules
+     */
+    200: DatabaseBackupScheduleListResponse;
+};
+
+export type ListDatabaseBackupSchedulesResponse = ListDatabaseBackupSchedulesResponses[keyof ListDatabaseBackupSchedulesResponses];
+
+export type CreateDatabaseBackupScheduleData = {
+    body: CreateDatabaseBackupScheduleRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/databases/backup-schedules';
+};
+
+export type CreateDatabaseBackupScheduleErrors = {
+    /**
+     * Invalid cron expression or retention
+     */
+    400: ProblemDetails;
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * The project has no such database
+     */
+    404: ProblemDetails;
+    /**
+     * A schedule already covers it, no backup storage is configured, or it cannot be backed up on its own here
+     */
+    409: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type CreateDatabaseBackupScheduleError = CreateDatabaseBackupScheduleErrors[keyof CreateDatabaseBackupScheduleErrors];
+
+export type CreateDatabaseBackupScheduleResponses = {
+    /**
+     * Schedule created
+     */
+    201: DatabaseBackupScheduleResponse;
+};
+
+export type CreateDatabaseBackupScheduleResponse = CreateDatabaseBackupScheduleResponses[keyof CreateDatabaseBackupScheduleResponses];
+
+export type DeleteDatabaseBackupScheduleData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Database backup schedule ID
+         */
+        schedule_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/databases/backup-schedules/{schedule_id}';
+};
+
+export type DeleteDatabaseBackupScheduleErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * No such schedule in this project
+     */
+    404: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type DeleteDatabaseBackupScheduleError = DeleteDatabaseBackupScheduleErrors[keyof DeleteDatabaseBackupScheduleErrors];
+
+export type DeleteDatabaseBackupScheduleResponses = {
+    /**
+     * Deleted
+     */
+    204: void;
+};
+
+export type DeleteDatabaseBackupScheduleResponse = DeleteDatabaseBackupScheduleResponses[keyof DeleteDatabaseBackupScheduleResponses];
+
+export type UpdateDatabaseBackupScheduleData = {
+    body: UpdateDatabaseBackupScheduleRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Database backup schedule ID
+         */
+        schedule_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/databases/backup-schedules/{schedule_id}';
+};
+
+export type UpdateDatabaseBackupScheduleErrors = {
+    /**
+     * Invalid cron expression or retention
+     */
+    400: ProblemDetails;
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * No such schedule in this project
+     */
+    404: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type UpdateDatabaseBackupScheduleError = UpdateDatabaseBackupScheduleErrors[keyof UpdateDatabaseBackupScheduleErrors];
+
+export type UpdateDatabaseBackupScheduleResponses = {
+    /**
+     * Schedule updated
+     */
+    200: DatabaseBackupScheduleResponse;
+};
+
+export type UpdateDatabaseBackupScheduleResponse = UpdateDatabaseBackupScheduleResponses[keyof UpdateDatabaseBackupScheduleResponses];
+
+export type ListDatabaseBackupsData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: {
+        /**
+         * Only this server's dumps.
+         */
+        service_id?: number;
+        /**
+         * Only this database's dumps.
+         */
+        database?: string;
+        /**
+         * Page, from 1.
+         */
+        page?: number;
+        /**
+         * Rows per page, 1 to 100 (default 20).
+         */
+        page_size?: number;
+    };
+    url: '/projects/{project_id}/databases/backups';
+};
+
+export type ListDatabaseBackupsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type ListDatabaseBackupsError = ListDatabaseBackupsErrors[keyof ListDatabaseBackupsErrors];
+
+export type ListDatabaseBackupsResponses = {
+    /**
+     * A page of dumps
+     */
+    200: DatabaseBackupListResponse;
+};
+
+export type ListDatabaseBackupsResponse = ListDatabaseBackupsResponses[keyof ListDatabaseBackupsResponses];
+
+export type CreateDatabaseBackupData = {
+    body: CreateDatabaseBackupRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/databases/backups';
+};
+
+export type CreateDatabaseBackupErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * The project has no such database
+     */
+    404: ProblemDetails;
+    /**
+     * A backup of it is already running, no backup storage is configured, or it cannot be backed up on its own here
+     */
+    409: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type CreateDatabaseBackupError = CreateDatabaseBackupErrors[keyof CreateDatabaseBackupErrors];
+
+export type CreateDatabaseBackupResponses = {
+    /**
+     * Backup started
+     */
+    202: DatabaseBackupResponse;
+};
+
+export type CreateDatabaseBackupResponse = CreateDatabaseBackupResponses[keyof CreateDatabaseBackupResponses];
+
+export type DeleteDatabaseBackupData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Database backup ID
+         */
+        backup_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/databases/backups/{backup_id}';
+};
+
+export type DeleteDatabaseBackupErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * No such dump in this project
+     */
+    404: ProblemDetails;
+    /**
+     * The dump is still running, is being restored, or is already being deleted
+     */
+    409: ProblemDetails;
+    /**
+     * The backup storage refused the delete
+     */
+    502: ProblemDetails;
+};
+
+export type DeleteDatabaseBackupError = DeleteDatabaseBackupErrors[keyof DeleteDatabaseBackupErrors];
+
+export type DeleteDatabaseBackupResponses = {
+    /**
+     * Deleted
+     */
+    204: void;
+};
+
+export type DeleteDatabaseBackupResponse = DeleteDatabaseBackupResponses[keyof DeleteDatabaseBackupResponses];
+
+export type GetDatabaseBackupData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Database backup ID
+         */
+        backup_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/databases/backups/{backup_id}';
+};
+
+export type GetDatabaseBackupErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * No such dump in this project
+     */
+    404: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type GetDatabaseBackupError = GetDatabaseBackupErrors[keyof GetDatabaseBackupErrors];
+
+export type GetDatabaseBackupResponses = {
+    /**
+     * The dump
+     */
+    200: DatabaseBackupResponse;
+};
+
+export type GetDatabaseBackupResponse = GetDatabaseBackupResponses[keyof GetDatabaseBackupResponses];
+
+export type DownloadDatabaseBackupData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Database backup ID
+         */
+        backup_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/databases/backups/{backup_id}/download';
+};
+
+export type DownloadDatabaseBackupErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * No such dump in this project
+     */
+    404: ProblemDetails;
+    /**
+     * The dump has not completed
+     */
+    409: ProblemDetails;
+    /**
+     * The backup storage could not be read
+     */
+    502: ProblemDetails;
+};
+
+export type DownloadDatabaseBackupError = DownloadDatabaseBackupErrors[keyof DownloadDatabaseBackupErrors];
+
+export type DownloadDatabaseBackupResponses = {
+    /**
+     * The dump, as an attachment
+     */
+    200: Blob | File;
+};
+
+export type DownloadDatabaseBackupResponse = DownloadDatabaseBackupResponses[keyof DownloadDatabaseBackupResponses];
+
+export type RestoreDatabaseBackupData = {
+    body: RestoreDatabaseBackupRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Database backup ID
+         */
+        backup_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/databases/backups/{backup_id}/restore';
+};
+
+export type RestoreDatabaseBackupErrors = {
+    /**
+     * Invalid target database name
+     */
+    400: ProblemDetails;
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions, or the target is not this project's own unshared database
+     */
+    403: ProblemDetails;
+    /**
+     * No such dump in this project
+     */
+    404: ProblemDetails;
+    /**
+     * The target exists and overwrite is false, a restore into it is running, or the dump has not completed
+     */
+    409: ProblemDetails;
+    /**
+     * The database server or backup storage failed
+     */
+    502: ProblemDetails;
+};
+
+export type RestoreDatabaseBackupError = RestoreDatabaseBackupErrors[keyof RestoreDatabaseBackupErrors];
+
+export type RestoreDatabaseBackupResponses = {
+    /**
+     * Restore started
+     */
+    202: DatabaseRestoreResponse;
+};
+
+export type RestoreDatabaseBackupResponse = RestoreDatabaseBackupResponses[keyof RestoreDatabaseBackupResponses];
+
+export type ListDatabaseRestoresData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: {
+        /**
+         * Page, from 1.
+         */
+        page?: number;
+        /**
+         * Rows per page, 1 to 100 (default 20).
+         */
+        page_size?: number;
+    };
+    url: '/projects/{project_id}/databases/restores';
+};
+
+export type ListDatabaseRestoresErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type ListDatabaseRestoresError = ListDatabaseRestoresErrors[keyof ListDatabaseRestoresErrors];
+
+export type ListDatabaseRestoresResponses = {
+    /**
+     * A page of restores
+     */
+    200: DatabaseRestoreListResponse;
+};
+
+export type ListDatabaseRestoresResponse = ListDatabaseRestoresResponses[keyof ListDatabaseRestoresResponses];
+
+export type GetDatabaseRestoreData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Database restore ID
+         */
+        restore_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/databases/restores/{restore_id}';
+};
+
+export type GetDatabaseRestoreErrors = {
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * Insufficient permissions
+     */
+    403: ProblemDetails;
+    /**
+     * No such restore in this project
+     */
+    404: ProblemDetails;
+    /**
+     * Internal server error
+     */
+    500: ProblemDetails;
+};
+
+export type GetDatabaseRestoreError = GetDatabaseRestoreErrors[keyof GetDatabaseRestoreErrors];
+
+export type GetDatabaseRestoreResponses = {
+    /**
+     * The restore
+     */
+    200: DatabaseRestoreResponse;
+};
+
+export type GetDatabaseRestoreResponse = GetDatabaseRestoreResponses[keyof GetDatabaseRestoreResponses];
+
 export type GetProjectDeliverySettingsData = {
     body?: never;
     path: {
@@ -88342,6 +90807,98 @@ export type UpdateEdgeRuleResponses = {
 };
 
 export type UpdateEdgeRuleResponse = UpdateEdgeRuleResponses[keyof UpdateEdgeRuleResponses];
+
+export type CreateProjectEmailDomainData = {
+    body: CreateProjectEmailDomainRequest;
+    path: {
+        /**
+         * Project that may send from the new domain
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/email-domains';
+};
+
+export type CreateProjectEmailDomainErrors = {
+    /**
+     * Invalid domain name, or no provider_id while zero or several active providers are configured
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions, a credential scoped to another project, or a cross-origin browser request
+     */
+    403: unknown;
+    /**
+     * Project or provider not found
+     */
+    404: unknown;
+    /**
+     * Domain already registered in Temps
+     */
+    409: unknown;
+    /**
+     * Provider or database failure
+     */
+    500: unknown;
+};
+
+export type CreateProjectEmailDomainResponses = {
+    /**
+     * Domain registered and granted to the project
+     */
+    201: EmailDomainWithDnsResponse;
+};
+
+export type CreateProjectEmailDomainResponse = CreateProjectEmailDomainResponses[keyof CreateProjectEmailDomainResponses];
+
+export type VerifyProjectEmailDomainData = {
+    body?: never;
+    path: {
+        /**
+         * Project the domain is granted to
+         */
+        project_id: number;
+        /**
+         * Email domain ID
+         */
+        domain_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/email-domains/{domain_id}/verify';
+};
+
+export type VerifyProjectEmailDomainErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions, a credential scoped to another project, a cross-origin browser request, or a domain whose provider cannot check that the project controls it (an SMTP relay)
+     */
+    403: unknown;
+    /**
+     * Domain not granted to this project
+     */
+    404: unknown;
+    /**
+     * Provider or database failure
+     */
+    500: unknown;
+};
+
+export type VerifyProjectEmailDomainResponses = {
+    /**
+     * Domain verification result with DNS records
+     */
+    200: EmailDomainWithDnsResponse;
+};
+
+export type VerifyProjectEmailDomainResponse = VerifyProjectEmailDomainResponses[keyof VerifyProjectEmailDomainResponses];
 
 export type GetEnvironmentVariablesData = {
     body?: never;
@@ -99598,12 +102155,16 @@ export type RevenueCreateIntegrationErrors = {
      */
     400: unknown;
     /**
-     * Already connected
+     * Already connected, or a secret was sent while an integration is waiting for one: finish that one with `update-secret`
      */
     409: unknown;
 };
 
 export type RevenueCreateIntegrationResponses = {
+    /**
+     * Already waiting for its signing secret; nothing changed
+     */
+    200: IntegrationResponse;
     201: IntegrationResponse;
 };
 
@@ -109640,6 +112201,10 @@ export type AddTeamMemberData = {
 
 export type AddTeamMemberErrors = {
     /**
+     * The team holds a project's direct access; only an instance administrator changes its members here (others use /projects/{project_id}/access/users)
+     */
+    400: unknown;
+    /**
      * Insufficient permissions
      */
     403: unknown;
@@ -109673,6 +112238,10 @@ export type RemoveTeamMemberData = {
 };
 
 export type RemoveTeamMemberErrors = {
+    /**
+     * The team holds a project's direct access; only an instance administrator changes its members here (others use /projects/{project_id}/access/users)
+     */
+    400: unknown;
     /**
      * Insufficient permissions
      */
@@ -109741,6 +112310,10 @@ export type UpdateTeamMemberRoleData = {
 };
 
 export type UpdateTeamMemberRoleErrors = {
+    /**
+     * The team holds a project's direct access; only an instance administrator changes its members here (others use /projects/{project_id}/access/users)
+     */
+    400: unknown;
     /**
      * Insufficient permissions
      */
@@ -112423,6 +114996,54 @@ export type SetPreviewPasswordResponses = {
 
 export type SetPreviewPasswordResponse2 = SetPreviewPasswordResponses[keyof SetPreviewPasswordResponses];
 
+export type SandboxAttachProjectData = {
+    body: AttachSandboxProjectBody;
+    path: {
+        /**
+         * Sandbox public id (`sbx_...`)
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/v1/sandboxes/{id}/project';
+};
+
+export type SandboxAttachProjectErrors = {
+    /**
+     * Invalid body, or an AI application's workspace
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions, or no access to the project
+     */
+    403: unknown;
+    /**
+     * Sandbox or project not found
+     */
+    404: unknown;
+    /**
+     * The sandbox is already attached to another project, or belongs to an agent run
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type SandboxAttachProjectResponses = {
+    /**
+     * The sandbox's project
+     */
+    200: SandboxProjectResponse;
+};
+
+export type SandboxAttachProjectResponse = SandboxAttachProjectResponses[keyof SandboxAttachProjectResponses];
+
 export type ResizeSandboxData = {
     body: ResizeSandboxBody;
     path: {
@@ -114157,7 +116778,7 @@ export type GetPluginGrantsResponses = {
 export type GetPluginGrantsResponse = GetPluginGrantsResponses[keyof GetPluginGrantsResponses];
 
 export type PutPluginGrantsData = {
-    body: PluginGrantConfig;
+    body: PluginGrantsUpdate;
     path: {
         /**
          * The plugin's name
@@ -114170,7 +116791,7 @@ export type PutPluginGrantsData = {
 
 export type PutPluginGrantsErrors = {
     /**
-     * A permission the plugin did not ask for, or a scope that is not valid
+     * A permission the plugin did not ask for, a scope that is not valid, or a change granting platform permissions or changing project limits without the revision it was decided on
      */
     400: ProblemDetails;
     /**
@@ -114186,7 +116807,7 @@ export type PutPluginGrantsErrors = {
      */
     404: ProblemDetails;
     /**
-     * The plugin was replaced while its permissions were being changed
+     * The plugin was replaced, or its permissions were changed since `revision`
      */
     409: ProblemDetails;
     /**

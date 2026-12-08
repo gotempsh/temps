@@ -406,17 +406,7 @@ impl OnDemandCertManager {
     /// Check 1: `hostname` is a direct (single-label) subdomain of `zone`.
     /// `myapp.<zone>` passes; `<zone>` itself and `deep.sub.<zone>` do not.
     fn is_direct_subdomain_of_zone(&self, hostname: &str) -> bool {
-        let zone = self.config.zone.trim().trim_end_matches('.');
-        if zone.is_empty() {
-            return false;
-        }
-        let zone = zone.to_ascii_lowercase();
-        let suffix = format!(".{}", zone);
-        let Some(label) = hostname.strip_suffix(&suffix) else {
-            return false;
-        };
-        // Exactly one non-empty label before the zone (no nested subdomains).
-        !label.is_empty() && !label.contains('.')
+        temps_config::zone_admits(&self.config.zone, hostname)
     }
 
     /// True iff `hostname` is the configured console host. Used to exempt the
@@ -710,6 +700,7 @@ mod tests {
             backend: BackendType::Upstream {
                 backends: vec![BackendEntry {
                     compose_service: None,
+                    direct: None,
                     pinned: None,
                     address: "127.0.0.1:3000".to_string(),
                     container_id: None,

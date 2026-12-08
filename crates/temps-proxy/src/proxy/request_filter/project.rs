@@ -65,9 +65,14 @@ impl LoadBalancer {
         // the rate limits below (an in-memory read, not a DB round-trip).
         let (connection_limits, instance_rate_limiting) = self
             .config_service
-            .get_settings()
+            .settings()
             .await
-            .map(|settings| (settings.connection_limits, settings.rate_limiting))
+            .map(|settings| {
+                (
+                    settings.connection_limits.clone(),
+                    settings.rate_limiting.clone(),
+                )
+            })
             .unwrap_or_default();
         let project_config = project_ctx
             .project
@@ -300,6 +305,7 @@ impl LoadBalancer {
                 "Request denied by project policy"
             );
             let mut response = ResponseHeader::build(StatusCode::FORBIDDEN, None)?;
+            self.mark_response_source(session, &mut response, ResponseSource::AccessRules)?;
             response.insert_header("Cache-Control", "no-store")?;
             response.insert_header("X-Request-ID", &ctx.request_id)?;
             response.insert_header("Content-Type", "text/plain; charset=utf-8")?;

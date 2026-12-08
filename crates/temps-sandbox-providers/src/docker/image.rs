@@ -22,24 +22,98 @@ use super::*;
 /// because it installs to `$HOME/.local/bin`. We `su - temps` after creating
 /// the user (see the trailing block) instead of running as root.
 pub fn dockerfile_for_runtime(runtime: &str) -> String {
-    let (base, extra_packages, extra_run) = runtime_base_layer(runtime);
-    let mut dockerfile = String::from(PTY_AGENT_BUILDER_STAGES);
-    dockerfile.push_str(&base_tools_section(
-        base,
-        extra_packages,
-        extra_run,
-        bun_install_step(runtime),
-    ));
+    dockerfile_with_builder_stages(PTY_AGENT_BUILDER_STAGES, runtime)
+}
+
+/// The Dockerfile the published multi-architecture images are built from.
+///
+/// The same image as [`dockerfile_for_runtime`], except that the helper
+/// binaries are cross-compiled on the build machine's own architecture.
+/// Under emulation, compiling them for the other architecture took over half
+/// an hour per image. Needs BuildKit (`--platform=$BUILDPLATFORM`), which the
+/// Docker API build of a local image does not use.
+pub fn published_dockerfile_for_runtime(runtime: &str) -> String {
+    dockerfile_with_builder_stages(CROSS_BUILDER_STAGES, runtime)
+}
+
+fn dockerfile_with_builder_stages(builder_stages: &str, runtime: &str) -> String {
+    let layer = runtime_base_layer(runtime);
+    let mut dockerfile = String::from(builder_stages);
+    dockerfile.push_str(&base_tools_section(&layer, &bun_install_step(runtime)));
     dockerfile.push_str(&sandbox_users_section());
     dockerfile.push_str(&ai_cli_section());
     dockerfile.push_str(&in_sandbox_agents_section());
     dockerfile
 }
 
-/// The base image of a runtime preset, the apt packages it adds, and a
-/// shell command for extras its base image lacks. Anything that is not a
-/// known preset gets the `node` layer.
-fn runtime_base_layer(runtime: &str) -> (&'static str, &'static str, &'static str) {
+// The toolchain versions the runtime presets ship, looked up from each
+// project's release page. The console's runtime picker names them
+// (web/src/pages/sandbox-settings/runtime-presets.ts, whose test reads these
+// constants): change both together. The Debian-based images stay on one
+// Debian release (trixie), the one the helper binaries are compiled on, so
+// the glibc they link against is never newer than the image they run in;
+// Ubuntu 26.04's glibc is newer still.
+
+/// Ubuntu release of the node and full presets: the newest LTS.
+const UBUNTU_IMAGE: &str = "ubuntu:26.04";
+/// Node.js major the node and full presets install from NodeSource: the
+/// active LTS line, not "Current".
+const NODE_LTS_MAJOR: &str = "26";
+/// Base of the python preset: the newest stable Python 3 with an official
+/// `-slim` image.
+const PYTHON_IMAGE: &str = "python:3.15-slim-trixie";
+/// Base of the go preset, and where the full preset copies Go from. The
+/// golang image has no `-slim` variant.
+const GO_IMAGE: &str = "golang:1.27-trixie";
+/// Base of the rust preset: the stable channel, whichever release it is.
+const RUST_IMAGE: &str = "rust:1-slim-trixie";
+/// Bun release: the base of the bun preset and the version installed on every
+/// other preset, pinned so an image rebuild is reproducible and a new Bun
+/// major is a reviewed change, not a surprise.
+const BUN_VERSION: &str = "1.4.5";
+/// GitLab CLI release installed on every preset.
+const GLAB_VERSION: &str = "1.135.0";
+
+/// Where the preset base images keep their toolchains: the golang image's
+/// GOPATH bin and Go install, the rust image's cargo and rustup proxies, and
+/// the system-wide Bun install. The images extend their base's PATH, but a
+/// caller that sets PATH in the container env replaces the image's, so such
+/// a caller must include these or `go`, `cargo` and `bun` go missing.
+pub const SANDBOX_TOOLCHAIN_PATH: &str =
+    "/go/bin:/usr/local/go/bin:/usr/local/cargo/bin:/usr/local/bun/bin";
+
+/// Installs Node.js from NodeSource's repository for [`NODE_LTS_MAJOR`].
+fn nodesource_install() -> String {
+    format!(
+        "curl -fsSL https://deb.nodesource.com/setup_{NODE_LTS_MAJOR}.x | bash - \\\n    \
+         && apt-get install -y --no-install-recommends nodejs \\\n    \
+         && rm -rf /var/lib/apt/lists/*"
+    )
+}
+
+/// Installs uv (and uvx) into /usr/local/bin. The installer's default,
+/// `$HOME/.local/bin`, is root's home at this point of the build, which the
+/// sandbox user cannot read; /usr/local/bin is also the path the sandbox
+/// user's sudoers entry allows.
+const UV_INSTALL: &str =
+    "curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh";
+
+/// What a runtime preset adds to the shared sandbox image.
+struct RuntimeLayer {
+    /// The base image.
+    base: String,
+    /// Apt packages installed on top of the shared tools.
+    packages: &'static str,
+    /// Dockerfile lines that copy a toolchain out of another official image,
+    /// each ending in a newline; empty for none.
+    copy: String,
+    /// A shell command for the extras the base image lacks.
+    extra_run: String,
+}
+
+/// The layer a runtime preset adds. Anything that is not a known preset gets
+/// the `node` layer.
+fn runtime_base_layer(runtime: &str) -> RuntimeLayer {
     // `jq` is required by the workspace memory script (/home/temps/.temps/bin/memory)
     // — it's used to build/parse JSON for the API calls. Always installed.
     //
@@ -56,68 +130,78 @@ fn runtime_base_layer(runtime: &str) -> (&'static str, &'static str, &'static st
     // tracking internally. See handlers/sessions.rs::handle_session_terminal.
     // Every base needs Node.js available because the codex CLI ships as a
     // Node script (`#!/usr/bin/env node`). Without Node on the path, the
-    // post-install `codex --version` check fails with exit 127. We prefer
-    // NodeSource's setup_20 over distro packages on the Ubuntu base because
-    // it's a known-good major version; on Debian-derived slim bases that
-    // don't include a release file curl-friendly source list, we fall back
-    // to the distro `nodejs` package which is sufficient to run the
-    // pre-bundled codex script.
+    // post-install `codex --version` check fails with exit 127. The node and
+    // full presets, whose users work in Node, get the LTS line from
+    // NodeSource; the others take Debian's `nodejs` package, which is
+    // sufficient to run the pre-bundled codex script.
+    const DEBIAN_PACKAGES: &str = "git ca-certificates curl jq sudo unzip dtach socat nodejs";
     match runtime {
-        "bun" => (
-            "oven/bun:latest",
-            // bun's base is Debian-based; nodejs from apt is fine for codex.
-            "git ca-certificates curl jq sudo unzip dtach socat nodejs",
-            "true",
-        ),
-        "python" => (
-            "python:3.12-slim",
-            "git ca-certificates curl jq sudo unzip dtach socat nodejs",
-            "curl -LsSf https://astral.sh/uv/install.sh | sh",
-        ),
-        "rust" => (
-            "rust:1-slim",
-            "git ca-certificates curl jq sudo unzip dtach socat nodejs",
-            "true",
-        ),
-        "go" => (
-            // `golang:1.23-slim` was pruned from Docker Hub — use the
-            // debian-based tag which is still published. (Slim variants
-            // for golang don't exist for 1.23+.)
-            "golang:1.23-bookworm",
-            "git ca-certificates curl jq sudo unzip dtach socat nodejs",
-            "true",
-        ),
-        "full" => (
-            "ubuntu:24.04",
-            "git ca-certificates curl jq nodejs npm python3 python3-pip golang-go sudo unzip dtach socat",
-            "curl -LsSf https://astral.sh/uv/install.sh | sh",
-        ),
-        // "node" or anything else — Ubuntu-based with Node 20 from NodeSource
-        // so users still have npm/npx for their own work. Claude itself no
-        // longer rides on top of npm.
-        _ => (
-            "ubuntu:24.04",
-            "git ca-certificates curl jq sudo unzip gnupg dtach socat",
-            "curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
-                && apt-get install -y --no-install-recommends nodejs",
-        ),
+        "bun" => RuntimeLayer {
+            base: format!("oven/bun:{BUN_VERSION}"),
+            packages: DEBIAN_PACKAGES,
+            copy: String::new(),
+            extra_run: "true".to_string(),
+        },
+        "python" => RuntimeLayer {
+            base: PYTHON_IMAGE.to_string(),
+            packages: DEBIAN_PACKAGES,
+            copy: String::new(),
+            extra_run: UV_INSTALL.to_string(),
+        },
+        "rust" => RuntimeLayer {
+            base: RUST_IMAGE.to_string(),
+            packages: DEBIAN_PACKAGES,
+            copy: String::new(),
+            extra_run: "true".to_string(),
+        },
+        "go" => RuntimeLayer {
+            base: GO_IMAGE.to_string(),
+            packages: DEBIAN_PACKAGES,
+            copy: String::new(),
+            extra_run: "true".to_string(),
+        },
+        // Node.js from NodeSource, Go copied from the official image (the
+        // go preset's release, not the older one Ubuntu packages), and
+        // Ubuntu's own Python with pip and venv.
+        "full" => RuntimeLayer {
+            base: UBUNTU_IMAGE.to_string(),
+            packages: "git ca-certificates curl jq python3 python3-pip python3-venv sudo unzip gnupg dtach socat",
+            copy: format!("COPY --from={GO_IMAGE} /usr/local/go /usr/local/go\n"),
+            extra_run: format!(
+                "{} \\\n    \
+                 && ln -s /usr/local/go/bin/go /usr/local/bin/go \\\n    \
+                 && ln -s /usr/local/go/bin/gofmt /usr/local/bin/gofmt \\\n    \
+                 && {UV_INSTALL}",
+                nodesource_install()
+            ),
+        },
+        // "node" or anything else — Ubuntu-based with the Node.js LTS from
+        // NodeSource so users still have npm/npx for their own work. Claude
+        // itself no longer rides on top of npm.
+        _ => RuntimeLayer {
+            base: UBUNTU_IMAGE.to_string(),
+            packages: "git ca-certificates curl jq sudo unzip gnupg dtach socat",
+            copy: String::new(),
+            extra_run: nodesource_install(),
+        },
     }
 }
 
 /// The Bun install step for every preset whose base image lacks Bun, so
-/// `bunx @temps-sdk/cli` works whichever runtime the user picked.
-fn bun_install_step(runtime: &str) -> &'static str {
-    // Install Bun on every non-bun runtime so `bunx @temps-sdk/cli` Just Works
-    // regardless of which base image the user picked.
+/// `bunx @temps-sdk/cli` works whichever runtime the user picked. It installs
+/// the same [`BUN_VERSION`] the bun preset's base image ships.
+fn bun_install_step(runtime: &str) -> String {
     if runtime == "bun" {
-        ""
+        String::new()
     } else {
         // Install to /usr/local/bun so it's on PATH for all users (including the
         // non-root `temps` user we create later).
-        r#"RUN curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local/bun bash \
+        format!(
+            r#"RUN curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local/bun bash -s "bun-v{BUN_VERSION}" \
     && ln -s /usr/local/bun/bin/bun /usr/local/bin/bun \
     && ln -s /usr/local/bun/bin/bunx /usr/local/bin/bunx
 "#
+        )
     }
 }
 
@@ -134,7 +218,7 @@ fn bun_install_step(runtime: &str) -> &'static str {
 /// The host's terminal handler connects to /run/temps-pty/agent.sock
 /// inside the container — sandbox-entrypoint.sh supervises the agent so
 /// it's respawned if it ever dies.
-const PTY_AGENT_BUILDER_STAGES: &str = r#"FROM rust:1-slim AS pty-agent-builder
+const PTY_AGENT_BUILDER_STAGES: &str = r#"FROM rust:1-slim-trixie AS pty-agent-builder
 WORKDIR /build
 # Copy the whole pty-agent context at once — Cargo needs the manifest and
 # the src tree in a consistent state before it'll resolve anything.
@@ -151,7 +235,7 @@ RUN cargo build --release --bin temps-pty-agent \
 # The daemon runs as a different uid (1001) and holds the workspace's
 # deployment token in its own memory + a 0600 env file the user can't
 # read. See temps-git-credential/src/lib.rs for the full architecture.
-FROM rust:1-slim AS git-credential-builder
+FROM rust:1-slim-trixie AS git-credential-builder
 WORKDIR /build
 COPY git-credential/ ./
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev \
@@ -159,6 +243,50 @@ RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libs
 RUN cargo build --release --bin temps-git-credential-helper --bin temps-git-credential-daemon \
     && strip target/release/temps-git-credential-helper \
     && strip target/release/temps-git-credential-daemon
+"#;
+
+/// [`PTY_AGENT_BUILDER_STAGES`] for a multi-architecture BuildKit build: the
+/// stages run natively and leave the target's binaries at the same paths.
+///
+/// Both crates are Rust plus ring's C and assembly, so a cross C compiler and
+/// the target's standard library are all they need; the release profile in
+/// their manifests already strips them.
+const CROSS_BUILDER_STAGES: &str = r#"FROM --platform=$BUILDPLATFORM rust:1-slim-trixie AS cross-toolchain
+ARG BUILDARCH
+ARG TARGETARCH
+RUN set -eu; \
+    case "$TARGETARCH" in \
+        amd64) triple=x86_64-unknown-linux-gnu; gnu=x86-64-linux-gnu; gcc=x86_64-linux-gnu-gcc ;; \
+        arm64) triple=aarch64-unknown-linux-gnu; gnu=aarch64-linux-gnu; gcc=aarch64-linux-gnu-gcc ;; \
+        *) echo "unsupported target architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    echo "export CARGO_BUILD_TARGET=$triple" > /etc/cross.env; \
+    if [ "$TARGETARCH" != "$BUILDARCH" ]; then \
+        apt-get update; \
+        apt-get install -y --no-install-recommends "gcc-$gnu" "libc6-dev-$TARGETARCH-cross"; \
+        rm -rf /var/lib/apt/lists/*; \
+        rustup target add "$triple"; \
+        triple_env=$(echo "$triple" | tr '-' '_'); \
+        echo "export CC_$triple_env=$gcc" >> /etc/cross.env; \
+        echo "export CARGO_TARGET_$(echo "$triple_env" | tr '[:lower:]' '[:upper:]')_LINKER=$gcc" >> /etc/cross.env; \
+    fi
+
+FROM --platform=$BUILDPLATFORM cross-toolchain AS pty-agent-builder
+WORKDIR /build
+COPY pty-agent/ ./
+RUN . /etc/cross.env \
+    && cargo build --release --bin temps-pty-agent \
+    && mkdir -p target/release \
+    && cp "target/$CARGO_BUILD_TARGET/release/temps-pty-agent" target/release/
+
+FROM --platform=$BUILDPLATFORM cross-toolchain AS git-credential-builder
+WORKDIR /build
+COPY git-credential/ ./
+RUN . /etc/cross.env \
+    && cargo build --release --bin temps-git-credential-helper --bin temps-git-credential-daemon \
+    && mkdir -p target/release \
+    && cp "target/$CARGO_BUILD_TARGET/release/temps-git-credential-helper" \
+        "target/$CARGO_BUILD_TARGET/release/temps-git-credential-daemon" target/release/
 "#;
 
 /// The base image with the system packages every sandbox needs: apt
@@ -172,19 +300,23 @@ RUN cargo build --release --bin temps-git-credential-helper --bin temps-git-cred
 /// PATH includes /home/temps/.local/bin globally so the binary is visible
 /// from `docker exec`, tmux panes, and login shells alike — without this,
 /// the bare-bash and tmux-wrapped paths would silently miss the installer
-/// location and fall back to "claude not found".
-fn base_tools_section(
-    base: &str,
-    extra_packages: &str,
-    extra_run: &str,
-    bun_install: &str,
-) -> String {
+/// location and fall back to "claude not found". It extends the base image's
+/// PATH rather than replacing it: the golang and rust images keep their
+/// toolchains in /usr/local/go/bin and /usr/local/cargo/bin, which a fixed
+/// PATH dropped, leaving `go` and `cargo` missing from their own presets.
+fn base_tools_section(layer: &RuntimeLayer, bun_install: &str) -> String {
     let home = SANDBOX_HOME;
+    let RuntimeLayer {
+        base,
+        packages,
+        copy,
+        extra_run,
+    } = layer;
     format!(
         r#"FROM {base}
 ENV DEBIAN_FRONTEND=noninteractive
-ENV PATH={home}/.local/bin:/usr/local/bun/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-RUN apt-get update && apt-get install -y --no-install-recommends {extra_packages} wget tmux bubblewrap && rm -rf /var/lib/apt/lists/*
+ENV PATH={home}/.local/bin:/usr/local/bun/bin:$PATH
+{copy}RUN apt-get update && apt-get install -y --no-install-recommends {packages} wget tmux bubblewrap && rm -rf /var/lib/apt/lists/*
 RUN {extra_run}
 {bun_install}# Install GitHub CLI from official apt repo
 RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | tee /usr/share/keyrings/githubcli-archive-keyring.gpg > /dev/null \
@@ -193,7 +325,7 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | t
     && apt-get update && apt-get install -y --no-install-recommends gh && rm -rf /var/lib/apt/lists/*
 # Install GitLab CLI (glab) from official release tarball
 RUN GLAB_ARCH=$(dpkg --print-architecture) \
-    && GLAB_VERSION=1.91.0 \
+    && GLAB_VERSION={GLAB_VERSION} \
     && curl -fsSL "https://gitlab.com/gitlab-org/cli/-/releases/v${{GLAB_VERSION}}/downloads/glab_${{GLAB_VERSION}}_linux_${{GLAB_ARCH}}.tar.gz" -o /tmp/glab.tar.gz \
     && tar -xzf /tmp/glab.tar.gz -C /tmp \
     && mv /tmp/bin/glab /usr/local/bin/glab \
@@ -293,7 +425,7 @@ RUN curl -fsSL https://claude.ai/install.sh | bash \
     && echo 'export PATH={home}/.local/bin:{home}/.bun/bin:{home}/.opencode/bin:$PATH' >> {home}/.bashrc
 # Codex installs via `bun add -g` into ~/.bun. Two snags worth knowing:
 #
-#  1. `oven/bun:latest` bakes `BUN_INSTALL_BIN=/usr/local/bin` into the
+#  1. The `oven/bun` image bakes `BUN_INSTALL_BIN=/usr/local/bin` into the
 #     image env. That overrides BUN_INSTALL for the symlink step, so
 #     `bun add -g` (running here as the unprivileged `temps` user) tries
 #     to write its bin shim to /usr/local/bin and fails with EACCES. We
@@ -838,10 +970,10 @@ mod golden_tests {
     //! generates. The sandbox image is built from this text, so any change
     //! to it, intended or not, must show up as a fixture diff. Regenerate a
     //! fixture with
-    //! `cargo run -p temps-sandbox-providers --example print_dockerfile -- <runtime>`
+    //! `cargo run -p temps-sandbox-providers --example print_dockerfile -- <runtime> --local`
     //! redirected into `tests/fixtures/golden/sandbox-dockerfile-<runtime>.txt`.
 
-    use super::dockerfile_for_runtime;
+    use super::{dockerfile_for_runtime, published_dockerfile_for_runtime};
 
     const GOLDEN: &[(&str, &str)] = &[
         (
@@ -906,6 +1038,57 @@ mod golden_tests {
         let (_, node) = GOLDEN[0];
         for runtime in ["", "unknown", "NODE", "node20"] {
             assert_matches_golden(runtime, node, &dockerfile_for_runtime(runtime));
+        }
+    }
+
+    /// A published image differs from a locally built one only in how the
+    /// helper binaries are compiled: natively, whatever the target.
+    #[test]
+    fn a_published_dockerfile_compiles_natively_and_is_otherwise_the_local_one() {
+        for (runtime, _) in GOLDEN {
+            let published = published_dockerfile_for_runtime(runtime);
+            let builders = published
+                .strip_suffix(
+                    dockerfile_for_runtime(runtime)
+                        .strip_prefix(super::PTY_AGENT_BUILDER_STAGES)
+                        .expect("the local builder stages come first"),
+                )
+                .expect("the image itself is the same");
+
+            let stages: Vec<&str> = builders
+                .lines()
+                .filter(|line| line.starts_with("FROM "))
+                .collect();
+            assert_eq!(stages.len(), 3, "{stages:?}");
+            for stage in stages {
+                assert!(
+                    stage.starts_with("FROM --platform=$BUILDPLATFORM "),
+                    "{stage} would run under emulation"
+                );
+            }
+            // The image copies the binaries from these stages and paths.
+            for copied in published
+                .lines()
+                .filter(|line| line.starts_with("COPY --from="))
+            {
+                let mut parts = copied.split_whitespace().skip(1);
+                let stage = parts.next().and_then(|from| from.strip_prefix("--from="));
+                let source = parts.next().expect("a source path");
+                let stage = stage.expect("a stage");
+                if stage.contains(':') {
+                    // An image reference (the full preset's Go), not a
+                    // stage: stage names cannot contain a colon.
+                    continue;
+                }
+                assert!(builders.contains(&format!(" AS {stage}\n")), "{copied}");
+                let binary = source
+                    .strip_prefix("/build/target/release/")
+                    .expect("a path the stages write");
+                assert!(
+                    builders.contains(&format!("$CARGO_BUILD_TARGET/release/{binary}\"")),
+                    "{copied}"
+                );
+            }
         }
     }
 

@@ -154,6 +154,70 @@ fn lower_first(text: &str) -> String {
 /// Every reader of `status_checks.status` must skip it.
 pub const NO_ADDRESS_CHECK_STATUS: &str = "no_address";
 
+/// The status a monitor's check records when it says nothing about the
+/// application: Temps answered the probe itself (a refusal, a sign-in page)
+/// or could not run it. Not up and not down, like
+/// [`NO_ADDRESS_CHECK_STATUS`]: every reader of `status_checks.status` must
+/// leave it out of uptime, and it neither opens nor resolves an incident.
+/// The check's message says why.
+pub const UNVERIFIED_CHECK_STATUS: &str = "unknown";
+
+/// How the message of an unverified check begins when Temps answered it in the
+/// application's place; the status code it answered follows.
+pub const TEMPS_ANSWERED_PREFIX: &str = "Temps answered HTTP ";
+
+/// Whether visitors can get to an environment, over all its addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReachSummaryState {
+    /// Every address is reachable.
+    Reachable,
+    /// Some addresses are reachable and some are not.
+    PartlyReachable,
+    /// Every address is settled as not reachable.
+    NotReachable,
+    /// Its only addresses open on the computer Temps runs on (`localhost`,
+    /// `localho.st`). Nothing is broken; nobody else was given a way in.
+    LocalOnly,
+    /// No address is reachable so far, and Temps is still checking one of
+    /// them or cannot tell from here.
+    Unknown,
+}
+
+impl ReachSummaryState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReachSummaryState::Reachable => "reachable",
+            ReachSummaryState::PartlyReachable => "partly_reachable",
+            ReachSummaryState::NotReachable => "not_reachable",
+            ReachSummaryState::LocalOnly => "local_only",
+            ReachSummaryState::Unknown => "unknown",
+        }
+    }
+}
+
+/// "Can a visitor get to it?", beside "does the app answer?" (the uptime
+/// monitor). Counted over the addresses visitors could use: an address that
+/// only opens on this computer is left out once the environment has another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ReachSummary {
+    pub state: ReachSummaryState,
+    /// How many of `total` are reachable.
+    #[schema(example = 1)]
+    pub reachable: u32,
+    /// How many addresses were counted.
+    #[schema(example = 2)]
+    pub total: u32,
+    /// What reachability said about one address: the first that is not
+    /// reachable when there is one, otherwise the first Temps is still
+    /// checking or cannot tell about, and for `local_only` the first address
+    /// of the environment. `None` when every address is reachable. A
+    /// certificate is part of it: for an address this server serves over
+    /// HTTPS itself, one that is missing or expired is the reason.
+    #[schema(example = "No DNS record for myapp.example.com exists yet.")]
+    pub reason: Option<String>,
+}
+
 /// What an environment's address is right now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct EnvironmentAddress {
@@ -166,6 +230,10 @@ pub struct EnvironmentAddress {
     pub no_address_reason: Option<String>,
     /// D5, for a deployed hosted environment.
     pub warning: Option<ReachabilityWarning>,
+    /// Whether visitors can get to it, over all its addresses. `None` when
+    /// it has no address to judge.
+    #[serde(default)]
+    pub reach: Option<ReachSummary>,
 }
 
 impl EnvironmentAddress {
@@ -318,6 +386,7 @@ mod tests {
             primary: None,
             no_address_reason: None,
             warning: None,
+            reach: None,
         };
         // Checking or unknown: not "no address".
         assert!(!address.has_no_address());
@@ -346,6 +415,7 @@ mod tests {
                     primary: None,
                     no_address_reason: None,
                     warning: None,
+                    reach: None,
                 })
             }
             fn cached(&self, _environment_id: i32) -> Option<EnvironmentAddress> {

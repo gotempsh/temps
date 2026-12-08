@@ -175,13 +175,15 @@ macro_rules! deny_deployment_token {
 #[macro_export]
 macro_rules! project_access_guard {
     ($auth:expr, $project_id:expr, $checker:expr) => {
+        // A plugin's call is confined to the projects it was granted.
+        if let Some(__refused) = $auth.refuse_delegated_project($project_id) {
+            return Err(__refused);
+        }
         // Deployment tokens are already confined by project_scope_guard! and carry
         // no user identity — skip the team-membership check entirely.
         if !$auth.is_deployment_token() {
             // Instance administrators are never restricted by team membership.
-            if !($auth.is_admin()
-                || $auth.has_role(&$crate::permissions::Role::PlatformAdmin))
-            {
+            if !$auth.bypasses_project_membership() {
                 if let Some(ref __checker) = $checker {
                     if let Some(__user_id) = $auth.user_id_opt() {
                         match __checker
@@ -319,13 +321,16 @@ macro_rules! project_permission_guard {
             .build());
         }
 
+        // A plugin's call is confined to the projects it was granted.
+        if let Some(__refused) = $auth.refuse_delegated_project($project_id) {
+            return Err(__refused);
+        }
+
         // Deployment tokens are governed by project_scope_guard! instead and
         // carry no user identity — skip project-scoped narrowing entirely.
         if !$auth.is_deployment_token() {
             // Instance administrators are never restricted by team membership.
-            if !($auth.is_admin()
-                || $auth.has_role(&$crate::permissions::Role::PlatformAdmin))
-            {
+            if !$auth.bypasses_project_membership() {
                 if let Some(ref __checker) = $checker {
                     if let Some(__user_id) = $auth.user_id_opt() {
                         match __checker
@@ -1332,6 +1337,9 @@ mod tests {
     #[test]
     fn project_permission_guard_coverage_snapshot() {
         let expected_crates: &[&str] = &[
+            // Per-database backups narrow backup permissions to the project
+            // whose database is backed up, restored or downloaded.
+            "temps-backup",
             "temps-deployments",
             "temps-dns",
             "temps-environments",

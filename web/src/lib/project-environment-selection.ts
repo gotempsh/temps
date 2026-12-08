@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { projectHealthIndicator } from '@/components/dashboard/project-card-health'
+import {
+  projectHealthIndicator,
+  usesRuntimeHealth,
+} from '@/components/dashboard/project-card-health'
 import { defaultDeployEnvironment } from '@/lib/project-deploy-action'
 import { isActiveDeploymentStatus } from '@/lib/recent-deployments'
 import type { ReachabilityHeadline } from '@/lib/reachability'
@@ -182,10 +185,27 @@ export function environmentLiveStatus(
       label: 'Sleeping',
       detail: 'Stopped while idle; the next request wakes it up.',
     }
-  if (signals.runtimeStatus != null && signals.monitorStatus === 'no_address') {
+  // The containers' state is read live, so it outranks an observation that
+  // passed before they went down or has expired. A failing one is worse news.
+  const unhealthy = signals.unhealthyContainers ?? 0
+  const failingRuntimeHealth =
+    usesRuntimeHealth(signals.monitorStatus) &&
+    signals.runtimeStatus === 'unhealthy'
+  if (unhealthy > 0 && !failingRuntimeHealth)
+    return {
+      tone: 'warn',
+      label: 'Degraded',
+      detail: `${unhealthy} live ${unhealthy === 1 ? 'container is' : 'containers are'} down or restarting.`,
+      explainedAt: 'environment',
+    }
+  if (
+    signals.runtimeStatus != null &&
+    signals.monitorStatus != null &&
+    usesRuntimeHealth(signals.monitorStatus)
+  ) {
     const health = projectHealthIndicator({
       monitor: {
-        status: 'no_address',
+        status: signals.monitorStatus,
         runtime_status: signals.runtimeStatus,
         runtime_reason: signals.runtimeReason,
       },
@@ -203,19 +223,11 @@ export function environmentLiveStatus(
       explainedAt: 'monitors',
     }
   }
-  const unhealthy = signals.unhealthyContainers ?? 0
-  if (unhealthy > 0)
-    return {
-      tone: 'warn',
-      label: 'Degraded',
-      detail: `${unhealthy} live ${unhealthy === 1 ? 'container is' : 'containers are'} down or restarting.`,
-      explainedAt: 'environment',
-    }
   if (signals.monitorStatus === 'down')
     return {
       tone: 'error',
       label: 'Down',
-      detail: 'Uptime monitors cannot reach this service.',
+      detail: 'The app does not answer its uptime checks.',
       explainedAt: 'monitors',
     }
   if (signals.monitorStatus === 'degraded')

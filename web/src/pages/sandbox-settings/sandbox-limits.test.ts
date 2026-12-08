@@ -102,6 +102,7 @@ test('operator API limits: empty boxes clear the limit, set boxes are range-chec
     max_memory_limit_mb: undefined,
     max_pids_limit: undefined,
     max_sandboxes_per_user: undefined,
+    stopped_sandbox_retention_days: undefined,
   }
   expect(validateSandboxApiLimits(empty)).toEqual({
     ok: true,
@@ -110,6 +111,7 @@ test('operator API limits: empty boxes clear the limit, set boxes are range-chec
       max_memory_limit_mb: null,
       max_pids_limit: null,
       max_sandboxes_per_user: null,
+      stopped_sandbox_retention_days: null,
     },
   })
   expect(
@@ -128,5 +130,24 @@ test('operator API limits: empty boxes clear the limit, set boxes are range-chec
   ).toEqual({
     ok: false,
     message: 'Max sandboxes per user must be a whole number',
+  })
+})
+
+test('stopped-sandbox retention: zero keeps them, above ten years is refused', () => {
+  const empty = {
+    max_cpu_limit: undefined,
+    max_memory_limit_mb: undefined,
+    max_pids_limit: undefined,
+    max_sandboxes_per_user: undefined,
+    stopped_sandbox_retention_days: undefined,
+  }
+  expect(
+    validateSandboxApiLimits({ ...empty, stopped_sandbox_retention_days: 0 })
+  ).toMatchObject({ ok: true, limits: { stopped_sandbox_retention_days: 0 } })
+  expect(
+    validateSandboxApiLimits({ ...empty, stopped_sandbox_retention_days: 3651 })
+  ).toEqual({
+    ok: false,
+    message: 'Destroy stopped sandboxes after (days) must be between 0 and 3650',
   })
 })

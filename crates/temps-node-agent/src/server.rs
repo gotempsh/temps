@@ -54,6 +54,10 @@ pub struct SharedNetwork {
     /// answers restricted workloads from. The same slot must be given to
     /// [`crate::network_policy::spawn_worker_enforcer`].
     pub dns_policy: temps_node_dns::DnsPolicySlot,
+    /// Where this node's PostgreSQL HA primary endpoints listen, once they
+    /// do: the app runtimes map their name from it. The same slot must be
+    /// given to the legacy deployer ([`temps_deployer::docker::DockerRuntime::with_node_hosts`]).
+    pub node_endpoint: temps_network::primary_endpoint::NodeEndpointSlot,
 }
 
 /// Build the agent Axum router with authentication middleware.
@@ -95,12 +99,23 @@ pub fn build_router(
         config.sandbox_work_root(),
     ));
     let runtime_docker = docker.clone();
-    let compose_state = Arc::new(crate::compose_handlers::ComposeHostState::new(
-        docker.clone(),
-        config.compose_data_dir(),
-        network.host_bind_address.clone(),
-    ));
+    let compose_state = Arc::new(
+        crate::compose_handlers::ComposeHostState::new(
+            docker.clone(),
+            config.compose_data_dir(),
+            network.host_bind_address.clone(),
+        )
+        .with_node_hosts(temps_deployer::docker::node_endpoint_hosts(
+            network.node_endpoint.clone(),
+        )),
+    );
+    // Tests build the router outside a runtime.
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        let compose_state = compose_state.clone();
+        runtime.spawn(async move { compose_state.warn_about_removed_checkouts().await });
+    }
     let state = Arc::new(AgentState {
+        lifecycle_fence: Default::default(),
         container_deployer,
         service_runtime: engines.service_runtime,
         plugin_builder: engines.plugin_builder,
@@ -353,6 +368,10 @@ fn service_data_routes(router: Router<Arc<AgentState>>) -> Router<Arc<AgentState
             post(crate::service_data_handlers::postgres_walg_backup_outcome),
         )
         .route(
+            "/agent/services/postgres/walg-backup/cancel",
+            post(crate::service_data_handlers::postgres_walg_backup_cancel),
+        )
+        .route(
             "/agent/services/postgres/cluster-walg-backup",
             post(crate::service_data_handlers::postgres_cluster_walg_backup),
         )
@@ -549,7 +568,8 @@ pub(crate) fn sandbox_router(
 /// are recreated (keeping their volumes) the next time they are used.
 /// Off the critical path: the agent serves while this runs, and a failure
 /// is logged, not fatal — the node still refuses to recover a stale sandbox
-/// when it is next accessed.
+/// when it is next accessed. Then the data networks of sandboxes that no
+/// longer exist are released, as best effort.
 fn spawn_sandbox_quarantine(
     provider: Arc<temps_sandbox_providers::docker::DockerSandboxProvider>,
     node_name: String,
@@ -574,6 +594,8 @@ fn spawn_sandbox_quarantine(
                  stale sandboxes are still refused when they are next recovered"
             ),
         }
+        // Data networks of sandboxes that no longer exist on this node.
+        provider.release_orphaned_data_networks().await;
     });
 }
 
@@ -599,14 +621,32 @@ struct HeartbeatAck {
     /// report is resent rather than silently dropped.
     #[serde(default)]
     instances_accepted: bool,
+    /// The labels sent are not the node's own until an operator approves them
+    /// (ADR-124). Absent from servers that apply what a heartbeat reports.
+    #[serde(default)]
+    labels_pending: bool,
+    /// Why the labels sent are not kept for approval either.
+    #[serde(default)]
+    labels_refused: Option<String>,
 }
 
-/// Whether a successful heartbeat's response says the instance reports it
-/// carried were recorded. Anything unreadable counts as not recorded.
-fn instance_reports_acknowledged(body: &[u8]) -> bool {
-    serde_json::from_slice::<HeartbeatAck>(body)
-        .map(|ack| ack.instances_accepted)
-        .unwrap_or(false)
+/// Put the overlay addresses just listed into heartbeat `body`, with the
+/// stamp of their listing ([`crate::observation::observe_all`]). The
+/// heartbeat's retries resend this body, so a resent report carries the
+/// stamp of its listing and the control plane can tell it from a newer one.
+fn add_overlay_addresses(
+    body: &mut serde_json::Value,
+    addresses: &[crate::overlay_addresses::OverlayAddress],
+    listed: &temps_service_protocol::ObservationStamp,
+) {
+    body["overlay_addresses"] = serde_json::json!(addresses);
+    body["overlay_addresses_observed"] = serde_json::json!(listed);
+}
+
+/// What a successful heartbeat's response says, or `None` for one that cannot
+/// be read: nothing it carried counts as recorded then.
+fn heartbeat_ack(body: &[u8]) -> Option<HeartbeatAck> {
+    serde_json::from_slice(body).ok()
 }
 
 /// Heartbeats between re-checks of an already-known container platform.
@@ -639,7 +679,10 @@ fn spawn_heartbeat_loop(
     let HeartbeatWakers {
         mesh_listener,
         node_runtime,
+        node_removed,
     } = wakers;
+    // Where the agent records that its node was removed (F-node-7).
+    let marker_dir = labels_settings.data_dir.clone();
     let control_plane_url = config.control_plane_url.clone();
     let heartbeat_client = crate::control_plane_client_builder(config);
     let node_id = config.node_id;
@@ -689,6 +732,7 @@ fn spawn_heartbeat_loop(
 
         let mut interval = tokio::time::interval(Duration::from_secs(30));
         let mut consecutive_failures: u32 = 0;
+        let mut removal_watch = crate::node_removed::RemovalWatch::default();
         let mut inventory_sent = false;
         let mut beats_since_platform_check: u32 = 0;
         // Occupied ranges the control plane acknowledged last (ADR 056):
@@ -967,20 +1011,39 @@ fn spawn_heartbeat_loop(
             // under the records the control plane holds.
             beats_since_addresses_sent = beats_since_addresses_sent.saturating_add(1);
             let mut addresses_to_send = None;
+            // Taken before listing: an answer made after it is not covered
+            // by this beat's report.
+            let answers_mark = crate::observation::answers_mark();
             if let Some(docker) = docker.as_ref() {
-                match crate::overlay_addresses::collect(docker).await {
-                    Ok(addresses) => {
+                // Stamped as listed, in the order of every read of one
+                // container ([`crate::observation::observe_all`]). Bounded: a
+                // Docker busy with one container skips the addresses for this
+                // beat (the next one sends them), never the heartbeat.
+                match crate::observation::observe_all(crate::overlay_addresses::collect(docker))
+                    .await
+                {
+                    Ok((Ok(addresses), stamp)) => {
+                        // Also unchanged ones when a status or create answer
+                        // named another address since the last report: the
+                        // control plane may have published that one.
                         if addresses_sent.as_ref() != Some(&addresses)
                             || beats_since_addresses_sent >= OVERLAY_ADDRESSES_RESEND_BEATS
+                            || crate::observation::answered_other_since_report()
                         {
-                            body["overlay_addresses"] = serde_json::json!(addresses);
+                            add_overlay_addresses(&mut body, &addresses, &stamp);
                             addresses_to_send = Some(addresses);
                         }
                     }
-                    Err(e) => tracing::warn!(
+                    Ok((Err(e), _)) => tracing::warn!(
                         node_id,
                         error = %e,
                         "Could not list container overlay addresses for the heartbeat"
+                    ),
+                    Err(e) => tracing::warn!(
+                        node_id,
+                        error = %e,
+                        "This heartbeat goes without container overlay addresses; a later \
+                         one sends them"
                     ),
                 }
             }
@@ -1034,85 +1097,121 @@ fn spawn_heartbeat_loop(
                     .send()
                     .await
                 {
-                    Ok(response) if response.status().is_success() => {
-                        if consecutive_failures > 0 {
-                            tracing::info!(
-                                node_id = node_id,
-                                previous_failures = consecutive_failures,
-                                "Heartbeat recovered after {} consecutive failure(s)",
-                                consecutive_failures
-                            );
-                        }
-                        consecutive_failures = 0;
-                        succeeded = true;
-                        if body.get("containers").is_some() {
-                            inventory_sent = true;
-                        }
-                        if let (Some(runtime), Some(_)) = (&node_runtime, body.get("instances")) {
-                            // The runtime suppresses a report it believes
-                            // delivered until it changes, so only a server
-                            // that says it recorded them makes them sent;
-                            // otherwise they ride the next beat again.
-                            let accepted = match response.bytes().await {
-                                Ok(bytes) => instance_reports_acknowledged(&bytes),
-                                Err(e) => {
-                                    tracing::warn!(
+                    Ok(response) => {
+                        let status = response.status();
+                        // Every answer goes through the removal watch, a
+                        // retryable server error included (F-node-7).
+                        let answer_body = response.bytes().await;
+                        let answer = removal_watch.answer(
+                            status.as_u16(),
+                            answer_body.as_deref().unwrap_or_default(),
+                            attempt < HEARTBEAT_MAX_RETRIES,
+                        );
+                        match answer {
+                            crate::node_removed::HeartbeatAnswer::Accepted => {
+                                if consecutive_failures > 0 {
+                                    tracing::info!(
                                         node_id = node_id,
-                                        error = %e,
-                                        "Failed to read the heartbeat response; instance reports will be resent"
+                                        previous_failures = consecutive_failures,
+                                        "Heartbeat recovered after {} consecutive failure(s)",
+                                        consecutive_failures
                                     );
-                                    false
                                 }
-                            };
-                            if accepted {
-                                runtime.mark_sent(&instance_reports);
-                            } else {
-                                tracing::debug!(
+                                consecutive_failures = 0;
+                                succeeded = true;
+                                if body.get("containers").is_some() {
+                                    inventory_sent = true;
+                                }
+                                let ack = match &answer_body {
+                                    Ok(bytes) => heartbeat_ack(bytes),
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            node_id = node_id,
+                                            error = %e,
+                                            "Failed to read the heartbeat response; instance reports will be resent"
+                                        );
+                                        None
+                                    }
+                                };
+                                if let (Some(runtime), Some(_)) =
+                                    (&node_runtime, body.get("instances"))
+                                {
+                                    // The runtime suppresses a report it believes
+                                    // delivered until it changes, so only a server
+                                    // that says it recorded them makes them sent;
+                                    // otherwise they ride the next beat again.
+                                    let accepted =
+                                        ack.as_ref().is_some_and(|ack| ack.instances_accepted);
+                                    if accepted {
+                                        runtime.mark_sent(&instance_reports);
+                                    } else {
+                                        tracing::debug!(
                                     node_id = node_id,
                                     count = instance_reports.len(),
                                     "Control plane did not acknowledge the instance reports; resending them next heartbeat"
                                 );
+                                    }
+                                }
+                                if let Some(ranges) = occupied_to_send.clone() {
+                                    occupied_sent = Some(ranges);
+                                }
+                                if let Some(addresses) = addresses_to_send.clone() {
+                                    crate::observation::report_accepted(&addresses, answers_mark);
+                                    addresses_sent = Some(addresses);
+                                    beats_since_addresses_sent = 0;
+                                }
+                                if let Some(ack) = &ack {
+                                    if let Some(reason) = &ack.labels_refused {
+                                        tracing::warn!(node_id, %reason, "the control plane refuses these labels");
+                                    }
+                                    let answer = crate::labels::LabelsAnswer {
+                                        awaiting_approval: ack.labels_pending,
+                                        refused: ack.labels_refused.clone(),
+                                    };
+                                    accepted_labels.accepted(&labels, answer).await;
+                                }
+                                tracing::debug!(
+                                    node_id = node_id,
+                                    "Heartbeat sent to control plane"
+                                );
+                                break;
+                            }
+                            crate::node_removed::HeartbeatAnswer::Retry => {
+                                // Server errors are retryable
+                                attempt += 1;
+                                let delay = std::cmp::min(
+                                    HEARTBEAT_RETRY_BASE_DELAY * 2u32.saturating_pow(attempt - 1),
+                                    HEARTBEAT_RETRY_MAX_DELAY,
+                                );
+                                tracing::warn!(
+                                    node_id = node_id,
+                                    attempt = attempt,
+                                    status = %status,
+                                    retry_in_ms = delay.as_millis() as u64,
+                                    "Heartbeat failed with server error, retrying"
+                                );
+                                tokio::time::sleep(delay).await;
+                            }
+                            crate::node_removed::HeartbeatAnswer::NodeRemoved => {
+                                stop_for_removed_node(
+                                    node_id,
+                                    &control_plane_url,
+                                    marker_dir.as_deref(),
+                                    node_removed.as_ref(),
+                                );
+                                return;
+                            }
+                            crate::node_removed::HeartbeatAnswer::Failed => {
+                                // Client error (4xx) or exhausted retries — don't retry
+                                tracing::warn!(
+                                    node_id = node_id,
+                                    status = %status,
+                                    "Heartbeat failed with status {}",
+                                    status
+                                );
+                                break;
                             }
                         }
-                        if let Some(ranges) = occupied_to_send.clone() {
-                            occupied_sent = Some(ranges);
-                        }
-                        if let Some(addresses) = addresses_to_send.clone() {
-                            addresses_sent = Some(addresses);
-                            beats_since_addresses_sent = 0;
-                        }
-                        accepted_labels.accepted(&labels).await;
-                        tracing::debug!(node_id = node_id, "Heartbeat sent to control plane");
-                        break;
-                    }
-                    Ok(response)
-                        if response.status().is_server_error()
-                            && attempt < HEARTBEAT_MAX_RETRIES =>
-                    {
-                        // Server errors are retryable
-                        attempt += 1;
-                        let delay = std::cmp::min(
-                            HEARTBEAT_RETRY_BASE_DELAY * 2u32.saturating_pow(attempt - 1),
-                            HEARTBEAT_RETRY_MAX_DELAY,
-                        );
-                        tracing::warn!(
-                            node_id = node_id,
-                            attempt = attempt,
-                            status = %response.status(),
-                            retry_in_ms = delay.as_millis() as u64,
-                            "Heartbeat failed with server error, retrying"
-                        );
-                        tokio::time::sleep(delay).await;
-                    }
-                    Ok(response) => {
-                        // Client error (4xx) or exhausted retries — don't retry
-                        tracing::warn!(
-                            node_id = node_id,
-                            status = %response.status(),
-                            "Heartbeat failed with status {}",
-                            response.status()
-                        );
-                        break;
                     }
                     Err(e) if attempt < HEARTBEAT_MAX_RETRIES => {
                         // Network errors are retryable
@@ -1156,6 +1255,63 @@ fn spawn_heartbeat_loop(
             }
         }
     });
+}
+
+/// Stop the agent: its node was removed from the control plane (F-node-7).
+/// Records it in the data directory, so a restarted agent stops at once, says
+/// so once at error level, and tells the server to stop.
+fn stop_for_removed_node(
+    node_id: i32,
+    control_plane_url: &str,
+    marker_dir: Option<&std::path::Path>,
+    node_removed: Option<&tokio::sync::watch::Sender<bool>>,
+) {
+    if let Some(dir) = marker_dir {
+        if let Err(error) = crate::node_removed::record(dir, node_id, control_plane_url) {
+            tracing::warn!(
+                node_id,
+                dir = %dir.display(),
+                %error,
+                "Could not record that this node was removed; a restarted agent will find out \
+                 again from its heartbeats"
+            );
+        }
+    }
+    tracing::error!(
+        node_id,
+        "{}",
+        crate::node_removed::removal_explanation(node_id, control_plane_url)
+    );
+    if let Some(node_removed) = node_removed {
+        // No receiver means the server already stopped.
+        let _ = node_removed.send(true);
+    }
+}
+
+/// Run `serve` until it ends, or until `node_removed` says the control plane
+/// removed node `node_id` (F-node-7). A sender that went away without saying
+/// so stops nothing.
+async fn serve_until_node_removed(
+    serve: impl std::future::Future<Output = Result<(), crate::AgentError>>,
+    mut node_removed: tokio::sync::watch::Receiver<bool>,
+    node_id: i32,
+    control_plane_url: &str,
+) -> Result<(), crate::AgentError> {
+    let removed = async {
+        // The guard `wait_for` returns is dropped before any other await,
+        // so this future stays `Send`.
+        let said_removed = node_removed.wait_for(|removed| *removed).await.is_ok();
+        if !said_removed {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        result = serve => result,
+        () = removed => Err(crate::AgentError::NodeRemoved {
+            node_id,
+            control_plane_url: control_plane_url.to_string(),
+        }),
+    }
 }
 
 /// Resolve the container platform this agent can actually run images for.
@@ -1213,6 +1369,9 @@ struct HeartbeatWakers {
     /// The node runtime (ADR-055 §7), when the state stream is enabled; a
     /// changed instance report is sent early.
     node_runtime: Option<Arc<temps_workload_node::NodeRuntime>>,
+    /// Set once the control plane says this node was removed (F-node-7):
+    /// the agent server stops.
+    node_removed: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 /// Resolves when the node runtime has a changed instance report to send;
@@ -1463,6 +1622,7 @@ pub async fn start_agent_server_with(
             network.host_bind_address.clone(),
             network.overlay_bridge_address.clone(),
             network.overlay_peers.clone(),
+            network.node_endpoint.clone(),
         ) {
             Ok(runtime) => Some(runtime),
             Err(e) => {
@@ -1490,6 +1650,23 @@ pub async fn start_agent_server_with(
         }
     };
 
+    // This node's PostgreSQL HA primary endpoints, for the apps it runs.
+    match &docker {
+        Some(docker) => crate::primary_endpoint_sync::start(
+            &config,
+            Arc::new(docker.clone()),
+            network.node_endpoint.clone(),
+        ),
+        None => tracing::info!(
+            node_id = config.node_id,
+            "No Docker daemon; this node serves no PostgreSQL HA primary endpoints"
+        ),
+    }
+
+    // Set by the heartbeat loop once the control plane says this node was
+    // removed (F-node-7); the server below then stops.
+    let (node_removed_tx, node_removed_rx) = tokio::sync::watch::channel(false);
+
     // Start heartbeat background loop (with deployer for container inventory on first beat)
     spawn_heartbeat_loop(
         &config,
@@ -1501,6 +1678,7 @@ pub async fn start_agent_server_with(
         HeartbeatWakers {
             mesh_listener: mesh_listener.clone(),
             node_runtime,
+            node_removed: Some(node_removed_tx),
         },
         network.overlay_bridge_address.clone(),
         options.labels.clone(),
@@ -1569,15 +1747,30 @@ pub async fn start_agent_server_with(
                 mesh_address_rx,
                 mesh_listener,
             );
-            serve_mtls(listener, router, server_config).await?;
+            serve_until_node_removed(
+                serve_mtls(listener, router, server_config),
+                node_removed_rx,
+                config.node_id,
+                &config.control_plane_url,
+            )
+            .await?;
         }
         (None, None, None) if !config.require_mtls => {
             tracing::warn!(
                 "Agent serving legacy plaintext HTTP; re-enroll this node to enable mTLS"
             );
-            axum::serve(listener, router).await.map_err(|e| {
-                crate::AgentError::ServerError(format!("Agent server error: {}", e))
-            })?;
+            let serve = async {
+                axum::serve(listener, router).await.map_err(|e| {
+                    crate::AgentError::ServerError(format!("Agent server error: {}", e))
+                })
+            };
+            serve_until_node_removed(
+                serve,
+                node_removed_rx,
+                config.node_id,
+                &config.control_plane_url,
+            )
+            .await?;
         }
         _ => {
             return Err(crate::AgentError::TlsConfig {
@@ -1649,6 +1842,12 @@ pub(crate) fn build_tls_server_config(
 /// axum router over hyper with WebSocket-upgrade support (the agent exposes a
 /// terminal WS route, so `serve_connection_with_upgrades` is required). Mirrors
 /// the pattern in `temps-plugin-sdk/src/runtime.rs`.
+/// Whether a failed TLS accept is a peer that closed the connection before
+/// sending anything, rather than a handshake that went wrong.
+fn closed_before_handshake(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::UnexpectedEof
+}
+
 pub(crate) async fn serve_mtls(
     listener: tokio::net::TcpListener,
     router: Router,
@@ -1672,6 +1871,13 @@ pub(crate) async fn serve_mtls(
         tokio::spawn(async move {
             let tls_stream = match acceptor.accept(stream).await {
                 Ok(s) => s,
+                Err(e) if closed_before_handshake(&e) => {
+                    // A connection opened and closed without sending a byte:
+                    // the control plane's reachability probe (mesh status)
+                    // or a port scan, not a rejected client.
+                    tracing::debug!("agent: connection closed before the TLS handshake: {}", e);
+                    return;
+                }
                 Err(e) => {
                     // Rejected client (missing/invalid cert) or handshake error.
                     tracing::warn!("agent: TLS handshake rejected: {}", e);
@@ -1701,8 +1907,149 @@ pub(crate) async fn serve_mtls(
 pub(crate) mod tests {
     use super::*;
 
+    /// The overlay report carries the stamp of its listing, not of when it
+    /// is sent: a retry resends the same stamp, and the next listing gets a
+    /// newer one.
+    #[test]
+    fn an_overlay_report_is_stamped_once_when_listed() {
+        let addresses = vec![crate::overlay_addresses::OverlayAddress {
+            container_name: "postgres-appdb".to_string(),
+            ip: "10.0.4.12".to_string(),
+        }];
+        let mut body = serde_json::json!({});
+        add_overlay_addresses(&mut body, &addresses, &crate::observation::next());
+        let sent: temps_service_protocol::ObservationStamp =
+            serde_json::from_value(body["overlay_addresses_observed"].clone()).unwrap();
+        // What a retry sends is this same body.
+        let resent: temps_service_protocol::ObservationStamp = serde_json::from_slice(
+            &serde_json::to_vec(&body["overlay_addresses_observed"]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resent, sent);
+        assert_eq!(body["overlay_addresses"][0]["ip"], "10.0.4.12");
+
+        let mut next = serde_json::json!({});
+        add_overlay_addresses(&mut next, &addresses, &crate::observation::next());
+        let listed_again: temps_service_protocol::ObservationStamp =
+            serde_json::from_value(next["overlay_addresses_observed"].clone()).unwrap();
+        assert!(listed_again.is_newer_than(&sent));
+    }
+
+    /// F-node-7: once the heartbeat loop says the node was removed, the
+    /// server stops with an error that explains it, and the marker is
+    /// written so a restarted agent stops too.
+    #[tokio::test]
+    async fn the_server_stops_once_its_node_is_removed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let url = "https://cp.example.test";
+        let serving = tokio::spawn(async move {
+            serve_until_node_removed(
+                std::future::pending::<Result<(), crate::AgentError>>(),
+                rx,
+                4,
+                url,
+            )
+            .await
+        });
+
+        stop_for_removed_node(4, url, Some(dir.path()), Some(&tx));
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), serving)
+            .await
+            .expect("the server stops")
+            .expect("joined");
+        let error = result.expect_err("stopped for the removed node");
+        assert!(
+            matches!(&error, crate::AgentError::NodeRemoved { node_id: 4, .. }),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("temps agent leave"), "{error}");
+        assert!(crate::node_removed::recorded(dir.path(), 4, url).is_some());
+    }
+
+    /// A heartbeat loop that ends without saying the node was removed (its
+    /// sender dropped) does not stop the server.
+    #[tokio::test]
+    async fn a_dropped_sender_does_not_stop_the_server() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        drop(tx);
+        let result = serve_until_node_removed(
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                Ok(())
+            },
+            rx,
+            4,
+            "https://cp.example.test",
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// What a TLS accept fails with when the peer sends `bytes` and closes.
+    async fn accept_error_after(bytes: &[u8]) -> std::io::Error {
+        use tokio::io::AsyncWriteExt;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["agent.test".to_string()]).unwrap();
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(signing_key.serialize_der().into()),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let bytes = bytes.to_vec();
+        let client = tokio::spawn(async move {
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            stream.write_all(&bytes).await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+        let (stream, _) = listener.accept().await.unwrap();
+        let Err(error) = acceptor.accept(stream).await else {
+            panic!("the handshake cannot succeed");
+        };
+        client.await.unwrap();
+        error
+    }
+
+    #[tokio::test]
+    async fn a_bare_connect_is_not_reported_as_a_rejected_handshake() {
+        // The control plane's mesh status opens and closes a connection to
+        // check the agent is reachable: logged at debug, not as a warning.
+        assert!(closed_before_handshake(&accept_error_after(b"").await));
+        // A client that sent something that is not TLS still warns.
+        let garbage = accept_error_after(b"GET / HTTP/1.1\r\n\r\n").await;
+        assert!(!closed_before_handshake(&garbage), "{garbage:?}");
+    }
+
+    #[test]
+    fn labels_wait_for_approval_only_when_the_server_says_so() {
+        let pending = |body: &[u8]| heartbeat_ack(body).map(|ack| ack.labels_pending);
+        assert_eq!(
+            pending(br#"{"status":"ok","labels_pending":true}"#),
+            Some(true)
+        );
+        // A server that applies what a heartbeat reports.
+        assert_eq!(pending(br#"{"status":"ok"}"#), Some(false));
+        assert_eq!(pending(b"<html>bad gateway</html>"), None);
+
+        let refused = |body: &[u8]| heartbeat_ack(body).and_then(|ack| ack.labels_refused);
+        assert_eq!(refused(br#"{"labels_pending":true}"#), None);
+        assert_eq!(
+            refused(br#"{"labels_pending":false,"labels_refused":"too many"}"#).as_deref(),
+            Some("too many")
+        );
+    }
+
     #[test]
     fn instance_reports_count_as_sent_only_when_the_server_recorded_them() {
+        let instance_reports_acknowledged =
+            |body: &[u8]| heartbeat_ack(body).is_some_and(|ack| ack.instances_accepted);
         assert!(instance_reports_acknowledged(
             br#"{"status":"ok","message":"Heartbeat received","instances_accepted":true}"#
         ));
@@ -1761,8 +2108,11 @@ pub(crate) mod tests {
             post(move |axum::Json(body): axum::Json<serde_json::Value>| {
                 let recorded = recorded.clone();
                 async move {
+                    // As a control plane whose operator has not approved the
+                    // dedicated role.
+                    let pending = body["labels"].get("temps.sh/role").is_some();
                     recorded.lock().unwrap().push(body);
-                    axum::Json(serde_json::json!({"status": "ok"}))
+                    axum::Json(serde_json::json!({"status": "ok", "labels_pending": pending}))
                 }
             }),
         );
@@ -1799,6 +2149,7 @@ pub(crate) mod tests {
             HeartbeatWakers {
                 mesh_listener: Default::default(),
                 node_runtime: None,
+                node_removed: None,
             },
             Default::default(),
             crate::labels::LabelsSettings {
@@ -1821,7 +2172,7 @@ pub(crate) mod tests {
                     }
                 })
                 .await
-                .expect("the control plane accepted these labels and the agent recorded them")
+                .expect("the control plane received these labels and the agent recorded them")
             }
         };
         accepted(serde_json::json!({"zone": "a"})).await;
@@ -1840,6 +2191,7 @@ pub(crate) mod tests {
         assert_eq!(beats.last().unwrap()["labels"], wanted);
         let status = crate::labels::read_status(dir.path()).unwrap();
         assert_eq!(status.origin, crate::labels::LabelsOrigin::AgentJson);
+        assert!(status.awaiting_approval);
         assert_eq!(status.node_id, 1);
         assert_eq!(status.control_plane_url.as_deref(), Some(url.as_str()));
     }
@@ -2106,6 +2458,7 @@ pub(crate) mod tests {
                 overlay_peers: Default::default(),
                 host_bind_address: Arc::new(std::sync::RwLock::new("127.0.0.1".into())),
                 dns_policy: temps_node_dns::open_dns_policy_slot(),
+                node_endpoint: Default::default(),
             },
             Default::default(),
             AgentEngines {
@@ -2363,6 +2716,7 @@ pub(crate) mod tests {
                 overlay_peers: Default::default(),
                 host_bind_address: Arc::new(std::sync::RwLock::new("127.0.0.1".into())),
                 dns_policy: temps_node_dns::open_dns_policy_slot(),
+                node_endpoint: Default::default(),
             },
             Default::default(),
             AgentEngines {
@@ -2465,6 +2819,7 @@ pub(crate) mod tests {
                 overlay_peers: Default::default(),
                 host_bind_address: Arc::new(std::sync::RwLock::new("127.0.0.1".into())),
                 dns_policy: temps_node_dns::open_dns_policy_slot(),
+                node_endpoint: Default::default(),
             },
             Default::default(),
             AgentEngines {
@@ -2508,6 +2863,7 @@ pub(crate) mod tests {
                 overlay_peers: Default::default(),
                 host_bind_address: Arc::new(std::sync::RwLock::new("127.0.0.1".into())),
                 dns_policy: temps_node_dns::open_dns_policy_slot(),
+                node_endpoint: Default::default(),
             },
             Default::default(),
             AgentEngines {

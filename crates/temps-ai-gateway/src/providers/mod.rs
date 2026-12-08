@@ -308,7 +308,7 @@ fn build_client<R: reqwest::dns::Resolve + 'static>(
     timeout: Duration,
     resolver: Arc<R>,
 ) -> reqwest::Client {
-    reqwest::Client::builder()
+    temps_core::http_client::client_builder()
         .timeout(timeout)
         .connect_timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
@@ -346,8 +346,8 @@ impl ProviderHttpClient {
     #[cfg(test)]
     pub(crate) fn unrestricted_for_tests() -> Self {
         Self {
-            tls: reqwest::Client::new(),
-            plaintext: reqwest::Client::new(),
+            tls: temps_core::http_client::client(),
+            plaintext: temps_core::http_client::client(),
         }
     }
 

@@ -22,11 +22,11 @@ States (see `classify`):
 """
 
 import argparse
+import http.client
 import json
 import os
 import sys
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -36,6 +36,12 @@ QUALIFYING_EVENTS = frozenset({"push", "workflow_dispatch"})
 UNFINISHED_STATUSES = frozenset(
     {"queued", "in_progress", "waiting", "requested", "pending"}
 )
+
+# What querying the GitHub API can raise. `urllib` wraps only failures to
+# connect in `URLError`: one while the body is being read stays a plain
+# `OSError` (a reset, a timeout) or an `HTTPException` (a body cut short), and
+# a body that is not JSON is a `ValueError`.
+QUERY_ERRORS = (OSError, http.client.HTTPException, ValueError)
 
 
 def classify(runs):
@@ -71,24 +77,53 @@ def describe(runs):
     return "\n".join(lines) or "- (no push or workflow_dispatch runs for this commit)"
 
 
+def fetch_page(url, token):
+    request = urllib.request.Request(url, headers={
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {token}",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "temps-release-test-gate",
+    })
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return json.load(response).get("workflow_runs", [])
+
+
 def fetch_runs(repository, workflow, sha, token, api_url="https://api.github.com"):
     runs = []
     page = 1
     while True:
         query = urllib.parse.urlencode({"head_sha": sha, "per_page": 100, "page": page})
         url = f"{api_url}/repos/{repository}/actions/workflows/{workflow}/runs?{query}"
-        request = urllib.request.Request(url, headers={
-            "Accept": "application/vnd.github+json",
-            "Authorization": f"Bearer {token}",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "temps-release-test-gate",
-        })
-        with urllib.request.urlopen(request, timeout=30) as response:
-            batch = json.load(response).get("workflow_runs", [])
+        batch = fetch_page(url, token)
         runs.extend(batch)
         if len(batch) < 100:
             return runs
         page += 1
+
+
+def newest_passing(shas, passed):
+    """The first of `shas` (newest first) that `passed` contains, or None."""
+    return next((sha for sha in shas if sha in passed), None)
+
+
+def fetch_passing_shas(repository, workflow, branch, token, api_url="https://api.github.com"):
+    """Commits whose qualifying run on `branch` succeeded, from the latest 200 runs."""
+    passing = set()
+    for page in (1, 2):
+        query = urllib.parse.urlencode(
+            {"branch": branch, "status": "success", "per_page": 100, "page": page}
+        )
+        batch = fetch_page(
+            f"{api_url}/repos/{repository}/actions/workflows/{workflow}/runs?{query}", token
+        )
+        passing.update(
+            run["head_sha"]
+            for run in batch
+            if run.get("head_sha") and classify([run]) == "success"
+        )
+        if len(batch) < 100:
+            break
+    return passing
 
 
 def guidance(state, workflow, sha, ref_name):
@@ -154,7 +189,7 @@ def wait(args, fetch=fetch_runs, sleep=time.sleep, clock=time.monotonic):
             else:
                 runs = fetched
                 state = fetched_state
-        except (urllib.error.URLError, TimeoutError, ValueError) as error:
+        except QUERY_ERRORS as error:
             # Transient API trouble must not publish, but should not fail the
             # gate on the first hiccup either: keep polling until the deadline.
             print(f"::warning::Could not query {args.workflow} runs: {error}")
@@ -194,17 +229,36 @@ def print_state(args, fetch=fetch_runs):
         return 2
     try:
         state = classify(fetch(args.repository, args.workflow, args.sha, token))
-    except (urllib.error.URLError, TimeoutError, ValueError) as error:
+    except QUERY_ERRORS as error:
         print(f"::warning::Could not query {args.workflow} runs: {error}", file=sys.stderr)
         state = "unknown"
     print(f"tests_state={state}")
     return 0
 
 
+def print_newest_passing(args, shas, fetch=fetch_passing_shas):
+    """Print the newest of `shas` whose tests passed, or nothing. API trouble
+    prints nothing too: the caller then falls back to the branch's tip, which
+    the release's own gate still checks."""
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if not token:
+        print("::error::GH_TOKEN is required to query workflow runs", file=sys.stderr)
+        return 2
+    try:
+        passed = fetch(args.repository, args.workflow, args.newest_passing_on, token)
+    except QUERY_ERRORS as error:
+        print(f"::warning::Could not query {args.workflow} runs: {error}", file=sys.stderr)
+        return 0
+    sha = newest_passing(shas, passed)
+    if sha:
+        print(sha)
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--repository", required=True)
-    parser.add_argument("--sha", required=True)
+    parser.add_argument("--sha", help="the commit to check; required unless --newest-passing-on")
     parser.add_argument("--workflow", default="rust-tests.yml")
     parser.add_argument("--ref-name", default="")
     parser.add_argument("--timeout-minutes", type=float, default=180)
@@ -215,7 +269,17 @@ def main(argv=None):
         action="store_true",
         help="query once, print `tests_state=<state>` and exit 0 (used by nightly-release.yml)",
     )
+    parser.add_argument(
+        "--newest-passing-on",
+        metavar="BRANCH",
+        help="read commits (newest first) from stdin and print the first whose "
+        "workflow run on BRANCH succeeded, if any (used by nightly-release.yml)",
+    )
     args = parser.parse_args(argv)
+    if args.newest_passing_on:
+        return print_newest_passing(args, sys.stdin.read().split())
+    if not args.sha:
+        parser.error("--sha is required")
     # The gate polls for up to hours; without line buffering the job log shows
     # nothing until it exits, and then every line carries the same timestamp.
     sys.stdout.reconfigure(line_buffering=True)

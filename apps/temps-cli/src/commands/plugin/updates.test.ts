@@ -368,3 +368,23 @@ test("showing an update prints what waits, or the record as JSON", async () => {
     api.restore();
   }
 });
+
+test("an update that asks to read more says what for, and that it starts off", () => {
+  const lines = updateLines(
+    waiting({
+      asks_for_more: true,
+      added_api_permissions: [
+        {
+          permission: "vulnerability_scans:read",
+          reason: "Lists open findings",
+        },
+      ],
+      removed_api_permissions: ["emails:read"],
+    }),
+  ).join("\n");
+  expect(lines).toContain(
+    "New data it asks to read: vulnerability_scans:read (Lists open findings)",
+  );
+  expect(lines).toContain("Approving does not allow new permissions");
+  expect(lines).toContain("No longer asks for: emails:read");
+});

@@ -43,7 +43,7 @@ mod workflow_warning;
 pub(crate) use paused_sweep::{
     deployment_still_swept, environment_lifecycle_lock, MAX_CONCURRENT_REPLICA_STOPS,
 };
-pub(crate) use stop_grace::{superseded_stop_grace, teardown_budget};
+pub(crate) use stop_grace::{environment_stop_grace, stop_graces, teardown_budget};
 
 /// Deployment states the previous-deployment teardown sweeps pick up. "deployed"
 /// is what `resume_deployment` leaves behind, and a later deploy supersedes it
@@ -930,6 +930,7 @@ impl MarkDeploymentCompleteJob {
             .send(Job::ForceRouteReload(temps_core::ForceRouteReloadJob {
                 environment_id: Some(environment_id),
                 deployment_id: Some(self.deployment_id),
+                request_id: None,
             }))
             .await
         {
@@ -1168,6 +1169,7 @@ impl MarkDeploymentCompleteJob {
                     .send(Job::ForceRouteReload(temps_core::ForceRouteReloadJob {
                         environment_id: Some(environment_id),
                         deployment_id: Some(self.deployment_id),
+                        request_id: None,
                     }))
                     .await
                     .map_err(|error| format!("requesting route reload: {error}"))?;
@@ -2616,7 +2618,7 @@ WHERE project.id = $2
 
         // The previous deployment drains its in-flight requests for the
         // project's stop timeout before it is killed (#1806).
-        let stop_grace = superseded_stop_grace(self.db.as_ref(), environment_id).await;
+        let stop_grace = environment_stop_grace(self.db.as_ref(), environment_id).await;
         let teardown_timeout = teardown_budget(
             std::time::Duration::from_secs(CONTAINER_TEARDOWN_TIMEOUT_SECS),
             stop_grace,
@@ -3292,6 +3294,7 @@ mod teardown_tests {
                         environment_id: event_environment,
                         deployment_id: Some(2),
                         route_count: 0,
+                        request_id: None,
                     }),
                 ])));
             MarkDeploymentCompleteJob::wait_for_route_ready(
@@ -3326,6 +3329,7 @@ mod teardown_tests {
                     environment_id: Some(1),
                     deployment_id: Some(2),
                     route_count: 0,
+                    request_id: None,
                 }),
             ])));
         assert!(MarkDeploymentCompleteJob::wait_for_route_ready(
