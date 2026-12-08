@@ -834,11 +834,8 @@ pub fn new_tunnel_confirmation(facts: &PlanFacts, host: &str) -> Option<String> 
     }
 }
 
-/// The most specific managed zone an address is in, whatever its scope.
-/// This is the zone the DNS service writes the address's records through
-/// (`DnsProviderService::find_provider_for_domain` picks the longest
-/// managed zone, then the provider's scope applies), so the planner picks
-/// it the same way.
+/// The most specific managed zone an address is in, whatever its scope:
+/// the zone the DNS service writes through (`find_provider_for_domain`).
 fn containing_zone<'a>(address: &str, zones: &'a [ZoneFact]) -> Option<&'a ZoneFact> {
     zones
         .iter()
@@ -846,11 +843,8 @@ fn containing_zone<'a>(address: &str, zones: &'a [ZoneFact]) -> Option<&'a ZoneF
         .max_by_key(|z| z.domain.len())
 }
 
-/// The managed zone an address is in, the most specific one, when Temps
-/// may write the address's records there. When that zone's provider is
-/// limited to a record scope that leaves the address out, there is none,
-/// even if a less specific zone would admit it: the DNS service writes
-/// through the most specific zone, which refuses it (see
+/// The most specific managed zone an address is in, when its provider's
+/// scope admits it; a less specific zone never stands in (see
 /// [`zone_scoped_out`]).
 pub fn zone_for<'a>(address: &str, zones: &'a [ZoneFact]) -> Option<&'a ZoneFact> {
     containing_zone(address, zones).filter(|z| z.admits(address))
