@@ -384,6 +384,62 @@ pub(crate) fn monitor_node_row(row: &tokio_postgres::Row) -> (i64, ClusterMember
     )
 }
 
+/// How long [`probe_app_access`] waits for the login, then for its answer.
+const APP_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Log in to the primary at `host:port` as the cluster's app user, as an
+/// app would, and say whether a new session may write (F-ha-22): the
+/// connection, for further reads, and what the login found. A login that
+/// fails for any other reason than `pg_hba.conf` rejecting it (a timeout, a
+/// network error, a wrong password) says nothing about the fence: `None`.
+pub(crate) async fn probe_app_access(
+    host: &str,
+    port: u16,
+    user: &str,
+    password: &str,
+    database: &str,
+) -> (Option<tokio_postgres::Client>, Option<PrimaryAppAccess>) {
+    let connected = tokio::time::timeout(
+        APP_PROBE_TIMEOUT,
+        temps_providers_postgres::query::connect_with_private_tls_ladder(
+            host, port, user, password, database,
+        ),
+    )
+    .await;
+    let client = match connected {
+        Ok(Ok(client)) => client,
+        Ok(Err(error)) => {
+            return (
+                None,
+                login_rejected_by_hba(&error.to_string()).then_some(PrimaryAppAccess::Rejected),
+            )
+        }
+        Err(_) => return (None, None),
+    };
+    let read_only = tokio::time::timeout(
+        APP_PROBE_TIMEOUT,
+        client.query_one("SHOW transaction_read_only", &[]),
+    )
+    .await;
+    let access = match read_only {
+        Ok(Ok(row)) => match row.try_get::<_, String>(0).ok().as_deref() {
+            Some("on") => Some(PrimaryAppAccess::ReadOnly),
+            Some("off") => Some(PrimaryAppAccess::Writable),
+            _ => None,
+        },
+        _ => None,
+    };
+    (Some(client), access)
+}
+
+/// Whether a failed login's error is PostgreSQL's `pg_hba.conf` rejecting
+/// it (a `reject` rule, the switchover fence's), in the server's English
+/// messages, which Temps' cluster images use. In any other language the
+/// check says nothing, and the verdict stays the monitor's.
+fn login_rejected_by_hba(error: &str) -> bool {
+    error.contains("pg_hba.conf rejects connection")
+}
+
 /// A report of the monitor's nodes from the [`MONITOR_NODES_QUERY`] rows
 /// `rows`, without replication state or Temps' own member records.
 pub(crate) fn monitor_report_from_rows(rows: &[tokio_postgres::Row]) -> ClusterHealthReport {
@@ -1029,6 +1085,8 @@ impl ExternalServiceManager {
             None => None,
         };
 
+        let mut primary_app_access = None;
+        let access_probe = self.switchovers.access_probe_begins(service.id);
         if let Some((primary_host, primary_port)) = trusted_primary_endpoint {
             let app_creds = self
                 .get_service_parameters(service.id)
@@ -1054,18 +1112,11 @@ impl ExternalServiceManager {
                 });
 
             if let Some((user, password, database)) = app_creds {
-                if let Ok(Ok(primary_client)) = tokio::time::timeout(
-                    PROBE_TIMEOUT,
-                    temps_providers_postgres::query::connect_with_private_tls_ladder(
-                        &primary_host,
-                        primary_port,
-                        &user,
-                        &password,
-                        &database,
-                    ),
-                )
-                .await
-                {
+                let (primary_client, access) =
+                    probe_app_access(&primary_host, primary_port, &user, &password, &database)
+                        .await;
+                primary_app_access = access;
+                if let Some(primary_client) = primary_client {
                     if let Ok(Ok(rep_rows)) = tokio::time::timeout(
                         PROBE_TIMEOUT,
                         primary_client.query(
@@ -1101,6 +1152,13 @@ impl ExternalServiceManager {
             }
         }
 
+        let primary_refusal = self.switchovers.note_primary_access(
+            service.id,
+            primary_member_name.as_deref(),
+            primary_app_access,
+            access_probe,
+        );
+
         // Stable-order output: by candidate_priority desc, then nodename
         // ascending so the UI doesn't reshuffle on every poll.
         let mut rows: Vec<ClusterMemberHealth> = by_name.into_values().collect();
@@ -1129,6 +1187,8 @@ impl ExternalServiceManager {
             monitor_response_ms,
             members,
             monitor_error: None,
+            primary_app_access,
+            primary_refusal,
         }
     }
 

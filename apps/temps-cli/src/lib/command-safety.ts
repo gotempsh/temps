@@ -47,6 +47,8 @@ const NOT_DESTRUCTIVE = new Set([
 
 /** Destructive without a name that says so. */
 const ALSO_DESTRUCTIVE = new Set([
+  // Takes a person's direct access to a project away, like `access revoke`.
+  'access unshare',
   'blob disable',
   'errors autofix stop-incident',
   'kv disable',

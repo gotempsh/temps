@@ -72,6 +72,10 @@ pub enum Permission {
     BackupsWrite,
     BackupsDelete,
     BackupsCreate,
+    /// Take an on-demand backup of one project's own database on a shared
+    /// server (team deployers and up). Scheduling, restoring and downloading
+    /// those backups need `BackupsWrite`.
+    DatabaseBackupsCreate,
 
     // Cron permissions
     CronsRead,
@@ -325,6 +329,7 @@ impl fmt::Display for Permission {
             Permission::BackupsWrite => "backups:write",
             Permission::BackupsDelete => "backups:delete",
             Permission::BackupsCreate => "backups:create",
+            Permission::DatabaseBackupsCreate => "database_backups:create",
             Permission::CronsRead => "crons:read",
             Permission::CronsWrite => "crons:write",
             Permission::CronsDelete => "crons:delete",
@@ -494,6 +499,7 @@ impl Permission {
             "backups:write" => Some(Permission::BackupsWrite),
             "backups:delete" => Some(Permission::BackupsDelete),
             "backups:create" => Some(Permission::BackupsCreate),
+            "database_backups:create" => Some(Permission::DatabaseBackupsCreate),
             "crons:read" => Some(Permission::CronsRead),
             "crons:write" => Some(Permission::CronsWrite),
             "crons:delete" => Some(Permission::CronsDelete),
@@ -660,6 +666,7 @@ impl Permission {
             Permission::BackupsWrite,
             Permission::BackupsDelete,
             Permission::BackupsCreate,
+            Permission::DatabaseBackupsCreate,
             Permission::CronsRead,
             Permission::CronsWrite,
             Permission::CronsDelete,
@@ -863,6 +870,7 @@ impl Role {
                 Permission::CronsDelete,
                 Permission::CronsRead,
                 Permission::CronsWrite,
+                Permission::DatabaseBackupsCreate,
                 Permission::DeploymentsCreate,
                 Permission::DeploymentsDelete,
                 Permission::DeploymentsRead,
@@ -1028,6 +1036,7 @@ impl Role {
                 Permission::CronsDelete,
                 Permission::CronsRead,
                 Permission::CronsWrite,
+                Permission::DatabaseBackupsCreate,
                 Permission::DeploymentsRead,
                 Permission::DomainsCreate,
                 Permission::DomainsDelete,
@@ -1182,6 +1191,7 @@ impl Role {
                 Permission::BackupsRead,
                 Permission::BackupsWrite,
                 Permission::BackupsCreate,
+                Permission::DatabaseBackupsCreate,
                 Permission::CronsRead,
                 Permission::CronsWrite,
                 Permission::CronsCreate,

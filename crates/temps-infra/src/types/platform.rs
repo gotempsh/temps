@@ -4,6 +4,43 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+/// The version of the Temps server answering, as `GET /platform/version`
+/// reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PlatformVersion {
+    /// The release this server runs, e.g. `v0.1.0-beta.67`: the tag the
+    /// update check and `temps upgrade` compare. A build between releases
+    /// reports the release it was built after.
+    #[schema(example = "v0.1.0-beta.67")]
+    pub version: String,
+    /// The full build string: the tag, the commit, and when it was built,
+    /// e.g. `v0.1.0-beta.67 (1a2b3c4) built 2026-01-25 12:34:56 UTC`.
+    /// Diagnostic only; compare `version`, not this.
+    #[schema(example = "v0.1.0-beta.67 (1a2b3c4) built 2026-01-25 12:34:56 UTC")]
+    pub build: String,
+}
+
+impl PlatformVersion {
+    /// The version a `TEMPS_VERSION` build string describes. An empty build
+    /// string (a host that registered no build, such as a test or embedded
+    /// context) reports this crate's version for both fields, so the answer
+    /// is never empty.
+    pub fn from_build(build: &str) -> Self {
+        let build = build.trim();
+        if build.is_empty() {
+            let crate_version = format!("v{}", env!("CARGO_PKG_VERSION"));
+            return Self {
+                version: crate_version.clone(),
+                build: crate_version,
+            };
+        }
+        Self {
+            version: temps_core::worker_install::version_tag(build),
+            build: build.to_string(),
+        }
+    }
+}
+
 /// Platform compatibility information
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct PlatformInfo {

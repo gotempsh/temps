@@ -323,6 +323,78 @@ pub fn is_restore_script(script: &str) -> bool {
     script.contains(RESTORE_BODY)
 }
 
+/// The standby lift's body, after `own_process=<process>` and
+/// `own_issued=<number>`. Whether the member is in recovery is read under
+/// the fence lock, so no fence or restore runs between that and the lift.
+const STANDBY_LIFT_BODY: &str = r#"state=$(q -c "SELECT CASE WHEN pg_is_in_recovery() THEN 'standby' ELSE 'primary' END") || exit 2
+if [ "$state" = standby ]; then
+  if [ "$(fence_hba_set)" != t ]; then
+    state=unfenced
+  elif fence_newer_than "$own_process" "$own_issued"; then
+    state=newer
+  else
+    fence_lift || exit $(($? + 1))
+    state=lifted
+  fi
+fi
+echo "temps-standby:$state"
+"#;
+
+/// Lift a fence Temps left on a member that is now a standby (F-ha-22): an
+/// old primary the monitor demoted keeps the switchover's `pg_hba.conf`
+/// block and read-only mode, which refuse every app login, reads included,
+/// and would refuse every write once it is promoted again. A member in
+/// recovery takes no write whatever its fence, so lifting it never lets a
+/// write through that a promotion could lose. A member not in recovery is
+/// never touched here (`primary`): a primary's fence is lifted only once
+/// the failover monitor confirms it may take writes. A fence issued after
+/// `own` is left alone (`newer`). Prints `temps-standby:<what>`, `<what>`
+/// being `lifted`, `unfenced`, `newer` or `primary`.
+pub fn lift_standby_fence_script(own: FenceToken) -> String {
+    [
+        prelude!(),
+        hba_functions!(),
+        &format!(
+            "own_process={:016x}\nown_issued={}\n",
+            own.process, own.issued
+        ),
+        STANDBY_LIFT_BODY,
+    ]
+    .concat()
+}
+
+/// Whether `script` is a [`lift_standby_fence_script`].
+pub fn is_standby_lift_script(script: &str) -> bool {
+    script.contains(STANDBY_LIFT_BODY)
+}
+
+/// What [`lift_standby_fence_script`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StandbyLift {
+    /// A standby's fence was lifted.
+    Lifted,
+    /// A standby without a fence: nothing to do.
+    Unfenced,
+    /// A standby holding a fence issued after the lift: left alone.
+    Newer,
+    /// Not in recovery: a primary, whose fence this never lifts.
+    NotInRecovery,
+}
+
+/// Parse [`lift_standby_fence_script`]'s output.
+pub fn parse_standby_lift(stdout: &str) -> Result<StandbyLift, String> {
+    match marked(stdout, "temps-standby:") {
+        Some("lifted") => Ok(StandbyLift::Lifted),
+        Some("unfenced") => Ok(StandbyLift::Unfenced),
+        Some("newer") => Ok(StandbyLift::Newer),
+        Some("primary") => Ok(StandbyLift::NotInRecovery),
+        other => Err(format!(
+            "lifting a standby's fence printed no result ({other:?}): {:?}",
+            stdout.trim()
+        )),
+    }
+}
+
 /// Who issued a fence or a lift, recorded with a fence: the Temps process
 /// (a random id drawn when it starts) and the number that process gave the
 /// command when it issued it. Every fence and every lift (the switchover's
@@ -551,6 +623,37 @@ mod tests {
             Ok(RestoreOutcome::FencedSince)
         );
         assert!(parse_restore("temps-writable:fenced").is_err());
+    }
+
+    #[test]
+    fn a_standby_lift_result_is_parsed() {
+        for (out, expected) in [
+            ("temps-standby:lifted\n", StandbyLift::Lifted),
+            ("NOTICE: x\ntemps-standby:unfenced\n", StandbyLift::Unfenced),
+            ("temps-standby:newer", StandbyLift::Newer),
+            ("temps-standby:primary", StandbyLift::NotInRecovery),
+        ] {
+            assert_eq!(parse_standby_lift(out), Ok(expected), "{out:?}");
+        }
+        assert!(parse_standby_lift("").is_err());
+        assert!(parse_standby_lift("temps-standby:maybe").is_err());
+    }
+
+    /// The standby lift reads whether the member is in recovery under the
+    /// fence lock, and lifts only then.
+    #[test]
+    fn the_standby_lift_checks_recovery_under_the_lock_before_lifting() {
+        let script = lift_standby_fence_script(FenceToken {
+            process: 0xab,
+            issued: 4,
+        });
+        let at = |needle: &str| script.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        assert!(at("flock 9") < at("pg_is_in_recovery()"));
+        assert!(at("pg_is_in_recovery()") < at("    fence_lift ||"));
+        assert!(script.contains("own_process=00000000000000ab\nown_issued=4\n"));
+        assert!(is_standby_lift_script(&script));
+        assert!(!is_fence_script(&script) && !is_unfence_script(&script));
+        assert!(!is_restore_script(&script));
     }
 
     /// The fence must make a session started afterwards read-only before it

@@ -1337,6 +1337,9 @@ mod tests {
     #[test]
     fn project_permission_guard_coverage_snapshot() {
         let expected_crates: &[&str] = &[
+            // Per-database backups narrow backup permissions to the project
+            // whose database is backed up, restored or downloaded.
+            "temps-backup",
             "temps-deployments",
             "temps-dns",
             "temps-environments",

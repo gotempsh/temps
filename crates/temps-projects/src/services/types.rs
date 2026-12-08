@@ -208,6 +208,12 @@ pub struct SlugClaimCaller<'a> {
     /// be challenged, the guard fails closed rather than skipping the
     /// challenge.
     pub step_up: Option<SlugClaimStepUp<'a>>,
+    /// The signed-in user creating the project, recorded as its creator so
+    /// they may later share it while it is still open (temps-teams direct
+    /// access). Separate from `step_up`: a path with no way to challenge the
+    /// caller (an application's starter project) still knows who they are.
+    /// `None` for importers and internal callers.
+    pub creator_user_id: Option<i32>,
 }
 
 /// The step-up half of [`SlugClaimCaller`].
@@ -226,6 +232,7 @@ impl<'a> SlugClaimCaller<'a> {
         Self {
             authority: SlugClaimAuthority::from_instance_admin(auth.is_instance_admin()),
             step_up: Some(SlugClaimStepUp { authorizer, auth }),
+            creator_user_id: auth.user_id_opt(),
         }
     }
 
@@ -235,7 +242,14 @@ impl<'a> SlugClaimCaller<'a> {
         Self {
             authority: SlugClaimAuthority::ProjectWriter,
             step_up: None,
+            creator_user_id: None,
         }
+    }
+
+    /// The same caller, recording `user_id` as the project's creator.
+    pub fn created_by(mut self, user_id: Option<i32>) -> Self {
+        self.creator_user_id = user_id;
+        self
     }
 }
 

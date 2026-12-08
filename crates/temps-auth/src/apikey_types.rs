@@ -78,6 +78,9 @@ impl PermissionInfo {
             Permission::BackupsWrite => "Modify backup settings",
             Permission::BackupsDelete => "Delete backups",
             Permission::BackupsCreate => "Create new backups",
+            Permission::DatabaseBackupsCreate => {
+                "Back up one project's own database on a shared server now"
+            }
             Permission::ClusterCaRotate => {
                 "Rotate the cluster certificate authority and revoke outstanding worker enrollments (interactive Admin session with MFA required; machine credentials are rejected)"
             }

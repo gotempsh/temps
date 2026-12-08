@@ -72,6 +72,11 @@ impl ApiKeyScope {
         if path == "user/me" {
             return true;
         }
+        // The running server's version: a compile-time value, GET-only, the
+        // same for every caller, and nothing about any project or account.
+        if path == "platform/version" {
+            return true;
+        }
         let mut segments = path.split('/');
         if segments.next() != Some("projects")
             || segments.next().and_then(|id| id.parse::<i32>().ok()) != Some(self.project_id)
@@ -310,6 +315,28 @@ mod tests {
                 "/api/settings",
             ] {
                 assert!(!scope.allows_path(path));
+            }
+        }
+    }
+
+    /// A scoped key may read the server's version, and only that: the
+    /// neighbouring platform routes stay refused.
+    #[test]
+    fn scoped_keys_can_read_the_server_version_only() {
+        for environment_id in [None, Some(9)] {
+            let scope = ApiKeyScope {
+                project_id: 7,
+                environment_id,
+            };
+            assert!(scope.allows_path("/api/platform/version"));
+            assert!(scope.allows_path("/platform/version"));
+            for path in [
+                "/platform/features",
+                "/platform/version/extra",
+                "/platform/access-info",
+                "/platform/public-ip",
+            ] {
+                assert!(!scope.allows_path(path), "{path}");
             }
         }
     }

@@ -407,7 +407,6 @@ fn should_apply_production_https_default(
 pub struct ProxyContext {
     pub response_modified: bool,
     pub response_compressed: bool,
-    pub upstream_response_headers: Option<ResponseHeader>,
     pub content_type: Option<String>,
     pub buffer: Vec<u8>,
     pub project: Option<Arc<projects::Model>>,
@@ -3873,14 +3872,18 @@ enum ConsoleFallThrough {
 
 #[async_trait]
 impl ProxyHttp for LoadBalancer {
-    type CTX = ProxyContext;
+    /// Boxed because Pingora keeps the context inline in the future of every
+    /// client connection, several times over across its await points, and
+    /// allocates that future when the connection is accepted. Inline, the
+    /// 2.4 KB context doubled the 7.7 KB an idle connection holds; boxed, it
+    /// is allocated only when a request arrives.
+    type CTX = Box<ProxyContext>;
 
     fn new_ctx(&self) -> Self::CTX {
-        ProxyContext {
+        Box::new(ProxyContext {
             replica_in_flight: None,
             response_modified: false,
             response_compressed: false,
-            upstream_response_headers: None,
             content_type: None,
             buffer: vec![],
             project: None,
@@ -3941,7 +3944,7 @@ impl ProxyHttp for LoadBalancer {
             status_page_host: false,
             streaming_session: false,
             connection_permit: None,
-        }
+        })
     }
 
     async fn early_request_filter(
@@ -4203,14 +4206,15 @@ impl ProxyHttp for LoadBalancer {
             }
         }
 
-        ctx.upstream_response_headers = Some(upstream_response.clone());
-
-        let headers_map: HashMap<String, String> = upstream_response
-            .headers
-            .iter()
-            .filter_map(|(k, v)| v.to_str().ok().map(|val| (k.to_string(), val.to_string())))
-            .collect();
-        ctx.response_headers = Some(headers_map.clone());
+        // Read only if the request fails before `response_filter`, which
+        // captures the headers again after adding its own.
+        ctx.response_headers = Some(
+            upstream_response
+                .headers
+                .iter()
+                .filter_map(|(k, v)| v.to_str().ok().map(|val| (k.to_string(), val.to_string())))
+                .collect(),
+        );
 
         // Detect SSE by content-type header from upstream
         let is_sse = upstream_response
