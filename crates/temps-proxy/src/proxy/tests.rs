@@ -2528,7 +2528,7 @@ mod shield_enforcement_tests {
         if !h.lb.request_filter(&mut session, &mut ctx).await? {
             return Ok(Sent {
                 outcome: Outcome::Forwarded,
-                ctx,
+                ctx: *ctx,
             });
         }
         drop(session);
@@ -2545,7 +2545,7 @@ mod shield_enforcement_tests {
             .unwrap_or((response.clone(), String::new()));
         Ok(Sent {
             outcome: Outcome::Answered { head, body },
-            ctx,
+            ctx: *ctx,
         })
     }
 

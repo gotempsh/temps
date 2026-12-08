@@ -3872,10 +3872,15 @@ enum ConsoleFallThrough {
 
 #[async_trait]
 impl ProxyHttp for LoadBalancer {
-    type CTX = ProxyContext;
+    /// Boxed because Pingora keeps the context inline in the future of every
+    /// client connection, several times over across its await points, and
+    /// allocates that future when the connection is accepted. Inline, the
+    /// 2.4 KB context doubled the 7.7 KB an idle connection holds; boxed, it
+    /// is allocated only when a request arrives.
+    type CTX = Box<ProxyContext>;
 
     fn new_ctx(&self) -> Self::CTX {
-        ProxyContext {
+        Box::new(ProxyContext {
             replica_in_flight: None,
             response_modified: false,
             response_compressed: false,
@@ -3939,7 +3944,7 @@ impl ProxyHttp for LoadBalancer {
             status_page_host: false,
             streaming_session: false,
             connection_permit: None,
-        }
+        })
     }
 
     async fn early_request_filter(
