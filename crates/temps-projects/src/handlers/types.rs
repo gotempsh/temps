@@ -979,9 +979,10 @@ pub struct UpdateDeploymentConfigRequest {
     /// 300 seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_check_timeout_seconds: Option<i32>,
-    /// How long, in seconds (1-3600), the previous deployment's containers get
-    /// to finish in-flight requests after SIGTERM, once a new deployment is
-    /// live, before they are killed. Absent leaves the current value
+    /// How long, in seconds (1-3600), a deployment's containers get to finish
+    /// in-flight work after SIGTERM before they are killed: the previous
+    /// deployment once a new one is live, and any deployment Temps stops,
+    /// pauses, restarts or tears down. Absent leaves the current value
     /// unchanged; the platform default is 10 seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_timeout_seconds: Option<i32>,

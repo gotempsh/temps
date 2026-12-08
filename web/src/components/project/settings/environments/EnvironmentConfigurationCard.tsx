@@ -987,10 +987,11 @@ export function EnvironmentConfigurationCard({
           icon={Clock}
         >
           <p className="text-xs text-muted-foreground mb-4">
-            How long this environment&apos;s previous deployment gets to finish
-            in-flight work after SIGTERM, before it is killed, when a new
-            deployment replaces it. Leave blank to follow the project (default{' '}
-            {DEFAULT_STOP_TIMEOUT_SECONDS} seconds).
+            How long this environment&apos;s deployment gets to finish in-flight
+            work after SIGTERM, before it is killed: when a new deployment or a
+            rollback replaces it, and when you stop, pause or restart it. Leave
+            blank to follow the project (default {DEFAULT_STOP_TIMEOUT_SECONDS}{' '}
+            seconds).
           </p>
           <div className="w-full sm:w-[200px]">
             <Label htmlFor="environment-stop-timeout">Seconds</Label>

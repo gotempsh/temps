@@ -1002,6 +1002,33 @@ pub async fn promote_deployment(
     )))
 }
 
+/// Run a container stop, pause, restart or teardown on its own task, and wait
+/// for it.
+///
+/// These wait out the environment's stop timeout, which can be up to an hour.
+/// Axum drops a handler's future when the client disconnects (a proxy or CLI
+/// timeout), which would abandon the operation half-way: containers stopped
+/// but still recorded as running, and no audit entry. On its own task the
+/// operation always runs to the end; dropping the `JoinHandle` detaches it
+/// rather than cancelling it.
+pub(crate) async fn run_to_completion<F>(operation: String, work: F) -> Result<(), Problem>
+where
+    F: std::future::Future<Output = Result<(), Problem>> + Send + 'static,
+{
+    match tokio::spawn(work).await {
+        Ok(result) => result,
+        Err(join_error) => {
+            error!(operation, %join_error, "Container lifecycle task did not complete");
+            Err(problemdetails::new(StatusCode::INTERNAL_SERVER_ERROR)
+                .with_title("Operation Did Not Complete")
+                .with_detail(format!(
+                    "The {operation} did not complete: {join_error}. \
+                     Check the containers' state and retry."
+                )))
+        }
+    }
+}
+
 /// Pause a deployment
 #[utoipa::path(
     tag = "Deployments",
@@ -1033,23 +1060,31 @@ pub async fn pause_deployment(
     );
     info!("Pausing deployment: {:?}", deployment_id);
 
-    state
-        .deployment_service
-        .pause_deployment(project_id, deployment_id)
-        .await?;
+    let operation = format!("pause of deployment {deployment_id}");
+    let task_state = state.clone();
+    let user_id = auth.user_id();
+    run_to_completion(operation, async move {
+        let state = task_state;
+        state
+            .deployment_service
+            .pause_deployment(project_id, deployment_id)
+            .await?;
 
-    let audit = DeploymentPausedAudit {
-        context: AuditContext {
-            user_id: auth.user_id(),
-            ip_address: Some(metadata.ip_address.clone()),
-            user_agent: metadata.user_agent.clone(),
-        },
-        project_id,
-        deployment_id,
-    };
-    if let Err(e) = state.audit_service.create_audit_log(&audit).await {
-        error!("Failed to create audit log: {}", e);
-    }
+        let audit = DeploymentPausedAudit {
+            context: AuditContext {
+                user_id,
+                ip_address: Some(metadata.ip_address.clone()),
+                user_agent: metadata.user_agent.clone(),
+            },
+            project_id,
+            deployment_id,
+        };
+        if let Err(e) = state.audit_service.create_audit_log(&audit).await {
+            error!("Failed to create audit log: {}", e);
+        }
+        Ok(())
+    })
+    .await?;
 
     let response = DeploymentStateResponse {
         id: deployment_id,
@@ -1215,27 +1250,35 @@ pub async fn teardown_deployment(
         deployment_id, project_id
     );
 
-    state
-        .deployment_service
-        .teardown_deployment(project_id, deployment_id)
-        .await
-        .map_err(|e| {
-            error!("Error tearing down deployment: {:?}", e);
-            Problem::from(e)
-        })?;
+    let operation = format!("teardown of deployment {deployment_id}");
+    let task_state = state.clone();
+    let user_id = auth.user_id();
+    run_to_completion(operation, async move {
+        let state = task_state;
+        state
+            .deployment_service
+            .teardown_deployment(project_id, deployment_id)
+            .await
+            .map_err(|e| {
+                error!("Error tearing down deployment: {:?}", e);
+                Problem::from(e)
+            })?;
 
-    let audit = DeploymentTeardownAudit {
-        context: AuditContext {
-            user_id: auth.user_id(),
-            ip_address: Some(metadata.ip_address.clone()),
-            user_agent: metadata.user_agent.clone(),
-        },
-        project_id,
-        deployment_id,
-    };
-    if let Err(e) = state.audit_service.create_audit_log(&audit).await {
-        error!("Failed to create audit log: {}", e);
-    }
+        let audit = DeploymentTeardownAudit {
+            context: AuditContext {
+                user_id,
+                ip_address: Some(metadata.ip_address.clone()),
+                user_agent: metadata.user_agent.clone(),
+            },
+            project_id,
+            deployment_id,
+        };
+        if let Err(e) = state.audit_service.create_audit_log(&audit).await {
+            error!("Failed to create audit log: {}", e);
+        }
+        Ok(())
+    })
+    .await?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1283,27 +1326,35 @@ pub async fn teardown_environment(
         env_id, project_id
     );
 
-    state
-        .deployment_service
-        .teardown_environment(project_id, env_id)
-        .await
-        .map_err(|e| {
-            error!("Error tearing down environment: {:?}", e);
-            Problem::from(e)
-        })?;
+    let operation = format!("teardown of environment {env_id}");
+    let task_state = state.clone();
+    let user_id = auth.user_id();
+    run_to_completion(operation, async move {
+        let state = task_state;
+        state
+            .deployment_service
+            .teardown_environment(project_id, env_id)
+            .await
+            .map_err(|e| {
+                error!("Error tearing down environment: {:?}", e);
+                Problem::from(e)
+            })?;
 
-    let audit = EnvironmentTeardownAudit {
-        context: AuditContext {
-            user_id: auth.user_id(),
-            ip_address: Some(metadata.ip_address.clone()),
-            user_agent: metadata.user_agent.clone(),
-        },
-        project_id,
-        environment_id: env_id,
-    };
-    if let Err(e) = state.audit_service.create_audit_log(&audit).await {
-        error!("Failed to create audit log: {}", e);
-    }
+        let audit = EnvironmentTeardownAudit {
+            context: AuditContext {
+                user_id,
+                ip_address: Some(metadata.ip_address.clone()),
+                user_agent: metadata.user_agent.clone(),
+            },
+            project_id,
+            environment_id: env_id,
+        };
+        if let Err(e) = state.audit_service.create_audit_log(&audit).await {
+            error!("Failed to create audit log: {}", e);
+        }
+        Ok(())
+    })
+    .await?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2490,25 +2541,35 @@ pub async fn stop_container(
     );
     project_scope_guard!(auth, project_id);
 
-    state
-        .deployment_service
-        .stop_container(project_id, environment_id, container_id.clone())
-        .await?;
+    let operation = format!("stop of container {container_id}");
+    let task_state = state.clone();
+    let user_id = auth.user_id();
+    let task_container_id = container_id.clone();
+    run_to_completion(operation, async move {
+        let state = task_state;
+        let container_id = task_container_id;
+        state
+            .deployment_service
+            .stop_container(project_id, environment_id, container_id.clone())
+            .await?;
 
-    let audit = ContainerActionAudit {
-        context: AuditContext {
-            user_id: auth.user_id(),
-            ip_address: Some(metadata.ip_address.clone()),
-            user_agent: metadata.user_agent.clone(),
-        },
-        project_id,
-        environment_id,
-        container_id: container_id.clone(),
-        action: "stop".to_string(),
-    };
-    if let Err(e) = state.audit_service.create_audit_log(&audit).await {
-        error!("Failed to create audit log: {}", e);
-    }
+        let audit = ContainerActionAudit {
+            context: AuditContext {
+                user_id,
+                ip_address: Some(metadata.ip_address.clone()),
+                user_agent: metadata.user_agent.clone(),
+            },
+            project_id,
+            environment_id,
+            container_id: container_id.clone(),
+            action: "stop".to_string(),
+        };
+        if let Err(e) = state.audit_service.create_audit_log(&audit).await {
+            error!("Failed to create audit log: {}", e);
+        }
+        Ok(())
+    })
+    .await?;
 
     let response = crate::handlers::types::ContainerActionResponse {
         container_id: container_id.clone(),
@@ -2622,25 +2683,35 @@ pub async fn restart_container(
     );
     project_scope_guard!(auth, project_id);
 
-    state
-        .deployment_service
-        .restart_container(project_id, environment_id, container_id.clone())
-        .await?;
+    let operation = format!("restart of container {container_id}");
+    let task_state = state.clone();
+    let user_id = auth.user_id();
+    let task_container_id = container_id.clone();
+    run_to_completion(operation, async move {
+        let state = task_state;
+        let container_id = task_container_id;
+        state
+            .deployment_service
+            .restart_container(project_id, environment_id, container_id.clone())
+            .await?;
 
-    let audit = ContainerActionAudit {
-        context: AuditContext {
-            user_id: auth.user_id(),
-            ip_address: Some(metadata.ip_address.clone()),
-            user_agent: metadata.user_agent.clone(),
-        },
-        project_id,
-        environment_id,
-        container_id: container_id.clone(),
-        action: "restart".to_string(),
-    };
-    if let Err(e) = state.audit_service.create_audit_log(&audit).await {
-        error!("Failed to create audit log: {}", e);
-    }
+        let audit = ContainerActionAudit {
+            context: AuditContext {
+                user_id,
+                ip_address: Some(metadata.ip_address.clone()),
+                user_agent: metadata.user_agent.clone(),
+            },
+            project_id,
+            environment_id,
+            container_id: container_id.clone(),
+            action: "restart".to_string(),
+        };
+        if let Err(e) = state.audit_service.create_audit_log(&audit).await {
+            error!("Failed to create audit log: {}", e);
+        }
+        Ok(())
+    })
+    .await?;
 
     let response = crate::handlers::types::ContainerActionResponse {
         container_id: container_id.clone(),
@@ -7089,5 +7160,71 @@ mod log_setup_tests {
         .await
         .unwrap();
         server.abort();
+    }
+}
+
+#[cfg(test)]
+mod run_to_completion_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A client that gives up (its request future is dropped) must not cut a
+    /// stop short: the work, its row updates and its audit entry still run.
+    #[tokio::test]
+    async fn the_work_finishes_after_the_caller_is_dropped() {
+        let finished = Arc::new(AtomicBool::new(false));
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let flag = finished.clone();
+        let caller = run_to_completion("stop of container c-1".to_string(), async move {
+            let _ = released.await;
+            flag.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+        // The client disconnects while the stop is still waiting out its
+        // grace period.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), caller)
+                .await
+                .is_err(),
+            "the work is still running"
+        );
+        release.send(()).expect("the work is still waiting");
+        for _ in 0..100 {
+            if finished.load(Ordering::SeqCst) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the work was cancelled with its caller");
+    }
+
+    #[tokio::test]
+    async fn a_failure_reaches_the_caller_unchanged() {
+        let result = run_to_completion("pause of deployment 7".to_string(), async {
+            Err(problemdetails::new(StatusCode::CONFLICT).with_title("Conflict"))
+        })
+        .await;
+        assert_eq!(
+            result.expect_err("the work failed").status_code,
+            StatusCode::CONFLICT
+        );
+    }
+
+    /// A panic in the work is reported as a 500 that names the operation,
+    /// not swallowed or turned into a success.
+    #[tokio::test]
+    async fn a_panicking_task_is_a_500_naming_the_operation() {
+        let result = run_to_completion("teardown of deployment 7".to_string(), async {
+            panic!("boom");
+        })
+        .await;
+        let problem = result.expect_err("the task panicked");
+        assert_eq!(problem.status_code, StatusCode::INTERNAL_SERVER_ERROR);
+        let detail = problem
+            .body
+            .get("detail")
+            .and_then(|detail| detail.as_str())
+            .unwrap_or_default();
+        assert!(detail.contains("teardown of deployment 7"), "{detail}");
     }
 }

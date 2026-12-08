@@ -151,6 +151,7 @@ mock! {
         async fn deploy_container(&self, request: temps_deployer::DeployRequest) -> Result<temps_deployer::DeployResult, temps_deployer::DeployerError>;
         async fn start_container(&self, container_id: &str) -> Result<(), temps_deployer::DeployerError>;
         async fn stop_container(&self, container_id: &str) -> Result<(), temps_deployer::DeployerError>;
+        async fn stop_container_with_grace(&self, container_id: &str, grace: std::time::Duration) -> Result<(), temps_deployer::DeployerError>;
         async fn pause_container(&self, container_id: &str) -> Result<(), temps_deployer::DeployerError>;
         async fn resume_container(&self, container_id: &str) -> Result<(), temps_deployer::DeployerError>;
         async fn remove_container(&self, container_id: &str) -> Result<(), temps_deployer::DeployerError>;
@@ -670,6 +671,9 @@ fn mock_deployer_serving_on_port(host_port: u16) -> MockContainerDeployer {
     });
     deployer.expect_start_container().returning(|_| Ok(()));
     deployer.expect_stop_container().returning(|_| Ok(()));
+    deployer
+        .expect_stop_container_with_grace()
+        .returning(|_, _| Ok(()));
     deployer.expect_pause_container().returning(|_| Ok(()));
     deployer.expect_resume_container().returning(|_| Ok(()));
     deployer.expect_remove_container().returning(|_| Ok(()));
@@ -1094,6 +1098,7 @@ async fn teardown_retires_a_plane_replica_instead_of_stopping_it_in_docker(
 
     let mut deployer = MockContainerDeployer::new();
     deployer.expect_stop_container().never();
+    deployer.expect_stop_container_with_grace().never();
     let service = create_cleanup_service_for_test(db.clone(), Arc::new(deployer));
 
     let error = service
@@ -1293,6 +1298,7 @@ async fn assert_container_lifecycle_refuses_a_micro_vm_replica(
 
     let mut deployer = MockContainerDeployer::new();
     deployer.expect_stop_container().never();
+    deployer.expect_stop_container_with_grace().never();
     deployer.expect_start_container().never();
     deployer.expect_remove_container().never();
     let service = create_cleanup_service_for_test(db.clone(), Arc::new(deployer));
@@ -2361,16 +2367,19 @@ async fn test_pause_deployment_stops_real_container() -> Result<(), Box<dyn std:
     let (_project, _environment, deployment, container) = setup_test_deployment(&db).await?;
     assert_eq!(container.status.as_deref(), Some("running"));
 
-    // Only `stop_container` is wired up on this mock. If pause
+    // Only a graceful stop is wired up on this mock. If pause
     // regressed to calling `pause_container`/`resume_container`
     // instead, the mock has no expectation for that method and panics.
+    // Nothing configures a stop timeout here: the platform default applies.
     let expected_container_id = container.container_id.clone();
     let mut deployer = MockContainerDeployer::new();
     deployer
-        .expect_stop_container()
-        .withf(move |id| id == expected_container_id)
+        .expect_stop_container_with_grace()
+        .withf(move |id, grace| {
+            id == expected_container_id && *grace == std::time::Duration::from_secs(10)
+        })
         .times(1)
-        .returning(|_| Ok(()));
+        .returning(|_, _| Ok(()));
     let deployer: Arc<dyn temps_deployer::ContainerDeployer> = Arc::new(deployer);
 
     let deployment_service = create_cleanup_service_for_test(db.clone(), deployer);
@@ -2521,6 +2530,7 @@ async fn pause_stops_a_worker_container_through_its_node() -> Result<(), Box<dyn
 
     let mut local = MockContainerDeployer::new();
     local.expect_stop_container().never();
+    local.expect_stop_container_with_grace().never();
     let service = create_cleanup_service_for_test(db.clone(), Arc::new(local));
 
     service
@@ -2560,6 +2570,7 @@ async fn pause_fails_and_stays_retryable_when_a_worker_cannot_stop_the_container
 
     let mut local = MockContainerDeployer::new();
     local.expect_stop_container().never();
+    local.expect_stop_container_with_grace().never();
     let service = create_cleanup_service_for_test(db.clone(), Arc::new(local));
 
     let error = service
@@ -2647,10 +2658,10 @@ async fn pause_reports_a_partial_stop_and_keeps_stopped_replicas_stopped(
 
     let mut local = MockContainerDeployer::new();
     local
-        .expect_stop_container()
-        .withf(|id| id == "container-local")
+        .expect_stop_container_with_grace()
+        .withf(|id, _| id == "container-local")
         .times(1)
-        .returning(|_| Ok(()));
+        .returning(|_, _| Ok(()));
     local.expect_start_container().never();
     let service = create_cleanup_service_for_test(db.clone(), Arc::new(local));
 
@@ -2701,6 +2712,7 @@ async fn pause_counts_a_container_gone_from_its_node_as_stopped(
 
     let mut local = MockContainerDeployer::new();
     local.expect_stop_container().never();
+    local.expect_stop_container_with_grace().never();
     let service = create_cleanup_service_for_test(db.clone(), Arc::new(local));
 
     service
@@ -2732,6 +2744,7 @@ async fn pause_refuses_a_micro_vm_replica_before_changing_anything(
 
     let mut local = MockContainerDeployer::new();
     local.expect_stop_container().never();
+    local.expect_stop_container_with_grace().never();
     let service = create_cleanup_service_for_test(db.clone(), Arc::new(local));
     service.set_workload_plane(plane);
 
@@ -2775,6 +2788,7 @@ async fn pause_refuses_a_micro_vm_replica_without_a_workload_plane(
 
     let mut local = MockContainerDeployer::new();
     local.expect_stop_container().never();
+    local.expect_stop_container_with_grace().never();
     let service = create_cleanup_service_for_test(db.clone(), Arc::new(local));
 
     let error = service
@@ -4025,6 +4039,9 @@ fn create_deployment_service_for_rebuild(
         })
     });
     deployer.expect_stop_container().returning(|_| Ok(()));
+    deployer
+        .expect_stop_container_with_grace()
+        .returning(|_, _| Ok(()));
     deployer.expect_remove_container().returning(|_| Ok(()));
     deployer
         .expect_get_container_info()
@@ -6963,4 +6980,228 @@ async fn a_reused_image_deploy_keeps_its_environments_recording() {
         .await,
         RecordedEgress::NotServing
     );
+}
+
+/// Set the stop timeout of `environment`, or of its project when
+/// `on_project` is true.
+async fn configure_stop_timeout(
+    db: &Arc<temps_database::DbConnection>,
+    environment: &environments::Model,
+    seconds: i32,
+    on_project: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let config = temps_entities::deployment_config::DeploymentConfig {
+        stop_timeout_seconds: Some(seconds),
+        ..Default::default()
+    };
+    if on_project {
+        let project = projects::Entity::find_by_id(environment.project_id)
+            .one(db.as_ref())
+            .await?
+            .ok_or("project row")?;
+        let mut active: projects::ActiveModel = project.into();
+        active.deployment_config = Set(Some(config));
+        active.update(db.as_ref()).await?;
+    } else {
+        let mut active: environments::ActiveModel = environment.clone().into();
+        active.deployment_config = Set(Some(config));
+        active.update(db.as_ref()).await?;
+    }
+    Ok(())
+}
+
+/// A deployer that accepts exactly one graceful stop of `container_id`, with
+/// `grace`, and nothing else that stops it.
+fn deployer_expecting_grace(
+    container_id: &str,
+    grace: std::time::Duration,
+) -> MockContainerDeployer {
+    let expected = container_id.to_string();
+    let mut deployer = MockContainerDeployer::new();
+    deployer.expect_stop_container().never();
+    deployer
+        .expect_stop_container_with_grace()
+        .withf(move |id, given| id == expected && *given == grace)
+        .times(1)
+        .returning(|_, _| Ok(()));
+    deployer
+}
+
+/// Workers that drain a long job on SIGTERM: an operator's pause
+/// gives them the environment's stop timeout, not Docker's 10 s.
+#[tokio::test]
+async fn pause_gives_replicas_the_environment_stop_timeout(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !database_integration_tests_available().await {
+        eprintln!("Docker unavailable; skipping pause stop-timeout integration test");
+        return Ok(());
+    }
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (_project, environment, deployment, container) = setup_test_deployment(&db).await?;
+    configure_stop_timeout(&db, &environment, 600, false).await?;
+
+    let deployer =
+        deployer_expecting_grace(&container.container_id, std::time::Duration::from_secs(600));
+    let service = create_cleanup_service_for_test(db.clone(), Arc::new(deployer));
+    service
+        .pause_deployment(deployment.project_id, deployment.id)
+        .await?;
+
+    let row = deployment_containers::Entity::find_by_id(container.id)
+        .one(db.as_ref())
+        .await?
+        .ok_or("container row")?;
+    assert_eq!(row.status.as_deref(), Some("stopped"));
+    Ok(())
+}
+
+/// Stopping a deployment drains it like a redeploy does: the project's stop
+/// timeout applies when the environment sets none.
+#[tokio::test]
+async fn teardown_deployment_gives_replicas_the_project_stop_timeout(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !database_integration_tests_available().await {
+        eprintln!("Docker unavailable; skipping teardown stop-timeout integration test");
+        return Ok(());
+    }
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (_project, environment, deployment, container) = setup_test_deployment(&db).await?;
+    configure_stop_timeout(&db, &environment, 120, true).await?;
+
+    let deployer =
+        deployer_expecting_grace(&container.container_id, std::time::Duration::from_secs(120));
+    let service = create_cleanup_service_for_test(db.clone(), Arc::new(deployer));
+    service
+        .teardown_deployment(deployment.project_id, deployment.id)
+        .await?;
+
+    let deployment = deployments::Entity::find_by_id(deployment.id)
+        .one(db.as_ref())
+        .await?
+        .ok_or("deployment row")?;
+    assert_eq!(deployment.state, "stopped");
+    let row = deployment_containers::Entity::find_by_id(container.id)
+        .one(db.as_ref())
+        .await?
+        .ok_or("container row")?;
+    assert!(row.deleted_at.is_some());
+    Ok(())
+}
+
+/// A replica that cannot be stopped keeps its live row and fails the
+/// teardown, and the deployment is not marked stopped; the other replicas
+/// are still stopped and recorded.
+#[tokio::test]
+async fn teardown_deployment_stops_every_replica_and_reports_a_failed_one(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !database_integration_tests_available().await {
+        eprintln!("Docker unavailable; skipping teardown partial-failure integration test");
+        return Ok(());
+    }
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (_project, _environment, deployment, container) = setup_test_deployment(&db).await?;
+    let mut failing: deployment_containers::ActiveModel = container.clone().into();
+    failing.id = sea_orm::ActiveValue::NotSet;
+    failing.container_id = Set("container-failing".to_string());
+    failing.container_name = Set("container-failing".to_string());
+    let failing = failing.insert(db.as_ref()).await?;
+
+    let mut deployer = MockContainerDeployer::new();
+    let healthy = container.container_id.clone();
+    deployer
+        .expect_stop_container_with_grace()
+        .withf(move |id, _| id == healthy)
+        .times(1)
+        .returning(|_, _| Ok(()));
+    deployer
+        .expect_stop_container_with_grace()
+        .withf(|id, _| id == "container-failing")
+        .times(1)
+        .returning(|_, _| Err(temps_deployer::DeployerError::Other("daemon busy".into())));
+    let service = create_cleanup_service_for_test(db.clone(), Arc::new(deployer));
+
+    let error = service
+        .teardown_deployment(deployment.project_id, deployment.id)
+        .await
+        .expect_err("one replica is still running");
+    assert!(error.to_string().contains("container-failing"), "{error}");
+
+    let stopped = deployment_containers::Entity::find_by_id(container.id)
+        .one(db.as_ref())
+        .await?
+        .ok_or("container row")?;
+    assert!(stopped.deleted_at.is_some());
+    let still_running = deployment_containers::Entity::find_by_id(failing.id)
+        .one(db.as_ref())
+        .await?
+        .ok_or("failing container row")?;
+    assert!(still_running.deleted_at.is_none());
+    let deployment = deployments::Entity::find_by_id(deployment.id)
+        .one(db.as_ref())
+        .await?
+        .ok_or("deployment row")?;
+    assert_ne!(deployment.state, "stopped");
+    Ok(())
+}
+
+#[tokio::test]
+async fn teardown_environment_gives_replicas_the_environment_stop_timeout(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !database_integration_tests_available().await {
+        eprintln!("Docker unavailable; skipping environment teardown stop-timeout test");
+        return Ok(());
+    }
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (_project, environment, deployment, container) = setup_test_deployment(&db).await?;
+    configure_stop_timeout(&db, &environment, 900, false).await?;
+
+    let deployer =
+        deployer_expecting_grace(&container.container_id, std::time::Duration::from_secs(900));
+    let service = create_cleanup_service_for_test(db.clone(), Arc::new(deployer));
+    service
+        .teardown_environment(deployment.project_id, environment.id)
+        .await?;
+
+    let row = deployment_containers::Entity::find_by_id(container.id)
+        .one(db.as_ref())
+        .await?
+        .ok_or("container row")?;
+    assert!(row.deleted_at.is_some());
+    Ok(())
+}
+
+/// Stopping or restarting one container drains it like a redeploy does.
+#[tokio::test]
+async fn stop_and_restart_container_give_it_the_environment_stop_timeout(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !database_integration_tests_available().await {
+        eprintln!("Docker unavailable; skipping container stop-timeout integration test");
+        return Ok(());
+    }
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (project, environment, _deployment, container) = setup_test_deployment(&db).await?;
+    configure_stop_timeout(&db, &environment, 300, false).await?;
+    let grace = std::time::Duration::from_secs(300);
+
+    let deployer = deployer_expecting_grace(&container.container_id, grace);
+    let service = create_cleanup_service_for_test(db.clone(), Arc::new(deployer));
+    service
+        .stop_container(project.id, environment.id, container.container_id.clone())
+        .await?;
+
+    let mut deployer = deployer_expecting_grace(&container.container_id, grace);
+    deployer
+        .expect_start_container()
+        .times(1)
+        .returning(|_| Ok(()));
+    let service = create_cleanup_service_for_test(db.clone(), Arc::new(deployer));
+    service
+        .restart_container(project.id, environment.id, container.container_id.clone())
+        .await?;
+    Ok(())
 }
