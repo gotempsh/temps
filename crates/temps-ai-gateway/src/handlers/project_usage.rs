@@ -30,7 +30,7 @@ use temps_core::problemdetails::{Problem, ProblemDetails};
 use utoipa::{OpenApi, ToSchema};
 
 use crate::error::AiGatewayError;
-use crate::handlers::limits::{project_limits_response, ProjectLimitsResponse};
+use crate::handlers::limits::{read_project_limits, ProjectLimitsResponse};
 use crate::handlers::types::AiGatewayAppState;
 use crate::handlers::usage::parse_time_range;
 use crate::services::usage_service::{UsageFilter, UsageSummary};
@@ -114,7 +114,9 @@ async fn get_project_ai_usage(
         }
         .into());
     }
-    let limits = project_limits_response(&app_state, project_id).await?;
+    let limits = read_project_limits(&app_state, project_id)
+        .await
+        .map_err(|error| read_failed(project_id, "limits", &error))?;
     let filter = UsageFilter {
         project_id: Some(project_id),
         ..Default::default()
@@ -122,7 +124,8 @@ async fn get_project_ai_usage(
     let usage = app_state
         .usage_service
         .get_summary_filtered(from, to, &filter)
-        .await?;
+        .await
+        .map_err(|error| read_failed(project_id, "usage", &error))?;
     Ok(Json(ProjectAiUsageResponse {
         project_id,
         from,
@@ -130,6 +133,18 @@ async fn get_project_ai_usage(
         usage,
         limits,
     }))
+}
+
+/// A failed read, logged in full and answered without its diagnostics:
+/// this route serves project members, not operators, so database and
+/// internal detail stays in the server's log.
+fn read_failed(project_id: i32, what: &str, error: &AiGatewayError) -> Problem {
+    tracing::error!(project_id, what, %error, "Reading a project's AI {what} failed");
+    temps_core::error_builder::internal_server_error()
+        .detail(format!(
+            "Project {project_id}'s AI {what} could not be read; the server's log has the cause"
+        ))
+        .build()
 }
 
 #[cfg(test)]
@@ -316,6 +331,27 @@ mod tests {
         );
         let (status, body) = get(app(disconnected(), Some(token)), "/projects/42/ai/usage").await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_is_a_500_without_the_databases_words() {
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_errors([sea_orm::DbErr::Custom(
+                    "relation ai_gateway_config: connection refused".into(),
+                )])
+                .into_connection(),
+        );
+        let (status, body) = get(
+            app(db, Some(session(MEMBER, Role::User))),
+            "/projects/42/ai/usage",
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        let detail = body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("Project 42"), "{body}");
+        assert!(!body.to_string().contains("connection refused"), "{body}");
+        assert!(!body.to_string().contains("ai_gateway_config"), "{body}");
     }
 
     #[tokio::test]
