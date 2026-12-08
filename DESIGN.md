@@ -162,7 +162,12 @@ The order is:
 
 1. Page heading and primary create/add action (no explanatory description;
    see "Pages don't explain themselves").
-2. Search, filters, and optional bulk actions when applicable.
+2. Search, filters, and optional bulk actions when applicable. The filter
+   row is `FilterBar` from `@temps-sdk/ds`: search, an add menu, up to three
+   presets and the time range on one row, removable chips under it, all
+   applied at once and kept in the URL. Proxy logs and visitors use it; other
+   list pages move to it as they are touched (`web/packages/ds/docs/RULES.md`,
+   "List filters").
 3. One full-width, solid-bordered collection surface.
 4. Shared pagination when needed.
 

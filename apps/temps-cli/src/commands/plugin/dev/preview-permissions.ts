@@ -20,6 +20,7 @@ export const previewPermissions = {
     "crons:delete",
     "crons:read",
     "crons:write",
+    "database_backups:create",
     "deployments:create",
     "deployments:delete",
     "deployments:read",

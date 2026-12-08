@@ -22,8 +22,8 @@ use std::sync::Arc;
 use temps_sandbox_providers::{ExecStream, KillSignal, OnStreamEventCallback, SandboxExecResult};
 
 use crate::error::SandboxError;
-use crate::services::job_tracker::{Job, JobLogEvent, JobState, JobStatus, JobTracker};
-use crate::services::sandbox_service::SandboxService;
+use crate::services::job_tracker::{Job, JobLogEvent, JobState, JobStatus, JobSummary, JobTracker};
+use crate::services::sandbox_service::{SandboxAction, SandboxCaller, SandboxService};
 
 /// Options accepted by both `exec` and `exec_detached`.
 #[derive(Debug, Clone, Default)]
@@ -94,11 +94,13 @@ impl SandboxService {
     pub async fn exec(
         &self,
         public_id: &str,
-        user_id: i32,
+        caller: impl Into<SandboxCaller>,
         options: ExecOptions,
     ) -> Result<ExecResult, SandboxError> {
         options.validate()?;
-        let (row, internal_id) = self.resolve_id(public_id, user_id).await?;
+        let (row, internal_id) = self
+            .resolve_for(public_id, caller, SandboxAction::Exec)
+            .await?;
         let handle = self.live_handle(&row).await?;
         // Only a sandbox that is really running counts as activity: a dead
         // VM must not have its idle deadline pushed out by every attempt.
@@ -121,11 +123,25 @@ impl SandboxService {
     pub async fn exec_detached(
         &self,
         public_id: &str,
-        user_id: i32,
+        caller: impl Into<SandboxCaller>,
         options: ExecOptions,
     ) -> Result<String, SandboxError> {
+        Ok(self.start_detached(public_id, caller, options).await?.id)
+    }
+
+    /// [`Self::exec_detached`], returning the started job's summary. The
+    /// caller was authorized once, before the command started; nothing after
+    /// the start re-checks it, so a started command is always reported.
+    pub async fn start_detached(
+        &self,
+        public_id: &str,
+        caller: impl Into<SandboxCaller>,
+        options: ExecOptions,
+    ) -> Result<JobSummary, SandboxError> {
         options.validate()?;
-        let (row, internal_id) = self.resolve_id(public_id, user_id).await?;
+        let (row, internal_id) = self
+            .resolve_for(public_id, caller, SandboxAction::Exec)
+            .await?;
 
         // Verify the sandbox is alive *before* spawning the background task,
         // so callers get a synchronous NotFound/ExecFailed instead of a
@@ -210,8 +226,14 @@ impl SandboxService {
             cmd_display: options.cmd.join(" "),
             started_at: chrono::Utc::now(),
         };
-        let id = self.jobs().insert(internal_id, job).await;
-        Ok(id)
+        let started = JobSummary {
+            id: job.id.clone(),
+            status: JobStatus::Running,
+            cmd: job.cmd_display.clone(),
+            started_at: job.started_at,
+        };
+        self.jobs().insert(internal_id, job).await;
+        Ok(started)
     }
 
     /// Terminate a detached job. Aborts the tokio task AND sends
@@ -223,11 +245,13 @@ impl SandboxService {
     pub async fn kill_job(
         &self,
         public_id: &str,
-        user_id: i32,
+        caller: impl Into<SandboxCaller>,
         job_id: &str,
         force: bool,
     ) -> Result<(), SandboxError> {
-        let (_row, internal_id) = self.resolve_id(public_id, user_id).await?;
+        let (_row, internal_id) = self
+            .resolve_for(public_id, caller, SandboxAction::Exec)
+            .await?;
         let pattern = self
             .jobs()
             .kill_and_remove(public_id, internal_id, job_id)
@@ -274,12 +298,14 @@ impl SandboxService {
     pub async fn subscribe_job_logs(
         &self,
         public_id: &str,
-        user_id: i32,
+        caller: impl Into<SandboxCaller>,
         job_id: &str,
     ) -> Result<tokio::sync::broadcast::Receiver<JobLogEvent>, SandboxError> {
         // Ownership only, no wake: job state lives in the in-process tracker,
         // and a suspended container's jobs are already gone.
-        let (_row, internal_id) = self.resolve_id_no_wake(public_id, user_id).await?;
+        let (_row, internal_id) = self
+            .resolve_for_no_wake(public_id, caller, SandboxAction::Read)
+            .await?;
         self.jobs().subscribe(public_id, internal_id, job_id).await
     }
 
@@ -287,10 +313,12 @@ impl SandboxService {
     pub async fn job_status(
         &self,
         public_id: &str,
-        user_id: i32,
+        caller: impl Into<SandboxCaller>,
         job_id: &str,
     ) -> Result<JobState, SandboxError> {
-        let (_row, internal_id) = self.resolve_id_no_wake(public_id, user_id).await?;
+        let (_row, internal_id) = self
+            .resolve_for_no_wake(public_id, caller, SandboxAction::Read)
+            .await?;
         self.jobs().status(public_id, internal_id, job_id).await
     }
 
@@ -300,9 +328,11 @@ impl SandboxService {
     pub async fn list_jobs(
         &self,
         public_id: &str,
-        user_id: i32,
-    ) -> Result<Vec<crate::services::job_tracker::JobSummary>, SandboxError> {
-        let (_row, internal_id) = self.resolve_id_no_wake(public_id, user_id).await?;
+        caller: impl Into<SandboxCaller>,
+    ) -> Result<Vec<JobSummary>, SandboxError> {
+        let (_row, internal_id) = self
+            .resolve_for_no_wake(public_id, caller, SandboxAction::Read)
+            .await?;
         Ok(self.jobs().list(internal_id).await)
     }
 }

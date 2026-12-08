@@ -581,6 +581,14 @@ pub struct ProjectResponse {
     /// responses only; `null` there means there is nothing to warn about.
     #[serde(default)]
     pub reachability_warning: Option<temps_core::environment_address::ReachabilityWarning>,
+    /// Each long-lived (non-preview) environment, production first, with
+    /// whether it serves a deployment now and since when, so a list can say
+    /// which projects are online without a call per project.
+    ///
+    /// Populated on the project list (`GET /projects`) only; absent on the
+    /// single-project responses, where the environments endpoints say more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_status: Option<Vec<crate::services::project::EnvironmentLiveStatus>>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -598,6 +606,16 @@ impl ProjectResponse {
     /// operator, not disappear from the response.
     pub fn with_docker_socket(mut self, capability: DockerSocketCapability) -> Self {
         self.docker_socket = Some(capability);
+        self
+    }
+
+    /// Whether each long-lived environment serves a deployment now. Used by
+    /// the project list only.
+    pub fn with_environment_status(
+        mut self,
+        status: Vec<crate::services::project::EnvironmentLiveStatus>,
+    ) -> Self {
+        self.environment_status = Some(status);
         self
     }
 
@@ -664,6 +682,8 @@ impl ProjectResponse {
             // list path deliberately leaves it unset.
             docker_socket: None,
             reachability_warning: None,
+            // Filled in by the list handler via `with_environment_status`.
+            environment_status: None,
             deployment_config: DeploymentConfig {
                 cpu_request: project
                     .deployment_config
@@ -979,10 +999,14 @@ pub struct UpdateDeploymentConfigRequest {
     /// 300 seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_check_timeout_seconds: Option<i32>,
-    /// How long, in seconds (1-3600), the previous deployment's containers get
-    /// to finish in-flight requests after SIGTERM, once a new deployment is
-    /// live, before they are killed. Absent leaves the current value
-    /// unchanged; the platform default is 10 seconds.
+    /// How long, in seconds (1-3600), a deployment's containers get to finish
+    /// in-flight work after their stop signal (SIGTERM unless the image sets
+    /// `STOPSIGNAL`) before they are killed: the previous deployment once a
+    /// new one is live, and a deployment a user stops, restarts, pauses or
+    /// tears down. Idle sleep and cleanup of a deployment that never went
+    /// live keep 10 seconds; deleting the project removes its containers
+    /// without waiting. Absent leaves the current value unchanged; the
+    /// platform default is 10 seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_timeout_seconds: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

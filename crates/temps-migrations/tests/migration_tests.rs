@@ -12504,6 +12504,129 @@ async fn test_orphaned_service_containers_migration_up_down_up() -> anyhow::Resu
     Ok(())
 }
 
+/// A deployment token can belong to a sandbox: marking the sandbox
+/// destroyed revokes its tokens and no other, deleting it removes them,
+/// and `down` drops the column and the trigger.
+#[tokio::test]
+async fn test_deployment_tokens_follow_their_sandbox_and_reverse() -> anyhow::Result<()> {
+    const MIGRATION: &str = "m20261206_000004_link_deployment_tokens_to_sandboxes";
+    if external_db_configured() {
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            if !temps_test_utils::docker_available().await {
+                eprintln!("Skipping sandbox deployment token migration test: Docker unavailable");
+                return Ok(());
+            }
+            return Err(error.into());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    Migrator::up(&db, None).await?;
+    assert!(column_exists(&db, "deployment_tokens", "sandbox_id").await?);
+
+    db.execute_unprepared(
+        "INSERT INTO projects (id,name,repo_name,repo_owner,directory,main_branch,preset,slug,\
+         created_at,updated_at) VALUES (9601,'Token test','repo','owner','/','main','nodejs',\
+         'token-test',now(),now());
+         INSERT INTO sandboxes (id,public_id,name,project_id,status) VALUES \
+         (9601,'sbx_token_one','one',9601,'running'),(9602,'sbx_token_two','two',9601,'running');
+         INSERT INTO deployment_tokens (id,project_id,name,token_hash,token_prefix,permissions,\
+         is_active,sandbox_id,created_at,updated_at) VALUES \
+         (9601,9601,'Workspace one','h1','dt_one','[\"*\"]',true,9601,now(),now()),\
+         (9602,9601,'Workspace two','h2','dt_two','[\"*\"]',true,9602,now(),now()),\
+         (9603,9601,'Deploy','h3','dt_dep','[\"*\"]',true,NULL,now(),now());",
+    )
+    .await?;
+
+    db.execute_unprepared("UPDATE sandboxes SET status = 'paused' WHERE id = 9601")
+        .await?;
+    assert_eq!(active_unexpired_tokens(&db).await?, vec![9601, 9602, 9603]);
+    db.execute_unprepared("UPDATE sandboxes SET status = 'destroyed' WHERE id = 9601")
+        .await?;
+    assert_eq!(
+        active_unexpired_tokens(&db).await?,
+        vec![9602, 9603],
+        "only the destroyed sandbox's token is revoked"
+    );
+    db.execute_unprepared("DELETE FROM sandboxes WHERE id = 9602")
+        .await?;
+    let remaining = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS count FROM deployment_tokens WHERE id = 9602",
+        ))
+        .await?
+        .expect("count row");
+    assert_eq!(remaining.try_get::<i64>("", "count")?, 0);
+
+    // A workspace still running when the migration is rolled back.
+    db.execute_unprepared(
+        "INSERT INTO sandboxes (id,public_id,name,project_id,status) \
+         VALUES (9604,'sbx_token_four','four',9601,'running');
+         INSERT INTO deployment_tokens (id,project_id,name,token_hash,token_prefix,permissions,\
+         is_active,sandbox_id,created_at,updated_at) VALUES \
+         (9604,9601,'Workspace four','h4','dt_four','[\"*\"]',true,9604,now(),now());",
+    )
+    .await?;
+    assert_eq!(active_unexpired_tokens(&db).await?, vec![9603, 9604]);
+
+    Migrator::down(&db, Some(steps_back_to(MIGRATION))).await?;
+    assert!(!column_exists(&db, "deployment_tokens", "sandbox_id").await?);
+    assert_eq!(
+        active_unexpired_tokens(&db).await?,
+        vec![9603],
+        "a live workspace's token is revoked before it loses its owner; a deployment's is kept"
+    );
+    db.execute_unprepared(
+        "INSERT INTO sandboxes (id,public_id,name,project_id,status) \
+         VALUES (9603,'sbx_token_three','three',9601,'running');
+         UPDATE sandboxes SET status = 'destroyed' WHERE id = 9603;",
+    )
+    .await
+    .map_err(|error| anyhow::anyhow!("no trigger is left behind: {error}"))?;
+    assert_eq!(active_unexpired_tokens(&db).await?, vec![9603]);
+
+    Migrator::up(&db, None).await?;
+    assert!(column_exists(&db, "deployment_tokens", "sandbox_id").await?);
+    Ok(())
+}
+
+/// The ids of the deployment tokens neither revoked nor expired.
+async fn active_unexpired_tokens(db: &DatabaseConnection) -> anyhow::Result<Vec<i32>> {
+    let rows = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT id FROM deployment_tokens WHERE is_active AND expires_at IS NULL ORDER BY id",
+        ))
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|row| row.try_get::<i32>("", "id"))
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
 /// F-ha-18: `service_members.monitor_dropped_at` is added nullable, so a
 /// member existing at the upgrade reads as never dropped, and `down`
 /// removes it.
@@ -12557,5 +12680,310 @@ async fn test_service_member_monitor_dropped_at_migration_up_down_up() -> anyhow
     assert!(!column_exists(&db, "service_members", "monitor_dropped_at").await?);
     Migrator::up(&db, Some(1)).await?;
     assert!(column_exists(&db, "service_members", "monitor_dropped_at").await?);
+    Ok(())
+}
+
+/// `teams.project_id` and `project_creators`: existing teams stay ordinary,
+/// creators are backfilled from the earliest `PROJECT_CREATED` audit row of
+/// a live project and user (a malformed payload is skipped, not fatal), and
+/// `down` drops both without touching the teams.
+#[tokio::test]
+async fn test_project_direct_access_migration_up_down_up() -> anyhow::Result<()> {
+    let container = start_pg_container!("test_project_direct_access_migration_up_down_up");
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+
+    let target = "m20261207_000002_project_direct_access";
+    let pre_target_count = Migrator::migrations()
+        .iter()
+        .position(|m| m.name() == target)
+        .unwrap_or_else(|| panic!("migration {target} not registered"));
+    Migrator::up(&db, Some(pre_target_count as u32)).await?;
+    assert!(!column_exists(&db, "teams", "project_id").await?);
+
+    db.execute_unprepared(
+        "INSERT INTO users (id, name, email, created_at, updated_at) VALUES \
+           (9701, 'First', 'first@example.test', now(), now()), \
+           (9702, 'Second', 'second@example.test', now(), now()); \
+         INSERT INTO projects (id, name, repo_name, repo_owner, directory, main_branch, preset, \
+           slug, created_at, updated_at) VALUES \
+           (9711, 'One', 'repo', 'owner', '/', 'main', 'nodejs', 'one', now(), now()), \
+           (9712, 'Two', 'repo', 'owner', '/', 'main', 'nodejs', 'two', now(), now()), \
+           (9713, 'Three', 'repo', 'owner', '/', 'main', 'nodejs', 'three', now(), now()); \
+         INSERT INTO audit_logs (user_id, user_agent, operation_type, audit_date, created_at, data) \
+         VALUES \
+           (9701, 'test', 'PROJECT_CREATED', now() - interval '2 days', now() - interval '2 days', \
+            '{\"context\":{\"user_id\":9701},\"project_id\":9711,\"project_name\":\"One\"}'), \
+           (9702, 'test', 'PROJECT_CREATED', now() - interval '1 day', now() - interval '1 day', \
+            '{\"context\":{\"user_id\":9702},\"project_id\":9711}'), \
+           (9702, 'test', 'PROJECT_CREATED', now(), now(), \
+            '{\"context\":{\"user_id\":9702},\"project_id\":9712}'), \
+           (9701, 'test', 'PROJECT_CREATED', now(), now(), 'not json'), \
+           (9701, 'test', 'PROJECT_CREATED', now(), now(), '{\"project_id\":999999}'), \
+           (9701, 'test', 'PROJECT_UPDATED', now(), now(), '{\"project_id\":9713}'); \
+         INSERT INTO teams (id, name, slug, created_by, created_at, updated_at) VALUES \
+           (9721, 'Ops', 'ops-direct-access-test', 9701, now(), now()), \
+           (9722, 'Lookalike', 'project-9712-direct-access', 9701, now(), now());",
+    )
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    assert!(column_exists(&db, "teams", "project_id").await?);
+    let creators: Vec<(i32, i32)> = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT project_id, user_id FROM project_creators ORDER BY project_id".to_string(),
+        ))
+        .await?
+        .iter()
+        .map(|row| {
+            Ok((
+                row.try_get::<i32>("", "project_id")?,
+                row.try_get::<i32>("", "user_id")?,
+            ))
+        })
+        .collect::<Result<_, sea_orm::DbErr>>()?;
+    assert_eq!(
+        creators,
+        vec![(9711, 9701), (9712, 9702)],
+        "the earliest creation row wins; updates, unknown projects and bad payloads are skipped"
+    );
+    let team = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT project_id FROM teams WHERE id = 9721".to_string(),
+        ))
+        .await?
+        .expect("team row");
+    assert_eq!(team.try_get::<Option<i32>>("", "project_id")?, None);
+
+    // One direct-access team per project.
+    db.execute_unprepared(
+        "INSERT INTO teams (id, name, slug, description, created_by, project_id, created_at, \
+           updated_at) \
+         VALUES (9723, 'One (direct access)', 'project-9711-direct-access', \
+           'People given access to project ''one'' directly by its owners. Managed from the \
+            project''s access settings.', 9701, 9711, now(), now()); \
+         INSERT INTO project_team_access (project_id, team_id, role, granted_by, created_at, \
+           updated_at) VALUES (9711, 9723, 'owner', 9701, now(), now());",
+    )
+    .await?;
+    assert!(db
+        .execute_unprepared(
+            "INSERT INTO teams (name, slug, created_by, project_id, created_at, updated_at) \
+             VALUES ('Again', 'again-9711', 9701, 9711, now(), now())",
+        )
+        .await
+        .is_err());
+
+    roll_back_through(&db, target).await?;
+    assert!(!column_exists(&db, "teams", "project_id").await?);
+    let creators_table = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT to_regclass('project_creators') IS NULL AS gone".to_string(),
+        ))
+        .await?
+        .expect("one row");
+    assert!(creators_table.try_get::<bool>("", "gone")?);
+    let teams_left = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM teams WHERE id = 9721 OR slug = 'project-9711-direct-access'"
+                .to_string(),
+        ))
+        .await?
+        .expect("one row");
+    assert_eq!(
+        teams_left.try_get::<i64>("", "n")?,
+        2,
+        "teams survive the rollback"
+    );
+
+    Migrator::up(&db, Some(1)).await?;
+    assert!(column_exists(&db, "teams", "project_id").await?);
+    // The direct-access team is bound to its project again, so its members
+    // stay manageable; ordinary teams, even one with a lookalike slug, are not.
+    let bound: Vec<(i32, Option<i32>)> = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT id, project_id FROM teams WHERE id IN (9721, 9722, 9723) ORDER BY id"
+                .to_string(),
+        ))
+        .await?
+        .iter()
+        .map(|row| {
+            Ok((
+                row.try_get::<i32>("", "id")?,
+                row.try_get::<Option<i32>>("", "project_id")?,
+            ))
+        })
+        .collect::<Result<_, sea_orm::DbErr>>()?;
+    assert_eq!(bound, vec![(9721, None), (9722, None), (9723, Some(9711))]);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// m20261207_000003 — database_backups, database_backup_schedules, database_restores
+// ---------------------------------------------------------------------------
+
+/// Per-database backups: the three tables are created, only one backup per
+/// database (and one restore per target database) may be active at a time,
+/// a project's rows go with it, and `down` removes the tables.
+#[tokio::test]
+async fn test_create_database_backups_migration_up_down_up() -> anyhow::Result<()> {
+    let container = start_pg_container!("test_create_database_backups_migration_up_down_up");
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+
+    let target = "m20261207_000003_create_database_backups";
+    let pre_target_count = Migrator::migrations()
+        .iter()
+        .position(|m| m.name() == target)
+        .unwrap_or_else(|| panic!("migration {target} not registered"));
+    Migrator::up(&db, Some(pre_target_count as u32)).await?;
+    for table in [
+        "database_backups",
+        "database_backup_schedules",
+        "database_restores",
+    ] {
+        assert!(!table_exists(&db, table).await?, "{table} before up");
+    }
+
+    Migrator::up(&db, Some(1)).await?;
+    for table in [
+        "database_backups",
+        "database_backup_schedules",
+        "database_restores",
+    ] {
+        assert!(table_exists(&db, table).await?, "{table} after up");
+    }
+
+    db.execute_unprepared(
+        "INSERT INTO projects (id,name,repo_name,repo_owner,directory,main_branch,preset,slug,\
+         created_at,updated_at) VALUES (9701,'Shop','repo','owner','/','main','nodejs',\
+         'shop',now(),now());
+         INSERT INTO external_services (id, name, service_type, status, topology, created_at, \
+         updated_at) VALUES (9701, 'shared-pg', 'postgres', 'running', 'standalone', now(), now());
+         INSERT INTO database_backup_schedules (id, project_id, service_id, database_name, \
+         cron_expression, retention_days) VALUES (9701, 9701, 9701, 'shop', '0 0 3 * * *', 14);
+         INSERT INTO database_backups (project_id, service_id, database_name, engine, format, \
+         status, trigger, schedule_id) VALUES \
+         (9701, 9701, 'shop', 'postgres', 'pg_custom', 'running', 'scheduled', 9701), \
+         (9701, 9701, 'shop', 'postgres', 'pg_custom', 'completed', 'manual', NULL);",
+    )
+    .await?;
+    assert!(
+        db.execute_unprepared(
+            "INSERT INTO database_backups (project_id, service_id, database_name, engine, format, \
+             status, trigger) VALUES (9701, 9701, 'shop', 'postgres', 'pg_custom', 'pending', \
+             'manual')",
+        )
+        .await
+        .is_err(),
+        "a second active backup of the same database is refused"
+    );
+    db.execute_unprepared(
+        "INSERT INTO database_backups (project_id, service_id, database_name, engine, format, \
+         status, trigger) VALUES (9701, 9701, 'other', 'postgres', 'pg_custom', 'pending', \
+         'manual');
+         INSERT INTO database_restores (project_id, service_id, source_database, \
+         target_database, status) VALUES (9701, 9701, 'shop', 'shop_restored', 'running');",
+    )
+    .await?;
+    assert!(
+        db.execute_unprepared(
+            "INSERT INTO database_restores (project_id, service_id, source_database, \
+             target_database, status) VALUES (9701, 9701, 'shop', 'shop_restored', 'pending')",
+        )
+        .await
+        .is_err(),
+        "a second active restore into the same database is refused"
+    );
+    assert!(
+        db.execute_unprepared(
+            "INSERT INTO database_backup_schedules (project_id, service_id, database_name, \
+             cron_expression, retention_days) VALUES (9701, 9701, 'shop', '0 0 4 * * *', 7)",
+        )
+        .await
+        .is_err(),
+        "one schedule per project and database"
+    );
+    let row = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT cardinality(authorized_project_ids) AS n FROM database_backup_schedules \
+             WHERE id = 9701"
+                .to_string(),
+        ))
+        .await?
+        .expect("the schedule exists");
+    assert_eq!(
+        row.try_get::<i32>("", "n")?,
+        0,
+        "a schedule authorizes no other project by default"
+    );
+    let row = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT pg_get_indexdef('database_backups_deleting_idx'::regclass) AS def".to_string(),
+        ))
+        .await?
+        .expect("the abandoned-delete index exists");
+    let definition = row.try_get::<String>("", "def")?;
+    assert!(
+        definition.contains("(deletion_claimed_at)")
+            && definition.contains("WHERE ((status)::text = 'deleting'::text)"),
+        "retention finds abandoned deletes through a partial index: {definition}"
+    );
+
+    db.execute_unprepared("DELETE FROM database_backup_schedules WHERE id = 9701")
+        .await?;
+    let row = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM database_backups WHERE schedule_id IS NULL".to_string(),
+        ))
+        .await?
+        .expect("count returns one row");
+    assert_eq!(
+        row.try_get::<i64>("", "n")?,
+        3,
+        "deleting a schedule keeps its backups"
+    );
+
+    db.execute_unprepared("DELETE FROM projects WHERE id = 9701")
+        .await?;
+    let row = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT (SELECT count(*) FROM database_backups) + \
+             (SELECT count(*) FROM database_restores) AS n"
+                .to_string(),
+        ))
+        .await?
+        .expect("count returns one row");
+    assert_eq!(
+        row.try_get::<i64>("", "n")?,
+        0,
+        "a project's rows go with it"
+    );
+
+    roll_back_through(&db, target).await?;
+    for table in [
+        "database_backups",
+        "database_backup_schedules",
+        "database_restores",
+    ] {
+        assert!(!table_exists(&db, table).await?, "{table} after down");
+    }
+    Migrator::up(&db, Some(1)).await?;
+    assert!(table_exists(&db, "database_backups").await?);
     Ok(())
 }
