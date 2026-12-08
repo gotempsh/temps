@@ -46,7 +46,8 @@ const impact: ImpactResponse = {
 
 test('a card opened during the first hour loads once the hour is up', async () => {
   const mock = mockApi({
-    'GET /projects/4/insights/deployments/31/impact': () => jsonResponse(impact),
+    'GET /projects/4/insights/deployments/31/impact': () =>
+      jsonResponse(impact),
     'GET /projects/4/analytics/goals': () =>
       jsonResponse({ items: [], page: 1, page_size: 100, total: 0 }),
   })
@@ -72,7 +73,9 @@ test('a card opened during the first hour loads once the hour is up', async () =
     timeout: 4_000,
   })
   expect(
-    mock.calls.some((c) => c.path === '/projects/4/insights/deployments/31/impact')
+    mock.calls.some(
+      (c) => c.path === '/projects/4/insights/deployments/31/impact'
+    )
   ).toBe(true)
   mock.restore()
 })
