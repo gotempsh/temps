@@ -29947,6 +29947,42 @@ export type ProjectAccessResponse = {
     updated_at: string;
 };
 
+export type ProjectAiUsageQuery = {
+    /**
+     * ISO 8601 start time (defaults to 24h ago)
+     */
+    from?: string | null;
+    /**
+     * ISO 8601 end time (defaults to now)
+     */
+    to?: string | null;
+};
+
+/**
+ * What one project's apps used through the AI gateway, and the limits that
+ * apply to it.
+ */
+export type ProjectAiUsageResponse = {
+    /**
+     * Start of the window `usage` covers.
+     */
+    from: string;
+    /**
+     * The project's limits as stored and as enforced, and its spend so far
+     * this UTC month.
+     */
+    limits: ProjectLimitsResponse;
+    project_id: number;
+    /**
+     * End of the window `usage` covers.
+     */
+    to: string;
+    /**
+     * Requests made with the project's deployment tokens in the window.
+     */
+    usage: UsageSummary;
+};
+
 /**
  * Analytics traffic settings for a project.
  */
@@ -83996,6 +84032,57 @@ export type StreamStructuredOutputResponses = {
      */
     200: unknown;
 };
+
+export type GetProjectAiUsageData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: {
+        /**
+         * ISO 8601 start time (defaults to 24h ago)
+         */
+        from?: string;
+        /**
+         * ISO 8601 end time (defaults to now)
+         */
+        to?: string;
+    };
+    url: '/projects/{project_id}/ai/usage';
+};
+
+export type GetProjectAiUsageErrors = {
+    /**
+     * Invalid time range
+     */
+    400: ProblemDetails;
+    /**
+     * Unauthorized
+     */
+    401: ProblemDetails;
+    /**
+     * The caller may not read this project
+     */
+    403: ProblemDetails;
+    /**
+     * Usage or limits could not be read
+     */
+    500: ProblemDetails;
+};
+
+export type GetProjectAiUsageError = GetProjectAiUsageErrors[keyof GetProjectAiUsageErrors];
+
+export type GetProjectAiUsageResponses = {
+    /**
+     * The project's AI usage in the window, its limits and this month's spend
+     */
+    200: ProjectAiUsageResponse;
+};
+
+export type GetProjectAiUsageResponse = GetProjectAiUsageResponses[keyof GetProjectAiUsageResponses];
 
 export type ListProjectAlarmsData = {
     body?: never;

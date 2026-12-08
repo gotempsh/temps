@@ -63317,6 +63317,60 @@
         ],
         "type": "object"
       },
+      "ProjectAiUsageQuery": {
+        "properties": {
+          "from": {
+            "description": "ISO 8601 start time (defaults to 24h ago)",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "to": {
+            "description": "ISO 8601 end time (defaults to now)",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ProjectAiUsageResponse": {
+        "description": "What one project's apps used through the AI gateway, and the limits that\napply to it.",
+        "properties": {
+          "from": {
+            "description": "Start of the window `usage` covers.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/ProjectLimitsResponse",
+            "description": "The project's limits as stored and as enforced, and its spend so far\nthis UTC month."
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "to": {
+            "description": "End of the window `usage` covers.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/UsageSummary",
+            "description": "Requests made with the project's deployment tokens in the window."
+          }
+        },
+        "required": [
+          "project_id",
+          "from",
+          "to",
+          "usage",
+          "limits"
+        ],
+        "type": "object"
+      },
       "ProjectAnalyticsSettingsResponse": {
         "description": "Analytics traffic settings for a project.",
         "properties": {
@@ -161246,6 +161300,101 @@
         ],
         "tags": [
           "AI Gateway"
+        ]
+      }
+    },
+    "/projects/{project_id}/ai/usage": {
+      "get": {
+        "operationId": "get_project_ai_usage",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "ISO 8601 start time (defaults to 24h ago)",
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "ISO 8601 end time (defaults to now)",
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectAiUsageResponse"
+                }
+              }
+            },
+            "description": "The project's AI usage in the window, its limits and this month's spend"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid time range"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The caller may not read this project"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Usage or limits could not be read"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "AI Gateway Usage"
         ]
       }
     },

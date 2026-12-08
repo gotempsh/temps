@@ -306,7 +306,7 @@ async fn update_instance_limits(
     Ok(Json(LimitSettingsBody::from(saved)))
 }
 
-async fn project_limits_response(
+pub(crate) async fn project_limits_response(
     app_state: &AiGatewayAppState,
     project_id: i32,
 ) -> Result<ProjectLimitsResponse, Problem> {
