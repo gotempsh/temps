@@ -1368,3 +1368,277 @@ async fn deleting_a_person_removes_their_text_from_error_groups_and_notification
         "Bob's notification and the other project's stay"
     );
 }
+
+/// Mail sent to `address`, and a billing customer `customer` with a
+/// payment, a subscription and the provider's customer record.
+async fn seed_mail_and_billing(db: &DatabaseConnection, p: i32, address: &str, customer: &str) {
+    exec(
+        db,
+        "INSERT INTO emails (id, project_id, from_address, to_addresses, subject, status, created_at, \
+                             track_opens, track_clicks, open_count, click_count) \
+         VALUES (gen_random_uuid(), $1, 'hello@site.example', $2, 'Invoice', 'sent', now(), true, true, 0, 0)",
+        vec![p.into(), serde_json::json!([address]).into()],
+    )
+    .await;
+    // One active integration per project.
+    let integration = scalar(
+        db,
+        "WITH made AS ( \
+             INSERT INTO revenue_integrations (project_id, provider, webhook_path_token, \
+                                               webhook_signing_secret_encrypted, status, created_at, updated_at) \
+             SELECT $1, 'stripe', 'tok-' || $2, 'enc', 'active', now(), now() \
+             WHERE NOT EXISTS (SELECT 1 FROM revenue_integrations WHERE project_id = $1) \
+             RETURNING id \
+         ) \
+         SELECT id::bigint AS n FROM made \
+         UNION ALL SELECT id::bigint FROM revenue_integrations WHERE project_id = $1 LIMIT 1",
+        vec![p.into(), customer.into()],
+    )
+    .await as i32;
+    exec(
+        db,
+        "INSERT INTO revenue_events (project_id, integration_id, provider, provider_event_id, event_type, customer_ref, \
+                                     subscription_ref, amount_minor, currency, occurred_at, payload, created_at) \
+         VALUES ($1, $2, 'stripe', 'evt-' || $3, 'payment_succeeded', $3, 'sub-' || $3, 1500, 'EUR', now(), \
+                 '{}'::jsonb, now())",
+        vec![p.into(), integration.into(), customer.into()],
+    )
+    .await;
+    exec(
+        db,
+        "INSERT INTO revenue_subscriptions_state (project_id, integration_id, provider, provider_subscription_id, \
+                                                  customer_ref, status, mrr_minor, currency) \
+         VALUES ($1, $2, 'stripe', 'sub-' || $3, $3, 'active', 2500, 'eur')",
+        vec![p.into(), integration.into(), customer.into()],
+    )
+    .await;
+    exec(
+        db,
+        "INSERT INTO revenue_customers_state (project_id, integration_id, provider, provider_customer_ref) \
+         VALUES ($1, $2, 'stripe', $3)",
+        vec![p.into(), integration.into(), customer.into()],
+    )
+    .await;
+}
+
+/// (mails to `address`, payments, subscriptions and customers of `customer`).
+async fn mail_and_billing_left(
+    db: &DatabaseConnection,
+    p: i32,
+    address: &str,
+    customer: &str,
+) -> (i64, i64, i64, i64) {
+    let of = |sql: &'static str, value: &str| {
+        let value = value.to_string();
+        async move { scalar(db, sql, vec![p.into(), value.into()]).await }
+    };
+    (
+        of(
+            "SELECT COUNT(*)::bigint AS n FROM emails WHERE project_id = $1 AND to_addresses ? $2",
+            address,
+        )
+        .await,
+        of(
+            "SELECT COUNT(*)::bigint AS n FROM revenue_events WHERE project_id = $1 AND customer_ref = $2",
+            customer,
+        )
+        .await,
+        of(
+            "SELECT COUNT(*)::bigint AS n FROM revenue_subscriptions_state WHERE project_id = $1 AND customer_ref = $2",
+            customer,
+        )
+        .await,
+        of(
+            "SELECT COUNT(*)::bigint AS n FROM revenue_customers_state \
+             WHERE project_id = $1 AND provider_customer_ref = $2",
+            customer,
+        )
+        .await,
+    )
+}
+
+async fn delete_person(
+    db: &Arc<DatabaseConnection>,
+    p: i32,
+    user_id: &str,
+) -> super::types::PersonDeletionResponse {
+    let deletions = PersonDeletionService::new(db.clone(), None);
+    let queued = deletions
+        .request(p, &PersonKey::User(user_id.into()), None)
+        .await
+        .expect("request");
+    assert!(deletions.run_once().await.expect("run"));
+    let done = deletions.get(p, queued.id).await.expect("status");
+    assert_eq!(done.status, PersonDeletionStatus::Completed, "{done:?}");
+    done
+}
+
+#[tokio::test]
+async fn traits_the_browser_claimed_do_not_erase_anyone_s_mail_or_billing() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let (p, env) = create_project(&db, "deletion-browser-traits").await;
+    // The browser identified the visitor with someone else's address and
+    // billing customer; the backend never vouched for either.
+    let laptop = create_visitor(
+        &db,
+        p,
+        env,
+        "laptop",
+        Some("u-1"),
+        Some(serde_json::json!({"email": "victim@example.com", "customer_ref": "cus_victim"})),
+        3,
+    )
+    .await;
+    exec(
+        &db,
+        "UPDATE visitor SET trait_sources = '{\"email\": \"browser\", \"customer_ref\": \"browser\"}'::jsonb \
+         WHERE id = $1",
+        vec![laptop.into()],
+    )
+    .await;
+    seed_mail_and_billing(&db, p, "victim@example.com", "cus_victim").await;
+
+    let done = delete_person(&db, p, "u-1").await;
+    assert_eq!(done.visitors_deleted, 1);
+    assert_eq!(
+        (
+            done.emails_deleted,
+            done.emails_redacted,
+            done.revenue_events_anonymized,
+            done.emails_kept,
+            done.customer_refs_kept,
+        ),
+        (0, 0, 0, 1, 1),
+        "{done:?}"
+    );
+    assert_eq!(
+        mail_and_billing_left(&db, p, "victim@example.com", "cus_victim").await,
+        (1, 1, 1, 1)
+    );
+}
+
+#[tokio::test]
+async fn a_billing_customer_two_people_share_survives_deleting_one_of_them() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let (p, env) = create_project(&db, "deletion-shared-customer").await;
+    // Two people of one company, both vouched for by the backend with the
+    // company's billing customer.
+    for (key, user, email) in [
+        ("ana", "u-ana", "ana@company.example"),
+        ("bob", "u-bob", "bob@company.example"),
+    ] {
+        create_visitor(
+            &db,
+            p,
+            env,
+            key,
+            Some(user),
+            Some(serde_json::json!({"email": email, "customer_ref": "cus_company"})),
+            3,
+        )
+        .await;
+    }
+    seed_mail_and_billing(&db, p, "ana@company.example", "cus_company").await;
+    seed_mail_and_billing(&db, p, "bob@company.example", "cus_bob_only").await;
+
+    let done = delete_person(&db, p, "u-ana").await;
+    assert_eq!(
+        (
+            done.emails_deleted,
+            done.revenue_events_anonymized,
+            done.emails_kept,
+            done.customer_refs_kept,
+        ),
+        (1, 0, 0, 1),
+        "{done:?}"
+    );
+    // Ana's own mail is gone; the company's billing stays for Bob.
+    assert_eq!(
+        mail_and_billing_left(&db, p, "ana@company.example", "cus_company").await,
+        (0, 1, 1, 1)
+    );
+    assert_eq!(
+        mail_and_billing_left(&db, p, "bob@company.example", "cus_bob_only").await,
+        (1, 1, 1, 1)
+    );
+}
+
+#[tokio::test]
+async fn an_unlinked_device_does_not_carry_its_old_owner_s_traits_into_a_deletion() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let (p, env) = create_project(&db, "deletion-unlinked-device").await;
+    // A shared tablet was identified as Ana by the backend, wrongly.
+    let tablet = create_visitor(
+        &db,
+        p,
+        env,
+        "tablet",
+        Some("u-ana"),
+        Some(serde_json::json!({
+            "email": "ana@example.com",
+            "customer_ref": "cus_ana",
+            "company": "Example",
+            "utm_note": "kept"
+        })),
+        3,
+    )
+    .await;
+    exec(
+        &db,
+        "UPDATE visitor SET trait_sources = '{\"email\": \"server\", \"company\": \"server\"}'::jsonb \
+         WHERE id = $1",
+        vec![tablet.into()],
+    )
+    .await;
+    seed_mail_and_billing(&db, p, "ana@example.com", "cus_ana").await;
+
+    // Unlinked from Ana, then identified as Bob, who is later deleted.
+    let goals = Arc::new(temps_analytics_funnels::goals::AnalyticsGoalService::new(
+        db.clone(),
+    ));
+    let persons = super::service::PersonService::new(db.clone(), goals);
+    let unlinked = persons.unlink_visitor(p, tablet).await.expect("unlink");
+    assert_eq!(unlinked.previous_user_id.as_deref(), Some("u-ana"));
+    assert_eq!(
+        unlinked.traits_cleared,
+        vec!["company", "customer_ref", "email"],
+        "the identity keys and every key identify recorded"
+    );
+    assert_eq!(
+        text(
+            &db,
+            "SELECT custom_data::text || '|' || coalesce(trait_sources::text, '-') AS t FROM visitor WHERE id = $1",
+            vec![tablet.into()]
+        )
+        .await,
+        r#"{"utm_note": "kept"}|-"#
+    );
+    exec(
+        &db,
+        "UPDATE visitor SET user_id = 'u-bob', identity_source = 'server' WHERE id = $1",
+        vec![tablet.into()],
+    )
+    .await;
+
+    let done = delete_person(&db, p, "u-bob").await;
+    assert_eq!(done.visitors_deleted, 1);
+    assert_eq!(
+        (done.emails_deleted, done.revenue_events_anonymized),
+        (0, 0),
+        "{done:?}"
+    );
+    assert_eq!(
+        mail_and_billing_left(&db, p, "ana@example.com", "cus_ana").await,
+        (1, 1, 1, 1),
+        "Ana's mail and billing are not Bob's to erase"
+    );
+}

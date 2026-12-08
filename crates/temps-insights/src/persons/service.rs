@@ -145,6 +145,7 @@ struct DeviceRow {
 #[derive(Debug, FromQueryResult)]
 struct UnlinkRow {
     previous_user_id: Option<String>,
+    traits_cleared: Vec<String>,
 }
 
 /// `"Chrome on macOS (desktop)"`, or `"Unknown device"`.
@@ -704,9 +705,13 @@ impl PersonService {
         })
     }
 
-    /// Clear one visitor's `user_id`, undoing a wrong `identify`. The
-    /// visitor's events and traits stay; it is simply no longer part of the
-    /// person.
+    /// Clear one visitor's `user_id`, undoing a wrong `identify`. The traits
+    /// that identify attached go with it: the well-known identity keys and
+    /// every key `trait_sources` records as set by identify or enrichment.
+    /// Left behind, a wrong person's email or `customer_ref` would make the
+    /// device look like theirs again, and a later deletion of whoever the
+    /// device is identified as next would erase that person's mail and
+    /// billing. The visitor's events stay.
     pub async fn unlink_visitor(
         &self,
         project_id: i32,
@@ -715,13 +720,28 @@ impl PersonService {
         let mut binds = Binds::default();
         let sql = format!(
             "WITH before AS ( \
-                 SELECT id, user_id FROM visitor WHERE project_id = {project} AND id = {visitor} FOR UPDATE \
+                 SELECT id, user_id, custom_data, trait_sources FROM visitor \
+                 WHERE project_id = {project} AND id = {visitor} FOR UPDATE \
+             ), cleared AS ( \
+                 SELECT before.id, \
+                        COALESCE(array_agg(k ORDER BY k) FILTER (WHERE k IS NOT NULL), '{{}}') AS keys \
+                 FROM before LEFT JOIN LATERAL ( \
+                     SELECT k FROM jsonb_object_keys(CASE WHEN jsonb_typeof(before.custom_data) = 'object' \
+                                                          THEN before.custom_data ELSE '{{}}'::jsonb END) AS k \
+                     WHERE k = ANY({known}::text[]) \
+                        OR (jsonb_typeof(before.trait_sources) = 'object' AND before.trait_sources ? k) \
+                 ) keys ON true \
+                 GROUP BY before.id \
              ) \
-             UPDATE visitor v SET user_id = NULL, identity_source = NULL, identified_at = now() \
-             FROM before WHERE v.id = before.id \
-             RETURNING before.user_id AS previous_user_id",
+             UPDATE visitor v SET user_id = NULL, identity_source = NULL, identified_at = now(), \
+                    custom_data = CASE WHEN jsonb_typeof(v.custom_data) = 'object' \
+                                       THEN v.custom_data - cleared.keys ELSE v.custom_data END, \
+                    trait_sources = NULL \
+             FROM before JOIN cleared ON cleared.id = before.id WHERE v.id = before.id \
+             RETURNING before.user_id AS previous_user_id, cleared.keys AS traits_cleared",
             project = binds.push(project_id),
             visitor = binds.push(visitor_id),
+            known = binds.push(KNOWN_TRAITS.map(String::from).to_vec()),
         );
         let row = UnlinkRow::find_by_statement(statement(sql, binds))
             .one(self.db.as_ref())
@@ -737,6 +757,7 @@ impl PersonService {
         Ok(UnlinkVisitorResponse {
             visitor_id,
             previous_user_id: row.previous_user_id,
+            traits_cleared: row.traits_cleared,
         })
     }
 }

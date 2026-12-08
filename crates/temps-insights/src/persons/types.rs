@@ -322,6 +322,9 @@ pub struct UnlinkVisitorResponse {
     pub visitor_id: i32,
     /// The user id the visitor carried before; `None` if it had none.
     pub previous_user_id: Option<String>,
+    /// The traits removed with it (`email`, `customer_ref`, and any other
+    /// key identify or enrichment set), sorted.
+    pub traits_cleared: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -404,6 +407,14 @@ pub struct PersonDeletionResponse {
     /// Error alarms of those groups (Monitoring → Alarms), deleted with the
     /// old title.
     pub alarms_deleted: i64,
+    /// Email addresses among the person's traits whose mail was kept: the
+    /// browser set the address (so the backend never vouched for it), or a
+    /// visitor of another person in the project carries it too.
+    pub emails_kept: i64,
+    /// `customer_ref` traits whose billing records were kept, for the same
+    /// reasons: set by the browser, or shared with another person (two
+    /// people of one company can share a billing customer).
+    pub customer_refs_kept: i64,
     pub attempts: i32,
     pub last_error: Option<String>,
     /// When a `pending` job that failed a pass is tried again. Each failure

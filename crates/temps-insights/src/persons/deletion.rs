@@ -40,12 +40,16 @@
 //! uses to catch visitors identified after the request. A crashed worker's
 //! lease expires and another pass resumes.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use sea_orm::{ConnectionTrait, DatabaseConnection, FromQueryResult, TransactionTrait};
+use sea_orm::{
+    ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbErr, FromQueryResult,
+    TransactionTrait,
+};
 use sha2::{Digest, Sha256};
 use tracing::{debug, error, info, warn};
 
@@ -242,6 +246,8 @@ struct JobRow {
     error_groups_redacted: i64,
     notifications_deleted: i64,
     alarms_deleted: i64,
+    emails_kept: i64,
+    customer_refs_kept: i64,
     attempts: i32,
     last_error: Option<String>,
     retry_after: Option<DateTime<Utc>>,
@@ -256,7 +262,8 @@ const JOB_COLUMNS: &str = "id, project_id, subject_kind, user_id_sha256, visitor
      visitors_deleted, events_deleted, replays_deleted, error_events_deleted, \
      request_logs_deleted, sessions_deleted, performance_metrics_deleted, emails_deleted, \
      emails_redacted, revenue_events_anonymized, ai_usage_untagged, error_groups_redacted, \
-     notifications_deleted, alarms_deleted, attempts, last_error, retry_after, \
+     notifications_deleted, alarms_deleted, emails_kept, customer_refs_kept, attempts, \
+     last_error, retry_after, \
      replica_pending, replica_sweep_after, created_at, started_at, completed_at";
 
 impl JobRow {
@@ -282,6 +289,8 @@ impl JobRow {
             error_groups_redacted: self.error_groups_redacted,
             notifications_deleted: self.notifications_deleted,
             alarms_deleted: self.alarms_deleted,
+            emails_kept: self.emails_kept,
+            customer_refs_kept: self.customer_refs_kept,
             attempts: self.attempts,
             last_error: self.last_error,
             retry_after: self.retry_after,
@@ -349,6 +358,8 @@ pub struct DeletionProgress {
     pub error_groups_redacted: i64,
     pub notifications_deleted: i64,
     pub alarms_deleted: i64,
+    pub emails_kept: i64,
+    pub customer_refs_kept: i64,
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -364,10 +375,16 @@ struct LockedVisitor {
     first_seen: DateTime<Utc>,
     email: Option<String>,
     customer_ref: Option<String>,
+    /// The browser set the email trait (`trait_sources`), so it is the
+    /// visitor's claim, not something the backend vouched for.
+    email_from_browser: bool,
+    customer_ref_from_browser: bool,
 }
 
 /// What links a person's rows outside the visitor id: their `user:` AI
 /// tags, lower-cased email traits and `customer_ref` traits (ADR-126 D3).
+/// `emails` and `customer_refs` are only those the deletion may erase mail
+/// and billing records by (see [`TraitErasure`]).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PersonTraits {
     pub ai_tags: Vec<String>,
@@ -375,24 +392,112 @@ pub struct PersonTraits {
     pub customer_refs: Vec<String>,
 }
 
-impl PersonTraits {
-    fn of(rows: &[LockedVisitor]) -> Self {
-        fn distinct(values: impl Iterator<Item = String>) -> Vec<String> {
-            let mut values: Vec<String> = values.filter(|v| !v.trim().is_empty()).collect();
-            values.sort_unstable();
-            values.dedup();
-            values
+fn distinct(values: impl Iterator<Item = String>) -> Vec<String> {
+    let mut values: Vec<String> = values.filter(|v| !v.trim().is_empty()).collect();
+    values.sort_unstable();
+    values.dedup();
+    values
+}
+
+/// Which of a batch's email or `customer_ref` values the deletion erases
+/// mail or billing records by, and how many it keeps.
+///
+/// A trait is the person's word about themselves, and the records it
+/// matches (mail, a billing customer) exist independently of any visitor.
+/// So a value is used only when the backend vouched for it on one of the
+/// person's devices (it is not marked as set by the browser), and no
+/// visitor of another person in the project carries it: two people of one
+/// company can share a billing customer, and a browser can claim anyone's
+/// address. A value also carried by one of the person's devices in a later
+/// batch is decided there, once.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct TraitErasure {
+    erase: Vec<String>,
+    /// Values whose records were kept: set by the browser, or shared with
+    /// another person.
+    kept: i64,
+}
+
+impl TraitErasure {
+    /// `values`: each value in the batch with whether the backend vouched
+    /// for it on one of the batch's visitors. `later`: values a device of
+    /// the person in a later batch carries. `shared`: values a visitor of
+    /// another person carries.
+    fn decide(
+        values: &[(String, bool)],
+        later: &HashSet<String>,
+        shared: &HashSet<String>,
+    ) -> Self {
+        let mut vouched: HashMap<&str, bool> = HashMap::new();
+        for (value, by_backend) in values {
+            if value.trim().is_empty() {
+                continue;
+            }
+            *vouched.entry(value.as_str()).or_default() |= *by_backend;
         }
-        Self {
-            ai_tags: distinct(
-                rows.iter()
-                    .filter_map(|r| r.user_id.as_ref())
-                    .map(|id| format!("{PERSON_TAG_PREFIX}{id}")),
-            ),
-            emails: distinct(rows.iter().filter_map(|r| r.email.clone())),
-            customer_refs: distinct(rows.iter().filter_map(|r| r.customer_ref.clone())),
+        let mut out = Self::default();
+        for (value, by_backend) in vouched {
+            if later.contains(value) {
+                continue;
+            }
+            if by_backend && !shared.contains(value) {
+                out.erase.push(value.to_string());
+            } else {
+                out.kept += 1;
+            }
+        }
+        out.erase.sort_unstable();
+        out
+    }
+}
+
+#[derive(Debug, FromQueryResult)]
+struct CarriedValue {
+    value: String,
+    by_person: bool,
+    by_others: bool,
+}
+
+/// Of `values` (of `expression` over `visitor v`), those still carried
+/// outside the batch: by a device of the person (in `person`) to delete in
+/// a later batch, and by a visitor of anyone else.
+async fn carried_elsewhere(
+    txn: &DatabaseTransaction,
+    project_id: i32,
+    expression: &str,
+    values: &[String],
+    batch: &[i32],
+    person: &[i32],
+) -> Result<(HashSet<String>, HashSet<String>), DbErr> {
+    if values.is_empty() {
+        return Ok(Default::default());
+    }
+    let mut b = Binds::default();
+    let sql = format!(
+        "SELECT {expression} AS value, bool_or(v.id = ANY({person}::int4[])) AS by_person, \
+                bool_or(v.id <> ALL({person}::int4[])) AS by_others \
+         FROM visitor v WHERE v.project_id = {p} AND v.id <> ALL({batch}::int4[]) \
+           AND {expression} = ANY({values}::text[]) \
+         GROUP BY 1",
+        p = b.push(project_id),
+        person = b.push(person.to_vec()),
+        batch = b.push(batch.to_vec()),
+        values = b.push(values.to_vec()),
+    );
+    let rows = CarriedValue::find_by_statement(statement(sql, b))
+        .all(txn)
+        .await?;
+    let mut later = HashSet::new();
+    let mut shared = HashSet::new();
+    for row in rows {
+        if row.by_person {
+            later.insert(row.value.clone());
+        }
+        if row.by_others {
+            shared.insert(row.value);
         }
     }
+    Ok((later, shared))
 }
 
 /// An email address as recorded, lower-cased, from `a@b.c` or
@@ -1253,6 +1358,61 @@ impl PersonDeletionService {
         Ok(())
     }
 
+    /// The traits a batch erases mail, billing and AI usage tags by, and how
+    /// many email and `customer_ref` values it keeps (see [`TraitErasure`]).
+    async fn erasable_traits(
+        &self,
+        txn: &DatabaseTransaction,
+        job: &JobRow,
+        rows: &[LockedVisitor],
+        locked: &[i32],
+    ) -> Result<(PersonTraits, (i64, i64)), DbErr> {
+        let project_id = job.project_id;
+        let emails: Vec<(String, bool)> = rows
+            .iter()
+            .filter_map(|r| r.email.clone().map(|e| (e, !r.email_from_browser)))
+            .collect();
+        let refs: Vec<(String, bool)> = rows
+            .iter()
+            .filter_map(|r| {
+                r.customer_ref
+                    .clone()
+                    .map(|c| (c, !r.customer_ref_from_browser))
+            })
+            .collect();
+        let values = |v: &[(String, bool)]| distinct(v.iter().map(|(value, _)| value.clone()));
+        let (later, shared) = carried_elsewhere(
+            txn,
+            project_id,
+            "lower(v.custom_data ->> 'email')",
+            &values(&emails),
+            locked,
+            &job.visitor_ids,
+        )
+        .await?;
+        let email = TraitErasure::decide(&emails, &later, &shared);
+        let (later, shared) = carried_elsewhere(
+            txn,
+            project_id,
+            "(v.custom_data ->> 'customer_ref')",
+            &values(&refs),
+            locked,
+            &job.visitor_ids,
+        )
+        .await?;
+        let billing = TraitErasure::decide(&refs, &later, &shared);
+        let traits = PersonTraits {
+            ai_tags: distinct(
+                rows.iter()
+                    .filter_map(|r| r.user_id.as_ref())
+                    .map(|id| format!("{PERSON_TAG_PREFIX}{id}")),
+            ),
+            emails: email.erase,
+            customer_refs: billing.erase,
+        };
+        Ok((traits, (email.kept, billing.kept)))
+    }
+
     /// Delete one batch of visitors in one transaction, recording progress
     /// and the replica purge still owed in the same commit.
     async fn delete_batch(
@@ -1292,7 +1452,10 @@ impl PersonDeletionService {
         let mut b = Binds::default();
         let sql = format!(
             "SELECT id, user_id, first_seen, lower(custom_data ->> 'email') AS email, \
-                    (custom_data ->> 'customer_ref') AS customer_ref \
+                    (custom_data ->> 'customer_ref') AS customer_ref, \
+                    (trait_sources ->> 'email') IS NOT DISTINCT FROM 'browser' AS email_from_browser, \
+                    (trait_sources ->> 'customer_ref') IS NOT DISTINCT FROM 'browser' \
+                        AS customer_ref_from_browser \
              FROM visitor WHERE project_id = {} AND id = ANY({}::int4[]) ORDER BY id FOR UPDATE",
             b.push(project_id),
             b.push(visitor_ids.to_vec())
@@ -1305,7 +1468,13 @@ impl PersonDeletionService {
             return Ok(DeletionProgress::default());
         };
         let locked: Vec<i32> = rows.iter().map(|r| r.id).collect();
-        let traits = PersonTraits::of(&rows);
+        let (traits, kept) = self
+            .erasable_traits(&txn, job, &rows, &locked)
+            .await
+            .map_err(InsightsError::db(
+                project_id,
+                op("check who else carries the traits"),
+            ))?;
         if self.replica.is_some() {
             temps_analytics_backend::retention::lock_event_delivery(&txn, true)
                 .await
@@ -1333,9 +1502,11 @@ impl PersonDeletionService {
         } else {
             Vec::new()
         };
-        let progress = delete_person_rows(&txn, project_id, &locked, since, &traits)
+        let mut progress = delete_person_rows(&txn, project_id, &locked, since, &traits)
             .await
             .map_err(|(what, e)| InsightsError::db(project_id, op(what))(e))?;
+        progress.emails_kept = kept.0;
+        progress.customer_refs_kept = kept.1;
         let owed: Vec<i32> = if self.replica.is_some() {
             locked
         } else {
@@ -1355,6 +1526,7 @@ impl PersonDeletionService {
                  error_groups_redacted = error_groups_redacted + {}, \
                  notifications_deleted = notifications_deleted + {}, \
                  alarms_deleted = alarms_deleted + {}, \
+                 emails_kept = emails_kept + {}, customer_refs_kept = customer_refs_kept + {}, \
                  replica_pending = ARRAY(SELECT DISTINCT v FROM unnest(replica_pending || {}::int4[]) AS v), \
                  replica_sessions_pending = \
                      ARRAY(SELECT DISTINCT v FROM unnest(replica_sessions_pending || {}::int4[]) AS v), \
@@ -1374,6 +1546,8 @@ impl PersonDeletionService {
             b.push(progress.error_groups_redacted),
             b.push(progress.notifications_deleted),
             b.push(progress.alarms_deleted),
+            b.push(progress.emails_kept),
+            b.push(progress.customer_refs_kept),
             b.push(owed),
             b.push(owed_sessions),
             b.push(job.id),
@@ -1543,6 +1717,27 @@ mod tests {
     use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
     use std::collections::BTreeMap;
 
+    #[test]
+    fn only_backend_vouched_values_nobody_else_carries_are_erased() {
+        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<HashSet<_>>();
+        let values = [
+            ("vouched".to_string(), true),
+            ("claimed".to_string(), false),
+            // Claimed on one device, vouched on another: vouched.
+            ("mixed".to_string(), false),
+            ("mixed".to_string(), true),
+            ("shared".to_string(), true),
+            ("later".to_string(), true),
+            ("  ".to_string(), true),
+        ];
+        let decided = TraitErasure::decide(&values, &set(&["later"]), &set(&["shared"]));
+        assert_eq!(decided.erase, vec!["mixed", "vouched"]);
+        assert_eq!(
+            decided.kept, 2,
+            "claimed and shared; later is decided later"
+        );
+    }
+
     fn job_row(id: i32, status: &str) -> BTreeMap<String, sea_orm::Value> {
         let now = Utc::now();
         BTreeMap::from([
@@ -1566,6 +1761,8 @@ mod tests {
             ("error_groups_redacted".to_string(), 0i64.into()),
             ("notifications_deleted".to_string(), 0i64.into()),
             ("alarms_deleted".to_string(), 0i64.into()),
+            ("emails_kept".to_string(), 0i64.into()),
+            ("customer_refs_kept".to_string(), 0i64.into()),
             ("attempts".to_string(), 1.into()),
             ("last_error".to_string(), Option::<String>::None.into()),
             (
@@ -1598,6 +1795,8 @@ mod tests {
             ("first_seen".to_string(), Utc::now().into()),
             ("email".to_string(), Option::<String>::None.into()),
             ("customer_ref".to_string(), Option::<String>::None.into()),
+            ("email_from_browser".to_string(), false.into()),
+            ("customer_ref_from_browser".to_string(), false.into()),
         ])
     }
 

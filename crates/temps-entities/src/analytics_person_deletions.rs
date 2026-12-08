@@ -52,6 +52,11 @@ pub struct Model {
     pub notifications_deleted: i64,
     /// Error alarms of those groups, deleted with the old title.
     pub alarms_deleted: i64,
+    /// Email traits whose mail was kept: set by the browser, or shared with
+    /// another person.
+    pub emails_kept: i64,
+    /// `customer_ref` traits whose billing records were kept, likewise.
+    pub customer_refs_kept: i64,
     pub attempts: i32,
     pub last_error: Option<String>,
     /// A worker owns the job until this time; another may take it after.

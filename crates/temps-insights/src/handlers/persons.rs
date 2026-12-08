@@ -723,6 +723,8 @@ mod tests {
             ("error_groups_redacted".to_string(), 0i64.into()),
             ("notifications_deleted".to_string(), 0i64.into()),
             ("alarms_deleted".to_string(), 0i64.into()),
+            ("emails_kept".to_string(), 0i64.into()),
+            ("customer_refs_kept".to_string(), 0i64.into()),
             ("attempts".to_string(), 0.into()),
             ("last_error".to_string(), Option::<String>::None.into()),
             (

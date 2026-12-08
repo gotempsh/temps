@@ -33,8 +33,16 @@ export function deletionCounts(
     { label: 'Emails deleted', value: fmtNumber(record.emails_deleted) },
     { label: 'Emails redacted', value: fmtNumber(record.emails_redacted) },
     {
+      label: 'Email addresses kept',
+      value: fmtNumber(record.emails_kept),
+    },
+    {
       label: 'Revenue records anonymised',
       value: fmtNumber(record.revenue_events_anonymized),
+    },
+    {
+      label: 'Billing customers kept',
+      value: fmtNumber(record.customer_refs_kept),
     },
     {
       label: 'AI usage rows untagged',

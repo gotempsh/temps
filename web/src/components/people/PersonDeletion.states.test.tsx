@@ -27,6 +27,8 @@ function record(
     error_groups_redacted: 1,
     notifications_deleted: 1,
     alarms_deleted: 1,
+    emails_kept: 0,
+    customer_refs_kept: 0,
     request_logs_deleted: 9,
     sessions_deleted: 4,
     performance_metrics_deleted: 6,
