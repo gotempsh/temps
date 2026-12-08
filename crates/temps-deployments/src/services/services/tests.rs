@@ -7205,3 +7205,157 @@ async fn stop_and_restart_container_give_it_the_environment_stop_timeout(
         .await?;
     Ok(())
 }
+
+/// A deployer whose stop of `slow` waits until `release` is notified, and
+/// whose stop of anything else answers at once. Everything else is refused:
+/// a teardown must not need it.
+struct SlowStopDeployer {
+    slow: String,
+    release: Arc<tokio::sync::Notify>,
+}
+
+fn not_used(operation: &str) -> temps_deployer::DeployerError {
+    temps_deployer::DeployerError::Other(format!("{operation} is not used by this test"))
+}
+
+#[async_trait::async_trait]
+impl temps_deployer::ContainerDeployer for SlowStopDeployer {
+    async fn exec_in_container(
+        &self,
+        _: &str,
+        _: Vec<String>,
+        _: std::time::Duration,
+    ) -> Result<temps_deployer::ExecResult, temps_deployer::DeployerError> {
+        Err(not_used("exec"))
+    }
+    async fn deploy_container(
+        &self,
+        _: temps_deployer::DeployRequest,
+    ) -> Result<temps_deployer::DeployResult, temps_deployer::DeployerError> {
+        Err(not_used("deploy"))
+    }
+    async fn start_container(&self, _: &str) -> Result<(), temps_deployer::DeployerError> {
+        Err(not_used("start"))
+    }
+    async fn stop_container(&self, _: &str) -> Result<(), temps_deployer::DeployerError> {
+        Err(not_used("a stop without a grace period"))
+    }
+    async fn stop_container_with_grace(
+        &self,
+        container_id: &str,
+        _: std::time::Duration,
+    ) -> Result<(), temps_deployer::DeployerError> {
+        if container_id == self.slow {
+            self.release.notified().await;
+        }
+        Ok(())
+    }
+    async fn pause_container(&self, _: &str) -> Result<(), temps_deployer::DeployerError> {
+        Err(not_used("pause"))
+    }
+    async fn resume_container(&self, _: &str) -> Result<(), temps_deployer::DeployerError> {
+        Err(not_used("resume"))
+    }
+    async fn remove_container(&self, _: &str) -> Result<(), temps_deployer::DeployerError> {
+        Err(not_used("remove"))
+    }
+    async fn get_container_info(
+        &self,
+        _: &str,
+    ) -> Result<temps_deployer::ContainerInfo, temps_deployer::DeployerError> {
+        Err(not_used("info"))
+    }
+    async fn get_container_stats(
+        &self,
+        _: &str,
+    ) -> Result<temps_deployer::ContainerStats, temps_deployer::DeployerError> {
+        Err(not_used("stats"))
+    }
+    async fn list_containers(
+        &self,
+    ) -> Result<Vec<temps_deployer::ContainerInfo>, temps_deployer::DeployerError> {
+        Err(not_used("list"))
+    }
+    async fn get_container_logs(&self, _: &str) -> Result<String, temps_deployer::DeployerError> {
+        Err(not_used("logs"))
+    }
+    async fn stream_container_logs(
+        &self,
+        _: &str,
+    ) -> Result<Box<dyn futures::Stream<Item = String> + Unpin + Send>, temps_deployer::DeployerError>
+    {
+        Err(not_used("log stream"))
+    }
+    async fn image_exists(&self, _: &str) -> Result<bool, temps_deployer::DeployerError> {
+        Err(not_used("image lookup"))
+    }
+}
+
+/// While one replica drains for its whole stop timeout, a replica that has
+/// already stopped is recorded as stopped, so the health monitor does not
+/// read its exit as a crash.
+#[tokio::test]
+async fn teardown_records_each_replica_as_soon_as_it_stops(
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !database_integration_tests_available().await {
+        eprintln!("Docker unavailable; skipping incremental teardown integration test");
+        return Ok(());
+    }
+    let test_db = TestDatabase::with_migrations().await?;
+    let db = test_db.connection_arc();
+    let (_project, _environment, deployment, fast) = setup_test_deployment(&db).await?;
+    let mut slow: deployment_containers::ActiveModel = fast.clone().into();
+    slow.id = sea_orm::ActiveValue::NotSet;
+    slow.container_id = Set("container-draining".to_string());
+    slow.container_name = Set("container-draining".to_string());
+    let slow = slow.insert(db.as_ref()).await?;
+
+    let release = Arc::new(tokio::sync::Notify::new());
+    let deployer = SlowStopDeployer {
+        slow: slow.container_id.clone(),
+        release: release.clone(),
+    };
+    let service = Arc::new(create_cleanup_service_for_test(
+        db.clone(),
+        Arc::new(deployer),
+    ));
+    let teardown = tokio::spawn({
+        let service = service.clone();
+        let (project_id, deployment_id) = (deployment.project_id, deployment.id);
+        async move { service.teardown_deployment(project_id, deployment_id).await }
+    });
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let row = deployment_containers::Entity::find_by_id(fast.id)
+            .one(db.as_ref())
+            .await?
+            .ok_or("fast container row")?;
+        if row.deleted_at.is_some() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the replica that stopped was not recorded while the other one drained"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        !teardown.is_finished(),
+        "the draining replica is still stopping"
+    );
+    let draining = deployment_containers::Entity::find_by_id(slow.id)
+        .one(db.as_ref())
+        .await?
+        .ok_or("draining container row")?;
+    assert!(draining.deleted_at.is_none());
+
+    release.notify_one();
+    teardown.await??;
+    let deployment = deployments::Entity::find_by_id(deployment.id)
+        .one(db.as_ref())
+        .await?
+        .ok_or("deployment row")?;
+    assert_eq!(deployment.state, "stopped");
+    Ok(())
+}

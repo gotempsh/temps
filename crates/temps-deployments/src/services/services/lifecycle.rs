@@ -22,6 +22,12 @@ const RESUMABLE_DEPLOYMENT_STATES: &[&str] = &["paused"];
 /// it by however much the environment's stop timeout exceeds the default.
 const REPLICA_LIFECYCLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How long past its grace period a teardown waits for a workload-plane
+/// container to answer its graceful stop before retiring it anyway. Shorter
+/// than the environment teardown's own margin over the grace period, so the
+/// retirement still runs inside that ceiling.
+const PLANE_STOP_MARGIN: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// How long an environment teardown waits for one replica to stop with the
 /// default grace period before it marks the replica deleted anyway. A longer
 /// stop timeout extends it by the difference (`teardown_budget`).
@@ -93,18 +99,19 @@ impl DeploymentService {
         // concurrently, so a deployment's replicas take one grace period
         // rather than one each; a failed stop does not keep the others
         // running, and the first failure is reported once every replica was
-        // tried.
+        // tried. Each stop is recorded as soon as it lands, so a replica that
+        // exits quickly is not left looking crashed to the health monitor
+        // while another one drains; a failed write does not abandon the stops
+        // still in flight.
         let grace = environment_stop_grace(self.db.as_ref(), deployment.environment_id).await;
-        let stops: Vec<_> = futures::stream::iter(containers.into_iter().map(|container| async {
+        let mut stops = futures::stream::iter(containers.into_iter().map(|container| async {
             let result = self.stop_replica_for_teardown(&container, grace).await;
             (container, result)
         }))
-        .buffered(MAX_CONCURRENT_REPLICA_STOPS)
-        .collect()
-        .await;
+        .buffer_unordered(MAX_CONCURRENT_REPLICA_STOPS);
 
         let mut first_failure = None;
-        for (container, result) in stops {
+        while let Some((container, result)) = stops.next().await {
             if let Err(error) = result {
                 warn!(
                     deployment_id,
@@ -117,11 +124,19 @@ impl DeploymentService {
             }
 
             // Mark container as deleted
+            let container_id = container.container_id.clone();
             let mut active_container: deployment_containers::ActiveModel = container.into();
             active_container.deleted_at = Set(Some(chrono::Utc::now()));
             active_container.status = Set(Some("stopped".to_string()));
-            active_container.update(self.db.as_ref()).await?;
+            if let Err(error) = active_container.update(self.db.as_ref()).await {
+                warn!(
+                    deployment_id,
+                    container_id, "Failed to record a stopped container during teardown: {}", error
+                );
+                first_failure.get_or_insert(DeploymentError::from(error));
+            }
         }
+        drop(stops);
         if let Some(error) = first_failure {
             return Err(error);
         }
@@ -155,16 +170,30 @@ impl DeploymentService {
         .await?;
         if let Some(workload) = workload {
             // Without a reachable deployer the replica is still retired, only
-            // without its grace period.
+            // without its grace period. The graceful stop is bounded, so an
+            // unresponsive worker cannot keep the retirement from running.
             match self.deployer_for_node(container.node_id).await {
                 Ok(deployer) => {
-                    crate::services::plane_deployer::stop_replica_before_retiring(
-                        deployer.as_ref(),
-                        &container.container_id,
-                        workload,
-                        grace,
+                    if tokio::time::timeout(
+                        grace.saturating_add(PLANE_STOP_MARGIN),
+                        crate::services::plane_deployer::stop_replica_before_retiring(
+                            deployer.as_ref(),
+                            &container.container_id,
+                            workload,
+                            grace,
+                        ),
                     )
-                    .await;
+                    .await
+                    .is_err()
+                    {
+                        warn!(
+                            deployment_id = container.deployment_id,
+                            container_id = container.container_id,
+                            node_id = container.node_id,
+                            "No answer to the graceful stop of a workload-plane replica after {}s; retiring it anyway",
+                            grace.saturating_add(PLANE_STOP_MARGIN).as_secs()
+                        );
+                    }
                 }
                 Err(error) => warn!(
                     deployment_id = container.deployment_id,
@@ -405,6 +434,7 @@ impl DeploymentService {
         // short. A deployment's replicas are stopped concurrently.
         let grace = environment_stop_grace(self.db.as_ref(), env_id).await;
         let ceiling = teardown_budget(ENVIRONMENT_TEARDOWN_STOP_TIMEOUT, grace);
+        let mut write_failure = None;
 
         // Stop all containers for all deployments
         for deployment in &deployments {
@@ -414,21 +444,20 @@ impl DeploymentService {
                 .all(self.db.as_ref())
                 .await?;
 
-            let stops: Vec<_> =
-                futures::stream::iter(containers.into_iter().map(|container| async {
-                    // Stop container with timeout - don't fail the whole teardown if one container fails
-                    let result = tokio::time::timeout(
-                        ceiling,
-                        self.stop_replica_for_teardown(&container, grace),
-                    )
-                    .await;
-                    (container, result)
-                }))
-                .buffered(MAX_CONCURRENT_REPLICA_STOPS)
-                .collect()
+            // Recorded as each stop lands, for the same reason as in
+            // `teardown_deployment`.
+            let mut stops = futures::stream::iter(containers.into_iter().map(|container| async {
+                // Stop container with timeout - don't fail the whole teardown if one container fails
+                let result = tokio::time::timeout(
+                    ceiling,
+                    self.stop_replica_for_teardown(&container, grace),
+                )
                 .await;
+                (container, result)
+            }))
+            .buffer_unordered(MAX_CONCURRENT_REPLICA_STOPS);
 
-            for (container, result) in stops {
+            while let Some((container, result)) = stops.next().await {
                 match result {
                     Ok(Ok(())) => {}
                     // The plane still runs it: keep the row, so a later
@@ -453,15 +482,40 @@ impl DeploymentService {
                             container.container_id,
                             ceiling.as_secs()
                         );
+                        // Its workload may not have been retired yet: keep the
+                        // row of a plane replica (or of one that cannot be
+                        // classified) so a later cleanup retires it.
+                        let workload =
+                            crate::services::plane_deployer::deployment_replica_workload(
+                                self.db.as_ref(),
+                                container.deployment_id,
+                                &container.container_id,
+                            )
+                            .await;
+                        if !matches!(workload, Ok(None)) {
+                            continue;
+                        }
                     }
                 }
 
                 // Mark container as deleted
+                let container_id = container.container_id.clone();
                 let mut active_container: deployment_containers::ActiveModel = container.into();
                 active_container.deleted_at = Set(Some(chrono::Utc::now()));
                 active_container.status = Set(Some("stopped".to_string()));
-                active_container.update(self.db.as_ref()).await?;
+                if let Err(error) = active_container.update(self.db.as_ref()).await {
+                    warn!(
+                        environment_id = env_id,
+                        container_id,
+                        "Failed to record a stopped container during teardown: {}",
+                        error
+                    );
+                    write_failure.get_or_insert(DeploymentError::from(error));
+                }
             }
+        }
+        if let Some(error) = write_failure {
+            return Err(error);
         }
 
         // Update all deployment states to "stopped"
