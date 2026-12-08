@@ -58,6 +58,10 @@ cleanup, resource limits, migrations) and a pre-PR checklist.
 - **Hand-edit `CHANGELOG.md`.** [git-cliff](https://git-cliff.org) generates it from commit subjects at release time (concurrent edits used to conflict constantly); preview with `scripts/changelog.sh --unreleased`.
 - **Pass `--no-verify`** unless the user explicitly asks. If a hook is broken, fix the hook.
 - **Mutate Docker resources you did not create.** A host may already run a live Temps instance or operator-owned resources: never stop, remove, prune, rebuild or retag existing containers, images, volumes or networks. Tests create uniquely named resources and clean up only their own.
+- **Delete, redact or overwrite data selected by a value someone else can share or assert.** An email, a billing or customer reference, a user ID supplied by a client, a title, a name or a slug identifies nobody on its own: two people can share a customer reference, a browser can claim any email, a device keeps the traits of the person it was unlinked from, and two error groups can share a title. A row found through such a value is never erased on that evidence alone.
+  - *Select by ownership*: delete by the primary key of the record being removed or by a foreign key that proves it belongs there (`visitor_id`, `group_id`), scoped to the project the caller was authorized for.
+  - *When an attribute is the only link* (mail found by recipient address, billing state found by customer reference), erase the row only if the attribute was set by a trusted server path (not browser- or client-asserted), it is still current (unlink and merge clear what they detach), and no other surviving record in the same scope still carries it. Otherwise keep the row and report it as skipped in the operation's result.
+  - *Test the neighbour*: every deletion or redaction path has a test where an unrelated record shares the matching value and survives, untouched.
 
 ### Configuration is a column, not an environment variable
 
