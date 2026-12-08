@@ -20,6 +20,7 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 - [`analytics ai-cost`](#analytics-ai-cost)
 - [`analytics incident-impact`](#analytics-incident-impact)
 - [`analytics what-changed`](#analytics-what-changed)
+- [`analytics compare`](#analytics-compare)
 - [`analytics retention`](#analytics-retention)
 - [`analytics saved`](#analytics-saved)
 - [`analytics export`](#analytics-export)
@@ -97,6 +98,7 @@ View project analytics
 - `ai-cost` - AI gateway cost per customer and per plan, against what they pay (requests tagged 'user:<user id>')
 - `incident-impact` - Visitors, conversions and revenue an alarm or incident cost, against the same hours of earlier weeks
 - `what-changed` - Why a metric moved: deploys, flag changes, incidents, errors, routes and channels ranked as causes
+- `compare` - Visitors, sessions, page views and bounce rate against the previous period of the same length
 - `retention` - Weekly cohorts and the share of visitors returning each week after
 - `saved` - Analytics questions kept to run again, each with the path that answers it now
 - `export` - Download events, a breakdown or a funnel as CSV
@@ -870,6 +872,19 @@ Why a metric moved: deploys, flag changes, incidents, errors, routes and channel
 | `--goal-id <id>` | The goal for conversion (default the project's first) | - | No |
 | `--limit <n>` | Causes to show (default 10, at most 50) | - | No |
 | `--json` | Output in JSON format | - | No |
+
+### `analytics compare`
+
+Visitors, sessions, page views and bounce rate against the previous period of the same length
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <project>` | Project slug or ID | - | No |
+| `--period <period>` | Time period: today, <n>h, <n>d, <n>m (e.g. 1h, 24h, 7d, 30d); at most 366 days | `24h` | No |
+| `--json` | Output in JSON format | - | No |
+| `--environment-id <n>` | Only this environment of the project (an ID) | - | No |
 
 ### `analytics retention`
 
