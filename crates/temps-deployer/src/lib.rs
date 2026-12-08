@@ -78,6 +78,7 @@ mod runtime_health_coordination;
 /// so it is also reachable here.
 pub use temps_core::docker_socket_grant;
 pub mod control_plane_reach;
+pub mod direct_dial;
 pub mod metadata_egress;
 pub mod platform;
 pub mod plugin;

@@ -846,6 +846,32 @@ impl ServeCommand {
             runtime_context.clone(),
         ));
 
+        // On a host running its own workloads, the proxy dials a container at
+        // its address on its Docker network, skipping Docker's userland proxy
+        // or NAT for the published port, once the watcher started below has
+        // connected to that address itself. Until then, and wherever the host
+        // cannot reach container networks, requests use the published port.
+        // Set before the initial route load so the first routes carry it.
+        // Only with a daemon on this machine: a remote daemon's container
+        // addresses would be dialled here, where they could reach a local
+        // service instead of the container. The watcher further requires the
+        // daemon to share this host's kernel, which rules out a VM behind a
+        // local socket.
+        let docker_endpoint = crate::docker_context::docker_endpoint();
+        let runs_local_workloads = self.profile.local_workloads_enabled()
+            && runtime_context.execution_environment() == temps_core::ExecutionEnvironment::Host;
+        if runs_local_workloads && !docker_endpoint.is_local_socket() {
+            info!(
+                docker_endpoint = %docker_endpoint.describe(),
+                "Reaching containers through their published ports: the Docker daemon is not on a local socket"
+            );
+        }
+        let direct_dial = (runs_local_workloads && docker_endpoint.is_local_socket()).then(|| {
+            let registry = Arc::new(temps_routes::direct_dial::DirectDialRegistry::new());
+            route_table.set_direct_dial(registry.clone());
+            registry
+        });
+
         // Resolve Traefik label discovery config here — BEFORE the route table
         // listener's initial load is kicked off below — and tell the route
         // table which Docker network (if any) this process may serve adopted
@@ -1249,6 +1275,11 @@ impl ServeCommand {
                         .join(".temps")
                 });
             temps_ai_agents::preview_gateway::spawn_reconcile(&rt, docker, db.clone(), data_dir);
+        }
+
+        if let (Some(docker), Some(registry)) = (docker_handle.clone(), direct_dial) {
+            temps_deployer::direct_dial::DirectDialWatcher::new(docker, registry)
+                .start(rt.handle());
         }
 
         // Traefik-label discovery: adopt containers the operator already runs

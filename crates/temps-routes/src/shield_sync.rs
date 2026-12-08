@@ -697,6 +697,7 @@ mod tests {
                         tier: 0,
                         capacity: None,
                         check_health: false,
+                        direct: None,
                         pinned: None,
                         address: "192.0.2.7:32000".to_string(),
                         container_id: None,
