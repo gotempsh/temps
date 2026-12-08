@@ -154202,7 +154202,7 @@
     },
     "/platform/version": {
       "get": {
-        "description": "Readable by any authenticated caller, whatever its role or permissions, for\nthe same reason as `/.well-known/temps.json`: a tool checking \"is this\nserver new enough\" must not need a permission that reads instance\nsettings. Unlike that endpoint it never needs a Docker daemon, so it\nanswers in every profile, and it reports the release tag the update check\ncompares rather than the crate version. Always present, whether or not a\nnewer release exists (that is `GET /settings/update-status`).",
+        "description": "Readable by any authenticated caller, whatever its role or permissions, for\nthe same reason as `/.well-known/temps.json`: a tool checking \"is this\nserver new enough\" must not need a permission that reads instance\nsettings, and a key scoped to one project or environment may read it too.\nUnlike that endpoint it never needs a Docker daemon, so it answers in\nevery profile, and it reports the release tag the update check compares.\nA host that registered no build reports the crate version instead, as\n`v<crate version>`. Always present, whether or not a newer release exists\n(that is `GET /settings/update-status`).",
         "operationId": "get_platform_version",
         "responses": {
           "200": {

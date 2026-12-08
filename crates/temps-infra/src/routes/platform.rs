@@ -140,10 +140,12 @@ where
 /// Readable by any authenticated caller, whatever its role or permissions, for
 /// the same reason as `/.well-known/temps.json`: a tool checking "is this
 /// server new enough" must not need a permission that reads instance
-/// settings. Unlike that endpoint it never needs a Docker daemon, so it
-/// answers in every profile, and it reports the release tag the update check
-/// compares rather than the crate version. Always present, whether or not a
-/// newer release exists (that is `GET /settings/update-status`).
+/// settings, and a key scoped to one project or environment may read it too.
+/// Unlike that endpoint it never needs a Docker daemon, so it answers in
+/// every profile, and it reports the release tag the update check compares.
+/// A host that registered no build reports the crate version instead, as
+/// `v<crate version>`. Always present, whether or not a newer release exists
+/// (that is `GET /settings/update-status`).
 #[utoipa::path(
     get,
     path = "/platform/version",
@@ -529,7 +531,27 @@ mod tests {
             "projects-only".into(),
             8,
         );
-        for auth in [Some(key), admin()] {
+        // A key confined to one project, or one environment, reads it too.
+        let scoped = |environment_id| {
+            AuthContext::new_api_key(
+                user(),
+                None,
+                Some(vec![Permission::ProjectsRead]),
+                "scoped".into(),
+                9,
+            )
+            .with_api_key_scope(Some(
+                temps_authz::ApiKeyScope::from_ids(Some(7), environment_id)
+                    .expect("valid scope")
+                    .expect("a scope"),
+            ))
+        };
+        for auth in [
+            Some(key),
+            Some(scoped(None)),
+            Some(scoped(Some(3))),
+            admin(),
+        ] {
             let (status, body) = platform_version(auth, BUILD).await;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(body["version"], "v0.1.0-beta.67");

@@ -17004,10 +17004,12 @@ export const getPlatformVersionQueryKey = (options?: Options<GetPlatformVersionD
  * Readable by any authenticated caller, whatever its role or permissions, for
  * the same reason as `/.well-known/temps.json`: a tool checking "is this
  * server new enough" must not need a permission that reads instance
- * settings. Unlike that endpoint it never needs a Docker daemon, so it
- * answers in every profile, and it reports the release tag the update check
- * compares rather than the crate version. Always present, whether or not a
- * newer release exists (that is `GET /settings/update-status`).
+ * settings, and a key scoped to one project or environment may read it too.
+ * Unlike that endpoint it never needs a Docker daemon, so it answers in
+ * every profile, and it reports the release tag the update check compares.
+ * A host that registered no build reports the crate version instead, as
+ * `v<crate version>`. Always present, whether or not a newer release exists
+ * (that is `GET /settings/update-status`).
  */
 export const getPlatformVersionOptions = (options?: Options<GetPlatformVersionData>) => queryOptions<GetPlatformVersionResponse, DefaultError, GetPlatformVersionResponse, ReturnType<typeof getPlatformVersionQueryKey>>({
     queryFn: async ({ queryKey, signal }) => {
