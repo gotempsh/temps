@@ -3185,6 +3185,114 @@ async fn an_application_cannot_name_the_source_of_its_response() {
     }
 }
 
+/// What the proxy does to one response header for a client that accepts gzip,
+/// in Pingora's order: `adjust_upstream_modules`, then the compression ctx.
+async fn compress_for_gzip_client(content_length: &str) -> pingora_http::ResponseHeader {
+    compress_for_client("gzip", content_length).await
+}
+
+/// The same for a client that sends `accept_encoding`.
+async fn compress_for_client(
+    accept_encoding: &str,
+    content_length: &str,
+) -> pingora_http::ResponseHeader {
+    compress_for_fields(&[accept_encoding], content_length).await
+}
+
+/// The same for a client that sends one `Accept-Encoding` field per entry,
+/// through `response_filter`, which writes what the client receives.
+async fn compress_for_fields(
+    accept_encoding: &[&str],
+    content_length: &str,
+) -> pingora_http::ResponseHeader {
+    let fixture = fixture();
+    let (mut client, server) = tokio::io::duplex(4096);
+    let fields: String = accept_encoding
+        .iter()
+        .map(|value| format!("Accept-Encoding: {value}\r\n"))
+        .collect();
+    client
+        .write_all(format!("GET / HTTP/1.1\r\nHost: {HOST}\r\n{fields}\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut session = Session::new_h1(Box::new(server) as pingora_core::protocols::Stream);
+    assert!(session.read_request().await.unwrap());
+    let request = session.req_header().clone();
+    session.upstream_compression.adjust_level(6);
+    session.upstream_compression.request_filter(&request);
+    let mut ctx = fixture.lb.new_ctx();
+
+    let mut response = pingora_http::ResponseHeader::build(200, None).unwrap();
+    response
+        .insert_header("Content-Type", "application/json")
+        .unwrap();
+    response
+        .insert_header("Content-Length", content_length)
+        .unwrap();
+    fixture
+        .lb
+        .adjust_upstream_modules(&mut session, &response, false, &mut ctx)
+        .await
+        .unwrap();
+    session
+        .upstream_compression
+        .response_header_filter(&mut response, false);
+    fixture
+        .lb
+        .response_filter(&mut session, &mut response, &mut ctx)
+        .await
+        .unwrap();
+    response
+}
+
+#[tokio::test]
+async fn a_small_response_reaches_the_client_uncompressed() {
+    let response = compress_for_gzip_client("512").await;
+    assert!(response.headers.get("content-encoding").is_none());
+    assert_eq!(response.headers.get("content-length").unwrap(), "512");
+}
+
+#[tokio::test]
+async fn a_response_of_1_kb_or_more_is_still_compressed() {
+    let response = compress_for_gzip_client("2338").await;
+    assert_eq!(response.headers.get("content-encoding").unwrap(), "gzip");
+}
+
+#[tokio::test]
+async fn a_small_response_is_compressed_for_a_client_that_refuses_identity() {
+    let response = compress_for_client("gzip, identity;q=0", "300").await;
+    assert_eq!(response.headers.get("content-encoding").unwrap(), "gzip");
+}
+
+/// A client may split `Accept-Encoding` over several fields; a refusal in the
+/// second one counts as much as in the first.
+#[tokio::test]
+async fn identity_refused_in_a_second_accept_encoding_field_still_compresses() {
+    let response = compress_for_fields(&["gzip", "identity;q=0"], "300").await;
+    assert_eq!(response.headers.get("content-encoding").unwrap(), "gzip");
+}
+
+/// The uncompressed small body depends on `Accept-Encoding` (a client that
+/// refuses identity gets it compressed), so a shared cache must key on it.
+#[tokio::test]
+async fn a_small_uncompressed_response_varies_on_accept_encoding() {
+    let response = compress_for_gzip_client("512").await;
+    assert!(response.headers.get("content-encoding").is_none());
+    let vary: Vec<_> = response.headers.get_all("vary").iter().collect();
+    assert_eq!(vary, ["Accept-Encoding"]);
+
+    // A compressed response carries Pingora's own Vary, once.
+    let response = compress_for_gzip_client("2338").await;
+    let vary: Vec<_> = response.headers.get_all("vary").iter().collect();
+    assert_eq!(vary.len(), 1, "{vary:?}");
+}
+
+#[tokio::test]
+async fn a_browser_gets_zstd_although_it_lists_gzip_first() {
+    let response = compress_for_client("gzip, deflate, br, zstd", "4096").await;
+    assert_eq!(response.headers.get("content-encoding").unwrap(), "zstd");
+}
+
 /// Records the level of every event emitted while it is the current
 /// subscriber, so a test can see what a call would have logged.
 #[derive(Default)]
