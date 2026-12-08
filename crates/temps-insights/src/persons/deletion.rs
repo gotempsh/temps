@@ -585,8 +585,10 @@ async fn redact_error_text<C: ConnectionTrait>(
     // An error alert notification has the group's title and, in its JSON
     // metadata, the group's ID (`"group_id":"<id>"`). One written before it
     // recorded the ID is found by the group in its deep link
-    // (`.../errors/<id>"`), or by the project's current slug
-    // (`"project":"<slug>"`); with neither, after a slug change, it is left.
+    // (`.../errors/<id>"`), or, with no group reference at all, by the
+    // project's current slug (`"project":"<slug>"`); with neither, after a
+    // slug change, it is left. Two groups can share a title, so one that
+    // names another group is never matched by the slug.
     let mut b = Binds::default();
     let p = b.push(project_id);
     let ids_bind = b.push(group_ids.clone());
@@ -597,8 +599,10 @@ async fn redact_error_text<C: ConnectionTrait>(
          WHERE n.title = r.title \
            AND (strpos(n.metadata, '\"group_id\":\"' || r.id || '\"') > 0 \
                 OR strpos(n.metadata, '/errors/' || r.id || '\"') > 0 \
-                OR strpos(n.metadata, '\"project\":' || \
-                          to_json((SELECT slug FROM projects WHERE id = {p}))::text) > 0)"
+                OR (strpos(n.metadata, '\"group_id\":') = 0 \
+                    AND strpos(n.metadata, '/errors/') = 0 \
+                    AND strpos(n.metadata, '\"project\":' || \
+                               to_json((SELECT slug FROM projects WHERE id = {p}))::text) > 0))"
     );
     let notifications = txn
         .execute(statement(sql, b))

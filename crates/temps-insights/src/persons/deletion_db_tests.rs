@@ -1234,6 +1234,56 @@ async fn deletion_finds_alerts_of_the_person_s_errors_after_a_slug_change() {
     );
 }
 
+/// Two fingerprints can open two groups with the same title. Deleting the
+/// person whose event titled one keeps the other group's alerts, which name
+/// their own group.
+#[tokio::test]
+async fn deletion_keeps_the_alerts_of_another_group_with_the_same_title() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let (p, env) = create_project(&db, "deletion-same-title").await;
+    let ana = create_visitor(&db, p, env, "ana", Some("u-1"), None, 3).await;
+    let bob = create_visitor(&db, p, env, "bob", Some("u-2"), None, 3).await;
+    let anas = error_group(&db, p, ana, "checkout failed").await;
+    error_event(&db, p, anas, ana, "checkout failed", 30).await;
+    let bobs = error_group(&db, p, bob, "checkout failed").await;
+    error_event(&db, p, bobs, bob, "checkout failed", 20).await;
+    let title = "TypeError: checkout failed";
+    for group in [anas, bobs] {
+        notification_with(
+            &db,
+            title,
+            &format!(
+                r#"{{"trigger":"new_issue","group_id":"{group}","project":"deletion-same-title"}}"#
+            ),
+        )
+        .await;
+    }
+    // Older than group IDs in metadata: only the project identifies it.
+    error_notification(&db, title, "deletion-same-title").await;
+
+    let deletions = PersonDeletionService::new(db.clone(), None);
+    let queued = deletions
+        .request(p, &PersonKey::User("u-1".into()), None)
+        .await
+        .expect("request");
+    assert!(deletions.run_once().await.expect("run"));
+    let done = deletions.get(p, queued.id).await.expect("status");
+    assert_eq!(done.notifications_deleted, 2, "{done:?}");
+    assert_eq!(
+        text(
+            &db,
+            "SELECT string_agg(metadata, ',') AS t FROM notifications WHERE title = $1",
+            vec![title.into()]
+        )
+        .await,
+        format!(r#"{{"trigger":"new_issue","group_id":"{bobs}","project":"deletion-same-title"}}"#),
+        "Bob's group's alert stays"
+    );
+}
+
 /// An error group takes its title and message from the event that opened
 /// it, so a message naming the person stays behind after their error events
 /// are deleted. Deletion re-titles such a group from its earliest remaining
