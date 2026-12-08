@@ -2259,3 +2259,64 @@ async fn an_edit_made_while_another_moved_the_source_saves_nothing() {
     assert_eq!(stored.bucket_name, "moved-elsewhere", "the move stands");
     assert_eq!(stored.name, "renamed", "nothing of the stale edit is saved");
 }
+
+/// An edit that keeps the store (a rename) does not wait for a dump being
+/// admitted to the source: it locks the row with the no-key lock, which a
+/// dump admission's key-share lock does not block.
+#[tokio::test]
+async fn a_rename_does_not_wait_for_a_dump_being_admitted() {
+    use sea_orm::{ConnectionTrait, TransactionTrait};
+
+    let Some((test_db, service)) = real_database_service().await else {
+        return;
+    };
+    let source = service
+        .persist_verified_s3_source(source_request("busy"))
+        .await
+        .expect("source");
+    test_db
+        .db
+        .execute_unprepared(
+            "INSERT INTO projects (id,name,repo_name,repo_owner,directory,main_branch,preset,slug,\
+             created_at,updated_at) VALUES \
+             (1,'Shop','repo','owner','/','main','nodejs','shop',now(),now());
+             INSERT INTO external_services (id, name, service_type, status, topology, created_at, \
+             updated_at) VALUES (10, 'shared-pg', 'postgres', 'running', 'standalone', now(), now());",
+        )
+        .await
+        .expect("project and service");
+    let admission = test_db.db.begin().await.expect("admission transaction");
+    admission
+        .execute_unprepared(&format!(
+            "INSERT INTO database_backups (project_id, service_id, database_name, engine, format, \
+             status, trigger, s3_source_id) VALUES \
+             (1, 10, 'shop', 'postgres', 'custom', 'pending', 'manual', {})",
+            source.id
+        ))
+        .await
+        .expect("dump admitted (uncommitted)");
+
+    let renamed = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        service.update_s3_source(
+            source.id,
+            crate::handlers::backup_handler::UpdateS3SourceRequest {
+                name: Some("busy-renamed".to_string()),
+                bucket_name: None,
+                bucket_path: None,
+                access_key_id: None,
+                secret_key: None,
+                region: None,
+                endpoint: None,
+                use_tls: None,
+                force_path_style: None,
+                worker_credentials: None,
+            },
+        ),
+    )
+    .await
+    .expect("the rename must not wait for the open dump admission")
+    .expect("rename");
+    assert_eq!(renamed.name, "busy-renamed");
+    admission.commit().await.expect("dump admission commits");
+}

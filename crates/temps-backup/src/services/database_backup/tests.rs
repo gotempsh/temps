@@ -911,7 +911,8 @@ mod real_servers {
             DatabaseEngine::Mariadb => (
                 "mysql",
                 format!(
-                    "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE DB = '{database}' \
+                    "SELECT COUNT(*) FROM information_schema.PROCESSLIST \
+                     WHERE CAST(DB AS BINARY) = CAST('{database}' AS BINARY) \
                      AND ID <> CONNECTION_ID();"
                 ),
             ),
@@ -1114,6 +1115,17 @@ mod real_servers {
             DatabaseEngine::Mariadb => "SELECT SLEEP(600), COUNT(*) FROM orders",
         };
         hold(docker, &access, "shop_restored", holding).await;
+        // A database whose name differs only by case is another database on
+        // these servers; its sessions are left alone.
+        access
+            .create_database(docker, "Shop_restored")
+            .await
+            .expect("create Shop_restored");
+        let idle = match access.engine {
+            DatabaseEngine::Postgres => "SELECT pg_sleep(600)",
+            DatabaseEngine::Mariadb => "SELECT SLEEP(600)",
+        };
+        hold(docker, &access, "Shop_restored", idle).await;
         tokio::time::timeout(
             std::time::Duration::from_secs(45),
             restore_into(&access, docker, client, BUCKET, &key, "shop_restored", true),
@@ -1125,6 +1137,11 @@ mod real_servers {
             sessions_on(docker, &access, "shop_restored").await,
             0,
             "nothing is left connected to the replaced database"
+        );
+        assert_eq!(
+            sessions_on(docker, &access, "Shop_restored").await,
+            1,
+            "the database whose name differs only by case keeps its session"
         );
         let replaced = query(docker, &access, "shop_restored", "SELECT item FROM orders;").await;
         assert_eq!(replaced.trim(), SHOP_MARKER);

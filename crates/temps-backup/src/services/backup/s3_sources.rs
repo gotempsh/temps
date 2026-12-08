@@ -915,9 +915,17 @@ impl BackupService {
         //   source, which takes a key-share lock on its row. A dump admitted
         //   before the lock is counted and refuses a move; one admitted after
         //   waits for the commit, then reads the new store when it runs.
+        //
+        // An edit that keeps the store takes the weaker no-key lock: it still
+        // waits for any other edit of the source, but not for dump admission.
         let txn = self.db.begin().await?;
+        let lock = if store_changed {
+            sea_orm::sea_query::LockType::Update
+        } else {
+            sea_orm::sea_query::LockType::NoKeyUpdate
+        };
         let locked = temps_entities::s3_sources::Entity::find_by_id(id)
-            .lock_exclusive()
+            .lock(lock)
             .one(&txn)
             .await?
             .ok_or_else(|| s3_source_not_found(id))?;

@@ -559,13 +559,19 @@ impl ServerAccess {
     }
 
     /// Up to [`SESSIONS_PER_ROUND`] sessions connected to `database`, other
-    /// than the one asking and those already being killed.
+    /// than the one asking and those already being killed. Names are matched
+    /// as the server tells databases apart: `PROCESSLIST.DB` compares without
+    /// regard to case, so on a server where `shop` and `Shop` are two
+    /// databases (`lower_case_table_names = 0`) the match is exact; where
+    /// names are compared in lowercase (1 and 2) it stays case-insensitive.
     pub fn sessions_sql(&self, database: &str) -> String {
+        let name = sql_literal(database);
         format!(
-            "SELECT ID FROM information_schema.PROCESSLIST WHERE DB = {} \
+            "SELECT ID FROM information_schema.PROCESSLIST WHERE \
+             IF(@@lower_case_table_names = 0, CAST(DB AS BINARY) = CAST({name} AS BINARY), \
+             DB = {name}) \
              AND ID <> CONNECTION_ID() AND COMMAND <> 'Killed' ORDER BY ID \
-             LIMIT {SESSIONS_PER_ROUND}",
-            sql_literal(database)
+             LIMIT {SESSIONS_PER_ROUND}"
         )
     }
 
