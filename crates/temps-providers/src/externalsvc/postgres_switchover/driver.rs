@@ -15,6 +15,14 @@
 //! 4. **Catch up**: wait until the target has flushed that position.
 //! 5. **Promote** with `pgautofailover.perform_promotion`, a bounded call.
 //!
+//! Two lifts keep a fence from outliving its switchover (F-ha-22): during
+//! the preflight, before the primary is touched, any fence left on the
+//! target from when it was a primary is lifted, so it takes writes the
+//! moment it is promoted; and once the promotion is done,
+//! [`lift_fence_once_standby`] lifts the old primary's fence as soon as the
+//! monitor shows it back as a standby and PostgreSQL confirms it is in
+//! recovery, so it serves reads and is ready for the next switchover.
+//!
 //! The fence's state, as the driver knows it, decides every way out:
 //!
 //! - **not applied** (preflight refused, or the fence command never reached
@@ -43,8 +51,9 @@ use tracing::{info, warn};
 
 use super::command::{CommandError, MemberScriptError, PROMOTION_OUTCOME_SETTLES};
 use super::fence::{
-    catch_up_script, fence_script, parse_catch_up, parse_fence, parse_unfence, unfence_script,
-    CatchUp, FenceReport, FenceToken,
+    catch_up_script, fence_script, lift_standby_fence_script, parse_catch_up, parse_fence,
+    parse_standby_lift, parse_unfence, unfence_script, CatchUp, FenceReport, FenceToken,
+    StandbyLift,
 };
 use super::{
     format_lsn, preflight, primary_may_resume_writes, promotion_progress, settled_writable,
@@ -105,6 +114,10 @@ pub struct SwitchoverTimings {
     /// running, and commit, after Temps stopped waiting. Until then a monitor
     /// showing no promotion proves nothing, and the fence stays.
     pub promotion_outcome_settles: Duration,
+    /// How long [`lift_fence_once_standby`] waits for the old primary to
+    /// come back as a standby before it leaves its fence to the next
+    /// switchover that promotes it.
+    pub rejoin: Duration,
 }
 
 impl Default for SwitchoverTimings {
@@ -115,6 +128,7 @@ impl Default for SwitchoverTimings {
             poll: Duration::from_millis(200),
             promotion: Duration::from_secs(120),
             promotion_outcome_settles: PROMOTION_OUTCOME_SETTLES,
+            rejoin: Duration::from_secs(180),
         }
     }
 }
@@ -413,6 +427,51 @@ pub async fn start_switchover(
     let target_nodeid = pair.target.nodeid;
     let formation = pair.target.formation.clone();
 
+    // ---- 1b. lift a fence the target kept from when it was a primary ----
+    //
+    // Before the primary is touched, so it costs no write time: promoted
+    // with it, the target would refuse every app login until the write
+    // guard lifted it.
+    let lifted = run_checked(
+        host,
+        timings.step,
+        &target,
+        "lifting an earlier fence from the target",
+        &lift_standby_fence_script(host.fence_token()),
+        parse_standby_lift,
+    )
+    .await;
+    match lifted {
+        Ok(StandbyLift::Unfenced) => {}
+        Ok(StandbyLift::Lifted) => {
+            info!(
+                target,
+                "Lifted a read-only fence the switchover's target kept from when it was a primary"
+            );
+        }
+        Ok(StandbyLift::Newer) => {
+            return Err(SwitchoverRefusal::TargetStillFenced {
+                target,
+                reason: "a fence issued after this switchover's check is in place".to_string(),
+            }
+            .into());
+        }
+        Ok(StandbyLift::NotInRecovery) => {
+            return Err(SwitchoverRefusal::TargetStillFenced {
+                target,
+                reason: "PostgreSQL says it is not in recovery, so it is not a standby".to_string(),
+            }
+            .into());
+        }
+        Err(error) => {
+            return Err(SwitchoverRefusal::TargetStillFenced {
+                target,
+                reason: error.to_string(),
+            }
+            .into());
+        }
+    }
+
     let failed = |stage, reason: String, primary_after| SwitchoverError::Failed {
         stage,
         primary: primary.clone(),
@@ -605,6 +664,111 @@ pub enum PromotionEnd {
     /// Not done within [`SwitchoverTimings::promotion`]. The old primary
     /// stays read-only.
     Stalled { last_seen: String },
+}
+
+/// What became of the old primary's fence after a completed promotion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OldPrimaryFence {
+    /// It came back as a standby and its fence was lifted.
+    Lifted,
+    /// It came back as a standby without a fence (a rejoin that copied the
+    /// new primary's configuration replaced it).
+    NoFence,
+    /// It holds a fence issued after this lift: left alone.
+    Newer,
+    /// PostgreSQL says it is not in recovery: it was promoted again since,
+    /// and its fence is the write guard's (or that switchover's) to lift.
+    NotStandby,
+    /// It did not come back as a standby within [`SwitchoverTimings::rejoin`],
+    /// or its fence could not be lifted (`reason`). It stays fenced, taking
+    /// no write and serving no read, until a switchover promotes it (which
+    /// lifts it first) or a failover does (then the write guard lifts it).
+    Kept { reason: String },
+}
+
+impl OldPrimaryFence {
+    /// The sentence the operator reads.
+    pub fn describe(&self, old_primary: &str) -> String {
+        match self {
+            Self::Lifted => {
+                format!("'{old_primary}' is back as a standby and its read-only fence was lifted")
+            }
+            Self::NoFence => format!("'{old_primary}' is back as a standby"),
+            Self::Newer => format!(
+                "'{old_primary}' is back as a standby; a fence applied to it since was left in \
+                 place"
+            ),
+            Self::NotStandby => format!(
+                "'{old_primary}' was promoted again before its fence was lifted; Temps lifts it \
+                 once the failover monitor shows it as the settled primary"
+            ),
+            Self::Kept { reason } => format!(
+                "'{old_primary}' still carries the switchover's read-only fence ({reason}): it \
+                 refuses app connections until a switchover promotes it, which lifts the fence \
+                 first"
+            ),
+        }
+    }
+}
+
+/// Whether the monitor shows `nodename` back as a standby after its
+/// demotion: reporting `catchingup` or `secondary`, the states of a member
+/// running PostgreSQL in recovery and streaming from the new primary.
+fn back_as_standby(nodes: &[MonitorNode], nodename: &str) -> bool {
+    nodes.iter().any(|n| {
+        n.nodename == nodename
+            && matches!(n.reported_state.as_str(), "catchingup" | "secondary")
+            && matches!(n.goal_state.as_str(), "catchingup" | "secondary")
+    })
+}
+
+/// After a completed promotion, lift the old primary's fence once it is a
+/// standby (F-ha-22). The monitor read decides when to try; the lift
+/// itself checks, under the fence lock, that PostgreSQL is in recovery,
+/// and never touches a member that is not: a member in recovery takes no
+/// write, so its fence protects nothing. Waits at most
+/// [`SwitchoverTimings::rejoin`] for the monitor to show it back.
+pub async fn lift_fence_once_standby(
+    host: &dyn SwitchoverHost,
+    old_primary: &str,
+    timings: &SwitchoverTimings,
+) -> OldPrimaryFence {
+    let deadline = Instant::now() + timings.rejoin;
+    loop {
+        let last = match read_monitor(host, timings).await {
+            Ok(nodes) if back_as_standby(&nodes, old_primary) => {
+                let lifted = run_checked(
+                    host,
+                    timings.step,
+                    old_primary,
+                    "lifting the old primary's fence",
+                    &lift_standby_fence_script(host.fence_token()),
+                    parse_standby_lift,
+                )
+                .await;
+                match lifted {
+                    Ok(StandbyLift::Lifted) => return OldPrimaryFence::Lifted,
+                    Ok(StandbyLift::Unfenced) => return OldPrimaryFence::NoFence,
+                    Ok(StandbyLift::Newer) => return OldPrimaryFence::Newer,
+                    Ok(StandbyLift::NotInRecovery) => return OldPrimaryFence::NotStandby,
+                    // Its PostgreSQL restarting as a standby also lands here.
+                    Err(error) => error.to_string(),
+                }
+            }
+            Ok(nodes) => format!(
+                "the failover monitor shows {} instead of it back as a standby",
+                describe(&nodes)
+            ),
+            Err(error) => format!("the failover monitor could not be read: {error}"),
+        };
+        if Instant::now() >= deadline {
+            warn!(old_primary, reason = %last, "The old primary's switchover fence was not lifted");
+            return OldPrimaryFence::Kept {
+                reason: format!("within {}s: {last}", timings.rejoin.as_secs()),
+            };
+        }
+        tokio::time::sleep(timings.poll.max(Duration::from_millis(500))).await;
+    }
 }
 
 /// What one monitor row says, for messages.

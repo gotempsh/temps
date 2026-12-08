@@ -33,6 +33,8 @@ mod service_metadata;
 mod test_support;
 #[cfg(test)]
 pub(crate) use test_support::environment_preview_project;
+#[cfg(all(test, feature = "docker-tests"))]
+pub(crate) use test_support::LocalClusterHealth;
 mod transactions;
 mod types;
 

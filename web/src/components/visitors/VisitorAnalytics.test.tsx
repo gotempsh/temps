@@ -225,9 +225,9 @@ test('activity filtering is explicit and changing it resets pagination', async (
   const view = mount({ initial: `${base}?page=2&filters=open` })
   await view.findByRole('table', { name: 'Visitors' })
   expect(view.requests[0].searchParams.get('has_activity_only')).toBe('true')
-  fireEvent.click(
-    view.getByRole('switch', { name: 'Only visitors with activity' })
-  )
+  const inactive = view.getByRole('button', { name: 'Include inactive' })
+  expect(inactive.getAttribute('aria-pressed')).toBe('false')
+  fireEvent.click(inactive)
   await waitFor(() =>
     expect(
       view.requests[view.requests.length - 1].searchParams.get(
@@ -237,6 +237,13 @@ test('activity filtering is explicit and changing it resets pagination', async (
   )
   expect(view.getByTestId('location').textContent).toContain('activity=all')
   expect(view.getByTestId('location').textContent).not.toContain('page=2')
+  // The old panel's toggle is dropped at the first write.
+  expect(view.getByTestId('location').textContent).not.toContain('filters=')
+  expect(
+    view
+      .getByRole('button', { name: 'Include inactive' })
+      .getAttribute('aria-pressed')
+  ).toBe('true')
   view.dispose()
 })
 
@@ -310,9 +317,9 @@ test('failed visitor reads offer retry and retain previously loaded rows on refr
   view.dispose()
 })
 
-test('empty filtered results offer a complete reset without losing unrelated state', async () => {
+test('empty filtered results clear every filter but keep the time range and unrelated state', async () => {
   const view = mount({
-    initial: `${base}?filter_country=Exampleland&activity=all&custom=keep`,
+    initial: `${base}?filter_country=Exampleland&activity=all&time_range=7d&custom=keep`,
     read: () =>
       jsonResponse({
         ...result,
@@ -322,10 +329,39 @@ test('empty filtered results offer a complete reset without losing unrelated sta
       }),
   })
   await view.findByText('No matching visitors')
-  const buttons = view.getAllByRole('button', { name: 'Clear filters' })
-  fireEvent.click(buttons[buttons.length - 1])
+  expect(
+    view.getByText(
+      'Nothing in the last 7 days matches Country Exampleland and Inactive visitors included.'
+    )
+  ).toBeDefined()
+  fireEvent.click(view.getByRole('button', { name: 'Clear filters' }))
+  // Clearing filters does not reset the window: the range is not a filter,
+  // and an empty narrower range is not the same as no visitors at all.
+  await view.findByText('No visitors in the last 7 days')
+  expect(view.getByTestId('location').textContent).toBe(
+    `${base}?time_range=7d&custom=keep`
+  )
+  fireEvent.click(view.getByRole('button', { name: 'Last 30 days' }))
   await view.findByText('No visitors yet')
   expect(view.getByTestId('location').textContent).toBe(`${base}?custom=keep`)
+  view.dispose()
+})
+
+test('an empty range wider than 30 days does not offer the narrower default as a longer one', async () => {
+  const view = mount({
+    initial: `${base}?time_range=90d`,
+    read: () =>
+      jsonResponse({
+        ...result,
+        visitors: [],
+        filtered_count: 0,
+        total_count: 0,
+      }),
+  })
+  await view.findByText('No visitors in the last 90 days')
+  expect(view.getByText('Try another time range.')).toBeDefined()
+  expect(view.queryByText('Try a longer time range.')).toBeNull()
+  expect(view.queryByRole('button', { name: 'Last 30 days' })).toBeNull()
   view.dispose()
 })
 
@@ -346,5 +382,83 @@ test('direct visitor details have a safe destination back to the list', async ()
   })
   await view.findByRole('table', { name: 'Visitors' })
   expect(view.getByTestId('location').textContent).toBe(base)
+  view.dispose()
+})
+
+test('country options show counts from the facets, which load only once a value list opens', async () => {
+  const facetReads: URL[] = []
+  const view = mount()
+  await view.findByRole('table', { name: 'Visitors' })
+  mockApi({
+    'GET /analytics/visitors': () => jsonResponse(result),
+    'GET /analytics/visitor-facets': (request) => {
+      facetReads.push(new URL(request.url))
+      return jsonResponse({
+        country: [{ value: 'Exampleland', count: 12300, code: 'ES' }],
+        city: [],
+        region: [],
+        channel: [],
+        referrer: [],
+      })
+    },
+    'GET /projects/42/environments': () =>
+      jsonResponse([{ id: 3, name: 'Production' }]),
+  })
+  await act(async () => {})
+  expect(facetReads).toHaveLength(0)
+  fireEvent.click(view.getByRole('button', { name: 'Filter' }))
+  const input = await view.findByPlaceholderText('Filter by…')
+  fireEvent.change(input, { target: { value: 'coun' } })
+  fireEvent.click(await view.findByRole('option', { name: 'Country' }))
+  const option = await view.findByRole('option', { name: /Exampleland/ })
+  expect(option.textContent).toContain('12k')
+  expect(facetReads).toHaveLength(1)
+  fireEvent.click(option)
+  await waitFor(() =>
+    expect(view.getByTestId('location').textContent).toContain(
+      'filter_country=Exampleland'
+    )
+  )
+  expect(
+    view.getByRole('group', { name: 'Country filter' }).textContent
+  ).toContain('Country: Exampleland')
+  view.dispose()
+})
+
+test('a user id from a link is a removable chip', async () => {
+  const view = mount({
+    initial: `${base}?filter_user_id=user-example&time_range=90d`,
+  })
+  await view.findByRole('table', { name: 'Visitors' })
+  expect(view.requests[0].searchParams.get('filter_user_id')).toBe(
+    'user-example'
+  )
+  expect(
+    view.getByRole('group', { name: 'User ID filter' }).textContent
+  ).toContain('User ID is user-example')
+  fireEvent.click(view.getByRole('button', { name: 'Remove User ID filter' }))
+  await waitFor(() =>
+    expect(view.getByTestId('location').textContent).toBe(
+      `${base}?time_range=90d`
+    )
+  )
+  view.dispose()
+})
+
+test('Humans only asks the API to leave crawlers out', async () => {
+  const view = mount()
+  await view.findByRole('table', { name: 'Visitors' })
+  expect(view.requests[0].searchParams.has('include_crawlers')).toBe(false)
+  fireEvent.click(view.getByRole('button', { name: 'Humans only' }))
+  await waitFor(() =>
+    expect(
+      view.requests[view.requests.length - 1].searchParams.get(
+        'include_crawlers'
+      )
+    ).toBe('false')
+  )
+  expect(view.getByTestId('location').textContent).toContain(
+    'visitor_type=humans'
+  )
   view.dispose()
 })

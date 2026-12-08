@@ -341,6 +341,13 @@ pub struct SandboxSummary {
     pub retention_destroys_at: Option<chrono::DateTime<chrono::Utc>>,
     /// The user who created the sandbox.
     pub owner_user_id: Option<i32>,
+    /// That user's name, on a workspace shared with the caller through its
+    /// project (`access.shared`), so they can tell whose it is. `None` on the
+    /// caller's own sandboxes, on responses built without a caller, when the
+    /// creator no longer reaches the project, and when their user is gone.
+    /// Filled by the service
+    /// ([`SandboxService::fill_owner_names`]).
+    pub owner_name: Option<String>,
     /// How the caller reaches the sandbox, when the service resolved it for a
     /// caller (listing, get). `None` on responses built without one.
     pub access: Option<SandboxAccess>,
@@ -386,6 +393,7 @@ impl From<&sandboxes::Model> for SandboxSummary {
             retention_counted_from: retention::retention_counted_from(m),
             retention_destroys_at: None,
             owner_user_id: m.user_id,
+            owner_name: None,
             access: None,
         }
     }
