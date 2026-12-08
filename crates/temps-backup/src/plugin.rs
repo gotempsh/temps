@@ -625,6 +625,16 @@ impl TempsPlugin for BackupPlugin {
 
             context.register_service(backup_app_state_inner);
 
+            // Per-database backups: one project's own database on a shared
+            // server, authorized by the project.
+            let database_backup_service = Arc::new(crate::services::DatabaseBackupService::new(
+                db.clone(),
+                external_service_manager.clone(),
+                encryption_service.clone(),
+                docker_handle.clone(),
+            ));
+            context.register_service(database_backup_service);
+
             Ok(())
         })
     }
@@ -687,6 +697,23 @@ impl TempsPlugin for BackupPlugin {
                     e
                 ),
             }
+
+            // Per-database backups and restores a restart interrupted (those
+            // created before now) are failed, retrying until the database
+            // answers, then the schedule loop starts.
+            let database_backups =
+                context.require_service::<crate::services::DatabaseBackupService>();
+            let process_started = chrono::Utc::now();
+            tokio::spawn({
+                let database_backups = Arc::clone(&database_backups);
+                async move {
+                    let cancel = tokio_util::sync::CancellationToken::new();
+                    database_backups
+                        .recover_interrupted(process_started, &cancel)
+                        .await;
+                    database_backups.run_scheduler(cancel).await;
+                }
+            });
 
             // Closes the failure alarms a later backup made obsolete.
             spawn_backup_alarm_recovery(
@@ -919,10 +946,16 @@ impl TempsPlugin for BackupPlugin {
             ..(*backup_app_state).clone()
         });
 
+        let database_backup_state = Arc::new(handlers::DatabaseBackupAppState {
+            service: context.require_service::<crate::services::DatabaseBackupService>(),
+            audit_service: Arc::clone(&backup_app_state.audit_service),
+            project_access_checker: backup_app_state.project_access_checker.clone(),
+        });
         let routes = handlers::configure_routes()
             .merge(handlers::pg_upgrade_handler::configure_routes())
             .merge(handlers::restore_handler::configure_routes())
-            .with_state(backup_app_state);
+            .with_state(backup_app_state)
+            .merge(handlers::database_backup::configure_routes().with_state(database_backup_state));
         Some(PluginRoutes::new(routes))
     }
 
@@ -930,6 +963,7 @@ impl TempsPlugin for BackupPlugin {
         let mut doc = <handlers::backup_handler::BackupApiDoc as OpenApiTrait>::openapi();
         doc.merge(<handlers::pg_upgrade_handler::PgUpgradeApiDoc as OpenApiTrait>::openapi());
         doc.merge(<handlers::restore_handler::RestoreApiDoc as OpenApiTrait>::openapi());
+        doc.merge(<handlers::database_backup::DatabaseBackupApiDoc as OpenApiTrait>::openapi());
         Some(doc)
     }
 }

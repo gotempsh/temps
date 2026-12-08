@@ -5,6 +5,7 @@ mod alerts;
 mod backup;
 mod backup_alarms;
 mod capability;
+pub mod database_backup;
 mod notifier;
 mod restore;
 mod restore_cancel;
@@ -26,6 +27,9 @@ pub use backup::{
 };
 pub use backup_alarms::{close_recovered_backup_alarms, BackupAlarmError};
 pub use capability::{BackupCapabilityError, ExternalServiceBackupCapability};
+pub use database_backup::{
+    DatabaseBackupError, DatabaseBackupService, DatabaseEngine, ProjectDatabase, StorageStatus,
+};
 pub use notifier::BackupNotificationAdapter;
 pub use restore::{
     BackupProducerServices, BackupSelector, ManagerWorkerRestoreResume, PlanSourceBackup,

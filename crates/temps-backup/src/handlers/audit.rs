@@ -598,3 +598,49 @@ mod tests {
         Ok(())
     }
 }
+
+/// Audit record of a per-database backup operation (one project's database
+/// on a shared server): a backup started or deleted, a dump downloaded, a
+/// restore started, a schedule created, changed or deleted.
+#[derive(Debug, Clone, Serialize)]
+pub struct DatabaseBackupAudit {
+    pub context: AuditContext,
+    /// `DATABASE_BACKUP_STARTED`, `DATABASE_BACKUP_DELETED`,
+    /// `DATABASE_BACKUP_DOWNLOADED`, `DATABASE_RESTORE_STARTED`,
+    /// `DATABASE_BACKUP_SCHEDULE_CREATED`, `..._UPDATED` or `..._DELETED`.
+    pub operation: &'static str,
+    pub project_id: i32,
+    pub service_id: i32,
+    pub database: String,
+    pub backup_id: Option<i32>,
+    pub restore_id: Option<i32>,
+    pub schedule_id: Option<i32>,
+    /// Restores: the database the dump was loaded into.
+    pub target_database: Option<String>,
+    /// Restores: an existing database was replaced.
+    pub overwrite: Option<bool>,
+    /// Schedule updates: the fields the request changed.
+    pub fields_changed: Vec<String>,
+}
+
+impl AuditOperation for DatabaseBackupAudit {
+    fn operation_type(&self) -> String {
+        self.operation.to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        Some(self.context.user_id)
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        self.context.ip_address.clone()
+    }
+
+    fn user_agent(&self) -> &str {
+        &self.context.user_agent
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
