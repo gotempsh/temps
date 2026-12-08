@@ -3,10 +3,12 @@
 
 import { describe, expect, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import type { ContextType } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter } from 'react-router'
 import type { ProguardMappingPageResponse, ProjectResponse } from '@/api/client'
 import { listProguardMappingsQueryKey } from '@/api/client/@tanstack/react-query.gen'
+import { AuthContext } from '@/contexts/AuthContext-shared'
 import { installBrowserWindow } from '@/test/dom'
 import { ProguardMappings } from './ProguardMappings'
 import { uploadCommands, waitingFor } from './proguard-mappings'
@@ -116,5 +118,62 @@ describe('ProguardMappings', () => {
     expect(html).toContain('Mapping received')
     expect(html).not.toContain('Waiting for mapping')
     expect(html).toContain('Back to error')
+  })
+})
+
+describe('deleting a mapping', () => {
+  const listed = {
+    data: [
+      {
+        id: 5,
+        uuid: UUID,
+        name: 'mapping.txt',
+        size_bytes: 1024,
+        checksum: 'abc',
+        created_at: '2026-12-06T10:00:00Z',
+      },
+    ],
+    page: 1,
+    page_size: 20,
+    total_count: 1,
+    max_mappings: 100,
+    max_mapping_bytes: 52_428_800,
+  }
+  const renderAs = (role: string) => {
+    const client = new QueryClient()
+    client.setQueryData(
+      listProguardMappingsQueryKey({
+        path: { project_id: 3 },
+        query: { page: 1, page_size: 20 },
+      }),
+      listed
+    )
+    return renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <AuthContext.Provider
+          value={
+            { user: { id: 1, role } } as unknown as NonNullable<
+              ContextType<typeof AuthContext>
+            >
+          }
+        >
+          <MemoryRouter initialEntries={['/projects/shop/errors/source-maps']}>
+            <ProguardMappings project={project} />
+          </MemoryRouter>
+        </AuthContext.Provider>
+      </QueryClientProvider>
+    )
+  }
+
+  test('every role with error_tracking:write may delete, platform_admin included', () => {
+    for (const role of ['admin', 'platform_admin', 'user']) {
+      expect(renderAs(role)).toContain(`Delete mapping ${UUID}`)
+    }
+  })
+
+  test('a reader only lists mappings', () => {
+    for (const role of ['reader', 'api_reader']) {
+      expect(renderAs(role)).not.toContain(`Delete mapping ${UUID}`)
+    }
   })
 })
