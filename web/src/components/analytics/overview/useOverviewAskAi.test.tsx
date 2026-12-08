@@ -107,6 +107,8 @@ test('with every number loaded, the chat starts from them', async () => {
   expect(options.context?.contextType).toBe('project')
   expect(options.context?.projectSlug).toBe('demo')
   expect(options.context?.startPrompt).toContain('"Search"')
+  // Hourly distinct visitors do not add up to daily distinct visitors.
+  expect(options.context?.startPrompt).not.toContain('daily_visitors')
 })
 
 test('while the chart loads it still opens, with the range question and no numbers', async () => {

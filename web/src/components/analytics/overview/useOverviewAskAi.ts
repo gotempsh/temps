@@ -74,8 +74,10 @@ function askAiContext({
   endDate: Date | undefined
 }): AiInsightContext | undefined {
   if (summary.current.visitors === 0) return undefined
+  // Only page views add up: summing hourly distinct visitors or sessions
+  // would count one seen in two hours twice, so those send no daily series.
   const daily: Record<string, number> = {}
-  for (const point of hourly) {
+  for (const point of metric === 'page_views' ? hourly : []) {
     const day = point.date.slice(0, 10)
     daily[day] = (daily[day] ?? 0) + point.count
   }
@@ -89,7 +91,7 @@ function askAiContext({
       returning_visitors: summary.returning_visitors,
       top_channels: channels.slice(0, 5),
       top_countries: countries.slice(0, 5),
-      [`daily_${metric}`]: daily,
+      ...(metric === 'page_views' ? { daily_page_views: daily } : {}),
     },
   }
 }
