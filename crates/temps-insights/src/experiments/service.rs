@@ -796,6 +796,7 @@ impl ExperimentService {
         };
         validate_definition(project_id, &definition, &flag_variants)?;
         self.check_metrics(project_id, &definition).await?;
+        let revision = model.updated_at;
         let mut active: experiments::ActiveModel = model.into();
         active.name = Set(definition.name);
         active.hypothesis = Set(definition.hypothesis);
@@ -807,10 +808,13 @@ impl ExperimentService {
         active.exposure_sample_rate = Set(definition.exposure_sample_rate);
         active.planned_days = Set(definition.planned_days);
         active.updated_at = Set(now);
-        // Still a draft when written: a start that ran since the load above
-        // must not have its definition changed under it.
+        // Still the draft that was read: a start that ran since the load above
+        // must not have its definition changed under it, and another edit
+        // (every edit moves `updated_at`) must not be written back over with
+        // the values it replaced.
         let model = experiments::Entity::update(active)
             .filter(experiments::Column::Status.eq(ExperimentStatus::Draft.as_str()))
+            .filter(experiments::Column::UpdatedAt.eq(revision))
             .exec(self.db.as_ref())
             .await
             .map_err(|e| match e {
@@ -818,7 +822,7 @@ impl ExperimentService {
                     project_id,
                     message: format!(
                         "experiment {experiment_id} changed while it was being updated; \
-                         only a draft can be changed"
+                         reload it and try again (only a draft can be changed)"
                     ),
                 },
                 e => InsightsError::db(project_id, format!("update experiment {experiment_id}"))(e),

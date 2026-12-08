@@ -985,14 +985,18 @@ async fn every_server_records_running_experiments_on_its_tick() {
     );
 }
 
-/// The flag service, but reading the flag starts experiment `start` first,
-/// as a concurrent start through another request would between an
-/// update's draft check and its write.
+/// The flag service, but reading the flag first writes experiment `start`
+/// with `write`, as a concurrent request would between an update's draft
+/// check and its write.
 struct StartingFlags {
     inner: Arc<FlagService>,
     db: Arc<DatabaseConnection>,
     start: std::sync::atomic::AtomicI32,
+    write: &'static str,
 }
+
+const START_CONCURRENTLY: &str = "UPDATE experiments SET status = 'running', started_at = now(), \
+     ends_at = now() + interval '7 days' WHERE id = $1";
 
 #[async_trait]
 impl super::flags::ExperimentFlags for StartingFlags {
@@ -1007,12 +1011,11 @@ impl super::flags::ExperimentFlags for StartingFlags {
             self.db
                 .execute(sea_orm::Statement::from_sql_and_values(
                     sea_orm::DatabaseBackend::Postgres,
-                    "UPDATE experiments SET status = 'running', started_at = now(), \
-                     ends_at = now() + interval '7 days' WHERE id = $1",
+                    self.write,
                     [id.into()],
                 ))
                 .await
-                .expect("start concurrently");
+                .expect("write concurrently");
         }
         self.inner.get(project_id, key).await
     }
@@ -1071,6 +1074,7 @@ async fn an_update_does_not_change_an_experiment_started_since_its_check() {
         inner: Arc::new(FlagService::new(db.clone())),
         db: db.clone(),
         start: std::sync::atomic::AtomicI32::new(0),
+        write: START_CONCURRENTLY,
     });
     let (project_id, id, service, _) = running_experiment(&db, "update-race", flags.clone()).await;
     // Back to a draft, then started again while the update runs.
@@ -1103,6 +1107,53 @@ async fn an_update_does_not_change_an_experiment_started_since_its_check() {
     let now = service.get(project_id, id).await.expect("get");
     assert_eq!(now.status, ExperimentStatus::Running);
     assert_eq!(now.name, "Checkout button");
+}
+
+/// A rename saved between a duration-only update's read and its write is not
+/// reverted: the update is refused instead.
+#[tokio::test]
+async fn an_update_does_not_revert_an_edit_saved_since_its_check() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let flags = Arc::new(StartingFlags {
+        inner: Arc::new(FlagService::new(db.clone())),
+        db: db.clone(),
+        start: std::sync::atomic::AtomicI32::new(0),
+        write:
+            "UPDATE experiments SET name = 'Renamed meanwhile', updated_at = now() WHERE id = $1",
+    });
+    let (project_id, id, service, _) = running_experiment(&db, "update-edit", flags.clone()).await;
+    db.execute(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DatabaseBackend::Postgres,
+        "UPDATE experiments SET status = 'draft', started_at = NULL, ends_at = NULL WHERE id = $1",
+        [id.into()],
+    ))
+    .await
+    .expect("draft");
+    let duration_only = || UpdateExperimentRequest {
+        planned_days: Some(14),
+        ..Default::default()
+    };
+    flags.start.store(id, std::sync::atomic::Ordering::SeqCst);
+    let error = service
+        .update(project_id, id, duration_only(), Utc::now())
+        .await
+        .expect_err("the draft was renamed meanwhile");
+    assert!(
+        matches!(error, crate::error::InsightsError::Conflict { .. }),
+        "{error}"
+    );
+    // Retried, it changes the duration and keeps the new name.
+    let updated = service
+        .update(project_id, id, duration_only(), Utc::now())
+        .await
+        .expect("retry");
+    assert_eq!(
+        (updated.name.as_str(), updated.planned_days),
+        ("Renamed meanwhile", 14)
+    );
 }
 
 #[tokio::test]
