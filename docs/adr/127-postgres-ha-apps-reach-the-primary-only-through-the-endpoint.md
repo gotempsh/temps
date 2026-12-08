@@ -171,7 +171,12 @@ an app is given, during repeated switchovers with the engine's known race
 injected where one is known, and no acknowledged write is missing afterwards.
 `a_switchover_the_monitor_races_loses_no_acknowledged_write`
 (`crates/temps-providers/src/externalsvc/postgres_role_reconciler/switchover_docker_tests/lost_writes.rs`)
-is the template. PostgreSQL passes it today; D1 and D2 must keep it passing.
+is the template, with one gap: its writer connects to the members' direct
+addresses (the fallback part of today's `POSTGRES_URL`), not through the stable
+endpoint. PostgreSQL passes it for that path today. Once D1 lands, the writer
+uses the URL `cluster_app_env_vars` builds, served by a `PrimaryEndpointServer`
+fed by the reconciler, so the test covers the path apps actually take,
+including D2's "no target" window.
 
 ### Load and memory
 
@@ -261,9 +266,14 @@ test) passes after each.
 2. **Firewall from desired state (D5).** On-disk snapshot, apply on start,
    shrink only on an authoritative list. A test starts `keep_reachable` with no
    bound ports and a snapshot holding one, and asserts that nothing is removed.
-3. **Endpoint-only variables (D1)** and the cut-over time recorded once. The
-   `cluster_app_env_vars` tests assert no member host in any variable.
-4. **Placement (D3).** Per-node eligibility in placement, the reasons on the node
-   and the deployment, the refusal when none qualifies.
+3. **Placement (D3).** Per-node eligibility in placement, the reasons on the node
+   and the deployment, the refusal when none qualifies. It ships **before** D1:
+   while apps still get the member fallback, skipping nodes that do not serve the
+   endpoint costs nothing, whereas endpoint-only variables on a node that does
+   not serve the endpoint would leave the app with no database. If the two
+   cannot ship in that order, they ship in one release.
+4. **Endpoint-only variables (D1)** and the cut-over time recorded once. The
+   `cluster_app_env_vars` tests assert no member host in any variable, and the
+   lost-write test's writer switches to the app's URL through the endpoint (D6).
 5. **Existing apps (D4).** The per-cluster list and the redeploy action in the
    console.
