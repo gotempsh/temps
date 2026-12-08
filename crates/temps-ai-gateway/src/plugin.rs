@@ -748,6 +748,7 @@ impl TempsPlugin for AiGatewayPlugin {
         let routes = handlers::configure_admin_routes()
             .merge(handlers::configure_usage_routes())
             .merge(handlers::configure_limits_routes())
+            .merge(handlers::configure_project_usage_routes())
             .merge(handlers::configure_model_catalog_routes())
             .merge(handlers::configure_coding_agent_routes())
             .merge(handlers::configure_pricing_routes())
@@ -770,6 +771,9 @@ impl TempsPlugin for AiGatewayPlugin {
         schema.merge(usage_schema);
         let limits_schema = <handlers::limits::AiGatewayLimitsApiDoc as OpenApiTrait>::openapi();
         schema.merge(limits_schema);
+        let project_usage_schema =
+            <handlers::project_usage::ProjectAiUsageApiDoc as OpenApiTrait>::openapi();
+        schema.merge(project_usage_schema);
         let pricing_schema = <handlers::pricing::AiGatewayPricingApiDoc as OpenApiTrait>::openapi();
         schema.merge(pricing_schema);
         let catalog_schema =
