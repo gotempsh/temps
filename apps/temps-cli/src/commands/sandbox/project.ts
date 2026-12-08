@@ -28,10 +28,23 @@ export function registerSandboxProjectCommand(sandbox: Command): void {
     .action(attachProjectAction)
 }
 
+/**
+ * The project the caller named, refusing an empty one. Without `--project`
+ * the linked project is used; `--project ""` (an unset variable in a script)
+ * must not silently become the linked one, since an attachment is permanent.
+ */
+export function explicitProject(project: string | undefined): string | undefined {
+  if (project !== undefined && project.trim() === '') {
+    throw new Error('--project cannot be empty: name a project, or leave the flag out to use the linked one')
+  }
+  return project
+}
+
 async function attachProjectAction(id: string, options: AttachProjectOptions): Promise<void> {
+  const named = explicitProject(options.project)
   await requireAuth()
   await setupClient()
-  const project = await resolveProjectFlag(options.project)
+  const project = await resolveProjectFlag(named)
   const result = await withSpinner('Attaching the project...', async () => {
     const { data, error } = await sandboxAttachProject({
       client,

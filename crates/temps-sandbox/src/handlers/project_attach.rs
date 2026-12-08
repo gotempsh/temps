@@ -378,7 +378,6 @@ mod tests {
                 last_insert_id: 0,
                 rows_affected: 1,
             }])
-            .append_query_results([vec![row(Some(PROJECT))]])
             .append_exec_results([MockExecResult {
                 last_insert_id: 1,
                 rows_affected: 1,
@@ -407,7 +406,11 @@ mod tests {
     async fn the_same_project_again_changes_nothing_and_is_not_audited() {
         let audit = Arc::new(RecordingAudit::default());
         let db = MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results([vec![row(Some(PROJECT))]]);
+            .append_query_results([vec![row(Some(PROJECT))]])
+            .append_query_results([vec![std::collections::BTreeMap::from([(
+                "id".to_string(),
+                sea_orm::Value::Int(Some(PROJECT)),
+            )])]]);
         let (status, body) = put(
             app(Some(Role::User), db, audit.clone()),
             r#"{"project_id":7}"#,

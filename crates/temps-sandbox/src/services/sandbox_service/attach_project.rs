@@ -56,22 +56,16 @@ impl SandboxService {
                 ),
             });
         }
-        match row.project_id {
-            Some(current) if current == project_id => {
-                return Ok(ProjectAttachment {
-                    sandbox: row,
-                    changed: false,
-                })
-            }
-            Some(current) => {
-                return Err(SandboxError::AlreadyAttachedToProject {
-                    sandbox_id: row.public_id,
-                    project_id: current,
-                    requested: project_id,
-                })
-            }
-            None => {}
+        if let Some(current) = row.project_id.filter(|current| *current != project_id) {
+            return Err(SandboxError::AlreadyAttachedToProject {
+                sandbox_id: row.public_id,
+                project_id: current,
+                requested: project_id,
+            });
         }
+        // Before any answer, the no-op included: a sandbox keeps its
+        // `project_id` after its project is deleted, and attaching it to a
+        // deleted project must not read as success.
         let live: Option<i32> = projects::Entity::find_by_id(project_id)
             .filter(projects::Column::DeletedAt.is_null())
             .select_only()
@@ -80,6 +74,12 @@ impl SandboxService {
             .one(self.db.as_ref())
             .await?;
         live.ok_or(SandboxError::ProjectNotFound { project_id })?;
+        if row.project_id == Some(project_id) {
+            return Ok(ProjectAttachment {
+                sandbox: row,
+                changed: false,
+            });
+        }
 
         // Only while it still has no project: two attaches racing cannot both
         // win, and the loser is told which project the sandbox has.
@@ -89,27 +89,38 @@ impl SandboxService {
             .filter(sandboxes::Column::ProjectId.is_null())
             .exec(self.db.as_ref())
             .await?;
-        let sandbox = self.find_by_public_id(public_id_value, user_id).await?;
-        match sandbox.project_id {
-            Some(attached) if attached == project_id => {}
-            other => {
-                return Err(SandboxError::AlreadyAttachedToProject {
-                    sandbox_id: sandbox.public_id,
-                    project_id: other.unwrap_or_default(),
-                    requested: project_id,
-                })
-            }
-        }
-        let changed = updated.rows_affected > 0;
-        if changed {
+        if updated.rows_affected > 0 {
+            // This request attached it: the row is the one read above with
+            // the project set, so recording the change never depends on
+            // reading the row again.
+            let sandbox = sandboxes::Model {
+                project_id: Some(project_id),
+                ..row
+            };
             self.record_event(
                 sandbox.id,
                 "project_attached",
                 Some(serde_json::json!({ "project_id": project_id })),
             )
             .await;
+            return Ok(ProjectAttachment {
+                sandbox,
+                changed: true,
+            });
         }
-        Ok(ProjectAttachment { sandbox, changed })
+        // Another request attached it first: say which project it has.
+        let sandbox = self.find_by_public_id(public_id_value, user_id).await?;
+        match sandbox.project_id {
+            Some(attached) if attached == project_id => Ok(ProjectAttachment {
+                sandbox,
+                changed: false,
+            }),
+            other => Err(SandboxError::AlreadyAttachedToProject {
+                sandbox_id: sandbox.public_id,
+                project_id: other.unwrap_or_default(),
+                requested: project_id,
+            }),
+        }
     }
 }
 
@@ -185,8 +196,7 @@ mod tests {
                     last_insert_id: 0,
                     rows_affected: 1,
                 }])
-                .append_query_results([vec![sandbox(Some(PROJECT))]])
-                // The timeline event.
+                // The timeline event, with no read of the row in between.
                 .append_exec_results([MockExecResult {
                     last_insert_id: 1,
                     rows_affected: 1,
@@ -208,13 +218,19 @@ mod tests {
             "a live project: {sql}"
         );
         assert!(sql.contains("project_attached"), "{sql}");
+        assert_eq!(
+            sql.matches("FROM \\\"sandboxes\\\"").count(),
+            1,
+            "the row is read once, before the write: {sql}"
+        );
     }
 
     #[tokio::test]
     async fn attaching_the_project_it_has_changes_nothing() {
         let (service, db) = service(
             MockDatabase::new(DatabaseBackend::Postgres)
-                .append_query_results([vec![sandbox(Some(PROJECT))]]),
+                .append_query_results([vec![sandbox(Some(PROJECT))]])
+                .append_query_results([vec![project(PROJECT)]]),
         );
         let attached = service
             .attach_project(PUBLIC_ID, CREATOR, PROJECT)
@@ -222,6 +238,22 @@ mod tests {
             .expect("already attached");
         assert!(!attached.changed);
         let sql = statements(service, db);
+        assert!(!sql.contains("UPDATE"), "{sql}");
+    }
+
+    #[tokio::test]
+    async fn the_project_it_has_but_deleted_is_not_found_not_a_no_op() {
+        let (service, db) = service(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![sandbox(Some(PROJECT))]])
+                .append_query_results([no_project()]),
+        );
+        match service.attach_project(PUBLIC_ID, CREATOR, PROJECT).await {
+            Err(SandboxError::ProjectNotFound { project_id }) => assert_eq!(project_id, PROJECT),
+            other => panic!("expected ProjectNotFound, got {other:?}"),
+        }
+        let sql = statements(service, db);
+        assert!(sql.contains("\\\"deleted_at\\\" IS NULL"), "{sql}");
         assert!(!sql.contains("UPDATE"), "{sql}");
     }
 
@@ -320,6 +352,26 @@ mod tests {
             other => panic!("expected Database, got {other:?}"),
         }
         assert!(!statements(service, db).contains("UPDATE"));
+    }
+
+    #[tokio::test]
+    async fn losing_a_race_to_the_same_project_changes_nothing_and_records_nothing() {
+        let (service, db) = service(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![sandbox(None)]])
+                .append_query_results([vec![project(PROJECT)]])
+                .append_exec_results([MockExecResult {
+                    last_insert_id: 0,
+                    rows_affected: 0,
+                }])
+                .append_query_results([vec![sandbox(Some(PROJECT))]]),
+        );
+        let attached = service
+            .attach_project(PUBLIC_ID, CREATOR, PROJECT)
+            .await
+            .expect("the other request attached the same project");
+        assert!(!attached.changed);
+        assert!(!statements(service, db).contains("project_attached"));
     }
 
     #[tokio::test]
