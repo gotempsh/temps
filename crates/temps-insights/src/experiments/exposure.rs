@@ -21,7 +21,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -58,6 +58,14 @@ pub struct ExposureRow {
 
 pub struct ExposureRecorder {
     running: ArcSwap<RunningIndex>,
+    /// Orders snapshots. A refresh takes a ticket before it reads, and a
+    /// snapshot read before the one already published is dropped: a slow
+    /// safety tick that read before an experiment started must not hide it
+    /// after the start's own refresh published it.
+    tickets: AtomicU64,
+    /// The ticket of the published snapshot. Held only to publish one,
+    /// never by ingest, which reads `running`.
+    published: Mutex<u64>,
     sender: mpsc::Sender<ExposureRow>,
     accepted: AtomicU64,
     dropped: ExposureLoss,
@@ -141,6 +149,8 @@ impl ExposureRecorder {
         (
             Self {
                 running: ArcSwap::from_pointee(RunningIndex::new()),
+                tickets: AtomicU64::new(0),
+                published: Mutex::new(0),
                 sender,
                 accepted: AtomicU64::new(0),
                 dropped: ExposureLoss::default(),
@@ -170,18 +180,46 @@ impl ExposureRecorder {
         self.dropped.clone()
     }
 
+    /// Publish `index` as the newest snapshot.
     pub fn replace(&self, index: RunningIndex) {
+        let ticket = self.ticket();
+        self.publish(ticket, index);
+    }
+
+    /// A ticket to take before reading the running experiments.
+    pub(crate) fn ticket(&self) -> u64 {
+        self.tickets.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Publish `index`, read under `ticket`, unless a snapshot read later
+    /// is already published. Returns whether it was.
+    pub(crate) fn publish(&self, ticket: u64, index: RunningIndex) -> bool {
+        let mut published = self
+            .published
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if ticket < *published {
+            debug!(
+                ticket,
+                published = *published,
+                "Dropped a running-experiment snapshot read before the published one"
+            );
+            return false;
+        }
+        *published = ticket;
         self.dropped.track(
             index
                 .values()
                 .flat_map(|flags| flags.values().map(|e| e.experiment_id)),
         );
         self.running.store(Arc::new(index));
+        true
     }
 
     /// Reload the running experiments. Called after every experiment write
     /// and on every safety-check tick, so a missed refresh heals in minutes.
     pub async fn refresh(&self, db: &DatabaseConnection) -> Result<usize, DbErr> {
+        let ticket = self.ticket();
         let rows = RunningRow::find_by_statement(statement(
             "SELECT x.id AS experiment_id, x.project_id, f.key AS flag_key, x.variants, \
                     x.started_at \
@@ -203,8 +241,9 @@ impl ExposureRecorder {
                 },
             );
         }
-        self.replace(index);
-        debug!(running = count, "Refreshed running experiments");
+        if self.publish(ticket, index) {
+            debug!(running = count, "Refreshed running experiments");
+        }
         Ok(count)
     }
 }
@@ -474,6 +513,27 @@ mod tests {
                 },
             )]),
         )]));
+    }
+
+    #[test]
+    fn a_snapshot_read_before_a_start_does_not_hide_the_started_experiment() {
+        let (recorder, mut receiver) = ExposureRecorder::new();
+        // A safety tick takes its ticket and reads: nothing is running yet.
+        let tick = recorder.ticket();
+        // The experiment starts, and its own refresh publishes it.
+        running(&recorder);
+        // The tick finishes late, with what it read before the start.
+        assert!(
+            !recorder.publish(tick, RunningIndex::new()),
+            "stale snapshot"
+        );
+        recorder.offer(exposure(1, "checkout", "test"));
+        assert_eq!(receiver.try_recv().expect("recorded").experiment_id, 9);
+        // A later refresh still publishes, including one that ends it.
+        let later = recorder.ticket();
+        assert!(recorder.publish(later, RunningIndex::new()));
+        recorder.offer(exposure(1, "checkout", "test"));
+        assert!(receiver.try_recv().is_err());
     }
 
     #[test]
