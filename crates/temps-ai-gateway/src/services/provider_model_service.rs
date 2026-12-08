@@ -9,7 +9,7 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, ModelTrait, QueryFilter,
     QueryOrder, Set, TransactionTrait,
 };
-use temps_entities::{ai_provider_keys, ai_provider_models};
+use temps_entities::{ai_gateway_config, ai_provider_keys, ai_provider_models};
 
 use crate::error::AiGatewayError;
 use crate::services::{GatewayService, ProviderKeyService};
@@ -80,6 +80,64 @@ impl ProviderModelService {
             .collect();
         models.dedup_by(|left, right| left.id == right.id);
         Ok(models)
+    }
+
+    /// The active catalog narrowed to the models `project_id` may use: the
+    /// `allowed_models` of its `project:{id}` config, else of the `instance`
+    /// config. A NULL `allowed_models` sets no policy at that scope (the row
+    /// may only carry limits), so the next scope's applies; with no policy
+    /// anywhere the whole catalog is usable. An empty or malformed list
+    /// allows nothing, as it does when a model is resolved for a call.
+    pub async fn list_catalog_for_project(
+        &self,
+        project_id: Option<i32>,
+    ) -> Result<Vec<crate::types::ModelInfo>, AiGatewayError> {
+        let Some(allowed) = self.allowed_models_for(project_id).await? else {
+            return self.list_active_catalog().await;
+        };
+        if allowed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut models = self.list_active_catalog().await?;
+        models.retain(|model| allowed.contains(&model.id));
+        Ok(models)
+    }
+
+    /// The model policy that applies to `project_id`: `None` when no scope
+    /// sets one, else the allowed model ids of the most specific scope that
+    /// does.
+    async fn allowed_models_for(
+        &self,
+        project_id: Option<i32>,
+    ) -> Result<Option<HashSet<String>>, AiGatewayError> {
+        let mut scopes: Vec<String> = Vec::with_capacity(2);
+        if let Some(project_id) = project_id {
+            scopes.push(format!("project:{project_id}"));
+        }
+        scopes.push("instance".to_string());
+        let rows = ai_gateway_config::Entity::find()
+            .filter(ai_gateway_config::Column::Scope.is_in(scopes.clone()))
+            .all(self.db.as_ref())
+            .await?;
+        for scope in &scopes {
+            let policy = rows
+                .iter()
+                .find(|row| &row.scope == scope)
+                .and_then(|row| row.allowed_models.as_ref());
+            if let Some(policy) = policy {
+                let allowed = policy
+                    .as_array()
+                    .map(|models| {
+                        models
+                            .iter()
+                            .filter_map(|model| model.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                return Ok(Some(allowed));
+            }
+        }
+        Ok(None)
     }
 
     pub async fn seed_bootstrap(
@@ -406,6 +464,136 @@ mod tests {
         let keys = Arc::new(ProviderKeyService::new(db.clone(), encryption));
         let gateway = Arc::new(GatewayService::new(keys.clone()));
         ProviderModelService::new(db, keys, gateway)
+    }
+
+    fn config(scope: &str, allowed_models: Option<serde_json::Value>) -> ai_gateway_config::Model {
+        let now = chrono::Utc::now();
+        ai_gateway_config::Model {
+            id: 1,
+            scope: scope.to_string(),
+            allowed_models,
+            max_requests_per_minute: None,
+            max_cost_per_month_microcents: None,
+            created_at: now,
+            updated_at: now,
+            provider_type: "gateway".to_string(),
+            agent_cli_provider_id: None,
+            interactive_bridge_enabled: false,
+            summary_provider_id: None,
+            summary_model: None,
+            summary_thinking_level: None,
+        }
+    }
+
+    /// A service whose database answers, in order: the model-policy rows,
+    /// the active provider keys, then their enabled and available models.
+    fn catalog_service(
+        policy: Vec<ai_gateway_config::Model>,
+        models: Vec<ai_provider_models::Model>,
+    ) -> (ProviderModelService, Arc<DatabaseConnection>) {
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([policy])
+                .append_query_results([vec![provider_key(1)]])
+                .append_query_results([models])
+                .into_connection(),
+        );
+        let encryption = Arc::new(
+            temps_core::EncryptionService::new("01234567890123456789012345678901").unwrap(),
+        );
+        let keys = Arc::new(ProviderKeyService::new(db.clone(), encryption));
+        let gateway = Arc::new(GatewayService::new(keys.clone()));
+        (ProviderModelService::new(db.clone(), keys, gateway), db)
+    }
+
+    fn ids(models: &[crate::types::ModelInfo]) -> Vec<&str> {
+        models.iter().map(|model| model.id.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_project_without_a_model_policy_may_use_the_whole_catalog() {
+        let (service, _) = catalog_service(
+            vec![config("project:7", None)],
+            vec![model("model-a", true, true), model("model-b", true, true)],
+        );
+        let models = service.list_catalog_for_project(Some(7)).await.unwrap();
+        assert_eq!(ids(&models), ["model-a", "model-b"]);
+    }
+
+    #[tokio::test]
+    async fn the_projects_policy_narrows_the_catalog_and_names_only_that_project() {
+        let (service, db) = catalog_service(
+            vec![
+                config("project:7", Some(serde_json::json!(["model-b"]))),
+                config("instance", Some(serde_json::json!(["model-a"]))),
+            ],
+            vec![model("model-a", true, true), model("model-b", true, true)],
+        );
+        let models = service.list_catalog_for_project(Some(7)).await.unwrap();
+        assert_eq!(ids(&models), ["model-b"], "the project's scope wins");
+        drop(service);
+        let log = format!("{:?}", Arc::try_unwrap(db).unwrap().into_transaction_log());
+        assert!(log.contains("project:7"), "{log}");
+        assert!(!log.contains("project:8"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn the_instance_policy_applies_when_the_project_sets_none() {
+        let (service, _) = catalog_service(
+            vec![
+                config("project:7", None),
+                config("instance", Some(serde_json::json!(["model-a"]))),
+            ],
+            vec![model("model-a", true, true), model("model-b", true, true)],
+        );
+        let models = service.list_catalog_for_project(Some(7)).await.unwrap();
+        assert_eq!(ids(&models), ["model-a"]);
+    }
+
+    #[tokio::test]
+    async fn an_empty_or_malformed_policy_allows_nothing() {
+        for policy in [serde_json::json!([]), serde_json::json!("model-a")] {
+            let (service, _) = catalog_service(
+                vec![config("project:7", Some(policy.clone()))],
+                vec![model("model-a", true, true)],
+            );
+            let models = service.list_catalog_for_project(Some(7)).await.unwrap();
+            assert!(models.is_empty(), "{policy}");
+        }
+    }
+
+    /// A failed read is an error, never an empty or an unrestricted catalog.
+    #[tokio::test]
+    async fn a_failed_read_is_an_error_not_a_catalog() {
+        let failure = || sea_orm::DbErr::Custom("connection reset".to_string());
+        // The policy read fails.
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_errors([failure()])
+                .into_connection(),
+        );
+        let encryption = Arc::new(
+            temps_core::EncryptionService::new("01234567890123456789012345678901").unwrap(),
+        );
+        let keys = Arc::new(ProviderKeyService::new(db.clone(), encryption.clone()));
+        let gateway = Arc::new(GatewayService::new(keys.clone()));
+        let service = ProviderModelService::new(db, keys, gateway);
+        assert!(service.list_catalog_for_project(Some(7)).await.is_err());
+
+        // The policy is read, then the catalog read fails.
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![config(
+                    "project:7",
+                    Some(serde_json::json!(["model-a"])),
+                )]])
+                .append_query_errors([failure()])
+                .into_connection(),
+        );
+        let keys = Arc::new(ProviderKeyService::new(db.clone(), encryption));
+        let gateway = Arc::new(GatewayService::new(keys.clone()));
+        let service = ProviderModelService::new(db, keys, gateway);
+        assert!(service.list_catalog_for_project(Some(7)).await.is_err());
     }
 
     fn provider_key(id: i32) -> ai_provider_keys::Model {

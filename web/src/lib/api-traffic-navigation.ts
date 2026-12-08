@@ -13,8 +13,9 @@ export interface ProxyLogDrilldown {
 
 /**
  * Build a project-scoped Proxy Logs URL that preserves the exact analytics
- * window. The global Proxy Logs table includes bot traffic unless `is_bot` is
- * explicitly set, matching API Traffic's default scope.
+ * window, in the canonical `time_range=custom:<from>/<to>` encoding. The
+ * global Proxy Logs table includes bot traffic unless `is_bot` is explicitly
+ * set, matching API Traffic's default scope.
  */
 export function apiTrafficProxyLogsUrl({
   projectId,
@@ -31,10 +32,7 @@ export function apiTrafficProxyLogsUrl({
     method,
     path_exact: path,
     exclude_synthetic: 'true',
-    start_date: startDate,
-    end_date: endDate,
-    time_range: 'custom',
-    filters: 'open',
+    time_range: `custom:${startDate}/${endDate}`,
   })
   if (environmentId !== undefined) {
     params.set('environment_id', String(environmentId))

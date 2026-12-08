@@ -87,11 +87,14 @@ export function RoleSelect({
   onChange,
   disabled,
   id,
+  roles = TEAM_ROLES,
 }: {
   value: TeamRole
   onChange: (role: TeamRole) => void
   disabled?: boolean
   id?: string
+  /** The roles offered; every role unless the caller may give fewer. */
+  roles?: readonly TeamRole[]
 }) {
   return (
     <Select
@@ -103,7 +106,7 @@ export function RoleSelect({
         <SelectValue />
       </SelectTrigger>
       <SelectContent>
-        {TEAM_ROLES.map((role) => (
+        {roles.map((role) => (
           <SelectItem key={role} value={role}>
             <span className="capitalize">{role}</span>
             <span className="ml-2 text-xs text-muted-foreground">

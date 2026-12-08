@@ -46,6 +46,10 @@ pub struct Model {
     pub updated_at: DBDateTime,
     /// User who created this token
     pub created_by: Option<i32>,
+    /// The sandbox this token was minted for (a project-attached workspace's
+    /// `TEMPS_API_TOKEN`). Such a token is never reused for a deployment, and
+    /// is revoked when the sandbox is destroyed. `NULL` for every other token.
+    pub sandbox_id: Option<i32>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -74,6 +78,12 @@ pub enum Relation {
         to = "crate::users::Column::Id"
     )]
     CreatedByUser,
+    #[sea_orm(
+        belongs_to = "crate::sandboxes::Entity",
+        from = "Column::SandboxId",
+        to = "crate::sandboxes::Column::Id"
+    )]
+    Sandbox,
 }
 
 impl Related<crate::projects::Entity> for Entity {

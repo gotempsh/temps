@@ -193,7 +193,10 @@ async-stream = "0.3"
 # ============================================================================
 serde = { version = "=1.0.228", features = ["derive", "rc"] }
 serde_derive = "1.0"
-serde_json = "1.0.140"
+# At least 1.0.157: earlier releases are affected by RUSTSEC-2026-0649 (a
+# RawValue deserialized from a map skips JSON validation) and RUSTSEC-2026-0650
+# (parsing a Value from untrusted input can overflow the stack).
+serde_json = "1.0.157"
 # The YAML organization's maintained continuation of `serde_yaml` (same API).
 # `serde_yaml` and its `unsafe-libyaml` parser are unmaintained
 # (RUSTSEC-2024-0449); `yaml_serde` parses with the maintained `libyaml-rs`.
@@ -510,7 +513,7 @@ maplit = "1.0"
 maxminddb = { version = "0.33.0", features = ["mmap"] }
 md5 = "0.8"
 memchr = "2.7"
-microsandbox = { version = "=0.8.3", default-features = false, features = ["local", "net"] }
+microsandbox = { version = "=0.8.4", default-features = false, features = ["local", "net"] }
 mime_guess = "2.0"
 mockall = "0.15"
 mockito = "1.5"

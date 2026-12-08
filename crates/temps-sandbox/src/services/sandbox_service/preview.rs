@@ -188,7 +188,7 @@ impl SandboxService {
     pub async fn domain(
         &self,
         public_id_value: &str,
-        user_id: i32,
+        caller: impl Into<SandboxCaller>,
         port: u16,
     ) -> Result<String, SandboxError> {
         if port == 0 {
@@ -199,7 +199,9 @@ impl SandboxService {
         // Ownership + validity check. The numeric id is intentionally
         // discarded — the preview URL never embeds it. No wake: building a
         // URL string does not need the container running.
-        let _ = self.resolve_id_no_wake(public_id_value, user_id).await?;
+        let _ = self
+            .resolve_for_no_wake(public_id_value, caller, SandboxAction::Read)
+            .await?;
         let parts = self.preview_parts().await;
         Ok(parts.url_for(public_id_value, port))
     }
@@ -218,7 +220,7 @@ impl SandboxService {
     pub async fn preview_share_link(
         &self,
         public_id_value: &str,
-        user_id: i32,
+        caller: impl Into<SandboxCaller>,
         port: u16,
         path: &str,
         ttl: Duration,
@@ -229,7 +231,12 @@ impl SandboxService {
             });
         }
         // No wake: minting a share link reads the row's password hash.
-        let (row, _) = self.resolve_id_no_wake(public_id_value, user_id).await?;
+        // Write, not read: the link lets someone else past the preview
+        // password, so a project viewer may open the preview but not hand it
+        // on (the handler's instance-level gate is `sandboxes:write` too).
+        let AccessibleSandbox { row, access } = self
+            .find_accessible(public_id_value, caller, SandboxAction::Write)
+            .await?;
         // A share link stands in for the password, so it only exists while
         // the password wall is the sandbox's access mode.
         let password_hash = row
@@ -269,7 +276,7 @@ impl SandboxService {
             row.id,
             "preview_share_link_created",
             Some(serde_json::json!({
-                "actor_user_id": user_id,
+                "actor_user_id": access.acting_user_id,
                 "port": port,
                 "path": next,
                 "ttl_seconds": granted_ttl.as_secs(),

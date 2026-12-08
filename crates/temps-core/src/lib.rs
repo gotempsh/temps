@@ -93,6 +93,7 @@ pub mod revision;
 pub mod runtime;
 pub mod s3_endpoint;
 pub mod same_origin;
+pub mod sandbox_api_token;
 pub mod sandbox_preview_relay;
 pub mod sandbox_runtime;
 pub mod secret_string;
@@ -224,6 +225,9 @@ pub use runtime::{
     RuntimeConfigurationError, RuntimeContext, ServiceEndpoint, ServiceEndpointResolver,
     ServiceEndpointScheme, EXECUTION_ENVIRONMENT_VARIABLE, LEGACY_DEPLOYMENT_MODE_VARIABLE,
 };
+pub use sandbox_api_token::{
+    IssuedSandboxApiToken, SandboxApiTokenError, SandboxApiTokenIssuer, SandboxApiTokenScope,
+};
 pub use sandbox_runtime::{
     sandbox_host_name, SandboxRuntimeCredentialsError, SandboxRuntimeCredentialsProvider,
     SandboxScope,
@@ -314,6 +318,11 @@ mod unmaintained_dependency_guard_tests {
     /// The only package allowed to depend on `serde_yaml`; see the
     /// RUSTSEC-2024-0449 note in `.github/workflows/dependency-scan.yml`.
     const ALLOWED_SERDE_YAML_DEPENDENTS: &[&str] = &["pingora-core"];
+
+    /// The only packages allowed to depend on `i18n-config`, and through it on
+    /// `basic-toml`: both are proc-macros. See the RUSTSEC-2026-0374 note in
+    /// `.github/workflows/dependency-scan.yml`.
+    const ALLOWED_I18N_CONFIG_DEPENDENTS: &[&str] = &["i18n-embed-fl", "i18n-embed-impl"];
 
     /// Names of locked packages whose `dependencies` list includes `dependency`.
     fn dependents_of<'a>(lock: &'a str, dependency: &str) -> Vec<&'a str> {
@@ -497,6 +506,36 @@ mod unmaintained_dependency_guard_tests {
             "{unexpected:?} depend on bincode, which is unmaintained (RUSTSEC-2025-0141). \
              The dependency-scan.yml exception only covers the microsandbox SDK's crates; \
              use postcard or serde_json instead of adding a new bincode user."
+        );
+    }
+
+    /// RUSTSEC-2026-0374: `basic-toml` is unmaintained. The dependency-scan.yml
+    /// exception rests on it running only inside the compiler: its sole
+    /// dependent is `i18n-config`, which only the `i18n-embed-fl` and
+    /// `i18n-embed-impl` proc-macros use (age, under the microsandbox SDK).
+    /// Any other dependent of either crate could link it into a binary.
+    #[test]
+    fn basic_toml_is_only_reached_through_i18n_proc_macros() {
+        let basic_toml_dependents = dependents_of(CARGO_LOCK, "basic-toml");
+        assert!(
+            basic_toml_dependents
+                .iter()
+                .all(|name| *name == "i18n-config"),
+            "{basic_toml_dependents:?} depend on basic-toml, which is unmaintained \
+             (RUSTSEC-2026-0374). The dependency-scan.yml exception only covers \
+             i18n-config; parse TOML with the workspace `toml` dependency instead."
+        );
+
+        let unexpected: Vec<_> = dependents_of(CARGO_LOCK, "i18n-config")
+            .into_iter()
+            .filter(|name| !ALLOWED_I18N_CONFIG_DEPENDENTS.contains(name))
+            .collect();
+        assert!(
+            unexpected.is_empty(),
+            "{unexpected:?} depend on i18n-config, which pulls in the unmaintained \
+             basic-toml (RUSTSEC-2026-0374). The dependency-scan.yml exception assumes \
+             only the i18n-embed proc-macros use it, so basic-toml never reaches a binary; \
+             re-check that before extending ALLOWED_I18N_CONFIG_DEPENDENTS."
         );
     }
 

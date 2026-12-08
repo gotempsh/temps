@@ -33,16 +33,9 @@ impl SandboxService {
         let containers = self
             .synchronize_data_network(user_id, sandbox_public_id, &[project_id])
             .await?;
-        let environments = environments::Entity::find()
-            .filter(environments::Column::ProjectId.eq(project_id))
-            .filter(environments::Column::DeletedAt.is_null())
-            .order_by_asc(environments::Column::CreatedAt)
-            .all(self.db.as_ref())
-            .await?;
-        let environment = environments
-            .iter()
-            .find(|environment| environment.name.eq_ignore_ascii_case("production"))
-            .or_else(|| environments.first())
+        let environment = self
+            .attached_environment(project_id)
+            .await?
             .ok_or_else(|| SandboxError::RuntimeEnvironmentNotFound {
                 sandbox_id: sandbox_public_id.to_string(),
                 project_id,

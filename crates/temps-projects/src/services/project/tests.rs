@@ -9617,3 +9617,216 @@ fn a_managed_service_name_taken_by_a_racing_request_is_a_conflict() {
         "{failed:?}"
     );
 }
+
+/// A signed-in caller is recorded as the project's creator, which is what
+/// lets them share it while it is open to everyone; a creation with no
+/// caller behind it (an importer) records nobody.
+#[tokio::test]
+async fn create_project_records_the_signed_in_creator() {
+    if !temps_test_utils::docker_available().await {
+        println!("Docker not available, skipping");
+        return;
+    }
+    let test_db = TestDatabase::with_migrations().await.unwrap();
+    let db = test_db.db.clone();
+    let project_service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let writer = SlugClaimSession::project_writer(&db).await;
+
+    let project = project_service
+        .create_project_as(create_request("Shared App"), &writer.caller())
+        .await
+        .expect("a project writer may create a project");
+    let creator = temps_entities::project_creators::Entity::find_by_id(project.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .expect("the creator is recorded");
+    assert_eq!(creator.user_id, writer.auth.user_id());
+
+    let imported = project_service
+        .create_project(create_request("Imported App"))
+        .await
+        .expect("an internal creation succeeds");
+    assert!(
+        temps_entities::project_creators::Entity::find_by_id(imported.id)
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .is_none(),
+        "nobody created an imported project through a session"
+    );
+
+    // A path with no step-up session (an application's starter project)
+    // still records the signed-in user it knows.
+    let starter = project_service
+        .create_project_as(
+            create_request("Starter App"),
+            &SlugClaimCaller::project_writer().created_by(Some(writer.auth.user_id())),
+        )
+        .await
+        .expect("a starter project is created");
+    let creator = temps_entities::project_creators::Entity::find_by_id(starter.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .expect("the starter project's creator is recorded");
+    assert_eq!(creator.user_id, writer.auth.user_id());
+}
+
+/// The project list says which environments are online; the single-project
+/// responses, which never compute it, leave the field out rather than
+/// claiming an empty list.
+#[test]
+fn only_the_project_list_carries_environment_status() {
+    let detail = crate::handlers::ProjectResponse::map_from_project(
+        ProjectService::map_db_project_to_project(project_for_hosting_lock_test("listed")),
+    );
+    let detail = serde_json::to_value(detail).unwrap();
+    assert!(detail.get("environment_status").is_none(), "{detail}");
+
+    let listed = crate::handlers::ProjectResponse::map_from_project(
+        ProjectService::map_db_project_to_project(project_for_hosting_lock_test("listed")),
+    )
+    .with_environment_status(vec![EnvironmentLiveStatus {
+        environment_id: 3,
+        environment_slug: "production".to_string(),
+        environment_name: "production".to_string(),
+        production: true,
+        online: true,
+        sleeping: false,
+        deployment_id: Some(30),
+        deployment_state: Some("completed".to_string()),
+        live_since: Some(
+            chrono::DateTime::parse_from_rfc3339("2026-12-08T09:00:00Z")
+                .unwrap()
+                .with_timezone(&chrono::Utc),
+        ),
+    }]);
+    let listed = serde_json::to_value(listed).unwrap();
+    assert_eq!(
+        listed["environment_status"],
+        serde_json::json!([{
+            "environment_id": 3,
+            "environment_slug": "production",
+            "environment_name": "production",
+            "production": true,
+            "online": true,
+            "sleeping": false,
+            "deployment_id": 30,
+            "deployment_state": "completed",
+            "live_since": "2026-12-08T09:00:00Z",
+        }])
+    );
+
+    let never_deployed = crate::handlers::ProjectResponse::map_from_project(
+        ProjectService::map_db_project_to_project(project_for_hosting_lock_test("listed")),
+    )
+    .with_environment_status(Vec::new());
+    let never_deployed = serde_json::to_value(never_deployed).unwrap();
+    assert_eq!(never_deployed["environment_status"], serde_json::json!([]));
+}
+
+/// Against PostgreSQL: the list's live status reads each long-lived
+/// environment's current deployment, leaves preview and deleted environments
+/// out, and keeps projects apart.
+#[tokio::test]
+async fn environment_live_status_reads_current_deployments_from_the_database() {
+    use temps_entities::upstream_config::UpstreamList;
+    let Ok(test_db) = TestDatabase::with_migrations().await else {
+        eprintln!("Test database unavailable, skipping");
+        return;
+    };
+    let db = test_db.db.clone();
+    let service = create_test_services(db.clone(), Arc::new(MockJobQueue::new())).await;
+    let online = insert_reinstall_test_project(db.as_ref(), "live-status-online", None).await;
+    let offline = insert_reinstall_test_project(db.as_ref(), "live-status-offline", None).await;
+    let environment = |project_id: i32, name: &str, is_preview: bool| environments::ActiveModel {
+        project_id: Set(project_id),
+        name: Set(name.to_string()),
+        slug: Set(format!("{name}-{project_id}")),
+        subdomain: Set(format!("{name}-{project_id}")),
+        host: Set(format!("{name}-{project_id}.example.com")),
+        upstreams: Set(UpstreamList::default()),
+        is_preview: Set(is_preview),
+        ..Default::default()
+    };
+    let staging = environment(online.id, "staging", false)
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+    let production = environment(online.id, "production", false)
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+    environment(online.id, "preview", true)
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+    let mut deleted = environment(online.id, "removed", false);
+    deleted.deleted_at = Set(Some(chrono::Utc::now()));
+    deleted.insert(db.as_ref()).await.unwrap();
+    let paused_production = environment(offline.id, "production", false)
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+
+    let ready_at = chrono::DateTime::parse_from_rfc3339("2026-12-08T09:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let deployment = |project_id: i32, environment_id: i32, state: &str| {
+        temps_entities::deployments::ActiveModel {
+            project_id: Set(project_id),
+            environment_id: Set(environment_id),
+            slug: Set(format!("live-status-{environment_id}")),
+            state: Set(state.to_string()),
+            metadata: Set(Some(Default::default())),
+            ready_at: Set(Some(ready_at)),
+            ..Default::default()
+        }
+    };
+    let live = deployment(online.id, production.id, "completed")
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+    let paused = deployment(offline.id, paused_production.id, "paused")
+        .insert(db.as_ref())
+        .await
+        .unwrap();
+    for (environment_id, deployment_id) in
+        [(production.id, live.id), (paused_production.id, paused.id)]
+    {
+        environments::ActiveModel {
+            id: Set(environment_id),
+            current_deployment_id: Set(Some(deployment_id)),
+            ..Default::default()
+        }
+        .update(db.as_ref())
+        .await
+        .unwrap();
+    }
+
+    let status = service
+        .environment_live_status(&[online.id, offline.id])
+        .await
+        .unwrap();
+
+    let online_status = &status[&online.id];
+    let listed: Vec<_> = online_status
+        .iter()
+        .map(|status| (status.environment_id, status.production, status.online))
+        .collect();
+    assert_eq!(
+        listed,
+        vec![(production.id, true, true), (staging.id, false, false)],
+        "preview and deleted environments are left out"
+    );
+    assert_eq!(online_status[0].deployment_id, Some(live.id));
+    assert_eq!(online_status[0].live_since, Some(ready_at));
+    let offline_status = &status[&offline.id];
+    assert_eq!(offline_status.len(), 1);
+    assert!(!offline_status[0].online);
+    assert_eq!(
+        offline_status[0].deployment_state.as_deref(),
+        Some("paused")
+    );
+}

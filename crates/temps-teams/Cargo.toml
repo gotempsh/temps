@@ -27,6 +27,7 @@ tracing = { workspace = true }
 utoipa = { workspace = true, features = ["chrono"] }
 
 [dev-dependencies]
+temps-test-utils = { path = "../temps-test-utils" }
 tokio = { workspace = true }
 tower = { workspace = true }
 serde_json = { workspace = true }

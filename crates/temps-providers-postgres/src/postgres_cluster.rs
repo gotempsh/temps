@@ -735,12 +735,47 @@ const NODE_APP_AUTH_SNIPPET: &str = r#"(
 /// path, so this is the copy every standby clone goes through.
 const PG_BINDIR_GLOB: &str = "/usr/lib/postgresql/*/bin";
 
-/// Suffix of the real `pg_basebackup` once the fast-checkpoint wrapper is in
-/// place.
+/// Suffix of a real PostgreSQL binary once Temps' wrapper is in its place.
 const REAL_PG_BASEBACKUP_SUFFIX: &str = ".temps-real";
 
-/// Data node, before pg_autoctl starts: make every `pg_basebackup` request a
-/// fast checkpoint.
+/// Where every data node keeps its data (pg_autoctl's `--pgdata`).
+pub const NODE_PGDATA: &str = "/var/lib/postgresql/pgdata";
+
+/// Shell function of both wrappers: fail, saying why, unless this user can
+/// remove everything in the data directory `$1` and the directory itself.
+///
+/// pg_autoctl rejoins a demoted primary with `pg_rewind`, else with a full
+/// copy: `pg_basebackup` into a separate directory, then it removes the data
+/// directory and moves the copy in its place. Its removal stops at the first
+/// entry it cannot remove, after deleting everything before it: a directory
+/// left owned by root (a WAL-G run as root created
+/// `pg_wal/walg_data/walg_archive_status`) left the member with a data
+/// directory gutted and no way back, every later attempt failing the same
+/// way (F-ha-21). `pg_rewind` fails part way on the same entries, after
+/// rewriting files. Checked before either starts, nothing is touched.
+const PGDATA_REMOVABLE_GUARD: &str = r#"temps_removable() {
+  [ -d "$1" ] || return 0
+  parent=$(dirname "$1")
+  if [ ! -w "$parent" ]; then
+    echo "temps: refusing to let pg_autoctl replace $1: $(id -un) cannot write $parent, so the directory could not be replaced" >&2
+    return 1
+  fi
+  foreign=$(find "$1" -xdev ! -user "$(id -u)" -print 2>&1) || {
+    echo "temps: refusing to let pg_autoctl replace $1: cannot list it to check it can be removed: $foreign" >&2
+    return 1
+  }
+  if [ -n "$foreign" ]; then
+    echo "temps: refusing to let pg_autoctl replace $1: these entries are not owned by $(id -un), so removing the directory would stop half way and leave this member without data. Temps gives them back to $(id -un) while the member waits to rejoin, and on its next start:" >&2
+    printf '%s\n' "$foreign" | head -n 5 >&2
+    return 1
+  fi
+  return 0
+}
+"#;
+
+/// `pg_basebackup`'s wrapper: a fast checkpoint for every base backup, and,
+/// when the copy is to replace the data directory (`--pgdata` elsewhere),
+/// the [`PGDATA_REMOVABLE_GUARD`] before copying.
 ///
 /// pg_autoctl clones a standby (the initial standby of a new cluster, a
 /// member added later, a node rebuilt after a failover) with
@@ -750,28 +785,94 @@ const REAL_PG_BASEBACKUP_SUFFIX: &str = ".temps-real";
 /// for that whole window the primary sits in `wait_primary` with no standby
 /// to fail over to. `--checkpoint=fast` makes the primary checkpoint
 /// immediately.
+const PG_BASEBACKUP_WRAPPER_BODY: &str = r#"target=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in -D|--pgdata) target=$arg ;; esac
+  case "$arg" in --pgdata=*) target=${arg#--pgdata=} ;; -D?*) target=${arg#-D} ;; esac
+  prev=$arg
+done
+if [ -n "$target" ] && [ "$target" != "$PGDATA_DIR" ]; then
+  temps_removable "$PGDATA_DIR" || exit 1
+fi
+exec "$REAL" --checkpoint=fast "$@"
+"#;
+
+/// `pg_rewind`'s wrapper: rewind only a data directory PostgreSQL is
+/// stopped on (`pg_ctl status` exit 3) and that passes the
+/// [`PGDATA_REMOVABLE_GUARD`]. A directory that is no longer a data
+/// directory (`pg_ctl status` exit 4, what a gutted one reports) is refused
+/// too, so pg_autoctl falls back to a full copy.
+const PG_REWIND_WRAPPER_BODY: &str = r#"target=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in -D|--target-pgdata) target=$arg ;; esac
+  case "$arg" in --target-pgdata=*) target=${arg#--target-pgdata=} ;; esac
+  prev=$arg
+done
+if [ -n "$target" ]; then
+  "$PG_CTL" status -D "$target" >/dev/null 2>&1
+  status=$?
+  case "$status" in
+    3) ;;
+    4)
+      echo "temps: not rewinding $target: it is not a complete data directory (pg_ctl status exit 4); a full copy replaces it" >&2
+      exit 1
+      ;;
+    *)
+      echo "temps: not rewinding $target: PostgreSQL is not stopped on it (pg_ctl status exit $status)" >&2
+      exit 1
+      ;;
+  esac
+  temps_removable "$target" || exit 1
+fi
+exec "$REAL" "$@"
+"#;
+
+/// Data node, before pg_autoctl starts: put Temps' wrapper in place of
+/// `pg_basebackup` ([`PG_BASEBACKUP_WRAPPER_BODY`]) and `pg_rewind`
+/// ([`PG_REWIND_WRAPPER_BODY`]), the two binaries pg_autoctl rejoins and
+/// clones members with. pg_autoctl runs them from the directory of the
+/// `pg_ctl` it uses, by absolute path, so the wrapper is what it runs.
 ///
-/// The real binary is moved aside once and a two-line wrapper put in its
+/// The real binary is moved aside once and the wrapper written in its
 /// place, so it is idempotent across container restarts (the container
-/// filesystem survives them). The moved-aside binary decides whether a
-/// directory is handled, not `pg_basebackup` itself, so a stop between the
-/// move and the wrapper's install is repaired on the next start instead of
-/// leaving the standby without the command it clones with. Runs as root,
-/// before `pg_autoctl create`.
-fn fast_checkpoint_basebackup_snippet(bindir_glob: &str) -> String {
+/// filesystem survives them) and a restart installs a newer wrapper. The
+/// moved-aside binary decides whether a directory is handled, not the
+/// command itself, so a stop between the move and the wrapper's install is
+/// repaired on the next start instead of leaving the node without the
+/// command. Runs as root, before `pg_autoctl create`.
+fn rejoin_binary_wrappers_snippet(bindir_glob: &str, pgdata: &str) -> String {
+    let wrapper = |name: &str, body: &str| {
+        format!(
+            r#"    {name})
+      {{
+        printf '#!/bin/sh\n# Installed by Temps before pg_autoctl starts.\nREAL='"'"'%s'"'"'\nPG_CTL='"'"'%s'"'"'\nPGDATA_DIR='"'"'%s'"'"'\n' "$REAL" "$BIN/pg_ctl" '{pgdata}'
+        cat <<'TEMPS_WRAPPER_EOF'
+{guard}{body}TEMPS_WRAPPER_EOF
+      }} > "$BB.temps-wrapper" ;;
+"#,
+            guard = PGDATA_REMOVABLE_GUARD,
+        )
+    };
     format!(
         r#"for BIN in {bindir_glob}; do
-  BB="$BIN/pg_basebackup"
+  for NAME in pg_basebackup pg_rewind; do
+  BB="$BIN/$NAME"
   REAL="$BB{suffix}"
   if [ ! -e "$REAL" ]; then
     [ -f "$BB" ] || continue
-    mv "$BB" "$REAL" || {{ echo "temps: could not move $BB aside; standby clones keep the spread checkpoint" >&2; continue; }}
+    mv "$BB" "$REAL" || {{ echo "temps: could not move $BB aside; so it stays unguarded" >&2; continue; }}
   fi
-  printf '#!/bin/sh\n# Installed by Temps: request a fast checkpoint for every base backup.\nexec "%s" --checkpoint=fast "$@"\n' "$REAL" > "$BB.temps-wrapper"
+  case "$NAME" in
+{basebackup}{rewind}  esac
   chmod 755 "$BB.temps-wrapper"
   mv "$BB.temps-wrapper" "$BB"
+  done
 done"#,
         suffix = REAL_PG_BASEBACKUP_SUFFIX,
+        basebackup = wrapper("pg_basebackup", PG_BASEBACKUP_WRAPPER_BODY),
+        rewind = wrapper("pg_rewind", PG_REWIND_WRAPPER_BODY),
     )
 }
 
@@ -1090,7 +1191,7 @@ exit "$APPLY_STATUS""#,
         // 4. pg_autoctl run — keeps running, handles replication and failover
         //
         // Runs as the `postgres` user because pg_ctl refuses to run as root.
-        let fast_checkpoint = fast_checkpoint_basebackup_snippet(PG_BINDIR_GLOB);
+        let fast_checkpoint = rejoin_binary_wrappers_snippet(PG_BINDIR_GLOB, NODE_PGDATA);
         vec![
             "bash".to_string(),
             "-c".to_string(),
@@ -2455,7 +2556,7 @@ exit 0
     fn standby_clones_request_a_fast_checkpoint_before_pg_autoctl_starts() {
         let script = offline_service().node_command()[2].clone();
         let wrapper = script
-            .find(&fast_checkpoint_basebackup_snippet(PG_BINDIR_GLOB))
+            .find(&rejoin_binary_wrappers_snippet(PG_BINDIR_GLOB, NODE_PGDATA))
             .expect("the data node script installs the fast-checkpoint wrapper");
         let create = script
             .find("pg_autoctl create postgres")
@@ -2492,7 +2593,7 @@ exit 0
         .unwrap();
 
         let glob = format!("{}/*/bin", root.path().display());
-        let snippet = fast_checkpoint_basebackup_snippet(&glob);
+        let snippet = rejoin_binary_wrappers_snippet(&glob, "/nonexistent/pgdata");
         for _ in 0..2 {
             let status = std::process::Command::new("bash")
                 .arg("-c")
@@ -2551,7 +2652,7 @@ exit 0
             .arg("-c")
             .arg(format!(
                 "set -e\n{}",
-                fast_checkpoint_basebackup_snippet(&glob)
+                rejoin_binary_wrappers_snippet(&glob, "/nonexistent/pgdata")
             ))
             .status()
             .expect("run the snippet");
@@ -2568,6 +2669,160 @@ exit 0
         );
     }
 
+    /// A bin directory with stand-ins for `pg_basebackup` and `pg_rewind`
+    /// (recording their arguments to `<name>.args`) and a `pg_ctl` whose
+    /// `status` exits with the code in `pg_ctl.status`, wrapped by the real
+    /// snippet for the data directory `pgdata`.
+    #[cfg(unix)]
+    fn wrapped_bindir(root: &std::path::Path, pgdata: &std::path::Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let bindir = root.join("18").join("bin");
+        std::fs::create_dir_all(&bindir).unwrap();
+        for name in ["pg_basebackup", "pg_rewind"] {
+            let path = bindir.join(name);
+            std::fs::write(
+                &path,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\n",
+                    root.join(format!("{name}.args")).display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+        }
+        let pg_ctl = bindir.join("pg_ctl");
+        std::fs::write(
+            &pg_ctl,
+            format!(
+                "#!/bin/sh\nexit $(cat '{}')\n",
+                root.join("pg_ctl.status").display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&pg_ctl, PermissionsExt::from_mode(0o755)).unwrap();
+        std::fs::write(root.join("pg_ctl.status"), "3").unwrap();
+        let glob = format!("{}/*/bin", root.display());
+        let status = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(format!(
+                "set -e\n{}",
+                rejoin_binary_wrappers_snippet(&glob, &pgdata.display().to_string())
+            ))
+            .status()
+            .expect("run the snippet");
+        assert!(status.success());
+        bindir
+    }
+
+    #[cfg(unix)]
+    fn run(bin: &std::path::Path, args: &[&str]) -> (bool, String) {
+        let output = std::process::Command::new(bin)
+            .args(args)
+            .output()
+            .expect("run the wrapper");
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stderr).to_string(),
+        )
+    }
+
+    /// F-ha-21: pg_autoctl removes the data directory once a full copy
+    /// completes, and stops at the first entry it cannot remove, after
+    /// deleting everything before it. The copy is refused before it starts
+    /// when the directory could not be removed (here: its parent is not
+    /// writable), so nothing is deleted; a directory that can be is copied
+    /// with a fast checkpoint, and a clone straight into it is not checked.
+    #[cfg(unix)]
+    #[test]
+    fn a_full_copy_is_refused_before_it_starts_when_the_data_directory_cannot_be_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("lib");
+        let pgdata = parent.join("pgdata");
+        std::fs::create_dir_all(pgdata.join("pg_wal")).unwrap();
+        std::fs::write(pgdata.join("PG_VERSION"), "18\n").unwrap();
+        let bindir = wrapped_bindir(root.path(), &pgdata);
+        let pg_basebackup = bindir.join("pg_basebackup");
+        let copy = root.path().join("backup").display().to_string();
+        let recorded = root.path().join("pg_basebackup.args");
+
+        let (ok, _) = run(&pg_basebackup, &["-w", "--pgdata", &copy]);
+        assert!(ok);
+        assert_eq!(
+            std::fs::read_to_string(&recorded).unwrap().trim(),
+            format!("--checkpoint=fast -w --pgdata {copy}")
+        );
+        std::fs::remove_file(&recorded).unwrap();
+
+        std::fs::set_permissions(&parent, PermissionsExt::from_mode(0o500)).unwrap();
+        let refused = run(&pg_basebackup, &["-w", "--pgdata", &copy]);
+        let cloned_in_place = run(&pg_basebackup, &["-w", "-D", &pgdata.display().to_string()]);
+        std::fs::set_permissions(&parent, PermissionsExt::from_mode(0o755)).unwrap();
+        assert!(!refused.0, "the copy was not refused");
+        assert!(
+            refused.1.contains("refusing to let pg_autoctl replace"),
+            "{}",
+            refused.1
+        );
+        assert!(cloned_in_place.0, "{}", cloned_in_place.1);
+        assert_eq!(
+            std::fs::read_to_string(&recorded).unwrap().trim(),
+            format!("--checkpoint=fast -w -D {}", pgdata.display()),
+            "only the clone in place ran"
+        );
+        assert!(pgdata.join("PG_VERSION").exists());
+    }
+
+    /// pg_rewind runs only on a data directory PostgreSQL is stopped on
+    /// (`pg_ctl status` exit 3). Running, or no longer a data directory
+    /// (exit 4, what a half-removed one reports), it is refused, so
+    /// pg_autoctl falls back to a full copy; a directory that could not be
+    /// replaced is refused too, before pg_rewind rewrites anything.
+    #[cfg(unix)]
+    #[test]
+    fn pg_rewind_runs_only_on_a_stopped_complete_replaceable_data_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("lib");
+        let pgdata = parent.join("pgdata");
+        std::fs::create_dir_all(&pgdata).unwrap();
+        let bindir = wrapped_bindir(root.path(), &pgdata);
+        let pg_rewind = bindir.join("pg_rewind");
+        let target = pgdata.display().to_string();
+        let args = [
+            "--target-pgdata",
+            target.as_str(),
+            "--source-server",
+            "host=p",
+        ];
+        let recorded = root.path().join("pg_rewind.args");
+        let status_file = root.path().join("pg_ctl.status");
+
+        for (status, expected) in [
+            ("0", "PostgreSQL is not stopped"),
+            ("4", "not a complete data directory"),
+        ] {
+            std::fs::write(&status_file, status).unwrap();
+            let (ok, stderr) = run(&pg_rewind, &args);
+            assert!(!ok, "pg_ctl status {status}: pg_rewind ran");
+            assert!(stderr.contains(expected), "{status}: {stderr}");
+            assert!(!recorded.exists(), "{status}: pg_rewind ran");
+        }
+
+        std::fs::write(&status_file, "3").unwrap();
+        std::fs::set_permissions(&parent, PermissionsExt::from_mode(0o500)).unwrap();
+        let refused = run(&pg_rewind, &args);
+        std::fs::set_permissions(&parent, PermissionsExt::from_mode(0o755)).unwrap();
+        assert!(!refused.0 && !recorded.exists(), "{}", refused.1);
+
+        let (ok, stderr) = run(&pg_rewind, &args);
+        assert!(ok, "{stderr}");
+        assert_eq!(
+            std::fs::read_to_string(&recorded).unwrap().trim(),
+            format!("--target-pgdata {target} --source-server host=p")
+        );
+    }
+
     /// No PostgreSQL bin directory (another image layout): nothing to wrap,
     /// and the entrypoint must carry on.
     #[cfg(unix)]
@@ -2579,7 +2834,7 @@ exit 0
             .arg("-c")
             .arg(format!(
                 "set -e\n{}",
-                fast_checkpoint_basebackup_snippet(&glob)
+                rejoin_binary_wrappers_snippet(&glob, "/nonexistent/pgdata")
             ))
             .status()
             .expect("run the snippet");

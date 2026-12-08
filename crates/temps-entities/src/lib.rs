@@ -79,6 +79,9 @@ pub mod cloudflare_access_providers;
 pub mod cron_executions;
 pub mod crons;
 pub mod custom_routes;
+pub mod database_backup_schedules;
+pub mod database_backups;
+pub mod database_restores;
 pub mod deleted_project_images;
 pub mod delivery_profiles;
 pub mod deployment_config;
@@ -215,6 +218,7 @@ pub mod user_roles;
 pub mod users;
 
 // Teams + project-scoped RBAC entities
+pub mod project_creators;
 pub mod project_team_access;
 pub mod team_members;
 pub mod team_role;

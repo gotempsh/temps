@@ -9,7 +9,8 @@ use temps_core::{DockerHandle, DockerUnavailable};
 use tracing::{debug, error, info};
 
 use crate::types::{
-    NetworkInterface, PlatformFeatures, PlatformInfo, PrivateIpInfo, PublicIpInfo, ServerMode,
+    NetworkInterface, PlatformFeatures, PlatformInfo, PlatformVersion, PrivateIpInfo, PublicIpInfo,
+    ServerMode,
 };
 
 // ---------------------------------------------------------------------------
@@ -80,6 +81,7 @@ pub struct PlatformInfoService {
     network_cache: Arc<RwLock<Option<CachedNetworkInfo>>>,
     cache_duration: Duration,
     features: PlatformFeatures,
+    version: PlatformVersion,
 }
 
 impl PlatformInfoService {
@@ -104,6 +106,7 @@ impl PlatformInfoService {
             network_cache: Arc::new(RwLock::new(None)),
             cache_duration: Duration::from_secs(600), // Cache for 10 minutes
             features: crate::types::PlatformFeatures::full(docker_present),
+            version: PlatformVersion::from_build(""),
         }
     }
 
@@ -129,6 +132,20 @@ impl PlatformInfoService {
     pub fn with_features(mut self, features: PlatformFeatures) -> Self {
         self.features = features;
         self
+    }
+
+    /// Report `version` as the version this server runs. Called once at
+    /// startup with the build the host registered; without it the service
+    /// reports this crate's version.
+    pub fn with_version(mut self, version: PlatformVersion) -> Self {
+        self.version = version;
+        self
+    }
+
+    /// The version this server runs, as served by `GET /platform/version`.
+    /// A compile-time value: no Docker, database or network call.
+    pub fn version(&self) -> &PlatformVersion {
+        &self.version
     }
 
     /// Capabilities of this process, as served by `GET /platform/features`.

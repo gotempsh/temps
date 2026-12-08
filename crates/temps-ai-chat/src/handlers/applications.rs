@@ -83,7 +83,7 @@ pub async fn create_application(
     let mut project_ids = request.project_ids.clone();
     let mut created_starter = None;
     if let Some(starter) = request.starter_project.as_ref() {
-        let project = create_starter_project(&state.project_service, starter)
+        let project = create_starter_project(&state.project_service, starter, auth.user_id_opt())
             .await
             .map_err(Problem::from)?;
         project_ids.push(project.id);

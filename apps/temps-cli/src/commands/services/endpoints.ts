@@ -218,7 +218,7 @@ export function registerServicesEndpoints(program: Command): void {
 
   endpoint(group, promoteClusterMember, {
     name: "promote-cluster-member",
-    description: "Promote a replica to primary by triggering a pg_auto_failover failover",
+    description: "Switch the primary over to a replica: refused unless the primary replicates synchronously and the replica is caught up; the old primary is made read-only first. Returns the switchover status (202)",
     path: { id: 'int', member_id: 'int' },
   })
 

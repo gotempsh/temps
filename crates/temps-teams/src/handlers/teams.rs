@@ -18,6 +18,8 @@ use temps_core::problemdetails::Problem;
 use temps_core::SensitiveAction;
 use temps_core::{AuditContext, AuditOperation, RequestMetadata};
 use temps_entities::teams;
+
+use super::project_access::grant_authz;
 use utoipa::ToSchema;
 
 use crate::service::{
@@ -218,6 +220,10 @@ pub struct TeamResponse {
     pub slug: String,
     pub description: Option<String>,
     pub created_by: i32,
+    /// Set when this team holds that project's direct access: the people
+    /// its owners shared it with, managed through
+    /// `/projects/{project_id}/access/users`.
+    pub project_id: Option<i32>,
     #[schema(example = "2026-07-30T12:15:47.609192Z")]
     pub created_at: chrono::DateTime<chrono::Utc>,
     #[schema(example = "2026-07-30T12:15:47.609192Z")]
@@ -232,6 +238,7 @@ impl From<teams::Model> for TeamResponse {
             slug: m.slug,
             description: m.description,
             created_by: m.created_by,
+            project_id: m.project_id,
             created_at: m.created_at,
             updated_at: m.updated_at,
         }
@@ -493,6 +500,7 @@ pub async fn list_team_members(
     request_body = CreateTeamMemberRequest,
     responses(
         (status = 201, description = "Member added", body = TeamMemberResponse),
+        (status = 400, description = "The team holds a project's direct access; only an instance administrator changes its members here (others use /projects/{project_id}/access/users)"),
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Team not found"),
         (status = 409, description = "User already a member"),
@@ -512,7 +520,7 @@ pub async fn add_team_member(
     let role = req.role.to_string();
     let member = state
         .team_service
-        .add_member(auth.user_id(), team_id, req)
+        .add_member(auth.user_id(), team_id, req, &grant_authz(&auth))
         .await?;
     let audit = TeamMemberAddedAudit {
         context: AuditContext {
@@ -567,6 +575,7 @@ pub async fn get_team_member(
     request_body = UpdateMemberRoleRequest,
     responses(
         (status = 200, description = "Updated membership", body = TeamMemberResponse),
+        (status = 400, description = "The team holds a project's direct access; only an instance administrator changes its members here (others use /projects/{project_id}/access/users)"),
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Member not found"),
     ),
@@ -586,7 +595,7 @@ pub async fn update_team_member_role(
 
     let member = state
         .team_service
-        .set_member_role(team_id, user_id, req)
+        .set_member_role(team_id, user_id, req, &grant_authz(&auth))
         .await?;
 
     let audit = TeamMemberRoleUpdatedAudit {
@@ -614,6 +623,7 @@ pub async fn update_team_member_role(
     params(("team_id" = i32, Path), ("user_id" = i32, Path)),
     responses(
         (status = 204, description = "Member removed"),
+        (status = 400, description = "The team holds a project's direct access; only an instance administrator changes its members here (others use /projects/{project_id}/access/users)"),
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Member not found"),
     ),
@@ -626,7 +636,10 @@ pub async fn remove_team_member(
     Extension(metadata): Extension<RequestMetadata>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, UsersWrite);
-    state.team_service.remove_member(team_id, user_id).await?;
+    state
+        .team_service
+        .remove_member(team_id, user_id, &grant_authz(&auth))
+        .await?;
     let audit = TeamMemberRemovedAudit {
         context: AuditContext {
             user_id: auth.user_id(),
@@ -716,8 +729,12 @@ mod tests {
         Arc::new(TeamsAppState::new(
             Arc::new(DefaultTeamService::new(db.clone())),
             Arc::new(NoAudit),
-            Arc::new(TeamProjectAccessChecker::new(db)),
+            Arc::new(TeamProjectAccessChecker::new(db.clone())),
             Arc::new(AllowSensitive),
+            Arc::new(crate::direct_access::ProjectDirectAccessService::new(
+                db.clone(),
+                Arc::new(TeamProjectAccessChecker::new(db)),
+            )),
         ))
     }
 

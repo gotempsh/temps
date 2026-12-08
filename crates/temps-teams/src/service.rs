@@ -124,9 +124,9 @@ impl GrantAuthz {
 
 /// [`GrantAuthz`] plus the permissions the caller actually holds on the
 /// project, resolved under the transaction's row lock.
-struct ResolvedAuthz {
-    is_instance_admin: bool,
-    held: std::collections::HashSet<String>,
+pub(crate) struct ResolvedAuthz {
+    pub(crate) is_instance_admin: bool,
+    pub(crate) held: std::collections::HashSet<String>,
 }
 
 impl ResolvedAuthz {
@@ -137,7 +137,7 @@ impl ResolvedAuthz {
     /// the same snapshot as the write. Passing the locked `grants` rather
     /// than re-reading them means no concurrent mutation can change the
     /// grant set out from under the answer.
-    async fn resolve(
+    pub(crate) async fn resolve(
         txn: &sea_orm::DatabaseTransaction,
         checker: Option<&TeamProjectAccessChecker>,
         authz: &GrantAuthz,
@@ -172,7 +172,7 @@ impl ResolvedAuthz {
         })
     }
 
-    fn holds(&self, permission: &Permission) -> bool {
+    pub(crate) fn holds(&self, permission: &Permission) -> bool {
         self.held.contains(&permission.to_string())
     }
 
@@ -182,7 +182,7 @@ impl ResolvedAuthz {
     /// *overwritten*: without the latter, a project-admin could demote or
     /// delete an `owner` grant and become the highest authority on the
     /// project, having removed everyone above them.
-    fn check_role_ceiling(&self, role: TeamRole) -> Result<(), TeamError> {
+    pub(crate) fn check_role_ceiling(&self, role: TeamRole) -> Result<(), TeamError> {
         if let Some(excess) = crate::role_permissions::fixed_role_permissions(role)
             .into_iter()
             .find(|p| !self.holds(p))
@@ -202,11 +202,65 @@ impl ResolvedAuthz {
 /// statement timeouts and permission-denied-on-table. Mapping that whole
 /// class to "already exists" tells an operator debugging an outage to go
 /// look for a duplicate row that does not exist.
-fn is_unique_violation(err: &sea_orm::DbErr) -> bool {
+pub(crate) fn is_unique_violation(err: &sea_orm::DbErr) -> bool {
     matches!(err, sea_orm::DbErr::RecordNotInserted)
         || err
             .sql_err()
             .is_some_and(|e| matches!(e, sea_orm::SqlErr::UniqueConstraintViolation(_)))
+}
+
+/// A team holding a project's direct access (`teams.project_id`) holds one
+/// grant: `owner`, on that project. Its members' own roles then decide what
+/// each may do, which is what `/projects/{id}/access/users` shows and
+/// changes. Granting it elsewhere would hand a project's direct members a
+/// second project; capping its grant would make the roles shown there lie.
+fn check_direct_access_team_grant(
+    team: &teams::Model,
+    project_id: i32,
+    role: TeamRole,
+) -> Result<(), TeamError> {
+    let Some(bound_project_id) = team.project_id else {
+        return Ok(());
+    };
+    if bound_project_id != project_id {
+        return Err(TeamError::Validation {
+            message: format!(
+                "Team {} holds the direct access of project {bound_project_id} and cannot be \
+                 granted project {project_id}; give people access to project {project_id} \
+                 through /projects/{project_id}/access/users or another team",
+                team.id
+            ),
+        });
+    }
+    if role != TeamRole::Owner {
+        return Err(TeamError::Validation {
+            message: format!(
+                "Team {} holds the direct access of project {project_id}; its grant stays \
+                 'owner' and each member's role decides. Change a person's role with PATCH \
+                 /projects/{project_id}/access/users/{{user_id}}",
+                team.id
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// The members of a project's direct-access team (`teams.project_id`) are
+/// the people given that project one by one, and their roles are their roles
+/// on it. Only `/projects/{id}/access/users` changes them for anyone but an
+/// instance administrator: it applies the project's role ceiling and keeps
+/// its last owner, which a team-membership write (`users:write`) does not.
+fn check_member_write(team: &teams::Model, authz: &GrantAuthz) -> Result<(), TeamError> {
+    match team.project_id {
+        Some(project_id) if !authz.is_instance_admin => Err(TeamError::Validation {
+            message: format!(
+                "Team {} holds the direct access of project {project_id}; change who has it \
+                 with /projects/{project_id}/access/users",
+                team.id
+            ),
+        }),
+        _ => Ok(()),
+    }
 }
 
 /// Parses a `role` column, reporting corruption with the row it came from.
@@ -214,7 +268,11 @@ fn is_unique_violation(err: &sea_orm::DbErr) -> bool {
 /// Stored roles are never caller input — the API takes roles as a typed
 /// enum — so a parse failure here is a data-integrity fault, and the error
 /// says which row to go look at.
-fn parse_stored_role(entity: &'static str, id: i32, role: &str) -> Result<TeamRole, TeamError> {
+pub(crate) fn parse_stored_role(
+    entity: &'static str,
+    id: i32,
+    role: &str,
+) -> Result<TeamRole, TeamError> {
     role.parse().map_err(|_| TeamError::CorruptStoredRole {
         entity,
         id,
@@ -256,11 +314,15 @@ pub trait TeamService: Send + Sync {
         authz: &GrantAuthz,
     ) -> Result<Vec<project_team_access::Model>, TeamError>;
 
+    /// `authz` decides whether a project's direct-access team may be
+    /// changed here (instance administrators only; see
+    /// [`check_member_write`]).
     async fn add_member(
         &self,
         actor_user_id: i32,
         team_id: i32,
         req: CreateTeamMemberRequest,
+        authz: &GrantAuthz,
     ) -> Result<TeamMember, TeamError>;
 
     async fn list_members(&self, team_id: i32) -> Result<Vec<TeamMember>, TeamError>;
@@ -269,7 +331,12 @@ pub trait TeamService: Send + Sync {
     /// [`Self::list_members`].
     async fn get_member(&self, team_id: i32, user_id: i32) -> Result<TeamMember, TeamError>;
 
-    async fn remove_member(&self, team_id: i32, user_id: i32) -> Result<(), TeamError>;
+    async fn remove_member(
+        &self,
+        team_id: i32,
+        user_id: i32,
+        authz: &GrantAuthz,
+    ) -> Result<(), TeamError>;
 
     /// Changes the fixed role on an existing membership.
     async fn set_member_role(
@@ -277,6 +344,7 @@ pub trait TeamService: Send + Sync {
         team_id: i32,
         user_id: i32,
         req: UpdateMemberRoleRequest,
+        authz: &GrantAuthz,
     ) -> Result<TeamMember, TeamError>;
 
     async fn grant_project_access(
@@ -502,6 +570,18 @@ impl DefaultTeamService {
         // secrecy and would tell a project admin they lack a permission they
         // hold, sending them to look for a problem that isn't there.
         // Keep this lookup last.
+        let team = teams::Entity::find_by_id(team_id)
+            .one(&txn)
+            .await?
+            .ok_or(TeamError::NotFound { team_id })?;
+        check_direct_access_team_grant(&team, project_id, role)?;
+        // A role change can demote the project's last owners (the ceiling
+        // lets an owner demote an owner team); counted before the write.
+        let owners_before = if !authz.is_instance_admin && existing.is_some() {
+            crate::direct_access::count_owners(&txn, project_id).await?
+        } else {
+            0
+        };
         let written = match (mode, existing) {
             (GrantWrite::Update, Some(existing)) => {
                 let mut active: project_team_access::ActiveModel = existing.clone().into();
@@ -511,13 +591,6 @@ impl DefaultTeamService {
                 active.update(&txn).await?
             }
             _ => {
-                if teams::Entity::find_by_id(team_id)
-                    .one(&txn)
-                    .await?
-                    .is_none()
-                {
-                    return Err(TeamError::NotFound { team_id });
-                }
                 let now = Utc::now();
                 let model = project_team_access::ActiveModel {
                     project_id: Set(project_id),
@@ -542,6 +615,8 @@ impl DefaultTeamService {
                 }
             }
         };
+
+        crate::direct_access::check_owner_kept(&txn, project_id, owners_before).await?;
 
         // Gating a previously open project locks out everyone outside the
         // team, and replacing a team's role can demote its members; either
@@ -784,10 +859,12 @@ impl TeamService for DefaultTeamService {
         actor_user_id: i32,
         team_id: i32,
         req: CreateTeamMemberRequest,
+        authz: &GrantAuthz,
     ) -> Result<TeamMember, TeamError> {
         // Make sure the team exists; surface NotFound rather than letting
         // the FK violate-and-rollback path produce a Database error.
-        self.get_team(team_id).await?;
+        let team = self.get_team(team_id).await?;
+        check_member_write(&team, authz)?;
         // Same for the user. Without this, a non-existent user_id violates
         // `fk_team_members_user` and the catch-all below reports it as
         // "already a member" — an error that actively misdirects whoever is
@@ -892,8 +969,18 @@ impl TeamService for DefaultTeamService {
         })
     }
 
-    async fn remove_member(&self, team_id: i32, user_id: i32) -> Result<(), TeamError> {
+    async fn remove_member(
+        &self,
+        team_id: i32,
+        user_id: i32,
+        authz: &GrantAuthz,
+    ) -> Result<(), TeamError> {
         let txn = self.db.begin().await?;
+        if !authz.is_instance_admin {
+            if let Some(team) = teams::Entity::find_by_id(team_id).one(&txn).await? {
+                check_member_write(&team, authz)?;
+            }
+        }
         let result = team_members::Entity::delete_many()
             .filter(team_members::Column::TeamId.eq(team_id))
             .filter(team_members::Column::UserId.eq(user_id))
@@ -925,7 +1012,16 @@ impl TeamService for DefaultTeamService {
         team_id: i32,
         user_id: i32,
         req: UpdateMemberRoleRequest,
+        authz: &GrantAuthz,
     ) -> Result<TeamMember, TeamError> {
+        if !authz.is_instance_admin {
+            if let Some(team) = teams::Entity::find_by_id(team_id)
+                .one(self.db.as_ref())
+                .await?
+            {
+                check_member_write(&team, authz)?;
+            }
+        }
         let existing = team_members::Entity::find()
             .filter(team_members::Column::TeamId.eq(team_id))
             .filter(team_members::Column::UserId.eq(user_id))
@@ -1115,6 +1211,15 @@ impl TeamService for DefaultTeamService {
             )?)?;
         }
 
+        // Revoking an owner team (a project's direct-access team, say) while
+        // other grants keep the project restricted could leave nobody able
+        // to manage it; counted before the delete.
+        let owners_before = if authz.is_instance_admin {
+            0
+        } else {
+            crate::direct_access::count_owners(&txn, project_id).await?
+        };
+
         let result = project_team_access::Entity::delete_many()
             .filter(project_team_access::Column::ProjectId.eq(project_id))
             .filter(project_team_access::Column::TeamId.eq(team_id))
@@ -1126,6 +1231,7 @@ impl TeamService for DefaultTeamService {
                 team_id,
             });
         }
+        crate::direct_access::check_owner_kept(&txn, project_id, owners_before).await?;
 
         // Members of `team_id` lose the project; their ingress login grants
         // on it must not outlive that.
@@ -1243,6 +1349,7 @@ mod tests {
             slug: "platform".into(),
             description: None,
             created_by: 1,
+            project_id: None,
             created_at: now,
             updated_at: now,
         }
@@ -1393,7 +1500,10 @@ mod tests {
             }])
             .into_connection();
         let svc = DefaultTeamService::new(Arc::new(db));
-        let err = svc.remove_member(1, 5).await.unwrap_err();
+        let err = svc
+            .remove_member(1, 5, &GrantAuthz::instance_admin())
+            .await
+            .unwrap_err();
         assert!(matches!(
             err,
             TeamError::MemberNotFound {
@@ -1472,6 +1582,7 @@ mod tests {
                 UpdateMemberRoleRequest {
                     role: TeamRole::Viewer,
                 },
+                &GrantAuthz::instance_admin(),
             )
             .await
             .unwrap_err();
@@ -1840,6 +1951,7 @@ mod tests {
             slug: "platform".into(),
             description: Some("old".into()),
             created_by: 1,
+            project_id: None,
             created_at: now,
             updated_at: now,
         };
@@ -1916,6 +2028,8 @@ mod tests {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results(vec![vec![project_id_row(42)]])
             .append_query_results(vec![vec![grant_row(1, 7, TeamRole::Deployer)]])
+            // The team, read to keep a direct-access team's grant `owner`.
+            .append_query_results(vec![vec![sample_team(7)]])
             .append_query_results(vec![vec![grant_row(1, 7, TeamRole::Viewer)]])
             .append_exec_results(vec![sea_orm::MockExecResult {
                 last_insert_id: 0,
@@ -2091,6 +2205,7 @@ mod tests {
                     user_id: 77,
                     role: TeamRole::Viewer,
                 },
+                &GrantAuthz::instance_admin(),
             )
             .await
             .unwrap_err();

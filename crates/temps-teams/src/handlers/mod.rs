@@ -3,16 +3,20 @@
 
 //! Axum handlers for teams, project access, and custom roles.
 //!
-//! Managing teams and grants is an instance-administration surface: the
-//! guards here are the instance-wide `Users*`/`Projects*` permissions, not
-//! the project-scoped team roles this crate defines. Those roles govern
-//! what a member may do *inside* a project they've been granted, and are
-//! enforced by `project_access_guard!`/`project_permission_guard!` in the
-//! project-scoped handlers across the rest of the platform.
+//! Managing teams is an instance-administration surface: the guards here
+//! are the instance-wide `Users*`/`Projects*` permissions. The project-scoped
+//! team roles this crate defines govern what a member may do *inside* a
+//! project they've been granted, and are enforced by
+//! `project_access_guard!`/`project_permission_guard!` in the project-scoped
+//! handlers across the rest of the platform. They also decide who may manage
+//! a project's grants and its direct access
+//! (`/projects/{project_id}/access/users`): its owners and admins.
 
+mod direct_access;
 mod project_access;
 mod teams;
 
+pub use direct_access::*;
 pub use project_access::*;
 pub use teams::*;
 
@@ -23,6 +27,11 @@ use temps_core::AuditLogger;
 use utoipa::OpenApi;
 
 use crate::checker::TeamProjectAccessChecker;
+use crate::direct_access::{
+    DirectAccessResponse, GrantDirectAccessRequest, MyProjectAccessResponse,
+    ProjectDirectAccessService, ProjectPeopleResponse, ProjectPersonResponse, ProjectPersonTeam,
+    ProjectUserSummary, UpdateDirectAccessRequest, UserLookupQuery,
+};
 use crate::service::{
     CreateProjectAccessRequest, CreateTeamMemberRequest, CreateTeamRequest, ProjectAccessResponse,
     TeamMemberResponse, TeamService, UpdateMemberRoleRequest, UpdateProjectAccessRequest,
@@ -44,6 +53,8 @@ pub struct TeamsAppState {
     /// team) — challenges with MFA step-up when the acting user has one
     /// enrolled. See [`temps_core::SensitiveActionAuthorizer`].
     pub sensitive_action_authorizer: Arc<dyn temps_core::SensitiveActionAuthorizer>,
+    /// People's direct access to projects, managed by the projects' owners.
+    pub direct_access: Arc<ProjectDirectAccessService>,
 }
 
 impl TeamsAppState {
@@ -52,12 +63,14 @@ impl TeamsAppState {
         audit: Arc<dyn AuditLogger>,
         checker: Arc<TeamProjectAccessChecker>,
         sensitive_action_authorizer: Arc<dyn temps_core::SensitiveActionAuthorizer>,
+        direct_access: Arc<ProjectDirectAccessService>,
     ) -> Self {
         Self {
             team_service,
             audit,
             checker,
             sensitive_action_authorizer,
+            direct_access,
         }
     }
 }
@@ -66,6 +79,7 @@ pub fn router(state: Arc<TeamsAppState>) -> Router {
     Router::new()
         .merge(teams::router())
         .merge(project_access::router())
+        .merge(direct_access::router())
         .with_state(state)
 }
 
@@ -88,6 +102,12 @@ pub fn router(state: Arc<TeamsAppState>) -> Router {
         project_access::get_project_access,
         project_access::update_project_access,
         project_access::revoke_project_access,
+        direct_access::get_my_project_access,
+        direct_access::list_project_people,
+        direct_access::lookup_project_user,
+        direct_access::grant_direct_access,
+        direct_access::update_direct_access,
+        direct_access::revoke_direct_access,
     ),
     components(schemas(
         teams::TeamResponse,
@@ -101,6 +121,16 @@ pub fn router(state: Arc<TeamsAppState>) -> Router {
         UpdateProjectAccessRequest,
         UpdateMemberRoleRequest,
         temps_entities::TeamRole,
+        MyProjectAccessResponse,
+        ProjectPeopleResponse,
+        ProjectPersonResponse,
+        ProjectPersonTeam,
+        ProjectUserSummary,
+        DirectAccessResponse,
+        GrantDirectAccessRequest,
+        UpdateDirectAccessRequest,
+        UserLookupQuery,
+        direct_access::ListProjectPeopleQuery,
     )),
     tags((name = "Teams", description = "Teams and project-scoped access"))
 )]
