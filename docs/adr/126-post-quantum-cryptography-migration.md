@@ -103,9 +103,10 @@ which would have moved classical-only peers off X25519). A
 What this moves to the hybrid, when the peer supports it: control plane to
 node agent, node to node API, an edge node's public listener, PostgreSQL
 data sources, uptime probes, and the outbound clients that are on rustls:
-SMTP, WebSocket, gRPC, ACME, Docker over TLS and the reqwest clients built
-with `use_rustls_tls()`. A default reqwest client is not on rustls and does
-not move; D8 says where it stands.
+SMTP, WebSocket, gRPC, ACME, Docker over TLS and every reqwest client, which
+covers webhooks, provider APIs and integrations. The workspace builds reqwest
+on rustls only, so a client built without `use_rustls_tls()` takes the
+process default too; a test holds its client hello to `KX_GROUPS` (D8).
 
 Compatibility. A client on this provider sends key shares for the hybrid and
 for X25519 in its first flight, so a `ring` server picks X25519 with no extra
@@ -127,9 +128,12 @@ larger, so it no longer fits one TCP segment. Servers and middleboxes that
 cannot read a client hello split across segments fail the handshake. Browsers
 have sent the same hello by default since 2024, so such endpoints already fail
 for them, but an outbound target that only ever saw smaller clients (an SMTP
-relay, a monitored endpoint) could start failing. Webhook receivers and
-provider APIs are reached through the default reqwest client, which on Linux
-already sent the larger hello. There is no switch to turn the hybrid off for
+relay, a monitored endpoint, a webhook receiver or provider API) could start
+failing. Webhook receivers and provider APIs are included: they are reached
+through reqwest, which is on rustls and sent the classical hello before this
+change. On Linux they had seen the larger hello earlier, while reqwest still
+used the bundled OpenSSL, but a target first reached since then, or reached
+from macOS, has not. There is no switch to turn the hybrid off for
 one target; if reports show the need, it belongs on the row that names the
 target (the monitor, the mail server), not in an environment variable.
 
