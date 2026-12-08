@@ -24821,7 +24821,7 @@
             ]
           },
           "stopTimeoutSeconds": {
-            "description": "How long, in seconds, a superseded deployment's containers get to\nfinish in-flight work after SIGTERM before they are killed, once a new\ndeployment has gone live. Raise it for long requests (uploads,\nexports, streaming responses, WebSockets).\nAn override is 1 to 3600 seconds. Absent on a project means the\nplatform default of 10 seconds; absent on an environment means it\ninherits the project's value, else the platform default.",
+            "description": "How long, in seconds, a container gets to finish in-flight work after\nSIGTERM before it is killed: when a new deployment or a rollback\nreplaces it (after the new one has gone live, so a long value never\ndelays it), and when it is stopped, restarted, paused or torn down.\nRaise it for long requests (uploads, exports, streaming responses,\nWebSockets) or work the app finishes on SIGTERM.\nAn override is 1 to 3600 seconds. Absent on a project means the\nplatform default of 10 seconds; absent on an environment means it\ninherits the project's value, else the platform default.",
             "format": "int32",
             "type": [
               "integer",
