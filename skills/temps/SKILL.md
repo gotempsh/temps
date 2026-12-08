@@ -93,7 +93,7 @@ When the user opts in:
 | Block, allow, challenge, redirect or log requests by path, header, country, IP or bot class (edge rules) | [howtos/edge-rules.md](howtos/edge-rules.md), then [references/commands/edge-rules.md](references/commands/edge-rules.md) |
 | Automate Temps from CI | [howtos/ci-automation.md](howtos/ci-automation.md) |
 | Add or review observability end to end | [howtos/observability-onboarding.md](howtos/observability-onboarding.md), then one framework guide |
-| Add browser/product analytics | [references/observability/analytics.md](references/observability/analytics.md) |
+| Add browser/product analytics | React, Next.js, Vite or Remix: [references/observability/react-analytics.md](references/observability/react-analytics.md); anything else: [references/observability/analytics.md](references/observability/analytics.md) |
 | Review Performance Insights, Core Web Vitals, or desktop/mobile speed | [references/commands/analytics.md](references/commands/analytics.md), then [references/observability/analytics.md](references/observability/analytics.md) only when capture/setup also needs review |
 | Add exception capture | [references/observability/error-tracking.md](references/observability/error-tracking.md) |
 | Add distributed traces | [references/observability/tracing.md](references/observability/tracing.md) |
@@ -145,6 +145,9 @@ or a traffic-only `analytics top devices` query.
 
 - Do not enable optional instrumentation silently. Offer it and obtain consent
   before changing application dependencies or source.
+- For an app Temps deploys, do not create DSNs, analytics ingest keys or API
+  keys for telemetry: Temps injects them at runtime. They are for apps hosted
+  elsewhere.
 - Do not expose OTLP authorization headers to browser code. Browser analytics
   uses the same-origin `/api/_temps` ingestion route; server telemetry uses
   server-only credentials.
