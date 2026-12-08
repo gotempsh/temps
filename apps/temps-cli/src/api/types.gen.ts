@@ -3560,6 +3560,16 @@ export type AttachEnvironmentVolumeRequest = {
 };
 
 /**
+ * Request body for `PUT /v1/sandboxes/{id}/project`.
+ */
+export type AttachSandboxProjectBody = {
+    /**
+     * The project to attach. The caller needs access to it.
+     */
+    project_id: number;
+};
+
+/**
  * Body for `POST /api/backups/schedules/{id}/services` — attach external
  * services to a backup schedule. Idempotent.
  */
@@ -35307,6 +35317,21 @@ export type SandboxPlacementResponse = {
  * these, so `Public` plus an allow-list means "anyone from these networks".
  */
 export type SandboxPreviewAccess = 'temps_login' | 'password' | 'public';
+
+/**
+ * The sandbox's project after the call.
+ */
+export type SandboxProjectResponse = {
+    /**
+     * `false` when the sandbox already had this project: nothing changed.
+     */
+    changed: boolean;
+    /**
+     * Sandbox public id (`sbx_...`).
+     */
+    id: string;
+    project_id: number;
+};
 
 export type SandboxResourceHints = {
     /**
@@ -114120,6 +114145,54 @@ export type SetPreviewPasswordResponses = {
 };
 
 export type SetPreviewPasswordResponse2 = SetPreviewPasswordResponses[keyof SetPreviewPasswordResponses];
+
+export type SandboxAttachProjectData = {
+    body: AttachSandboxProjectBody;
+    path: {
+        /**
+         * Sandbox public id (`sbx_...`)
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/v1/sandboxes/{id}/project';
+};
+
+export type SandboxAttachProjectErrors = {
+    /**
+     * Invalid body, or an AI application's workspace
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions, or no access to the project
+     */
+    403: unknown;
+    /**
+     * Sandbox or project not found
+     */
+    404: unknown;
+    /**
+     * The sandbox is already attached to another project, or belongs to an agent run
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type SandboxAttachProjectResponses = {
+    /**
+     * The sandbox's project
+     */
+    200: SandboxProjectResponse;
+};
+
+export type SandboxAttachProjectResponse = SandboxAttachProjectResponses[keyof SandboxAttachProjectResponses];
 
 export type ResizeSandboxData = {
     body: ResizeSandboxBody;

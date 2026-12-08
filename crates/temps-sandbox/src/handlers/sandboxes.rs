@@ -251,6 +251,11 @@ impl From<SandboxError> for Problem {
             SandboxError::ProjectNotFound { .. } => problemdetails::new(StatusCode::NOT_FOUND)
                 .with_title("Project Not Found")
                 .with_detail(error.to_string()),
+            SandboxError::AlreadyAttachedToProject { .. } => {
+                problemdetails::new(StatusCode::CONFLICT)
+                    .with_title("Sandbox Already Attached To A Project")
+                    .with_detail(error.to_string())
+            }
             SandboxError::ProjectHasNoRepo { .. } => problemdetails::new(StatusCode::BAD_REQUEST)
                 .with_title("Project Has No Repository")
                 .with_detail(error.to_string()),
@@ -3579,6 +3584,10 @@ pub fn routes() -> Router<Arc<SandboxAppState>> {
         .route(
             "/v1/sandboxes/{id}/preview-access",
             put(super::preview_access::update_preview_access),
+        )
+        .route(
+            "/v1/sandboxes/{id}/project",
+            put(super::project_attach::attach_sandbox_project),
         )
         .route("/v1/sandboxes/{id}/preview-link", post(create_preview_link))
 }
