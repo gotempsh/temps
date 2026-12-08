@@ -170,4 +170,5 @@ define_permissions! {
     BackupsWrite => Permission::BackupsWrite,
     BackupsDelete => Permission::BackupsDelete,
     BackupsCreate => Permission::BackupsCreate,
+    DatabaseBackupsCreate => Permission::DatabaseBackupsCreate,
 }

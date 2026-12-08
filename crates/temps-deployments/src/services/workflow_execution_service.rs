@@ -2427,7 +2427,7 @@ impl WorkflowExecutionService {
         let stop_grace = if previous_deployments.is_empty() {
             std::time::Duration::ZERO
         } else {
-            crate::jobs::mark_deployment_complete::superseded_stop_grace(
+            crate::jobs::mark_deployment_complete::environment_stop_grace(
                 self.db.as_ref(),
                 environment_id,
             )

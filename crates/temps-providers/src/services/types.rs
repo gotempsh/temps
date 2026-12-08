@@ -418,6 +418,53 @@ pub struct ClusterHealthReport {
     /// the response.
     #[serde(skip)]
     pub data_members: Vec<RecordedDataMember>,
+    /// What a login as the cluster's app user to the monitor's healthy
+    /// primary found (F-ha-22): the monitor's own checks log in as
+    /// pg_auto_failover's roles, which a switchover's fence lets through,
+    /// so a primary that refuses every app looks healthy to it. `None`
+    /// when it was not checked or the check said nothing either way. Not
+    /// part of the response.
+    #[serde(skip)]
+    pub primary_app_access: Option<PrimaryAppAccess>,
+    /// While [`Self::primary_app_access`] says the primary refuses the
+    /// app's writes: since when, and what Temps knows of why (F-ha-23). Not
+    /// part of the response.
+    #[serde(skip)]
+    pub primary_refusal: Option<PrimaryRefusal>,
+}
+
+/// Since when the primary refuses the app's writes, and what Temps knows
+/// of the cause: see [`ClusterHealthReport::primary_refusal`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrimaryRefusal {
+    /// When Temps fenced it, if it did and still remembers; otherwise when
+    /// Temps' health check first saw it refusing.
+    pub since: chrono::DateTime<chrono::Utc>,
+    /// Why Temps fenced it, when it did, in a sentence.
+    pub cause: Option<String>,
+}
+
+/// `seconds` as the operator reads a duration: `45s`, `13m 27s`, `2h 05m`.
+pub(crate) fn describe_duration(seconds: i64) -> String {
+    let seconds = seconds.max(0);
+    match seconds {
+        0..=59 => format!("{seconds}s"),
+        60..=3599 => format!("{}m {:02}s", seconds / 60, seconds % 60),
+        _ => format!("{}h {:02}m", seconds / 3600, (seconds % 3600) / 60),
+    }
+}
+
+/// What the app's login to the primary found: see
+/// [`ClusterHealthReport::primary_app_access`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrimaryAppAccess {
+    /// Logged in, and a new session may write.
+    Writable,
+    /// Logged in, but every new session is read-only
+    /// (`default_transaction_read_only` is on).
+    ReadOnly,
+    /// Its `pg_hba.conf` rejects the app's logins.
+    Rejected,
 }
 
 /// A data member as Temps records it, for deciding whether it may be
@@ -514,6 +561,8 @@ impl ClusterHealthReport {
             configured_standbys: 0,
             down_members: Vec::new(),
             data_members: Vec::new(),
+            primary_app_access: None,
+            primary_refusal: None,
             checked_at: chrono::Utc::now(),
             monitor_response_ms,
             members: vec![],
@@ -650,6 +699,50 @@ impl ClusterHealthReport {
         }
     }
 
+    /// The verdict for a primary the monitor calls healthy that refuses the
+    /// app's writes ([`Self::primary_app_access`]), most often a read-only
+    /// fence Temps left on it (F-ha-22).
+    fn primary_refuses_writes(&self) -> Option<ClusterProtection> {
+        let primary = crate::services::cluster_state::healthy_writable_primary_nodename(self)?;
+        let what = match self.primary_app_access? {
+            PrimaryAppAccess::Writable => return None,
+            PrimaryAppAccess::ReadOnly => format!(
+                "primary {primary} lets the app connect, but every new session is read-only \
+                 (default_transaction_read_only is on)"
+            ),
+            PrimaryAppAccess::Rejected => {
+                format!("primary {primary} refuses the app's connections in its pg_hba.conf")
+            }
+        };
+        let (how_long, cause) = match &self.primary_refusal {
+            Some(refusal) => (
+                format!(
+                    " for {} (since {})",
+                    describe_duration((self.checked_at - refusal.since).num_seconds()),
+                    refusal.since.format("%Y-%m-%dT%H:%M:%SZ")
+                ),
+                refusal
+                    .cause
+                    .as_ref()
+                    .map(|cause| format!(" {cause}."))
+                    .unwrap_or_default(),
+            ),
+            None => (String::new(), String::new()),
+        };
+        Some(ClusterProtection {
+            state: ClusterProtectionState::NotProtected,
+            detail: format!(
+                "{NOT_ACCEPTING_WRITES}: {what}{how_long}, while the failover monitor, whose \
+                 checks it still lets in, reports it healthy.{cause} A '# temps-fence' block at \
+                 the top of its pg_hba.conf means Temps made it read-only for a switchover or a \
+                 demotion: Temps lifts it on the write guard's next pass (every few seconds) once \
+                 the monitor shows {primary} as the settled primary with no switchover running. \
+                 Without that block, an operator setting does this: check its pg_hba.conf and \
+                 default_transaction_read_only."
+            ),
+        })
+    }
+
     /// Data members lost with their node, or that the monitor has not heard
     /// from in a minute while failing its checks, in a stable order. Each
     /// counts once, under its container name when Temps knows it, whatever
@@ -726,6 +819,11 @@ impl ClusterHealthReport {
         // takes no writes "Protected"; that is an outage, said first.
         if let Some(primary) = crate::services::cluster_state::unwritable_primary(self) {
             return Self::not_accepting_writes(self, primary, &ready);
+        }
+        // F-ha-22: nor does one whose primary refuses the apps' writes while
+        // the monitor, whose checks it still lets in, calls it healthy.
+        if let Some(refused) = self.primary_refuses_writes() {
+            return refused;
         }
         // No member reports a writable state, as mid-failover (`demoted`
         // next to `prepare_promotion`): writes fail until one does,
@@ -1372,6 +1470,80 @@ mod tests {
         assert!(detail.contains("failover has not happened"), "{detail}");
         assert!(detail.contains("Standby app-ha-2 is in sync and can take over: Temps asks the monitor to fail over"), "{detail}");
         assert!(!detail.contains("Protected"), "{detail}");
+    }
+
+    /// F-ha-22: a primary the monitor calls healthy (its checks log in as
+    /// pg_auto_failover's roles, which a switchover's fence lets through)
+    /// but that refuses the app's logins, or makes every session read-only,
+    /// takes no writes: never "Protected", whatever standby stands ready.
+    #[test]
+    fn a_primary_that_refuses_the_apps_writes_is_not_accepting_writes() {
+        let base = || {
+            health_report(vec![
+                cluster_member_health("app-ha-1", "primary"),
+                cluster_member_health("app-ha-2", "secondary"),
+            ])
+        };
+        for (access, says) in [
+            (
+                PrimaryAppAccess::Rejected,
+                "primary app-ha-1 refuses the app's connections in its pg_hba.conf",
+            ),
+            (PrimaryAppAccess::ReadOnly, "every new session is read-only"),
+        ] {
+            let mut report = base();
+            report.primary_app_access = Some(access);
+            let protection = report.protection();
+            assert_eq!(
+                protection.state,
+                ClusterProtectionState::NotProtected,
+                "{access:?}"
+            );
+            assert!(
+                protection.detail.starts_with(NOT_ACCEPTING_WRITES),
+                "{}",
+                protection.detail
+            );
+            assert!(protection.detail.contains(says), "{}", protection.detail);
+            assert!(
+                protection.detail.contains("# temps-fence"),
+                "{}",
+                protection.detail
+            );
+        }
+
+        // F-ha-23: since when, and why, when Temps knows.
+        let mut report = base();
+        report.primary_app_access = Some(PrimaryAppAccess::Rejected);
+        report.primary_refusal = Some(PrimaryRefusal {
+            since: report.checked_at - chrono::Duration::seconds(807),
+            cause: Some("Temps fenced it as the old primary of a switchover".to_string()),
+        });
+        let detail = report.protection().detail;
+        assert!(detail.contains(" for 13m 27s (since "), "{detail}");
+        assert!(
+            detail.contains("Temps fenced it as the old primary of a switchover."),
+            "{detail}"
+        );
+
+        // Writable, or not checked: the monitor's verdict stands.
+        for access in [Some(PrimaryAppAccess::Writable), None] {
+            let mut report = base();
+            report.primary_app_access = access;
+            assert_eq!(
+                report.protection().state,
+                ClusterProtectionState::Protected,
+                "{access:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn durations_read_as_an_operator_says_them() {
+        assert_eq!(describe_duration(-3), "0s");
+        assert_eq!(describe_duration(45), "45s");
+        assert_eq!(describe_duration(807), "13m 27s");
+        assert_eq!(describe_duration(7500), "2h 05m");
     }
 
     /// A primary whose keeper went silent too takes no writes: until the

@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from 'bun:test'
-import { resolveTimeRange, serializeTimeRange } from './time-range-filter'
+import {
+  rangePhrase,
+  resolveTimeRange,
+  serializeTimeRange,
+} from './time-range-filter'
 import { computeTracesTimeWindow } from './traces-time-window'
 
 describe('existing page time range adapter', () => {
@@ -49,4 +53,14 @@ describe('existing page time range adapter', () => {
       expect(Date.parse(value.to) - Date.parse(value.from)).toBe(86400000)
     }
   })
+})
+
+test('rangePhrase names a relative range for an empty state', () => {
+  expect(rangePhrase('1h')).toBe('the last hour')
+  expect(rangePhrase('6h')).toBe('the last 6 hours')
+  expect(rangePhrase('30d')).toBe('the last 30 days')
+  expect(rangePhrase('30m')).toBe('the last 30 minutes')
+  expect(rangePhrase('custom:2026-01-01T00:00:00Z/2026-01-02T00:00:00Z')).toBe(
+    'the selected range'
+  )
 })

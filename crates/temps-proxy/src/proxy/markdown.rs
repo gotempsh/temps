@@ -325,8 +325,10 @@ pub(super) fn request_identity_encoding_for_markdown(upstream_request: &mut Requ
     }
 }
 
-/// Compression level for responses Pingora compresses on the client's behalf.
-pub(super) const RESPONSE_COMPRESSION_LEVEL: u32 = 6;
+/// Level that switches response compression on for a request. The encoding,
+/// and the level for each one, are chosen when the response header arrives
+/// (see `compression.rs`).
+pub(super) const RESPONSE_COMPRESSION_LEVEL: u32 = super::compression::GZIP_LEVEL;
 
 /// Re-enable response compression for a Markdown request whose response is
 /// being passed through unconverted (JSON, an error, oversized or already
@@ -380,19 +382,28 @@ pub(super) fn restore_client_compression(
     upstream_response: &mut ResponseHeader,
     no_body: bool,
 ) {
-    let mut req = match RequestHeader::build("GET", b"/", None) {
-        Ok(req) => req,
-        Err(e) => {
-            warn!("Failed to build header for restoring compression: {}", e);
-            return;
-        }
-    };
-    if let Err(e) = req.insert_header("Accept-Encoding", accept_encoding) {
-        warn!("Failed to restore Accept-Encoding for compression: {}", e);
+    // Same rules as every other response: a small body goes out uncompressed
+    // unless the client refuses that, and the encoding is the proxy's choice
+    // among those the client accepts.
+    if super::compression::send_small_body_uncompressed(
+        upstream_response,
+        Some(accept_encoding.as_bytes()),
+    ) {
+        // Even for a client that accepts only identity: one that refuses it
+        // gets this URL compressed, so a cache must not share the two.
+        super::compression::vary_on_accept_encoding(upstream_response);
         return;
     }
-    compression.adjust_level(RESPONSE_COMPRESSION_LEVEL);
-    compression.request_filter(&req);
+    let super::compression::ClientEncodings::Preferred(preferred) =
+        super::compression::client_encodings(Some(accept_encoding.as_bytes()))
+    else {
+        return;
+    };
+    let Some(restored) = super::compression::client_compression_ctx(preferred) else {
+        warn!("Failed to build the compression ctx for a Markdown pass-through response");
+        return;
+    };
+    *compression = restored;
     compression.response_header_filter(upstream_response, no_body);
 }
 

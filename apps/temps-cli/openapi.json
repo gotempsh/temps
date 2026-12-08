@@ -9486,6 +9486,32 @@
         ],
         "type": "object"
       },
+      "BackupStorageStatus": {
+        "description": "Whether this Temps can keep backups. Needs no administrator to read.",
+        "properties": {
+          "configured": {
+            "type": "boolean"
+          },
+          "reason": {
+            "description": "What is missing, when not configured.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "setup_path": {
+            "description": "Where an administrator configures it, when not configured.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "configured"
+        ],
+        "type": "object"
+      },
       "BatchObject": {
         "allOf": [
           {
@@ -19142,6 +19168,54 @@
         ],
         "type": "object"
       },
+      "CreateDatabaseBackupRequest": {
+        "description": "Which database to back up now.",
+        "properties": {
+          "database": {
+            "description": "The database's name, as `GET /projects/{project_id}/databases` lists it.",
+            "type": "string"
+          },
+          "service_id": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "service_id",
+          "database"
+        ],
+        "type": "object"
+      },
+      "CreateDatabaseBackupScheduleRequest": {
+        "properties": {
+          "cron_expression": {
+            "description": "Six fields, seconds first, in UTC, at most hourly (`0 0 3 * * *`).",
+            "type": "string"
+          },
+          "database": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "retention_days": {
+            "description": "Days each scheduled dump is kept, 1 to 3650.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "service_id": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "service_id",
+          "database",
+          "cron_expression",
+          "retention_days"
+        ],
+        "type": "object"
+      },
       "CreateDeliveryProfileRequest": {
         "properties": {
           "bunny_api_key": {
@@ -23885,6 +23959,242 @@
         ],
         "type": "object"
       },
+      "DatabaseBackupListResponse": {
+        "properties": {
+          "backups": {
+            "items": {
+              "$ref": "#/components/schemas/DatabaseBackupResponse"
+            },
+            "type": "array"
+          },
+          "page": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "backups",
+          "total",
+          "page",
+          "page_size"
+        ],
+        "type": "object"
+      },
+      "DatabaseBackupResponse": {
+        "description": "One dump of one database.",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_by": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "database": {
+            "type": "string"
+          },
+          "engine": {
+            "description": "`postgres` or `mariadb`.",
+            "type": "string"
+          },
+          "error_message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expires_at": {
+            "description": "When the schedule's retention deletes it; `None` for a manual backup,\nkept until deleted.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "finished_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "format": {
+            "description": "`pg_custom` (`pg_dump -Fc`, restore with `pg_restore`) or `sql_gzip`\n(gzipped SQL).",
+            "type": "string"
+          },
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "schedule_id": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "service_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "size_bytes": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "description": "`pending`, `running`, `completed`, `failed`, or `deleting` while its\nstored dump is being deleted. A `deleting` dump is never restored or\ndownloaded. A delete that did not finish (interrupted, or storage did\nnot answer) is retried by retention, or by deleting the dump again,\nonce an hour has passed since it started; until then deleting it\nagain returns 409. It stays `deleting` while its storage cannot be\nreached.",
+            "type": "string"
+          },
+          "trigger": {
+            "description": "`manual` or `scheduled`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "project_id",
+          "service_id",
+          "database",
+          "engine",
+          "format",
+          "status",
+          "trigger",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "DatabaseBackupScheduleListResponse": {
+        "properties": {
+          "page": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "schedules": {
+            "items": {
+              "$ref": "#/components/schemas/DatabaseBackupScheduleResponse"
+            },
+            "type": "array"
+          },
+          "total": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "schedules",
+          "total",
+          "page",
+          "page_size"
+        ],
+        "type": "object"
+      },
+      "DatabaseBackupScheduleResponse": {
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_by": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "cron_expression": {
+            "description": "Six fields, seconds first, in UTC (`0 0 3 * * *`: daily at 03:00).",
+            "type": "string"
+          },
+          "database": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "last_run_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "next_run_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "retention_days": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "service_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "project_id",
+          "service_id",
+          "database",
+          "cron_expression",
+          "retention_days",
+          "enabled",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
       "DatabaseChoice": {
         "description": "A managed database for the template: one that exists, or a new one.",
         "oneOf": [
@@ -23931,6 +24241,14 @@
             "type": "object"
           }
         ]
+      },
+      "DatabaseEngine": {
+        "description": "The database engines a single database can be dumped from.",
+        "enum": [
+          "postgres",
+          "mariadb"
+        ],
+        "type": "string"
       },
       "DatabaseMetricsResponse": {
         "description": "Response for the per-database metrics breakdown.",
@@ -24036,6 +24354,119 @@
           "custom"
         ],
         "type": "string"
+      },
+      "DatabaseRestoreListResponse": {
+        "properties": {
+          "page": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "restores": {
+            "items": {
+              "$ref": "#/components/schemas/DatabaseRestoreResponse"
+            },
+            "type": "array"
+          },
+          "total": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "restores",
+          "total",
+          "page",
+          "page_size"
+        ],
+        "type": "object"
+      },
+      "DatabaseRestoreResponse": {
+        "description": "One dump loaded into a database on the same server.",
+        "properties": {
+          "backup_id": {
+            "description": "`None` once the dump was deleted.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_by": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "error_message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "finished_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "overwrite": {
+            "description": "An existing database was replaced.",
+            "type": "boolean"
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "service_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "source_database": {
+            "type": "string"
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "description": "`pending`, `running`, `completed` or `failed`.",
+            "type": "string"
+          },
+          "target_database": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "project_id",
+          "service_id",
+          "source_database",
+          "target_database",
+          "overwrite",
+          "status",
+          "created_at"
+        ],
+        "type": "object"
       },
       "DatacenterDetectionStatus": {
         "description": "Whether datacenter traffic can be detected on this instance at all.",
@@ -24821,7 +25252,7 @@
             ]
           },
           "stopTimeoutSeconds": {
-            "description": "How long, in seconds, a superseded deployment's containers get to\nfinish in-flight work after SIGTERM before they are killed, once a new\ndeployment has gone live. Raise it for long requests (uploads,\nexports, streaming responses, WebSockets).\nAn override is 1 to 3600 seconds. Absent on a project means the\nplatform default of 10 seconds; absent on an environment means it\ninherits the project's value, else the platform default.",
+            "description": "How long, in seconds, a deployment's containers get to finish\nin-flight work after their stop signal (SIGTERM unless the image sets\n`STOPSIGNAL`) before they are killed: once a new deployment (a\nredeploy or rollback) has gone live, and when a user stops, restarts,\npauses or tears them down. Idle sleep, the paused-deployment sweep and\nthe cleanup of a deployment that never went live keep the 10-second\ndefault; deleting the project removes its containers without waiting.\nRaise it for long requests or jobs (uploads, exports, builds,\nstreaming responses, WebSockets).\nAn override is 1 to 3600 seconds. Absent on a project means the\nplatform default of 10 seconds; absent on an environment means it\ninherits the project's value, else the platform default.",
             "format": "int32",
             "type": [
               "integer",
@@ -32772,6 +33203,65 @@
           "enforce"
         ],
         "type": "string"
+      },
+      "EnvironmentLiveStatus": {
+        "description": "Whether one long-lived (non-preview) environment of a project serves a\ndeployment now, and which one.",
+        "properties": {
+          "deployment_id": {
+            "description": "The environment's current deployment, live or not. `null` when it has\nnever had one, or it was removed.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "deployment_state": {
+            "description": "State of `deployment_id` (`completed`, `deployed`, `paused`,\n`stopped`, ...).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "environment_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "environment_name": {
+            "type": "string"
+          },
+          "environment_slug": {
+            "type": "string"
+          },
+          "live_since": {
+            "description": "When the current deployment became ready to serve (its `ready_at`,\nelse when its deploy finished). A redeploy, rollback or promotion\nmakes a new current deployment, so this is usually when what is\nonline last changed. When a failed readiness check puts the previous\ndeployment back, that deployment keeps its original time, which can\npredate its return.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "online": {
+            "description": "The environment's current deployment is live (`deployed` or\n`completed`). An environment asleep on demand is still online: the\nnext request wakes it.",
+            "type": "boolean"
+          },
+          "production": {
+            "description": "The environment Temps treats as the project's production: the one\nnamed `production`, else the oldest. Exactly one per project.",
+            "type": "boolean"
+          },
+          "sleeping": {
+            "description": "The environment's stored on-demand sleep flag: when set, its\ncontainers were stopped for inactivity and start on the next request.\nIt can be set with nothing to wake (no current deployment), so read it\ntogether with `online`.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "environment_id",
+          "environment_slug",
+          "environment_name",
+          "production",
+          "online",
+          "sleeping"
+        ],
+        "type": "object"
       },
       "EnvironmentReachability": {
         "description": "Everything about one environment's addresses.",
@@ -61564,6 +62054,26 @@
         ],
         "type": "object"
       },
+      "PlatformVersion": {
+        "description": "The version of the Temps server answering, as `GET /platform/version`\nreports it.",
+        "properties": {
+          "build": {
+            "description": "The full build string: the tag, the commit, and when it was built,\ne.g. `v0.1.0-beta.67 (1a2b3c4) built 2026-01-25 12:34:56 UTC`.\nDiagnostic only; compare `version`, not this.",
+            "example": "v0.1.0-beta.67 (1a2b3c4) built 2026-01-25 12:34:56 UTC",
+            "type": "string"
+          },
+          "version": {
+            "description": "The release this server runs, e.g. `v0.1.0-beta.67`: the tag the\nupdate check and `temps upgrade` compare. A build between releases\nreports the release it was built after.",
+            "example": "v0.1.0-beta.67",
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "build"
+        ],
+        "type": "object"
+      },
       "PluginAiToolsResponse": {
         "properties": {
           "actor_id": {
@@ -63141,6 +63651,90 @@
         ],
         "type": "object"
       },
+      "ProjectDatabaseResponse": {
+        "description": "One database the project reads from a server it is linked to.",
+        "properties": {
+          "database": {
+            "description": "The database's name on the server.",
+            "type": "string"
+          },
+          "engine": {
+            "$ref": "#/components/schemas/DatabaseEngine"
+          },
+          "environment_id": {
+            "description": "Set when the link gives each environment its own database.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "environment_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "service_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "service_name": {
+            "type": "string"
+          },
+          "service_type": {
+            "description": "`postgres` or `mariadb`.",
+            "type": "string"
+          },
+          "shared_with_project_ids": {
+            "description": "Other projects whose link gives them this same database. Backing it\nup, restoring over it or scheduling it needs the permission in each.",
+            "items": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "supported": {
+            "description": "Whether this database can be backed up on its own here.",
+            "type": "boolean"
+          },
+          "unsupported_reason": {
+            "description": "Why not, when `supported` is false.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "service_id",
+          "service_name",
+          "service_type",
+          "engine",
+          "database",
+          "shared_with_project_ids",
+          "supported"
+        ],
+        "type": "object"
+      },
+      "ProjectDatabasesResponse": {
+        "properties": {
+          "databases": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectDatabaseResponse"
+            },
+            "type": "array"
+          },
+          "storage": {
+            "$ref": "#/components/schemas/BackupStorageStatus"
+          }
+        },
+        "required": [
+          "databases",
+          "storage"
+        ],
+        "type": "object"
+      },
       "ProjectDeliverySettingsResponse": {
         "properties": {
           "default_profile_id": {
@@ -64046,6 +64640,16 @@
           "enable_preview_environments": {
             "description": "Enable automatic preview environment creation for each branch",
             "type": "boolean"
+          },
+          "environment_status": {
+            "description": "Each long-lived (non-preview) environment, production first, with\nwhether it serves a deployment now and since when, so a list can say\nwhich projects are online without a call per project.\n\nPopulated on the project list (`GET /projects`) only; absent on the\nsingle-project responses, where the environments endpoints say more.",
+            "items": {
+              "$ref": "#/components/schemas/EnvironmentLiveStatus"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "error_source_context_enabled": {
             "description": "Opt-in to native error-tracking source context (false = off). When on,\nTemps stores uploaded source files and shows source code in stack traces.",
@@ -70992,6 +71596,23 @@
           }
         ]
       },
+      "RestoreDatabaseBackupRequest": {
+        "description": "Where to restore a dump. By default into a new database named\n`<database>_restored_<YYYYMMDDHHMMSS>`; an existing database is never\nreplaced unless `overwrite` is true.",
+        "properties": {
+          "overwrite": {
+            "description": "Replace `target_database` if it exists. Allowed only for one of this\nproject's own databases that no other project shares; its current\ndata is lost.",
+            "type": "boolean"
+          },
+          "target_database": {
+            "description": "The database to restore into, on the server the dump came from.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "RestorePlan": {
         "description": "Preview of a restore operation. Answers \"what will happen if I click\nstart?\" with engine-level specificity so the user can confirm before\ncommitting to a destructive action.",
         "properties": {
@@ -73972,6 +74593,13 @@
           "node_name": {
             "description": "Name of the hosting node; `\"control-plane\"` for control-plane\nsandboxes.",
             "type": "string"
+          },
+          "owner_name": {
+            "description": "The name of that user, on a workspace shared with the caller through\nits project (`access.shared`), so a client can say whose it is\n(temps-native). Absent on the caller's own sandboxes, when the\ncreator no longer has access to the project, and when their user is\ngone.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "owner_user_id": {
             "description": "The Temps user who created the sandbox (temps-native). A workspace\nshared through its project shows its creator here, not the caller.",
@@ -90028,6 +90656,30 @@
         },
         "type": "object"
       },
+      "UpdateDatabaseBackupScheduleRequest": {
+        "properties": {
+          "cron_expression": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "retention_days": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "UpdateDeploymentConfigRequest": {
         "properties": {
           "automaticDeploy": {
@@ -90172,7 +90824,7 @@
             ]
           },
           "stopTimeoutSeconds": {
-            "description": "How long, in seconds (1-3600), the previous deployment's containers get\nto finish in-flight requests after SIGTERM, once a new deployment is\nlive, before they are killed. Absent leaves the current value\nunchanged; the platform default is 10 seconds.",
+            "description": "How long, in seconds (1-3600), a deployment's containers get to finish\nin-flight work after their stop signal (SIGTERM unless the image sets\n`STOPSIGNAL`) before they are killed: the previous deployment once a\nnew one is live, and a deployment a user stops, restarts, pauses or\ntears down. Idle sleep and cleanup of a deployment that never went\nlive keep 10 seconds; deleting the project removes its containers\nwithout waiting. Absent leaves the current value unchanged; the\nplatform default is 10 seconds.",
             "format": "int32",
             "type": [
               "integer",
@@ -90646,7 +91298,7 @@
             ]
           },
           "stop_timeout_seconds": {
-            "description": "Override how long, in seconds (1-3600), this environment's previous\ndeployment gets to finish in-flight requests after SIGTERM, once a new\ndeployment is live, before it is killed. Absent leaves the current\nvalue unchanged. Send JSON `null` to clear the override (inherit the\nproject value, else 10 seconds).",
+            "description": "Override how long, in seconds (1-3600), this environment's containers\nget to finish in-flight work after their stop signal (SIGTERM unless\nthe image sets `STOPSIGNAL`) before they are killed: the previous\ndeployment once a new one is live, and a deployment a user stops,\nrestarts, pauses or tears down. Idle sleep and cleanup of a deployment\nthat never went live keep 10 seconds; deleting the project removes its\ncontainers without waiting. Absent leaves the current value\nunchanged. Send JSON `null` to clear the override (inherit the project\nvalue, else 10 seconds).",
             "format": "int32",
             "type": [
               "integer",
@@ -154180,6 +154832,36 @@
         ]
       }
     },
+    "/platform/version": {
+      "get": {
+        "description": "Readable by any authenticated caller, whatever its role or permissions, for\nthe same reason as `/.well-known/temps.json`: a tool checking \"is this\nserver new enough\" must not need a permission that reads instance\nsettings, and a key scoped to one project or environment may read it too.\nUnlike that endpoint it never needs a Docker daemon, so it answers in\nevery profile, and it reports the release tag the update check compares.\nA host that registered no build reports the crate version instead, as\n`v<crate version>`. Always present, whether or not a newer release exists\n(that is `GET /settings/update-status`).",
+        "operationId": "get_platform_version",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PlatformVersion"
+                }
+              }
+            },
+            "description": "The version of this server"
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Get the version of the Temps server answering",
+        "tags": [
+          "Platform"
+        ]
+      }
+    },
     "/presets": {
       "get": {
         "operationId": "list_presets",
@@ -166124,6 +166806,1229 @@
         "summary": "Link a custom domain to a certificate. Requires `projects:write`.",
         "tags": [
           "Custom Domains"
+        ]
+      }
+    },
+    "/projects/{project_id}/databases": {
+      "get": {
+        "operationId": "list_project_databases",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectDatabasesResponse"
+                }
+              }
+            },
+            "description": "The project's databases"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "The PostgreSQL and MariaDB databases this project's links give it, and\nwhether this Temps can keep backups at all.",
+        "tags": [
+          "Database Backups"
+        ]
+      }
+    },
+    "/projects/{project_id}/databases/backup-schedules": {
+      "get": {
+        "operationId": "list_database_backup_schedules",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Page, from 1.",
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Rows per page, 1 to 100 (default 20).",
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabaseBackupScheduleListResponse"
+                }
+              }
+            },
+            "description": "A page of schedules"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "The schedules that back up this project's databases.",
+        "tags": [
+          "Database Backups"
+        ]
+      },
+      "post": {
+        "operationId": "create_database_backup_schedule",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateDatabaseBackupScheduleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabaseBackupScheduleResponse"
+                }
+              }
+            },
+            "description": "Schedule created"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid cron expression or retention"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The project has no such database"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A schedule already covers it, no backup storage is configured, or it cannot be backed up on its own here"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Back up one of this project's databases on a schedule, keeping each dump\n`retention_days`.",
+        "tags": [
+          "Database Backups"
+        ]
+      }
+    },
+    "/projects/{project_id}/databases/backup-schedules/{schedule_id}": {
+      "delete": {
+        "operationId": "delete_database_backup_schedule",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Database backup schedule ID",
+            "in": "path",
+            "name": "schedule_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "No such schedule in this project"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Stop backing up a database on a schedule. Its dumps are kept until each\none's retention passes. Managing a schedule is one permission\n(`backups:write`, a project admin), whether it is changed or removed.",
+        "tags": [
+          "Database Backups"
+        ]
+      },
+      "patch": {
+        "operationId": "update_database_backup_schedule",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Database backup schedule ID",
+            "in": "path",
+            "name": "schedule_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateDatabaseBackupScheduleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabaseBackupScheduleResponse"
+                }
+              }
+            },
+            "description": "Schedule updated"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid cron expression or retention"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "No such schedule in this project"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Change how often a database is backed up, how long dumps are kept, or\npause the schedule.",
+        "tags": [
+          "Database Backups"
+        ]
+      }
+    },
+    "/projects/{project_id}/databases/backups": {
+      "get": {
+        "operationId": "list_database_backups",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Only this server's dumps.",
+            "in": "query",
+            "name": "service_id",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Only this database's dumps.",
+            "in": "query",
+            "name": "database",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Page, from 1.",
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Rows per page, 1 to 100 (default 20).",
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabaseBackupListResponse"
+                }
+              }
+            },
+            "description": "A page of dumps"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "This project's database dumps, newest first.",
+        "tags": [
+          "Database Backups"
+        ]
+      },
+      "post": {
+        "operationId": "create_database_backup",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateDatabaseBackupRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabaseBackupResponse"
+                }
+              }
+            },
+            "description": "Backup started"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The project has no such database"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A backup of it is already running, no backup storage is configured, or it cannot be backed up on its own here"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Back up one of this project's databases now. Returns at once; poll\n`GET /projects/{project_id}/databases/backups/{backup_id}`.",
+        "tags": [
+          "Database Backups"
+        ]
+      }
+    },
+    "/projects/{project_id}/databases/backups/{backup_id}": {
+      "delete": {
+        "operationId": "delete_database_backup",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Database backup ID",
+            "in": "path",
+            "name": "backup_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Deleted"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "No such dump in this project"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The dump is still running, is being restored, or is already being deleted"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The backup storage refused the delete"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Delete a finished dump and its object in the backup storage.",
+        "tags": [
+          "Database Backups"
+        ]
+      },
+      "get": {
+        "operationId": "get_database_backup",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Database backup ID",
+            "in": "path",
+            "name": "backup_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabaseBackupResponse"
+                }
+              }
+            },
+            "description": "The dump"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "No such dump in this project"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "One of this project's dumps.",
+        "tags": [
+          "Database Backups"
+        ]
+      }
+    },
+    "/projects/{project_id}/databases/backups/{backup_id}/download": {
+      "get": {
+        "operationId": "download_database_backup",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Database backup ID",
+            "in": "path",
+            "name": "backup_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {}
+            },
+            "description": "The dump, as an attachment"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "No such dump in this project"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The dump has not completed"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The backup storage could not be read"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Download a completed dump: `pg_dump -Fc` output (`.dump`, restore with\n`pg_restore`) for PostgreSQL, gzipped SQL (`.sql.gz`) for MariaDB.",
+        "tags": [
+          "Database Backups"
+        ]
+      }
+    },
+    "/projects/{project_id}/databases/backups/{backup_id}/restore": {
+      "post": {
+        "operationId": "restore_database_backup",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Database backup ID",
+            "in": "path",
+            "name": "backup_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RestoreDatabaseBackupRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabaseRestoreResponse"
+                }
+              }
+            },
+            "description": "Restore started"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid target database name"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions, or the target is not this project's own unshared database"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "No such dump in this project"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The target exists and overwrite is false, a restore into it is running, or the dump has not completed"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The database server or backup storage failed"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Restore a dump into a database on the server it came from: a new\ndatabase by default, never replacing one unless `overwrite` is true.\nReturns at once; poll `GET /projects/{project_id}/databases/restores/{restore_id}`.\nTo make the app read the restored database, point the project's link at\nit (`PUT /external-services/{id}/projects/{project_id}/database`).",
+        "tags": [
+          "Database Backups"
+        ]
+      }
+    },
+    "/projects/{project_id}/databases/restores": {
+      "get": {
+        "operationId": "list_database_restores",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Page, from 1.",
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Rows per page, 1 to 100 (default 20).",
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabaseRestoreListResponse"
+                }
+              }
+            },
+            "description": "A page of restores"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "This project's database restores, newest first.",
+        "tags": [
+          "Database Backups"
+        ]
+      }
+    },
+    "/projects/{project_id}/databases/restores/{restore_id}": {
+      "get": {
+        "operationId": "get_database_restore",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Database restore ID",
+            "in": "path",
+            "name": "restore_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DatabaseRestoreResponse"
+                }
+              }
+            },
+            "description": "The restore"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "No such restore in this project"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "One of this project's database restores.",
+        "tags": [
+          "Database Backups"
         ]
       }
     },
@@ -210457,6 +212362,10 @@
     {
       "description": "External service restore operations",
       "name": "Restore"
+    },
+    {
+      "description": "Back up, restore and download one project's own database on a shared server",
+      "name": "Database Backups"
     },
     {
       "description": "Per-project revenue tracking integrations and analytics",

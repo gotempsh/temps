@@ -1371,6 +1371,8 @@ async fn a_cluster_found_not_running_ends_its_unwritable_primary_episode() {
         configured_standbys: 1,
         down_members: Vec::new(),
         data_members: Vec::new(),
+        primary_app_access: None,
+        primary_refusal: None,
         checked_at: Utc::now(),
         monitor_response_ms: 1,
         monitor_error: None,

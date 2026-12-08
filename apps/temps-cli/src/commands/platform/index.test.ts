@@ -7,6 +7,7 @@ import {
   isTerminalUpdateAttempt,
   parseUpdateChannel,
   buildSelfUpdateSettings,
+  serverVersionRows,
 } from './index.js'
 
 describe('extractIpValue', () => {
@@ -111,5 +112,25 @@ describe('buildSelfUpdateSettings', () => {
       enabled: true,
       channel: null,
     })
+  })
+})
+
+describe('serverVersionRows', () => {
+  test('shows the release tag and the build it came from', () => {
+    expect(
+      serverVersionRows({
+        version: 'v0.1.0-beta.67',
+        build: 'v0.1.0-beta.67 (1a2b3c4) built 2026-01-25 12:34:56 UTC',
+      }),
+    ).toEqual([
+      ['Version', 'v0.1.0-beta.67'],
+      ['Build', 'v0.1.0-beta.67 (1a2b3c4) built 2026-01-25 12:34:56 UTC'],
+    ])
+  })
+
+  test('omits a build row that only repeats the tag', () => {
+    expect(serverVersionRows({ version: 'v0.1.0-beta.67', build: 'v0.1.0-beta.67' })).toEqual([
+      ['Version', 'v0.1.0-beta.67'],
+    ])
   })
 })

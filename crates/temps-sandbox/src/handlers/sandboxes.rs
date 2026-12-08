@@ -987,6 +987,13 @@ pub struct SandboxInner {
     /// shared through its project shows its creator here, not the caller.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_user_id: Option<i32>,
+    /// The name of that user, on a workspace shared with the caller through
+    /// its project (`access.shared`), so a client can say whose it is
+    /// (temps-native). Absent on the caller's own sandboxes, when the
+    /// creator no longer has access to the project, and when their user is
+    /// gone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_name: Option<String>,
     /// How the caller reaches the sandbox (temps-native). Present on
     /// `GET /v1/sandboxes` and `GET /v1/sandboxes/{id}`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1097,6 +1104,7 @@ impl SandboxResponse {
                 egress_recording: s.egress_recording,
                 retention_destroys_at: s.retention_destroys_at,
                 owner_user_id: s.owner_user_id,
+                owner_name: s.owner_name,
                 access: s.access.map(SandboxAccessResponse::from),
             },
             routes,
@@ -3962,6 +3970,7 @@ mod tests {
             retention_counted_from: None,
             retention_destroys_at: None,
             owner_user_id: None,
+            owner_name: None,
             access: None,
             name: "name".into(),
             status: "running".into(),
@@ -4003,6 +4012,7 @@ mod tests {
             retention_counted_from: None,
             retention_destroys_at: None,
             owner_user_id: None,
+            owner_name: None,
             access: None,
             name: "name".into(),
             status: "running".into(),
