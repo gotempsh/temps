@@ -566,6 +566,7 @@ async fn canonical_template_app_url(
             temps_core::docker_socket_grant::DockerSocketCapability,
             PaginatedProjectList,
             ProjectOrder,
+            crate::services::project::EnvironmentLiveStatus,
             PaginationParams,
             UpdateProjectSettingsRequest,
             UpdateGitSettingsRequest,
@@ -1523,10 +1524,22 @@ pub async fn get_projects(
     // A plugin's read is recorded with the projects it was given.
     auth.record_delegated_listing(projects.iter().map(|project| project.id));
 
+    // Which of the page's projects are online: two queries for the page.
+    let project_ids: Vec<i32> = projects.iter().map(|project| project.id).collect();
+    let mut live_status = state
+        .project_service
+        .environment_live_status(&project_ids)
+        .await
+        .map_err(Problem::from)?;
+
     let response = PaginatedProjectList {
         projects: projects
             .into_iter()
-            .map(super::types::ProjectResponse::map_from_project)
+            .map(|project| {
+                let status = live_status.remove(&project.id).unwrap_or_default();
+                super::types::ProjectResponse::map_from_project(project)
+                    .with_environment_status(status)
+            })
             .collect(),
         total,
         page,

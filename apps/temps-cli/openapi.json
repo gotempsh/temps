@@ -33204,6 +33204,65 @@
         ],
         "type": "string"
       },
+      "EnvironmentLiveStatus": {
+        "description": "Whether one long-lived (non-preview) environment of a project serves a\ndeployment now, and which one.",
+        "properties": {
+          "deployment_id": {
+            "description": "The environment's current deployment, live or not. `null` when it has\nnever had one, or it was removed.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "deployment_state": {
+            "description": "State of `deployment_id` (`completed`, `deployed`, `paused`,\n`stopped`, ...).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "environment_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "environment_name": {
+            "type": "string"
+          },
+          "environment_slug": {
+            "type": "string"
+          },
+          "live_since": {
+            "description": "When the current deployment became ready to serve (its `ready_at`,\nelse when its deploy finished). A redeploy, rollback or promotion\nmakes a new current deployment, so this is usually when what is\nonline last changed. When a failed readiness check puts the previous\ndeployment back, that deployment keeps its original time, which can\npredate its return.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "online": {
+            "description": "The environment's current deployment is live (`deployed` or\n`completed`). An environment asleep on demand is still online: the\nnext request wakes it.",
+            "type": "boolean"
+          },
+          "production": {
+            "description": "The environment Temps treats as the project's production: the one\nnamed `production`, else the oldest. Exactly one per project.",
+            "type": "boolean"
+          },
+          "sleeping": {
+            "description": "The environment's stored on-demand sleep flag: when set, its\ncontainers were stopped for inactivity and start on the next request.\nIt can be set with nothing to wake (no current deployment), so read it\ntogether with `online`.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "environment_id",
+          "environment_slug",
+          "environment_name",
+          "production",
+          "online",
+          "sleeping"
+        ],
+        "type": "object"
+      },
       "EnvironmentReachability": {
         "description": "Everything about one environment's addresses.",
         "properties": {
@@ -64581,6 +64640,16 @@
           "enable_preview_environments": {
             "description": "Enable automatic preview environment creation for each branch",
             "type": "boolean"
+          },
+          "environment_status": {
+            "description": "Each long-lived (non-preview) environment, production first, with\nwhether it serves a deployment now and since when, so a list can say\nwhich projects are online without a call per project.\n\nPopulated on the project list (`GET /projects`) only; absent on the\nsingle-project responses, where the environments endpoints say more.",
+            "items": {
+              "$ref": "#/components/schemas/EnvironmentLiveStatus"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "error_source_context_enabled": {
             "description": "Opt-in to native error-tracking source context (false = off). When on,\nTemps stores uploaded source files and shows source code in stack traces.",
