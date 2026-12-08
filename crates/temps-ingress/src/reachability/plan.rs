@@ -834,29 +834,34 @@ pub fn new_tunnel_confirmation(facts: &PlanFacts, host: &str) -> Option<String> 
     }
 }
 
-/// The managed zone an address is in, the most specific one, when Temps
-/// may write the address's records there: a zone whose provider is limited
-/// to a record scope that leaves the address out does not count (see
-/// [`zone_scoped_out`]).
-pub fn zone_for<'a>(address: &str, zones: &'a [ZoneFact]) -> Option<&'a ZoneFact> {
+/// The most specific managed zone an address is in, whatever its scope.
+/// This is the zone the DNS service writes the address's records through
+/// (`DnsProviderService::find_provider_for_domain` picks the longest
+/// managed zone, then the provider's scope applies), so the planner picks
+/// it the same way.
+fn containing_zone<'a>(address: &str, zones: &'a [ZoneFact]) -> Option<&'a ZoneFact> {
     zones
         .iter()
-        .filter(|z| z.admits(address))
+        .filter(|z| z.contains(address))
         .max_by_key(|z| z.domain.len())
 }
 
-/// The managed zone `address` is in whose provider may not write it, being
-/// limited to a record scope that leaves it out, when no zone admits it.
+/// The managed zone an address is in, the most specific one, when Temps
+/// may write the address's records there. When that zone's provider is
+/// limited to a record scope that leaves the address out, there is none,
+/// even if a less specific zone would admit it: the DNS service writes
+/// through the most specific zone, which refuses it (see
+/// [`zone_scoped_out`]).
+pub fn zone_for<'a>(address: &str, zones: &'a [ZoneFact]) -> Option<&'a ZoneFact> {
+    containing_zone(address, zones).filter(|z| z.admits(address))
+}
+
+/// The most specific managed zone `address` is in, when its provider may
+/// not write it, being limited to a record scope that leaves it out.
 /// Temps cannot point such an address at anything through DNS: the user
 /// adds its record, or picks an address in the scope.
 pub fn zone_scoped_out<'a>(address: &str, zones: &'a [ZoneFact]) -> Option<&'a ZoneFact> {
-    if zone_for(address, zones).is_some() {
-        return None;
-    }
-    zones
-        .iter()
-        .filter(|z| z.contains(address) && !z.admits(address))
-        .max_by_key(|z| z.domain.len())
+    containing_zone(address, zones).filter(|z| !z.admits(address))
 }
 
 /// Why Temps cannot write `shown`'s records in `zone`.
@@ -867,7 +872,9 @@ pub fn scoped_out_reason(zone: &ZoneFact, shown: &str) -> String {
         .map(|s| s.describe())
         .unwrap_or_default();
     format!(
-        "{} manages {} but may only write records under {scope}, so Temps cannot write          {shown}'s DNS record. Use an address under {scope}, or widen what {} may manage          under DNS providers.",
+        "{} manages {} but may only write records under {scope}, so Temps cannot write \
+         {shown}'s DNS record. Use an address under {scope}, or widen what {} may manage \
+         under DNS providers.",
         zone.provider_name,
         zone.name(),
         zone.provider_name
@@ -6134,6 +6141,46 @@ mod tests {
         // Not in the zone at all: neither.
         assert!(zone_for("apps.example.com.attacker.test", &zones).is_none());
         assert!(zone_scoped_out("apps.example.com.attacker.test", &zones).is_none());
+    }
+
+    /// A whole-zone parent and a scoped child zone: the DNS service writes
+    /// through the most specific zone, so an address in the child but
+    /// outside its scope is scoped out, not planned on the parent (whose
+    /// writes would go through the child and be refused).
+    #[test]
+    fn the_most_specific_zone_decides_even_when_a_parent_would_admit_the_address() {
+        let child = ZoneFact {
+            record_scope: temps_dns::RecordScope::parse(&["apps.sub.example.com"])
+                .expect("valid scope"),
+            ..zone("sub.example.com", "cloudflare")
+        };
+        let zones = vec![zone("example.com", "cloudflare"), child];
+
+        // In the child, outside its scope: refused, even though the parent
+        // has no scope.
+        assert!(zone_for("x.sub.example.com", &zones).is_none());
+        assert_eq!(
+            zone_scoped_out("x.sub.example.com", &zones).map(|z| z.domain.as_str()),
+            Some("sub.example.com")
+        );
+        // In the child's scope: the child.
+        assert_eq!(
+            zone_for("x.apps.sub.example.com", &zones).map(|z| z.domain.as_str()),
+            Some("sub.example.com")
+        );
+        // Only in the parent: the parent.
+        assert_eq!(
+            zone_for("x.example.com", &zones).map(|z| z.domain.as_str()),
+            Some("example.com")
+        );
+        assert!(zone_scoped_out("x.example.com", &zones).is_none());
+
+        let reason = scoped_out_reason(&zones[1], "x.sub.example.com");
+        assert!(!reason.contains("  "), "{reason}");
+        assert!(
+            reason.contains("so Temps cannot write x.sub.example.com's DNS record"),
+            "{reason}"
+        );
     }
 
     #[test]

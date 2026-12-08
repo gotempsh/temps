@@ -223,8 +223,9 @@ function providerFacts(
             type="button"
             className="text-primary underline-offset-4 hover:underline"
             onClick={onEditScope}
+            title="Only manage records under a subdomain, such as apps.example.com"
           >
-            {scoped ? 'Change' : 'Limit to a subdomain'}
+            {scoped ? 'Change' : 'Limit scope'}
           </button>
         </span>
       ),
