@@ -9,10 +9,12 @@
 //! seeing any other project: `GET /projects/{project_id}/ai/usage` answers
 //! that for one project, to anybody who may read it.
 //!
-//! It is for the project's people (sessions and API keys), not its apps:
-//! deployment tokens hold no `projects:read` and are refused, even for their
-//! own project. Letting an app read its own spend would be a change to what
-//! deployment tokens may do, made deliberately and on its own.
+//! It is for the project's people: their sessions and their API keys. Two
+//! kinds of credential are refused, even for their own project, because
+//! admitting them would change what they may reach, a change to be made
+//! deliberately and on its own: deployment tokens hold no `projects:read`,
+//! and project-scoped API keys are confined by `ApiKeyScope::allows_path`,
+//! which does not list this path.
 
 use axum::{
     extract::{Path, Query, State},
@@ -27,6 +29,7 @@ use temps_authz::{project_permission_guard, project_scope_guard, RequireAuth};
 use temps_core::problemdetails::{Problem, ProblemDetails};
 use utoipa::{OpenApi, ToSchema};
 
+use crate::error::AiGatewayError;
 use crate::handlers::limits::{project_limits_response, ProjectLimitsResponse};
 use crate::handlers::types::AiGatewayAppState;
 use crate::handlers::usage::parse_time_range;
@@ -101,6 +104,16 @@ async fn get_project_ai_usage(
     project_scope_guard!(auth, project_id);
 
     let (from, to) = parse_time_range(query.from.as_deref(), query.to.as_deref())?;
+    if from > to {
+        return Err(AiGatewayError::Validation {
+            message: format!(
+                "Invalid time range for project {project_id}: 'from' ({}) is later than 'to' ({})",
+                from.to_rfc3339(),
+                to.to_rfc3339()
+            ),
+        }
+        .into());
+    }
     let limits = project_limits_response(&app_state, project_id).await?;
     let filter = UsageFilter {
         project_id: Some(project_id),
@@ -303,6 +316,58 @@ mod tests {
         );
         let (status, body) = get(app(disconnected(), Some(token)), "/projects/42/ai/usage").await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_range_that_ends_before_it_starts_is_a_bad_request() {
+        let (status, body) = get(
+            app(disconnected(), Some(session(MEMBER, Role::User))),
+            "/projects/42/ai/usage?from=2026-12-02T00:00:00Z&to=2026-12-01T00:00:00Z",
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let detail = body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("project 42"), "{body}");
+        assert!(detail.contains("later than 'to'"), "{body}");
+    }
+
+    fn api_key(scope: Option<temps_authz::ApiKeyScope>) -> AuthContext {
+        let AuthContext {
+            user: Some(user), ..
+        } = session(MEMBER, Role::User)
+        else {
+            panic!("a session has a user");
+        };
+        AuthContext::new_api_key(user, Some(Role::User), None, "ci".to_string(), 9)
+            .with_api_key_scope(scope)
+    }
+
+    #[tokio::test]
+    async fn a_members_api_key_reads_the_usage() {
+        let (status, body) = get(
+            app(answering(), Some(api_key(None))),
+            "/projects/42/ai/usage",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["project_id"], PROJECT);
+    }
+
+    #[tokio::test]
+    async fn a_key_scoped_to_the_project_is_refused_by_its_path_scope() {
+        let scoped = api_key(Some(temps_authz::ApiKeyScope {
+            project_id: PROJECT,
+            environment_id: None,
+        }));
+        let (status, body) = get(app(disconnected(), Some(scoped)), "/projects/42/ai/usage").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("outside that scope"),
+            "{body}"
+        );
     }
 
     #[tokio::test]
