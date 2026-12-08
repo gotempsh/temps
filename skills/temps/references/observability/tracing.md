@@ -169,15 +169,20 @@ For a Temps deployment, replace this zero-code preload with the configurable `tr
 
 For Next.js, register the SDK from the built-in `instrumentation.ts` hook on the Node.js runtime only. The full recipe, including the health-path filter, is in [javascript-typescript.md](../../howtos/javascript-typescript.md#nextjs). `@vercel/otel` is a supported alternative that reads the same `OTEL_EXPORTER_OTLP_*` variables, but its `instrumentationConfig.fetch.ignoreUrls` controls outbound fetches only and does not suppress the incoming health request; use one setup, not both.
 
-**Critical gotcha when the app also uses Sentry**: every Sentry JavaScript SDK from v8 on (`@sentry/node`, `@sentry/nextjs`, `@sentry/bun`, and the other server SDKs) registers its own global OpenTelemetry `TracerProvider` and `ContextManager` inside `Sentry.init()`, even when `tracesSampleRate` is 0. If `Sentry.init()` runs first, which it normally does, the app's own provider is never installed: spans go to Sentry's provider and **traces silently stop reaching Temps with no error anywhere**. The project's auto-generated deployment token can then show "Last used: Never". Pass `skipOpenTelemetrySetup: true` to every `Sentry.init()` call in an app that exports traces to Temps:
+**Critical gotcha when the app also uses Sentry**: every Sentry JavaScript SDK from v8 on (`@sentry/node`, `@sentry/nextjs`, `@sentry/bun`, and the other server SDKs) registers its own global OpenTelemetry `TracerProvider` and `ContextManager` inside `Sentry.init()`, even when `tracesSampleRate` is 0. If `Sentry.init()` runs first, which it normally does, the app's own provider is never installed: spans go to Sentry's provider and **traces silently stop reaching Temps with no error anywhere**. The project's auto-generated deployment token can then show "Last used: Never". Tell Sentry to leave the tracer provider to the app. The option depends on the installed major version; read `node_modules/@sentry/<sdk>/package.json` when unsure:
+
+- **Sentry 11**: `enableOpenTelemetrySetup: false` (the repository's tested recipes use this).
+- **Sentry 8 to 10**: `skipOpenTelemetrySetup: true`. Adding it on 11 fails TypeScript's excess-property check.
 
 ```ts
 // instrumentation.node.ts, sentry.server.config.ts, or wherever Sentry.init runs
 Sentry.init({
   dsn: process.env.SENTRY_DSN,
-  skipOpenTelemetrySetup: true, // the OpenTelemetry SDK owns tracing, not Sentry
+  enableOpenTelemetrySetup: false, // Sentry 11; on 8 to 10: skipOpenTelemetrySetup: true
 });
 ```
+
+On Sentry 8 to 10, `skipOpenTelemetrySetup` also skips Sentry's `SentryContextManager`, which Sentry uses to keep each request's isolation scope separate: without it, overlapping requests can attach one user's `Sentry.setUser` data to another request's error. Register it as the app's OpenTelemetry context manager, for example `new NodeSDK({ contextManager: new Sentry.SentryContextManager(), ... })`, and run `Sentry.init()` before the SDK starts.
 
 This is a real, previously-hit bug, not a hypothetical: a Temps example app went through several iterations before landing on this fix (`observability-starter` in `temps-examples`, commits fixing "let @vercel/otel own tracing so traces reach Temps"), and agents reproduce it whenever they wire errors and traces into the same app. Apply it from the start.
 
@@ -378,6 +383,6 @@ This bit the AI trace-summarization feature (see `crates/temps-otel/src/handlers
 
 - **401s**: check token prefix matches what the endpoint expects and the header is well-formed (`Bearer <token>`, not just the raw token).
   A 401 from a request you built by hand from `OTEL_EXPORTER_OTLP_HEADERS` usually means the header list was split wrongly; see [The headers variable is a list](#the-headers-variable-is-a-list).
-- **No spans and no 401s at all**: nothing is exporting. Check that the SDK is initialized on the server runtime, that Sentry was given `skipOpenTelemetrySetup: true`, and that the exporter is the protobuf one.
+- **No spans and no 401s at all**: nothing is exporting. Check that the SDK is initialized on the server runtime, that Sentry was told to leave the tracer provider alone (see the Sentry gotcha above), and that the exporter is the protobuf one.
 - **429s under load testing**: expected past 1000 req/60s per token — use multiple tokens or reduce export frequency (batch spans) rather than treating it as a bug.
 - **Spans not appearing**: confirm `Content-Type: application/x-protobuf` — Temps does not accept OTLP/JSON on these endpoints.

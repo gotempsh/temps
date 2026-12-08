@@ -23,7 +23,11 @@ analytics), and the work is only to add and initialize the SDKs. Do not create
 DSNs, analytics ingest keys or API keys, and do not push them as environment
 variables. Injected variables are not listed by `environments vars list`, so
 their absence there proves nothing. `projects get-ingest-setup` and the
-console's "Not hosted on Temps" setup are for apps hosted elsewhere.
+console's "Not hosted on Temps" setup are for apps hosted elsewhere. One
+exception: a project that is itself a Temps console or API (its
+`serves_own_temps_api` setting is on) receives `/api/_temps/*` and
+`/api/otel/*` itself, so browser analytics reaches Temps only if the app
+handles those paths.
 
 ## 2. Apply shared hygiene
 

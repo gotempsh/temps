@@ -36,7 +36,9 @@ import { TempsAnalyticsProvider } from '@temps-sdk/react-analytics';
 
 `sessionRecordingConfig` is the `TempsAnalyticsProviderProps["sessionRecordingConfig"]` shape — confirm the full field list in `package/dist/types.d.ts`.
 
-Recording events POST to `${basePath}/session-replay` (i.e. `/api/_temps/session-replay` for Temps-hosted apps), captured by the `temps-analytics-session-replay` backend.
+Recording POSTs to `${basePath}/session-replay/init` once per session and `${basePath}/session-replay/events` for each batch (`/api/_temps/session-replay/...` for Temps-hosted apps), handled by the `temps-analytics-session-replay` backend.
+
+The example above enables recording unconditionally to show the options. Where consent is required, follow [Consent controls the mounted recorder](#consent-controls-the-mounted-recorder) instead.
 
 ## Optional: user-toggleable recording (consent flows)
 
@@ -100,35 +102,68 @@ function RecordingControls() {
 }
 ```
 
-### GDPR consent banner
+### Consent controls the mounted recorder
+
+`useSessionRecordingControl` keeps its own state, apart from the recorder the
+analytics provider mounts: calling its `disable()` does not stop a recording
+that is already running. Make consent decide whether the recorder exists:
+derive `enableSessionRecording` from the stored consent and give the provider a
+`key` that changes with it, so withdrawing consent unmounts the recorder.
 
 ```tsx
 'use client';
-import { useSessionRecordingControl } from '@temps-sdk/react-analytics';
-import { useState, useEffect } from 'react';
+import { TempsAnalyticsProvider } from '@temps-sdk/react-analytics';
+import { useEffect, useState, type ReactNode } from 'react';
 
-function ConsentBanner() {
-  const [show, setShow] = useState(false);
-  const { enable, disable } = useSessionRecordingControl();
+const CONSENT_KEY = 'session_recording_consent';
+
+export function AnalyticsRoot({ children }: { children: ReactNode }) {
+  // null = not asked yet; recording stays off until the visitor accepts.
+  const [consent, setConsent] = useState<boolean | null>(null);
 
   useEffect(() => {
-    const consent = localStorage.getItem('session_recording_consent');
-    if (consent === null) setShow(true);
-    else if (consent === 'true') enable();
-  }, [enable]);
+    const stored = localStorage.getItem(CONSENT_KEY);
+    setConsent(stored === null ? null : stored === 'true');
+  }, []);
 
-  if (!show) return null;
+  const decide = (value: boolean) => {
+    localStorage.setItem(CONSENT_KEY, String(value));
+    setConsent(value);
+  };
+
+  return (
+    <TempsAnalyticsProvider
+      key={consent === true ? 'recording' : 'not-recording'}
+      enableSessionRecording={consent === true}
+      sessionRecordingConfig={{ maskAllInputs: true }}
+    >
+      {children}
+      <ConsentBanner open={consent === null} onDecide={decide} />
+      <button onClick={() => decide(false)} hidden={consent !== true}>
+        Stop recording my session
+      </button>
+    </TempsAnalyticsProvider>
+  );
+}
+
+function ConsentBanner({ open, onDecide }: { open: boolean; onDecide: (value: boolean) => void }) {
+  if (!open) return null;
   return (
     <div className="fixed bottom-4 right-4 rounded bg-white p-4 shadow-lg">
       <p>We record sessions to improve your experience.</p>
       <div className="mt-2 flex gap-2">
-        <button onClick={() => { localStorage.setItem('session_recording_consent', 'true'); enable(); setShow(false); }}>Accept</button>
-        <button onClick={() => { localStorage.setItem('session_recording_consent', 'false'); disable(); setShow(false); }}>Decline</button>
+        <button onClick={() => onDecide(true)}>Accept</button>
+        <button onClick={() => onDecide(false)}>Decline</button>
       </div>
     </div>
   );
 }
 ```
+
+Remounting the provider also restarts analytics tracking for the page, which
+is the intended cost of a consent change. After wiring it, check in the
+browser's Network panel that no `session-replay` request is sent before
+Accept, and none after "Stop recording".
 
 ## Privacy controls (masking & blocking)
 

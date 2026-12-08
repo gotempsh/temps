@@ -167,16 +167,20 @@ export function register() {
 
 `instrumentationConfig.fetch.ignoreUrls` controls outbound fetch instrumentation; it does not prove the incoming Next.js health request is suppressed. Use the wrapper/version's supported incoming-span filter or a custom processor/bootstrap and verify behavior in Temps. Do not mark the integration complete merely because `/healthz` appears in an outbound ignore list.
 
-**Critical gotcha if the app also uses Sentry**: every Sentry JavaScript SDK from v8 on (`@sentry/nextjs`, `@sentry/node`, `@sentry/bun` and the other server SDKs) registers its own global `TracerProvider`/`ContextManager` inside `Sentry.init()` by default, even when `tracesSampleRate` is 0. If `Sentry.init()` runs before `registerOTel()` — which it normally does, since Sentry's config files load ahead of `instrumentation.ts`'s `register()` — every span becomes non-recording and **traces silently stop reaching Temps with no error anywhere**. Fix by passing `skipOpenTelemetrySetup: true` to every `Sentry.init()` call (`sentry.server.config.ts`, `sentry.edge.config.ts` if used, or `instrumentation.ts` when the app calls `@sentry/node` there) so `@vercel/otel` remains the sole tracer provider:
+**Critical gotcha if the app also uses Sentry**: every Sentry JavaScript SDK from v8 on (`@sentry/nextjs`, `@sentry/node`, `@sentry/bun` and the other server SDKs) registers its own global `TracerProvider`/`ContextManager` inside `Sentry.init()` by default, even when `tracesSampleRate` is 0. If `Sentry.init()` runs before `registerOTel()` — which it normally does, since Sentry's config files load ahead of `instrumentation.ts`'s `register()` — every span becomes non-recording and **traces silently stop reaching Temps with no error anywhere**. Fix by telling Sentry to leave the tracer provider to `@vercel/otel`, in every `Sentry.init()` call (`sentry.server.config.ts`, `sentry.edge.config.ts` if used, or `instrumentation.ts`). The option depends on the installed major version; read `node_modules/@sentry/<sdk>/package.json` when unsure:
+
+- **Sentry 11**: `enableOpenTelemetrySetup: false` (the repository's tested recipes use this).
+- **Sentry 8 to 10**: `skipOpenTelemetrySetup: true`. Adding it on 11 fails TypeScript's excess-property check.
 
 ```ts
-// sentry.server.config.ts
+// instrumentation.node.ts, sentry.server.config.ts, or wherever Sentry.init runs
 Sentry.init({
   dsn: process.env.SENTRY_DSN,
-  skipOpenTelemetrySetup: true, // let @vercel/otel own tracing — see gotcha above
-  tracesSampleRate: 1.0,
+  enableOpenTelemetrySetup: false, // Sentry 11; on 8 to 10: skipOpenTelemetrySetup: true
 });
 ```
+
+On Sentry 8 to 10, `skipOpenTelemetrySetup` also skips Sentry's `SentryContextManager`, which Sentry uses to keep each request's isolation scope separate: without it, overlapping requests can attach one user's `Sentry.setUser` data to another request's error. Register it as the app's OpenTelemetry context manager, for example `new NodeSDK({ contextManager: new Sentry.SentryContextManager(), ... })`, and run `Sentry.init()` before the SDK starts.
 
 This is a real, previously-hit bug, not a hypothetical: a Temps example app went through several iterations before landing on this fix (`observability-starter` in `temps-examples`, commits fixing "let @vercel/otel own tracing so traces reach Temps"). If error tracking and traces are both being wired up on the same Next.js app, apply this from the start.
 

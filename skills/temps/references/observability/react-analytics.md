@@ -40,9 +40,9 @@ Peer deps: React 18 or 19 (`react`, `react-dom`).
 
 ## basePath: what to set
 
-The SDK POSTs to `${basePath}/event`, `${basePath}/speed`, `${basePath}/heartbeat`, and session replay to `${basePath}/session-replay` (via `sendBeacon`, falling back to keepalive `fetch`).
+The SDK POSTs to `${basePath}/event`, `${basePath}/speed` and `${basePath}/heartbeat` (via `sendBeacon`, falling back to keepalive `fetch`), and session replay to `${basePath}/session-replay/init` and `${basePath}/session-replay/events`.
 
-- **App deployed on Temps → no `basePath` is required.** The SDK default is `/api/_temps`, and the Temps proxy treats `/api/_temps/*` as a public ingest path: it bypasses the auth gate from any host and routes to the platform's analytics handlers. **No app-side route handler is needed.**
+- **App deployed on Temps → no `basePath` is required.** The SDK default is `/api/_temps`, and the Temps proxy treats `/api/_temps/*` as a public ingest path: it bypasses the auth gate from any host and routes to the platform's analytics handlers. **No app-side route handler is needed.** The one exception is a project that is itself a Temps console or API (its `serves_own_temps_api` setting is on): the proxy then passes `/api/_temps/*` and `/api/otel/*` to the app, so they reach Temps only if the app handles them.
 - **App NOT on Temps** (Vercel, Netlify, static hosting, anywhere else) → there is no Host-based route-table entry for Temps to resolve a project from, so pointing `basePath` at an absolute Temps URL is not enough by itself; the request also needs a project-scoped **analytics ingest key** (`pa_...`) so the server can identify which project the event belongs to.
   1. Set `basePath` to the **absolute** URL of the Temps instance's ingest endpoint, e.g. `basePath="https://your-temps-instance.example.com/api/_temps"`.
   2. Mint a key in the Console (Project → Analytics → Setup → "Not hosted on Temps") or with `bunx @temps-sdk/cli analytics keys create -p <project-slug-or-id>`, and pass it as `ingestKey="pa_..."`.
@@ -182,21 +182,23 @@ function SubscribeButton() {
 
 ### Identify Users — status: NOT YET FUNCTIONAL
 
-`identify(userId, traits)` is exposed on the context (`useTempsAnalytics().identify`), but the current SDK implements it as a no-op placeholder while the identity endpoint is unavailable. Treat identification as unsupported for now and attach user attributes as `event_data` on `trackEvent` calls instead:
+`identify(userId, traits)` is exposed on the context (`useTempsAnalytics().identify`), but the current SDK implements it as a no-op placeholder while the identity endpoint is unavailable. Treat identification as unsupported for now. Attach only coarse, non-identifying attributes as `event_data`; never a user ID, email or other raw identifier, because the endpoint stores event data as sent (see [hygiene.md](hygiene.md)):
 
 ```tsx
 'use client';
 import { useTrackEvent } from '@temps-sdk/react-analytics';
 
 const trackEvent = useTrackEvent();
-trackEvent('signed_in', { user_id: user.id, plan: user.plan });
+trackEvent('signed_in', { plan: user.plan });
 ```
+
+To tie analytics to an account, record the event from authenticated server code instead (see [analytics.md](analytics.md#auth)), where the identifier stays in your own storage.
 
 When the identity endpoint ships, switch to `useTempsAnalytics().identify(...)`.
 
 ## Session Recording
 
-Session recording is configured **on the main provider** via `enableSessionRecording` + `sessionRecordingConfig`. See [react-analytics-session-recording.md](react-analytics-session-recording.md).
+Session recording is configured **on the main provider** via `enableSessionRecording` + `sessionRecordingConfig`. See [react-analytics-session-recording.md](react-analytics-session-recording.md). Turn it on only after the visitor consents where the law requires it; the example below shows the options, not when to enable them.
 
 ```tsx
 <TempsAnalyticsProvider
@@ -215,7 +217,7 @@ Session recording is configured **on the main provider** via `enableSessionRecor
 </TempsAnalyticsProvider>
 ```
 
-A separate `SessionRecordingProvider` + `useSessionRecordingControl` exist for user-toggleable recording (consent flows). Their **real** APIs (`defaultEnabled`/`persistPreference`, and `{ isEnabled, enable, disable, toggle }`) are documented in [react-analytics-session-recording.md](react-analytics-session-recording.md) — they are NOT `enabled`/`maskAllInputs`/`startRecording`.
+Consent must control the recorder that is actually mounted: derive `enableSessionRecording` from the stored consent and remount the provider when it changes, as in the [consent example](react-analytics-session-recording.md#consent-controls-the-mounted-recorder). A separate `SessionRecordingProvider` + `useSessionRecordingControl` also exist, but the control hook owns state apart from the mounted recorder, so its `disable()` is not a consent boundary. Their **real** APIs (`defaultEnabled`/`persistPreference`, and `{ isEnabled, enable, disable, toggle }`) are documented in the same file — they are NOT `enabled`/`maskAllInputs`/`startRecording`.
 
 ## Verification Checklist
 
