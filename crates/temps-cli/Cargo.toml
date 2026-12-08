@@ -180,8 +180,16 @@ tempfile = { workspace = true }
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator = { workspace = true }
 
+# On glibc Linux jemalloc also serves `malloc` for the C code linked into the
+# binary (OpenSSL, zstd, libgit2), so memory those free after a burst goes
+# back to the OS like everything else; see `MALLOC_CONF` in src/main.rs.
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+tikv-jemallocator = { workspace = true, features = ["override_allocator_on_supported_platforms"] }
+
 [dev-dependencies]
 temps-test-utils = { path = "../temps-test-utils" }
+# The allocator tests in src/main.rs make OpenSSL allocate.
+pingora-openssl = { workspace = true }
 # In-memory span exporter for the OpenTelemetry layer tests.
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 # Only for `tests/plugin_sdk_conformance.rs`: proves the SDK's hand-written
