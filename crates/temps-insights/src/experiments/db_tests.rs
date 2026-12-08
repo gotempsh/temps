@@ -2864,3 +2864,58 @@ async fn a_draft_edited_while_it_starts_is_not_started_with_its_old_settings() {
     assert_eq!(started.planned_days, 30);
     assert_eq!(started.exposure_sample_rate, 0.9);
 }
+
+#[tokio::test]
+async fn a_threshold_update_does_not_undo_a_concurrent_auto_stop_change() {
+    use sea_orm::TransactionTrait;
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let real: Arc<dyn super::flags::ExperimentFlags> = Arc::new(FlagService::new(db.clone()));
+    let (project_id, _, service, _) = running_experiment(&db, "safety-race", real).await;
+    let settings = |auto_stop, min| UpdateExperimentSafetySettingsRequest {
+        auto_stop,
+        min_exposed_per_variant: min,
+        ..Default::default()
+    };
+    service
+        .update_safety_settings(project_id, settings(Some(true), None), None, Utc::now())
+        .await
+        .expect("enable auto-stop");
+
+    // An operator's request turning auto-stop off is mid-write: it holds
+    // the project's settings lock and has not committed.
+    let operator = db.begin().await.expect("begin");
+    for sql in [
+        format!(
+            "SELECT pg_advisory_xact_lock({}, {project_id})",
+            super::safety::SETTINGS_LOCK_CLASS
+        ),
+        format!(
+            "UPDATE experiment_safety_settings SET auto_stop = false WHERE project_id = {project_id}"
+        ),
+    ] {
+        operator
+            .execute_unprepared(&sql)
+            .await
+            .expect("operator write");
+    }
+    // Meanwhile another caller changes only the minimum exposure.
+    let threshold = tokio::spawn({
+        let service = service.clone();
+        async move {
+            service
+                .update_safety_settings(project_id, settings(None, Some(250)), None, Utc::now())
+                .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    operator.commit().await.expect("commit");
+    let (_, after) = threshold.await.expect("join").expect("threshold update");
+    assert_eq!(
+        (after.auto_stop, after.min_exposed_per_variant),
+        (false, 250),
+        "the threshold update keeps the operator's auto_stop"
+    );
+}

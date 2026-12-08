@@ -23,7 +23,9 @@ use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use chrono::{DateTime, Utc};
-use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, FromQueryResult, QueryFilter};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, EntityTrait, FromQueryResult, QueryFilter, TransactionTrait,
+};
 use serde::Serialize;
 use temps_core::notifications::{
     NotificationData, NotificationPriority, NotificationService, NotificationType,
@@ -191,24 +193,16 @@ impl ExperimentService {
         &self,
         project_id: i32,
     ) -> Result<ExperimentSafetySettings, InsightsError> {
-        let project = projects::Entity::find_by_id(project_id)
-            .one(self.db.as_ref())
-            .await
-            .map_err(InsightsError::db(project_id, "load project"))?;
-        if project.is_none() {
-            return Err(InsightsError::ProjectNotFound { project_id });
-        }
-        let row = experiment_safety_settings::Entity::find_by_id(project_id)
-            .one(self.db.as_ref())
-            .await
-            .map_err(InsightsError::db(
-                project_id,
-                "load experiment safety settings",
-            ))?;
-        Ok(settings_response(project_id, row))
+        load_settings(self.db.as_ref(), project_id).await
     }
 
     /// Change the settings, returning them before and after.
+    ///
+    /// A request changes only the fields it sets. Updates of one project
+    /// are serialized (a transaction-scoped advisory lock), so the fields
+    /// one leaves alone are read after any concurrent update commits:
+    /// otherwise a threshold-only update could write back the `auto_stop`
+    /// another request had just turned off.
     pub async fn update_safety_settings(
         &self,
         project_id: i32,
@@ -217,7 +211,16 @@ impl ExperimentService {
         now: DateTime<Utc>,
     ) -> Result<(ExperimentSafetySettings, ExperimentSafetySettings), InsightsError> {
         validate_settings(project_id, &request)?;
-        let before = self.safety_settings(project_id).await?;
+        let save = || InsightsError::db(project_id, "save experiment safety settings");
+        let txn = self.db.begin().await.map_err(save())?;
+        let mut b = Binds::default();
+        let lock = format!(
+            "SELECT pg_advisory_xact_lock({}, {})",
+            b.push(SETTINGS_LOCK_CLASS),
+            b.push(project_id)
+        );
+        txn.execute(statement(lock, b)).await.map_err(save())?;
+        let before = load_settings(&txn, project_id).await?;
         let mut b = Binds::default();
         let sql = format!(
             "INSERT INTO experiment_safety_settings \
@@ -249,17 +252,36 @@ impl ExperimentService {
             by = b.push(updated_by),
             now = b.push(now),
         );
-        use sea_orm::ConnectionTrait;
-        self.db
-            .execute(statement(sql, b))
-            .await
-            .map_err(InsightsError::db(
-                project_id,
-                "save experiment safety settings",
-            ))?;
-        let after = self.safety_settings(project_id).await?;
+        txn.execute(statement(sql, b)).await.map_err(save())?;
+        let after = load_settings(&txn, project_id).await?;
+        txn.commit().await.map_err(save())?;
         Ok((before, after))
     }
+}
+
+/// The first key of the advisory lock that serializes one project's
+/// safety-setting updates; the second is the project ID.
+pub(crate) const SETTINGS_LOCK_CLASS: i32 = 0x05af_e5e7;
+
+async fn load_settings<C: ConnectionTrait>(
+    db: &C,
+    project_id: i32,
+) -> Result<ExperimentSafetySettings, InsightsError> {
+    let project = projects::Entity::find_by_id(project_id)
+        .one(db)
+        .await
+        .map_err(InsightsError::db(project_id, "load project"))?;
+    if project.is_none() {
+        return Err(InsightsError::ProjectNotFound { project_id });
+    }
+    let row = experiment_safety_settings::Entity::find_by_id(project_id)
+        .one(db)
+        .await
+        .map_err(InsightsError::db(
+            project_id,
+            "load experiment safety settings",
+        ))?;
+    Ok(settings_response(project_id, row))
 }
 
 pub struct SafetyChecker {
