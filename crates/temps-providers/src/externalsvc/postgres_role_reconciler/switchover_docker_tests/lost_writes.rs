@@ -33,7 +33,7 @@ use crate::externalsvc::postgres_switchover::driver::{
 use crate::externalsvc::postgres_switchover::stuck_demotions;
 
 /// Run `cmd` in `container` as `user`, keeping stdout and stderr apart.
-async fn exec_split(
+pub(super) async fn exec_split(
     docker: &Docker,
     container: &str,
     cmd: Vec<String>,
@@ -79,14 +79,16 @@ async fn exec_split(
 }
 
 /// The test cluster as a [`SwitchoverHost`], whose promotion call carries
-/// the monitor's wrong verdict with it, and which keeps every monitor view
-/// it read.
-struct RacingHost {
-    docker: Arc<Docker>,
-    monitor: String,
-    monitor_port: u16,
-    auth: ClusterAuthSecrets,
-    seen: std::sync::Mutex<Vec<Vec<MonitorNode>>>,
+/// the monitor's wrong verdict with it when `race` is set, and which keeps
+/// every monitor view it read.
+pub(super) struct RacingHost {
+    pub(super) docker: Arc<Docker>,
+    pub(super) monitor: String,
+    pub(super) monitor_port: u16,
+    pub(super) auth: ClusterAuthSecrets,
+    pub(super) seen: std::sync::Mutex<Vec<Vec<MonitorNode>>>,
+    /// Inject the monitor's wrong `wait_primary` verdict with the promotion.
+    pub(super) race: bool,
 }
 
 impl RacingHost {
@@ -139,13 +141,19 @@ impl SwitchoverHost for RacingHost {
         formation: &str,
         nodename: &str,
     ) -> Result<bool, CommandError> {
+        let race = if self.race {
+            format!(
+                "UPDATE pgautofailover.node SET goalstate = 'wait_primary' \
+                  WHERE formationid = '{formation}' AND nodename <> '{nodename}' \
+                    AND goalstate = 'draining'; "
+            )
+        } else {
+            String::new()
+        };
         let sql = format!(
             "BEGIN; \
              SELECT pgautofailover.perform_promotion('{formation}', '{nodename}'); \
-             UPDATE pgautofailover.node SET goalstate = 'wait_primary' \
-              WHERE formationid = '{formation}' AND nodename <> '{nodename}' \
-                AND goalstate = 'draining'; \
-             COMMIT;"
+             {race}COMMIT;"
         );
         let out = exec_split(
             &self.docker,
@@ -279,6 +287,7 @@ async fn a_switchover_the_monitor_races_loses_no_acknowledged_write() {
             monitor_port,
             auth: cluster.auth.clone(),
             seen: std::sync::Mutex::new(Vec::new()),
+            race: true,
         };
         let timings = SwitchoverTimings {
             promotion: Duration::from_secs(150),
@@ -590,6 +599,7 @@ async fn a_member_stuck_in_a_demotion_takes_no_write_once_the_reconciler_fences_
             monitor_port,
             auth: cluster.auth.clone(),
             seen: std::sync::Mutex::new(Vec::new()),
+            race: true,
         };
         let fence = RecordingFence {
             host: &host,

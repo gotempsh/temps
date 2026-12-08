@@ -235,6 +235,25 @@ pub async fn guard_writes(
     memory: &std::sync::Mutex<GuardMemory>,
     epoch: SwitchoverEpoch,
 ) {
+    // F-ha-23: the fence of a member being demoted and the lift of a fence
+    // left on the primary act on different members, and run side by side:
+    // a demoted member whose host stopped answering holds each of its
+    // commands for up to [`GUARD_COMMAND_TIMEOUT`], which must not hold back
+    // the primary's writes.
+    tokio::join!(
+        fence_demoted_members(fence, service_id, nodes, memory),
+        lift_primary_fence(fence, service_id, nodes, memory, epoch),
+    );
+}
+
+/// The guard's fence of every member the monitor is demoting that still
+/// takes writes, then the ownership repair of members stuck rejoining.
+async fn fence_demoted_members(
+    fence: &dyn MemberFence,
+    service_id: i32,
+    nodes: &[MonitorNode],
+    memory: &std::sync::Mutex<GuardMemory>,
+) {
     let lock = || {
         memory
             .lock()
@@ -364,6 +383,22 @@ pub async fn guard_writes(
             ),
         }
     }
+}
+
+/// The guard's lift of a fence left on the cluster's settled writable
+/// primary.
+async fn lift_primary_fence(
+    fence: &dyn MemberFence,
+    service_id: i32,
+    nodes: &[MonitorNode],
+    memory: &std::sync::Mutex<GuardMemory>,
+    epoch: SwitchoverEpoch,
+) {
+    let lock = || {
+        memory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
 
     // ---- lift a fence left on the settled writable primary ----
     if epoch.active {
@@ -454,6 +489,11 @@ mod tests {
         hangs: bool,
         /// Only the ownership repair hangs.
         repair_hangs: bool,
+        /// Only the fence hangs, as on a demoted member whose host stopped
+        /// answering.
+        fence_hangs: bool,
+        /// When the last restore was asked for.
+        restored_at: Mutex<Option<Instant>>,
         fence_fails: bool,
         /// The monitor, read again before a fence, no longer demotes it.
         demotion_over: bool,
@@ -480,7 +520,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("fence:{}", node.nodename));
-            if self.hangs {
+            if self.hangs || self.fence_hangs {
                 std::future::pending::<()>().await;
             }
             if self.fence_fails {
@@ -508,6 +548,7 @@ mod tests {
             seen: SwitchoverEpoch,
         ) -> Result<Option<RestoreOutcome>, MemberScriptError> {
             self.seen.lock().unwrap().push(seen);
+            *self.restored_at.lock().unwrap() = Some(Instant::now());
             self.calls
                 .lock()
                 .unwrap()
@@ -648,6 +689,31 @@ mod tests {
         .await
         .expect("the repair is bounded");
         assert_eq!(fence.calls(), ["fence:old", "repair:other"]);
+    }
+
+    /// F-ha-23: a demoted member whose host stopped answering holds its
+    /// fence for the guard's command bound; the new primary's fence is
+    /// lifted meanwhile, not after.
+    #[tokio::test(start_paused = true)]
+    async fn a_fence_that_hangs_on_the_old_primary_does_not_delay_the_new_primarys_lift() {
+        let fence = Recorder {
+            fence_hangs: true,
+            restore: Some(RestoreOutcome::Restored),
+            ..Default::default()
+        };
+        let nodes = [
+            node("old", "primary", "demote_timeout"),
+            node("new", "wait_primary", "wait_primary"),
+        ];
+        let memory = Mutex::new(GuardMemory::default());
+        let began = Instant::now();
+        guard_writes(&fence, 7, &nodes, &memory, fence.switchover_epoch(7)).await;
+        assert_eq!(fence.calls(), ["fence:old", "restore:new"]);
+        let restored_after = fence.restored_at.lock().unwrap().expect("restored") - began;
+        assert!(
+            restored_after < GUARD_COMMAND_TIMEOUT,
+            "the lift waited {restored_after:?} for the old primary's fence"
+        );
     }
 
     #[tokio::test]
