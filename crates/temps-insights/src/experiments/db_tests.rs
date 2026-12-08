@@ -2461,15 +2461,31 @@ async fn a_stopped_experiment_runs_again_as_a_new_draft() {
     assert_eq!(original_still.status, ExperimentStatus::Stopped);
 }
 
-/// Archives the flag right after a start has read it as live, the way an
-/// archive that commits between the start's read and its write would.
-struct ArchivingFlags {
+type Interposed = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// Runs one write right after a start has read the flag, the way a write
+/// that commits between the start's reads and its own write would.
+struct InterposingFlags {
     inner: Arc<FlagService>,
-    armed: std::sync::atomic::AtomicBool,
+    after_get: Mutex<Option<Interposed>>,
+}
+
+impl InterposingFlags {
+    fn new(inner: Arc<FlagService>) -> Self {
+        Self {
+            inner,
+            after_get: Mutex::new(None),
+        }
+    }
+
+    /// Run `write` after the next flag read, once.
+    fn arm(&self, write: impl std::future::Future<Output = ()> + Send + 'static) {
+        *self.after_get.lock().unwrap() = Some(Box::pin(write));
+    }
 }
 
 #[async_trait]
-impl super::flags::ExperimentFlags for ArchivingFlags {
+impl super::flags::ExperimentFlags for InterposingFlags {
     async fn get(
         &self,
         project_id: i32,
@@ -2477,8 +2493,9 @@ impl super::flags::ExperimentFlags for ArchivingFlags {
     ) -> Result<temps_flags::services::flag_service::FlagWithEnvironments, temps_flags::FlagError>
     {
         let read = self.inner.get(project_id, key).await?;
-        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            self.inner.archive(project_id, key).await?;
+        let write = self.after_get.lock().unwrap().take();
+        if let Some(write) = write {
+            write.await;
         }
         Ok(read)
     }
@@ -2534,10 +2551,7 @@ async fn a_flag_archived_while_its_experiment_starts_does_not_run_it() {
     };
     let db: Arc<DatabaseConnection> = test_db.connection_arc();
     let real = Arc::new(FlagService::new(db.clone()));
-    let flags = Arc::new(ArchivingFlags {
-        inner: real.clone(),
-        armed: std::sync::atomic::AtomicBool::new(false),
-    });
+    let flags = Arc::new(InterposingFlags::new(real.clone()));
     let (project_id, experiment_id, service, _split) =
         running_experiment(&db, "archive-race", flags.clone()).await;
     service
@@ -2561,7 +2575,13 @@ async fn a_flag_archived_while_its_experiment_starts_does_not_run_it() {
         .experiment;
 
     // The start reads the flag live; the archive commits before it writes.
-    flags.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let archiving = real.clone();
+    flags.arm(async move {
+        archiving
+            .archive(project_id, "checkout-button")
+            .await
+            .expect("archive");
+    });
     let error = service
         .start(project_id, draft.id, Utc::now())
         .await
@@ -2581,4 +2601,95 @@ async fn a_flag_archived_while_its_experiment_starts_does_not_run_it() {
         stored.status, "draft",
         "an archived flag runs no experiment"
     );
+}
+
+/// A draft edited after a start read it does not run with the settings the
+/// edit replaced: the start fails, and the edit stands.
+#[tokio::test]
+async fn a_draft_edited_while_it_starts_is_not_started_with_its_old_settings() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db: Arc<DatabaseConnection> = test_db.connection_arc();
+    let real = Arc::new(FlagService::new(db.clone()));
+    let flags = Arc::new(InterposingFlags::new(real.clone()));
+    let (project_id, experiment_id, service, _split) =
+        running_experiment(&db, "edit-race", flags.clone()).await;
+    service
+        .end(
+            project_id,
+            experiment_id,
+            StopIntent {
+                outcome: ExperimentStatus::Stopped,
+                reason: Some("Done".into()),
+                serve_control: false,
+                by: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .expect("stop");
+    let draft = service
+        .duplicate(project_id, experiment_id, None, Utc::now())
+        .await
+        .expect("copy")
+        .experiment;
+    let rate_before = real
+        .get(project_id, "checkout-button")
+        .await
+        .unwrap()
+        .flag
+        .exposure_sample_rate;
+
+    // The start has read the draft; an edit to its rate and length commits
+    // before the start writes.
+    let editing = service.clone();
+    let draft_id = draft.id;
+    flags.arm(async move {
+        editing
+            .update(
+                project_id,
+                draft_id,
+                UpdateExperimentRequest {
+                    exposure_sample_rate: Some(0.9),
+                    planned_days: Some(30),
+                    ..Default::default()
+                },
+                Utc::now(),
+            )
+            .await
+            .expect("edit");
+    });
+    let error = service
+        .start(project_id, draft.id, Utc::now())
+        .await
+        .expect_err("the draft was edited under the start");
+    assert!(
+        matches!(&error, crate::error::InsightsError::Conflict { message, .. } if message.contains("was edited")),
+        "{error}"
+    );
+    let stored = temps_entities::experiments::Entity::find_by_id(draft.id)
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.status, "draft", "the start did not run");
+    assert_eq!(stored.exposure_sample_rate, 0.9, "the edit stands");
+    assert_eq!(stored.planned_days, 30, "the edit stands");
+    assert!(stored.ends_at.is_none(), "no end from the old length");
+    let rate_after = real
+        .get(project_id, "checkout-button")
+        .await
+        .unwrap()
+        .flag
+        .exposure_sample_rate;
+    assert_eq!(rate_after, rate_before, "the flag's rate was not raised");
+
+    // Started again, it runs with the edited settings.
+    let started = service
+        .start(project_id, draft.id, Utc::now())
+        .await
+        .expect("start the edited draft");
+    assert_eq!(started.planned_days, 30);
+    assert_eq!(started.exposure_sample_rate, 0.9);
 }

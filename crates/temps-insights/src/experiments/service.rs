@@ -876,6 +876,10 @@ impl ExperimentService {
         // flag's row: an archive locks that row before it looks for a
         // running experiment, so it either sees this one or archives first,
         // and then this finds no live flag.
+        //
+        // And only while the draft is the one read above: every edit moves
+        // `updated_at`, so an edit saved since then (a new rate or length)
+        // fails this start rather than run with the settings it replaced.
         let mut b = Binds::default();
         let sql = format!(
             "WITH live_flag AS ( \
@@ -885,13 +889,14 @@ impl ExperimentService {
                  previous_exposure_sample_rate = {previous}, stopped_at = NULL, stop_reason = NULL, \
                  breach_notified_at = NULL, updated_at = {now} \
              WHERE id = {id} AND project_id = {p} AND status = 'draft' \
-                 AND EXISTS (SELECT 1 FROM live_flag)",
+                 AND updated_at = {revision} AND EXISTS (SELECT 1 FROM live_flag)",
             flag = b.push(flag.id),
             now = b.push(now),
             ends = b.push(ends_at),
             previous = b.push(previous),
             id = b.push(experiment_id),
             p = b.push(project_id),
+            revision = b.push(model.updated_at),
         );
         let result = self
             .db
@@ -908,10 +913,20 @@ impl ExperimentService {
             })?;
         if result.rows_affected() == 0 {
             let archived = self.flag_variants(project_id, &flag_key).await.is_err();
+            let edited = !archived
+                && self
+                    .load(project_id, experiment_id)
+                    .await
+                    .is_ok_and(|(current, _)| current.status == ExperimentStatus::Draft.as_str());
             return Err(InsightsError::Conflict {
                 project_id,
                 message: if archived {
                     format!("flag '{flag_key}' was archived while experiment {experiment_id} was being started")
+                } else if edited {
+                    format!(
+                        "experiment {experiment_id} was edited while it was being started; \
+                         review its settings and start it again"
+                    )
                 } else {
                     format!("experiment {experiment_id} changed while it was being started")
                 },
