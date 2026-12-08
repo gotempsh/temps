@@ -101,6 +101,20 @@ the connection instead of handing out a read-only session. The member-snapshot
 form of `POSTGRES_PRIMARY_URL` (`healthy_writable_primary_nodename` at deploy
 time) is removed.
 
+Two code paths build these variables, and both change:
+
+- `cluster_app_env_vars` (`crates/temps-providers/src/services/manager/env_vars.rs`)
+  for deployments, previews and command crons;
+- `PostgresSandboxAccess::issue` (`crates/temps-providers/src/sandbox_access.rs`)
+  for linked sandboxes. Today it lists the cluster's running data members on the
+  control plane by container name, reached over the sandbox's Docker network.
+  After this change it names the endpoint of the node the sandbox runs on. That
+  needs the sandbox runtime to map `temps-node.internal` to that node's
+  endpoint and the endpoint's firewall rule (D5) to admit the sandbox network as
+  well as the app network. A sandbox host that does not serve the endpoint is
+  not eligible (D3): sandbox access to the cluster is refused with the reason,
+  never issued with member addresses.
+
 A cluster whose endpoint has no port (no monitor port recorded) gives apps no
 URL and the deploy is refused with that reason, as a cluster with no running
 data member already is.
@@ -155,13 +169,22 @@ naming them in the log after member changes until the list is empty.
 
 ### D5. The firewall rule comes from what should be served (F-ha-19)
 
-The agent writes the allow-list from the endpoint list the control plane last
-sent, kept in an on-disk snapshot next to the DNS zone snapshot, not from the
-ports bound so far. On start it applies the snapshot before contacting the
-control plane, so the first pass rewrites exactly what the previous run left.
-The set shrinks only when the control plane sends an authoritative list that
-omits a port. Ports with no listener are refused by the kernel, so keeping one
-open a little longer exposes nothing.
+The agent keeps, in an on-disk snapshot next to the DNS zone snapshot, the
+ports its forwarder had bound when it last changed, and writes the allow-list
+from that snapshot instead of from what the current process has bound so far:
+
+- **On start** the first pass rewrites exactly the snapshot's rules, which are
+  the ones the previous run left: a no-op, so apps keep reaching the primary.
+  The forwarder then binds the snapshot's ports at once, before it contacts the
+  control plane (connections wait for a target as in D2).
+- **A port leaves the set** when the forwarder fails to bind it (another process
+  holds it, which `bound_ports()` already excludes today) or when the control
+  plane sends an authoritative list that omits it. A port joins only once it is
+  bound. So the rule never stays open to a port another process owns beyond
+  the forwarder's first bind attempt after a start.
+- Between a start and that attempt the port has no listener, so the kernel
+  refuses connections to it unless another process takes it in that moment, in
+  which case the bind fails and the rule goes on the same pass.
 
 ### D6. The bar for any HA engine: the lost-write test
 
@@ -263,17 +286,22 @@ test) passes after each.
 1. **No guessing (D2).** `writable_primary` returns `None` for zero or several
    primaries; the drafts test changes to "two primaries give no target"; the
    30 s alarm and the cluster-health reason.
-2. **Firewall from desired state (D5).** On-disk snapshot, apply on start,
-   shrink only on an authoritative list. A test starts `keep_reachable` with no
-   bound ports and a snapshot holding one, and asserts that nothing is removed.
+2. **Firewall from the last bound ports (D5).** On-disk snapshot, apply on
+   start, bind its ports at once, shrink on a failed bind or an authoritative
+   list. Tests: `keep_reachable` started with no bound ports and a snapshot
+   holding one removes nothing; a snapshot port another process holds is
+   removed after the bind fails.
 3. **Placement (D3).** Per-node eligibility in placement, the reasons on the node
    and the deployment, the refusal when none qualifies. It ships **before** D1:
    while apps still get the member fallback, skipping nodes that do not serve the
    endpoint costs nothing, whereas endpoint-only variables on a node that does
    not serve the endpoint would leave the app with no database. If the two
    cannot ship in that order, they ship in one release.
-4. **Endpoint-only variables (D1)** and the cut-over time recorded once. The
-   `cluster_app_env_vars` tests assert no member host in any variable, and the
-   lost-write test's writer switches to the app's URL through the endpoint (D6).
+4. **Endpoint-only variables (D1)** in `cluster_app_env_vars` and
+   `PostgresSandboxAccess::issue`, the cut-over time recorded once, the sandbox
+   runtime's `temps-node.internal` mapping and firewall rule, and the sandbox
+   refusal on a host that does not serve the endpoint. Tests assert no member
+   host in any variable from either path, and the lost-write test's writer
+   switches to the app's URL through the endpoint (D6).
 5. **Existing apps (D4).** The per-cluster list and the redeploy action in the
    console.
