@@ -640,6 +640,12 @@ impl InternalApiCaller {
         self
     }
 
+    /// Whether this caller and `other` hold the same index in memory.
+    #[cfg(test)]
+    pub(crate) fn shares_index_with(&self, other: &Self) -> bool {
+        self.index.shares_operations_with(&other.index)
+    }
+
     /// Construct a new caller.
     ///
     /// - `router`: the full (or filtered) Axum router to replay calls through.
