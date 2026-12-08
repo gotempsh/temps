@@ -389,17 +389,11 @@ async fn ingest_sentry_event(
     };
 
     // Authenticate using the provider
-    let auth = match state
-        .sentry_provider
-        .authenticate(project_id, dsn_key)
-        .await
-    {
-        Ok(auth) => auth,
-        Err(e) => {
-            tracing::error!("Authentication failed: {:?}", e);
-            return (StatusCode::UNAUTHORIZED, e.to_string()).into_response();
-        }
+    let dsn = match authenticate_sdk(&state, project_id, dsn_key).await {
+        Ok(dsn) => dsn,
+        Err(response) => return response,
     };
+    let auth = auth_from_dsn(&dsn);
 
     if !state
         .rate_limiter
@@ -531,17 +525,11 @@ async fn ingest_sentry_envelope(
         }
     };
 
-    let auth = match state
-        .sentry_provider
-        .authenticate(project_id, dsn_key)
-        .await
-    {
-        Ok(auth) => auth,
-        Err(e) => {
-            tracing::error!("Authentication failed: {:?}", e);
-            return (StatusCode::UNAUTHORIZED, e.to_string()).into_response();
-        }
+    let dsn = match authenticate_sdk(&state, project_id, dsn_key).await {
+        Ok(dsn) => dsn,
+        Err(response) => return response,
     };
+    let auth = auth_from_dsn(&dsn);
 
     if !state
         .rate_limiter
@@ -565,17 +553,16 @@ async fn ingest_sentry_envelope(
         true,
     )
     .await;
-    // The DSN row is in the resolution cache: authentication just read it.
-    if let Ok(Some(dsn)) = state.dsn_service.get_project_by_public_key(dsn_key).await {
-        forward_acknowledged(
-            &state,
-            &dsn,
-            &headers,
-            &decompressed_body,
-            response.status(),
-        )
-        .await;
-    }
+    // Forward with the DSN row authentication read: a second lookup could
+    // fail after the spool acknowledged the event and lose the copy.
+    forward_acknowledged(
+        &state,
+        &dsn,
+        &headers,
+        &decompressed_body,
+        response.status(),
+    )
+    .await;
     response
 }
 
@@ -1358,6 +1345,35 @@ impl IntoResponse for TunnelCredentialRejection {
 /// Write-only by construction: an `AuthContext` is consumed exclusively by
 /// `process_parsed_envelope`, which appends error events. No read handler
 /// accepts one.
+/// Authenticate a direct SDK request (`/store/`, `/envelope/`) by its DSN
+/// key, cache first, the way the browser routes do. An unknown or revoked
+/// key, or another project's, is a 401. A database that cannot be reached
+/// is a 503 with `Retry-After`, which SDKs retry, never a 401, which they
+/// treat as a bad key and drop the event for; its detail stays in the log.
+async fn authenticate_sdk(
+    state: &AppState,
+    project_id: i32,
+    key: &str,
+) -> Result<temps_entities::project_dsns::Model, Response> {
+    match state.dsn_service.get_project_by_public_key(key).await {
+        Ok(Some(dsn)) if dsn.project_id == project_id => Ok(dsn),
+        Ok(_) => Err((StatusCode::UNAUTHORIZED, "Invalid project DSN").into_response()),
+        Err(error) => {
+            tracing::warn!(
+                project_id,
+                %error,
+                "DSN authentication could not read the database; the SDK is told to retry"
+            );
+            Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(header::RETRY_AFTER, INGEST_RETRY_AFTER_SECONDS)],
+                "DSN authentication temporarily unavailable",
+            )
+                .into_response())
+        }
+    }
+}
+
 fn auth_from_dsn(dsn: &temps_entities::project_dsns::Model) -> AuthContext {
     AuthContext {
         project_id: dsn.project_id,
@@ -4746,6 +4762,117 @@ mod tests {
         assert_eq!(store.status_code(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(store.header("retry-after"), "10");
         assert_eq!(error_event_count(&ctx).await, 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_dsn_check_that_cannot_reach_the_database_answers_503_not_401() {
+        use sea_orm::ConnectionTrait;
+        let ctx = create_test_context().await;
+        let server = TestServer::new(configure_routes().with_state(ctx.app_state.clone()));
+        // The DSN lookup fails as it does while Postgres is down.
+        ctx._db
+            .connection()
+            .execute_unprepared("ALTER TABLE project_dsns RENAME TO project_dsns_unreachable")
+            .await
+            .unwrap();
+
+        let envelope = server
+            .post(&format!(
+                "/{}/envelope/?sentry_key={}",
+                ctx.project_id, ctx.dsn_key
+            ))
+            .text(spool_test_envelope("8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d"))
+            .await;
+        assert_eq!(envelope.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(envelope.header("retry-after"), "60");
+        assert!(
+            !envelope.text().contains("project_dsns"),
+            "the database error stays in the log: {}",
+            envelope.text()
+        );
+
+        let store = server
+            .post(&format!(
+                "/{}/store/?sentry_key={}",
+                ctx.project_id, ctx.dsn_key
+            ))
+            .json(&serde_json::json!({
+                "event_id": "9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e9e",
+                "platform": "javascript",
+                "level": "error",
+                "exception": {"values": [{"type": "Error", "value": "store route"}]}
+            }))
+            .await;
+        assert_eq!(store.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(store.header("retry-after"), "60");
+
+        ctx._db
+            .connection()
+            .execute_unprepared("ALTER TABLE project_dsns_unreachable RENAME TO project_dsns")
+            .await
+            .unwrap();
+        // A key that does not exist is still a 401.
+        server
+            .post(&format!(
+                "/{}/envelope/?sentry_key=0123456789abcdef0123456789abcdef",
+                ctx.project_id
+            ))
+            .text(spool_test_envelope("8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e8e"))
+            .await
+            .assert_status(StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn an_acknowledged_envelope_is_forwarded_with_the_dsn_its_authentication_read() {
+        use sea_orm::ConnectionTrait;
+        let ctx = create_test_context().await;
+        ctx._db
+            .connection()
+            .execute_unprepared(&format!(
+                "UPDATE project_dsns SET forward_dsn_encrypted = 'ciphertext' \
+                 WHERE public_key = '{}'",
+                ctx.dsn_key
+            ))
+            .await
+            .expect("set a forward target");
+        let (forwarder, mut forwarded, _) = crate::sentry::forwarding::EnvelopeForwarder::new();
+        let mut state = (*ctx.app_state).clone();
+        state.forwarder = Arc::new(forwarder);
+        let server = TestServer::new(configure_routes().with_state(Arc::new(state)));
+        let url = format!("/{}/envelope/?sentry_key={}", ctx.project_id, ctx.dsn_key);
+
+        server
+            .post(&url)
+            .text(spool_test_envelope("5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"))
+            .await
+            .assert_status_ok();
+        forwarded
+            .try_recv()
+            .expect("the first envelope is forwarded");
+
+        // The database becomes unreachable right after a request
+        // authenticated. A second DSN lookup for forwarding would fail
+        // here and drop the copy while the SDK got 200.
+        ctx._db
+            .connection()
+            .execute_unprepared("ALTER TABLE project_dsns RENAME TO project_dsns_unreachable")
+            .await
+            .unwrap();
+        server
+            .post(&url)
+            .text(spool_test_envelope("5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b"))
+            .await
+            .assert_status_ok();
+        forwarded
+            .try_recv()
+            .expect("the acknowledged envelope is forwarded, not silently dropped");
+        ctx._db
+            .connection()
+            .execute_unprepared("ALTER TABLE project_dsns_unreachable RENAME TO project_dsns")
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

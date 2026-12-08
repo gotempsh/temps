@@ -74,7 +74,7 @@ describe('ingestVerdict', () => {
       ingestVerdict(
         ingestStatus({ database_available: false, spool_bytes: 200 * MiB })
       ).label
-    ).toBe('Database unreachable: events are held on disk')
+    ).toBe('Refusing events: database is unreachable')
     expect(ingestVerdict(ingestStatus({ spool_bytes: 200 * MiB }))).toEqual({
       tone: 'warn',
       label: 'Catching up',
@@ -138,8 +138,8 @@ describe('the project banner', () => {
       'This server is refusing error events: disk is low.'
     )
     expect(bannerMessage('database_unavailable')).toEqual({
-      tone: 'warning',
-      text: 'Events are being held on disk while the database is unreachable. Nothing is lost.',
+      tone: 'error',
+      text: 'This server is refusing new error events: the database is unreachable. Events it already accepted are held on disk.',
     })
   })
 

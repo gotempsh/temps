@@ -20,8 +20,10 @@ export interface IngestVerdict {
 const CATCHING_UP_SHARE = 0.5
 
 /**
- * One line for the state of error ingest, worst first: refusing beats a
- * database outage (events are still taken), which beats a long backlog.
+ * One line for the state of error ingest, worst first: a low disk, a full
+ * backlog, then a database outage (new events are refused, since DSN keys
+ * are checked against it, and accepted ones wait on disk), then a long
+ * backlog.
  */
 export function ingestVerdict(
   status: Pick<
@@ -40,8 +42,8 @@ export function ingestVerdict(
   }
   if (!status.database_available) {
     return {
-      tone: 'warn',
-      label: 'Database unreachable: events are held on disk',
+      tone: 'error',
+      label: 'Refusing events: database is unreachable',
     }
   }
   if (
@@ -190,8 +192,8 @@ export function bannerMessage(
       }
     case 'database_unavailable':
       return {
-        tone: 'warning',
-        text: 'Events are being held on disk while the database is unreachable. Nothing is lost.',
+        tone: 'error',
+        text: 'This server is refusing new error events: the database is unreachable. Events it already accepted are held on disk.',
       }
     default:
       return null

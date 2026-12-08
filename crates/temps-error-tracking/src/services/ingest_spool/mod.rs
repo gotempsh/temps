@@ -245,9 +245,11 @@ pub struct SpoolStatus {
     pub spool_max_bytes: u64,
     /// Bytes of appends waiting for their fsync.
     pub inflight_bytes: u64,
-    /// Whether the digester can reach the database. While it cannot, ingest
-    /// keeps accepting events into the spool, up to its caps, and they are
-    /// stored once the database is back.
+    /// Whether the digester can reach the database. While it cannot, the
+    /// events already in the spool wait there and are stored once it is
+    /// back; new SDK requests are refused with 503 (and retried) unless
+    /// their DSN key was checked moments before, since checking one reads
+    /// the database.
     pub database_available: bool,
     /// Whether free disk is below the configured floor. Ingest answers 503
     /// while it is.

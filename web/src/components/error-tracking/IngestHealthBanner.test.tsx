@@ -40,8 +40,11 @@ describe('IngestHealthNotice', () => {
   })
 
   test('a member sees the state without the admin link', () => {
-    const out = html(status({ reason: 'database_unavailable' }))
-    expect(out).toContain('Nothing is lost.')
+    const out = html(
+      status({ accepting: false, reason: 'database_unavailable' })
+    )
+    expect(out).toContain('refusing new error events')
+    expect(out).not.toContain('Nothing is lost')
     expect(out).not.toContain('Server status')
   })
 

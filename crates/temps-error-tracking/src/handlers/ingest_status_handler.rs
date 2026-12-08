@@ -59,8 +59,9 @@ pub enum IngestDegradedReason {
     /// The backlog waiting for the database is at its cap: events are
     /// refused with 503.
     BacklogFull,
-    /// The database cannot be reached: events are held on disk and stored
-    /// once it is back. Nothing is refused for this alone.
+    /// The database cannot be reached. Events already accepted wait on disk
+    /// and are stored once it is back, but SDK requests are refused with 503
+    /// (and retried): a DSN key cannot be checked without the database.
     DatabaseUnavailable,
 }
 
@@ -69,7 +70,8 @@ pub enum IngestDegradedReason {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct ProjectIngestStatus {
     /// Whether the server takes error events now. False while the disk is
-    /// low or the backlog is full; SDKs retry what is refused.
+    /// low, the backlog is full or the database (which checks DSN keys) is
+    /// unreachable; SDKs retry what is refused.
     pub accepting: bool,
     /// Why ingest is degraded, the most severe first; `None` when it is not.
     pub reason: Option<IngestDegradedReason>,
@@ -101,10 +103,7 @@ impl ProjectIngestStatus {
             None
         };
         Self {
-            accepting: !matches!(
-                reason,
-                Some(IngestDegradedReason::DiskLow | IngestDegradedReason::BacklogFull)
-            ),
+            accepting: reason.is_none(),
             reason,
             rate_limited_requests: refusals.map_or(0, |refused| refused.refused_requests),
             last_rate_limited_at: refusals.map(|refused| refused.last_refused_at),
@@ -417,7 +416,10 @@ mod tests {
             database_available: false,
             ..healthy.clone()
         });
-        assert!(held.accepting, "events wait on disk, nothing is refused");
+        assert!(
+            !held.accepting,
+            "a DSN key cannot be checked, so SDK requests are refused with 503"
+        );
         assert_eq!(held.reason, Some(IngestDegradedReason::DatabaseUnavailable));
 
         let full = of(SpoolStatus {
