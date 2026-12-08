@@ -75,6 +75,11 @@ class DrainTest(unittest.TestCase):
         self.assertEqual(waited, 0.5)
 
 
+    def test_the_documented_command_keeps_the_token_out_of_argv(self) -> None:
+        self.assertNotIn('--api-token "', bench.__doc__)
+        self.assertNotIn('"$TEMPS_TOKEN"', bench.__doc__)
+
+
 class PacingTest(unittest.TestCase):
     def test_a_paced_burst_never_starts_more_than_the_limit_in_a_minute(self) -> None:
         clock = FakeClock()

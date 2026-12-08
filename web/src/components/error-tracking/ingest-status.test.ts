@@ -157,6 +157,9 @@ test('the bench command points at this server', () => {
   expect(command).toContain(
     '--status-url https://temps.example.test/api/error-tracking/ingest-status'
   )
+  // The script reads TEMPS_TOKEN itself; a flag would put it in argv.
+  expect(command).not.toContain('--api-token')
+  expect(command).not.toContain('TEMPS_TOKEN')
 })
 
 test('a forwarding row fails while its last error is newer than its last send', () => {

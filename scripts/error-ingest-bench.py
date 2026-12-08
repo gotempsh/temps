@@ -16,8 +16,11 @@ Example, against a local instance limited to 1 vCPU / 2 GB:
     python3 scripts/error-ingest-bench.py \\
         --dsn http://PUBLIC_KEY@localhost:8080/1 \\
         --events 20000 --concurrency 64 --pid "$(pgrep -f 'temps serve')" \\
-        --status-url http://localhost:8080/api/error-tracking/ingest-status \\
-        --api-token "$TEMPS_TOKEN"
+        --status-url http://localhost:8080/api/error-tracking/ingest-status
+
+The status endpoint is read with the API token in the TEMPS_TOKEN
+environment variable. Export it rather than passing --api-token: a flag's
+value is visible to every account that can list the host's processes.
 
 Every DSN has a per-minute event limit (a new DSN allows 1,000 a minute),
 enforced with 429 over a sliding minute. A burst larger than the limit is
@@ -257,7 +260,11 @@ def main() -> int:
     parser.add_argument("--pid", type=int, help="server PID whose RSS is sampled")
     parser.add_argument("--sample-interval", type=float, default=0.2)
     parser.add_argument("--status-url", help="ingest-status endpoint, to wait for the digester")
-    parser.add_argument("--api-token", default=os.environ.get("TEMPS_TOKEN"))
+    parser.add_argument(
+        "--api-token",
+        default=os.environ.get("TEMPS_TOKEN"),
+        help="API token for --status-url; defaults to $TEMPS_TOKEN, which keeps it out of the process list",
+    )
     parser.add_argument(
         "--rate-limit-per-minute",
         type=int,

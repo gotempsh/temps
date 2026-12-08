@@ -120,7 +120,8 @@ export function ErrorIngestStatusPage() {
       <Disclosure label="Measure capacity">
         <p>
           Sends synthetic events to a DSN and reports what this server took,
-          refused and stored.
+          refused and stored. Export an API token as <code>TEMPS_TOKEN</code>{' '}
+          first; the script reads it from there.
         </p>
         <CodeBlock
           language="bash"

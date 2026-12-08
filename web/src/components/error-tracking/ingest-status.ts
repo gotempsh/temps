@@ -207,13 +207,16 @@ export function rateLimitedLine(
   return `${count.toLocaleString()} ${count === 1 ? 'request was' : 'requests were'} refused for this service's rate limit since the server started.`
 }
 
-/** The bench script's command line, pointed at this server. */
+/**
+ * The bench script's command line, pointed at this server. The script reads
+ * the API token from `TEMPS_TOKEN` itself: passed as a flag, the token would
+ * be visible to every account that can list the host's processes.
+ */
 export function benchCommand(origin: string): string {
   return `python3 scripts/error-ingest-bench.py \\
   --dsn ${origin.replace('://', '://PUBLIC_KEY@')}/PROJECT_ID \\
   --events 20000 --concurrency 64 \\
-  --status-url ${origin}/api/error-tracking/ingest-status \\
-  --api-token "$TEMPS_TOKEN"`
+  --status-url ${origin}/api/error-tracking/ingest-status`
 }
 
 /** A forwarding DSN's state on the server status page. */
