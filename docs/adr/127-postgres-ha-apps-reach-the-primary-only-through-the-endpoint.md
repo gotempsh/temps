@@ -115,6 +115,30 @@ Two code paths build these variables, and both change:
   not eligible (D3): sandbox access to the cluster is refused with the reason,
   never issued with member addresses.
 
+  Two more sandbox contracts change with it:
+
+  - *Which clusters can be linked.* `service_supports_sandbox`
+    (`crates/temps-sandbox/src/services/sandbox_service/links.rs`) allows a link
+    only when `PostgresSandboxAccess::containers` returns a member to attach to
+    the sandbox's data network, and that list holds control-plane members only.
+    A cluster whose data members all run on other nodes is refused today, and
+    changing `issue` alone would leave it refused. For an HA cluster the test
+    becomes "the sandbox's host serves this cluster's endpoint", wherever the
+    members run, and `containers` returns no member: the sandbox reaches the
+    endpoint, not the members' containers, so none is attached to its network.
+  - *The URL's parameters.* The sandbox `POSTGRES_URL` carries no query string
+    today, on purpose (`a_cluster_url_names_only_the_writable_member` asserts
+    it), and the variables are resolved again on every command, so a change
+    reaches running sandboxes without a redeploy. D1 does **not** add
+    `target_session_attrs` or `tcp_user_timeout` to it: drivers that send
+    unknown URL parameters to the server as settings (some asyncpg versions do)
+    would fail every connection with `unrecognized configuration parameter`.
+    The sandbox URL stays a plain single-host URL naming the endpoint, and it
+    relies on the endpoint for the read-write guarantee: the endpoint forwards
+    only to the one unfenced primary (D2), and the fence makes a stepping-down
+    primary refuse writes. A cluster-linked app's URL already carries both
+    parameters today; D1 keeps them and changes only the hosts.
+
 A cluster whose endpoint has no port (no monitor port recorded) gives apps no
 URL and the deploy is refused with that reason, as a cluster with no running
 data member already is.
@@ -299,9 +323,13 @@ test) passes after each.
    cannot ship in that order, they ship in one release.
 4. **Endpoint-only variables (D1)** in `cluster_app_env_vars` and
    `PostgresSandboxAccess::issue`, the cut-over time recorded once, the sandbox
-   runtime's `temps-node.internal` mapping and firewall rule, and the sandbox
-   refusal on a host that does not serve the endpoint. Tests assert no member
-   host in any variable from either path, and the lost-write test's writer
-   switches to the app's URL through the endpoint (D6).
+   runtime's `temps-node.internal` mapping and firewall rule, the sandbox
+   refusal on a host that does not serve the endpoint, and the sandbox link
+   gate keyed on the endpoint instead of local members. Tests assert no member
+   host in any variable from either path; the sandbox URL still has no query
+   string; a cluster whose members all run on other nodes can be linked from a
+   sandbox host that serves its endpoint, and is refused with the reason from
+   one that does not; and the lost-write test's writer switches to the app's
+   URL through the endpoint (D6).
 5. **Existing apps (D4).** The per-cluster list and the redeploy action in the
    console.
