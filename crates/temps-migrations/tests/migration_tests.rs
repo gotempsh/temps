@@ -14215,3 +14215,74 @@ async fn test_create_database_backups_migration_up_down_up() -> anyhow::Result<(
     assert!(table_exists(&db, "database_backups").await?);
     Ok(())
 }
+
+#[tokio::test]
+async fn test_error_project_settings_migration_builds_no_index_on_error_groups(
+) -> anyhow::Result<()> {
+    if external_db_configured() {
+        println!("Skipping error project settings migration test: external database configured");
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!(
+                "Skipping error project settings migration test: Docker unavailable: {error}"
+            );
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let steps = steps_back_to("m20261209_000002_error_project_settings");
+    Migrator::up(&db, Some(Migrator::migrations().len() as u32 - steps)).await?;
+    let state = || {
+        db.query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT to_regclass('error_project_settings') IS NOT NULL AS settings, \
+                    (SELECT count(*) FROM pg_indexes WHERE tablename = 'error_groups') AS indexes"
+                .to_string(),
+        ))
+    };
+    let before = state().await?.expect("state");
+    assert!(!before.try_get::<bool>("", "settings")?);
+    let indexes_before = before.try_get::<i64>("", "indexes")?;
+
+    Migrator::up(&db, Some(1)).await?;
+    let after = state().await?.expect("state");
+    assert!(after.try_get::<bool>("", "settings")?);
+    // A plain CREATE INDEX here would stop writes to error_groups for the
+    // whole scan; the auto-resolve index is built concurrently after boot.
+    assert_eq!(
+        after.try_get::<i64>("", "indexes")?,
+        indexes_before,
+        "the migration builds no index on error_groups"
+    );
+
+    Migrator::down(&db, Some(1)).await?;
+    assert!(!state()
+        .await?
+        .expect("state")
+        .try_get::<bool>("", "settings")?);
+    Migrator::up(&db, None).await?;
+    Ok(())
+}

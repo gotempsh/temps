@@ -162,6 +162,19 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
         hypertable: false,
         unique: true,
     },
+    // The auto-resolve pass reads a project's unresolved groups that have
+    // been quiet for a while, oldest first
+    // (`m20261209_000002_error_project_settings`). Every group has a
+    // `last_seen`, so the index covers all rows.
+    ReferenceIndex {
+        name: "idx_error_groups_project_status_last_seen",
+        table: "error_groups",
+        column: "last_seen",
+        key: Some("project_id, status, last_seen"),
+        partial: false,
+        hypertable: false,
+        unique: false,
+    },
 ];
 
 impl ReferenceIndex {
@@ -1641,6 +1654,19 @@ mod tests {
             index.create_sql(),
             "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_error_groups_project_short_id \
              ON error_groups (project_id, short_id_number)"
+        );
+    }
+
+    #[test]
+    fn quiet_unresolved_error_groups_are_found_without_blocking_writes() {
+        let index = REFERENCE_INDEXES
+            .iter()
+            .find(|index| index.name == "idx_error_groups_project_status_last_seen")
+            .expect("the auto-resolve index is built after boot");
+        assert_eq!(
+            index.create_sql(),
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_error_groups_project_status_last_seen \
+             ON error_groups (project_id, status, last_seen)"
         );
     }
 

@@ -8,9 +8,11 @@
 //!   event for this many hours (1 hour to 30 days); `NULL`, the default, is
 //!   off. A row only exists once a project changes a setting, so the
 //!   background pass reads the few projects that opted in.
-//! - An index on `error_groups (project_id, status, last_seen)` lets that
-//!   pass find a project's inactive unresolved issues without scanning its
-//!   resolved ones.
+//! - The pass finds a project's inactive unresolved issues through an index
+//!   on `error_groups (project_id, status, last_seen)`, which is not built
+//!   here: a plain `CREATE INDEX` in this transaction would stop every write
+//!   to `error_groups` for the whole scan. `temps_schema` builds it
+//!   concurrently after boot, with the other indexes of busy tables.
 
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::ConnectionTrait;
@@ -30,9 +32,7 @@ impl MigrationTrait for Migration {
                          CHECK (auto_resolve_after_hours BETWEEN 1 AND 720),
                      created_at timestamptz NOT NULL DEFAULT NOW(),
                      updated_at timestamptz NOT NULL DEFAULT NOW()
-                 );
-                 CREATE INDEX IF NOT EXISTS idx_error_groups_project_status_last_seen
-                     ON error_groups (project_id, status, last_seen);",
+                 );",
             )
             .await?;
         Ok(())
@@ -42,8 +42,7 @@ impl MigrationTrait for Migration {
         manager
             .get_connection()
             .execute_unprepared(
-                "DROP INDEX IF EXISTS idx_error_groups_project_status_last_seen;
-                 DROP TABLE IF EXISTS error_project_settings;",
+                "DROP TABLE IF EXISTS error_project_settings;",
             )
             .await?;
         Ok(())
