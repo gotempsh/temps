@@ -7776,6 +7776,21 @@
         ],
         "type": "object"
       },
+      "AttachSandboxProjectBody": {
+        "additionalProperties": false,
+        "description": "Request body for `PUT /v1/sandboxes/{id}/project`.",
+        "properties": {
+          "project_id": {
+            "description": "The project to attach. The caller needs access to it.",
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "project_id"
+        ],
+        "type": "object"
+      },
       "AttachScheduleServicesRequest": {
         "description": "Body for `POST /api/backups/schedules/{id}/services` — attach external\nservices to a backup schedule. Idempotent.",
         "properties": {
@@ -64326,6 +64341,60 @@
         ],
         "type": "object"
       },
+      "ProjectAiUsageQuery": {
+        "properties": {
+          "from": {
+            "description": "ISO 8601 start time (defaults to 24h ago)",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "to": {
+            "description": "ISO 8601 end time (defaults to now)",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ProjectAiUsageResponse": {
+        "description": "What one project's apps used through the AI gateway, and the limits that\napply to it.",
+        "properties": {
+          "from": {
+            "description": "Start of the window `usage` covers.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/ProjectLimitsResponse",
+            "description": "The project's limits as stored and as enforced, and its spend so far\nthis UTC month."
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "to": {
+            "description": "End of the window `usage` covers.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/UsageSummary",
+            "description": "Requests made with the project's deployment tokens in the window."
+          }
+        },
+        "required": [
+          "project_id",
+          "from",
+          "to",
+          "usage",
+          "limits"
+        ],
+        "type": "object"
+      },
       "ProjectAnalyticsSettingsResponse": {
         "description": "Analytics traffic settings for a project.",
         "properties": {
@@ -75920,6 +75989,29 @@
           "public"
         ],
         "type": "string"
+      },
+      "SandboxProjectResponse": {
+        "description": "The sandbox's project after the call.",
+        "properties": {
+          "changed": {
+            "description": "`false` when the sandbox already had this project: nothing changed.",
+            "type": "boolean"
+          },
+          "id": {
+            "description": "Sandbox public id (`sbx_...`).",
+            "type": "string"
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "project_id",
+          "changed"
+        ],
+        "type": "object"
       },
       "SandboxResourceHints": {
         "properties": {
@@ -162783,6 +162875,101 @@
         ]
       }
     },
+    "/projects/{project_id}/ai/usage": {
+      "get": {
+        "operationId": "get_project_ai_usage",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "ISO 8601 start time (defaults to 24h ago)",
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "ISO 8601 end time (defaults to now)",
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectAiUsageResponse"
+                }
+              }
+            },
+            "description": "The project's AI usage in the window, its limits and this month's spend"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Invalid time range"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The caller may not read this project"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Usage or limits could not be read"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "AI Gateway Usage"
+        ]
+      }
+    },
     "/projects/{project_id}/alarms": {
       "get": {
         "operationId": "listProjectAlarms",
@@ -211953,6 +212140,73 @@
             "bearer_auth": []
           }
         ],
+        "tags": [
+          "Sandboxes"
+        ],
+        "x-maturity": "experimental"
+      }
+    },
+    "/v1/sandboxes/{id}/project": {
+      "put": {
+        "description": "Afterwards the sandbox is attached as if it had been created with\n`project_id`: `runtime-environment` issues the project's linked services,\nand the project's members reach a workspace through their project role.\nNothing is cloned or restarted. Calling it again with the same project\nchanges nothing (`changed: false`); a sandbox attached to another project\nis refused with 409.",
+        "operationId": "sandbox_attach_project",
+        "parameters": [
+          {
+            "description": "Sandbox public id (`sbx_...`)",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AttachSandboxProjectBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxProjectResponse"
+                }
+              }
+            },
+            "description": "The sandbox's project"
+          },
+          "400": {
+            "description": "Invalid body, or an AI application's workspace"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions, or no access to the project"
+          },
+          "404": {
+            "description": "Sandbox or project not found"
+          },
+          "409": {
+            "description": "The sandbox is already attached to another project, or belongs to an agent run"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Attach a project to a sandbox created without one.",
         "tags": [
           "Sandboxes"
         ],

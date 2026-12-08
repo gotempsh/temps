@@ -119,6 +119,9 @@ fn expected_sdk_paths() -> Vec<&'static str> {
         // Directory listing and preview access checks (temps extensions).
         "/v1/sandboxes/{id}/fs/list",
         "/v1/sandboxes/{id}/preview-access",
+        // Attaching a project to a sandbox created without one (temps
+        // extension).
+        "/v1/sandboxes/{id}/project",
         // A create's ordered steps, read while `POST /v1/sandboxes` runs
         // (by the client's `creation_id`) or afterwards by sandbox (temps
         // extension).

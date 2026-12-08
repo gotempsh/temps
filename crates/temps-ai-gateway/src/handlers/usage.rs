@@ -304,7 +304,7 @@ pub struct ConversationDetailQueryParams {
 // Helpers
 // ============================================================================
 
-fn parse_time_range(
+pub(crate) fn parse_time_range(
     from: Option<&str>,
     to: Option<&str>,
 ) -> Result<(DateTime<Utc>, DateTime<Utc>), AiGatewayError> {
