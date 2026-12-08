@@ -54,6 +54,7 @@ mod access;
 mod agent_run;
 mod application_resources;
 mod application_workspace;
+mod attach_project;
 mod create;
 mod data_network;
 mod destroy;
@@ -75,6 +76,7 @@ pub use application_workspace::{
     ApplicationWorkspaceConfig, ApplicationWorkspaceSandbox, ApplicationWorkspaceUsage,
 };
 use application_workspace::{managed_application_id_from_name, APPLICATION_WORKSPACE_NAME_PREFIX};
+pub use attach_project::ProjectAttachment;
 use create::{backend_unavailable_message, API_SANDBOX_SOURCE};
 pub use destroy::node_cleanup_command;
 use destroy::{container_label_for, ContainerOutcome, DestroyMode, EvictionGate};
