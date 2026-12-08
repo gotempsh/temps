@@ -1744,3 +1744,85 @@ async fn a_vouch_on_an_earlier_batch_s_device_still_erases_mail_and_billing() {
         (0, 0, 0, 0)
     );
 }
+
+#[tokio::test]
+async fn a_device_re_linked_after_the_request_is_skipped_not_erased() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let (p, env) = create_project(&db, "deletion-relinked-device").await;
+    let phone = create_visitor(&db, p, env, "phone", Some("u-ana"), None, 3).await;
+    let laptop = create_visitor(&db, p, env, "laptop", Some("u-ana"), None, 3).await;
+    let tablet = create_visitor(&db, p, env, "tablet", Some("u-ana"), None, 3).await;
+    for v in [phone, laptop, tablet] {
+        create_event(&db, p, env, v, "page_view", None, "/", "Firefox", 2).await;
+    }
+    exec(
+        &db,
+        "INSERT INTO ai_usage_logs (timestamp, provider, model, input_tokens, output_tokens, cache_read_tokens, \
+                                    cache_write_tokens, latency_ms, estimated_cost_microcents, status, is_streaming, \
+                                    is_byok, tags, project_id) \
+         VALUES (now(), 'anthropic', 'model', 10, 20, 0, 0, 100, 5, 200, false, false, ARRAY['user:u-bob'], $1)",
+        vec![p.into()],
+    )
+    .await;
+
+    let deletions = PersonDeletionService::new(db.clone(), None);
+    let queued = deletions
+        .request(p, &PersonKey::User("u-ana".into()), None)
+        .await
+        .expect("request");
+    // Before the worker runs, the laptop turns out to be Bob's and the
+    // tablet is unlinked: neither is Ana's any more.
+    exec(
+        &db,
+        "UPDATE visitor SET user_id = 'u-bob' WHERE id = $1",
+        vec![laptop.into()],
+    )
+    .await;
+    exec(
+        &db,
+        "UPDATE visitor SET user_id = NULL WHERE id = $1",
+        vec![tablet.into()],
+    )
+    .await;
+    assert!(deletions.run_once().await.expect("run"));
+    let done = deletions.get(p, queued.id).await.expect("status");
+    assert_eq!(done.status, PersonDeletionStatus::Completed, "{done:?}");
+    assert_eq!(
+        (done.visitors_requested, done.visitors_deleted),
+        (3, 1),
+        "{done:?}"
+    );
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT count(*) AS n FROM visitor WHERE project_id = $1 AND id = ANY($2)",
+            vec![p.into(), vec![laptop, tablet].into()]
+        )
+        .await,
+        2,
+        "Bob's laptop and the unlinked tablet survive"
+    );
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT count(*) AS n FROM events WHERE project_id = $1",
+            vec![p.into()]
+        )
+        .await,
+        2,
+        "their events survive; only the phone's are gone"
+    );
+    assert_eq!(
+        text(
+            &db,
+            "SELECT array_to_string(tags, '|') AS t FROM ai_usage_logs WHERE project_id = $1",
+            vec![p.into()]
+        )
+        .await,
+        "user:u-bob",
+        "Bob's AI usage keeps his tag"
+    );
+}

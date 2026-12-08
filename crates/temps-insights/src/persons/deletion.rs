@@ -37,7 +37,9 @@
 //! its last error.
 //!
 //! The job never stores the user id, only its SHA-256, which the worker also
-//! uses to catch visitors identified after the request. A crashed worker's
+//! uses to catch visitors identified after the request. A queued visitor id
+//! is only a candidate: one re-linked to another user id, or unlinked, since
+//! the request is left alone ([`subject_condition`]). A crashed worker's
 //! lease expires and another pass resumes.
 
 use std::collections::{HashMap, HashSet};
@@ -457,6 +459,18 @@ impl TraitErasure {
         out.erase.sort_unstable();
         out.hand_over.sort_unstable();
         out
+    }
+}
+
+/// SQL over a `visitor` row that holds while it still belongs to the job's
+/// person; for an anonymous visitor's job, while it is still anonymous.
+fn subject_condition(job: &JobRow, b: &mut Binds) -> String {
+    match &job.user_id_sha256 {
+        Some(hash) => format!(
+            "(user_id IS NOT NULL AND encode(sha256(convert_to(user_id, 'UTF8')), 'hex') = {})",
+            b.push(hash.clone())
+        ),
+        None => "(user_id IS NULL OR user_id = '')".to_string(),
     }
 }
 
@@ -1340,22 +1354,19 @@ impl PersonDeletionService {
         Ok(())
     }
 
-    /// Every visitor the job covers now: the stored ids still present, plus
-    /// visitors identified with the same user id since the request.
+    /// Every visitor the job covers now: those with the person's user id,
+    /// including ones identified since the request, or the requested visitor
+    /// while it is still anonymous.
     async fn targets(&self, job: &JobRow) -> Result<Vec<i32>, InsightsError> {
         let mut b = Binds::default();
         let p = b.push(job.project_id);
-        let ids = b.push(job.visitor_ids.clone());
-        let by_hash = match &job.user_id_sha256 {
-            Some(hash) => format!(
-                " OR (user_id IS NOT NULL AND encode(sha256(convert_to(user_id, 'UTF8')), 'hex') = {})",
-                b.push(hash.clone())
-            ),
-            None => String::new(),
-        };
-        let sql = format!(
-            "SELECT id FROM visitor WHERE project_id = {p} AND (id = ANY({ids}::int4[]){by_hash}) ORDER BY id"
-        );
+        let mut condition = subject_condition(job, &mut b);
+        if job.user_id_sha256.is_none() {
+            let ids = b.push(job.visitor_ids.clone());
+            condition = format!("{condition} AND id = ANY({ids}::int4[])");
+        }
+        let sql =
+            format!("SELECT id FROM visitor WHERE project_id = {p} AND {condition} ORDER BY id");
         Ok(IdRow::find_by_statement(statement(sql, b))
             .all(self.db.as_ref())
             .await
@@ -1385,7 +1396,7 @@ impl PersonDeletionService {
             let batch = &rest[..take];
             // 0 disables TimescaleDB's limit.
             let limit = if lifted { 0 } else { self.decompression_limit };
-            match self.delete_batch(job, batch, limit).await {
+            match self.delete_batch(job, batch, &targets, limit).await {
                 Ok(_) => {
                     rest = &rest[take..];
                     lifted = false;
@@ -1424,6 +1435,7 @@ impl PersonDeletionService {
         job: &JobRow,
         rows: &[LockedVisitor],
         locked: &[i32],
+        person: &[i32],
     ) -> Result<(PersonTraits, (i64, i64)), DbErr> {
         let project_id = job.project_id;
         let emails: Vec<(String, bool)> = rows
@@ -1445,7 +1457,7 @@ impl PersonDeletionService {
             "lower(v.custom_data ->> 'email')",
             &values(&emails),
             locked,
-            &job.visitor_ids,
+            person,
         )
         .await?;
         let email = TraitErasure::decide(&emails, &later, &shared);
@@ -1456,7 +1468,7 @@ impl PersonDeletionService {
             "lower(v.custom_data ->> 'email')",
             &email.hand_over,
             locked,
-            &job.visitor_ids,
+            person,
         )
         .await?;
         let (later, shared) = carried_elsewhere(
@@ -1465,7 +1477,7 @@ impl PersonDeletionService {
             "(v.custom_data ->> 'customer_ref')",
             &values(&refs),
             locked,
-            &job.visitor_ids,
+            person,
         )
         .await?;
         let billing = TraitErasure::decide(&refs, &later, &shared);
@@ -1476,7 +1488,7 @@ impl PersonDeletionService {
             "(v.custom_data ->> 'customer_ref')",
             &billing.hand_over,
             locked,
-            &job.visitor_ids,
+            person,
         )
         .await?;
         let traits = PersonTraits {
@@ -1497,6 +1509,7 @@ impl PersonDeletionService {
         &self,
         job: &JobRow,
         visitor_ids: &[i32],
+        person: &[i32],
         decompression_limit: i64,
     ) -> Result<DeletionProgress, InsightsError> {
         let project_id = job.project_id;
@@ -1526,15 +1539,19 @@ impl PersonDeletionService {
                 op("set the decompression limit"),
             ))?;
         // Lock the visitors first: an event insert referencing one waits on
-        // the foreign key until this transaction ends, then fails.
+        // the foreign key until this transaction ends, then fails. The owner
+        // is checked by the locking read itself: a device re-linked or
+        // unlinked since it was queued is not returned, and not erased.
         let mut b = Binds::default();
+        let still_subject = subject_condition(job, &mut b);
         let sql = format!(
             "SELECT id, user_id, first_seen, lower(custom_data ->> 'email') AS email, \
                     (custom_data ->> 'customer_ref') AS customer_ref, \
                     (trait_sources ->> 'email') IS NOT DISTINCT FROM 'browser' AS email_from_browser, \
                     (trait_sources ->> 'customer_ref') IS NOT DISTINCT FROM 'browser' \
                         AS customer_ref_from_browser \
-             FROM visitor WHERE project_id = {} AND id = ANY({}::int4[]) ORDER BY id FOR UPDATE",
+             FROM visitor WHERE project_id = {} AND id = ANY({}::int4[]) AND {still_subject} \
+             ORDER BY id FOR UPDATE",
             b.push(project_id),
             b.push(visitor_ids.to_vec())
         );
@@ -1547,7 +1564,7 @@ impl PersonDeletionService {
         };
         let locked: Vec<i32> = rows.iter().map(|r| r.id).collect();
         let (traits, kept) = self
-            .erasable_traits(&txn, job, &rows, &locked)
+            .erasable_traits(&txn, job, &rows, &locked, person)
             .await
             .map_err(InsightsError::db(
                 project_id,
