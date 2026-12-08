@@ -260,7 +260,9 @@ impl FlagExposureSink for ExposureRecorder {
     }
 }
 
-/// Insert a batch, keeping each visitor's earliest exposure. A row lands
+/// Insert a batch, keeping each visitor's earliest exposure: across batches
+/// too, so an exposure delayed into a later batch (or written by another
+/// server) replaces a later one already stored, with its variant. A row lands
 /// when its time is before the experiment's end (the earlier of its planned
 /// end and its stop), so the last batch queued before a stop still lands
 /// after it. Rows for a draft, a visitor since deleted, or a time at or
@@ -274,6 +276,7 @@ pub async fn write_batch(db: &DatabaseConnection, batch: &[ExposureRow]) -> Resu
     if batch.is_empty() {
         return Ok(0);
     }
+    let batch = earliest_per_visitor(batch);
     let mut b = Binds::default();
     let ids = b.push(batch.iter().map(|r| r.experiment_id).collect::<Vec<_>>());
     let visitors = b.push(batch.iter().map(|r| r.visitor_id).collect::<Vec<_>>());
@@ -293,12 +296,32 @@ pub async fn write_batch(db: &DatabaseConnection, batch: &[ExposureRow]) -> Resu
                  JOIN visitor v ON v.id = u.visitor_id AND v.project_id = x.project_id \
                  ORDER BY u.exposed_at \
                  FOR SHARE OF x \
-                 ON CONFLICT (experiment_id, visitor_id) DO NOTHING"
+                 ON CONFLICT (experiment_id, visitor_id) DO UPDATE \
+                     SET variant = EXCLUDED.variant, exposed_at = EXCLUDED.exposed_at \
+                     WHERE EXCLUDED.exposed_at < experiment_exposures.exposed_at"
             ),
             b,
         ))
         .await?;
     Ok(result.rows_affected())
+}
+
+/// One row per experiment and visitor, the earliest; ties keep the first
+/// queued. `ON CONFLICT DO UPDATE` may touch a row once per statement, so a
+/// visitor seen twice in one batch must arrive as one row.
+fn earliest_per_visitor(batch: &[ExposureRow]) -> Vec<&ExposureRow> {
+    let mut earliest: HashMap<(i32, i32), &ExposureRow> = HashMap::with_capacity(batch.len());
+    for row in batch {
+        earliest
+            .entry((row.experiment_id, row.visitor_id))
+            .and_modify(|kept| {
+                if row.at < kept.at {
+                    *kept = row;
+                }
+            })
+            .or_insert(row);
+    }
+    earliest.into_values().collect()
 }
 
 /// Drain `receiver` into the database until every sender is gone. A batch
@@ -348,6 +371,38 @@ pub async fn run_writer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_batch_keeps_each_visitors_earliest_exposure() {
+        let at = Utc::now();
+        let row = |experiment_id, visitor_id, variant: &str, seconds| ExposureRow {
+            experiment_id,
+            visitor_id,
+            variant: variant.into(),
+            at: at + chrono::Duration::seconds(seconds),
+        };
+        let batch = [
+            row(1, 7, "test", 30),
+            row(1, 7, "control", 10),
+            row(1, 7, "test", 20),
+            row(1, 8, "test", 5),
+            // The same visitor in another experiment is another row.
+            row(2, 7, "test", 40),
+        ];
+        let mut kept: Vec<_> = earliest_per_visitor(&batch)
+            .into_iter()
+            .map(|r| (r.experiment_id, r.visitor_id, r.variant.as_str(), r.at))
+            .collect();
+        kept.sort_by_key(|&(e, v, _, _)| (e, v));
+        assert_eq!(
+            kept,
+            vec![
+                (1, 7, "control", at + chrono::Duration::seconds(10)),
+                (1, 8, "test", at + chrono::Duration::seconds(5)),
+                (2, 7, "test", at + chrono::Duration::seconds(40)),
+            ]
+        );
+    }
 
     fn exposure<'a>(project_id: i32, flag_key: &'a str, variant: &'a str) -> FlagExposure<'a> {
         FlagExposure {

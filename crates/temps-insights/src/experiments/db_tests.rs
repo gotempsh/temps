@@ -1775,6 +1775,80 @@ async fn exposures_after_the_planned_end_are_neither_written_nor_counted() {
     assert_eq!(exposed.get("control"), Some(&1));
 }
 
+/// An exposure delayed into a later batch replaces a later one already
+/// stored, variant included; a later one never replaces an earlier one, and
+/// a visitor seen twice in one batch is written once.
+#[tokio::test]
+async fn a_late_batch_with_an_earlier_exposure_keeps_the_earliest() {
+    let Some(test_db) = test_db().await else {
+        return;
+    };
+    let db = test_db.connection_arc();
+    let real: Arc<dyn super::flags::ExperimentFlags> = Arc::new(FlagService::new(db.clone()));
+    let (project_id, id, _service, _) = running_experiment(&db, "earliest-exposure", real).await;
+    let environment = scalar_i32(
+        &db,
+        "SELECT id AS n FROM environments WHERE project_id = $1 ORDER BY id LIMIT 1",
+        project_id,
+    )
+    .await;
+    let visitor = create_visitor(&db, project_id, environment, "delayed", None, None, 1).await;
+    let model = temps_entities::experiments::Entity::find_by_id(id)
+        .one(db.as_ref())
+        .await
+        .expect("load")
+        .expect("experiment");
+    let first = model.ends_at.expect("a planned end") - Duration::hours(2);
+    let row = |variant: &str, at| ExposureRow {
+        experiment_id: id,
+        visitor_id: visitor,
+        variant: variant.into(),
+        at,
+    };
+    let stored = || async {
+        let (variant, at): (String, chrono::DateTime<Utc>) = db
+            .query_one(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT variant, exposed_at FROM experiment_exposures \
+                 WHERE experiment_id = $1 AND visitor_id = $2",
+                [id.into(), visitor.into()],
+            ))
+            .await
+            .expect("read exposure")
+            .expect("an exposure")
+            .try_get_many_by_index()
+            .expect("columns");
+        (variant, at)
+    };
+
+    // The later exposure arrives first, twice in its batch.
+    write_batch(
+        db.as_ref(),
+        &[
+            row("test", first + Duration::minutes(10)),
+            row("test", first + Duration::minutes(5)),
+        ],
+    )
+    .await
+    .expect("later batch");
+    assert_eq!(
+        stored().await,
+        ("test".into(), first + Duration::minutes(5))
+    );
+
+    // The delayed, earlier one lands in the next batch and wins.
+    write_batch(db.as_ref(), &[row("control", first)])
+        .await
+        .expect("delayed batch");
+    assert_eq!(stored().await, ("control".into(), first));
+
+    // A later one changes nothing.
+    write_batch(db.as_ref(), &[row("test", first + Duration::minutes(1))])
+        .await
+        .expect("late batch");
+    assert_eq!(stored().await, ("control".into(), first));
+}
+
 /// The last batch queued before a stop is written after it, and a
 /// completion recorded minutes after the planned end does not widen what
 /// results count.
