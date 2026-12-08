@@ -2374,17 +2374,17 @@ export default function App() {
 
 ## Using an AI coding CLI? Install the Temps skill
 
-Works with Claude Code, OpenCode, Codex, and any other CLI that supports the skills format. The \`add-react-analytics\` skill has the canonical, framework-specific instructions and stays up to date.
+Works with Claude Code, OpenCode, Codex, and any other CLI that supports the skills format. The \`temps\` skill has the canonical, framework-specific instructions and stays up to date.
 
 \`\`\`bash
 # Install the skill (one-time)
-npx skills add https://github.com/gotempsh/temps --skill add-react-analytics
+npx skills add https://github.com/gotempsh/temps --skill temps
 
 # Then invoke it in your CLI:
-/add-react-analytics
+/temps add analytics
 \`\`\`
 
-If the skill is already installed, just run \`/add-react-analytics\` and skip the manual steps below.
+If the skill is already installed, just run \`/temps add analytics\` and skip the manual steps below.
 
 ## Installation
 
@@ -2634,10 +2634,10 @@ After implementation:
                         Works with Claude Code, OpenCode, Codex, and any CLI
                         that supports skills. The{' '}
                         <code className="rounded bg-muted px-1 py-0.5 text-[11px]">
-                          add-react-analytics
+                          temps
                         </code>{' '}
-                        skill auto-detects your framework and wires the
-                        provider, env vars, and proxy route for you.
+                        skill detects your framework and wires analytics for
+                        you.
                       </p>
                     </div>
                     <div className="space-y-1.5">
@@ -2646,7 +2646,7 @@ After implementation:
                       </p>
                       <CodeBlock
                         language="bash"
-                        code={`npx skills add https://github.com/gotempsh/temps --skill add-react-analytics`}
+                        code={`npx skills add https://github.com/gotempsh/temps --skill temps`}
                         showCopy
                       />
                     </div>
@@ -2656,7 +2656,7 @@ After implementation:
                       </p>
                       <CodeBlock
                         language="bash"
-                        code={`/add-react-analytics`}
+                        code={`/temps add analytics`}
                         showCopy
                       />
                     </div>
