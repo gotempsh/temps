@@ -330,11 +330,8 @@ async fn an_experiment_runs_reports_and_stops_itself_on_a_breach() {
 
     // Without automatic stop, the checker notifies once.
     let notifications = Arc::new(Notifications::default());
-    let checker = SafetyChecker::new(
-        service.clone(),
-        notifications.clone(),
-        Arc::new(NoopAuditLogger),
-    );
+    let audit = Arc::new(crate::handlers::test_support::RecordingAuditLogger::default());
+    let checker = SafetyChecker::new(service.clone(), notifications.clone(), audit.clone());
     service
         .update_safety_settings(
             project_id,
@@ -445,6 +442,15 @@ async fn an_experiment_runs_reports_and_stops_itself_on_a_breach() {
         .expect("start second");
     let outcome = checker.tick(now).await.expect("tick");
     assert_eq!(outcome.completed, vec![second.id]);
+    let completed_audits: Vec<_> = audit
+        .entries
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(operation, _)| operation == "EXPERIMENT_COMPLETED")
+        .map(|(_, entry)| entry["experiment_id"].clone())
+        .collect();
+    assert_eq!(completed_audits, vec![serde_json::json!(second.id)]);
     let error = service
         .end(
             project_id,

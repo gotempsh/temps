@@ -79,6 +79,37 @@ impl AuditOperation for ExperimentAutoStoppedAudit {
     }
 }
 
+/// The audit entry for an experiment the checker completed at its planned
+/// end. There is no user: the checker acted.
+#[derive(Debug, Clone, Serialize)]
+pub struct ExperimentCompletedAudit {
+    pub project_id: i32,
+    pub experiment_id: i32,
+    pub flag_key: String,
+}
+
+impl AuditOperation for ExperimentCompletedAudit {
+    fn operation_type(&self) -> String {
+        "EXPERIMENT_COMPLETED".to_string()
+    }
+
+    fn user_id(&self) -> Option<i32> {
+        None
+    }
+
+    fn ip_address(&self) -> Option<String> {
+        None
+    }
+
+    fn user_agent(&self) -> &str {
+        "temps-experiment-safety-checker"
+    }
+
+    fn serialize(&self) -> temps_core::AuditResult<String> {
+        temps_core::serialize_audit_operation(self)
+    }
+}
+
 /// What one tick did, for logs and tests.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct TickOutcome {
@@ -435,7 +466,17 @@ impl SafetyChecker {
                     )
                     .await
                 {
-                    Ok(_) => outcome.completed.push(experiment_id),
+                    Ok(ended) => {
+                        outcome.completed.push(experiment_id);
+                        let audit = ExperimentCompletedAudit {
+                            project_id,
+                            experiment_id,
+                            flag_key: ended.flag_key,
+                        };
+                        if let Err(e) = self.audit.create_audit_log(&audit).await {
+                            warn!(project_id, experiment_id, error = %e, "Failed to audit a planned experiment completion");
+                        }
+                    }
                     Err(e) => {
                         error!(project_id, experiment_id, error = %e, "Failed to complete experiment")
                     }
