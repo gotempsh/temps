@@ -17,6 +17,38 @@ afterEach(() => {
   restoreAllMockApis()
 })
 
+function volumesCard(preset: string) {
+  return render(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      <AuthContext.Provider
+        value={{
+          user: { id: 1, role: 'admin' } as unknown as UserResponse,
+          isLoading: false,
+          error: null,
+          logout: async () => {},
+          refetch: () => {},
+        }}
+      >
+        <MemoryRouter>
+          <EnvironmentVolumesCard
+            environmentId={7}
+            project={{
+              preset,
+              source_type: 'docker_image',
+              hosting: 'hosted',
+              project_type: 'application',
+            }}
+          />
+        </MemoryRouter>
+      </AuthContext.Provider>
+    </QueryClientProvider>
+  )
+}
+
 test('an instance admin can enable mounting an attached volume', async () => {
   let mountingEnabled = false
   const api = mockApi({
@@ -41,28 +73,7 @@ test('an instance admin can enable mounting an attached volume', async () => {
       return jsonResponse({ environment_id: 7, workload_mode: 'enforce' })
     },
   })
-  const view = render(
-    <QueryClientProvider
-      client={
-        new QueryClient({ defaultOptions: { queries: { retry: false } } })
-      }
-    >
-      <AuthContext.Provider
-        value={{
-          user: { id: 1, role: 'admin' } as unknown as UserResponse,
-          isLoading: false,
-          error: null,
-          logout: async () => {},
-          refetch: () => {},
-        }}
-      >
-        <MemoryRouter>
-          <EnvironmentVolumesCard environmentId={7} />
-        </MemoryRouter>
-      </AuthContext.Provider>
-    </QueryClientProvider>
-  )
-
+  const view = volumesCard('dockerfile')
   const enable = await view.findByRole('button', {
     name: 'Enable volume mounts',
   })
@@ -78,3 +89,36 @@ test('an instance admin can enable mounting an attached volume', async () => {
     view.queryByRole('button', { name: 'Enable volume mounts' })
   ).toBeNull()
 })
+
+test.each(['docker-compose', 'dockercompose'])(
+  'directs %s services to Compose volumes and leaves detach available',
+  async (preset) => {
+    const api = mockApi({
+      'GET /internal/environments/7/volumes': () =>
+        jsonResponse({
+          volumes: [
+            { id: 1, name: 'data', attachment: { mount_path: '/data' } },
+          ],
+          total: 1,
+          page: 1,
+          page_size: 20,
+        }),
+    })
+    const view = volumesCard(preset)
+    expect(
+      await view.findByText(
+        'Define persistent volumes in the Compose file for this service.'
+      )
+    ).toBeDefined()
+    expect(
+      view.queryByRole('button', { name: 'Enable volume mounts' })
+    ).toBeNull()
+    expect(
+      (view.getByRole('button', { name: 'Detach' }) as HTMLButtonElement)
+        .disabled
+    ).toBe(false)
+    expect(api.called('GET', '/internal/environments/7/volumes/status')).toBe(
+      false
+    )
+  }
+)
