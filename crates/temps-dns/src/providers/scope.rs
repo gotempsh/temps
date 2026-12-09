@@ -167,6 +167,26 @@ pub fn record_fqdn(name: &str, zone: &str) -> String {
     format!("{name}.{zone}")
 }
 
+/// Every name a provider may write for record `name` in `zone`. Providers
+/// differ: GCP, PowerDNS, Route 53 and most others always append the zone,
+/// while Cloudflare's API takes a name that already ends in the zone as
+/// fully qualified. So `_acme-challenge.apps.example.com` in `example.com`
+/// may land at that name or at `_acme-challenge.apps.example.com.example.com`.
+/// A scope check must hold for both, never for a guess at one.
+fn written_names(name: &str, zone: &str) -> Vec<String> {
+    let normalized = normalize_name(name);
+    let zone = normalize_name(zone);
+    if normalized.is_empty() || normalized == "@" {
+        return vec![zone];
+    }
+    let appended = format!("{normalized}.{zone}");
+    if name_within(&normalized, &zone) {
+        vec![normalized, appended]
+    } else {
+        vec![appended]
+    }
+}
+
 /// What a provider says a record is called, fully qualified.
 fn fqdn_of_record(record: &DnsRecord, zone: &str) -> String {
     if record.fqdn.trim().is_empty() {
@@ -218,13 +238,16 @@ impl ScopedDnsProvider {
         self.check(operation, zone, name)
     }
 
-    /// Refuse `operation` on `name` in `zone` unless the scope covers it.
+    /// Refuse `operation` on `name` in `zone` unless the scope covers it
+    /// under every reading a provider may give it ([`written_names`]).
     fn check(&self, operation: &'static str, zone: &str, name: &str) -> Result<(), DnsError> {
-        let fqdn = record_fqdn(name, zone);
-        if self.scope.covers(&fqdn) {
-            return Ok(());
+        match written_names(name, zone)
+            .into_iter()
+            .find(|fqdn| !self.scope.covers(fqdn))
+        {
+            None => Ok(()),
+            Some(outside) => Err(self.refusal(operation, zone, outside)),
         }
-        Err(self.refusal(operation, zone, fqdn))
     }
 
     fn refusal(&self, operation: &'static str, zone: &str, fqdn: String) -> DnsError {
@@ -500,6 +523,56 @@ mod tests {
             record_fqdn("_acme-challenge.myapp.apps", "Example.com"),
             "_acme-challenge.myapp.apps.example.com"
         );
+    }
+
+    /// A name that already ends in the zone is written as given by some
+    /// providers and with the zone appended by others: both must be in the
+    /// scope, so `_acme-challenge.apps.example.com` passed relative to
+    /// `example.com` cannot land at `….apps.example.com.example.com`.
+    #[tokio::test]
+    async fn a_name_ending_in_the_zone_is_checked_as_every_provider_writes_it() {
+        assert_eq!(
+            written_names("_acme-challenge.apps.example.com", "example.com"),
+            vec![
+                "_acme-challenge.apps.example.com".to_string(),
+                "_acme-challenge.apps.example.com.example.com".to_string(),
+            ]
+        );
+        assert_eq!(
+            written_names("_acme-challenge.myapp.apps", "Example.com."),
+            vec!["_acme-challenge.myapp.apps.example.com".to_string()]
+        );
+        assert_eq!(
+            written_names("@", "example.com"),
+            vec!["example.com".to_string()]
+        );
+
+        let zone = std::sync::Arc::new(FakeZone::default());
+        let provider = ScopedDnsProvider::new(
+            Box::new(zone.clone()),
+            scope(&["apps.example.com"]),
+            "Cloudflare (example)".to_string(),
+        );
+        let refused = provider
+            .set_record(ZONE, request("_acme-challenge.apps.example.com"))
+            .await
+            .expect_err("refused");
+        assert!(
+            matches!(
+                &refused,
+                DnsError::OutsideRecordScope { name, .. }
+                    if name == "_acme-challenge.apps.example.com.example.com"
+            ),
+            "{refused:?}"
+        );
+        assert!(zone.writes.lock().unwrap().is_empty());
+
+        // A relative name inside the scope is still written.
+        provider
+            .set_record(ZONE, request("_acme-challenge.myapp.apps"))
+            .await
+            .expect("in scope");
+        assert_eq!(zone.writes.lock().unwrap().len(), 1);
     }
 
     #[test]
