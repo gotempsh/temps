@@ -21,7 +21,7 @@ const INSTALL_HBA: &str = concat!(
     "\n",
     include_str!("project_login_hba.sh")
 );
-const ADOPT_DATABASE_OBJECTS: &str = include_str!("project_login_adopt.sql");
+pub(super) const ADOPT_DATABASE_OBJECTS: &str = include_str!("project_login_adopt.sql");
 const COPY_DEFAULT_GRANTS: &str = include_str!("project_login_default_grants.sql");
 const ADOPT_DATABASE_CONNECT: &str = include_str!("project_login_adopt_connect.sql");
 const ROLE_PREFIX: &str = "temps_project_";
@@ -1263,15 +1263,30 @@ mod tests {
             .prepare_target(&config, "alpha_preview", TargetPreparation::Recreate, None)
             .await
             .unwrap();
-        let consumer = super::super::data_import::consumer();
+        root.batch_execute("CREATE DATABASE import_source")
+            .await
+            .unwrap();
+        let source = connect(port, "postgres", "test-admin-password", "import_source")
+            .await
+            .unwrap();
+        source
+            .batch_execute(
+                "CREATE EXTENSION pgcrypto;
+             COMMENT ON EXTENSION pgcrypto IS 'source extension comment';
+             CREATE TABLE restored (value int);
+             COMMENT ON TABLE restored IS 'source table comment';",
+            )
+            .await
+            .unwrap();
+        use super::super::data_import::{consumer, PRODUCER};
+        let consumer = consumer();
         run_exec_as(
             &docker,
             container.id(),
-            vec!["sh".into(), "-c".into(), format!(
-                "printf '%s\\n' 'BEGIN;' 'CREATE TABLE restored (value int);' 'COMMIT;' | {consumer}"
-            )],
+            vec!["sh".into(), "-c".into(), format!("{{ {PRODUCER}; }} | {{ {consumer}; }}")],
             Some(vec![
                 "TEMPS_IMPORT_TARGET=postgres://postgres:test-admin-password@127.0.0.1:5432/alpha_preview".into(),
+                "TEMPS_IMPORT_SOURCE=postgres://postgres:test-admin-password@127.0.0.1:5432/import_source".into(),
             ]),
             Duration::from_secs(30),
             Some("postgres"),
@@ -1285,6 +1300,17 @@ mod tests {
             .batch_execute("ALTER TABLE restored ADD COLUMN notes text")
             .await
             .unwrap();
+        let comments = imported
+            .query_one(
+                "SELECT pg_catalog.obj_description(e.oid, 'pg_extension'),
+                    pg_catalog.obj_description('restored'::regclass, 'pg_class')
+             FROM pg_catalog.pg_extension e WHERE e.extname = 'pgcrypto'",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(comments.get::<_, String>(0), "source extension comment");
+        assert_eq!(comments.get::<_, String>(1), "source table comment");
 
         if tag.starts_with("15") {
             run("sed -i '1i host all +temps_project_login_guard all reject' \"$PGDATA/pg_hba.conf\"")

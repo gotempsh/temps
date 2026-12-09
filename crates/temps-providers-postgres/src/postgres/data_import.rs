@@ -83,10 +83,10 @@ const COUNT_USER_RELATIONS_SQL: &str = "SELECT count(*) FROM pg_catalog.pg_class
                          AND d.objid = c.oid AND d.deptype = 'e')";
 
 /// `BEGIN`, the dump, and `COMMIT` only if the dump succeeded.
-const PRODUCER: &str = "printf 'BEGIN;\\n' && \
+pub(super) const PRODUCER: &str = "printf 'BEGIN;\\n' && \
      pg_dump --no-owner --no-privileges --no-publications --no-subscriptions --no-password \
      --dbname=\"$TEMPS_IMPORT_SOURCE\" && \
-     printf 'COMMIT;\\n'";
+     printf 'COMMIT; -- Temps import complete\\n'";
 
 /// Drops the `pg_attver` column option from the dump's
 /// `ALTER [FOREIGN] TABLE ... ALTER COLUMN ... SET (...)` statements, leaving
@@ -168,6 +168,11 @@ BEGIN { start = 1; st = ""; copy = 0 }
 copy { print; if ($0 == "\\.") copy = 0; next }
 st == "" && start && /^\\/ { print; next }
 st == "" && start && /^COPY .* FROM stdin;$/ { print; copy = 1; next }
+st == "" && start && $0 == "COMMIT; -- Temps import complete" {
+  print ENVIRON["TEMPS_IMPORT_ADOPT"]
+  print
+  next
+}
 st == "" && start && /^ALTER (FOREIGN )?TABLE .* ALTER COLUMN .* SET \([^()]*\);$/ && /pg_attver=/ {
   line = strip($0)
   if (line != "") print line
@@ -175,11 +180,6 @@ st == "" && start && /^ALTER (FOREIGN )?TABLE .* ALTER COLUMN .* SET \([^()]*\);
 }
 { scan($0); print }
 "#;
-
-/// The shell command running [`STRIP_SERVER_COLUMN_OPTIONS_AWK`] as a filter.
-fn strip_server_column_options() -> String {
-    format!("awk -v SQ=\\' -v DQ=\\\" '{STRIP_SERVER_COLUMN_OPTIONS_AWK}'")
-}
 
 /// Stops at the first error; output other than errors is discarded.
 const PSQL: &str = "psql --no-psqlrc --quiet --no-password --set ON_ERROR_STOP=1 \
@@ -193,17 +193,38 @@ const SCOPED_OWNER_FROM: &str = "FROM pg_catalog.pg_database database_entry
       AND owner.rolname ~ '^temps_project_[a-f0-9]{32}$'
       AND NOT (owner.rolsuper OR owner.rolreplication OR owner.rolcreaterole OR owner.rolcreatedb OR owner.rolbypassrls)";
 
-/// The consumer: the dump, with server-managed column options dropped, into
-/// `psql`. On a scoped database, imported objects are created by its owner.
-pub(super) fn consumer() -> String {
-    let owner = shell_escape(&format!(
-        "SELECT pg_catalog.format('SET ROLE %I', owner.rolname)
-         {SCOPED_OWNER_FROM} AND database_entry.datname = pg_catalog.current_database()\n\\gexec"
-    ));
+/// Transfer the imported application objects before the transaction commits.
+/// The administrator still imports the dump, so it can restore declarations
+/// and comments for administrator-owned extensions.
+fn import_adoption_sql() -> String {
+    let ownership_changes = super::project_login::ADOPT_DATABASE_OBJECTS
+        .trim_end()
+        .trim_end_matches(';')
+        .replace("$1", "session_user")
+        .replace("$2", ":'temps_import_owner'");
     format!(
-        "{{ printf '%s\\n' {owner}; {}; }} | {PSQL}",
-        strip_server_column_options()
+        "SELECT count(*) > 0 AS temps_import_scoped,
+                coalesce(max(owner.rolname::text), '') AS temps_import_owner
+         {SCOPED_OWNER_FROM} AND database_entry.datname = pg_catalog.current_database()
+         \\gset
+         \\if :temps_import_scoped
+         SET LOCAL search_path = pg_catalog;
+         SELECT command FROM ({ownership_changes}) AS changes
+         ORDER BY CASE type WHEN 'schema' THEN 0 WHEN 'table' THEN 1 ELSE 2 END, identity
+         \\gexec
+         \\endif"
     )
+}
+
+/// The shell filter strips server-managed column options and inserts the
+/// project ownership transfer immediately before the producer's commit.
+fn filter_dump() -> String {
+    let adoption = shell_escape(&import_adoption_sql());
+    format!("TEMPS_IMPORT_ADOPT={adoption} awk -v SQ=\\' -v DQ=\\\" '{STRIP_SERVER_COLUMN_OPTIONS_AWK}'")
+}
+
+pub(super) fn consumer() -> String {
+    format!("{} | {PSQL}", filter_dump())
 }
 
 impl PostgresService {
@@ -755,7 +776,7 @@ mod tests {
         use std::io::Write;
         let mut child = std::process::Command::new("sh")
             .arg("-c")
-            .arg(strip_server_column_options())
+            .arg(filter_dump())
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .spawn()
