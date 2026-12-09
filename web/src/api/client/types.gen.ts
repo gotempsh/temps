@@ -28337,7 +28337,11 @@ export type OnDemandCertAttemptResponse = {
     duration_ms?: number | null;
     /**
      * Coarse error category for UI labelling: `"rate_limited"`, `"dns_failure"`,
-     * `"acme_order_expired"`, `"challenge_mismatch"`, `"timeout"`, `"internal"`.
+     * `"acme_order_expired"`, `"unreachable"` (the CA could not connect to the
+     * host on port 80), `"challenge_mismatch"` (something answered on port 80,
+     * but not with the challenge token; attempts recorded before
+     * `"unreachable"` existed also used it when the CA could not connect),
+     * `"timeout"`, `"internal"`.
      */
     error_category?: string | null;
     /**

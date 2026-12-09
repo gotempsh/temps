@@ -25,6 +25,7 @@ const AUTH_PATHS = new Set([
   '/login',
   '/forgot-password',
   '/auth/reset-password',
+  '/auth/change-password',
 ])
 
 function isAuthPath(path: string): boolean {
@@ -60,10 +61,23 @@ export function rememberReturnTo(path: string | null | undefined): void {
   }
 }
 
+/** Read the protected page that should host the next sign-in. */
+export function signInReturnPath(): string {
+  if (typeof window !== 'undefined') {
+    try {
+      const value = safeReturnTo(window.sessionStorage.getItem(KEY))
+      if (value && !isAuthPath(value) && !isServerPath(value)) return value
+    } catch {
+      /* storage disabled */
+    }
+  }
+  return '/login'
+}
+
 export function consumeReturnTo(fallback = '/dashboard'): string {
   if (typeof window === 'undefined') return fallback
   try {
-    const value = window.sessionStorage.getItem(KEY)
+    const value = safeReturnTo(window.sessionStorage.getItem(KEY))
     window.sessionStorage.removeItem(KEY)
     if (value && !isAuthPath(value)) return value
   } catch {

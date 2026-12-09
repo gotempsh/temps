@@ -316,6 +316,7 @@ export function EnvironmentDetail({
       <EnvironmentVolumesCard
         key={`volumes:${environment.id}`}
         environmentId={environment.id}
+        project={project}
       />
 
       <SubdomainCard

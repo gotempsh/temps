@@ -33,3 +33,12 @@ test('the other categories keep their messages', () => {
   )
   expect(errorCategoryLabel('something_new')).toBe('something_new')
 })
+
+test('a CA that cannot connect is told apart from a wrong answer on port 80', () => {
+  expect(errorCategoryLabel('unreachable')).toBe(
+    "Let's Encrypt could not connect to port 80 — is it open and reachable from the internet?"
+  )
+  expect(errorCategoryLabel('challenge_mismatch')).toBe(
+    'HTTP-01 challenge not served — something else answered on port 80 (a CDN, tunnel or another web server?)'
+  )
+})

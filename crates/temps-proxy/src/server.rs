@@ -352,10 +352,11 @@ impl TlsAccept for DynamicCertLoader {
                 // through and return `Ok(None)` immediately. We never block the
                 // handshake here — the first request fails fast; the client's
                 // retry succeeds once the cert is `active`. The gate (zone +
-                // route + dedup + backoff + rate caps) is O(1) and runs inline.
-                // Peer IP isn't readily available in the OpenSSL TLS callback, so
-                // the per-IP novelty limiter is passed `None`; the zone, route,
-                // dedup, backoff, and global hourly-cap checks remain in force.
+                // route + one job per host + backoff) is O(1), does no I/O and
+                // runs inline. Peer IP isn't readily available in the OpenSSL
+                // TLS callback, so the per-IP novelty limiter is passed `None`.
+                // The global hourly cap applies to certificate orders, in the
+                // issuance job, not to handshakes.
                 if policy == SniCertPolicy::Default {
                     if let Some(ref manager) = self.on_demand_cert_manager {
                         let _ = manager.try_enqueue(&sni, None);

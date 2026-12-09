@@ -10,6 +10,7 @@
         reason = "tests read fixture configuration (database/service URLs) from the environment"
     )
 )]
+pub mod acme_order_budget;
 pub mod admin_gate;
 pub mod ai_tool_call;
 pub mod analytics_series;
