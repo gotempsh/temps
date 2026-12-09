@@ -2,7 +2,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { afterEach, expect, spyOn, test } from 'bun:test'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  QueryClient,
+  QueryClientProvider,
+  environmentManager,
+  focusManager,
+} from '@tanstack/react-query'
 import {
   cleanup,
   fireEvent,
@@ -18,9 +23,15 @@ import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import { ServiceDetail } from './ServiceDetail'
 
 installBrowserWindow()
+// Interval polling stops while React Query takes the process for a server or
+// the window for unfocused; both are process-wide singletons, so the polling
+// test pins them and puts them back.
+const wasServer = environmentManager.isServer()
 afterEach(() => {
   cleanup()
   spyOn(toast, 'error').mockRestore()
+  environmentManager.setIsServer(() => wasServer)
+  focusManager.setFocused(undefined)
 })
 
 test('a failed Refresh keeps the loaded service page', async () => {
@@ -126,6 +137,8 @@ test('Refresh also reads the service health shown in the header again', async ()
 // once, so a page opened while a member was down kept saying "Degraded"
 // after Temps had started it again.
 test('a running cluster page follows a member back up', async () => {
+  environmentManager.setIsServer(() => false)
+  focusManager.setFocused(true)
   let reads = 0
   const member = (status: string) => ({
     id: 11,
