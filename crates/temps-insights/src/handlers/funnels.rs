@@ -95,6 +95,12 @@ pub async fn explain_funnel_drop_off(
         .is_err()
     {
         response.errors.clear();
+        response
+            .unavailable
+            .push(crate::funnels::UnavailableSection {
+                section: "errors".to_string(),
+                reason: crate::what_changed::service::ERRORS_NEED_PERMISSION.to_string(),
+            });
         response.findings = crate::funnels::service::findings(&response);
     }
     Ok(Json(response))

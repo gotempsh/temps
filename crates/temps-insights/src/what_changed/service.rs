@@ -44,6 +44,9 @@ pub const MIN_ROUTE_ERROR_SHIFT: f64 = 0.02;
 pub const MIN_CHANNEL_VISITORS: i64 = 30;
 pub const MIN_CHANNEL_SHIFT: f64 = 0.2;
 pub const DEFAULT_LIMIT: u32 = 10;
+/// Why error groups are missing for a caller who may not read them.
+pub const ERRORS_NEED_PERMISSION: &str =
+    "Error groups are left out: reading them needs error_tracking:read on this project";
 pub const MAX_LIMIT: u32 = 50;
 
 pub struct WhatChangedService {
@@ -349,6 +352,7 @@ impl WhatChangedService {
         project_id: i32,
         query: &WhatChangedQuery,
         include_paths: bool,
+        include_errors: bool,
         now: DateTime<Utc>,
     ) -> Result<WhatChangedResponse, InsightsError> {
         let (window, previous) = resolve_window(project_id, query.start, query.end, now)?;
@@ -457,12 +461,16 @@ impl WhatChangedService {
             Ok(found) => causes.extend(found),
             Err(e) => failed("uptime_incidents", e.to_string()),
         }
-        match self
-            .error_groups(project_id, window, previous, metric, direction)
-            .await
-        {
-            Ok(found) => causes.extend(found),
-            Err(e) => failed("error_groups", e.to_string()),
+        // Error titles quote exception messages: a caller without
+        // `error_tracking:read` gets the other causes, up to the limit.
+        if include_errors {
+            match self
+                .error_groups(project_id, window, previous, metric, direction)
+                .await
+            {
+                Ok(found) => causes.extend(found),
+                Err(e) => failed("error_groups", e.to_string()),
+            }
         }
         match (
             self.traffic
@@ -500,6 +508,12 @@ impl WhatChangedService {
         });
         let candidates_considered = causes.len() as u32;
         causes.truncate(limit as usize);
+        if !include_errors {
+            unavailable.push(UnavailableSection {
+                section: "error_groups".to_string(),
+                reason: ERRORS_NEED_PERMISSION.to_string(),
+            });
+        }
         Ok(WhatChangedResponse {
             project_id,
             metric,

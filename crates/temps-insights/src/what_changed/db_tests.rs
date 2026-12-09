@@ -206,6 +206,7 @@ async fn fewer_visitors_are_explained_by_the_changes_and_the_channel_that_lost_t
                 limit: None,
             },
             true,
+            true,
             Utc::now(),
         )
         .await
@@ -272,6 +273,7 @@ async fn fewer_visitors_are_explained_by_the_changes_and_the_channel_that_lost_t
                 goal_id: None,
                 limit: Some(2),
             },
+            true,
             true,
             Utc::now(),
         )
@@ -343,6 +345,7 @@ async fn the_headline_compares_with_the_window_just_before() {
                 goal_id: None,
                 limit: None,
             },
+            true,
             true,
             Utc::now(),
         )

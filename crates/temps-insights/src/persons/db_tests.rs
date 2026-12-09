@@ -948,6 +948,18 @@ async fn what_changed_leaves_out_error_groups_without_error_tracking_read() {
     assert_eq!(status, axum::http::StatusCode::OK, "{body}");
     assert_eq!(error_causes(&body), 0, "{body}");
     assert!(!body.to_string().contains("secret"), "{body}");
+    assert!(
+        body["unavailable"]
+            .as_array()
+            .expect("unavailable")
+            .iter()
+            .any(|u| u["section"] == "error_groups"
+                && u["reason"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("error_tracking:read")),
+        "the response says why error groups are missing: {body}"
+    );
 }
 
 #[tokio::test]
