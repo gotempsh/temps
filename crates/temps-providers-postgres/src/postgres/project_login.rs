@@ -1166,6 +1166,7 @@ mod tests {
                  CREATE TABLE application.existing (
                     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY
                  );
+                 CREATE PUBLICATION application_updates FOR TABLE application.existing;
                  INSERT INTO application.existing DEFAULT VALUES;",
             )
             .await
@@ -1196,6 +1197,7 @@ mod tests {
                 "ALTER TABLE application.existing ADD COLUMN migrated boolean NOT NULL DEFAULT true;
                  INSERT INTO application.existing DEFAULT VALUES;
                  CREATE TABLE application.after_switch (value text);
+                 ALTER PUBLICATION application_updates ADD TABLE application.after_switch;
                  INSERT INTO application.after_switch VALUES ('after switch');",
             )
             .await

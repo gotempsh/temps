@@ -17,6 +17,7 @@ WITH catalogs (classid, objid, owner) AS (
     UNION ALL SELECT 'pg_catalog.pg_conversion'::regclass, oid, conowner FROM pg_catalog.pg_conversion
     UNION ALL SELECT 'pg_catalog.pg_ts_config'::regclass, oid, cfgowner FROM pg_catalog.pg_ts_config
     UNION ALL SELECT 'pg_catalog.pg_ts_dict'::regclass, oid, dictowner FROM pg_catalog.pg_ts_dict
+    UNION ALL SELECT 'pg_catalog.pg_publication'::regclass, oid, pubowner FROM pg_catalog.pg_publication
     UNION ALL SELECT 'pg_catalog.pg_largeobject_metadata'::regclass, oid, lomowner
         FROM pg_catalog.pg_largeobject_metadata
 ), owned AS (
@@ -37,7 +38,7 @@ SELECT type, identity,
                          'sequence', 'schema', 'function', 'aggregate', 'procedure',
                          'type', 'domain', 'collation', 'conversion',
                          'text search configuration', 'text search dictionary',
-                         'large object')
+                         'large object', 'publication')
                THEN pg_catalog.format('ALTER %s %s OWNER TO %I', upper(type), identity, $2::text)
        END AS command
 FROM owned
