@@ -1077,6 +1077,13 @@
             "description": "`status_changed`: the change came from a bulk request.",
             "type": "boolean"
           },
+          "commit": {
+            "description": "`resolved_by_commit`: the SHA of the commit whose message resolved\nthe group; also the release it was resolved in.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "fingerprints": {
             "description": "`merged`, `unmerged`, `split`: how many fingerprints moved.",
             "format": "int64",
@@ -1094,9 +1101,28 @@
             },
             "type": "array"
           },
+          "group_short_ids": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "`merged`, `unmerged`, `split`: the short ID (`SLUG-12`) of each of\n`group_ids` that still exists, keyed by group ID. Read when listed,\nnever stored.",
+            "propertyNames": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "type": "object"
+          },
           "in_next_release": {
             "description": "`status_changed`: resolved in the next release.",
             "type": "boolean"
+          },
+          "inactive_hours": {
+            "description": "`auto_resolved`: the window, in hours without an event.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "issue_title": {
             "description": "`issue_linked`, `issue_unlinked`: its title when linked.",
@@ -1120,7 +1146,29 @@
             ]
           },
           "release": {
-            "description": "`regressed`: the release of the event that reopened the group.",
+            "description": "`regressed`: the release of the event that reopened the group.\n`status_changed`: the release the group was resolved in.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rule_id": {
+            "description": "`alert_fired`: the rule that fired.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "rule_name": {
+            "description": "`alert_fired`: the rule's name when it fired.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "short_id": {
+            "description": "`resolved_by_commit`: the short ID the message named (`SLUG-12`).",
             "type": [
               "string",
               "null"
@@ -1555,7 +1603,10 @@
           "unmerged",
           "split",
           "issue_linked",
-          "issue_unlinked"
+          "issue_unlinked",
+          "resolved_by_commit",
+          "auto_resolved",
+          "alert_fired"
         ],
         "type": "string"
       },
@@ -4252,6 +4303,91 @@
         ],
         "type": "object"
       },
+      "AlertRuleFirePageResponse": {
+        "description": "A page of a rule's fires, newest first.",
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/AlertRuleFireResponse"
+            },
+            "type": "array"
+          },
+          "page": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "data",
+          "page",
+          "page_size",
+          "total_count"
+        ],
+        "type": "object"
+      },
+      "AlertRuleFireResponse": {
+        "description": "One time the rule fired, with the error group it fired for.",
+        "properties": {
+          "fired_at": {
+            "description": "ISO 8601, UTC.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "group_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "group_short_id": {
+            "description": "The group's short ID, `SLUG-12`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "group_status": {
+            "description": "`unresolved`, `resolved` or `ignored`, now.",
+            "type": "string"
+          },
+          "group_title": {
+            "type": "string"
+          },
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "notification_error": {
+            "description": "Why it was not sent (\"No notification provider is configured for\nerror alerts\", a provider error); `null` when it was sent, and for\nfires recorded before delivery results were kept.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "notification_sent": {
+            "description": "Whether the rule's notification was sent for this fire.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "fired_at",
+          "notification_sent",
+          "group_id",
+          "group_title",
+          "group_status"
+        ],
+        "type": "object"
+      },
       "AlertRuleResponse": {
         "properties": {
           "cooldown_minutes": {
@@ -4277,15 +4413,56 @@
               "null"
             ]
           },
+          "fire_retention_days": {
+            "description": "Days the rule's fires are kept; `null` for a `new_issue` rule, whose\nfires are kept for good.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "fires_24h": {
+            "description": "How many times the rule fired in the last 24 hours.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "id": {
             "format": "int32",
             "type": "integer"
+          },
+          "last_fired_at": {
+            "description": "When the rule last fired; `null` when it never did, or its fires\nare older than `fire_retention_days`.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "min_event_count": {
+            "description": "The rule fires only for a group with at least this many events.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "min_level": {
+            "description": "The rule fires only for an event at this level or a more severe one:\n`fatal`, `error`, `warning`, `info` or `debug`.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "name": {
             "type": "string"
           },
           "notification_priority": {
             "type": "string"
+          },
+          "open_issue": {
+            "description": "When the rule fires, it also opens an issue for the group in the\nproject's repository, once per group.",
+            "type": "boolean"
           },
           "project_id": {
             "format": "int32",
@@ -4308,8 +4485,10 @@
           "notification_priority",
           "cooldown_minutes",
           "enabled",
+          "open_issue",
           "created_at",
-          "updated_at"
+          "updated_at",
+          "fires_24h"
         ],
         "type": "object"
       },
@@ -5986,6 +6165,19 @@
               "null"
             ]
           },
+          "error_ingest": {
+            "$ref": "#/components/schemas/ErrorIngestSettings",
+            "default": {
+              "batch_events": 200,
+              "batch_max_age_ms": 500,
+              "concurrency": 4,
+              "max_attempts": 5,
+              "spool_max_bytes": 268435456,
+              "spool_max_inflight_bytes": 33554432,
+              "spool_min_free_disk_bytes": 536870912
+            },
+            "description": "Caps of the durable error-event spool: disk, in-flight memory and the\ndigester's batching. Applied at the next restart."
+          },
           "expose_platform_identity": {
             "default": null,
             "description": "Opt in to platform identity in proxy responses. Missing values preserve the stored choice.",
@@ -6399,6 +6591,10 @@
             "$ref": "#/components/schemas/MetricsStoreKind",
             "description": "Storage backend actually used for proxy logs, OTel spans, and OTel\nmetrics. OTel logs remain TimescaleDB-backed. Unlike resource metrics,\nthese domains switch to ClickHouse whenever the server-level ClickHouse\nconnection is configured; they do not use the monitoring store toggle."
           },
+          "error_ingest": {
+            "$ref": "#/components/schemas/ErrorIngestSettings",
+            "description": "Caps of the durable error-event spool. No sensitive content."
+          },
           "expose_platform_identity": {
             "description": "Opt in to proxy-added platform branding in public application responses.",
             "type": "boolean"
@@ -6589,6 +6785,7 @@
           "geo",
           "otel_ingest",
           "backup_executor",
+          "error_ingest",
           "effective_metrics_store",
           "effective_observability_store",
           "insecure_tls",
@@ -8466,6 +8663,49 @@
           "id",
           "name",
           "slug"
+        ],
+        "type": "object"
+      },
+      "AutoResolveResponse": {
+        "description": "A project's auto-resolve setting.",
+        "properties": {
+          "after_hours": {
+            "description": "Resolve unresolved issues without an event for this many hours;\n`null` when auto-resolve is off.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_hours": {
+            "description": "Longest allowed window, in hours (30 days).",
+            "format": "int32",
+            "type": "integer"
+          },
+          "min_hours": {
+            "description": "Shortest allowed window, in hours.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "preview_hours": {
+            "description": "The window `would_resolve` was counted for: the one asked for, else\n`after_hours`; `null` when off and none was asked for.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "would_resolve": {
+            "description": "Unresolved issues a pass would resolve now with `preview_hours`.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "would_resolve",
+          "min_hours",
+          "max_hours"
         ],
         "type": "object"
       },
@@ -11201,9 +11441,20 @@
               }
             ]
           },
+          "in_current_release": {
+            "description": "With `status: resolved` (or `action: resolve`): resolved in the\nproject's newest release. An event from it or a newer release reopens\nit; one from an older release, or with no release, does not. Fails\nwhen the project has no release yet.",
+            "type": "boolean"
+          },
           "in_next_release": {
             "description": "With `status: resolved` (or `action: resolve`): resolved in the next\nrelease. Events from the project's newest release at this moment, or\nan older one, or with no release, keep it resolved; an event from a\nnewer release reopens it. Fails when the project has no release yet.",
             "type": "boolean"
+          },
+          "in_release": {
+            "description": "With `status: resolved` (or `action: resolve`): resolved in this\nrelease (a version or commit SHA, 1 to 250 characters), seen yet or\nnot. An event from it or a newer release reopens it; one from an\nolder release, or with no release, does not. At most one of\n`in_next_release`, `in_current_release` and `in_release` is set.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -11222,6 +11473,13 @@
             "format": "int64",
             "minimum": 0,
             "type": "integer"
+          },
+          "resolved_in_release": {
+            "description": "The release the groups were resolved in, with `in_current_release`\nor `in_release`.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "skipped": {
             "description": "Selected groups already in the target status.",
@@ -18872,6 +19130,23 @@
               "null"
             ]
           },
+          "min_event_count": {
+            "description": "Fire only for a group with at least this many events (1 to\n1,000,000). Omit or `null` for any count.",
+            "format": "int32",
+            "maximum": 1000000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "min_level": {
+            "description": "Fire only for an event at this level or a more severe one: `fatal`,\n`error`, `warning`, `info` or `debug`. An event that names no level\nis an `error`. Omit or `null` for every level.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "name": {
             "description": "Unique within the project (case-insensitive), trimmed, 1-255 characters.",
             "maxLength": 255,
@@ -18881,6 +19156,10 @@
           "notification_priority": {
             "description": "Notification priority: Low, Normal, High, Critical",
             "type": "string"
+          },
+          "open_issue": {
+            "description": "Also open an issue for the group in the project's repository when\nthe rule fires, once per group. Issues follow the project's issue\ntemplate.",
+            "type": "boolean"
           },
           "trigger_config": {
             "description": "Trigger-specific configuration. `frequency`: `{\"count\": 100,\n\"window_minutes\": 60}`; `user_count`: `{\"count\": 10}` (the user\nthreshold); `status_change`: `{\"statuses\": [\"resolved\"]}`; the other\ntypes take `{}`. Unknown keys are refused."
@@ -27467,6 +27746,127 @@
         ],
         "type": "object"
       },
+      "DifAssembleFile": {
+        "description": "One file of a `difs/assemble` request, keyed by its SHA1.",
+        "properties": {
+          "chunks": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "debug_id": {
+            "description": "The ProGuard UUID; derived from the content when omitted.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "chunks"
+        ],
+        "type": "object"
+      },
+      "DifAssembly": {
+        "description": "The state of one file of a `difs/assemble` request.",
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "dif": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DifInfo"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "missingChunks": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "state": {
+            "description": "`ok`, `not_found` (upload `missingChunks`, then ask again) or `error`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state",
+          "missingChunks"
+        ],
+        "type": "object"
+      },
+      "DifFeatures": {
+        "properties": {
+          "features": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "features"
+        ],
+        "type": "object"
+      },
+      "DifInfo": {
+        "description": "A stored mapping, in the shape `sentry-cli` reads a debug file.",
+        "properties": {
+          "cpuName": {
+            "type": "string"
+          },
+          "data": {
+            "$ref": "#/components/schemas/DifFeatures"
+          },
+          "debugId": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "objectName": {
+            "type": "string"
+          },
+          "sha1": {
+            "type": "string"
+          },
+          "size": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "symbolType": {
+            "type": "string"
+          },
+          "uuid": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "uuid",
+          "debugId",
+          "objectName",
+          "cpuName",
+          "symbolType",
+          "sha1",
+          "size",
+          "data"
+        ],
+        "type": "object"
+      },
       "DigestSections": {
         "description": "Sections that can be included in the weekly digest\nNote: `#[serde(default)]` allows backward compatibility when deserializing\nold data that may have `security` and `resources` fields instead of `projects`",
         "properties": {
@@ -31424,6 +31824,89 @@
         ],
         "type": "object"
       },
+      "DsnForwardingResponse": {
+        "description": "A DSN's forwarding to another Sentry-compatible tracker, so the team can\nkeep it running while they try Temps.",
+        "properties": {
+          "dropped": {
+            "description": "Envelopes not forwarded because the forwarding queue was full.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dsn_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "enabled": {
+            "description": "Whether this DSN's envelopes are also sent to another DSN.",
+            "type": "boolean"
+          },
+          "failed": {
+            "description": "Sends that failed or that the target refused.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "forwarded": {
+            "description": "Envelopes the target accepted since `stats_since`.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_error_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_success_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "replay_forwarded": {
+            "description": "Whether session replays are forwarded with the rest: false for a\nproject that tracks visitors without cookies, which keeps no replay.",
+            "type": "boolean"
+          },
+          "stats_since": {
+            "description": "When the counters below began: the server's start, or the last time\nthe target was set or changed.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "target": {
+            "description": "The target with its key masked: `https://***@host/<project id>`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_host": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "dsn_id",
+          "enabled",
+          "stats_since",
+          "forwarded",
+          "dropped",
+          "failed",
+          "replay_forwarded"
+        ],
+        "type": "object"
+      },
       "DuplicateExperimentResponse": {
         "description": "A stopped or completed experiment copied into a new draft (\"Run\nagain\").",
         "properties": {
@@ -34807,6 +35290,15 @@
       },
       "ErrorEventResponse": {
         "properties": {
+          "attachment_count": {
+            "description": "Stored attachments of the event, in a list of a group's events;\n`null` on a single event, whose attachments are listed on their own.",
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "created_at": {
             "type": "string"
           },
@@ -34816,6 +35308,13 @@
           "error_group_id": {
             "format": "int32",
             "type": "integer"
+          },
+          "group_short_id": {
+            "description": "The group's short ID (`SLUG-12`), on a single event; `null` in a\nlist of one group's events, and for a group an older binary inserted.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "id": {
             "format": "int64",
@@ -35272,6 +35771,13 @@
               }
             ]
           },
+          "short_id": {
+            "description": "Short, human ID of the issue (`SLUG-12`): the project slug and a\nper-project number. Paste it in a commit as \"Fixes SLUG-12\" to resolve\nthe issue when the commit is pushed.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "status": {
             "type": "string"
           },
@@ -35392,6 +35898,175 @@
           "page",
           "page_size",
           "total_pages"
+        ],
+        "type": "object"
+      },
+      "ErrorIngestSettings": {
+        "description": "Caps of the durable error-event spool. Every field has a default, so an\nexisting settings row needs no migration.",
+        "properties": {
+          "batch_events": {
+            "default": 200,
+            "description": "Events the digester writes per batch.",
+            "example": 200,
+            "format": "int32",
+            "maximum": 5000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "batch_max_age_ms": {
+            "default": 500,
+            "description": "Longest an acknowledged event waits before the digester reads it, in\nmilliseconds.",
+            "example": 500,
+            "format": "int64",
+            "maximum": 60000,
+            "minimum": 50,
+            "type": "integer"
+          },
+          "concurrency": {
+            "default": 4,
+            "description": "Events the digester writes at the same time.",
+            "example": 4,
+            "format": "int32",
+            "maximum": 32,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_attempts": {
+            "default": 5,
+            "description": "Attempts before an event that keeps failing moves to the dead-letter\narea. A database outage never counts as an attempt.",
+            "example": 5,
+            "format": "int32",
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "spool_max_bytes": {
+            "default": 268435456,
+            "description": "Disk the spool may hold, in bytes. Ingest answers 503 with\n`Retry-After` past it.",
+            "example": 268435456,
+            "format": "int64",
+            "minimum": 1048576,
+            "type": "integer"
+          },
+          "spool_max_inflight_bytes": {
+            "default": 33554432,
+            "description": "Bytes of appends waiting for their fsync, held in memory. Ingest\nanswers 503 past it.",
+            "example": 33554432,
+            "format": "int64",
+            "minimum": 65536,
+            "type": "integer"
+          },
+          "spool_min_free_disk_bytes": {
+            "default": 536870912,
+            "description": "Free disk the spool leaves for the rest of the host, in bytes.",
+            "example": 536870912,
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "ErrorIngestStatus": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/SpoolStatus"
+          },
+          {
+            "properties": {
+              "forwarding": {
+                "$ref": "#/components/schemas/ForwardTotals"
+              },
+              "parse_budget_bytes": {
+                "description": "Bytes requests being parsed may hold together.",
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "parse_budget_refused_requests": {
+                "description": "Requests answered 503 because the memory for parsing request bodies\nwas spent by requests already being parsed. The SDK retries them.",
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "rate_limited_requests": {
+                "description": "Requests answered 429 for being over their DSN's per-minute limit.",
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "started_at": {
+                "description": "When the counters below began: the server's start.",
+                "format": "date-time",
+                "type": "string"
+              },
+              "unknown_key_refused_requests": {
+                "description": "Requests answered 429 because too many unknown DSN keys were tried\nin the last minute.",
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "started_at",
+              "rate_limited_requests",
+              "unknown_key_refused_requests",
+              "parse_budget_refused_requests",
+              "parse_budget_bytes",
+              "forwarding"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "Error ingest since the server started: the spool's state and counters,\nthe requests refused before reaching it, and forwarding."
+      },
+      "ErrorIssueTemplateResponse": {
+        "description": "The template every issue opened from the project's errors follows, and\nits limits.",
+        "properties": {
+          "body_footer": {
+            "description": "Markdown added at the end of every issue body.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "labels": {
+            "description": "Labels every issue is opened with. A label the repository does not\nhave is created by GitHub and GitLab.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "max_body_footer_chars": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_label_chars": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_labels": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_title_prefix_chars": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title_prefix": {
+            "description": "Put before every issue title, e.g. `[prod]`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "labels",
+          "max_title_prefix_chars",
+          "max_labels",
+          "max_label_chars",
+          "max_body_footer_chars"
         ],
         "type": "object"
       },
@@ -39711,6 +40386,174 @@
         ],
         "type": "object"
       },
+      "ForwardTotals": {
+        "description": "Forwarding across every DSN of the instance, since the server started\n(a DSN's counters start over when its target changes).",
+        "properties": {
+          "budget_bytes": {
+            "description": "Bytes the queue may hold before envelopes are dropped.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dropped": {
+            "description": "Envelopes not forwarded because the queue or byte budget was full.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dsns": {
+            "description": "DSNs whose target was set, or that forwarded or tried to, since the\nserver started.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "failed": {
+            "description": "Sends that failed or that the target refused.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "forwarded": {
+            "description": "Envelopes the targets accepted.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "inflight_bytes": {
+            "description": "Bytes queued or being sent now.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "dsns",
+          "forwarded",
+          "dropped",
+          "failed",
+          "inflight_bytes",
+          "budget_bytes"
+        ],
+        "type": "object"
+      },
+      "ForwardingDsnResponse": {
+        "description": "One DSN that forwards to another tracker, with its project and counts.",
+        "properties": {
+          "dropped": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dsn_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "dsn_name": {
+            "type": "string"
+          },
+          "failed": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "forwarded": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_error_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_success_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "project_name": {
+            "type": "string"
+          },
+          "project_slug": {
+            "type": "string"
+          },
+          "stats_since": {
+            "description": "When the counts began: the server's start, or the last time the\ntarget was set or changed.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "target_host": {
+            "description": "The target's host; `null` when the stored target cannot be read.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "project_id",
+          "project_name",
+          "project_slug",
+          "dsn_id",
+          "dsn_name",
+          "stats_since",
+          "forwarded",
+          "dropped",
+          "failed"
+        ],
+        "type": "object"
+      },
+      "ForwardingStatusResponse": {
+        "description": "A page of the DSNs that forward, newest first, with every forwarding\nDSN's counts added up.",
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/ForwardingDsnResponse"
+            },
+            "type": "array"
+          },
+          "page": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/ForwardTotals"
+          }
+        },
+        "required": [
+          "data",
+          "page",
+          "page_size",
+          "total_count",
+          "totals"
+        ],
+        "type": "object"
+      },
       "FullError": {
         "properties": {
           "data": {
@@ -43481,7 +44324,7 @@
         "type": "object"
       },
       "GroupResolutionState": {
-        "description": "A group resolved in the next release (ADR 111, D1.5).",
+        "description": "A group resolved in the next release (ADR 111, D1.5), in a given\nrelease (by a commit message that names it), or automatically after a\nwindow without events.",
         "properties": {
           "after_release": {
             "description": "That release's version, filled in on the single-group read.",
@@ -43498,9 +44341,24 @@
               "null"
             ]
           },
+          "auto_resolved_after_hours": {
+            "description": "Resolved automatically after this many hours without an event (the\nproject's auto-resolve window when it ran). A new event reopens it.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "in_next_release": {
-            "description": "Always true; the field exists so clients can test one value.",
+            "description": "Resolved in the next release.",
             "type": "boolean"
+          },
+          "in_release": {
+            "description": "Resolved in this release (a commit SHA for a git deployment); events\nfrom this release or a newer one reopen it.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -47910,6 +48768,15 @@
         ],
         "type": "string"
       },
+      "IngestDegradedReason": {
+        "description": "Why ingest is not taking events normally.",
+        "enum": [
+          "disk_low",
+          "backlog_full",
+          "database_unavailable"
+        ],
+        "type": "string"
+      },
       "IngestDropReason": {
         "description": "Which budget a dropped line exceeded.",
         "enum": [
@@ -49701,11 +50568,16 @@
             "description": "After a refresh: how many issues could not be read (they keep their\nlast state).",
             "minimum": 0,
             "type": "integer"
+          },
+          "opening": {
+            "description": "An issue is being opened for the group (by a rule or a person) and\nis not linked yet.",
+            "type": "boolean"
           }
         },
         "required": [
           "data",
-          "failed_refreshes"
+          "failed_refreshes",
+          "opening"
         ],
         "type": "object"
       },
@@ -62899,6 +63771,12 @@
               "null"
             ]
           },
+          "random_traces_per_check": {
+            "description": "Of `traces_per_check`, how many are picked at random.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "reason": {
             "description": "Why nothing is detected yet, when `configured` is false.",
             "type": [
@@ -62922,7 +63800,7 @@
             ]
           },
           "traces_per_check": {
-            "description": "Traces checked per project per check, the slowest first.",
+            "description": "Traces checked per project per check: the slowest, plus\n`random_traces_per_check` picked at random.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"
@@ -62937,6 +63815,7 @@
           "traces_scanned",
           "issues_found",
           "traces_per_check",
+          "random_traces_per_check",
           "check_interval_minutes",
           "detectors"
         ],
@@ -63213,6 +64092,52 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "PerformanceThresholdsResponse": {
+        "description": "A project's N+1 query detector thresholds and their allowed ranges.",
+        "properties": {
+          "default_min_repeats": {
+            "description": "The values a project that never changed them uses.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "default_min_total_ms": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "max_repeats": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "max_total_ms": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "min_repeats": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "n_plus_one_min_repeats": {
+            "description": "Iterations in a row that make a loop of queries an N+1.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "n_plus_one_min_total_ms": {
+            "description": "Milliseconds the loop's queries must add up to; faster loops are\nnot reported.",
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "n_plus_one_min_repeats",
+          "n_plus_one_min_total_ms",
+          "min_repeats",
+          "max_repeats",
+          "max_total_ms",
+          "default_min_repeats",
+          "default_min_total_ms"
+        ],
         "type": "object"
       },
       "PermissionCheck": {
@@ -66115,6 +67040,90 @@
         ],
         "type": "object"
       },
+      "ProguardMappingPageResponse": {
+        "description": "A page of the project's mappings, newest first, with the limits that\napply to them.",
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/ProguardMappingResponse"
+            },
+            "type": "array"
+          },
+          "max_mapping_bytes": {
+            "description": "Largest mapping accepted, in bytes.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_mappings": {
+            "description": "Mappings kept per project; uploading another drops the oldest.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "page": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "page_size": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_count": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "data",
+          "page",
+          "page_size",
+          "total_count",
+          "max_mappings",
+          "max_mapping_bytes"
+        ],
+        "type": "object"
+      },
+      "ProguardMappingResponse": {
+        "description": "A stored mapping, without its text.",
+        "properties": {
+          "checksum": {
+            "description": "SHA-1 of the uploaded file.",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "name": {
+            "description": "The file name the uploader sent; may be empty.",
+            "type": "string"
+          },
+          "size_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "uuid": {
+            "description": "The build's ProGuard UUID, as events name it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "uuid",
+          "name",
+          "size_bytes",
+          "checksum",
+          "created_at"
+        ],
+        "type": "object"
+      },
       "ProjectAccessResponse": {
         "properties": {
           "created_at": {
@@ -67045,6 +68054,50 @@
           "project_slug",
           "public_base_url",
           "signals"
+        ],
+        "type": "object"
+      },
+      "ProjectIngestStatus": {
+        "description": "Error ingest as one project sees it: whether this server takes its\nevents, and how often its own rate limit refused them.",
+        "properties": {
+          "accepting": {
+            "description": "Whether the server takes error events now. False while the disk is\nlow, the backlog is full or the database (which checks DSN keys) is\nunreachable; SDKs retry what is refused.",
+            "type": "boolean"
+          },
+          "counted_since": {
+            "description": "When counting began: the server's start.",
+            "format": "date-time",
+            "type": "string"
+          },
+          "last_rate_limited_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rate_limited_requests": {
+            "description": "Requests of this project refused with 429 for being over its DSN's\nper-minute limit, since `counted_since`.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/IngestDegradedReason",
+                "description": "Why ingest is degraded, the most severe first; `None` when it is not."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "accepting",
+          "rate_limited_requests",
+          "counted_since"
         ],
         "type": "object"
       },
@@ -79705,6 +80758,22 @@
         },
         "type": "object"
       },
+      "SdkEventLookupResponse": {
+        "description": "The event an SDK reported with an event ID, and its issue.",
+        "properties": {
+          "event": {
+            "$ref": "#/components/schemas/ErrorEventResponse"
+          },
+          "group": {
+            "$ref": "#/components/schemas/ErrorGroupResponse"
+          }
+        },
+        "required": [
+          "event",
+          "group"
+        ],
+        "type": "object"
+      },
       "SearchLogsRequest": {
         "properties": {
           "container_ids": {
@@ -86897,6 +87966,129 @@
         ],
         "type": "object"
       },
+      "SpoolStatus": {
+        "description": "A snapshot of the spool for the status endpoint.",
+        "properties": {
+          "accepted_events": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "accepted_records": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "database_available": {
+            "description": "Whether the digester can reach the database. While it cannot, the\nevents already in the spool wait there and are stored once it is\nback; new SDK requests are refused with 503 (and retried) unless\ntheir DSN key was checked moments before, since checking one reads\nthe database.",
+            "type": "boolean"
+          },
+          "dead_letter_dropped": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dead_lettered": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "digested_segments": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "disk_low": {
+            "description": "Whether free disk is below the configured floor. Ingest answers 503\nwhile it is.",
+            "type": "boolean"
+          },
+          "duplicate_events": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "inflight_bytes": {
+            "description": "Bytes of appends waiting for their fsync.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rejected_disk_low": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rejected_saturated": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rejected_spool_full": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rejected_write_failed": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "replayed_segments": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "retried_events": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "spool_bytes": {
+            "description": "Bytes of acknowledged events waiting on disk for the digester.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "spool_max_bytes": {
+            "description": "Disk cap of the spool, in bytes.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "torn_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "written_events": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "spool_bytes",
+          "spool_max_bytes",
+          "inflight_bytes",
+          "database_available",
+          "disk_low",
+          "accepted_records",
+          "accepted_events",
+          "rejected_saturated",
+          "rejected_spool_full",
+          "rejected_disk_low",
+          "rejected_write_failed",
+          "written_events",
+          "duplicate_events",
+          "retried_events",
+          "dead_lettered",
+          "dead_letter_dropped",
+          "torn_bytes",
+          "replayed_segments",
+          "digested_segments"
+        ],
+        "type": "object"
+      },
       "StaleSlot": {
         "properties": {
           "active": {
@@ -94057,6 +95249,23 @@
               "null"
             ]
           },
+          "min_event_count": {
+            "description": "1 to 1,000,000, or `null` to fire for any count. Omit to keep it.",
+            "format": "int32",
+            "maximum": 1000000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "min_level": {
+            "description": "`fatal`, `error`, `warning`, `info` or `debug`, or `null` for every\nlevel. Omit to keep it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "name": {
             "description": "Unique within the project (case-insensitive), trimmed, 1-255 characters.",
             "maxLength": 255,
@@ -94069,6 +95278,12 @@
           "notification_priority": {
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "open_issue": {
+            "type": [
+              "boolean",
               "null"
             ]
           },
@@ -94225,6 +95440,19 @@
           "runtime": {
             "type": [
               "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "UpdateAutoResolveRequest": {
+        "properties": {
+          "after_hours": {
+            "description": "Hours without an event before an issue is resolved, 1 to 720;\n`null` turns auto-resolve off.",
+            "format": "int32",
+            "type": [
+              "integer",
               "null"
             ]
           }
@@ -95073,6 +96301,22 @@
         },
         "type": "object"
       },
+      "UpdateDsnForwardingRequest": {
+        "properties": {
+          "forward_dsn": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SecretString",
+                "description": "The other tracker's DSN (`https://<key>@<host>/<project id>`), on a\npublic host; `null` or empty stops forwarding. Its key is a\ncredential for the other tracker, so it is never echoed back."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
       "UpdateEdgeRuleRequest": {
         "description": "Body for changing a rule. Absent fields keep their value.",
         "properties": {
@@ -95547,9 +96791,20 @@
               }
             ]
           },
+          "in_current_release": {
+            "description": "With `status: resolved` (or `action: resolve`): resolved in the\nproject's newest release. An event from it or a newer release reopens\nit; one from an older release, or with no release, does not. Fails\nwhen the project has no release yet.",
+            "type": "boolean"
+          },
           "in_next_release": {
             "description": "With `status: resolved` (or `action: resolve`): resolved in the next\nrelease. Events from the project's newest release at this moment, or\nan older one, or with no release, keep it resolved; an event from a\nnewer release reopens it. Fails when the project has no release yet.",
             "type": "boolean"
+          },
+          "in_release": {
+            "description": "With `status: resolved` (or `action: resolve`): resolved in this\nrelease (a version or commit SHA, 1 to 250 characters), seen yet or\nnot. An event from it or a newer release reopens it; one from an\nolder release, or with no release, does not. At most one of\n`in_next_release`, `in_current_release` and `in_release` is set.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "status": {
             "type": "string"
@@ -95558,6 +96813,35 @@
         "required": [
           "status"
         ],
+        "type": "object"
+      },
+      "UpdateErrorIssueTemplateRequest": {
+        "description": "The whole template: an omitted or `null` field is cleared.",
+        "properties": {
+          "body_footer": {
+            "description": "At most 2,000 characters of Markdown.",
+            "maxLength": 2000,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "labels": {
+            "description": "At most 10 labels of at most 50 characters, without commas.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title_prefix": {
+            "description": "At most 50 characters, on one line.",
+            "maxLength": 50,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "UpdateErrorSavedSearchRequest": {
@@ -96515,6 +97799,25 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "UpdatePerformanceThresholdsRequest": {
+        "properties": {
+          "n_plus_one_min_repeats": {
+            "description": "2 to 100.",
+            "format": "int32",
+            "type": "integer"
+          },
+          "n_plus_one_min_total_ms": {
+            "description": "0 to 60,000.",
+            "format": "int32",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "n_plus_one_min_repeats",
+          "n_plus_one_min_total_ms"
+        ],
         "type": "object"
       },
       "UpdatePermissionModeRequest": {
@@ -104540,6 +105843,137 @@
           }
         },
         "summary": "Create a release (stub for sentry-cli compatibility).",
+        "tags": [
+          "sentry-compat"
+        ]
+      }
+    },
+    "/0/projects/{org_slug}/{project_slug}/files/difs/assemble/": {
+      "post": {
+        "description": "Each file is answered by its checksum: `not_found` with the chunks to\nupload first, `ok` once stored, or `error` with the reason (for example\na native debug file, which is not supported).",
+        "operationId": "assemble_debug_files",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "project_slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/DifAssembleFile"
+                },
+                "propertyNames": {
+                  "type": "string"
+                },
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "$ref": "#/components/schemas/DifAssembly"
+                  },
+                  "propertyNames": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The state of each file"
+          },
+          "400": {
+            "description": "Too many files, or a malformed checksum or chunk list"
+          },
+          "401": {
+            "description": "No deployment token"
+          },
+          "403": {
+            "description": "Not a deployment token, or another project's"
+          },
+          "429": {
+            "description": "Another upload is being assembled; retry shortly"
+          }
+        },
+        "summary": "Assemble ProGuard mappings from uploaded chunks",
+        "tags": [
+          "sentry-compat"
+        ]
+      }
+    },
+    "/0/projects/{org_slug}/{project_slug}/files/dsyms/": {
+      "post": {
+        "operationId": "upload_debug_file_archive",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "org_slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "project_slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/DifInfo"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "The stored mappings"
+          },
+          "400": {
+            "description": "Not a zip of ProGuard mappings, or one is not a mapping"
+          },
+          "401": {
+            "description": "No deployment token"
+          },
+          "403": {
+            "description": "Not a deployment token, or another project's"
+          },
+          "413": {
+            "description": "Larger than 50 MiB"
+          },
+          "429": {
+            "description": "Another upload is being stored; retry shortly"
+          }
+        },
+        "summary": "Upload a zip of ProGuard mappings (`proguard/<uuid>.txt`)",
         "tags": [
           "sentry-compat"
         ]
@@ -131761,6 +133195,99 @@
         "summary": "List issues across every project visible to the caller.",
         "tags": [
           "error-tracking"
+        ],
+        "x-maturity": "beta"
+      }
+    },
+    "/error-tracking/forwarding-status": {
+      "get": {
+        "operationId": "listForwardingStatus",
+        "parameters": [
+          {
+            "description": "Page number, from 1.",
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "DSNs per page, 1 to 100.",
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForwardingStatusResponse"
+                }
+              }
+            },
+            "description": "A page of forwarding DSNs, newest first, with the totals"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "System read permission required"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Every DSN that forwards to another tracker, with its counts",
+        "tags": [
+          "dsn"
+        ],
+        "x-maturity": "beta"
+      }
+    },
+    "/error-tracking/ingest-status": {
+      "get": {
+        "operationId": "get_error_ingest_status",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorIngestStatus"
+                }
+              }
+            },
+            "description": "Spool state, refusals and forwarding counters"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "System read permission required"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "State and counters of error ingest since the server started",
+        "tags": [
+          "ingestion-health"
         ],
         "x-maturity": "beta"
       }
@@ -175558,6 +177085,137 @@
         "tags": []
       }
     },
+    "/projects/{project_id}/dsns/{dsn_id}/forwarding": {
+      "get": {
+        "operationId": "getDsnForwarding",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "DSN ID",
+            "in": "path",
+            "name": "dsn_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DsnForwardingResponse"
+                }
+              }
+            },
+            "description": "The forwarding, with its target masked"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "DSN not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Read a DSN's forwarding to another tracker",
+        "tags": [
+          "dsn"
+        ]
+      },
+      "put": {
+        "operationId": "updateDsnForwarding",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "DSN ID",
+            "in": "path",
+            "name": "dsn_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateDsnForwardingRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DsnForwardingResponse"
+                }
+              }
+            },
+            "description": "The saved forwarding, with its target masked"
+          },
+          "400": {
+            "description": "The forward DSN is malformed, private, unresolvable or this DSN itself"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "DSN not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Keep sending a DSN's envelopes to another Sentry-compatible DSN, or stop",
+        "tags": [
+          "dsn"
+        ]
+      }
+    },
     "/projects/{project_id}/dsns/{dsn_id}/regenerate": {
       "post": {
         "operationId": "regenerate_dsn",
@@ -183885,7 +185543,7 @@
             "description": "Alert rule created"
           },
           "400": {
-            "description": "Invalid field (the problem names it), including an environment_filter that is not one of the project's environments"
+            "description": "Invalid field (the problem names it), including an environment_filter that is not one of the project's environments, or open_issue while the project has no repository issues can be opened in (type `alert-rule-repository-missing`, with the `setup_path` that connects one)"
           },
           "404": {
             "description": "Project not found"
@@ -184040,7 +185698,7 @@
             "description": "Alert rule updated"
           },
           "400": {
-            "description": "Invalid field (the problem names it), including an environment_filter that is not one of the project's environments"
+            "description": "Invalid field (the problem names it), including an environment_filter that is not one of the project's environments, or turning on open_issue while the project has no repository issues can be opened in (type `alert-rule-repository-missing`, with the `setup_path` that connects one)"
           },
           "404": {
             "description": "Project not found, or the rule is not one of the project's"
@@ -184053,6 +185711,90 @@
           }
         },
         "summary": "Update an existing alert rule",
+        "tags": [
+          "error-alert-rules"
+        ],
+        "x-maturity": "beta"
+      }
+    },
+    "/projects/{project_id}/error-alert-rules/{rule_id}/fires": {
+      "get": {
+        "description": "Each fire names the error group it fired for and whether its\nnotification was sent. Fires older than the alert retention period are\ncleaned up, except a `new_issue` rule's.",
+        "operationId": "list_alert_rule_fires",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Alert rule ID",
+            "in": "path",
+            "name": "rule_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Page number, from 1.",
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Fires per page, 1 to 100.",
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AlertRuleFirePageResponse"
+                }
+              }
+            },
+            "description": "A page of the rule's fires"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Missing error_tracking:read or project access"
+          },
+          "404": {
+            "description": "Alert rule not found in the project"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "List the times an alert rule fired, newest first",
         "tags": [
           "error-alert-rules"
         ],
@@ -184279,6 +186021,135 @@
           }
         ],
         "summary": "Download an attachment",
+        "tags": [
+          "error-tracking"
+        ],
+        "x-maturity": "beta"
+      }
+    },
+    "/projects/{project_id}/error-auto-resolve": {
+      "get": {
+        "operationId": "getErrorAutoResolve",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Count the issues this window would resolve instead of the saved one.",
+            "in": "query",
+            "name": "preview_hours",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutoResolveResponse"
+                }
+              }
+            },
+            "description": "The setting and its effect now"
+          },
+          "400": {
+            "description": "preview_hours is outside 1 to 720"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "No such project"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Read the project's auto-resolve setting and how many issues it would\nresolve now.",
+        "tags": [
+          "error-tracking"
+        ],
+        "x-maturity": "beta"
+      },
+      "put": {
+        "operationId": "updateErrorAutoResolve",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateAutoResolveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutoResolveResponse"
+                }
+              }
+            },
+            "description": "The saved setting"
+          },
+          "400": {
+            "description": "after_hours is outside 1 to 720"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "No such project"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Turn auto-resolve on with a window, change the window, or turn it off.\nThe next background pass, within ten minutes, applies it.",
         "tags": [
           "error-tracking"
         ],
@@ -186347,6 +188218,119 @@
         "x-maturity": "beta"
       }
     },
+    "/projects/{project_id}/error-issue-template": {
+      "get": {
+        "operationId": "getErrorIssueTemplate",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorIssueTemplateResponse"
+                }
+              }
+            },
+            "description": "The project's issue template"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "No such project"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Read the template issues opened from the project's errors follow",
+        "tags": [
+          "error-tracking"
+        ],
+        "x-maturity": "beta"
+      },
+      "put": {
+        "operationId": "updateErrorIssueTemplate",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateErrorIssueTemplateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorIssueTemplateResponse"
+                }
+              }
+            },
+            "description": "The saved template"
+          },
+          "400": {
+            "description": "A value is too long, a label is blank, repeated or has a comma, or there are too many labels"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "No such project"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Change the template issues opened from the project's errors follow;\nissues opened from now on use it",
+        "tags": [
+          "error-tracking"
+        ],
+        "x-maturity": "beta"
+      }
+    },
     "/projects/{project_id}/error-ownership-rules": {
       "get": {
         "operationId": "list_error_ownership_rules",
@@ -186896,6 +188880,51 @@
         "x-maturity": "beta"
       }
     },
+    "/projects/{project_id}/error-tracking/ingest-status": {
+      "get": {
+        "operationId": "get_project_ingest_status",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectIngestStatus"
+                }
+              }
+            },
+            "description": "Whether ingest accepts events, and the project's rate-limit refusals"
+          },
+          "401": {
+            "description": "Not authenticated"
+          },
+          "403": {
+            "description": "Error tracking read permission or project access required"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Whether this server takes the project's error events, and how often its\nrate limit refused them",
+        "tags": [
+          "ingestion-health"
+        ],
+        "x-maturity": "beta"
+      }
+    },
     "/projects/{project_id}/error-tracking/source-control": {
       "get": {
         "operationId": "get_error_source_control",
@@ -186942,6 +188971,68 @@
           "error-tracking"
         ],
         "x-maturity": "beta"
+      }
+    },
+    "/projects/{project_id}/errors/events/by-sentry-id/{event_id}": {
+      "get": {
+        "operationId": "getErrorEventBySdkId",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Event ID the SDK returned: 32 hexadecimal digits, with or without dashes",
+            "in": "path",
+            "name": "event_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SdkEventLookupResponse"
+                }
+              }
+            },
+            "description": "The newest stored event with this ID, and its issue"
+          },
+          "400": {
+            "description": "Not an event ID"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "No stored event of this project has the ID; the Problem carries `event_id`"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Find an error event by the event ID the SDK returned for it",
+        "tags": [
+          "error-tracking"
+        ]
       }
     },
     "/projects/{project_id}/events": {
@@ -196143,6 +198234,252 @@
         "summary": "Whether performance issues are detected for a project",
         "tags": [
           "error-tracking"
+        ]
+      }
+    },
+    "/projects/{project_id}/performance-issues/thresholds": {
+      "get": {
+        "operationId": "getPerformanceThresholds",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PerformanceThresholdsResponse"
+                }
+              }
+            },
+            "description": "The thresholds in use"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "No such project"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Read the project's N+1 query detector thresholds",
+        "tags": [
+          "error-tracking"
+        ]
+      },
+      "put": {
+        "operationId": "updatePerformanceThresholds",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdatePerformanceThresholdsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PerformanceThresholdsResponse"
+                }
+              }
+            },
+            "description": "The saved thresholds"
+          },
+          "400": {
+            "description": "A threshold is out of range"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "No such project"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Change the project's N+1 query detector thresholds; the next scan uses\nthem",
+        "tags": [
+          "error-tracking"
+        ]
+      }
+    },
+    "/projects/{project_id}/proguard-mappings": {
+      "get": {
+        "operationId": "list_proguard_mappings",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Only the mapping with this ProGuard UUID.",
+            "in": "query",
+            "name": "uuid",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Page number, from 1.",
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Mappings per page, 1 to 100.",
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "int64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProguardMappingPageResponse"
+                }
+              }
+            },
+            "description": "A page of mappings, without their text"
+          },
+          "400": {
+            "description": "The uuid filter is not a UUID"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "List the project's ProGuard and R8 mappings, newest first",
+        "tags": [
+          "source-maps"
+        ]
+      }
+    },
+    "/projects/{project_id}/proguard-mappings/{mapping_id}": {
+      "delete": {
+        "description": "Crashes of that build are stored obfuscated, and say the mapping is\nmissing, until it is uploaded again. Stored crashes are unchanged.",
+        "operationId": "delete_proguard_mapping",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Mapping ID",
+            "in": "path",
+            "name": "mapping_id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Mapping deleted"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "No such mapping in this project"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Delete one of the project's ProGuard and R8 mappings",
+        "tags": [
+          "source-maps"
         ]
       }
     },
@@ -219959,6 +222296,14 @@
       "name": "error-tracking"
     },
     {
+      "description": "Error tracking auto-resolve",
+      "name": "error-tracking"
+    },
+    {
+      "description": "Error tracking event lookup",
+      "name": "error-tracking"
+    },
+    {
       "description": "Error group assignment",
       "name": "error-tracking"
     },
@@ -219975,8 +222320,16 @@
       "name": "error-tracking"
     },
     {
+      "description": "Issues opened from errors",
+      "name": "error-tracking"
+    },
+    {
       "description": "Approximate SDK-reported telemetry discards",
       "name": "ingestion-health"
+    },
+    {
+      "description": "Source map management for error symbolication",
+      "name": "source-maps"
     },
     {
       "description": "Vulnerability scan management endpoints",

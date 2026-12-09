@@ -55,6 +55,11 @@ import { resolvePluginIcon } from '@/lib/pluginIcons'
 import { TERMS, groupHref } from '@/lib/terminology'
 import { groupSectionDestinations } from '@/lib/console-scope'
 import { ALERTS_URL } from '@/lib/server-navigation'
+import {
+  firstPaletteValue,
+  issueCommandValue,
+  shortIdCommand,
+} from '@/lib/command-short-id'
 import { isSettingsSidebarRoute } from '@/components/dashboard/primary-navigation'
 import { openOperationsTray } from '@/components/operations/operations-tray-store'
 import { CLUSTER_DNS_URL, WORKER_NODES_URL } from '@/lib/worker-nodes'
@@ -73,7 +78,9 @@ import {
   HeartPulse,
   BadgeCheck,
   BarChart3,
+  AlertOctagon,
   Bell,
+  FileCode,
   BellPlus,
   Bot,
   Box,
@@ -1250,6 +1257,20 @@ export const projectNavItems: NavigationItem[] = [
     ],
   },
   {
+    title: 'Source maps and mappings',
+    url: 'errors/source-maps',
+    icon: FileCode,
+    keywords: [
+      'source maps',
+      'proguard',
+      'r8',
+      'android',
+      'mapping.txt',
+      'deobfuscate',
+      'symbolicate',
+    ],
+  },
+  {
     title: 'Error alert rules',
     url: 'errors/alert-rules',
     icon: Bell,
@@ -1383,6 +1404,12 @@ export function CommandPalette() {
     const match = location.pathname.match(/^\/projects\/([^/]+)/)
     return match ? match[1] : null
   }, [location.pathname])
+
+  // A typed short ID (SHOP-12) opens its issue from anywhere.
+  const issueCommand = useMemo(
+    () => shortIdCommand(search, projects),
+    [search, projects]
+  )
 
   const currentProject = useMemo(() => {
     if (!currentProjectSlug) return null
@@ -1973,10 +2000,13 @@ export function CommandPalette() {
   // Enter target) on a stale row. Driving `value` ourselves keeps the two in
   // sync on every keystroke.
   const firstResultValue = search
-    ? (visibleResults[0]?.key ??
-      (visibleLocalMatches[0]
-        ? `local-${visibleLocalMatches[0].item.id}`
-        : undefined))
+    ? firstPaletteValue(
+        issueCommand,
+        visibleResults[0]?.key ??
+          (visibleLocalMatches[0]
+            ? `local-${visibleLocalMatches[0].item.id}`
+            : undefined)
+      )
     : undefined
   useEffect(() => {
     // cmdk is the external widget being synchronised here: its highlight has
@@ -2164,6 +2194,22 @@ export function CommandPalette() {
               queries={sampleQueries}
               onSelect={setSearch}
             />
+          )}
+
+          {issueCommand && (
+            <CommandGroup heading="Issue">
+              <CommandItem
+                value={issueCommandValue(issueCommand)}
+                onSelect={() => runCommand(() => navigate(issueCommand.url))}
+                className="flex items-center gap-2"
+              >
+                <AlertOctagon className="size-4 text-muted-foreground" />
+                <span className="truncate">{issueCommand.title}</span>
+                <span className="ml-auto shrink-0 pl-2 text-xs text-muted-foreground">
+                  {issueCommand.project}
+                </span>
+              </CommandItem>
+            </CommandGroup>
           )}
 
           {/* Typing: one list, best match first, regardless of section. The

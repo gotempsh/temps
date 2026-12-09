@@ -65,6 +65,7 @@ describe('command navigation catalog', () => {
       '/settings/service-healthchecks',
       '/settings/traefik-discovery',
       '/settings/otel-pipeline',
+      '/settings/error-ingest',
       '/settings/plugins',
       AUDIT_LOGS_URL,
     ]) {

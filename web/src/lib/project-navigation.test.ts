@@ -159,7 +159,7 @@ describe('resolveProjectLocation', () => {
     const maps = resolveProjectLocation('errors/source-maps')
     expect(maps.section.id).toBe('errors')
     expect(maps.tab.title).toBe('Settings')
-    expect(maps.view?.title).toBe('Source maps')
+    expect(maps.view?.title).toBe('Source maps and mappings')
     const replay = resolveProjectLocation('analytics/replays/abc')
     expect(replay.tab.title).toBe('Visitors')
     expect(replay.view?.title).toBe('Sessions')

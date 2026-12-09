@@ -9,8 +9,11 @@ const STATUS_WORDS: Record<string, string> = {
   unresolved: 'reopened',
 }
 
-function groupList(ids: number[] | undefined): string {
-  const list = (ids ?? []).map((id) => `#${id}`)
+function groupList(
+  ids: number[] | undefined,
+  shortIds: Record<string, string> | undefined
+): string {
+  const list = (ids ?? []).map((id) => shortIds?.[String(id)] ?? `#${id}`)
   return list.length > 0 ? list.join(', ') : 'another group'
 }
 
@@ -30,7 +33,11 @@ export function describeActivity(entry: ErrorGroupActivityResponse): string {
       return 'commented'
     case 'status_changed': {
       const word = STATUS_WORDS[details.status ?? ''] ?? 'changed the status of'
-      const suffix = details.in_next_release ? ' in the next release' : ''
+      const suffix = details.in_next_release
+        ? ' in the next release'
+        : details.status === 'resolved' && details.release
+          ? ` in release ${details.release}`
+          : ''
       const bulk = details.bulk ? ' (bulk action)' : ''
       return `${word} the group${suffix}${bulk}`
     }
@@ -49,15 +56,35 @@ export function describeActivity(entry: ErrorGroupActivityResponse): string {
       }
       return `assigned the group to ${details.assignee_name ?? `user #${details.assignee.id}`}`
     case 'merged':
-      return `merged ${groupList(details.group_ids)} into this group${fingerprints(details.fingerprints)}`
+      return `merged ${groupList(details.group_ids, details.group_short_ids)} into this group${fingerprints(details.fingerprints)}`
     case 'unmerged':
-      return `took the merge with ${groupList(details.group_ids)} apart${fingerprints(details.fingerprints)}`
+      return `took the merge with ${groupList(details.group_ids, details.group_short_ids)} apart${fingerprints(details.fingerprints)}`
     case 'split':
-      return `split fingerprints between this group and ${groupList(details.group_ids)}${fingerprints(details.fingerprints)}`
+      return `split fingerprints between this group and ${groupList(details.group_ids, details.group_short_ids)}${fingerprints(details.fingerprints)}`
     case 'issue_linked':
       return `linked ${details.issue_title ?? details.issue_url ?? 'an issue'}`
     case 'issue_unlinked':
       return `unlinked ${details.issue_title ?? details.issue_url ?? 'an issue'}`
+    case 'resolved_by_commit': {
+      const commit = details.commit
+        ? `Commit ${details.commit.slice(0, 7)}`
+        : 'A commit'
+      const named = details.short_id ? ` (it names ${details.short_id})` : ''
+      return `${commit} resolved this group${named}`
+    }
+    case 'auto_resolved': {
+      const hours = details.inactive_hours
+      const window =
+        hours === null || hours === undefined
+          ? 'a period'
+          : `${hours} hour${hours === 1 ? '' : 's'}`
+      return `Resolved automatically after ${window} without events`
+    }
+    case 'alert_fired': {
+      const rule =
+        details.rule_name ?? (details.rule_id ? `#${details.rule_id}` : '')
+      return rule ? `Alert rule ${rule} fired` : 'An alert rule fired'
+    }
     default:
       return 'changed the group'
   }
@@ -67,7 +94,15 @@ export function describeActivity(entry: ErrorGroupActivityResponse): string {
 export function activityActor(
   entry: ErrorGroupActivityResponse
 ): string | null {
-  if (entry.kind === 'regressed') return null
+  // An event, a commit, an alert rule or the auto-resolve setting did it,
+  // not a person.
+  if (
+    entry.kind === 'regressed' ||
+    entry.kind === 'resolved_by_commit' ||
+    entry.kind === 'auto_resolved' ||
+    entry.kind === 'alert_fired'
+  )
+    return null
   // An ownership rule, not a person, assigned the group.
   if (entry.kind === 'assigned' && entry.details?.ownership_rule) return null
   return entry.actor_name ?? 'Someone'
@@ -82,4 +117,14 @@ export function commentPreview(
   const words = text.length > 40 ? `${text.slice(0, 40).trimEnd()}…` : text
   const quoted = words ? `"${words}"` : 'comment'
   return actor ? `${actor}'s ${quoted}` : quoted
+}
+
+/** The rule page an `alert_fired` entry links to, when the rule is known. */
+export function activityRuleHref(
+  entry: ErrorGroupActivityResponse,
+  projectSlug: string | undefined
+): string | null {
+  const ruleId = entry.details?.rule_id
+  if (entry.kind !== 'alert_fired' || !ruleId || !projectSlug) return null
+  return `/projects/${projectSlug}/errors/alert-rules/${ruleId}`
 }

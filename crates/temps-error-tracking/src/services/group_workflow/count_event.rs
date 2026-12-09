@@ -41,7 +41,11 @@ pub(crate) fn user_key(event: &CreateErrorEventData) -> Option<String> {
 ///
 /// - `resolved` reopens to `unresolved`, as before, unless it was resolved in
 ///   the next release (D1.5): then only an event from a release newer than
-///   the one it was resolved after reopens it.
+///   the one it was resolved after reopens it. Resolved in a release, only
+///   an event from that release or a newer one reopens it; while that
+///   release is unknown, nothing does. Releases compare with
+///   `error_release_cmp`: deployment time, else semantic version, else
+///   first seen.
 /// - `ignored` with no condition reopens to `unresolved`, as before.
 /// - `ignored` with conditions stays `ignored` until any one is met: the time
 ///   has passed, `total_count` reached the target, or enough new distinct
@@ -76,20 +80,35 @@ pub(crate) async fn count_event_in_group<C: ConnectionTrait>(
         }
     }
 
+    if previous_status == "resolved" {
+        // Before comparing: a release named before it shipped takes its
+        // deployment's time, so the comparison below sees the real order.
+        super::next_release::adopt_deployment_order(tx, group_id, event.release_version.as_deref())
+            .await?;
+    }
+
     let status: String = tx
         .query_one(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             "UPDATE error_groups SET \
                total_count = total_count + 1, \
+               first_seen = LEAST(first_seen, $2), \
                last_seen = GREATEST(last_seen, $2), \
                updated_at = NOW(), \
                ignore_user_count = ignore_user_count + $3, \
                status = CASE \
+                 WHEN status = 'resolved' AND resolved_in_release IS NOT NULL AND NOT EXISTS ( \
+                   SELECT 1 FROM error_releases r \
+                   JOIN error_releases f ON f.project_id = r.project_id \
+                     AND f.version = error_groups.resolved_in_release \
+                   WHERE r.project_id = error_groups.project_id AND r.version = $4 \
+                     AND error_release_cmp(r, f) >= 0) \
+                   THEN 'resolved' \
                  WHEN status = 'resolved' AND resolved_in_next_release AND NOT EXISTS ( \
                    SELECT 1 FROM error_releases r \
                    LEFT JOIN error_releases b ON b.id = error_groups.resolved_in_release_after_id \
                    WHERE r.project_id = error_groups.project_id AND r.version = $4 \
-                     AND (b.id IS NULL OR (r.released_at, r.id) > (b.released_at, b.id))) \
+                     AND (b.id IS NULL OR error_release_cmp(r, b) > 0)) \
                    THEN 'resolved' \
                  WHEN status = 'resolved' THEN 'unresolved' \
                  WHEN status = 'ignored' AND ( \
@@ -143,8 +162,8 @@ pub(crate) async fn clear_ignore_conditions_many<C: ConnectionTrait>(
         DatabaseBackend::Postgres,
         "UPDATE error_groups SET ignore_until = NULL, ignore_until_event_count = NULL, \
          ignore_until_user_count = NULL, ignore_user_count = 0, ignore_forever = FALSE, \
-         resolved_in_next_release = FALSE, resolved_in_release_after_id = NULL \
-         WHERE id = ANY($1)",
+         resolved_in_next_release = FALSE, resolved_in_release_after_id = NULL, \
+         resolved_in_release = NULL WHERE id = ANY($1)",
         [group_ids.to_vec().into()],
     ))
     .await?;

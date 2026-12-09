@@ -41,6 +41,17 @@ import { ArrowLeft } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { useForm, useWatch } from 'react-hook-form'
 import { useLocation, useNavigate, useParams } from 'react-router'
+import {
+  ANY_LEVEL,
+  EVENT_LEVELS,
+  levelThresholdLabel,
+  MAX_MIN_EVENT_COUNT,
+  NO_RULE_ACTIONS,
+  parseMinEventCount,
+  ruleActionsFromRule,
+  ruleActionsSchema,
+} from '@/components/error-tracking/alert-rule-actions'
+import { OpenIssueField } from '@/components/error-tracking/OpenIssueField'
 import { useGoBack } from '@/hooks/useGoBack'
 import { toast } from 'sonner'
 import { z } from 'zod'
@@ -119,6 +130,7 @@ const alertRuleSchema = z
     environment_filter: z.number().nullable().optional(),
     error_level_filter: z.string().nullable().optional(),
     enabled: z.boolean(),
+    ...ruleActionsSchema.shape,
   })
   .superRefine(refineTriggerConfig)
 
@@ -139,6 +151,7 @@ const NEW_RULE_DEFAULTS: AlertRuleFormData = {
   environment_filter: null,
   error_level_filter: null,
   enabled: true,
+  ...NO_RULE_ACTIONS,
 }
 
 export function AlertRuleForm({ projectId, projectName }: AlertRuleFormProps) {
@@ -185,6 +198,7 @@ export function AlertRuleForm({ projectId, projectName }: AlertRuleFormProps) {
           environment_filter: existingRule.environment_filter ?? null,
           error_level_filter: existingRule.error_level_filter ?? null,
           enabled: existingRule.enabled,
+          ...ruleActionsFromRule(existingRule),
         },
         draft
       )
@@ -258,6 +272,9 @@ export function AlertRuleForm({ projectId, projectName }: AlertRuleFormProps) {
           environment_filter: data.environment_filter,
           error_level_filter: data.error_level_filter,
           enabled: data.enabled,
+          open_issue: data.open_issue,
+          min_event_count: data.min_event_count,
+          min_level: data.min_level,
         },
       })
     } else {
@@ -272,6 +289,9 @@ export function AlertRuleForm({ projectId, projectName }: AlertRuleFormProps) {
           environment_filter: data.environment_filter,
           error_level_filter: data.error_level_filter,
           enabled: data.enabled,
+          open_issue: data.open_issue,
+          min_event_count: data.min_event_count,
+          min_level: data.min_level,
         } as CreateAlertRuleRequest,
       })
     }
@@ -336,7 +356,11 @@ export function AlertRuleForm({ projectId, projectName }: AlertRuleFormProps) {
             onLeave={() => saveFormDraft(draftKey, form.getValues())}
           />
           <Form {...form}>
-            <form onSubmit={form.handleSubmit(onSubmit)} className="space-y-6">
+            <form
+              noValidate
+              onSubmit={form.handleSubmit(onSubmit)}
+              className="space-y-6"
+            >
               <FormField
                 control={form.control}
                 name="name"
@@ -556,6 +580,88 @@ export function AlertRuleForm({ projectId, projectName }: AlertRuleFormProps) {
                       Only trigger for errors of this exception type
                     </FormDescription>
                     <FormMessage />
+                  </FormItem>
+                )}
+              />
+
+              <FormField
+                control={form.control}
+                name="min_level"
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>Minimum level</FormLabel>
+                    <Select
+                      value={field.value ?? ANY_LEVEL}
+                      onValueChange={(v) =>
+                        field.onChange(v === ANY_LEVEL ? null : v)
+                      }
+                    >
+                      <FormControl>
+                        <SelectTrigger className="w-full sm:w-[200px]">
+                          <SelectValue />
+                        </SelectTrigger>
+                      </FormControl>
+                      <SelectContent>
+                        <SelectItem value={ANY_LEVEL}>Every level</SelectItem>
+                        {EVENT_LEVELS.map((level) => (
+                          <SelectItem
+                            key={level}
+                            value={level}
+                            className="capitalize"
+                          >
+                            {levelThresholdLabel(level)}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                    <FormDescription>
+                      An event that names no level counts as error
+                    </FormDescription>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+
+              <FormField
+                control={form.control}
+                name="min_event_count"
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>Minimum events</FormLabel>
+                    <FormControl>
+                      <Input
+                        type="number"
+                        inputMode="numeric"
+                        min={1}
+                        max={MAX_MIN_EVENT_COUNT}
+                        placeholder="Any count"
+                        className="w-full sm:w-[200px]"
+                        value={field.value ?? ''}
+                        onChange={(e) =>
+                          field.onChange(parseMinEventCount(e.target.value))
+                        }
+                      />
+                    </FormControl>
+                    <FormDescription>
+                      Only fire once the group has at least this many events
+                    </FormDescription>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+
+              <FormField
+                control={form.control}
+                name="open_issue"
+                render={({ field }) => (
+                  <FormItem>
+                    <OpenIssueField
+                      projectId={projectId}
+                      projectSlug={slug}
+                      checked={field.value}
+                      onCheckedChange={field.onChange}
+                      onLeave={() => saveFormDraft(draftKey, form.getValues())}
+                    />
                   </FormItem>
                 )}
               />

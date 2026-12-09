@@ -56,6 +56,17 @@ pub enum SourceControlError {
     },
     #[error("Source control lookup for project {project_id} failed: {reason}")]
     Lookup { project_id: i32, reason: String },
+    /// A write whose outcome is unknown: the request may have been applied
+    /// (a timeout or a 5xx after it was sent). Never retried blindly; the
+    /// caller checks what the provider holds first.
+    #[error("{provider} may or may not have applied {operation} on {repository} for project {project_id}: {reason}")]
+    Ambiguous {
+        project_id: i32,
+        provider: String,
+        repository: String,
+        operation: &'static str,
+        reason: String,
+    },
 }
 
 /// The repository of a project.
@@ -124,13 +135,26 @@ pub trait ProjectSourceControl: Send + Sync {
         project_id: i32,
     ) -> Result<Option<ProjectRepository>, SourceControlError>;
 
-    /// Open an issue in the project's repository.
+    /// Open an issue in the project's repository, with `labels` (none when
+    /// empty; a label the repository does not have is created by GitHub and
+    /// GitLab).
     async fn create_issue(
         &self,
         project_id: i32,
         title: &str,
         body: &str,
+        labels: &[String],
     ) -> Result<RepositoryIssue, SourceControlError>;
+
+    /// The newest issue of the project's repository whose body contains
+    /// `marker`, among the most recently opened ones; `None` when none
+    /// does. Used after an ambiguous `create_issue` to find the issue it
+    /// may have opened.
+    async fn find_issue_with_marker(
+        &self,
+        project_id: i32,
+        marker: &str,
+    ) -> Result<Option<RepositoryIssue>, SourceControlError>;
 
     /// Read an issue of the project's repository.
     async fn issue(

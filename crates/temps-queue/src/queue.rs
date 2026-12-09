@@ -591,6 +591,7 @@ mod tests {
             rollback_from_deployment_id: None,
             target_environment_id: None,
             recovery_of_deployment_id: None,
+            commits: Vec::new(),
         };
 
         // Publish job
@@ -749,6 +750,7 @@ mod tests {
             rollback_from_deployment_id: None,
             target_environment_id: None,
             recovery_of_deployment_id: None,
+            commits: Vec::new(),
         });
 
         let cert_job = Job::ProvisionCertificate(ProvisionCertificateJob {

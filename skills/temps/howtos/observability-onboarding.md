@@ -16,6 +16,19 @@ continue without changes. Explain that instrumentation changes dependencies and
 source files but Temps supplies destinations to applications deployed through
 Temps.
 
+Decide first whether Temps deploys the app. If it does, the destinations and
+credentials are injected into its container at runtime (`SENTRY_DSN`, the
+`OTEL_EXPORTER_OTLP_*` variables, and same-origin `/api/_temps` for
+analytics), and the work is only to add and initialize the SDKs. Do not create
+DSNs, analytics ingest keys or API keys, and do not push them as environment
+variables. Injected variables are not listed by `environments vars list`, so
+their absence there proves nothing. `projects get-ingest-setup` and the
+console's "Not hosted on Temps" setup are for apps hosted elsewhere. One
+exception: a project that is itself a Temps console or API (its
+`serves_own_temps_api` setting is on) receives `/api/_temps/*` and
+`/api/otel/*` itself, so browser analytics reaches Temps only if the app
+handles those paths.
+
 ## 2. Apply shared hygiene
 
 Read [../references/observability/hygiene.md](../references/observability/hygiene.md).
@@ -44,9 +57,20 @@ actually a polyglot service.
 4. Capture a handled exception whose message begins
    `temps-skill-verification` when error tracking was added.
 5. Exercise a normal request and locate its trace when tracing was added.
+   Spans are batched; allow a few seconds before querying.
 6. Query the Temps UI or read-only CLI command for the target project.
 7. Remove temporary verification triggers from application code while keeping
    the resulting test evidence in the report.
 
+Each pillar that was added needs its own evidence; a working analytics event
+says nothing about errors or traces. Report any pillar you could not verify as
+unverified, not as configured.
+
 If delivery fails, diagnose SDK initialization, endpoint/protocol, target
 project, credential type, rate limits, quota, and proxy routing in that order.
+For traces that never arrive, check first that no other library (Sentry's
+JavaScript SDKs from v8 on) installed the tracer provider; see
+[tracing.md](../references/observability/tracing.md#nodejs-and-nextjs-serverapi-routes).
+Never test delivery by rebuilding an OTLP request from the injected headers by
+hand; see
+[the header list gotcha](../references/observability/tracing.md#the-headers-variable-is-a-list).

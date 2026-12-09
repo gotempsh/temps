@@ -1059,6 +1059,269 @@ async fn test_e2e_invalid_api_key_returns_401() {
     );
 }
 
+// ── Deployment token (`dt_`) ingest ─────────────────────────────────
+//
+// A deployment authenticates OTLP export with its own `TEMPS_API_TOKEN`,
+// through `OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20<token>,...`.
+// The ingest routes confine the token to its project and environment; they
+// grant nothing else.
+
+/// An environment of `project_id`, for binding a deployment token to.
+async fn insert_environment(db: &sea_orm::DatabaseConnection, project_id: i32, slug: &str) -> i32 {
+    temps_entities::environments::ActiveModel {
+        project_id: Set(project_id),
+        name: Set(slug.to_string()),
+        slug: Set(slug.to_string()),
+        subdomain: Set(format!("{slug}-{project_id}")),
+        host: Set(format!("{slug}-{project_id}.example.test")),
+        upstreams: Set(temps_entities::upstream_config::UpstreamList::default()),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("insert environment")
+    .id
+}
+
+/// A second project, to hold a token that is not the caller's.
+async fn insert_project(db: &sea_orm::DatabaseConnection, slug: &str) -> i32 {
+    temps_entities::projects::ActiveModel {
+        name: Set(slug.to_string()),
+        repo_name: Set(slug.to_string()),
+        repo_owner: Set("example-org".into()),
+        directory: Set("/".into()),
+        main_branch: Set("main".into()),
+        preset: Set(temps_entities::preset::Preset::Dockerfile),
+        slug: Set(slug.to_string()),
+        is_deleted: Set(false),
+        is_public_repo: Set(false),
+        attack_mode: Set(false),
+        error_source_context_enabled: Set(false),
+        error_source_root: Set(None),
+        enable_preview_environments: Set(false),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("insert project")
+    .id
+}
+
+/// Store a deployment token with a known plaintext, bound to `project_id`
+/// and `environment_id`, and return the plaintext.
+async fn insert_deployment_token(
+    db: &sea_orm::DatabaseConnection,
+    project_id: i32,
+    environment_id: i32,
+    token: &str,
+    is_active: bool,
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(token.as_bytes());
+    temps_entities::deployment_tokens::ActiveModel {
+        project_id: Set(project_id),
+        environment_id: Set(Some(environment_id)),
+        deployment_id: Set(None),
+        name: Set(format!("deployment-token-{}", &token[3..15])),
+        token_hash: Set(hex::encode(hasher.finalize())),
+        token_prefix: Set(token[..8].into()),
+        is_active: Set(is_active),
+        expires_at: Set(expires_at),
+        ..Default::default()
+    }
+    .insert(db)
+    .await
+    .expect("insert deployment token");
+    token.to_string()
+}
+
+/// POST an OTLP protobuf body with the given `Authorization` value and
+/// return the status and body text.
+async fn post_otlp(
+    router: &axum::Router,
+    uri: &str,
+    authorization: &str,
+    body: Vec<u8>,
+) -> (StatusCode, String) {
+    let response = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/x-protobuf")
+                .header("authorization", authorization)
+                .header("x-temps-project-slug-hex", hex::encode("e2e-test-project"))
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+/// A deployment's own token ingests every signal into its project, with the
+/// `Authorization` bytes OTLP exporters send for the variables a deployment
+/// gets: decoded (`Bearer <token>`, what the Node, Python and Next.js
+/// exporters send), literal (`Bearer%20<token>`), and with the scheme in
+/// another case (`bearer <token>`, refused with a "missing token" 401
+/// before the scheme was matched case-insensitively).
+#[tokio::test]
+async fn test_e2e_deployment_token_ingests_every_signal() {
+    let Some((db, router, project_id)) = setup_e2e().await else {
+        return;
+    };
+    let environment_id = insert_environment(db.db.as_ref(), project_id, "production").await;
+    let token = insert_deployment_token(
+        db.db.as_ref(),
+        project_id,
+        environment_id,
+        "dt_DeploymentTokenIngest0123456789abcdefAB",
+        true,
+        None,
+    )
+    .await;
+
+    for authorization in [
+        format!("Bearer {token}"),
+        format!("Bearer%20{token}"),
+        format!("bearer {token}"),
+    ] {
+        for (uri, body) in [
+            (
+                "/otel/v1/traces",
+                build_trace_request(&[0xD7; 16], "deployed-app").encode_to_vec(),
+            ),
+            (
+                "/otel/v1/metrics",
+                build_metrics_request("deployed-app").encode_to_vec(),
+            ),
+            (
+                "/otel/v1/logs",
+                build_logs_request("deployed-app", "deployed log line", 9).encode_to_vec(),
+            ),
+        ] {
+            let (status, body) = post_otlp(&router, uri, &authorization, body).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{uri} with authorization {:?}: {body}",
+                authorization.replace(&token, "<token>")
+            );
+        }
+    }
+
+    // The path-based route, with the token's own project and environment.
+    let (status, body) = post_otlp(
+        &router,
+        &format!("/otel/v1/{project_id}/{environment_id}/1/traces"),
+        &format!("Bearer {token}"),
+        build_trace_request(&[0xD8; 16], "deployed-app").encode_to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "path route: {body}");
+}
+
+/// A deployment token stays confined to its project and environment, and
+/// stops working once revoked or expired.
+#[tokio::test]
+async fn test_e2e_deployment_token_refused_outside_its_binding() {
+    let Some((db, router, project_id)) = setup_e2e().await else {
+        return;
+    };
+    let conn = db.db.as_ref();
+    let environment_id = insert_environment(conn, project_id, "production").await;
+    let other_environment_id = insert_environment(conn, project_id, "staging").await;
+    let token = insert_deployment_token(
+        conn,
+        project_id,
+        environment_id,
+        "dt_BoundToProductionOnly0123456789abcdefAB",
+        true,
+        None,
+    )
+    .await;
+
+    let other_project_id = insert_project(conn, "other-project").await;
+    let other_project_environment_id =
+        insert_environment(conn, other_project_id, "production").await;
+    let other_project_token = insert_deployment_token(
+        conn,
+        other_project_id,
+        other_project_environment_id,
+        "dt_AnotherProjectsToken0123456789abcdefABC",
+        true,
+        None,
+    )
+    .await;
+    let revoked = insert_deployment_token(
+        conn,
+        project_id,
+        environment_id,
+        "dt_RevokedDeploymentToken0123456789abcdefA",
+        false,
+        None,
+    )
+    .await;
+    let expired = insert_deployment_token(
+        conn,
+        project_id,
+        environment_id,
+        "dt_ExpiredDeploymentToken0123456789abcdefA",
+        true,
+        Some(chrono::Utc::now() - chrono::Duration::hours(1)),
+    )
+    .await;
+
+    let cases = [
+        (
+            format!("/otel/v1/{project_id}/{environment_id}/1/traces"),
+            other_project_token.clone(),
+            format!(
+                "Token is bound to project {other_project_id} but path specifies project {project_id}"
+            ),
+        ),
+        (
+            format!("/otel/v1/{project_id}/{other_environment_id}/1/traces"),
+            token.clone(),
+            format!(
+                "Token is bound to environment {environment_id} but path specifies environment {other_environment_id}"
+            ),
+        ),
+        (
+            "/otel/v1/traces".to_string(),
+            revoked,
+            "Invalid or expired deployment token".to_string(),
+        ),
+        (
+            "/otel/v1/traces".to_string(),
+            expired,
+            "Invalid or expired deployment token".to_string(),
+        ),
+    ];
+    for (uri, credential, detail) in cases {
+        let (status, body) = post_otlp(
+            &router,
+            &uri,
+            &format!("Bearer {credential}"),
+            build_trace_request(&[0xD9; 16], "deployed-app").encode_to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}: {body}");
+        let problem: serde_json::Value = serde_json::from_str(&body).expect("problem JSON");
+        assert_eq!(problem["title"], "Authentication Failed", "{uri}: {body}");
+        assert!(
+            problem["detail"]
+                .as_str()
+                .is_some_and(|text| text.contains(&detail)),
+            "{uri}: expected detail containing {detail:?}, got {body}"
+        );
+    }
+}
+
 // ── Route tests for the ingest-errors + pipeline-history endpoints ──
 //
 // Both are read-only, system-scoped (no project parameter) and guarded by

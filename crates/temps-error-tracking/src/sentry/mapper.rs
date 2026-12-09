@@ -204,6 +204,7 @@ pub fn convert_sentry_event_to_error_data(
     Ok(CreateErrorEventData {
         issue_type: None,
         dedup_key: None,
+        received_at: None,
         grouping_key: None,
         source: Some("sentry".to_string()),
         raw_sentry_event: Some(raw_event.clone()),
