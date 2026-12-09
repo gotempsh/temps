@@ -2343,6 +2343,182 @@
         ],
         "type": "object"
       },
+      "AddressRecordAvailability": {
+        "description": "Whether Temps can write a domain's address record through a provider.",
+        "enum": [
+          "ready",
+          "no_provider",
+          "no_zone",
+          "outside_scope",
+          "provider_cannot_write",
+          "no_public_address",
+          "wildcard"
+        ],
+        "type": "string"
+      },
+      "AddressRecordCreated": {
+        "description": "The record Temps wrote.",
+        "properties": {
+          "name": {
+            "example": "app.example.com",
+            "type": "string"
+          },
+          "provider": {
+            "$ref": "#/components/schemas/AddressRecordProvider"
+          },
+          "proxied": {
+            "type": "boolean"
+          },
+          "record_type": {
+            "example": "A",
+            "type": "string"
+          },
+          "value": {
+            "example": "203.0.113.10",
+            "type": "string"
+          },
+          "zone": {
+            "example": "example.com",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "record_type",
+          "value",
+          "proxied",
+          "provider",
+          "zone"
+        ],
+        "type": "object"
+      },
+      "AddressRecordPlan": {
+        "description": "The address record a domain needs, and whether Temps can write it.",
+        "properties": {
+          "availability": {
+            "$ref": "#/components/schemas/AddressRecordAvailability"
+          },
+          "domain_id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "name": {
+            "description": "The record's fully qualified name: the domain.",
+            "example": "app.example.com",
+            "type": "string"
+          },
+          "provider": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AddressRecordProvider",
+                "description": "The provider that would write the record."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "proxy": {
+            "$ref": "#/components/schemas/AddressRecordProxy"
+          },
+          "reason": {
+            "description": "Why the record cannot be written automatically; `None` when ready.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "record_scope": {
+            "description": "The provider's record scope; empty for whole zones.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "record_type": {
+            "description": "`A` for an IPv4 server address, `AAAA` for IPv6.",
+            "example": "A",
+            "type": "string"
+          },
+          "setup_path": {
+            "description": "Where to fix it in the console, when a setting would.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "value": {
+            "description": "The server's public address, `None` when it cannot be detected.",
+            "example": "203.0.113.10",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "zone": {
+            "description": "The provider zone the record would be written in.",
+            "example": "example.com",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "domain_id",
+          "name",
+          "record_type",
+          "availability",
+          "record_scope",
+          "proxy"
+        ],
+        "type": "object"
+      },
+      "AddressRecordProvider": {
+        "properties": {
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "provider_type": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "provider_type"
+        ],
+        "type": "object"
+      },
+      "AddressRecordProxy": {
+        "description": "Whether the record can be proxied (a CDN in front, e.g. Cloudflare's\norange cloud), and what the console should say about it.",
+        "properties": {
+          "default_proxied": {
+            "description": "What Temps writes when the caller does not choose: always DNS only.",
+            "type": "boolean"
+          },
+          "note": {
+            "description": "Why DNS only is the default, or why proxying is unavailable.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "supported": {
+            "description": "The provider can proxy this record.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "supported",
+          "default_proxied"
+        ],
+        "type": "object"
+      },
       "AddressScope": {
         "description": "Who can reach an address.",
         "enum": [
@@ -19104,6 +19280,19 @@
         ],
         "type": "object"
       },
+      "CreateAddressRecordRequest": {
+        "description": "Create the address record.",
+        "properties": {
+          "proxied": {
+            "description": "Proxy the record through the provider's CDN (Cloudflare's orange\ncloud). Defaults to DNS only, which HTTP-01 needs to reach this\nserver directly.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "CreateAlertRuleRequest": {
         "properties": {
           "cooldown_minutes": {
@@ -20030,6 +20219,16 @@
           "provider_type": {
             "$ref": "#/components/schemas/DnsProviderType",
             "description": "Provider type"
+          },
+          "record_scope": {
+            "description": "Limit what Temps may touch through this provider to these domains\nand the names under them (\"delegated subdomain\"). Empty or absent:\nevery record in the zones it manages.",
+            "example": [
+              "apps.example.com"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -29078,6 +29277,16 @@
           "provider_type": {
             "type": "string"
           },
+          "record_scope": {
+            "description": "The domains Temps may touch through this provider, each with the\nnames under it. Empty: every record in the zones it manages.",
+            "example": [
+              "apps.example.com"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "updated_at": {
             "type": "string"
           }
@@ -29089,6 +29298,7 @@
           "credentials",
           "is_active",
           "flat_hostnames_supported",
+          "record_scope",
           "created_at",
           "updated_at"
         ],
@@ -96309,6 +96519,19 @@
               "string",
               "null"
             ]
+          },
+          "record_scope": {
+            "description": "New record scope: the domains Temps may touch through this provider,\neach with the names under it. An empty list removes the limit;\nabsent leaves it as it is.",
+            "example": [
+              "apps.example.com"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -130417,6 +130640,200 @@
           }
         ],
         "summary": "List on-demand TLS certificate attempts",
+        "tags": [
+          "Domains"
+        ]
+      }
+    },
+    "/domains/{domain_id}/address-record": {
+      "get": {
+        "operationId": "get_address_record_plan",
+        "parameters": [
+          {
+            "description": "Domain ID",
+            "in": "path",
+            "name": "domain_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AddressRecordPlan"
+                }
+              }
+            },
+            "description": "What Temps would write, or why it cannot"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Domain not found"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "The address record a domain needs for HTTP-01, and whether a configured\nDNS provider can create it (and if not, why).",
+        "tags": [
+          "Domains"
+        ]
+      },
+      "post": {
+        "operationId": "create_address_record",
+        "parameters": [
+          {
+            "description": "Domain ID",
+            "in": "path",
+            "name": "domain_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateAddressRecordRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AddressRecordCreated"
+                }
+              }
+            },
+            "description": "Record created (or already in place)"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "No provider or zone, a wildcard domain, a name outside the provider's record scope, or a proxy the record cannot have"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "Domain not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "A record Temps does not own exists at the name; the detail names it and its value"
+          },
+          "502": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The DNS provider failed"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "The server's public address could not be detected"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Create the domain's A (or AAAA) record, pointing at this server, through\nthe DNS provider that manages its zone. Never overwrites a record Temps\ndoes not own, and never touches a name outside the provider's record\nscope.",
         "tags": [
           "Domains"
         ]

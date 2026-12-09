@@ -6,6 +6,7 @@ import type { QueryClient, QueryKey } from '@tanstack/react-query'
 // Generated SDK query keys are `[{ _id, ...params }]`, so queries are matched
 // on `_id` rather than on a string key.
 const DOMAIN_DETAIL_QUERY_IDS: ReadonlySet<string> = new Set([
+  'getAddressRecordPlan',
   'getDomainById',
   'getDomainOrder',
   'getHttpChallengeDebug',

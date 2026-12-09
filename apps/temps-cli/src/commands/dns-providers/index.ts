@@ -42,6 +42,18 @@ const PROVIDER_TYPES: { name: string; value: DnsProviderType }[] = [
 
 // --- Option interfaces ---
 
+/**
+ * A `--record-scope` value as the API takes it: the domains, split on commas
+ * or whitespace, blanks dropped. An empty value is an empty list, which
+ * removes the limit (whole zones).
+ */
+export function parseRecordScope(value: string): string[] {
+  return value
+    .split(/[\s,]+/)
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0)
+}
+
 interface ListOptions {
   json?: boolean
 }
@@ -76,6 +88,7 @@ interface CreateOptions {
   secretAccessKeyStdin?: boolean
   clientSecretStdin?: boolean
   privateKeyStdin?: boolean
+  recordScope?: string
   yes?: boolean
 }
 
@@ -91,6 +104,7 @@ interface UpdateOptions {
   apiKey?: string
   apiKeyStdin?: boolean
   active?: string
+  recordScope?: string
 }
 
 interface RemoveOptions {
@@ -397,6 +411,10 @@ export function registerDnsProvidersCommands(program: Command): void {
     .option('--subscription-id <id>', 'Azure subscription ID')
     .option('--resource-group <name>', 'Azure resource group')
     .option('--management-url <url>', 'pebble-challtestsrv management API URL (local ACME test server only)')
+    .option(
+      '--record-scope <domains>',
+      'Only manage records under these domains, comma-separated (e.g. apps.example.com). Default: whole zones',
+    )
     .option('-y, --yes', 'Skip confirmation prompts (for automation)')
     .action(createAction)
 
@@ -419,6 +437,10 @@ export function registerDnsProvidersCommands(program: Command): void {
     )
     .option('--api-key-stdin', 'Read the new API key/token from stdin')
     .option('--active <boolean>', 'Set active status (true/false)')
+    .option(
+      '--record-scope <domains>',
+      'Only manage records under these domains, comma-separated (e.g. apps.example.com); "" removes the limit',
+    )
     .action(updateAction)
 
   dnsProviders
@@ -835,6 +857,9 @@ async function createAction(rawOptions: CreateOptions): Promise<void> {
         provider_type: providerType,
         credentials: credentials as never,
         ...(description && { description }),
+        ...(options.recordScope !== undefined && {
+          record_scope: parseRecordScope(options.recordScope),
+        }),
       },
     })
     if (error) {
@@ -877,6 +902,10 @@ async function showAction(options: ShowOptions): Promise<void> {
   keyValue('ID', provider.id)
   keyValue('Type', provider.provider_type)
   keyValue('Status', provider.is_active ? colors.success('enabled') : colors.muted('disabled'))
+  keyValue(
+    'Record Scope',
+    provider.record_scope.length > 0 ? provider.record_scope.join(', ') : colors.muted('whole zones'),
+  )
   if (provider.description) {
     keyValue('Description', provider.description)
   }
@@ -994,8 +1023,12 @@ async function updateAction(rawOptions: UpdateOptions): Promise<void> {
     body.is_active = options.active === 'true'
   }
 
+  if (options.recordScope !== undefined) {
+    body.record_scope = parseRecordScope(options.recordScope)
+  }
+
   if (Object.keys(body).length === 0) {
-    warning('No fields to update. Provide at least one of --name, --description, --api-key, or --active')
+    warning('No fields to update. Provide at least one of --name, --description, --api-key, --active, or --record-scope')
     return
   }
 

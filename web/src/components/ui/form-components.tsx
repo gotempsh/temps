@@ -13,7 +13,12 @@ import {
 } from 'react-hook-form'
 import { cn } from '@/lib/utils'
 import { Label } from '@/components/ui/label'
-import { FormFieldContext, useFormField, FormItemContext } from './form-shared'
+import {
+  fieldErrorText,
+  FormFieldContext,
+  useFormField,
+  FormItemContext,
+} from './form-shared'
 
 export const Form = FormProvider
 
@@ -106,10 +111,16 @@ FormDescription.displayName = 'FormDescription'
 
 export const FormMessage = React.forwardRef<
   HTMLParagraphElement,
-  React.HTMLAttributes<HTMLParagraphElement>
->(({ className, children, ...props }, ref) => {
-  const { error, formMessageId } = useFormField()
-  const body = error ? String(error?.message) : children
+  React.HTMLAttributes<HTMLParagraphElement> & {
+    /**
+     * The label of a nested field, by its path under this one, for an
+     * error on a field that holds a record (`values.<key>`).
+     */
+    label?: (path: string) => string | undefined
+  }
+>(({ className, children, label, ...props }, ref) => {
+  const { error, formMessageId, name } = useFormField()
+  const body = error ? fieldErrorText(error, name, label) : children
 
   if (!body) {
     return null

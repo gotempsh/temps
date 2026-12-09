@@ -13,11 +13,16 @@ import { Switch } from '@/components/ui/switch'
 import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
 import { problemDetail } from '@/lib/api-problem'
 import { clearFormDraft, readFormDraft, saveFormDraft } from '@/lib/form-draft'
+import { zodResolver } from '@hookform/resolvers/zod'
 import { SaveRow, SettingsSection } from '@temps-sdk/ds'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Database } from 'lucide-react'
-import { useId, useState } from 'react'
+import { useEffect, useId } from 'react'
+import { useForm, useWatch } from 'react-hook-form'
+import { z } from 'zod'
 import { toast } from 'sonner'
+
+const loginSchema = z.object({ enabled: z.boolean() })
 
 export function ProjectPostgresLoginSettings({
   projectId,
@@ -33,15 +38,25 @@ function ProjectPostgresLoginForm({ projectId }: { projectId: number }) {
   const switchId = useId()
   const detailId = useId()
   const draftKey = `projects:${projectId}:postgres-login`
-  const [draft, setDraft] = useState(() => {
-    const stored = readFormDraft(draftKey)
-    return typeof stored === 'boolean' ? stored : undefined
-  })
   const path = { project_id: projectId }
   const options = getProjectPostgresLoginOptions({ path })
   const setting = useQuery(options)
-  const enabled = (isAdmin ? draft : undefined) ?? setting.data?.enabled
-  const dirty = setting.data !== undefined && enabled !== setting.data.enabled
+  const storedEnabled = setting.data?.enabled
+  const form = useForm({
+    resolver: zodResolver(loginSchema),
+    values: { enabled: storedEnabled ?? false },
+    resetOptions: { keepDirtyValues: true },
+  })
+  const enabled = useWatch({ control: form.control, name: 'enabled' })
+  const dirty = Boolean(form.formState.dirtyFields.enabled)
+  const { setValue } = form
+  useEffect(() => {
+    if (!isAdmin || storedEnabled === undefined) return
+    const draft = readFormDraft(draftKey)
+    if (typeof draft === 'boolean') {
+      setValue('enabled', draft, { shouldDirty: true })
+    }
+  }, [draftKey, isAdmin, setValue, storedEnabled])
   const save = useMutation({
     ...setProjectPostgresLoginMutation(),
     onSuccess: (updated, request) => {
@@ -52,9 +67,7 @@ function ProjectPostgresLoginForm({ projectId }: { projectId: number }) {
       if (readFormDraft(draftKey) === request.body.enabled) {
         clearFormDraft(draftKey)
       }
-      setDraft((current) =>
-        current === request.body.enabled ? undefined : current
-      )
+      form.reset(updated, { keepDirtyValues: false })
       void queryClient.invalidateQueries({ queryKey })
       toast.success('Login setting saved. Redeploy to apply it.')
     },
@@ -91,8 +104,15 @@ function ProjectPostgresLoginForm({ projectId }: { projectId: number }) {
           </AlertDescription>
         </Alert>
       )}
-      {enabled !== undefined && (
-        <>
+      {storedEnabled !== undefined && (
+        <form
+          className="space-y-4"
+          onSubmit={form.handleSubmit((body) => {
+            if (isAdmin && dirty && !save.isPending) {
+              save.mutate({ path, body })
+            }
+          })}
+        >
           <div className="flex items-start justify-between gap-4">
             <div className="min-w-0 space-y-1">
               <Label htmlFor={switchId}>Use a project login</Label>
@@ -128,13 +148,12 @@ function ProjectPostgresLoginForm({ projectId }: { projectId: number }) {
               onCheckedChange={(enabled) => {
                 if (isAdmin && !save.isPending) {
                   save.reset()
-                  if (enabled === setting.data?.enabled) {
+                  if (enabled === storedEnabled) {
                     clearFormDraft(draftKey)
-                    setDraft(undefined)
                   } else {
                     saveFormDraft(draftKey, enabled)
-                    setDraft(enabled)
                   }
+                  setValue('enabled', enabled, { shouldDirty: true })
                 }
               }}
             />
@@ -153,13 +172,8 @@ function ProjectPostgresLoginForm({ projectId }: { projectId: number }) {
                 </span>
               ) : undefined
             }
-            onSave={() => {
-              if (isAdmin && dirty && !save.isPending) {
-                save.mutate({ path, body: { enabled } })
-              }
-            }}
           />
-        </>
+        </form>
       )}
     </SettingsSection>
   )

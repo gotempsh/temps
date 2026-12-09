@@ -21,6 +21,10 @@ use super::{ai_read_allowlist, ai_read_safe_posts, ai_write_allowlist};
 /// Operations withheld from the assistant, grouped by the reason they are.
 pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
     (
+        "project PostgreSQL login settings control deployment credentials and database ownership; operators manage them directly",
+        &["get_project_postgres_login", "set_project_postgres_login"],
+    ),
+    (
         "vault configuration is managed by instance administrators; general sessions have a separate human confirmation path",
         &[
             "create_access_bundle", "create_access_vault_general",

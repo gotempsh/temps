@@ -28,6 +28,7 @@ import {
   missingAnswers,
   planIsCurrent,
   reachabilityHeadline,
+  stepsWithAnswers,
   audienceLabel,
   privateDnsWarning,
   parsePrincipals,
@@ -836,5 +837,60 @@ describe('Visit button', () => {
     expect(
       visitUrl(environment({ state: 'checking', addresses: [] }), generated)
     ).toBe(generated)
+  })
+})
+
+describe('what Temps will do, as answered', () => {
+  const option = {
+    kind: 'direct_managed_dns' as const,
+    title: 'Straight to control-plane',
+    description: '',
+    actions: 1,
+    recommended: true,
+    way_in: 'direct:control-plane',
+    steps: [
+      { kind: 'attach_domain' as const, label: 'Attach myapp.example.com' },
+      {
+        kind: 'set_dns_record' as const,
+        label:
+          "Point myapp.example.com at 203.0.113.10 in example.com (proxied by Cloudflare, as the zone's default)",
+      },
+    ],
+    fields: [
+      {
+        key: 'dns_proxy',
+        label: 'How the record is served',
+        required: false,
+        placeholder: 'proxied',
+        kind: {
+          type: 'choice' as const,
+          choices: [
+            { value: 'proxied', label: 'Proxied through Cloudflare' },
+            { value: 'dns_only', label: 'DNS only' },
+          ],
+        },
+      },
+    ],
+    warnings: [],
+    required_permissions: [],
+  }
+
+  test('choosing DNS only changes the record step the preview shows', () => {
+    const steps = stepsWithAnswers(option, { dns_proxy: 'dns_only' })
+    expect(steps[1]?.label).toBe(
+      'Point myapp.example.com at 203.0.113.10 in example.com (DNS only)'
+    )
+    expect(steps[0]).toEqual(option.steps[0])
+  })
+
+  test("no answer, or the default, keeps the plan's own wording", () => {
+    for (const answers of [
+      undefined,
+      {},
+      { dns_proxy: '' },
+      { dns_proxy: 'proxied' },
+    ]) {
+      expect(stepsWithAnswers(option, answers)).toBe(option.steps)
+    }
   })
 })

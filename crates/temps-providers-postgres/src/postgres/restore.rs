@@ -445,46 +445,63 @@ impl PostgresService {
                 EngineError::failed(&self.name, format!("Failed to create exec: {}", e))
             })?;
 
-        let output = docker.start_exec(&exec.id, None).await?;
-        let mut stderr_tail = String::new();
-        if let bollard::exec::StartExecResults::Attached { mut output, .. } = output {
-            while let Some(Ok(output)) = output.next().await {
-                match output {
-                    bollard::container::LogOutput::StdOut { message } => {
-                        info!("stdout: {}", String::from_utf8_lossy(&message));
+        let mut replay_finished = false;
+        let replay = async {
+            let output = docker.start_exec(&exec.id, None).await?;
+            let mut stderr_tail = String::new();
+            if let bollard::exec::StartExecResults::Attached { mut output, .. } = output {
+                while let Some(Ok(output)) = output.next().await {
+                    match output {
+                        bollard::container::LogOutput::StdOut { message } => {
+                            info!("stdout: {}", String::from_utf8_lossy(&message));
+                        }
+                        bollard::container::LogOutput::StdErr { message } => {
+                            let stderr = String::from_utf8_lossy(&message);
+                            error!("stderr: {}", stderr);
+                            crate::externalsvc::exec_util::keep_tail(
+                                &mut stderr_tail,
+                                &stderr,
+                                crate::externalsvc::exec_util::RESTORE_ERROR_TAIL,
+                            );
+                        }
+                        _ => {}
                     }
-                    bollard::container::LogOutput::StdErr { message } => {
-                        let stderr = String::from_utf8_lossy(&message);
-                        error!("stderr: {}", stderr);
-                        crate::externalsvc::exec_util::keep_tail(
-                            &mut stderr_tail,
-                            &stderr,
-                            crate::externalsvc::exec_util::RESTORE_ERROR_TAIL,
-                        );
-                    }
-                    _ => {}
                 }
             }
-        }
-        let inspect = docker.inspect_exec(&exec.id).await?;
-        crate::externalsvc::exec_util::restore_tool_outcome(
-            &self.name,
-            "psql",
-            container_name,
-            inspect.exit_code,
-            &stderr_tail,
-        )?;
-        if cluster_dump {
-            super::project_login::ProjectLoginAccess::restore_database_rules(
+            let inspect = docker.inspect_exec(&exec.id).await?;
+            replay_finished = inspect.running != Some(true) && inspect.exit_code.is_some();
+            if !replay_finished {
+                return Err(EngineError::failed(
+                    &self.name,
+                    format!("Could not confirm the end of the PostgreSQL dump replay in '{container_name}'"),
+                ));
+            }
+            crate::externalsvc::exec_util::restore_tool_outcome(
+                &self.name,
+                "psql",
+                container_name,
+                inspect.exit_code,
+                &stderr_tail,
+            )
+        }.await;
+        if cluster_dump && replay_finished {
+            let rules = super::project_login::ProjectLoginAccess::restore_database_rules(
                 docker,
                 container_name,
                 username,
                 password,
                 "postgres",
             )
-            .await?;
+            .await;
+            if let (Err(replay_error), Err(rules_error)) = (&replay, &rules) {
+                return Err(EngineError::failed(
+                    &self.name,
+                    format!("Cluster dump replay failed: {replay_error}. Could not restore project login rules: {rules_error}"),
+                ));
+            }
+            return replay.and(rules);
         }
-        Ok(())
+        replay
     }
 
     /// Restore a custom-format pg_dump backup via pg_restore inside the container.
@@ -2256,6 +2273,21 @@ mod tests {
             anyhow::ensure!(
                 matches!(&peer, Err(EngineError::ContainerExec { reason, .. }) if reason.contains("pg_hba.conf rejects connection")),
                 "the restored project login was not rejected by the database connection rules: {peer:?}"
+            );
+            let failing_cluster = staging.path().join("failing-cluster.dump");
+            std::fs::write(
+                &failing_cluster,
+                format!("{}\nSELECT 1 / 0;\n", crate::dump_filter::PG_DUMPALL_HEADER),
+            )?;
+            let failure = service
+                .restore_backup_file(&docker, &container, &failing_cluster, "postgres", password)
+                .await;
+            anyhow::ensure!(failure.is_err(), "an invalid cluster dump restored successfully");
+            run_exec(&docker, &container, as_project("orders"), None, timeout).await?;
+            let peer = run_exec(&docker, &container, as_project("postgres"), None, timeout).await;
+            anyhow::ensure!(
+                matches!(&peer, Err(EngineError::ContainerExec { reason, .. }) if reason.contains("pg_hba.conf rejects connection")),
+                "failed replay weakened project login restrictions: {peer:?}"
             );
             Ok((plain, custom))
         }

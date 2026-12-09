@@ -1524,6 +1524,7 @@ mod tests {
             description: None,
             last_used_at: None,
             last_error: None,
+            record_scope: None,
             created_at: now,
             updated_at: now,
         };
