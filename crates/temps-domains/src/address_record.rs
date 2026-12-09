@@ -73,10 +73,12 @@ pub trait AddressRecordDns: Send + Sync {
     async fn has_active_provider(&self) -> Result<bool, DnsError>;
     /// The most specific verified, auto-managed zone covering `fqdn`.
     async fn zone_for(&self, fqdn: &str) -> Result<Option<AddressZone>, DnsError>;
-    /// Write `request` (named relative to the zone covering `fqdn`) through
-    /// the ownership-guarded managed-record path.
+    /// Write `request`, named relative to `zone`, through the
+    /// ownership-guarded managed-record path. Refused with a conflict, before
+    /// anything is written, when `fqdn` is no longer in `zone`.
     async fn write(
         &self,
+        zone: &str,
         fqdn: &str,
         request: DnsRecordRequest,
         proxied: bool,
@@ -120,6 +122,7 @@ impl AddressRecordDns for ManagedAddressRecords {
 
     async fn write(
         &self,
+        zone: &str,
         fqdn: &str,
         request: DnsRecordRequest,
         proxied: bool,
@@ -127,7 +130,13 @@ impl AddressRecordDns for ManagedAddressRecords {
         // The generic scope, like a record added on the DNS records page:
         // the operator asked for this record, no workflow is bound to it.
         self.records
-            .set_managed_record(fqdn, request, Some(proxied), OwnershipScope::default())
+            .set_managed_record_in_zone(
+                zone,
+                fqdn,
+                request,
+                Some(proxied),
+                OwnershipScope::default(),
+            )
             .await
     }
 }
@@ -334,6 +343,7 @@ impl DomainAddressRecordService {
         let record = self
             .dns
             .write(
+                &zone.zone,
                 &plan.name,
                 DnsRecordRequest {
                     name: relative,
@@ -584,6 +594,11 @@ mod tests {
         records: Mutex<HashMap<(String, String), DnsRecord>>,
         fail_writes: bool,
         writes: Mutex<Vec<(String, DnsRecordRequest, bool)>>,
+        /// The zone each write was planned in.
+        planned_zones: Mutex<Vec<String>>,
+        /// The zone the name resolves to at write time, when a managed zone
+        /// was added or removed after the plan.
+        zone_at_write: Option<String>,
     }
 
     impl FakeDns {
@@ -609,6 +624,8 @@ mod tests {
                 records: Mutex::new(HashMap::new()),
                 fail_writes: false,
                 writes: Mutex::new(Vec::new()),
+                planned_zones: Mutex::new(Vec::new()),
+                zone_at_write: None,
             }
         }
 
@@ -651,10 +668,22 @@ mod tests {
 
         async fn write(
             &self,
+            zone: &str,
             fqdn: &str,
             request: DnsRecordRequest,
             proxied: bool,
         ) -> Result<DnsRecord, DnsError> {
+            self.planned_zones.lock().unwrap().push(zone.into());
+            // `set_managed_record_in_zone`'s contract: a name planned in one
+            // zone is not written in another.
+            if let Some(now) = self.zone_at_write.as_ref().filter(|now| *now != zone) {
+                return Err(DnsError::RecordConflict {
+                    domain: now.clone(),
+                    name: request.name.clone(),
+                    record_type: request.content.record_type().to_string(),
+                    reason: format!("{fqdn} is now in zone {now}, not {zone} as planned"),
+                });
+            }
             self.writes
                 .lock()
                 .unwrap()
@@ -873,6 +902,42 @@ mod tests {
             );
             assert!(dns.writes.lock().unwrap().is_empty());
         }
+    }
+
+    /// The record name is relative to the zone the plan found, and the
+    /// write is told that zone: if the name has moved to another zone since
+    /// (one was added or removed), nothing is written under a name that
+    /// would now mean a different record.
+    #[tokio::test]
+    async fn the_write_is_bound_to_the_zone_the_name_was_planned_in() {
+        let (planned, dns) = service(FakeDns::cloudflare("example.com", None), server_ip());
+        planned
+            .create(&domain("myapp.apps.example.com"), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            *dns.planned_zones.lock().unwrap(),
+            vec!["example.com".to_string()]
+        );
+        assert_eq!(dns.writes.lock().unwrap()[0].1.name, "myapp.apps");
+
+        let moved = FakeDns {
+            zone_at_write: Some("apps.example.com".into()),
+            ..FakeDns::cloudflare("example.com", None)
+        };
+        let (moved, dns) = service(moved, server_ip());
+        let error = moved
+            .create(&domain("myapp.apps.example.com"), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                AddressRecordError::Dns(DnsError::RecordConflict { .. })
+            ),
+            "{error:?}"
+        );
+        assert!(dns.writes.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

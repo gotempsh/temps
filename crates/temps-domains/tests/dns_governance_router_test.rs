@@ -126,6 +126,7 @@ impl AddressRecordDns for UnusedAddressRecordDns {
     }
     async fn write(
         &self,
+        _zone: &str,
         _fqdn: &str,
         _request: DnsRecordRequest,
         _proxied: bool,
@@ -571,6 +572,7 @@ impl AddressRecordDns for ZoneDns {
     }
     async fn write(
         &self,
+        _zone: &str,
         fqdn: &str,
         request: DnsRecordRequest,
         proxied: bool,
