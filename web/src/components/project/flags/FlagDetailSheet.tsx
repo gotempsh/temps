@@ -1,7 +1,12 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import type { EnvironmentResponse, FlagResponse } from '@/api/client'
+import type {
+  EnvironmentResponse,
+  ExperimentResponse,
+  FlagResponse,
+} from '@/api/client'
+import { FlagExperimentSection } from '@/components/experiments/FlagExperiment'
 import {
   archiveFlagMutation,
   reshuffleFlagMutation,
@@ -34,6 +39,7 @@ import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { useMutation } from '@tanstack/react-query'
 import { Archive, Loader2, RotateCcw, Shuffle } from 'lucide-react'
+import { Link } from 'react-router'
 import { useState } from 'react'
 import { toast } from 'sonner'
 import { TimeAgo } from '@/components/utils/TimeAgo'
@@ -52,6 +58,9 @@ import { useDraftBaseline } from './draft-baseline'
 
 interface FlagDetailSheetProps {
   projectId: number
+  projectSlug: string
+  /** The flag's running experiment, which owns its exposure rate. */
+  runningExperiment?: ExperimentResponse
   flag: FlagResponse | null
   environments: EnvironmentResponse[]
   open: boolean
@@ -66,6 +75,8 @@ interface FlagDetailSheetProps {
  */
 export function FlagDetailSheet({
   projectId,
+  projectSlug,
+  runningExperiment,
   flag,
   environments,
   open,
@@ -79,6 +90,8 @@ export function FlagDetailSheet({
           <FlagDetailBody
             key={flag.key}
             projectId={projectId}
+            projectSlug={projectSlug}
+            runningExperiment={runningExperiment}
             flag={flag}
             environments={environments}
             onOpenChange={onOpenChange}
@@ -92,6 +105,8 @@ export function FlagDetailSheet({
 
 interface FlagDetailBodyProps {
   projectId: number
+  projectSlug: string
+  runningExperiment?: ExperimentResponse
   flag: FlagResponse
   environments: EnvironmentResponse[]
   onOpenChange: (open: boolean) => void
@@ -100,6 +115,8 @@ interface FlagDetailBodyProps {
 
 function FlagDetailBody({
   projectId,
+  projectSlug,
+  runningExperiment,
   flag,
   environments,
   onOpenChange,
@@ -277,6 +294,15 @@ function FlagDetailBody({
 
         <Separator />
 
+        <FlagExperimentSection
+          projectId={projectId}
+          projectSlug={projectSlug}
+          flag={flag}
+          running={runningExperiment}
+        />
+
+        <Separator />
+
         {/* ---------------------------------------------------------- */}
         <section className="space-y-4">
           <h3 className="text-base font-semibold tracking-tight">Definition</h3>
@@ -332,13 +358,22 @@ function FlagDetailBody({
               max={100}
               step="any"
               value={exposurePercent}
+              disabled={!!runningExperiment}
               onChange={(e) => {
                 setExposurePercent(e.target.value)
                 if (exposureError) setExposureError(null)
               }}
               className="w-full tabular-nums sm:w-[120px]"
             />
-            {exposureError ? (
+            {runningExperiment ? (
+              <p className="text-xs text-muted-foreground">
+                Set by the running experiment; restored to{' '}
+                {Math.round(
+                  (runningExperiment.previous_exposure_sample_rate ?? 0) * 100
+                )}
+                % when it ends.
+              </p>
+            ) : exposureError ? (
               <p className="text-xs text-destructive">{exposureError}</p>
             ) : (
               <p className="text-xs text-muted-foreground">
@@ -477,12 +512,28 @@ function FlagDetailBody({
             Archiving stops the flag being served. Apps fall back to the default
             value compiled into their own code.
           </p>
+          {runningExperiment ? (
+            <p className="text-sm">
+              The experiment{' '}
+              <Link
+                className="font-medium underline"
+                to={`/projects/${projectSlug}/analytics/experiments/${runningExperiment.id}`}
+              >
+                {runningExperiment.name}
+              </Link>{' '}
+              runs on this flag. Stop it before archiving the flag.
+            </p>
+          ) : null}
           <Button
             type="button"
             size="sm"
             variant="outline"
             onClick={() => setConfirmArchive(true)}
-            disabled={archive.isPending || Boolean(flag.archived_at)}
+            disabled={
+              archive.isPending ||
+              Boolean(flag.archived_at) ||
+              Boolean(runningExperiment)
+            }
           >
             <Archive className="mr-1.5 h-4 w-4" />
             {flag.archived_at ? 'Already archived' : 'Archive flag'}

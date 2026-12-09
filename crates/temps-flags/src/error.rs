@@ -31,6 +31,19 @@ pub enum FlagError {
     )]
     PurgeRequiresArchive { project_id: i32, key: String },
 
+    /// An experiment compares the flag's variants; archiving the flag would
+    /// make it evaluate as not found mid-experiment.
+    #[error(
+        "Feature flag '{key}' in project {project_id} runs experiment {experiment_id} \
+         ('{experiment_name}'); stop the experiment before archiving the flag"
+    )]
+    RunningExperiment {
+        project_id: i32,
+        key: String,
+        experiment_id: i32,
+        experiment_name: String,
+    },
+
     #[error("Project {project_id} not found")]
     ProjectNotFound { project_id: i32 },
 

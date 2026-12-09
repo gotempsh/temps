@@ -72,6 +72,14 @@ import {
   Variable,
   Workflow,
   type LucideIcon,
+  Contact,
+  Lightbulb,
+  FlaskConical,
+  ShieldAlert,
+  Target,
+  TrendingUp,
+  Repeat,
+  Rocket,
 } from 'lucide-react'
 
 /** How wide a page may grow; see `PageWidth` in the design system. */
@@ -235,6 +243,7 @@ export const PROJECT_NAV_SECTIONS: ProjectNavSection[] = [
     width: 'full',
     tabs: [
       { title: 'Issues', icon: AlertOctagon, url: 'errors' },
+      { title: 'Impact', icon: Target, url: 'errors/impact' },
       { title: 'Feedback', icon: MessageSquare, url: 'errors/feedback' },
       { title: 'Releases', icon: Tag, url: 'releases' },
       // Set once, then left alone: behind one tab, not six.
@@ -356,6 +365,7 @@ export const PROJECT_NAV_SECTIONS: ProjectNavSection[] = [
       { title: 'Overview', icon: BarChart3, url: 'analytics' },
       tabOf('Visitors', [
         { title: 'Visitors', icon: Users, url: 'analytics/visitors' },
+        { title: 'People', icon: Contact, url: 'analytics/people' },
         { title: 'Live', icon: Radio, url: 'analytics/live-visitors' },
         { title: 'Globe', icon: Earth, url: 'analytics/live' },
         { title: 'Journey', icon: Route, url: 'analytics/journey' },
@@ -385,7 +395,29 @@ export const PROJECT_NAV_SECTIONS: ProjectNavSection[] = [
           url: 'analytics/surveys',
         },
       ]),
+      {
+        title: 'Experiments',
+        icon: FlaskConical,
+        url: 'analytics/experiments',
+      },
       { title: 'Revenue', icon: CircleDollarSign, url: 'revenue' },
+      // The questions analytics answers, saved reports, and the reports
+      // that each answer one question.
+      tabOf('Insights', [
+        { title: 'Insights', icon: Lightbulb, url: 'analytics/insights' },
+        {
+          title: 'What changed',
+          icon: TrendingUp,
+          url: 'analytics/insights/what-changed',
+        },
+        {
+          title: 'Retention',
+          icon: Repeat,
+          url: 'analytics/insights/retention',
+        },
+        { title: 'Deploys', icon: Rocket, url: 'analytics/insights/deploys' },
+        { title: 'AI cost', icon: Bot, url: 'analytics/insights/ai-cost' },
+      ]),
       tabOf(
         'Settings',
         [
@@ -398,6 +430,12 @@ export const PROJECT_NAV_SECTIONS: ProjectNavSection[] = [
             title: 'Activity report',
             icon: CalendarRange,
             url: 'analytics/activity',
+          },
+          {
+            title: 'Experiment safety',
+            icon: ShieldAlert,
+            url: 'analytics/settings/experiment-safety',
+            width: 'form',
           },
         ],
         SlidersHorizontal
@@ -602,6 +640,16 @@ export function projectRoot(slug: string): string {
 const ENVIRONMENT_SETTINGS_VIEW = 'settings'
 
 /**
+ * Forms below a full-width tab (creating or editing one of its records):
+ * the tab is a list, the form keeps a readable measure.
+ */
+const FORM_SUBPAGES: readonly RegExp[] = [
+  /^analytics\/experiments\/(new|\d+\/edit)$/,
+  /^analytics\/surveys\/(new|\d+\/edit)$/,
+  /^analytics\/conversions\/(new|\d+\/edit)$/,
+]
+
+/**
  * How wide the body of a project page may grow. Every page of a service is
  * in one column with one left edge, so its tabs and header stay where they
  * are from page to page; `form` only keeps a form's body to a readable
@@ -610,8 +658,11 @@ const ENVIRONMENT_SETTINGS_VIEW = 'settings'
  */
 export function projectPageWidth(
   location: ProjectNavLocation,
-  search: string
+  search: string,
+  route = ''
 ): PageWidth {
+  const normalized = route.replace(/^\/+|\/+$/g, '')
+  if (FORM_SUBPAGES.some((page) => page.test(normalized))) return 'form'
   const width = location.view?.width ?? location.tab.width
   if (width) return width
   if (
@@ -649,9 +700,20 @@ const EXTERNAL_PROJECT_PAGES = [
   'settings/telemetry',
 ] as const
 
+/**
+ * Pages under an external page that such a project still lacks: experiments
+ * compare a feature flag's variants, and it has no flags.
+ */
+const EXTERNAL_PROJECT_EXCLUDED = [
+  'analytics/experiments',
+  'analytics/settings/experiment-safety',
+] as const
+
 /** Whether a project-relative URL is a page an external project has. */
 export function isExternalProjectPage(url: string): boolean {
   const route = url.split(/[?#]/)[0]
+  if (EXTERNAL_PROJECT_EXCLUDED.some((page) => matchesPrefix(route, page)))
+    return false
   return EXTERNAL_PROJECT_PAGES.some((page) => matchesPrefix(route, page))
 }
 

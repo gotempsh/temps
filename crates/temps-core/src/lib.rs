@@ -13,6 +13,7 @@
 pub mod acme_order_budget;
 pub mod admin_gate;
 pub mod ai_tool_call;
+pub mod analytics_series;
 pub mod api_problems;
 pub mod audit;
 mod clickhouse_compression;
@@ -33,6 +34,7 @@ pub mod error_metrics;
 pub mod escape;
 pub mod executor_endpoints;
 pub mod feature_maturity;
+pub mod flag_exposure;
 pub mod gate;
 pub mod gate_access;
 pub mod http_client;

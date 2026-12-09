@@ -596,15 +596,46 @@ impl FlagService {
             return Ok(existing);
         }
 
-        let mut active: feature_flags::ActiveModel = existing.into();
-        active.archived_at = Set(Some(chrono::Utc::now()));
-
-        let model = active.update(self.db.as_ref()).await?;
+        // The flag row is locked before the experiments are read, and an
+        // experiment starts only while it holds a share lock on a live flag
+        // row: so either the start committed before this lock and is seen
+        // below (each statement reads what is committed when it begins), or
+        // it waits for this transaction and then finds the flag archived.
+        let txn = self.db.begin().await?;
+        let live = txn
+            .query_one(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT id FROM feature_flags WHERE id = $1 AND archived_at IS NULL FOR UPDATE",
+                [existing.id.into()],
+            ))
+            .await?
+            .is_some();
+        if live {
+            if let Some((experiment_id, experiment_name)) =
+                running_experiment(&txn, existing.id).await?
+            {
+                return Err(FlagError::RunningExperiment {
+                    project_id,
+                    key: key.to_string(),
+                    experiment_id,
+                    experiment_name,
+                });
+            }
+            let now = chrono::Utc::now();
+            txn.execute(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "UPDATE feature_flags SET archived_at = $1, updated_at = $1 WHERE id = $2",
+                [now.into(), existing.id.into()],
+            ))
+            .await?;
+        }
+        // Not live: archived by a concurrent request in the meantime.
+        txn.commit().await?;
         self.delivery.invalidate_project(project_id);
 
         info!(project_id, flag_key = %key, "Archived feature flag");
 
-        Ok(model)
+        Ok(self.get(project_id, key).await?.flag)
     }
 
     /// Delete an archived flag for good, with its per-environment values
@@ -1295,6 +1326,29 @@ fn collapse_to_environment(
         variants,
         rules,
     })
+}
+
+/// The running (or stopping) experiment on a flag, if any: `(id, name)`.
+async fn running_experiment(
+    db: &impl ConnectionTrait,
+    flag_id: i32,
+) -> Result<Option<(i32, String)>, FlagError> {
+    let row = db
+        .query_one(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT id, name FROM experiments \
+             WHERE flag_id = $1 AND status IN ('running', 'stopping') \
+             ORDER BY id LIMIT 1",
+            [flag_id.into()],
+        ))
+        .await?;
+    row.map(|r| {
+        Ok((
+            r.try_get::<i32>("", "id")?,
+            r.try_get::<String>("", "name")?,
+        ))
+    })
+    .transpose()
 }
 
 #[cfg(test)]

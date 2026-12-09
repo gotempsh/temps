@@ -68,6 +68,7 @@ describe("a service's views", () => {
       )
     expect(tabsOf('errors')).toEqual([
       'Issues',
+      'Impact',
       'Feedback',
       'Releases',
       'Settings',
@@ -77,7 +78,9 @@ describe("a service's views", () => {
       'Visitors',
       'Pages',
       'Funnels',
+      'Experiments',
       'Revenue',
+      'Insights',
       'Settings',
     ])
     expect(tabsOf('deployments')).toEqual([
@@ -85,8 +88,12 @@ describe("a service's views", () => {
       'Environments',
       'Build',
     ])
+    // Analytics holds the reports a product team reads daily (experiments,
+    // insights) beside its traffic pages; past six, the strip overflows into
+    // "More" on narrow screens rather than nesting them a click deeper.
+    const MAX_TABS: Record<string, number> = { analytics: 8 }
     for (const section of PROJECT_NAV_SECTIONS) {
-      expect(section.tabs.length).toBeLessThanOrEqual(6)
+      expect(section.tabs.length).toBeLessThanOrEqual(MAX_TABS[section.id] ?? 6)
       for (const tab of section.tabs) {
         if (!tab.views) continue
         // A tab that holds pages opens on the first of them.
@@ -457,6 +464,20 @@ describe('projectPageWidth', () => {
     expect(widthOf('project')).toBe('full')
     expect(widthOf('analytics')).toBe('full')
     expect(widthOf('errors')).toBe('full')
+  })
+
+  test('an experiment, survey or conversion form is narrow, the pages it belongs to are not', () => {
+    const width = (route: string) =>
+      projectPageWidth(resolveProjectLocation(route), '', route)
+    expect(width('analytics/experiments/new')).toBe('form')
+    expect(width('analytics/experiments/12/edit')).toBe('form')
+    expect(width('analytics/surveys/new')).toBe('form')
+    expect(width('analytics/surveys/12/edit')).toBe('form')
+    expect(width('analytics/surveys/12')).toBe('full')
+    expect(width('analytics/conversions/new')).toBe('form')
+    expect(width('analytics/conversions/12/edit')).toBe('form')
+    expect(width('analytics/experiments/12')).toBe('full')
+    expect(width('analytics/experiments')).toBe('full')
   })
 
   test("an environment's settings view is a form, its dashboard is not", () => {

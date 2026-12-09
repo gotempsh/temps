@@ -64,6 +64,9 @@ pub struct AnalyticsEventsService {
     traffic_settings: Arc<crate::traffic_settings::ProjectAnalyticsSettingsService>,
     traffic_filters: Arc<crate::traffic_settings::TrafficFilterService>,
     referrer_excluded_page_views: Arc<crate::traffic_settings::ReferrerExcludedPageViews>,
+    /// Where `flag_exposure` events go for running experiments (ADR-126 D7),
+    /// set once when the insights plugin initialises.
+    exposure_sink: std::sync::OnceLock<Arc<dyn temps_core::flag_exposure::FlagExposureSink>>,
 }
 
 impl AnalyticsEventsService {
@@ -96,6 +99,43 @@ impl AnalyticsEventsService {
             traffic_settings,
             traffic_filters,
             referrer_excluded_page_views,
+            exposure_sink: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Hand `flag_exposure` events to `sink` from now on. A second call is
+    /// ignored: one experiments service owns exposures for the process.
+    pub fn set_exposure_sink(&self, sink: Arc<dyn temps_core::flag_exposure::FlagExposureSink>) {
+        if self.exposure_sink.set(sink).is_err() {
+            tracing::warn!("flag exposure sink already set; keeping the first one");
+        }
+    }
+
+    /// Offer a stored event to the exposure sink when it is a person's
+    /// `flag_exposure`. One string comparison for every other event.
+    fn offer_exposure(&self, event: &temps_entities::events::Model) {
+        let Some(sink) = self.exposure_sink.get() else {
+            return;
+        };
+        if event.is_crawler {
+            return;
+        }
+        let Some(name) = event.event_name.as_deref() else {
+            return;
+        };
+        // An exposure stored without a visitor is still offered: the sink
+        // cannot record it, but counts it as lost when an experiment wanted
+        // it, so its results say their exposure counts are low.
+        if let Some((flag_key, variant)) =
+            temps_core::flag_exposure::exposure_fields(name, event.props.as_ref())
+        {
+            sink.offer(temps_core::flag_exposure::FlagExposure {
+                project_id: event.project_id,
+                visitor_id: event.visitor_id,
+                flag_key,
+                variant,
+                at: event.timestamp,
+            });
         }
     }
 
@@ -734,6 +774,11 @@ impl AnalyticsEventsService {
         if filters.channel.is_some() {
             conditions.push(format!("e.channel = ${}", param_idx));
             param_idx += 1;
+        }
+        if filters.custom_events_only {
+            conditions.push(format!(
+                "e.event_name IS NOT NULL AND e.event_name NOT IN {SYSTEM_EVENTS}"
+            ));
         }
         if let Some(ref referrer) = filters.referrer {
             if referrer == "Direct" {
@@ -2089,6 +2134,7 @@ WHERE project_id = $1
         };
 
         let result = event.insert(self.db.as_ref()).await?;
+        self.offer_exposure(&result);
 
         // Enqueue for the ClickHouse fan-out worker. This is a separate
         // statement, not in the same transaction as the events insert,
@@ -2479,6 +2525,17 @@ fn session_last_access_is_stale(
 /// Shared by both the Timescale (`events_service`) and ClickHouse
 /// (`clickhouse_backend`) `AnalyticsEvents` implementations so the two backends
 /// can't drift back into inconsistent trend semantics.
+/// Events the tracker records on its own, left out of a custom-event
+/// population, as a SQL list.
+pub(crate) const SYSTEM_EVENTS: &str = "('page_view', 'page_leave', 'heartbeat')";
+
+/// SQL for the stable id of a session column: the UUID of a
+/// `v2|<uuid>|<timestamp>` cookie, whose timestamp changes when the proxy
+/// reissues it, or the raw value of any other format.
+fn stable_session_key(column: &str) -> String {
+    format!("(CASE WHEN {column} LIKE 'v2|%' THEN split_part({column}, '|', 2) ELSE {column} END)")
+}
+
 pub(crate) fn calculate_trend_percentage(current: i64, previous: i64) -> Option<f64> {
     if previous > 0 {
         Some(((current - previous) as f64 / previous as f64) * 100.0)
@@ -2665,6 +2722,405 @@ impl crate::services::traits::AnalyticsEvents for AnalyticsEventsService {
         .await
     }
 
+    async fn query_visitor_buckets(
+        &self,
+        q: crate::services::queries::VisitorBucketsSpec,
+    ) -> Result<Vec<crate::types::VisitorBucket>, EventsError> {
+        if q.bucket_secs <= 0 {
+            return Err(EventsError::Validation(format!(
+                "bucket_secs must be positive (got {})",
+                q.bucket_secs
+            )));
+        }
+        #[derive(FromQueryResult)]
+        struct Row {
+            bucket: i64,
+            visitors: i64,
+        }
+        // The bucket is computed in a subquery and only multiplied back
+        // outside it, so nothing is cast at the GROUP BY level.
+        let sql = r#"
+            SELECT b * $4 AS bucket, visitors FROM (
+                SELECT floor(extract(epoch FROM timestamp) / $4)::bigint AS b,
+                       COUNT(DISTINCT visitor_id)::bigint AS visitors
+                FROM events
+                WHERE project_id = $1
+                  AND timestamp >= $2
+                  AND timestamp < $3
+                  AND event_type = 'page_view'
+                  AND is_crawler = false
+                  AND visitor_id IS NOT NULL
+                  AND ($5::int IS NULL OR environment_id = $5)
+                GROUP BY 1
+            ) s
+            ORDER BY 1
+        "#;
+        let rows = Row::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            sql,
+            vec![
+                q.scope.project_id.into(),
+                q.range.start.into(),
+                q.range.end.into(),
+                q.bucket_secs.into(),
+                q.scope.environment_id.into(),
+            ],
+        ))
+        .all(self.db.as_ref())
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| crate::types::VisitorBucket {
+                bucket_start_secs: r.bucket,
+                visitors: r.visitors,
+            })
+            .collect())
+    }
+
+    async fn query_event_page(
+        &self,
+        q: crate::services::queries::EventPageSpec,
+    ) -> Result<Vec<crate::types::ExportEvent>, EventsError> {
+        q.validate().map_err(EventsError::Validation)?;
+        #[derive(FromQueryResult)]
+        struct Row {
+            id: i64,
+            timestamp: UtcDateTime,
+            environment_id: Option<i32>,
+            session_id: Option<String>,
+            visitor_id: Option<i32>,
+            event_type: String,
+            event_name: Option<String>,
+            pathname: String,
+            page_title: Option<String>,
+            referrer_hostname: Option<String>,
+            channel: Option<String>,
+            utm_source: Option<String>,
+            utm_medium: Option<String>,
+            utm_campaign: Option<String>,
+            browser: Option<String>,
+            operating_system: Option<String>,
+            device_type: Option<String>,
+            country: Option<String>,
+            language: Option<String>,
+            properties: Option<String>,
+        }
+        // `(timestamp, id) > (after)` resumes after the previous page; the
+        // `(project_id, timestamp)` index keeps each page a range read.
+        let sql = format!(
+            r#"
+            SELECT e.id, e.timestamp, e.environment_id, e.session_id, e.visitor_id,
+                   e.event_type, e.event_name, e.pathname, e.page_title, e.referrer_hostname,
+                   e.channel, e.utm_source, e.utm_medium, e.utm_campaign, e.browser,
+                   e.operating_system, e.device_type, ig.country, e.language,
+                   e.props::text AS properties
+            FROM events e
+            LEFT JOIN ip_geolocations ig ON ig.id = e.ip_geolocation_id
+            WHERE e.project_id = $1 AND e.timestamp >= $2 AND e.timestamp < $3
+              AND ($4::int IS NULL OR e.environment_id = $4)
+              AND ($5::text IS NULL OR e.event_name = $5)
+              AND ($6 OR e.is_crawler = false)
+              AND ($7::timestamptz IS NULL OR (e.timestamp, e.id) > ($7::timestamptz, $8::bigint))
+            ORDER BY e.timestamp, e.id
+            LIMIT {}
+            "#,
+            q.limit
+        );
+        let rows = Row::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            &sql,
+            vec![
+                q.scope.project_id.into(),
+                q.start.into(),
+                q.end.into(),
+                q.scope.environment_id.into(),
+                q.event_name.clone().into(),
+                q.include_crawlers.into(),
+                q.after.map(|(at, _)| at).into(),
+                q.after.map(|(_, id)| id).unwrap_or(0).into(),
+            ],
+        ))
+        .all(self.db.as_ref())
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                crate::types::ExportEvent {
+                    id: r.id,
+                    timestamp: r.timestamp,
+                    environment_id: r.environment_id,
+                    session_id: r.session_id,
+                    visitor_id: r.visitor_id,
+                    event_type: r.event_type,
+                    event_name: r.event_name,
+                    pathname: r.pathname,
+                    page_title: r.page_title,
+                    referrer_hostname: r.referrer_hostname,
+                    channel: r.channel,
+                    utm_source: r.utm_source,
+                    utm_medium: r.utm_medium,
+                    utm_campaign: r.utm_campaign,
+                    browser: r.browser,
+                    operating_system: r.operating_system,
+                    device_type: r.device_type,
+                    country: r.country,
+                    language: r.language,
+                    properties: r.properties,
+                }
+                .normalized()
+            })
+            .collect())
+    }
+
+    async fn count_event_pages(
+        &self,
+        q: crate::services::queries::EventPageSpec,
+        cap: u64,
+    ) -> Result<u64, EventsError> {
+        q.validate().map_err(EventsError::Validation)?;
+        #[derive(FromQueryResult)]
+        struct Row {
+            n: i64,
+        }
+        let cap = i64::try_from(cap).unwrap_or(i64::MAX);
+        let row = Row::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            r#"
+            SELECT COUNT(*)::bigint AS n FROM (
+                SELECT 1 FROM events e
+                WHERE e.project_id = $1 AND e.timestamp >= $2 AND e.timestamp < $3
+                  AND ($4::int IS NULL OR e.environment_id = $4)
+                  AND ($5::text IS NULL OR e.event_name = $5)
+                  AND ($6 OR e.is_crawler = false)
+                  AND ($7::timestamptz IS NULL OR (e.timestamp, e.id) > ($7::timestamptz, $8::bigint))
+                LIMIT $9
+            ) capped
+            "#,
+            vec![
+                q.scope.project_id.into(),
+                q.start.into(),
+                q.end.into(),
+                q.scope.environment_id.into(),
+                q.event_name.clone().into(),
+                q.include_crawlers.into(),
+                q.after.map(|(at, _)| at).into(),
+                q.after.map(|(_, id)| id).unwrap_or(0).into(),
+                cap.into(),
+            ],
+        ))
+        .one(self.db.as_ref())
+        .await?;
+        Ok(row.map_or(0, |r| r.n.max(0) as u64))
+    }
+
+    async fn query_retention(
+        &self,
+        q: crate::services::queries::RetentionSpec,
+    ) -> Result<crate::types::RetentionMatrix, EventsError> {
+        use crate::services::queries::{
+            RetentionSplit, RETENTION_SAMPLE_MODULUS, RETENTION_SAMPLE_MULTIPLIER,
+        };
+        q.validate().map_err(EventsError::Validation)?;
+        #[derive(FromQueryResult)]
+        struct Row {
+            cohort: i32,
+            segment: Option<String>,
+            period: Option<i32>,
+            visitors: i64,
+        }
+        // The segment of each cohort visitor, or no row.
+        let segment = match &q.split {
+            None => "SELECT NULL::int AS visitor_id, NULL::text AS segment WHERE false".to_string(),
+            Some(RetentionSplit::FlagVariant { .. }) => r#"
+                SELECT DISTINCT ON (x.visitor_id) x.visitor_id, x.props ->> 'variant' AS segment
+                FROM events x JOIN cohort c ON c.visitor_id = x.visitor_id
+                WHERE x.project_id = $1 AND x.timestamp >= $2 AND x.timestamp < $5
+                  AND ($4::int IS NULL OR x.environment_id = $4)
+                  AND x.event_name = 'flag_exposure' AND x.props ->> 'flag_key' = $9
+                ORDER BY x.visitor_id, x.timestamp"#
+                .to_string(),
+            // The session is matched by its stable id: a `v2|<uuid>|<ts>`
+            // cookie is reissued with a new timestamp as the session goes
+            // on, so the raw strings of one session differ.
+            Some(RetentionSplit::ErrorInFirstSession) => format!(
+                r#"
+                SELECT b.visitor_id,
+                       CASE WHEN EXISTS (
+                           SELECT 1 FROM error_events x
+                           WHERE x.project_id = $1 AND x.visitor_id = b.visitor_id
+                             AND x.timestamp >= b.first_event
+                             AND x.timestamp <= b.last_event + INTERVAL '5 minutes'
+                       ) THEN 'error_in_first_session' ELSE 'no_error_in_first_session' END
+                           AS segment
+                FROM (
+                    SELECT c.visitor_id, MIN(e.timestamp) AS first_event,
+                           MAX(e.timestamp) AS last_event
+                    FROM cohort c
+                    JOIN events e ON e.project_id = $1 AND e.visitor_id = c.visitor_id
+                                 AND {session_key_e} = {session_key_c}
+                    WHERE e.timestamp >= c.first_at - INTERVAL '1 day'
+                      AND e.timestamp < c.first_at + INTERVAL '1 day'
+                    GROUP BY c.visitor_id
+                ) b"#,
+                session_key_e = stable_session_key("e.session_id"),
+                session_key_c = stable_session_key("c.session_id"),
+            ),
+        };
+        // A split reads at most `split_visitor_cap` visitors, in the hash
+        // order the ClickHouse backend also uses. The cap is a validated
+        // integer, so it is inlined.
+        let sample = match q.sample_limit() {
+            Some(cap) => format!(
+                "SELECT * FROM firsts \
+                 ORDER BY (visitor_id::bigint * {RETENTION_SAMPLE_MULTIPLIER}) \
+                          % {RETENTION_SAMPLE_MODULUS}, visitor_id \
+                 LIMIT {cap}"
+            ),
+            None => "SELECT * FROM firsts".to_string(),
+        };
+        // Cohort and period are computed in CTEs, so the final GROUP BY
+        // only sees plain integers. The row with cohort -1 counts every
+        // cohort visitor before sampling.
+        let sql = format!(
+            r#"
+            WITH firsts AS (
+                SELECT DISTINCT ON (visitor_id) visitor_id, timestamp AS first_at, session_id
+                FROM events
+                WHERE project_id = $1 AND timestamp >= $2 AND timestamp < $3
+                  AND is_crawler = false AND visitor_id IS NOT NULL
+                  AND ($4::int IS NULL OR environment_id = $4)
+                  AND (($7::text IS NULL AND event_type = 'page_view') OR event_name = $7::text)
+                ORDER BY visitor_id, timestamp
+            ), sampled AS ({sample}
+            ), cohort AS (
+                SELECT visitor_id, first_at, session_id,
+                       floor(extract(epoch FROM (first_at - $2)) / 604800)::int AS cohort
+                FROM sampled
+            ), seg AS ({segment}
+            ), returns AS (
+                SELECT DISTINCT c.visitor_id, c.cohort,
+                       floor(extract(epoch FROM (e.timestamp - $2)) / 604800)::int - c.cohort
+                           AS period
+                FROM events e JOIN cohort c ON c.visitor_id = e.visitor_id
+                WHERE e.project_id = $1 AND e.timestamp >= $2 AND e.timestamp < $5
+                  AND e.timestamp >= c.first_at AND e.is_crawler = false
+                  AND ($4::int IS NULL OR e.environment_id = $4)
+                  AND (($8::text IS NULL AND e.event_type = 'page_view') OR e.event_name = $8::text)
+            )
+            SELECT c.cohort, s.segment, NULL::int AS period, COUNT(*)::bigint AS visitors
+            FROM cohort c LEFT JOIN seg s ON s.visitor_id = c.visitor_id
+            GROUP BY c.cohort, s.segment
+            UNION ALL
+            SELECT r.cohort, s.segment, r.period, COUNT(*)::bigint AS visitors
+            FROM returns r LEFT JOIN seg s ON s.visitor_id = r.visitor_id
+            WHERE r.period BETWEEN 0 AND $6
+            GROUP BY r.cohort, s.segment, r.period
+            UNION ALL
+            SELECT -1, NULL::text, NULL::int, COUNT(*)::bigint FROM firsts
+            "#
+        );
+        let flag_key = match &q.split {
+            Some(RetentionSplit::FlagVariant { flag_key }) => Some(flag_key.clone()),
+            _ => None,
+        };
+        let rows = Row::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            &sql,
+            vec![
+                q.scope.project_id.into(),
+                q.start.into(),
+                q.cohort_end().into(),
+                q.scope.environment_id.into(),
+                q.read_end().into(),
+                (q.periods as i32).into(),
+                q.start_event.clone().into(),
+                q.return_event.clone().into(),
+                flag_key.into(),
+            ],
+        ))
+        .all(self.db.as_ref())
+        .await?;
+        let mut matrix = crate::types::RetentionMatrix::default();
+        for row in rows {
+            if row.cohort < 0 {
+                matrix.visitors_total = row.visitors;
+                continue;
+            }
+            let cohort = row.cohort as u32;
+            match row.period {
+                None => matrix.sizes.push(crate::types::RetentionCohortSize {
+                    cohort,
+                    segment: row.segment,
+                    visitors: row.visitors,
+                }),
+                Some(period) => matrix.cells.push(crate::types::RetentionCell {
+                    cohort,
+                    segment: row.segment,
+                    period: period.max(0) as u32,
+                    visitors: row.visitors,
+                }),
+            }
+        }
+        matrix.sampled = q
+            .sample_limit()
+            .is_some_and(|cap| matrix.visitors_total > i64::from(cap));
+        Ok(matrix.sorted())
+    }
+
+    async fn query_session_bounce(
+        &self,
+        q: crate::services::queries::SessionBounceSpec,
+    ) -> Result<crate::types::SessionBounceCounts, EventsError> {
+        #[derive(FromQueryResult)]
+        struct Row {
+            sessions: i64,
+            bounced_sessions: i64,
+        }
+        let sql = r#"
+            SELECT COUNT(*)::bigint AS sessions,
+                   COUNT(*) FILTER (WHERE page_views = 1)::bigint AS bounced_sessions
+            FROM (
+                SELECT CASE WHEN session_id LIKE 'v2|%' THEN split_part(session_id, '|', 2)
+                            ELSE session_id END AS session_key,
+                       COUNT(*) AS page_views
+                FROM events
+                WHERE project_id = $1
+                  AND timestamp >= $2
+                  AND timestamp < $3
+                  AND event_type = 'page_view'
+                  AND is_crawler = false
+                  AND session_id IS NOT NULL
+                  AND session_id <> ''
+                  AND ($4::int IS NULL OR environment_id = $4)
+                  AND ($5::int IS NULL OR deployment_id = $5)
+                GROUP BY 1
+            ) s
+        "#;
+        let row = Row::find_by_statement(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            sql,
+            vec![
+                q.scope.project_id.into(),
+                q.range.start.into(),
+                q.range.end.into(),
+                q.scope.environment_id.into(),
+                q.scope.deployment_id.into(),
+            ],
+        ))
+        .one(self.db.as_ref())
+        .await?;
+        Ok(row.map_or(
+            crate::types::SessionBounceCounts {
+                sessions: 0,
+                bounced_sessions: 0,
+            },
+            |r| crate::types::SessionBounceCounts {
+                sessions: r.sessions,
+                bounced_sessions: r.bounced_sessions,
+            },
+        ))
+    }
+
     async fn query_aggregated_buckets(
         &self,
         q: crate::services::queries::AggregatedBucketsSpec,
@@ -2744,7 +3200,7 @@ fn resolve_site_hostname(site_hostname: Option<&str>, event_data: &serde_json::V
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
     use sea_orm::{Database, DatabaseConnection, DbErr};
@@ -7264,5 +7720,1015 @@ mod tests {
         );
 
         println!("✅ property breakdown crawler-exclusion test passed!");
+    }
+
+    /// The retention seed shared with `ch_retention_matches_the_timescale_definition`:
+    /// (visitor, event name, days after the first cohort's start, crawler,
+    /// flag variant). Visitor 1 returns in weeks 1 and 2, visitor 2 never
+    /// returns, visitor 3 joins in week 1 and returns the week after; the
+    /// crawler is left out.
+    /// Events both backends export: `(session, seconds after start, name,
+    /// crawler, properties)`. Two share a timestamp, one is a crawler and
+    /// one falls before the range.
+    pub(crate) const EVENT_PAGE_SEED: [(&str, i64, &str, bool, Option<&str>); 6] = [
+        ("s-1", 10, "page_view", false, None),
+        ("s-2", 20, "signup", false, Some(r#"{"plan":"pro"}"#)),
+        ("s-3", 20, "page_view", false, None),
+        ("s-4", 30, "page_view", true, None),
+        ("s-5", 40, "page_view", false, None),
+        ("s-6", -10, "page_view", false, None),
+    ];
+
+    /// Read every page of `spec` two events at a time, as an export does.
+    pub(crate) async fn all_event_pages(
+        events: &dyn crate::services::traits::AnalyticsEvents,
+        spec: crate::services::queries::EventPageSpec,
+    ) -> Vec<crate::types::ExportEvent> {
+        let mut out: Vec<crate::types::ExportEvent> = Vec::new();
+        let mut after = None;
+        loop {
+            let page = events
+                .query_event_page(crate::services::queries::EventPageSpec {
+                    after,
+                    limit: 2,
+                    ..spec.clone()
+                })
+                .await
+                .expect("event page");
+            let done = page.len() < 2;
+            after = page.last().map(|e| (e.timestamp, e.id));
+            out.extend(page);
+            if done {
+                return out;
+            }
+        }
+    }
+
+    /// What both backends must export for [`EVENT_PAGE_SEED`]: every event,
+    /// then page views only.
+    pub(crate) fn assert_event_page_expectations(
+        all: &[crate::types::ExportEvent],
+        page_views: &[crate::types::ExportEvent],
+    ) {
+        let sessions = |events: &[crate::types::ExportEvent]| {
+            events
+                .iter()
+                .map(|e| e.session_id.clone().unwrap_or_default())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sessions(all), ["s-1", "s-2", "s-3", "s-5"]);
+        assert_eq!(sessions(page_views), ["s-1", "s-3", "s-5"]);
+        assert_eq!(all[1].event_name.as_deref(), Some("signup"));
+        assert_eq!(all[1].properties.as_deref(), Some(r#"{"plan":"pro"}"#));
+        assert_eq!(all[0].properties, None);
+        assert_eq!(all[0].pathname, "/");
+        assert!(all[1].id < all[2].id, "ties are ordered by id");
+    }
+
+    /// What both backends must count for [`EVENT_PAGE_SEED`]: four events,
+    /// three page views, and never more than the cap.
+    pub(crate) async fn assert_event_count_expectations(
+        events: &dyn crate::services::traits::AnalyticsEvents,
+        all: crate::services::queries::EventPageSpec,
+        page_views: crate::services::queries::EventPageSpec,
+    ) {
+        assert_eq!(
+            events
+                .count_event_pages(all.clone(), 100)
+                .await
+                .expect("count"),
+            4
+        );
+        assert_eq!(events.count_event_pages(all, 3).await.expect("count"), 3);
+        assert_eq!(
+            events
+                .count_event_pages(page_views, 100)
+                .await
+                .expect("count"),
+            3
+        );
+    }
+
+    pub(crate) const RETENTION_SEED: [(u8, &str, i64, bool, Option<&str>); 9] = [
+        (1, "page_view", 1, false, None),
+        (1, "flag_exposure", 1, false, Some("test")),
+        (1, "page_view", 8, false, None),
+        (1, "page_view", 15, false, None),
+        (2, "page_view", 2, false, None),
+        (2, "flag_exposure", 2, false, Some("control")),
+        (3, "page_view", 9, false, None),
+        (3, "page_view", 16, false, None),
+        (4, "page_view", 1, true, None),
+    ];
+
+    /// What both backends must return for [`RETENTION_SEED`] over 2 cohorts
+    /// and 2 periods, unsplit and split by the `checkout` flag.
+    pub(crate) fn assert_retention_expectations(
+        plain: &crate::types::RetentionMatrix,
+        split: &crate::types::RetentionMatrix,
+    ) {
+        use crate::types::{RetentionCell, RetentionCohortSize};
+        let size = |cohort, segment: Option<&str>, visitors| RetentionCohortSize {
+            cohort,
+            segment: segment.map(str::to_string),
+            visitors,
+        };
+        let cell = |cohort, segment: Option<&str>, period, visitors| RetentionCell {
+            cohort,
+            segment: segment.map(str::to_string),
+            period,
+            visitors,
+        };
+        assert_eq!((plain.visitors_total, plain.sampled), (3, false));
+        assert_eq!((split.visitors_total, split.sampled), (3, false));
+        assert_eq!(plain.sizes, vec![size(0, None, 2), size(1, None, 1)]);
+        assert_eq!(
+            plain.cells,
+            vec![
+                cell(0, None, 0, 2),
+                cell(0, None, 1, 1),
+                cell(0, None, 2, 1),
+                cell(1, None, 0, 1),
+                cell(1, None, 1, 1),
+            ]
+        );
+        assert_eq!(
+            split.sizes,
+            vec![
+                size(0, Some("control"), 1),
+                size(0, Some("test"), 1),
+                size(1, None, 1),
+            ]
+        );
+        assert_eq!(
+            split.cells,
+            vec![
+                cell(0, Some("control"), 0, 1),
+                cell(0, Some("test"), 0, 1),
+                cell(0, Some("test"), 1, 1),
+                cell(0, Some("test"), 2, 1),
+                cell(1, None, 0, 1),
+                cell(1, None, 1, 1),
+            ]
+        );
+    }
+
+    /// One visitor of two environments, reported on production (1): its
+    /// first exposure to the `checkout` flag was in staging (2), variant
+    /// `a`, and its production exposure came after, variant `b`.
+    /// `(environment, minutes after the cohort's start + 1 day, event, variant)`.
+    pub(crate) const RETENTION_ENVIRONMENT_SEED: [(u8, i64, &str, Option<&str>); 3] = [
+        (1, 0, "page_view", None),
+        (2, 1, "flag_exposure", Some("a")),
+        (1, 2, "flag_exposure", Some("b")),
+    ];
+
+    /// What both backends return for [`RETENTION_ENVIRONMENT_SEED`] split by
+    /// the flag on production: the production variant, never staging's.
+    pub(crate) fn assert_retention_reads_one_environment(split: &crate::types::RetentionMatrix) {
+        let sizes: Vec<_> = split
+            .sizes
+            .iter()
+            .map(|s| (s.cohort, s.segment.as_deref(), s.visitors))
+            .collect();
+        assert_eq!(sizes, vec![(0, Some("b"), 1)], "{split:?}");
+    }
+
+    /// The seed of `assert_retention_expectations` split with a cap of 2
+    /// of its 3 cohort visitors: a sample of exactly 2, reported as such.
+    pub(crate) fn assert_sampled_retention(sampled: &crate::types::RetentionMatrix) {
+        assert_eq!((sampled.visitors_total, sampled.sampled), (3, true));
+        let read: i64 = sampled.sizes.iter().map(|s| s.visitors).sum();
+        assert_eq!(read, 2, "{sampled:?}");
+        for cell in &sampled.cells {
+            let size = sampled
+                .sizes
+                .iter()
+                .find(|s| s.cohort == cell.cohort && s.segment == cell.segment)
+                .map_or(0, |s| s.visitors);
+            assert!(cell.visitors <= size, "{sampled:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn event_pages_resume_after_the_last_event_without_gaps() {
+        use crate::services::queries::{AnalyticsScope, EventPageSpec};
+        use crate::services::traits::AnalyticsEvents;
+        use sea_orm::{ActiveModelTrait, Set};
+        use temps_entities::{events, projects, source_type::SourceType};
+        use temps_test_utils::TestDatabase;
+
+        let test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let now = chrono::Utc::now();
+        let start = now - chrono::Duration::hours(1);
+        let project = projects::ActiveModel {
+            name: Set("event-pages".to_string()),
+            repo_name: Set("test-repo".to_string()),
+            repo_owner: Set("test-owner".to_string()),
+            directory: Set("/".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            slug: Set("event-pages".to_string()),
+            source_type: Set(SourceType::Git),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("project");
+        for (session, secs, name, crawler, props) in EVENT_PAGE_SEED {
+            events::ActiveModel {
+                project_id: Set(project.id),
+                session_id: Set(Some(session.to_string())),
+                event_type: Set(if name == "page_view" {
+                    "page_view"
+                } else {
+                    "custom"
+                }
+                .to_string()),
+                event_name: Set(Some(name.to_string())),
+                props: Set(props.map(|p| serde_json::from_str(p).expect("props"))),
+                page_path: Set("/".to_string()),
+                hostname: Set("site.example".to_string()),
+                pathname: Set("/".to_string()),
+                href: Set("https://site.example/?token=secret".to_string()),
+                timestamp: Set(start + chrono::Duration::seconds(secs)),
+                is_crawler: Set(crawler),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .expect("event");
+        }
+        let service = AnalyticsEventsService::new(db.clone());
+        let spec = |event_name: Option<&str>| EventPageSpec {
+            scope: AnalyticsScope::project(project.id),
+            start,
+            end: now,
+            event_name: event_name.map(str::to_string),
+            include_crawlers: false,
+            after: None,
+            limit: 2,
+        };
+        let all = all_event_pages(&service, spec(None)).await;
+        let page_views = all_event_pages(&service, spec(Some("page_view"))).await;
+        assert_event_page_expectations(&all, &page_views);
+        assert_event_count_expectations(&service, spec(None), spec(Some("page_view"))).await;
+
+        let with_crawlers = all_event_pages(
+            &service,
+            EventPageSpec {
+                include_crawlers: true,
+                ..spec(None)
+            },
+        )
+        .await;
+        assert_eq!(with_crawlers.len(), 5);
+        let too_long = service
+            .query_event_page(EventPageSpec {
+                start: now - chrono::Duration::days(367),
+                ..spec(None)
+            })
+            .await;
+        assert!(matches!(too_long, Err(EventsError::Validation(m)) if m.contains("366 days")));
+        let too_big = service
+            .query_event_page(EventPageSpec {
+                limit: 5_001,
+                ..spec(None)
+            })
+            .await;
+        assert!(matches!(too_big, Err(EventsError::Validation(_))));
+    }
+
+    #[tokio::test]
+    async fn retention_counts_weekly_cohorts_and_their_returns() {
+        use crate::services::queries::{AnalyticsScope, RetentionSpec, RetentionSplit};
+        use crate::services::traits::AnalyticsEvents;
+        use sea_orm::{ActiveModelTrait, Set};
+        use temps_entities::{events, projects, source_type::SourceType, visitor};
+        use temps_test_utils::TestDatabase;
+
+        let test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let now = chrono::Utc::now();
+        let start = now - chrono::Duration::days(21);
+        let project = projects::ActiveModel {
+            name: Set("retention".to_string()),
+            repo_name: Set("test-repo".to_string()),
+            repo_owner: Set("test-owner".to_string()),
+            directory: Set("/".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            slug: Set("retention".to_string()),
+            source_type: Set(SourceType::Git),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("project");
+        let mut ids = std::collections::HashMap::new();
+        for key in 1..=4u8 {
+            let row = visitor::ActiveModel {
+                visitor_id: Set(format!("retention-{key}")),
+                project_id: Set(project.id),
+                first_seen: Set(start),
+                last_seen: Set(now),
+                is_crawler: Set(key == 4),
+                has_activity: Set(true),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .expect("visitor");
+            ids.insert(key, row.id);
+        }
+        for (key, name, days, crawler, variant) in RETENTION_SEED {
+            let at = start
+                + chrono::Duration::days(days)
+                + chrono::Duration::minutes(i64::from(variant.is_some()));
+            events::ActiveModel {
+                project_id: Set(project.id),
+                session_id: Set(Some(format!("s-{key}-{days}"))),
+                visitor_id: Set(ids.get(&key).copied()),
+                event_type: Set(if name == "page_view" {
+                    "page_view"
+                } else {
+                    "custom"
+                }
+                .to_string()),
+                event_name: Set(Some(name.to_string())),
+                props: Set(variant.map(
+                    |v| serde_json::json!({"flag_key": "checkout", "variant": v, "reason": "rule"}),
+                )),
+                page_path: Set("/".to_string()),
+                hostname: Set("site.example".to_string()),
+                pathname: Set("/".to_string()),
+                href: Set("https://site.example/".to_string()),
+                timestamp: Set(at),
+                is_crawler: Set(crawler),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .expect("event");
+        }
+        let service = AnalyticsEventsService::new(db.clone());
+        let spec = |split| RetentionSpec {
+            scope: AnalyticsScope::project(project.id),
+            start,
+            cohorts: 2,
+            periods: 2,
+            start_event: None,
+            return_event: None,
+            split,
+            end: now,
+            split_visitor_cap: crate::services::queries::MAX_RETENTION_SPLIT_VISITORS,
+        };
+        let plain = service
+            .query_retention(spec(None))
+            .await
+            .expect("retention");
+        let split = service
+            .query_retention(spec(Some(RetentionSplit::FlagVariant {
+                flag_key: "checkout".into(),
+            })))
+            .await
+            .expect("split retention");
+        assert_retention_expectations(&plain, &split);
+        let sampled = service
+            .query_retention(RetentionSpec {
+                split_visitor_cap: 2,
+                ..spec(Some(RetentionSplit::FlagVariant {
+                    flag_key: "checkout".into(),
+                }))
+            })
+            .await
+            .expect("sampled split");
+        assert_sampled_retention(&sampled);
+
+        // The error split reads PostgreSQL error events: nobody here had one.
+        let errors = service
+            .query_retention(spec(Some(RetentionSplit::ErrorInFirstSession)))
+            .await
+            .expect("error split");
+        assert!(errors
+            .sizes
+            .iter()
+            .all(|s| s.segment.as_deref() == Some("no_error_in_first_session")));
+        let invalid = service
+            .query_retention(RetentionSpec {
+                cohorts: 13,
+                ..spec(None)
+            })
+            .await;
+        assert!(matches!(invalid, Err(EventsError::Validation(m)) if m.contains("cohorts")));
+    }
+
+    /// Seeds a project with a production (returned first) and a staging
+    /// environment, and one visitor.
+    async fn retention_project(
+        db: &sea_orm::DatabaseConnection,
+        slug: &str,
+    ) -> (i32, i32, i32, i32) {
+        use sea_orm::{ActiveModelTrait, Set};
+        use temps_entities::{
+            environments, projects, source_type::SourceType, upstream_config::UpstreamList, visitor,
+        };
+        let now = chrono::Utc::now();
+        let project = projects::ActiveModel {
+            name: Set(slug.to_string()),
+            repo_name: Set("test-repo".to_string()),
+            repo_owner: Set("test-owner".to_string()),
+            directory: Set("/".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            slug: Set(slug.to_string()),
+            source_type: Set(SourceType::Git),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("project");
+        let mut envs = Vec::new();
+        for name in ["production", "staging"] {
+            let env = environments::ActiveModel {
+                name: Set(name.to_string()),
+                slug: Set(format!("{slug}-{name}")),
+                subdomain: Set(format!("{slug}-{name}")),
+                host: Set("site.example".to_string()),
+                upstreams: Set(UpstreamList::default()),
+                project_id: Set(project.id),
+                ..Default::default()
+            }
+            .insert(db)
+            .await
+            .expect("environment");
+            envs.push(env.id);
+        }
+        let visitor = visitor::ActiveModel {
+            visitor_id: Set(format!("{slug}-visitor")),
+            project_id: Set(project.id),
+            first_seen: Set(now - chrono::Duration::days(30)),
+            last_seen: Set(now),
+            is_crawler: Set(false),
+            has_activity: Set(true),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("visitor");
+        (project.id, envs[0], envs[1], visitor.id)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "test fixture: one argument per event column the scenarios vary"
+    )]
+    async fn retention_event(
+        db: &sea_orm::DatabaseConnection,
+        project_id: i32,
+        environment_id: i32,
+        visitor_id: i32,
+        session_id: &str,
+        name: &str,
+        variant: Option<&str>,
+        at: chrono::DateTime<chrono::Utc>,
+    ) {
+        use sea_orm::{ActiveModelTrait, Set};
+        temps_entities::events::ActiveModel {
+            project_id: Set(project_id),
+            environment_id: Set(Some(environment_id)),
+            session_id: Set(Some(session_id.to_string())),
+            visitor_id: Set(Some(visitor_id)),
+            event_type: Set(if name == "page_view" {
+                "page_view"
+            } else {
+                "custom"
+            }
+            .to_string()),
+            event_name: Set(Some(name.to_string())),
+            props: Set(variant.map(
+                |v| serde_json::json!({"flag_key": "checkout", "variant": v, "reason": "rule"}),
+            )),
+            page_path: Set("/".to_string()),
+            hostname: Set("site.example".to_string()),
+            pathname: Set("/".to_string()),
+            href: Set("https://site.example/".to_string()),
+            timestamp: Set(at),
+            is_crawler: Set(false),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("event");
+    }
+
+    fn retention_spec(
+        project_id: i32,
+        environment_id: i32,
+        start: chrono::DateTime<chrono::Utc>,
+        split: crate::services::queries::RetentionSplit,
+    ) -> crate::services::queries::RetentionSpec {
+        use crate::services::queries::{AnalyticsScope, RetentionSpec};
+        RetentionSpec {
+            scope: AnalyticsScope {
+                environment_id: Some(environment_id),
+                ..AnalyticsScope::project(project_id)
+            },
+            start,
+            cohorts: 2,
+            periods: 2,
+            start_event: None,
+            return_event: None,
+            split: Some(split),
+            end: chrono::Utc::now(),
+            split_visitor_cap: crate::services::queries::MAX_RETENTION_SPLIT_VISITORS,
+        }
+    }
+
+    /// Events by name for a custom-event breakdown: the tracker's own events
+    /// and two custom ones.
+    pub(crate) const CUSTOM_EVENT_SEED: [&str; 7] = [
+        "page_view",
+        "page_view",
+        "page_view",
+        "page_leave",
+        "heartbeat",
+        "signup",
+        "signup",
+    ];
+
+    /// What both backends return for [`CUSTOM_EVENT_SEED`] grouped by event
+    /// name with `custom_events_only`: the custom events alone, as the whole.
+    pub(crate) fn assert_custom_events_only(breakdown: &crate::types::PropertyBreakdownResponse) {
+        let items: Vec<_> = breakdown
+            .items
+            .iter()
+            .map(|i| (i.value.as_str(), i.count, i.percentage.round() as i64))
+            .collect();
+        assert_eq!(items, vec![("signup", 2, 100)], "{breakdown:?}");
+    }
+
+    pub(crate) fn custom_events_spec(
+        project_id: i32,
+        start: chrono::DateTime<chrono::Utc>,
+    ) -> crate::services::queries::PropertyBreakdownSpec {
+        use crate::services::queries::{AnalyticsScope, PropertyBreakdownSpec, TimeRange};
+        PropertyBreakdownSpec::new(
+            TimeRange {
+                start,
+                end: chrono::Utc::now(),
+            },
+            AnalyticsScope::project(project_id),
+            None,
+            crate::types::PropertyColumn::EventName,
+            "events",
+            Some(20),
+            Some(crate::types::PropertyBreakdownFilters {
+                custom_events_only: true,
+                ..Default::default()
+            }),
+        )
+    }
+
+    /// Same seed and expectation as
+    /// `ch_custom_event_breakdown_leaves_out_the_tracker_s_events`.
+    #[tokio::test]
+    async fn a_custom_event_breakdown_leaves_out_the_tracker_s_events() {
+        use crate::services::traits::AnalyticsEvents;
+        use sea_orm::ConnectionTrait;
+        let Ok(test_db) = temps_test_utils::TestDatabase::with_migrations().await else {
+            println!("Database not available, skipping test");
+            return;
+        };
+        let db = test_db.connection_arc();
+        let (project, production, _, visitor) =
+            retention_project(db.as_ref(), "custom-events-breakdown").await;
+        let start = chrono::Utc::now() - chrono::Duration::hours(3);
+        let at = start + chrono::Duration::hours(1);
+        for name in CUSTOM_EVENT_SEED {
+            retention_event(
+                db.as_ref(),
+                project,
+                production,
+                visitor,
+                "s-1",
+                name,
+                None,
+                at,
+            )
+            .await;
+        }
+        // An event without a name is no custom event either.
+        db.execute(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "UPDATE events SET event_name = NULL \
+             WHERE id = (SELECT id FROM events WHERE project_id = $1 AND event_name = 'heartbeat')",
+            [project.into()],
+        ))
+        .await
+        .expect("unnamed event");
+        let breakdown = AnalyticsEventsService::new(db.clone())
+            .query_property_breakdown(custom_events_spec(project, start))
+            .await
+            .expect("breakdown");
+        assert_custom_events_only(&breakdown);
+    }
+
+    /// Same seed and expectation as
+    /// `ch_retention_split_reads_one_environment` in the ClickHouse backend.
+    #[tokio::test]
+    async fn a_retention_flag_split_reads_exposures_of_the_report_environment() {
+        use crate::services::queries::RetentionSplit;
+        use crate::services::traits::AnalyticsEvents;
+        let Ok(test_db) = temps_test_utils::TestDatabase::with_migrations().await else {
+            println!("Database not available, skipping test");
+            return;
+        };
+        let db = test_db.connection_arc();
+        let (project, production, staging, visitor) =
+            retention_project(db.as_ref(), "retention-environment").await;
+        let start = chrono::Utc::now() - chrono::Duration::days(14);
+        for (env, minutes, name, variant) in RETENTION_ENVIRONMENT_SEED {
+            let at = start + chrono::Duration::days(1) + chrono::Duration::minutes(minutes);
+            let env = if env == 1 { production } else { staging };
+            retention_event(db.as_ref(), project, env, visitor, "s-1", name, variant, at).await;
+        }
+        let split = AnalyticsEventsService::new(db.clone())
+            .query_retention(retention_spec(
+                project,
+                production,
+                start,
+                RetentionSplit::FlagVariant {
+                    flag_key: "checkout".into(),
+                },
+            ))
+            .await
+            .expect("split retention");
+        assert_retention_reads_one_environment(&split);
+    }
+
+    #[tokio::test]
+    async fn an_error_later_in_a_session_whose_cookie_was_reissued_counts_as_first_session() {
+        use crate::services::queries::RetentionSplit;
+        use crate::services::traits::AnalyticsEvents;
+        use sea_orm::ConnectionTrait;
+        let Ok(test_db) = temps_test_utils::TestDatabase::with_migrations().await else {
+            println!("Database not available, skipping test");
+            return;
+        };
+        let db = test_db.connection_arc();
+        let (project, production, _, visitor) =
+            retention_project(db.as_ref(), "retention-session").await;
+        let start = chrono::Utc::now() - chrono::Duration::days(14);
+        let first = start + chrono::Duration::days(1);
+        let later = first + chrono::Duration::minutes(10);
+        // One session: the proxy reissued its cookie between the two events,
+        // so only the timestamp part of the raw id differs.
+        let uuid = "0b9a3c0e-2f1d-4a57-9d1e-5c7f00000001";
+        for (at, ts) in [(first, 1_000), (later, 1_600)] {
+            let session = format!("v2|{uuid}|{ts}");
+            retention_event(
+                db.as_ref(),
+                project,
+                production,
+                visitor,
+                &session,
+                "page_view",
+                None,
+                at,
+            )
+            .await;
+        }
+        db.execute(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "WITH g AS ( \
+                 INSERT INTO error_groups (title, error_type, first_seen, last_seen, total_count, status, \
+                                           ignore_user_count, ignore_forever, resolved_in_next_release, \
+                                           issue_type, project_id, created_at, updated_at) \
+                 VALUES ('TypeError', 'TypeError', $2, $2, 1, 'unresolved', 0, false, false, 'error', $1, now(), now()) \
+                 RETURNING id \
+             ) \
+             INSERT INTO error_events (error_group_id, project_id, visitor_id, fingerprint_hash, timestamp, \
+                                       exception_type, exception_value, data, source, created_at) \
+             SELECT g.id, $1, $3, 'fp', $2, 'TypeError', 'boom', '{}'::jsonb, 'custom', now() FROM g",
+            [project.into(), later.into(), visitor.into()],
+        ))
+        .await
+        .expect("error event");
+        let split = AnalyticsEventsService::new(db.clone())
+            .query_retention(retention_spec(
+                project,
+                production,
+                start,
+                RetentionSplit::ErrorInFirstSession,
+            ))
+            .await
+            .expect("error split");
+        let sizes: Vec<_> = split
+            .sizes
+            .iter()
+            .map(|s| (s.cohort, s.segment.as_deref(), s.visitors))
+            .collect();
+        assert_eq!(
+            sizes,
+            vec![(0, Some("error_in_first_session"), 1)],
+            "{split:?}"
+        );
+    }
+
+    /// Same seed and expectations as `ch_session_bounce_matches_the_timescale_definition`
+    /// in the ClickHouse backend: the two implementations must agree.
+    #[tokio::test]
+    async fn session_bounce_counts_one_page_sessions_and_skips_crawlers() {
+        use crate::services::queries::{AnalyticsScope, SessionBounceSpec, TimeRange};
+        use crate::services::traits::AnalyticsEvents;
+        use sea_orm::{ActiveModelTrait, Set};
+        use temps_entities::{events, projects, source_type::SourceType};
+        use temps_test_utils::TestDatabase;
+
+        let test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let now = chrono::Utc::now();
+        let project = projects::ActiveModel {
+            name: Set("bounce".to_string()),
+            repo_name: Set("test-repo".to_string()),
+            repo_owner: Set("test-owner".to_string()),
+            directory: Set("/".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            slug: Set("bounce".to_string()),
+            source_type: Set(SourceType::Git),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("project");
+        // (session, event type, minutes ago, crawler)
+        let seed = [
+            ("v2|s1|a", "page_view", 50, false),
+            ("v2|s1|b", "page_view", 40, false),
+            ("s2", "page_view", 30, false),
+            ("s3", "page_view", 20, false),
+            ("s3", "click", 19, false),
+            ("s4", "page_view", 10, true),
+            ("s5", "page_view", 300, false),
+        ];
+        for (session, event_type, minutes_ago, crawler) in seed {
+            events::ActiveModel {
+                project_id: Set(project.id),
+                session_id: Set(Some(session.to_string())),
+                event_type: Set(event_type.to_string()),
+                page_path: Set("/".to_string()),
+                hostname: Set("site.example".to_string()),
+                pathname: Set("/".to_string()),
+                href: Set("https://site.example/".to_string()),
+                timestamp: Set(now - chrono::Duration::minutes(minutes_ago)),
+                is_crawler: Set(crawler),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .expect("event");
+        }
+        let service = AnalyticsEventsService::new(db.clone());
+        let counts = service
+            .query_session_bounce(SessionBounceSpec {
+                range: TimeRange {
+                    start: now - chrono::Duration::hours(2),
+                    end: now,
+                },
+                scope: AnalyticsScope::project(project.id),
+            })
+            .await
+            .expect("bounce");
+        assert_eq!(
+            counts,
+            crate::types::SessionBounceCounts {
+                sessions: 3,
+                bounced_sessions: 2
+            }
+        );
+        // Same assertions as the ClickHouse test. The seed above has no
+        // visitors, so give the three human sessions one each.
+        for (index, pattern) in ["v2|s1|%", "s2", "s3"].iter().enumerate() {
+            let visitor = temps_entities::visitor::ActiveModel {
+                visitor_id: Set(format!("bounce-visitor-{index}")),
+                project_id: Set(project.id),
+                first_seen: Set(now),
+                last_seen: Set(now),
+                is_crawler: Set(false),
+                has_activity: Set(true),
+                ..Default::default()
+            }
+            .insert(db.as_ref())
+            .await
+            .expect("visitor");
+            sea_orm::ConnectionTrait::execute(
+                service.db.as_ref(),
+                Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "UPDATE events SET visitor_id = $1 WHERE project_id = $2 AND session_id LIKE $3",
+                    [visitor.id.into(), project.id.into(), pattern.to_string().into()],
+                ))
+                .await
+                .expect("set visitor");
+        }
+        let buckets = |bucket_secs| {
+            service.query_visitor_buckets(crate::services::queries::VisitorBucketsSpec {
+                range: TimeRange {
+                    start: now - chrono::Duration::hours(2),
+                    end: now,
+                },
+                scope: AnalyticsScope::project(project.id),
+                bucket_secs,
+            })
+        };
+        // One ten-year bucket holds the whole range.
+        let whole = buckets(315_360_000).await.expect("buckets");
+        assert_eq!(whole.len(), 1);
+        assert_eq!(whole[0].visitors, 3);
+        let hours = buckets(3_600).await.expect("hour buckets");
+        assert!(hours
+            .iter()
+            .all(|b| b.bucket_start_secs % 3_600 == 0 && b.visitors <= 3));
+    }
+
+    /// One offered exposure: project, visitor, flag key, variant.
+    type Offered = (i32, Option<i32>, String, String);
+
+    /// Collects what ingest offers, as owned values.
+    #[derive(Default)]
+    struct CollectingSink(std::sync::Mutex<Vec<Offered>>);
+
+    impl temps_core::flag_exposure::FlagExposureSink for CollectingSink {
+        fn offer(&self, exposure: temps_core::flag_exposure::FlagExposure<'_>) {
+            self.0.lock().unwrap().push((
+                exposure.project_id,
+                exposure.visitor_id,
+                exposure.flag_key.to_string(),
+                exposure.variant.to_string(),
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_persons_flag_exposure_reaches_the_exposure_sink() {
+        // A human's exposure with both fields reaches the sink, with or
+        // without a visitor (the sink counts the latter as lost); a bot's,
+        // an incomplete one or another event does not.
+        use sea_orm::{ActiveModelTrait, Set};
+        use temps_entities::{projects, source_type::SourceType};
+        use temps_test_utils::TestDatabase;
+
+        let test_db: TestDatabase = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) => {
+                println!("Database not available, skipping test: {}", e);
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let project = projects::ActiveModel {
+            name: Set("exposure-sink".to_string()),
+            repo_name: Set("repo".to_string()),
+            repo_owner: Set("owner".to_string()),
+            directory: Set("/".to_string()),
+            main_branch: Set("main".to_string()),
+            preset: Set(temps_entities::preset::Preset::NextJs),
+            slug: Set("exposure-sink".to_string()),
+            is_deleted: Set(false),
+            is_public_repo: Set(false),
+            source_type: Set(SourceType::Git),
+            created_at: Set(chrono::Utc::now()),
+            updated_at: Set(chrono::Utc::now()),
+            ..Default::default()
+        }
+        .insert(db.as_ref())
+        .await
+        .expect("project");
+
+        let service = AnalyticsEventsService::new(db.clone());
+        let sink = Arc::new(CollectingSink::default());
+        service.set_exposure_sink(sink.clone());
+        let human = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
+                     (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+        let bot = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)";
+        let visitor = uuid::Uuid::new_v4().to_string();
+        let mut recorded = Vec::new();
+        for (name, data, agent, visitor) in [
+            (
+                "flag_exposure",
+                serde_json::json!({"flag_key": "checkout", "variant": "test"}),
+                human,
+                Some(visitor.clone()),
+            ),
+            (
+                "page_view",
+                serde_json::json!({}),
+                human,
+                Some(visitor.clone()),
+            ),
+            (
+                "flag_exposure",
+                serde_json::json!({"flag_key": "checkout"}),
+                human,
+                Some(visitor.clone()),
+            ),
+            (
+                "flag_exposure",
+                serde_json::json!({"flag_key": "checkout", "variant": "test"}),
+                bot,
+                Some(visitor.clone()),
+            ),
+            (
+                "flag_exposure",
+                serde_json::json!({"flag_key": "checkout", "variant": "control"}),
+                human,
+                None,
+            ),
+        ] {
+            let event = service
+                .record_event(
+                    project.id,
+                    None,
+                    None,
+                    Some("exposure-session".to_string()),
+                    visitor,
+                    name,
+                    data,
+                    "/",
+                    "",
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(agent.to_string()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .expect("record event");
+            recorded.push(event);
+        }
+        let visitor_id = recorded[0].visitor_id.expect("visitor resolved");
+        let anonymous = recorded[4].visitor_id;
+        assert_eq!(
+            anonymous, None,
+            "an event sent without a visitor is stored without one"
+        );
+        assert_eq!(
+            sink.0.lock().unwrap().clone(),
+            vec![
+                (
+                    project.id,
+                    Some(visitor_id),
+                    "checkout".to_string(),
+                    "test".to_string()
+                ),
+                (
+                    project.id,
+                    anonymous,
+                    "checkout".to_string(),
+                    "control".to_string()
+                ),
+            ]
+        );
     }
 }

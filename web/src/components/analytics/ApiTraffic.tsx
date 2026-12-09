@@ -30,7 +30,7 @@ import {
   type ThresholdMarker,
 } from '@/components/charts/threshold-line-chart'
 import { ChartRangeSelectionBar } from '@/components/charts/chart-range-selection-bar'
-import { AnalyticsFilters } from '@/components/project/ProjectAnalytics'
+import { AnalyticsFilters } from '@/components/analytics/AnalyticsFilters'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {

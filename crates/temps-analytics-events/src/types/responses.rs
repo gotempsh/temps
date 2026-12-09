@@ -105,6 +105,103 @@ pub struct UniqueCountsResponse {
     pub count: i64,
 }
 
+/// One epoch-aligned bucket of distinct visitors. Buckets with no visitor
+/// are absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+pub struct VisitorBucket {
+    /// Bucket start, seconds since the Unix epoch.
+    pub bucket_start_secs: i64,
+    pub visitors: i64,
+}
+
+/// The visitors in one cohort (and segment, when split).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetentionCohortSize {
+    /// Weeks after the spec's `start`, from 0.
+    pub cohort: u32,
+    pub segment: Option<String>,
+    pub visitors: i64,
+}
+
+/// The visitors of a cohort (and segment) who returned in a period.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetentionCell {
+    pub cohort: u32,
+    pub segment: Option<String>,
+    /// Weeks after the cohort's week, from 0.
+    pub period: u32,
+    pub visitors: i64,
+}
+
+/// Retention counts, sorted by cohort, segment and period. Cohorts and
+/// cells with no visitor are left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RetentionMatrix {
+    pub sizes: Vec<RetentionCohortSize>,
+    pub cells: Vec<RetentionCell>,
+    /// Visitors who joined a cohort, before any sampling.
+    pub visitors_total: i64,
+    /// A split read only a sample of `split_visitor_cap` of them: `sizes`
+    /// and `cells` count the sample.
+    pub sampled: bool,
+}
+
+impl RetentionMatrix {
+    /// Sort rows so both backends return the same order.
+    pub fn sorted(mut self) -> Self {
+        self.sizes
+            .sort_by(|a, b| (a.cohort, &a.segment).cmp(&(b.cohort, &b.segment)));
+        self.cells.sort_by(|a, b| {
+            (a.cohort, &a.segment, a.period).cmp(&(b.cohort, &b.segment, b.period))
+        });
+        self
+    }
+}
+
+/// Sessions with a page view, and those with exactly one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+pub struct SessionBounceCounts {
+    pub sessions: i64,
+    pub bounced_sessions: i64,
+}
+
+/// A half-open window `[start, end)` of the overview summary.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, ToSchema)]
+pub struct OverviewSummaryWindow {
+    #[schema(value_type = String, format = DateTime)]
+    pub start: UtcDateTime,
+    #[schema(value_type = String, format = DateTime)]
+    pub end: UtcDateTime,
+}
+
+/// The overview's headline numbers for one window. Crawlers are excluded.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, ToSchema)]
+pub struct OverviewSummaryCounts {
+    /// Distinct visitors with a page view.
+    pub visitors: i64,
+    /// Distinct sessions with a page view.
+    pub sessions: i64,
+    /// Page view events.
+    pub page_views: i64,
+    /// Sessions that viewed exactly one page, as a percentage of sessions
+    /// (0 to 100). Absent when the window has no session.
+    pub bounce_rate: Option<f64>,
+}
+
+/// Response of `GET /projects/{project_id}/analytics/overview-summary`: a
+/// window and the window of the same length just before it, so each number
+/// can be shown with its change.
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+pub struct OverviewSummaryResponse {
+    pub window: OverviewSummaryWindow,
+    /// `[start - (end - start), start)`.
+    pub previous_window: OverviewSummaryWindow,
+    pub current: OverviewSummaryCounts,
+    pub previous: OverviewSummaryCounts,
+    /// Visitors in `window` who had a page view before it.
+    pub returning_visitors: i64,
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct AggregatedBucketItem {
     pub timestamp: String,
@@ -139,4 +236,72 @@ pub struct ProjectDashboardAnalytics {
 pub struct DashboardProjectsAnalyticsResponse {
     /// Map of project_id -> analytics data
     pub projects: HashMap<String, ProjectDashboardAnalytics>,
+}
+
+/// One raw event as exported (ADR-126 D10). Query strings, full URLs, user
+/// agents and IP-derived detail finer than the country are left out: they
+/// can carry tokens or identify a person beyond what analytics shows.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ExportEvent {
+    pub id: i64,
+    pub timestamp: UtcDateTime,
+    pub environment_id: Option<i32>,
+    pub session_id: Option<String>,
+    pub visitor_id: Option<i32>,
+    pub event_type: String,
+    pub event_name: Option<String>,
+    pub pathname: String,
+    pub page_title: Option<String>,
+    pub referrer_hostname: Option<String>,
+    pub channel: Option<String>,
+    pub utm_source: Option<String>,
+    pub utm_medium: Option<String>,
+    pub utm_campaign: Option<String>,
+    pub browser: Option<String>,
+    pub operating_system: Option<String>,
+    pub device_type: Option<String>,
+    pub country: Option<String>,
+    pub language: Option<String>,
+    /// The event's custom properties as compact JSON.
+    pub properties: Option<String>,
+}
+
+impl ExportEvent {
+    /// The same row whichever backend read it: an empty string is no value
+    /// (ClickHouse stores `''` where PostgreSQL stores `NULL`), and
+    /// properties are re-encoded as compact JSON (`{}` is none).
+    pub fn normalized(mut self) -> Self {
+        fn some(value: &mut Option<String>) {
+            if value.as_deref().is_some_and(|v| v.is_empty()) {
+                *value = None;
+            }
+        }
+        for field in [
+            &mut self.session_id,
+            &mut self.event_name,
+            &mut self.page_title,
+            &mut self.referrer_hostname,
+            &mut self.channel,
+            &mut self.utm_source,
+            &mut self.utm_medium,
+            &mut self.utm_campaign,
+            &mut self.browser,
+            &mut self.operating_system,
+            &mut self.device_type,
+            &mut self.country,
+            &mut self.language,
+        ] {
+            some(field);
+        }
+        self.properties = self.properties.and_then(|raw| {
+            match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(serde_json::Value::Null) => None,
+                Ok(serde_json::Value::Object(map)) if map.is_empty() => None,
+                Ok(value) => Some(value.to_string()),
+                // Not JSON: kept as stored rather than dropped.
+                Err(_) => (!raw.is_empty()).then_some(raw),
+            }
+        });
+        self
+    }
 }

@@ -352,68 +352,21 @@ impl TempsPlugin for ErrorTrackingPlugin {
                             }
                         }
 
-                        use temps_notifications::types::{Notification, NotificationPriority};
-                        let priority = match alert.priority.as_str() {
-                            "Low" => NotificationPriority::Low,
-                            "Normal" => NotificationPriority::Normal,
-                            "Critical" => NotificationPriority::Critical,
-                            _ => NotificationPriority::High,
-                        };
-
-                        // Build a clean subject: "ReferenceError: foo is not defined"
-                        let subject = alert.group_title.clone();
-
-                        // Build rich notification with metadata
-                        let mut notification = Notification::new(subject, alert.message.clone())
-                            .with_priority(priority)
-                            .with_metadata("trigger", alert.trigger_type.clone())
-                            .with_metadata("rule", alert.rule_name.clone())
-                            .with_metadata("error_type", alert.error_type.clone())
-                            .with_metadata("occurrences", alert.total_count.to_string())
-                            .with_metadata("first_seen", alert.first_seen.clone())
-                            .with_metadata("last_seen", alert.last_seen.clone());
-
-                        // Identify the project by slug, matching the alarm
-                        // notifications and the console URLs. Enrichment has no
-                        // slug when the project row can't be loaded; its name
-                        // fallback (`Project <id>`) still beats no project at all.
-                        if let Some(project) =
-                            alert.project_slug.as_ref().or(alert.project_name.as_ref())
-                        {
-                            notification = notification.with_metadata("project", project.clone());
-                        }
-                        if let Some(ref env) = alert.environment_name {
-                            notification = notification.with_metadata("environment", env.clone());
-                        }
-                        if let Some(short_id) = alert.short_id() {
-                            notification = notification.with_metadata("issue", short_id);
-                        }
-
-                        // Deep link to the error group detail page. Uses the
-                        // instance's configured external URL; `_`-prefixed keys
-                        // are reserved channel payloads, rendered as a CTA
-                        // button in emails instead of a plain detail row.
-                        if let Some(ref slug) = alert.project_slug {
+                        // Deep link to the error group detail page, through
+                        // the instance's configured external URL.
+                        let base_url = if alert.project_slug.is_some() {
                             use sea_orm::EntityTrait;
-                            let base_url = temps_entities::settings::Entity::find_by_id(1)
+                            temps_entities::settings::Entity::find_by_id(1)
                                 .one(db.as_ref())
                                 .await
                                 .ok()
                                 .flatten()
                                 .map(|r| temps_config::AppSettings::from_json(r.data))
-                                .and_then(|s| s.external_url);
-                            if let Some(base_url) = base_url {
-                                let url = format!(
-                                    "{}/projects/{}/errors/{}",
-                                    base_url.trim_end_matches('/'),
-                                    slug,
-                                    alert.group_id
-                                );
-                                notification = notification
-                                    .with_metadata("_action_url", url)
-                                    .with_metadata("_action_label", "View error details");
-                            }
-                        }
+                                .and_then(|s| s.external_url)
+                        } else {
+                            None
+                        };
+                        let notification = alert_notification(&alert, base_url.as_deref());
 
                         crate::services::alert_delivery::deliver_alert(&ns, notification).await
                     })
@@ -983,9 +936,119 @@ impl TempsPlugin for ErrorTrackingPlugin {
     }
 }
 
+/// The in-app and channel notification of an error alert. Its title is the
+/// group's, so it records the group's ID (`group_id`): a person deletion
+/// that re-titles the group finds the notification by it, whatever the
+/// project's slug has become since (ADR-126 D3).
+fn alert_notification(
+    alert: &crate::services::error_alert_service::AlertNotification,
+    base_url: Option<&str>,
+) -> temps_notifications::types::Notification {
+    use temps_notifications::types::{Notification, NotificationPriority};
+    let priority = match alert.priority.as_str() {
+        "Low" => NotificationPriority::Low,
+        "Normal" => NotificationPriority::Normal,
+        "Critical" => NotificationPriority::Critical,
+        _ => NotificationPriority::High,
+    };
+
+    // A clean subject: "ReferenceError: foo is not defined"
+    let mut notification = Notification::new(alert.group_title.clone(), alert.message.clone())
+        .with_priority(priority)
+        .with_metadata("trigger", alert.trigger_type.clone())
+        .with_metadata("rule", alert.rule_name.clone())
+        .with_metadata("error_type", alert.error_type.clone())
+        .with_metadata("occurrences", alert.total_count.to_string())
+        .with_metadata("first_seen", alert.first_seen.clone())
+        .with_metadata("last_seen", alert.last_seen.clone())
+        .with_metadata("group_id", alert.group_id.to_string());
+
+    // Identify the project by slug, matching the alarm notifications and the
+    // console URLs. Enrichment has no slug when the project row can't be
+    // loaded; its name fallback (`Project <id>`) still beats no project at all.
+    if let Some(project) = alert.project_slug.as_ref().or(alert.project_name.as_ref()) {
+        notification = notification.with_metadata("project", project.clone());
+    }
+    if let Some(ref env) = alert.environment_name {
+        notification = notification.with_metadata("environment", env.clone());
+    }
+    if let Some(short_id) = alert.short_id() {
+        notification = notification.with_metadata("issue", short_id);
+    }
+
+    // `_`-prefixed keys are reserved channel payloads, rendered as a CTA
+    // button in emails instead of a plain detail row.
+    if let (Some(slug), Some(base_url)) = (alert.project_slug.as_ref(), base_url) {
+        let url = format!(
+            "{}/projects/{}/errors/{}",
+            base_url.trim_end_matches('/'),
+            slug,
+            alert.group_id
+        );
+        notification = notification
+            .with_metadata("_action_url", url)
+            .with_metadata("_action_label", "View error details");
+    }
+    notification
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn alert(slug: Option<&str>) -> crate::services::error_alert_service::AlertNotification {
+        crate::services::error_alert_service::AlertNotification {
+            rule_id: 3,
+            fired_at: chrono::Utc::now(),
+            rule_name: "new errors".into(),
+            trigger_type: "new_issue".into(),
+            group_title: "TypeError: checkout failed".into(),
+            group_id: 42,
+            project_id: 7,
+            environment_id: None,
+            priority: "High".into(),
+            message: "A new error".into(),
+            project_name: Some("Shop".into()),
+            project_slug: slug.map(str::to_string),
+            environment_name: None,
+            error_type: "TypeError".into(),
+            total_count: 1,
+            first_seen: "2026-01-01T00:00:00Z".into(),
+            last_seen: "2026-01-01T00:00:00Z".into(),
+            open_issue: false,
+            short_id_number: Some(12),
+        }
+    }
+
+    /// A person deletion finds the notification of a group it re-titles by
+    /// the group's ID, not by the project slug, which can change afterwards.
+    #[test]
+    fn an_alert_notification_records_its_error_group() {
+        let n = alert_notification(&alert(Some("shop")), Some("https://console.example/"));
+        assert_eq!(n.title, "TypeError: checkout failed");
+        assert_eq!(n.metadata.get("group_id").map(String::as_str), Some("42"));
+        assert_eq!(n.metadata.get("project").map(String::as_str), Some("shop"));
+        assert_eq!(
+            n.metadata.get("issue"),
+            alert(Some("shop")).short_id().as_ref()
+        );
+        assert!(n.metadata.contains_key("issue"));
+        assert_eq!(
+            n.metadata.get("_action_url").map(String::as_str),
+            Some("https://console.example/projects/shop/errors/42")
+        );
+
+        let unlinked = alert_notification(&alert(None), Some("https://console.example"));
+        assert_eq!(
+            unlinked.metadata.get("group_id").map(String::as_str),
+            Some("42")
+        );
+        assert_eq!(
+            unlinked.metadata.get("project").map(String::as_str),
+            Some("Shop")
+        );
+        assert!(!unlinked.metadata.contains_key("_action_url"));
+    }
 
     #[tokio::test]
     async fn test_error_tracking_plugin_name() {

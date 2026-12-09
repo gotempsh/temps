@@ -755,6 +755,15 @@ pub async fn get_visitor_facets(
     }
 }
 
+/// The Problem for a visitor that does not exist, or no longer does (a
+/// deleted person's visitors are removed): 404, as the routes document, so
+/// a client can tell "gone" from a bad request.
+fn visitor_not_found(visitor_id: impl std::fmt::Display) -> Problem {
+    not_found()
+        .detail(format!("Visitor {visitor_id} not found"))
+        .build()
+}
+
 /// Get detailed information about a specific visitor by numeric ID
 #[utoipa::path(
     tag = "Analytics",
@@ -789,7 +798,7 @@ pub async fn get_visitor_details(
         .await
     {
         Ok(Some(visitor_details)) => Ok(Json(visitor_details)),
-        Ok(None) => Err(bad_request().detail("Visitor not found").build()),
+        Ok(None) => Err(visitor_not_found(visitor_id)),
         Err(e) => Err(handle_analytics_error(e)),
     }
 }
@@ -827,7 +836,7 @@ pub async fn get_visitor_info(
         .await
     {
         Ok(Some(visitor_info)) => Ok(Json(visitor_info)),
-        Ok(None) => Err(bad_request().detail("Visitor not found").build()),
+        Ok(None) => Err(visitor_not_found(visitor_id)),
         Err(e) => Err(handle_analytics_error(e)),
     }
 }
@@ -865,7 +874,7 @@ pub async fn get_visitor_stats(
         .await
     {
         Ok(Some(visitor_stats)) => Ok(Json(visitor_stats)),
-        Ok(None) => Err(bad_request().detail("Visitor not found").build()),
+        Ok(None) => Err(visitor_not_found(visitor_id)),
         Err(e) => Err(handle_analytics_error(e)),
     }
 }
@@ -906,7 +915,7 @@ pub async fn get_analytics_visitor_sessions(
         .await
     {
         Ok(Some(visitor_sessions)) => Ok(Json(visitor_sessions)),
-        Ok(None) => Err(bad_request().detail("Visitor not found").build()),
+        Ok(None) => Err(visitor_not_found(visitor_id)),
         Err(e) => Err(handle_analytics_error(e)),
     }
 }
@@ -947,7 +956,7 @@ pub async fn get_visitor_journey(
         .await
     {
         Ok(Some(journey)) => Ok(Json(journey)),
-        Ok(None) => Err(bad_request().detail("Visitor not found").build()),
+        Ok(None) => Err(visitor_not_found(visitor_id)),
         Err(e) => Err(handle_analytics_error(e)),
     }
 }
@@ -2111,7 +2120,7 @@ pub async fn get_visitor_by_id(
         .await
     {
         Ok(Some(visitor)) => Ok(Json(visitor)),
-        Ok(None) => Err(bad_request().detail("Visitor not found").build()),
+        Ok(None) => Err(visitor_not_found(id)),
         Err(e) => Err(handle_analytics_error(e)),
     }
 }
@@ -2150,7 +2159,7 @@ pub async fn get_visitor_by_guid(
         .await
     {
         Ok(Some(visitor)) => Ok(Json(visitor)),
-        Ok(None) => Err(bad_request().detail("Visitor not found").build()),
+        Ok(None) => Err(visitor_not_found(visitor_id)),
         Err(e) => Err(handle_analytics_error(e)),
     }
 }
@@ -3076,5 +3085,90 @@ mod enrich_handler_tests {
             status_of(by_token(session, "u_9").await),
             Some(StatusCode::BAD_REQUEST)
         );
+    }
+
+    #[tokio::test]
+    async fn a_missing_visitor_is_not_found_on_every_visitor_route() {
+        let (service, db, _container) =
+            create_test_analytics_service!("a_missing_visitor_is_not_found_on_every_visitor_route");
+        let project = temps_entities::visitor::Entity::find()
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .unwrap()
+            .project_id;
+        let state = Arc::new(AppState {
+            analytics_service: Arc::new(service),
+            project_access_checker: None,
+            api_traffic_service: Arc::new(ApiTrafficService::new(
+                db.clone(),
+                Arc::new(UnavailableAi),
+            )),
+            audit_service: Arc::new(CapturingAudit::default()),
+            enrich_budget: Arc::new(crate::visitor_audit::EnrichWriteBudget::new(
+                3,
+                std::time::Duration::from_secs(60),
+            )),
+            visitor_identity: Arc::new(crate::visitor_identity::VisitorIdentityService::new(
+                db.clone(),
+                Arc::new(
+                    temps_core::CookieCrypto::new("test_key_32_bytes_long_for_tests").unwrap(),
+                ),
+            )),
+        });
+        let admin = || {
+            RequireAuth(AuthContext::new_session(
+                crate::ingest_keys::test_fixtures::user_model(1),
+                temps_authz::permissions::Role::Admin,
+            ))
+        };
+        let missing = 987_654;
+        let path = || axum::extract::Path(missing);
+        let statuses = [
+            status_of(get_visitor_details(admin(), State(state.clone()), path()).await),
+            status_of(get_visitor_info(admin(), State(state.clone()), path()).await),
+            status_of(get_visitor_stats(admin(), State(state.clone()), path()).await),
+            status_of(
+                get_analytics_visitor_sessions(
+                    admin(),
+                    State(state.clone()),
+                    path(),
+                    Query(VisitorSessionsQuery {
+                        project_id: project,
+                        environment_id: None,
+                        limit: None,
+                    }),
+                )
+                .await,
+            ),
+            status_of(
+                get_visitor_journey(
+                    admin(),
+                    State(state.clone()),
+                    path(),
+                    Query(VisitorJourneyQuery {
+                        project_id: project,
+                        limit_sessions: None,
+                    }),
+                )
+                .await,
+            ),
+            status_of(get_visitor_by_id(admin(), State(state.clone()), path()).await),
+            status_of(
+                get_visitor_by_guid(
+                    admin(),
+                    State(state.clone()),
+                    axum::extract::Path("no-such-visitor".to_string()),
+                )
+                .await,
+            ),
+        ];
+        assert_eq!(statuses, [Some(StatusCode::NOT_FOUND); 7]);
+        let detail = get_visitor_details(admin(), State(state.clone()), path())
+            .await
+            .err()
+            .map(|problem| serde_json::to_string(&problem.body).unwrap())
+            .unwrap_or_default();
+        assert!(detail.contains("Visitor 987654 not found"), "{detail}");
     }
 }
