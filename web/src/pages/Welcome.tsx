@@ -33,9 +33,12 @@ const isStep = (value: string | null): value is StepKey =>
   STEPS.some((s) => s.key === value)
 
 /**
- * First run: check this machine, choose who reaches the apps, connect an
- * agent, deploy an app. One question per screen; every step can be left for later
- * with its reason kept on the server, where the Setup page reads it.
+ * First run: deploy an app, connect an agent, choose who reaches the apps,
+ * check this machine. Something is live before anything is configured: the
+ * address setup gives every app is enough to see it, and the configuration
+ * steps follow for those who stay. One question per screen; every step can be
+ * left for later with its reason kept on the server, where the Setup page
+ * reads it.
  */
 export function Welcome() {
   const navigate = useNavigate()
@@ -74,14 +77,15 @@ export function Welcome() {
     ? requested
     : onboarding.data
       ? (nextStep(onboarding.data) ?? 'app')
-      : 'host'
+      : 'app'
   const goTo = (key: StepKey) => setSearchParams({ step: key })
   const following = (key: StepKey): StepKey =>
     STEPS[STEPS.findIndex((s) => s.key === key) + 1]?.key ?? 'app'
 
+  // The machine check is the last step: passing it finishes setup.
   const hostDone = useMutation({
-    mutationFn: () => update.mutateAsync({ done: ['host'] }),
-    onSuccess: () => goTo('reach'),
+    mutationFn: () => update.mutateAsync({ done: ['host'], completed: true }),
+    onSuccess: () => navigate('/projects'),
   })
   const skip = useMutation({
     mutationFn: () => update.mutateAsync({ completed: true }),
@@ -169,7 +173,7 @@ export function Welcome() {
           ) : step === 'agents' ? (
             <AgentsStep onContinue={() => goTo(following('agents'))} />
           ) : (
-            <ShipStep />
+            <ShipStep onContinue={() => goTo(following('app'))} />
           )}
           {(hostDone.isError || skip.isError) && (
             <Callout tone="error" title="Not saved" className="mt-4">

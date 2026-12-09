@@ -12,17 +12,22 @@ import {
   nextStep,
   shouldWelcome,
   stepStatus,
+  STEPS,
 } from './onboarding'
 
 describe('onboarding', () => {
+  test('the flow opens on deploying something, before any configuration', () => {
+    expect(STEPS.map((s) => s.key)).toEqual(['app', 'agents', 'reach', 'host'])
+    expect(nextStep({ done: [], later: [] })).toBe('app')
+  })
+
   test('the next step skips what is done and what was put off', () => {
-    expect(nextStep({ done: [], later: [] })).toBe('host')
     expect(
       nextStep({
-        done: ['host'],
-        later: [{ step: 'reach', reason: 'no domain yet' }],
+        done: ['app'],
+        later: [{ step: 'agents', reason: 'no agent yet' }],
       })
-    ).toBe('agents')
+    ).toBe('reach')
     expect(
       nextStep({ done: ['host', 'reach', 'agents', 'app'], later: [] })
     ).toBeNull()
