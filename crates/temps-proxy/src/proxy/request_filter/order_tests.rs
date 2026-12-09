@@ -1486,7 +1486,12 @@ struct NeverIssues;
 
 #[async_trait]
 impl OnDemandCertProvisioner for NeverIssues {
-    async fn provision(&self, _hostname: &str, _email: &str) -> Result<(), CertProvisionFailure> {
+    async fn provision(
+        &self,
+        _hostname: &str,
+        _email: &str,
+        _budget: &dyn crate::on_demand_cert::AcmeOrderBudget,
+    ) -> Result<(), CertProvisionFailure> {
         Ok(())
     }
 }

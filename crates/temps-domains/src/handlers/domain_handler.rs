@@ -485,6 +485,12 @@ impl From<DomainServiceError> for Problem {
                     .detail(msg)
                     .build()
             }
+            error @ DomainServiceError::OnDemandOrderCapReached { .. } => {
+                ErrorBuilder::new(StatusCode::TOO_MANY_REQUESTS)
+                    .title("On-demand TLS Order Cap Reached")
+                    .detail(error.to_string())
+                    .build()
+            }
             error @ DomainServiceError::OnDemandBackoffActive { .. } => {
                 ErrorBuilder::new(StatusCode::TOO_MANY_REQUESTS)
                     .title("On-demand TLS Backing Off")

@@ -408,7 +408,11 @@ pub struct OnDemandCertAttemptResponse {
     /// Full `Display` chain of the error (all `source()` levels), when failed.
     pub error_chain: Option<String>,
     /// Coarse error category for UI labelling: `"rate_limited"`, `"dns_failure"`,
-    /// `"acme_order_expired"`, `"challenge_mismatch"`, `"timeout"`, `"internal"`.
+    /// `"acme_order_expired"`, `"unreachable"` (the CA could not connect to the
+    /// host on port 80), `"challenge_mismatch"` (something answered on port 80,
+    /// but not with the challenge token; attempts recorded before
+    /// `"unreachable"` existed also used it when the CA could not connect),
+    /// `"timeout"`, `"internal"`.
     pub error_category: Option<String>,
     /// End-to-end issuance duration in milliseconds (0/None for skipped).
     pub duration_ms: Option<i32>,

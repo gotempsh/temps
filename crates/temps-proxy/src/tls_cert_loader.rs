@@ -25,7 +25,7 @@ const CERT_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 /// completes. A newly-issued cert becomes visible to clients within at most 30 s
 /// after issuance, consistent with the on-demand "first request fails fast, retry
 /// succeeds" contract in ADR-018 §1.
-const CERT_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(30);
+pub(crate) const CERT_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(30);
 
 /// Upper bound on domains held in the positive cert cache. Keeps memory bounded
 /// even on installs with many custom domains.

@@ -32,7 +32,7 @@ the number of the ADR they belong to; they do not take a number of their own.
 | [008](./008-pty-agent.md) | In-Sandbox PTY Agent Replaces `docker exec` + `dtach` | Proposed |  |
 | [009](./009-sandbox-api-versioning.md) | Sandbox API Versioning Policy | Accepted |  |
 | [010](./010-provider-boundary-traits.md) | Provider Boundary Traits | Accepted |  |
-| [011](./011-internal-dns-ha-databases.md) | Internal DNS for HA Database Resolution | Accepted | amended by [097](./097-internal-dns-canary-corrections.md) |
+| [011](./011-internal-dns-ha-databases.md) | Internal DNS for HA Database Resolution | Accepted | superseded in part by [127](./127-postgres-ha-apps-reach-the-primary-only-through-the-endpoint.md); amended by [097](./097-internal-dns-canary-corrections.md) |
 | [012](./012-clickhouse-analytics-backend.md) | ClickHouse as an external analytics backend | Accepted |  |
 | [013](./013-sandbox-egress-credential-proxy.md) | Sandbox Egress Credential Proxy | Proposed |  |
 | [014](./014-unified-backup-architecture.md) | Unified Backup Execution Architecture | Proposed |  |
@@ -145,6 +145,7 @@ the number of the ADR they belong to; they do not take a number of their own.
 | [124](./124-worker-labels-need-approval.md) | A worker asks for labels, an operator approves them | Accepted | amends [091](./091-change-worker-labels-after-join.md) |
 | [125](./125-plugins-read-any-api-data-by-permission-and-project.md) | Plugins read any API data, by permission and by project | Proposed | amends [120](./120-plugin-tiers-permissions-builds-and-controls.md) |
 | [126](./126-dns-provider-record-scope.md) | A DNS provider can be limited to part of its zones | Accepted |  |
+| [127](./127-postgres-ha-apps-reach-the-primary-only-through-the-endpoint.md) | PostgreSQL HA apps reach the primary only through the stable endpoint | Accepted | supersedes in part [011](./011-internal-dns-ha-databases.md) |
 
 ## Supporting documents
 
