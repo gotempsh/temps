@@ -1018,6 +1018,7 @@ Every event, oldest first, streamed (at most 1,000,000)
 | `--event <name>` | Only events with this name | - | No |
 | `--crawlers` | Include crawler traffic | - | No |
 | `--max-rows <n>` | Stop after this many events (default and most 1000000) | - | No |
+| `--after-id <id>` | Resume a truncated export: with --start, both from its #truncated row | - | No |
 
 #### `analytics export breakdown`
 
