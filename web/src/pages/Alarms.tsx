@@ -944,7 +944,7 @@ export function Alarms({ embedded = false }: { embedded?: boolean } = {}) {
                             'alarm',
                             alarm.id
                           )}
-                          className="text-xs text-primary underline-offset-4 hover:underline"
+                          className="text-xs text-primary hover:text-primary/80"
                         >
                           Impact
                         </Link>

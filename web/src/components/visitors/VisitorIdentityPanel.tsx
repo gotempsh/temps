@@ -73,13 +73,13 @@ export function VisitorIdentityPanel({
             <div className="flex flex-wrap gap-x-4 gap-y-1">
               <Link
                 to={`/projects/${project.slug}/analytics/people/person?user_id=${encodeURIComponent(visitor.user_id)}`}
-                className="text-sm text-primary underline-offset-4 hover:underline"
+                className="text-sm text-primary hover:text-primary/80"
               >
                 View person
               </Link>
               <Link
                 to={sameUserHref(project.slug, visitor.user_id)}
-                className="text-sm text-primary underline-offset-4 hover:underline"
+                className="text-sm text-primary hover:text-primary/80"
               >
                 Same user on other devices
               </Link>

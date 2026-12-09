@@ -180,7 +180,7 @@ export function PersonTimeline({
                         {href ? (
                           <Link
                             to={href}
-                            className="font-medium hover:underline [overflow-wrap:anywhere]"
+                            className="font-medium hover:text-primary [overflow-wrap:anywhere]"
                           >
                             {summary}
                           </Link>

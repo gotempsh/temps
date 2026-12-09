@@ -159,7 +159,7 @@ export function PersonProfile({ project }: { project: ProjectResponse }) {
                     <div className="min-w-0 flex-1">
                       <Link
                         to={`${base}/visitors/${device.visitor_id}`}
-                        className="font-medium hover:underline [overflow-wrap:anywhere]"
+                        className="font-medium hover:text-primary [overflow-wrap:anywhere]"
                       >
                         {device.label}
                       </Link>

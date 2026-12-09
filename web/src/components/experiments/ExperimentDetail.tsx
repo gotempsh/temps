@@ -211,7 +211,7 @@ export function ExperimentView({
                 'delivery',
                 'feature-flags'
               )}
-              className="font-mono hover:underline"
+              className="font-mono hover:text-primary"
             >
               {experiment.flag_key}
             </Link>

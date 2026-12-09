@@ -154,7 +154,7 @@ function SafetyForm({
       </Settings>
       <Link
         to={`/projects/${project.slug}/analytics/experiments?status=stopped`}
-        className="inline-block text-sm text-primary underline-offset-4 hover:underline"
+        className="inline-block text-sm text-primary hover:text-primary/80"
       >
         Stopped experiments
       </Link>

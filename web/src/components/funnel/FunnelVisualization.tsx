@@ -150,7 +150,7 @@ function FunnelView({
                       <button
                         type="button"
                         onClick={() => onExplainDropOff(index)}
-                        className="text-xs font-medium text-primary underline-offset-4 hover:underline"
+                        className="text-xs font-medium text-primary hover:text-primary/80"
                       >
                         Explain drop-off
                       </button>

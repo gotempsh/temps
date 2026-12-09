@@ -92,7 +92,7 @@ function Replays({
           {replays.slice(0, 5).map((replay) => (
             <li key={replay.id}>
               <Link
-                className="font-mono text-xs text-primary hover:underline"
+                className="font-mono text-xs text-primary hover:text-primary/80"
                 to={`/projects/${projectSlug}/analytics/visitors/${replay.visitor_id}/session-replay/${replay.id}`}
               >
                 {replay.session_replay_id.slice(0, 12)}
@@ -120,7 +120,7 @@ export function DropOffReport({
       render: (e) => (
         <Link
           to={`/projects/${projectSlug}/errors/${e.error_group_id}`}
-          className="text-primary hover:underline [overflow-wrap:anywhere]"
+          className="text-primary hover:text-primary/80 [overflow-wrap:anywhere]"
         >
           {e.title}
         </Link>
