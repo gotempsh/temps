@@ -198,4 +198,4 @@ function ProductCard({ product }: { product: { id: string; name: string } }) {
 
 ## Session recording hooks
 
-See [SESSION_RECORDING.md](SESSION_RECORDING.md) for `SessionRecordingProvider`, `useSessionRecording`, and `useSessionRecordingControl`.
+See [react-analytics-session-recording.md](react-analytics-session-recording.md) for `SessionRecordingProvider`, `useSessionRecording`, and `useSessionRecordingControl`.

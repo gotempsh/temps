@@ -332,6 +332,15 @@ describe('section navigation', () => {
       )
     }
   })
+
+  test("an alert rule's record page resolves for both project kinds", () => {
+    for (const routes of [PROJECT_ROUTES.hosted, PROJECT_ROUTES.external]) {
+      const record = matchRoutes(routes, '/errors/alert-rules/7')
+      expect((record ?? []).slice(-1)[0]?.route.path).toBe(
+        'errors/alert-rules/:ruleId'
+      )
+    }
+  })
 })
 
 describe('command palette project pages', () => {

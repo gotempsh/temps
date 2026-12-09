@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { errorsForAllEnvironments } from './error-setup-links'
 import { ProjectResponse } from '@/api/client/types.gen'
 import {
   getOrCreateDsnMutation,
@@ -32,7 +33,7 @@ import {
   Terminal,
 } from 'lucide-react'
 import { ReactNode, useEffect, useMemo, useState } from 'react'
-import { useNavigate } from 'react-router'
+import { Link, useNavigate } from 'react-router'
 
 interface ErrorTrackingSetupProps {
   project: ProjectResponse
@@ -55,6 +56,7 @@ type PlatformId =
   | 'dotnet'
   | 'reactnative'
   | 'flutter'
+  | 'android'
 
 type CodeLanguage = 'javascript' | 'typescript' | 'python' | 'go' | 'text'
 
@@ -516,6 +518,47 @@ Sentry.init({
 export default Sentry.wrap(App);`,
   },
   {
+    id: 'android',
+    name: 'Android',
+    description: 'Kotlin, Java',
+    category: 'mobile',
+    packageName: 'io.sentry:sentry-android',
+    installCommand:
+      '// app/build.gradle.kts\ndependencies {\n    implementation("io.sentry:sentry-android:7.14.0")\n}',
+    language: 'text',
+    envVarName: 'SENTRY_DSN',
+    dsnExpression: 'BuildConfig.SENTRY_DSN',
+    icon: <MonoLetterIcon letter="An" />,
+    buildSnippet: (dsnExpr) => `// app/build.gradle.kts: give the build the DSN
+android {
+    buildFeatures {
+        buildConfig = true
+    }
+    defaultConfig {
+        buildConfigField("String", "SENTRY_DSN", "\\"\${System.getenv("SENTRY_DSN") ?: ""}\\"")
+    }
+}
+
+// AndroidManifest.xml: run MyApplication, which starts the SDK itself
+// <application android:name=".MyApplication">
+//     <meta-data android:name="io.sentry.auto-init" android:value="false" />
+// </application>
+
+// MyApplication.kt
+import android.app.Application
+import io.sentry.android.core.SentryAndroid
+
+class MyApplication : Application() {
+    override fun onCreate() {
+        super.onCreate()
+        SentryAndroid.init(this) { options ->
+            options.dsn = ${dsnExpr}
+            options.tracesSampleRate = 1.0
+        }
+    }
+}`,
+  },
+  {
     id: 'flutter',
     name: 'Flutter',
     description: 'iOS + Android + Web',
@@ -540,6 +583,33 @@ Future<void> main() async {
 }`,
   },
 ]
+
+/** Platforms whose release builds need a mapping or source maps to read. */
+const READABLE_TRACES_PLATFORMS: ReadonlySet<PlatformId> = new Set([
+  'java',
+  'android',
+  'reactnative',
+  'flutter',
+])
+
+/** JVM builds are read with a ProGuard/R8 mapping only; no source maps. */
+const MAPPING_ONLY_PLATFORMS: ReadonlySet<PlatformId> = new Set([
+  'java',
+  'android',
+])
+
+/**
+ * Platforms that run in a browser, where CSP violation and NEL reports
+ * apply. A mobile app or a server sends neither.
+ */
+const BROWSER_PLATFORMS: ReadonlySet<PlatformId> = new Set([
+  'react',
+  'nextjs',
+  'vue',
+  'svelte',
+  'angular',
+  'javascript',
+])
 
 function buildBrowserReportExample(dsn: string, projectId: number): string {
   const url = new URL(dsn)
@@ -625,7 +695,7 @@ export function ErrorTrackingSetup({ project }: ErrorTrackingSetupProps) {
   useEffect(() => {
     if (celebrate) {
       const timer = setTimeout(() => {
-        navigate(`/projects/${project.slug}/errors`)
+        navigate(errorsForAllEnvironments(project.slug))
       }, 1600)
       return () => clearTimeout(timer)
     }
@@ -992,56 +1062,97 @@ ${platform.buildSnippet(platform.dsnExpression)}
                 />
               </div>
 
-              <Callout tone="info" title="Browser policy and network reports">
-                <div className="space-y-3">
-                  <p>
-                    Browsers can send CSP violations and network failures
-                    directly, including failures that happen before your
-                    JavaScript starts. Add report-uri to your existing CSP
-                    policy. Use report-only mode while testing. NEL needs HTTPS
-                    and browser support.
+              {READABLE_TRACES_PLATFORMS.has(platform.id) && (
+                <div className="space-y-2">
+                  <h3 className="text-sm font-medium">
+                    3. Readable stack traces
+                  </h3>
+                  <p className="text-sm text-muted-foreground">
+                    {MAPPING_ONLY_PLATFORMS.has(platform.id)
+                      ? "Release builds are obfuscated by R8. Upload each build's ProGuard/R8 mapping so stack traces show your code."
+                      : "Release builds are minified or obfuscated. Upload the build's ProGuard/R8 mapping or source maps so stack traces show your code."}
                   </p>
-                  {hasDsn ? (
-                    <CodeBlock
-                      language="text"
-                      showCopy
-                      code={buildBrowserReportExample(dsn, project.id)}
-                    />
-                  ) : (
-                    <p>
-                      Create a project DSN above to get the report endpoints.
-                    </p>
-                  )}
-                  <div className="flex flex-wrap gap-3">
-                    <Button
-                      variant="link"
-                      onClick={() =>
-                        navigate(`/projects/${project.slug}/errors`)
-                      }
+                  <div className="flex flex-wrap gap-3 text-sm">
+                    <Link
+                      className="font-medium underline"
+                      to={`/projects/${project.slug}/errors/source-maps#proguard-mappings`}
                     >
-                      CSP issues
-                    </Button>
-                    <Button
-                      variant="link"
-                      onClick={() =>
-                        navigate(
-                          `/projects/${project.slug}/telemetry-logs?service=sentry.nel`
-                        )
-                      }
-                    >
-                      Network reports in logs
-                    </Button>
-                    <Button
-                      variant="link"
-                      onClick={() =>
-                        navigate(`/projects/${project.slug}/client-outcomes`)
-                      }
-                    >
-                      SDK ingestion health
-                    </Button>
+                      Upload mappings
+                    </Link>
+                    {!MAPPING_ONLY_PLATFORMS.has(platform.id) && (
+                      <Link
+                        className="font-medium underline"
+                        to={`/projects/${project.slug}/errors/source-maps`}
+                      >
+                        Upload source maps
+                      </Link>
+                    )}
                   </div>
                 </div>
-              </Callout>
+              )}
+
+              <p className="text-sm text-muted-foreground">
+                Already using another tracker?{' '}
+                <Link
+                  className="font-medium text-foreground underline"
+                  to={`/projects/${project.slug}/errors/automation#setting-error-forwarding`}
+                >
+                  Forward events
+                </Link>
+              </p>
+
+              {BROWSER_PLATFORMS.has(platform.id) && (
+                <Callout tone="info" title="Browser policy and network reports">
+                  <div className="space-y-3">
+                    <p>
+                      Browsers can send CSP violations and network failures
+                      directly, including failures that happen before your
+                      JavaScript starts. Add report-uri to your existing CSP
+                      policy. Use report-only mode while testing. NEL needs
+                      HTTPS and browser support.
+                    </p>
+                    {hasDsn ? (
+                      <CodeBlock
+                        language="text"
+                        showCopy
+                        code={buildBrowserReportExample(dsn, project.id)}
+                      />
+                    ) : (
+                      <p>
+                        Create a project DSN above to get the report endpoints.
+                      </p>
+                    )}
+                    <div className="flex flex-wrap gap-3">
+                      <Button
+                        variant="link"
+                        onClick={() =>
+                          navigate(`/projects/${project.slug}/errors`)
+                        }
+                      >
+                        CSP issues
+                      </Button>
+                      <Button
+                        variant="link"
+                        onClick={() =>
+                          navigate(
+                            `/projects/${project.slug}/telemetry-logs?service=sentry.nel`
+                          )
+                        }
+                      >
+                        Network reports in logs
+                      </Button>
+                      <Button
+                        variant="link"
+                        onClick={() =>
+                          navigate(`/projects/${project.slug}/client-outcomes`)
+                        }
+                      >
+                        SDK ingestion health
+                      </Button>
+                    </div>
+                  </div>
+                </Callout>
+              )}
             </>
           )}
 
@@ -1133,7 +1244,7 @@ ${platform.buildSnippet(platform.dsnExpression)}
             </Button>
             <Button
               variant="outline"
-              onClick={() => navigate(`/projects/${project.slug}/errors`)}
+              onClick={() => navigate(errorsForAllEnvironments(project.slug))}
             >
               Skip to errors
             </Button>

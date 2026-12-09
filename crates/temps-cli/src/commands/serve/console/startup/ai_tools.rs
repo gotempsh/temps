@@ -19,8 +19,9 @@ pub(super) fn install_ai_api_tools(
         // The admin router carries the full plugin API surface plus
         // the auth middleware stack (permission_guard! reads
         // AuthContext from extensions, which the middleware injects).
-        // We clone it here so InternalApiCaller can replay synthetic
-        // requests through it without consuming the original.
+        // It forwards to the console's own routes, so cloning it for
+        // InternalApiCaller to replay synthetic requests through shares
+        // them instead of holding a second copy.
         //
         // ALLOWLIST for the AI `call_api` tool — see
         // `ai_read_allowlist()` below for the full curated list and

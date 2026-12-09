@@ -105,7 +105,7 @@ export function registerSourceControlCommands(errors: Command): void {
     .alias('ls')
     .description('List the issues linked to an error group')
     .requiredOption('--project-id <id>', 'Project ID')
-    .requiredOption('--group-id <id>', 'Error group ID')
+    .requiredOption('--group-id <id>', 'Error group ID or short ID (SHOP-12)')
     .option('--refresh', 'Read again whether each GitHub or GitLab issue is open')
     .option('--json', 'Output in JSON format')
     .action(listAction)
@@ -114,7 +114,7 @@ export function registerSourceControlCommands(errors: Command): void {
     .command('open')
     .description("Open an issue for an error group in the project's GitHub or GitLab repository")
     .requiredOption('--project-id <id>', 'Project ID')
-    .requiredOption('--group-id <id>', 'Error group ID')
+    .requiredOption('--group-id <id>', 'Error group ID or short ID (SHOP-12)')
     .option('--title <title>', "Issue title (default: the group's title)")
     .option('--json', 'Output in JSON format')
     .action(openAction)
@@ -123,7 +123,7 @@ export function registerSourceControlCommands(errors: Command): void {
     .command('link')
     .description('Link an existing issue from any tracker to an error group')
     .requiredOption('--project-id <id>', 'Project ID')
-    .requiredOption('--group-id <id>', 'Error group ID')
+    .requiredOption('--group-id <id>', 'Error group ID or short ID (SHOP-12)')
     .requiredOption('--url <url>', 'The issue URL')
     .option('--title <title>', "What to call it (default: the issue's title, or its URL)")
     .option('--json', 'Output in JSON format')
@@ -133,7 +133,7 @@ export function registerSourceControlCommands(errors: Command): void {
     .command('unlink')
     .description('Unlink an issue from an error group; the issue itself is left as it is')
     .requiredOption('--project-id <id>', 'Project ID')
-    .requiredOption('--group-id <id>', 'Error group ID')
+    .requiredOption('--group-id <id>', 'Error group ID or short ID (SHOP-12)')
     .requiredOption('--link-id <id>', 'Issue link ID (from `temps errors issues list`)')
     .option('-y, --yes', 'Skip confirmation')
     .action(unlinkAction)
@@ -142,7 +142,7 @@ export function registerSourceControlCommands(errors: Command): void {
     .command('commits')
     .description('Show the commits that last touched the code an error group fails in')
     .requiredOption('--project-id <id>', 'Project ID')
-    .requiredOption('--group-id <id>', 'Error group ID')
+    .requiredOption('--group-id <id>', 'Error group ID or short ID (SHOP-12)')
     .option('--json', 'Output in JSON format')
     .action(commitsAction)
 
@@ -215,6 +215,9 @@ export function reportIssueList(
   }
   if (result.failed_refreshes > 0) {
     out.warning(`${result.failed_refreshes} issue(s) could not be read; they keep their last state`)
+  }
+  if (result.opening) {
+    out.warning('An issue is being opened for this group; it is listed once linked')
   }
 }
 

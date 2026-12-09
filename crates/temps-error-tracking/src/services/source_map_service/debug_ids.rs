@@ -88,7 +88,7 @@ impl SourceMapService {
             bytes
                 .into_iter()
                 .filter_map(|(id, data)| {
-                    sourcemap::SourceMap::from_slice(&data)
+                    super::decode::decode_source_map(&data)
                         .ok()
                         .map(|map| (id, map))
                 })
@@ -122,7 +122,8 @@ impl SourceMapService {
                 .and_then(Value::as_u64)
                 .and_then(|v| u32::try_from(v).ok())
                 .unwrap_or(0);
-            let Some(token) = sm.lookup_token(line - 1, column.saturating_sub(1)) else {
+            let Some(token) = super::decode::token_on_line(sm, line - 1, column.saturating_sub(1))
+            else {
                 return;
             };
             let filename = frame

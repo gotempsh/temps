@@ -171,7 +171,7 @@ async fn an_assignee_survives_resolving_and_ignoring_the_group() {
                 BulkGroupSelector::Ids(vec![id]),
                 action,
                 None,
-                false,
+                crate::services::group_workflow::ReleaseResolution::Plain,
             )
             .await
             .expect("status change");

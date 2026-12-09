@@ -26,7 +26,7 @@ use super::audit::{
 use super::types::AppState;
 use crate::services::group_workflow::{
     ActivityDetails, ActivityKind, BulkGroupAction, BulkGroupFilter, BulkGroupOutcome,
-    BulkGroupSelector, IgnoreConditions, BULK_GROUP_LIMIT,
+    BulkGroupSelector, IgnoreConditions, ReleaseResolution, BULK_GROUP_LIMIT,
 };
 
 #[derive(OpenApi)]
@@ -153,6 +153,19 @@ pub struct BulkErrorGroupRequest {
     /// newer release reopens it. Fails when the project has no release yet.
     #[serde(default)]
     pub in_next_release: bool,
+    /// With `status: resolved` (or `action: resolve`): resolved in the
+    /// project's newest release. An event from it or a newer release reopens
+    /// it; one from an older release, or with no release, does not. Fails
+    /// when the project has no release yet.
+    #[serde(default)]
+    pub in_current_release: bool,
+    /// With `status: resolved` (or `action: resolve`): resolved in this
+    /// release (a version or commit SHA, 1 to 250 characters), seen yet or
+    /// not. An event from it or a newer release reopens it; one from an
+    /// older release, or with no release, does not. At most one of
+    /// `in_next_release`, `in_current_release` and `in_release` is set.
+    #[serde(default)]
+    pub in_release: Option<String>,
 }
 
 /// When an ignored error group comes back. With no field set the next event
@@ -195,6 +208,9 @@ pub struct BulkErrorGroupResponse {
     /// Matching groups left for a follow-up request because this one hit the
     /// per-request limit. Always 0 when `group_ids` was used.
     pub remaining: u64,
+    /// The release the groups were resolved in, with `in_current_release`
+    /// or `in_release`.
+    pub resolved_in_release: Option<String>,
 }
 
 impl BulkErrorGroupResponse {
@@ -205,6 +221,7 @@ impl BulkErrorGroupResponse {
             updated_ids: outcome.updated_ids,
             skipped: outcome.skipped,
             remaining: outcome.remaining,
+            resolved_in_release: outcome.resolved_in_release,
         }
     }
 }
@@ -255,6 +272,11 @@ pub async fn bulk_update_error_groups(
     project_access_guard!(auth, project_id, state.project_access_checker);
 
     let selector = bulk_selector(&request)?;
+    let resolution = ReleaseResolution::from_request(
+        request.in_next_release,
+        request.in_current_release,
+        request.in_release.clone(),
+    )?;
     let outcome = state
         .error_tracking_service
         .bulk_update_error_group_status(
@@ -262,7 +284,7 @@ pub async fn bulk_update_error_groups(
             selector,
             request.action.into(),
             request.ignore.clone().map(Into::into),
-            request.in_next_release,
+            resolution,
         )
         .await?;
     let response = BulkErrorGroupResponse::new(request.action, outcome);
@@ -279,6 +301,7 @@ pub async fn bulk_update_error_groups(
                     .to_string(),
             ),
             in_next_release: request.in_next_release,
+            release: response.resolved_in_release.clone(),
             bulk: true,
             ..Default::default()
         },
@@ -302,6 +325,8 @@ pub async fn bulk_update_error_groups(
         filter: request.filter,
         ignore: request.ignore,
         in_next_release: request.in_next_release,
+        in_current_release: request.in_current_release,
+        in_release: response.resolved_in_release.clone(),
         updated_group_ids: response.updated_ids.clone(),
         skipped: response.skipped,
         remaining: response.remaining,
@@ -870,6 +895,8 @@ pub(crate) mod tests {
             Json(BulkErrorGroupRequest {
                 ignore: None,
                 in_next_release: false,
+                in_current_release: false,
+                in_release: None,
                 action: BulkErrorGroupAction::Resolve,
                 group_ids: Some(vec![first, second]),
                 filter: None,
@@ -932,6 +959,8 @@ pub(crate) mod tests {
             Json(BulkErrorGroupRequest {
                 ignore: None,
                 in_next_release: false,
+                in_current_release: false,
+                in_release: None,
                 action: BulkErrorGroupAction::Resolve,
                 group_ids: Some(vec![1]),
                 filter: None,
@@ -964,6 +993,8 @@ pub(crate) mod tests {
                 Json(BulkErrorGroupRequest {
                     ignore: None,
                     in_next_release: false,
+                    in_current_release: false,
+                    in_release: None,
                     action: BulkErrorGroupAction::Ignore,
                     group_ids: ids,
                     filter,

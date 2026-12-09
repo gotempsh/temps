@@ -44,7 +44,7 @@ use std::hash::BuildHasher;
 use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Upper bound on (scope, client IP) pairs tracked by one proxy process.
 pub const MAX_TRACKED_CLIENTS: usize = 100_000;
@@ -202,8 +202,10 @@ fn normalize(ip: IpAddr) -> IpAddr {
 pub struct RateLimiter {
     clients: DashMap<(i64, IpAddr), Arc<ClientWindows>>,
     capacity: usize,
-    /// Fallback counters once `clients` is at `capacity`.
-    overflow: Box<[ClientWindows]>,
+    /// Fallback counters once `clients` is at `capacity`, made the first
+    /// time it is: a quarter of a megabyte that a server whose table never
+    /// fills would hold for nothing.
+    overflow: OnceLock<Box<[ClientWindows]>>,
     /// Per-process random seed so clients cannot aim at a chosen bucket.
     overflow_hasher: RandomState,
     last_sweep_secs: AtomicU64,
@@ -225,9 +227,7 @@ impl RateLimiter {
         Self {
             clients: DashMap::new(),
             capacity,
-            overflow: (0..OVERFLOW_BUCKETS)
-                .map(|_| ClientWindows::default())
-                .collect(),
+            overflow: OnceLock::new(),
             overflow_hasher: RandomState::new(),
             last_sweep_secs: AtomicU64::new(0),
             overflow_admissions: AtomicU64::new(0),
@@ -284,7 +284,6 @@ impl RateLimiter {
         policy: &RateLimitPolicy<'_>,
         now_secs: u64,
     ) -> RateLimitDecision {
-        let bucket = self.overflow_bucket(key);
         match self.clients.entry(key) {
             Entry::Occupied(existing) => {
                 let windows = Arc::clone(existing.get());
@@ -293,20 +292,40 @@ impl RateLimiter {
             }
             Entry::Vacant(vacant) if full => {
                 self.overflow_admissions.fetch_add(1, Ordering::Relaxed);
-                let decision = Self::take(bucket, policy, now_secs);
+                let buckets = self.overflow.get_or_init(|| {
+                    (0..OVERFLOW_BUCKETS)
+                        .map(|_| ClientWindows::default())
+                        .collect()
+                });
+                let decision = Self::take(self.overflow_bucket(buckets, key), policy, now_secs);
                 drop(vacant);
                 decision
             }
             Entry::Vacant(vacant) => {
-                let windows = Arc::new(ClientWindows::seeded_from(bucket));
+                // Read under the shard lock, like the counts: an overflow
+                // request for this key either has counted already or waits
+                // for this entry. No buckets yet means nothing was counted.
+                let windows = Arc::new(
+                    self.overflow
+                        .get()
+                        .map(|buckets| {
+                            ClientWindows::seeded_from(self.overflow_bucket(buckets, key))
+                        })
+                        .unwrap_or_default(),
+                );
                 vacant.insert(Arc::clone(&windows));
                 Self::take(&windows, policy, now_secs)
             }
         }
     }
 
-    fn overflow_bucket(&self, key: (i64, IpAddr)) -> &ClientWindows {
-        &self.overflow[self.overflow_hasher.hash_one(key) as usize % self.overflow.len()]
+    /// `key`'s bucket among `buckets`, which are [`OVERFLOW_BUCKETS`] long.
+    fn overflow_bucket<'a>(
+        &self,
+        buckets: &'a [ClientWindows],
+        key: (i64, IpAddr),
+    ) -> &'a ClientWindows {
+        &buckets[self.overflow_hasher.hash_one(key) as usize % buckets.len()]
     }
 
     fn take(
@@ -643,6 +662,37 @@ mod tests {
             limiter.check(env_a, ip("198.51.100.7"), &p, T0 + 60),
             RateLimitDecision::Allow
         );
+    }
+
+    /// The overflow counters are a quarter of a megabyte, so a limiter whose
+    /// table has room must not hold them, however many clients it counts.
+    #[test]
+    fn the_overflow_counters_are_made_when_the_table_first_fills() {
+        let limiter = RateLimiter::with_capacity(2);
+        let p = policy(3, 0);
+        let scope = RateLimitScope::Instance;
+        for client in ["192.0.2.1", "192.0.2.2"] {
+            for _ in 0..3 {
+                assert_eq!(
+                    limiter.check(scope, ip(client), &p, T0),
+                    RateLimitDecision::Allow
+                );
+            }
+        }
+        assert_eq!(limiter.tracked_clients(), 2);
+        assert!(limiter.overflow.get().is_none(), "the table had room");
+
+        // A third client finds the table full.
+        assert_eq!(
+            limiter.check(scope, ip("192.0.2.3"), &p, T0),
+            RateLimitDecision::Allow
+        );
+        assert_eq!(limiter.overflow_admissions(), 1);
+        assert_eq!(
+            limiter.overflow.get().map(|buckets| buckets.len()),
+            Some(OVERFLOW_BUCKETS)
+        );
+        assert!(RateLimiter::new().overflow.get().is_none());
     }
 
     #[test]

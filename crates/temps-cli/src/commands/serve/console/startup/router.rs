@@ -131,32 +131,6 @@ pub(super) async fn build_router(
         .build_split_application()
         .map_err(|e| anyhow::anyhow!("Failed to build application: {}", e))?;
 
-    // ADR-024: Populate the ApiToolsHandle now that the Axum router is fully
-    // assembled.  InternalApiCaller holds a clone of the merged admin router
-    // (which carries the auth middleware layers) and the unified OpenAPI doc
-    // — both are only available at this point, after plugin initialisation and
-    // build_split_application().  The handle was registered as a service by
-    // AiChatPlugin::register_services(); all adapters (OSS ChatTool, EE rig
-    // Tool) retrieved it at that time and hold clones that share the same
-    // OnceLock.
-    //
-    // The document takes about 100 MB, so it is built once, for this and the
-    // documentation routes below, and dropped as soon as both have read it.
-    let api_doc = create_openapi(plugin_manager)?;
-    install_ai_api_tools(plugin_manager, &split.admin, &api_doc);
-    let api_docs_router = create_swagger_router(plugin_manager, &api_doc)?;
-    drop(api_doc);
-
-    // Agent-facing node + route-sync routes are public (workers anywhere on
-    // the internet POST to them with bearer tokens).
-    let public_router = split
-        .public
-        .merge(node_routes)
-        .merge(route_sync_routes)
-        .merge(ingress_node_routes)
-        .merge(network_policy_node_routes)
-        .merge(egress_recording_node_routes);
-
     // Use the caller-supplied admin-gate when present (so the proxy and the
     // console share one source of truth) and otherwise build a fresh one.
     let (admin_gate_service, admin_gate_handle) =
@@ -186,47 +160,25 @@ pub(super) async fn build_router(
     let admin_gate_routes = plugin_manager
         .apply_middleware_to_router(admin_gate_routes, plugin_manager.get_middleware());
 
+    // Agent-facing node + route-sync routes are public (workers anywhere on
+    // the internet POST to them with bearer tokens).
+    let public_router = split
+        .public
+        .merge(node_routes)
+        .merge(route_sync_routes)
+        .merge(ingress_node_routes)
+        .merge(network_policy_node_routes)
+        .merge(egress_recording_node_routes);
+
+    // The OpenAPI document takes about 100 MB, so it is built once, for the
+    // documentation routes here and the AI tools at the end, and dropped as
+    // soon as both have read it. Nothing below waits on I/O while it lives.
+    let api_doc = create_openapi(plugin_manager)?;
+    let api_docs_router = create_swagger_router(plugin_manager, &api_doc)?;
+
     // Swagger UI + the embedded SPA only live on the admin surface. So do
     // the admin-gate management routes.
     let admin_router = split.admin.merge(api_docs_router).merge(admin_gate_routes);
-
-    // Wrap each surface in /api like the original single-router did, except
-    // for the SPA fallback which serves the dashboard at the document root.
-    // Health probes (`/healthz`, `/readyz`) live at the document root on the
-    // PUBLIC surface so they are reachable without auth and without the admin
-    // gate — a supervisor or load balancer must be able to poll them even when
-    // the admin IP allowlist is active. The public surface is also the one that
-    // exists in every topology (single- and dual-listener), so probes work
-    // regardless of `console_admin_address`.
-    // The router plugins reach over the platform channel.
-    //
-    // Built from the same public + admin routes the console serves, but
-    // deliberately without the SPA fallback (a plugin wants the API, not
-    // index.html) and without the admin IP gate (that gate exists to keep
-    // browsers off the admin listener from untrusted networks; a channel
-    // call arrives in-process from a plugin the operator installed, and is
-    // authorised by an actor token plus the handler's own permission check).
-    //
-    // Nesting or layering a router copies every one of its routes, about a
-    // megabyte per copy at this size, so each set of routes is built once:
-    // `api_router` is shared by this and the node API below, which wrap it
-    // as a service instead of layering it again.
-    let api_router = Router::new().nest("/api", public_router.clone().merge(admin_router.clone()));
-    let plugin_api_router =
-        Router::new()
-            .fallback_service(api_router.clone())
-            .layer(axum::middleware::from_fn(
-                temps_core::api_problems::problem_details_for_unhandled,
-            ));
-
-    // Nodes paired from the control plane reach it over the WireGuard mesh
-    // (ADR 048 D3); that listener serves only the routes nodes call.
-    crate::commands::serve::node_api::spawn(
-        db.clone(),
-        service_context.require_service::<temps_config::ConfigService>(),
-        service_context.require_service::<temps_core::EncryptionService>(),
-        api_router,
-    );
 
     // Build root-level MCP routes (ADR-039). These live outside /api so the
     // CLI wizard's unauthenticated probe (GET /mcp/tools) works without a key.
@@ -247,6 +199,15 @@ pub(super) async fn build_router(
         }
     };
 
+    // Wrap each surface in /api like the original single-router did, except
+    // for the SPA fallback which serves the dashboard at the document root.
+    // Health probes (`/healthz`, `/readyz`) live at the document root on the
+    // PUBLIC surface so they are reachable without auth and without the admin
+    // gate — a supervisor or load balancer must be able to poll them even when
+    // the admin IP allowlist is active. The public surface is also the one that
+    // exists in every topology (single- and dual-listener), so probes work
+    // regardless of `console_admin_address`.
+    let public_api_router = public_router.clone();
     let PublicListenerApps {
         ingress_app,
         public_app,
@@ -302,6 +263,46 @@ pub(super) async fn build_router(
         console_router,
     } = assemble_admin_app(admin_router, gate_authorize_router, &admin_gate_handle);
 
+    // Every other consumer of the admin API forwards to `console_router`
+    // instead of holding the routes again: nesting, layering or merging a
+    // shared router copies every one of its routes, a few megabytes per copy
+    // at this size.
+    //
+    // The router plugins reach over the platform channel: the public and admin
+    // API, deliberately without the SPA (a plugin wants the API, not
+    // index.html) and without the admin IP gate (that gate exists to keep
+    // browsers off the admin listener from untrusted networks; a channel
+    // call arrives in-process from a plugin the operator installed, and is
+    // authorised by an actor token plus the handler's own permission check).
+    let api_router = assemble_api_router(public_api_router, &console_router);
+    let plugin_api_router =
+        Router::new()
+            .fallback_service(api_router.clone())
+            .layer(axum::middleware::from_fn(
+                temps_core::api_problems::problem_details_for_unhandled,
+            ));
+
+    // Nodes paired from the control plane reach it over the WireGuard mesh
+    // (ADR 048 D3); that listener serves only the routes nodes call.
+    crate::commands::serve::node_api::spawn(
+        db.clone(),
+        service_context.require_service::<temps_config::ConfigService>(),
+        service_context.require_service::<temps_core::EncryptionService>(),
+        api_router,
+    );
+
+    // ADR-024: populate the AI tool handles now that the admin surface is
+    // assembled. The handles were registered as services by
+    // AiChatPlugin::register_services(); all adapters (OSS ChatTool, EE rig
+    // Tool) retrieved them at that time and hold clones that share the same
+    // OnceLock.
+    install_ai_api_tools(
+        plugin_manager,
+        &assemble_tools_api_router(&console_router),
+        &api_doc,
+    );
+    drop(api_doc);
+
     Ok(ConsoleRouters {
         ingress_app,
         public_app,
@@ -354,6 +355,79 @@ pub(super) fn assemble_public_apps(
     PublicListenerApps {
         ingress_app,
         public_app,
+    }
+}
+
+/// The `/api` routes of both surfaces and nothing else: no SPA, no authorize
+/// page, no admin gate. The public routes are few and held here; an admin
+/// route is answered by `console_router`, so its routes exist once.
+///
+/// A path both surfaces route answers from the public one, as on the single
+/// console listener.
+pub(super) fn assemble_api_router(public_router: Router, console_router: &Router) -> Router {
+    let console_router = console_router.clone();
+    Router::new()
+        .nest(API_PREFIX, public_router)
+        .fallback(move |request: Request| {
+            let console_router = console_router.clone();
+            async move {
+                if !is_api_path(request.uri().path()) {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                forward(console_router, request).await
+            }
+        })
+}
+
+/// The admin API as the AI tools call it, without the prefix: `/projects`
+/// here is the console's `/api/projects`. Answered by `console_router`, so a
+/// tool call runs the same middleware and handler as the HTTP request it
+/// stands for, and the routes exist once.
+pub(super) fn assemble_tools_api_router(console_router: &Router) -> Router {
+    let console_router = console_router.clone();
+    Router::new().fallback(move |mut request: Request| {
+        let console_router = console_router.clone();
+        async move {
+            let Ok(uri) = under_api_prefix(request.uri()) else {
+                return temps_core::api_problems::api_route_not_found(request).await;
+            };
+            *request.uri_mut() = uri;
+            // This router recorded the URI without the prefix as the original
+            // one; the console records the one it routes.
+            request
+                .extensions_mut()
+                .remove::<axum::extract::OriginalUri>();
+            forward(console_router, request).await
+        }
+    })
+}
+
+/// Where both surfaces mount their API.
+const API_PREFIX: &str = "/api";
+
+fn is_api_path(path: &str) -> bool {
+    path.strip_prefix(API_PREFIX)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// `uri` with its path moved under [`API_PREFIX`]. Fails only when that makes
+/// the URI longer than `http` accepts.
+fn under_api_prefix(uri: &axum::http::Uri) -> Result<axum::http::Uri, axum::http::Error> {
+    let path_and_query = uri.path_and_query().map_or("/", |value| value.as_str());
+    let mut parts = uri.clone().into_parts();
+    parts.path_and_query = Some(
+        format!("{API_PREFIX}{path_and_query}")
+            .parse()
+            .map_err(axum::http::Error::from)?,
+    );
+    axum::http::Uri::from_parts(parts).map_err(axum::http::Error::from)
+}
+
+/// Answer `request` from `router`. Cloning a router shares its routes.
+async fn forward(router: Router, request: Request) -> Response {
+    match tower::ServiceExt::oneshot(router, request).await {
+        Ok(response) => response,
+        Err(never) => match never {},
     }
 }
 
@@ -627,6 +701,197 @@ mod tests {
             .await
             .expect("router responds");
         assert_eq!(allowed.status(), StatusCode::OK);
+    }
+
+    /// What a handler sees of the request that reached it.
+    async fn seen(
+        matched: axum::extract::MatchedPath,
+        original: axum::extract::OriginalUri,
+        uri: axum::http::Uri,
+    ) -> String {
+        format!("{} {} {uri}", matched.as_str(), original.0)
+    }
+
+    async fn body(app: &Router, path: &str) -> (StatusCode, String) {
+        let response = app
+            .clone()
+            .oneshot(request(path, "127.0.0.1:50000"))
+            .await
+            .expect("router responds");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("body");
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Plugins and nodes get the `/api` routes of both surfaces, and only
+    /// those: not the console's pages, and no route outside `/api`.
+    #[tokio::test]
+    async fn the_api_router_serves_the_api_of_both_surfaces_and_nothing_else() {
+        let console_router = assemble_admin_app(
+            admin_router().route("/seen/{id}", get(seen)),
+            gate_authorize_router(),
+            &admin_gate(&["10.0.0.0/8".to_string()]),
+        )
+        .console_router;
+        let api = assemble_api_router(public_router(), &console_router);
+
+        assert_eq!(
+            body(&api, "/api/_temps/event").await,
+            (StatusCode::OK, "event".to_string())
+        );
+        assert_eq!(
+            body(&api, "/api/settings").await,
+            (StatusCode::OK, "settings".to_string()),
+            "an admin route is served, and without the admin gate"
+        );
+        assert_eq!(
+            body(&api, "/api/seen/7?page=2").await,
+            (
+                StatusCode::OK,
+                "/api/seen/{id} /api/seen/7?page=2 /seen/7?page=2".to_string()
+            ),
+            "the handler sees what it sees on the admin listener"
+        );
+        assert_eq!(
+            status(&api, "/api/not-a-route").await,
+            StatusCode::NOT_FOUND
+        );
+        for outside in [
+            "/",
+            "/index.html",
+            "/settings",
+            "/apiary",
+            temps_core::gate::AUTHORIZE_PATH,
+        ] {
+            assert_eq!(
+                body(&api, outside).await,
+                (StatusCode::NOT_FOUND, String::new()),
+                "{outside} is not part of the API"
+            );
+        }
+    }
+
+    /// The AI tools name an operation by its path in the OpenAPI document,
+    /// which has no `/api` prefix; the handler must still see the request the
+    /// console would have routed.
+    #[tokio::test]
+    async fn the_tools_api_router_is_the_admin_api_without_the_prefix() {
+        let console_router = assemble_admin_app(
+            admin_router().route("/seen/{id}", get(seen)),
+            gate_authorize_router(),
+            &admin_gate(&["10.0.0.0/8".to_string()]),
+        )
+        .console_router;
+        let tools = assemble_tools_api_router(&console_router);
+
+        assert_eq!(
+            body(&tools, "/settings").await,
+            (StatusCode::OK, "settings".to_string()),
+            "an admin route is served, and without the admin gate"
+        );
+        assert_eq!(
+            body(&tools, "/seen/7?page=2").await,
+            (
+                StatusCode::OK,
+                "/api/seen/{id} /api/seen/7?page=2 /seen/7?page=2".to_string()
+            )
+        );
+        // Nothing outside the API is reachable: every path is read under it.
+        for outside in [
+            "/",
+            "/index.html",
+            "/api/settings",
+            temps_core::gate::AUTHORIZE_PATH,
+        ] {
+            let response = tools
+                .clone()
+                .oneshot(request(outside, "127.0.0.1:50000"))
+                .await
+                .expect("router responds");
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{outside}");
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok()),
+                Some("application/problem+json"),
+                "{outside}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_path_is_moved_under_the_api_prefix_with_its_query() {
+        let moved = |uri: &str| {
+            under_api_prefix(&uri.parse().expect("uri parses"))
+                .expect("prefixed uri builds")
+                .to_string()
+        };
+        assert_eq!(moved("/projects/7"), "/api/projects/7");
+        assert_eq!(
+            moved("/projects?page=2&q=a%2Fb"),
+            "/api/projects?page=2&q=a%2Fb"
+        );
+        assert_eq!(moved("/"), "/api/");
+
+        let too_long = format!("/{}", "a".repeat(usize::from(u16::MAX) - 4));
+        assert!(under_api_prefix(&too_long.parse().expect("uri parses")).is_err());
+
+        assert!(is_api_path("/api"));
+        assert!(is_api_path("/api/projects"));
+        assert!(!is_api_path("/apiary"));
+        assert!(!is_api_path("/"));
+    }
+
+    /// Every copy of the admin routes costs megabytes at the console's size,
+    /// so the listener, the console-proxy dispatcher, the plugin and node API
+    /// and the AI tools must all answer from the same one. A route's handler
+    /// is cloned with each copy of the route, which is what this counts.
+    #[tokio::test]
+    async fn every_consumer_answers_from_one_copy_of_the_admin_routes() {
+        let copies = Arc::new(());
+        let handler = {
+            let copies = copies.clone();
+            move || {
+                let _held = copies.clone();
+                async { "settings" }
+            }
+        };
+        let AdminApps {
+            admin_app,
+            console_router,
+        } = assemble_admin_app(
+            Router::new().route("/settings", get(handler)),
+            gate_authorize_router(),
+            &admin_gate(&[]),
+        );
+        let api = assemble_api_router(public_router(), &console_router);
+        let plugin_api =
+            Router::new()
+                .fallback_service(api.clone())
+                .layer(axum::middleware::from_fn(
+                    temps_core::api_problems::problem_details_for_unhandled,
+                ));
+        let tools = assemble_tools_api_router(&console_router);
+        let tool_callers = [tools.clone(), tools.clone()];
+
+        for (app, path) in [
+            (&admin_app, "/api/settings"),
+            (&console_router, "/api/settings"),
+            (&api, "/api/settings"),
+            (&plugin_api, "/api/settings"),
+            (&tool_callers[0], "/settings"),
+            (&tool_callers[1], "/settings"),
+        ] {
+            assert_eq!(status(app, path).await, StatusCode::OK, "{path}");
+        }
+        assert_eq!(
+            Arc::strong_count(&copies),
+            2,
+            "this test's handle and the one in the single copy of the route"
+        );
     }
 
     /// The console-proxy dispatcher serves the same surface as the admin
