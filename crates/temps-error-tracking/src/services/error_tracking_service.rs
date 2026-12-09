@@ -8,7 +8,7 @@ use temps_core::UtcDateTime;
 use temps_entities::{environments, error_groups, projects};
 use tokio::sync::OnceCell;
 
-use super::error_alert_service::{AlertNotification, ErrorAlertService};
+use super::error_alert_service::{AlertDelivery, AlertNotification, ErrorAlertService};
 use super::error_analytics_service::{ErrorAnalyticsService, ErrorDashboardStats};
 use super::error_crud_service::ErrorCRUDService;
 use super::error_ingestion_service::ErrorIngestionService;
@@ -18,9 +18,20 @@ use super::group_workflow::{
 use super::source_map_service::SourceMapService;
 use super::types::*;
 
-/// Callback for sending alert notifications through the notification system
+mod ingest;
+
+/// Callback for handing an alert to another subsystem (autopilot).
 pub type NotificationCallback =
     Arc<dyn Fn(AlertNotification) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
+/// Callback that sends an alert's notification and says whether it was sent.
+pub type AlertDeliveryCallback = Arc<
+    dyn Fn(AlertNotification) -> futures::future::BoxFuture<'static, AlertDelivery> + Send + Sync,
+>;
+
+/// The reason a fire was not sent when this server has no notification
+/// system to send it through.
+const NO_NOTIFIER: &str = "Notifications are not available on this server";
 
 /// Facade service that coordinates all error tracking functionality
 ///
@@ -51,7 +62,7 @@ pub struct ErrorTrackingService {
     pub inbound_filters: super::inbound_filters::InboundFilterService,
     inbound_filter_registry: Arc<super::inbound_filters::InboundFilterRegistry>,
     source_map_service: OnceCell<Arc<SourceMapService>>,
-    notification_callback: OnceCell<NotificationCallback>,
+    notification_callback: OnceCell<AlertDeliveryCallback>,
     autopilot_callback: OnceCell<NotificationCallback>,
     job_queue: OnceCell<Arc<dyn temps_core::JobQueue>>,
     /// Sends the email that tells a user a group was assigned to them
@@ -61,6 +72,10 @@ pub struct ErrorTrackingService {
     /// links it, so only users who can open the project receive it. Unset
     /// when no access control is installed, in which case every assignee can.
     project_access: OnceCell<Arc<dyn temps_core::ProjectAccessChecker>>,
+    /// Issues alert rules ask for (ADR 111, D5), queued for a worker.
+    issue_automation: super::source_control::automation::IssueAutomation,
+    issue_automation_worker:
+        std::sync::Mutex<Option<super::source_control::automation::IssueAutomationWorker>>,
 }
 
 impl ErrorTrackingService {
@@ -70,6 +85,20 @@ impl ErrorTrackingService {
         let ownership = Arc::new(super::source_control::ownership::OwnershipService::new(
             db.clone(),
         ));
+        let source_control = Arc::new(super::source_control::SourceControlService::new(
+            db.clone(),
+            ownership.clone(),
+        ));
+        let (issue_automation, issue_queue) =
+            super::source_control::automation::IssueAutomation::new(
+                super::source_control::automation::AUTO_ISSUE_QUEUE,
+            );
+        let issue_automation_worker = super::source_control::automation::IssueAutomationWorker::new(
+            issue_queue,
+            source_control.clone(),
+            db.clone(),
+            issue_automation.stats(),
+        );
         Self {
             db: db.clone(),
             ingestion: ErrorIngestionService::new(db.clone()).with_ownership(ownership.clone()),
@@ -80,10 +109,7 @@ impl ErrorTrackingService {
             releases: super::release_service::ReleaseService::new(db.clone()),
             release_health: Arc::new(super::release_health::ReleaseHealthService::new(db.clone())),
             attachments: Arc::new(super::attachments::AttachmentService::new(db.clone())),
-            source_control: Arc::new(super::source_control::SourceControlService::new(
-                db.clone(),
-                ownership.clone(),
-            )),
+            source_control,
             workflow: GroupWorkflowService::new(db.clone()),
             inbound_filters: super::inbound_filters::InboundFilterService::new(
                 db.clone(),
@@ -97,6 +123,8 @@ impl ErrorTrackingService {
             job_queue: OnceCell::new(),
             assignment_mailer: OnceCell::new(),
             project_access: OnceCell::new(),
+            issue_automation,
+            issue_automation_worker: std::sync::Mutex::new(Some(issue_automation_worker)),
         }
     }
 
@@ -109,7 +137,7 @@ impl ErrorTrackingService {
 
     /// Set a callback for sending alert notifications.
     /// This is called during plugin initialization to wire up with NotificationService.
-    pub fn set_notification_callback(&self, callback: NotificationCallback) {
+    pub fn set_notification_callback(&self, callback: AlertDeliveryCallback) {
         let _ = self.notification_callback.set(callback);
     }
 
@@ -309,12 +337,59 @@ impl ErrorTrackingService {
         }
     }
 
+    /// The worker that opens the issues alert rules ask for; taken once,
+    /// by the plugin, which runs it.
+    pub fn take_issue_automation_worker(
+        &self,
+    ) -> Option<super::source_control::automation::IssueAutomationWorker> {
+        self.issue_automation_worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    /// What the issue automation did since the server started.
+    pub fn issue_automation_stats(
+        &self,
+    ) -> Arc<super::source_control::automation::IssueAutomationStats> {
+        self.issue_automation.stats()
+    }
+
+    /// Queue an issue for every group a rule with `open_issue` fired for,
+    /// once per group in this batch. Never waits: a full queue drops.
+    fn queue_rule_issues(&self, notifications: &[AlertNotification]) {
+        let mut queued: Vec<i32> = Vec::new();
+        for notification in notifications.iter().filter(|n| n.open_issue) {
+            if queued.contains(&notification.group_id) {
+                continue;
+            }
+            queued.push(notification.group_id);
+            self.issue_automation
+                .offer(super::source_control::automation::AutoIssueJob {
+                    project_id: notification.project_id,
+                    group_id: notification.group_id,
+                });
+        }
+    }
+
+    async fn record_delivery(&self, notification: &AlertNotification, delivery: &AlertDelivery) {
+        self.alerts
+            .record_delivery(
+                notification.rule_id,
+                notification.group_id,
+                notification.fired_at,
+                delivery,
+            )
+            .await;
+    }
+
     /// Send notifications for alert results
     async fn send_alert_notifications(&self, notifications: Vec<AlertNotification>) {
         if notifications.is_empty() {
             tracing::debug!("No alert notifications to send");
             return;
         }
+        self.queue_rule_issues(&notifications);
         if let Some(callback) = self.notification_callback.get() {
             tracing::info!("Sending {} alert notification(s)", notifications.len());
             for notification in &notifications {
@@ -324,13 +399,18 @@ impl ErrorTrackingService {
                     notification.group_title,
                     notification.priority
                 );
-                callback(notification.clone()).await;
+                let delivery = callback(notification.clone()).await;
+                self.record_delivery(notification, &delivery).await;
             }
         } else {
             tracing::warn!(
                 "Alert notifications generated ({}) but no notification callback is set",
                 notifications.len()
             );
+            let delivery = AlertDelivery::not_sent(NO_NOTIFIER);
+            for notification in &notifications {
+                self.record_delivery(notification, &delivery).await;
+            }
         }
 
         // Fire autopilot callback for new_issue and regression triggers
@@ -343,6 +423,64 @@ impl ErrorTrackingService {
                 }
             }
         }
+    }
+
+    /// How many stored attachments each of the project's `event_ids` has, in
+    /// one query; an event without any is absent.
+    pub async fn attachment_counts(
+        &self,
+        project_id: i32,
+        event_ids: &[i64],
+    ) -> Result<std::collections::HashMap<i64, u32>, ErrorTrackingError> {
+        if event_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let rows = sea_orm::ConnectionTrait::query_all(
+            self.db.as_ref(),
+            sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT owner_id, COUNT(*) AS n FROM error_attachments \
+                 WHERE project_id = $1 AND owner_kind = 'error' AND owner_id = ANY($2) \
+                   AND stored_at IS NOT NULL \
+                 GROUP BY owner_id",
+                [project_id.into(), event_ids.to_vec().into()],
+            ),
+        )
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                let id: i64 = row.try_get("", "owner_id")?;
+                let n: i64 = row.try_get("", "n")?;
+                Ok((id, u32::try_from(n).unwrap_or(u32::MAX)))
+            })
+            .collect()
+    }
+
+    /// The group's short ID, `SLUG-12`; `None` for a group an older binary
+    /// inserted. A group of another project is not found.
+    pub async fn group_short_id(
+        &self,
+        project_id: i32,
+        group_id: i32,
+    ) -> Result<Option<String>, ErrorTrackingError> {
+        let row = sea_orm::ConnectionTrait::query_one(
+            self.db.as_ref(),
+            sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT g.short_id_number, p.slug FROM error_groups g \
+                 JOIN projects p ON p.id = g.project_id \
+                 WHERE g.id = $1 AND g.project_id = $2",
+                [group_id.into(), project_id.into()],
+            ),
+        )
+        .await?
+        .ok_or(ErrorTrackingError::GroupNotInProject {
+            project_id,
+            group_id,
+        })?;
+        let number: Option<i32> = row.try_get("", "short_id_number")?;
+        let slug: String = row.try_get("", "slug")?;
+        Ok(number.map(|number| super::group_workflow::short_id::format_short_id(&slug, number)))
     }
 
     /// Load an error group by ID
@@ -471,127 +609,45 @@ impl ErrorTrackingService {
         super::performance::scan_state(self.db.as_ref(), project_id).await
     }
 
+    /// The project's performance detector thresholds.
+    pub async fn performance_thresholds(
+        &self,
+        project_id: i32,
+    ) -> Result<super::performance::thresholds::PerformanceThresholds, ErrorTrackingError> {
+        super::performance::thresholds::performance_thresholds(self.db.as_ref(), project_id).await
+    }
+
+    /// Change the project's performance detector thresholds.
+    pub async fn set_performance_thresholds(
+        &self,
+        project_id: i32,
+        thresholds: super::performance::thresholds::PerformanceThresholds,
+    ) -> Result<super::performance::thresholds::PerformanceThresholds, ErrorTrackingError> {
+        super::performance::thresholds::set_performance_thresholds(
+            self.db.as_ref(),
+            project_id,
+            thresholds,
+        )
+        .await
+    }
+
     pub async fn process_error_event_with_receipt(
         &self,
         error_data: CreateErrorEventData,
     ) -> Result<super::types::ErrorIngestReceipt, ErrorTrackingError> {
-        let mut error_data = error_data.without_nul();
-        // Artifact availability and symbolication admission must never change
-        // the identity of the same SDK-submitted stack.
-        let submitted_fingerprint = match error_data.grouping_key.as_deref() {
-            Some(key) => Some(super::error_ingestion_service::keyed_hex(&format!(
-                "group:{key}"
-            ))),
-            None => (error_data.source.as_deref() == Some("sentry"))
-                .then(|| self.ingestion.generate_fingerprint(&error_data)),
-        };
-        // Symbolicate stack traces if source maps are available
-        if let Some(sm_service) = self.source_map_service.get() {
-            if let Err(e) = sm_service.symbolicate_error_event(&mut error_data).await {
-                tracing::warn!(
-                    "Source map symbolication failed (continuing without): {}",
-                    e
-                );
-            }
-        }
-
-        let has_user_context = error_data.user_id.is_some()
-            || error_data.user_email.is_some()
-            || error_data.visitor_id.is_some();
-
-        let project_id = error_data.project_id;
-        let event_release = error_data.release_version.clone();
-        let outcome = match submitted_fingerprint {
-            Some(fingerprint) => {
-                self.ingestion
-                    .process_with_fingerprint(error_data, fingerprint)
-                    .await?
-            }
-            None => self.ingestion.process_with_outcome(error_data).await?,
-        };
-        let group_id = outcome.group_id;
-        // An ownership rule matched the event that created the group
-        // (ADR 111, D5): assign it, unless someone already did.
-        if let Some(owner) = outcome.owner.as_ref() {
-            if let Err(error) = self
-                .source_control
-                .ownership
-                .assign_matched(project_id, group_id, owner)
-                .await
-            {
-                tracing::warn!(project_id, group_id, %error, "Ownership rules could not assign a new error group");
-            }
-        }
-        if !outcome.inserted {
-            return Ok(super::types::ErrorIngestReceipt {
-                group_id,
-                stored: false,
-            });
-        }
-        // A group that stays ignored (its ignore conditions are not met yet,
-        // ADR 111 D1.3) or stays resolved is silent: counting the event is
-        // all that happens. Alerts and the regression announcement are for
-        // groups that are open after this event.
-        if outcome.current_status == "ignored" || outcome.current_status == "resolved" {
-            return Ok(super::types::ErrorIngestReceipt {
-                group_id,
-                stored: true,
-            });
-        }
-        let reopened = outcome.previous_status != outcome.current_status;
-        let pre_ingestion_status = if reopened {
-            outcome.previous_status
-        } else {
-            outcome.current_status
-        };
-
-        // Evaluate alert rules (fire-and-forget, don't fail the ingestion)
-        if let Some(group) = self.load_group(group_id).await {
-            let is_new_group = outcome.created;
-            let is_regression = reopened
-                && (pre_ingestion_status == "resolved" || pre_ingestion_status == "ignored");
-
-            tracing::debug!(
-                "Evaluating alert rules for group {} (project={}, is_new={}, is_regression={})",
-                group_id,
-                group.project_id,
-                is_new_group,
-                is_regression
-            );
-
-            // Ingestion reopens regressions in the same transaction as the
-            // event and count, so concurrent requests cannot each claim one.
-            if is_new_group || is_regression {
-                self.announce_group_opened(&group, is_regression).await;
-            }
-            if is_regression {
-                self.record_regression(project_id, group_id, &pre_ingestion_status, event_release)
-                    .await;
-            }
-
-            let notifications = if is_new_group {
-                self.alerts
-                    .evaluate_new_group(&group, has_user_context)
-                    .await
-            } else {
-                self.alerts
-                    .evaluate_event_added_with_status(
-                        &group,
-                        has_user_context,
-                        &pre_ingestion_status,
-                    )
-                    .await
-            };
-
-            // Enrich notifications with project/environment names and send
-            let enriched = self.enrich_notifications(notifications, project_id).await;
-            self.send_alert_notifications(enriched).await;
-        }
-
-        Ok(super::types::ErrorIngestReceipt {
-            group_id,
-            stored: true,
-        })
+        let (event, facts) = self.prepare_event(error_data).await;
+        let outcome = self
+            .ingestion
+            .process_with_fingerprint(event.data, event.fingerprint, event.previous_fingerprint)
+            .await?;
+        Ok(self
+            .finish_event(
+                &facts,
+                outcome,
+                crate::services::error_alert_service::LaterInBatch::default(),
+                &mut ingest::FinishMemo::default(),
+            )
+            .await)
     }
 
     /// List error groups (delegates to CRUD service).
@@ -649,12 +705,74 @@ impl ErrorTrackingService {
     }
 
     /// Get error group by ID (delegates to CRUD service)
+    ///
+    /// A group whose crashes were obfuscated is renamed here once the
+    /// ProGuard mapping they name has been uploaded: its newest event says
+    /// what the type really is.
     pub async fn get_error_group(
         &self,
         group_id: i32,
         project_id: i32,
     ) -> Result<ErrorGroupDomain, ErrorTrackingError> {
-        self.crud.get_error_group(group_id, project_id).await
+        let group = self.crud.get_error_group(group_id, project_id).await?;
+        if self
+            .adopt_newest_event_type(project_id, group_id, Some(&group.error_type))
+            .await?
+        {
+            return self.crud.get_error_group(group_id, project_id).await;
+        }
+        Ok(group)
+    }
+
+    /// Rename a group whose type is still obfuscated to what its newest
+    /// event's mapping reveals (see
+    /// [`ErrorCRUDService::adopt_deobfuscated_type`]). Always the newest
+    /// event, whichever was read: two builds can give one obfuscated type
+    /// different original classes, and a group named from an older crash
+    /// could not be corrected by the newest, since the rename only applies
+    /// to a group still carrying the obfuscated type. `current_type`, when
+    /// known, skips the work for a group already renamed. True when renamed.
+    async fn adopt_newest_event_type(
+        &self,
+        project_id: i32,
+        group_id: i32,
+        current_type: Option<&str>,
+    ) -> Result<bool, ErrorTrackingError> {
+        let Some(sm_service) = self.source_map_service.get() else {
+            return Ok(false);
+        };
+        let Some((stored_type, data)) = self
+            .crud
+            .latest_event_type_and_data(group_id, project_id)
+            .await?
+        else {
+            return Ok(false);
+        };
+        if current_type.is_some_and(|current| current != stored_type) {
+            return Ok(false);
+        }
+        let Some(revealed) = sm_service.proguard_exception_type(project_id, &data).await else {
+            return Ok(false);
+        };
+        self.crud
+            .adopt_deobfuscated_type(project_id, group_id, &stored_type, &revealed)
+            .await
+    }
+
+    /// After a read deobfuscated one of a group's events, rename the group
+    /// from its newest event. A failure is logged: the event is still
+    /// returned.
+    async fn adopt_event_type(&self, project_id: i32, group_id: i32) {
+        if let Err(error) = self
+            .adopt_newest_event_type(project_id, group_id, None)
+            .await
+        {
+            tracing::warn!(
+                project_id,
+                group_id,
+                "Could not rename error group after deobfuscating its event: {error}"
+            );
+        }
     }
 
     /// Update error group status (delegates to CRUD service).
@@ -665,16 +783,11 @@ impl ErrorTrackingService {
         project_id: i32,
         status: String,
         ignore: Option<IgnoreConditions>,
-        in_next_release: bool,
-    ) -> Result<(), ErrorTrackingError> {
-        self.crud
-            .update_error_group_status(
-                group_id,
-                project_id,
-                status.clone(),
-                ignore,
-                in_next_release,
-            )
+        resolution: super::group_workflow::ReleaseResolution,
+    ) -> Result<Option<String>, ErrorTrackingError> {
+        let fix_release = self
+            .crud
+            .update_error_group_status(group_id, project_id, status.clone(), ignore, resolution)
             .await?;
 
         // Evaluate status change alert rules
@@ -684,7 +797,7 @@ impl ErrorTrackingService {
             self.send_alert_notifications(enriched).await;
         }
 
-        Ok(())
+        Ok(fix_release)
     }
 
     /// Change the status of many error groups of one project (ADR 111, D1).
@@ -699,11 +812,11 @@ impl ErrorTrackingService {
         selector: BulkGroupSelector,
         action: BulkGroupAction,
         ignore: Option<IgnoreConditions>,
-        in_next_release: bool,
+        resolution: super::group_workflow::ReleaseResolution,
     ) -> Result<BulkGroupOutcome, ErrorTrackingError> {
         let outcome = self
             .workflow
-            .bulk_update_status(project_id, selector, action, ignore, in_next_release)
+            .bulk_update_status(project_id, selector, action, ignore, resolution)
             .await?;
         if outcome.updated_ids.is_empty() {
             return Ok(outcome);
@@ -762,11 +875,27 @@ impl ErrorTrackingService {
             .list_error_events_filtered(group_id, project_id, page, page_size, filter)
             .await?;
         if let Some(sm_service) = self.source_map_service.get() {
+            let mut renamed = false;
             for event in &mut events {
                 if let Some(data) = &mut event.data {
+                    let stored_type = data.get("exception_type").cloned();
                     sm_service.symbolicate_stored_event(project_id, data).await;
+                    let deobfuscated = data.get("exception_type") != stored_type.as_ref();
                     if let Some(frames) = data.get("stack_trace") {
                         event.stack_trace = Some(frames.clone());
+                    }
+                    if let Some(ty) = data
+                        .get("exception_type")
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        // Every event of the page is the group's: once one
+                        // reveals a new type, rename the group from its
+                        // newest event, at most once per page.
+                        if deobfuscated && !renamed && ty != event.exception_type {
+                            renamed = true;
+                            self.adopt_event_type(project_id, group_id).await;
+                        }
+                        event.exception_type = ty.to_string();
                     }
                 }
             }
@@ -847,14 +976,46 @@ impl ErrorTrackingService {
         // On-the-fly symbolication: resolve stack frames using stored source maps
         if let Some(sm_service) = self.source_map_service.get() {
             if let Some(data) = &mut event.data {
+                let stored_type = data.get("exception_type").cloned();
                 sm_service.symbolicate_stored_event(project_id, data).await;
+                let deobfuscated = data.get("exception_type") != stored_type.as_ref();
                 if let Some(frames) = data.get("stack_trace") {
                     event.stack_trace = Some(frames.clone());
+                }
+                if let Some(ty) = data
+                    .get("exception_type")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    if deobfuscated && ty != event.exception_type {
+                        self.adopt_event_type(project_id, group_id).await;
+                    }
+                    event.exception_type = ty.to_string();
                 }
             }
         }
 
         Ok(event)
+    }
+
+    /// The event an SDK returned `sdk_event_id` for, symbolicated like
+    /// [`Self::get_error_event`], and the group it belongs to.
+    pub async fn find_event_by_sdk_id(
+        &self,
+        project_id: i32,
+        sdk_event_id: &str,
+    ) -> Result<(ErrorEventDomain, ErrorGroupDomain), ErrorTrackingError> {
+        let found = self
+            .crud
+            .find_event_by_sdk_id(project_id, sdk_event_id)
+            .await?;
+        let event = self
+            .get_error_event(found.id, found.error_group_id, project_id)
+            .await?;
+        let group = self
+            .crud
+            .get_error_group(event.error_group_id, project_id)
+            .await?;
+        Ok((event, group))
     }
 
     /// Enrich alert notifications with project/environment names for better emails
@@ -1092,5 +1253,118 @@ mod assignment_mail_tests {
     async fn without_access_control_every_member_is_mailed() {
         let to = recipients_with_access(None, 7, 42, &team()).await;
         assert_eq!(to.len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod alert_delivery_tests {
+    use super::*;
+    use crate::services::error_alert_service::RuleActions;
+    use crate::services::group_workflow::tests::{create_group, create_project, GroupSpec};
+    use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+
+    /// A fire is recorded as sent only when its notification was sent; when
+    /// it was not, the fire says why.
+    #[tokio::test]
+    async fn a_fire_records_whether_its_notification_was_sent_and_why_not() {
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Skipping alert delivery test: {error}");
+                return;
+            }
+            Err(error) => panic!("alert delivery test database setup failed: {error}"),
+        };
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let service = ErrorTrackingService::new(db.clone());
+        let rule = service
+            .alerts
+            .create_rule(
+                project,
+                "Every new issue".into(),
+                "new_issue".into(),
+                serde_json::json!({}),
+                None,
+                None,
+                "High".into(),
+                30,
+                true,
+                RuleActions::default(),
+            )
+            .await
+            .expect("create rule");
+        let fire_for = |name: &'static str| {
+            let service = &service;
+            let db = db.clone();
+            async move {
+                let group_id = create_group(
+                    db.as_ref(),
+                    project,
+                    GroupSpec {
+                        title: name,
+                        ..Default::default()
+                    },
+                )
+                .await;
+                let group = temps_entities::error_groups::Entity::find_by_id(group_id)
+                    .one(db.as_ref())
+                    .await
+                    .expect("load")
+                    .expect("group");
+                let fired = service
+                    .alerts
+                    .evaluate_new_group(&group, false, Some("error"))
+                    .await;
+                assert_eq!(fired.len(), 1, "{fired:?}");
+                service.send_alert_notifications(fired).await;
+            }
+        };
+        let fires = || async {
+            service
+                .alerts
+                .list_rule_fires(project, rule.id, 1, 10)
+                .await
+                .expect("fires")
+                .fires
+        };
+
+        // No notification system on this server.
+        fire_for("First failure").await;
+        let first = fires().await;
+        assert!(!first[0].notification_sent);
+        assert_eq!(
+            first[0].notification_error.as_deref(),
+            Some("Notifications are not available on this server")
+        );
+
+        // A notifier that sends, then one that finds no provider.
+        let sent = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let answer = sent.clone();
+        service.set_notification_callback(Arc::new(move |_| {
+            let sent = answer.load(std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                if sent {
+                    AlertDelivery::Sent
+                } else {
+                    AlertDelivery::not_sent(
+                        "No notification provider is configured for error alerts",
+                    )
+                }
+            })
+        }));
+        fire_for("Second failure").await;
+        let second = fires().await;
+        assert!(second[0].notification_sent, "{:?}", second[0]);
+        assert_eq!(second[0].notification_error, None);
+
+        sent.store(false, std::sync::atomic::Ordering::SeqCst);
+        fire_for("Third failure").await;
+        let third = fires().await;
+        assert!(!third[0].notification_sent);
+        assert_eq!(
+            third[0].notification_error.as_deref(),
+            Some("No notification provider is configured for error alerts")
+        );
     }
 }

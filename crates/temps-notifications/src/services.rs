@@ -2443,6 +2443,25 @@ impl NotificationService {
         self.send_with_batch_key(notification, batch_key).await
     }
 
+    /// Send `notification` like [`Self::send_notification`] and say what
+    /// became of it, for callers that record whether an alert reached
+    /// anyone.
+    pub async fn deliver_notification(
+        &self,
+        notification: Notification,
+    ) -> Result<NotificationOutcome> {
+        let batch_key = Self::get_batch_key(&notification);
+        Ok(
+            match self.deliver_with_batch_key(notification, batch_key).await? {
+                Delivery::Batched => NotificationOutcome::Throttled,
+                Delivery::Sent { accepted: 0, .. } => NotificationOutcome::Undelivered,
+                Delivery::Sent { accepted, .. } => NotificationOutcome::Delivered {
+                    destinations: accepted,
+                },
+            },
+        )
+    }
+
     /// The marker an episode's row carries once its condition cleared
     /// (ADR 068 D5).
     const EPISODE_CLEARED_AT: &'static str = "episode_cleared_at";
@@ -3722,6 +3741,18 @@ impl CoreNotificationService for NotificationService {
 }
 
 /// What became of a notification sent under a batch key.
+/// What became of a notification, from [`NotificationService::deliver_notification`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationOutcome {
+    /// `destinations` accepted it.
+    Delivered { destinations: usize },
+    /// Held back: a similar notification was sent moments ago, and this one
+    /// is counted on it.
+    Throttled,
+    /// No destination accepted it: none is configured, or every one failed.
+    Undelivered,
+}
+
 enum Delivery {
     /// Throttled: counted on the previous row, not sent.
     Batched,

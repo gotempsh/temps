@@ -4,7 +4,8 @@
 use chrono::{DateTime, Utc};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, EntityTrait,
-    FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, Statement, TransactionTrait,
+    FromQueryResult, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Statement,
+    TransactionTrait,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -256,10 +257,14 @@ impl ErrorCRUDService {
 
         // A group merged into another one is not its own issue any more: it
         // keeps its events and count so an unmerge is exact, but the list
-        // shows the surviving group (ADR 111, D1.2).
-        let mut query = error_groups::Entity::find()
-            .filter(error_groups::Column::ProjectId.eq(project_id))
-            .filter(error_groups::Column::MergedIntoGroupId.is_null());
+        // shows the surviving group (ADR 111, D1.2). A search for a group's
+        // exact short ID is the exception below: it finds that group even
+        // when it is merged, so "Fixes SHOP-12" and `errors unmerge
+        // --group-id SHOP-12` still reach it.
+        let mut query =
+            error_groups::Entity::find().filter(error_groups::Column::ProjectId.eq(project_id));
+        let mut visible =
+            sea_orm::Condition::any().add(error_groups::Column::MergedIntoGroupId.is_null());
 
         // Apply filters
         if let Some(status) = status_filter.as_deref() {
@@ -291,13 +296,32 @@ impl ErrorCRUDService {
                 )));
             }
             let pattern = super::group_workflow::like_pattern(search);
-            query = query.filter(
-                sea_orm::Condition::any()
-                    .add(Expr::col(error_groups::Column::Title).ilike(pattern.clone()))
-                    .add(Expr::col(error_groups::Column::ErrorType).ilike(pattern.clone()))
-                    .add(Expr::col(error_groups::Column::MessageTemplate).ilike(pattern)),
-            );
+            let mut any = sea_orm::Condition::any()
+                .add(Expr::col(error_groups::Column::Title).ilike(pattern.clone()))
+                .add(Expr::col(error_groups::Column::ErrorType).ilike(pattern.clone()))
+                .add(Expr::col(error_groups::Column::MessageTemplate).ilike(pattern));
+            // A short ID (`APP-12`) finds its group, and ranks it first:
+            // other groups whose text mentions the ID may be seen more
+            // recently, and a lookup reads only the first page.
+            if let Some((prefix, number)) = super::group_workflow::short_id::search_short_id(search)
+            {
+                let exact = || {
+                    Expr::cust_with_values(
+                        "COALESCE(short_id_number = $1 AND EXISTS (SELECT 1 FROM projects p \
+                         WHERE p.id = error_groups.project_id AND upper(p.slug) = $2), FALSE)",
+                        [
+                            sea_orm::Value::from(number),
+                            sea_orm::Value::from(prefix.clone()),
+                        ],
+                    )
+                };
+                any = any.add(exact());
+                visible = visible.add(exact());
+                query = query.order_by_desc(exact());
+            }
+            query = query.filter(any);
         }
+        query = query.filter(visible);
 
         // Apply time-range filter: restrict to groups that have at least one event in the window.
         // The inner query is always time-bounded to keep hypertable lookups safe.
@@ -386,6 +410,8 @@ impl ErrorCRUDService {
                 issue_type: group.issue_type.clone(),
                 assignee: None,
                 id: group.id,
+                short_id_number: group.short_id_number,
+                short_id: None,
                 title: group.title,
                 error_type: group.error_type,
                 message_template: group.message_template,
@@ -456,6 +482,13 @@ impl ErrorCRUDService {
             }
         }
 
+        super::group_workflow::short_id::attach_short_ids(self.db.as_ref(), &mut domain_groups)
+            .await?;
+        super::group_workflow::auto_resolve::attach_auto_resolution(
+            self.db.as_ref(),
+            &mut domain_groups,
+        )
+        .await?;
         Ok((domain_groups, total))
     }
 
@@ -725,12 +758,14 @@ impl ErrorCRUDService {
             None => None,
         };
 
-        Ok(ErrorGroupDomain {
+        let mut domain = ErrorGroupDomain {
             ignore: super::types::GroupIgnoreState::from_group(&group),
             resolution,
             issue_type: group.issue_type.clone(),
             assignee,
             id: group.id,
+            short_id_number: group.short_id_number,
+            short_id: None,
             title: group.title,
             error_type: group.error_type,
             message_template: group.message_template,
@@ -749,7 +784,18 @@ impl ErrorCRUDService {
             events_in_range: None,
             affected_users: None,
             deployment,
-        })
+        };
+        super::group_workflow::short_id::attach_short_ids(
+            self.db.as_ref(),
+            std::slice::from_mut(&mut domain),
+        )
+        .await?;
+        super::group_workflow::auto_resolve::attach_auto_resolution(
+            self.db.as_ref(),
+            std::slice::from_mut(&mut domain),
+        )
+        .await?;
+        Ok(domain)
     }
 
     /// Update an error group's status, and its ignore conditions with it.
@@ -763,20 +809,18 @@ impl ErrorCRUDService {
         project_id: i32,
         status: String,
         ignore: Option<IgnoreConditions>,
-        in_next_release: bool,
-    ) -> Result<(), ErrorTrackingError> {
+        resolution: super::group_workflow::ReleaseResolution,
+    ) -> Result<Option<String>, ErrorTrackingError> {
         let status = canonical_group_status(&status)?;
         IgnoreConditions::check_for_status(ignore.as_ref(), status, Utc::now())?;
-        super::group_workflow::check_next_release_for_status(in_next_release, status)?;
+        resolution.check_for_status(status)?;
 
+        resolution.prepare(self.db.as_ref(), project_id).await?;
         let tx = self.db.begin().await?;
-        let after_release = if in_next_release {
-            Some(super::group_workflow::next_release::current_release(&tx, project_id).await?)
-        } else {
-            None
-        };
+        let (after_release, fix_release) = resolution.targets(&tx, project_id).await?;
         let write = StatusWrite::new(status, ignore.unwrap_or_default())
-            .with_release(after_release.map(|r| r.id));
+            .with_release(after_release.map(|r| r.id))
+            .with_fix_release(fix_release.clone());
         let mut values: Vec<sea_orm::Value> = vec![group_id.into(), project_id.into()];
         let set = write.set_clause(&mut values);
         let updated = tx
@@ -792,7 +836,7 @@ impl ErrorCRUDService {
         }
         clear_ignore_users_many(&tx, &[group_id]).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(fix_release)
     }
 
     /// List error events for a specific group
@@ -885,6 +929,108 @@ impl ErrorCRUDService {
         Ok(Self::to_domain(event))
     }
 
+    /// The stored exception type and data of the group's newest event, for
+    /// checking whether a ProGuard mapping uploaded since changes the type.
+    pub async fn latest_event_type_and_data(
+        &self,
+        group_id: i32,
+        project_id: i32,
+    ) -> Result<Option<(String, serde_json::Value)>, ErrorTrackingError> {
+        let latest: Option<(String, Option<serde_json::Value>)> = error_events::Entity::find()
+            .select_only()
+            .column(error_events::Column::ExceptionType)
+            .column(error_events::Column::Data)
+            .filter(error_events::Column::ErrorGroupId.eq(group_id))
+            .filter(error_events::Column::ProjectId.eq(project_id))
+            .order_by_desc(error_events::Column::Timestamp)
+            .into_tuple()
+            .one(self.db.as_ref())
+            .await?;
+        Ok(latest.and_then(|(exception_type, data)| data.map(|data| (exception_type, data))))
+    }
+
+    /// Give the group the exception type `to` that a ProGuard mapping
+    /// uploaded after its crashes revealed for `from`, and the title that
+    /// goes with it (`Type: message`). Only a group still named `from` is
+    /// changed, so it happens once and never undoes a newer name. True when
+    /// the group changed.
+    pub async fn adopt_deobfuscated_type(
+        &self,
+        project_id: i32,
+        group_id: i32,
+        from: &str,
+        to: &str,
+    ) -> Result<bool, ErrorTrackingError> {
+        Ok(rename_deobfuscated_group(self.db.as_ref(), project_id, group_id, from, to).await?)
+    }
+
+    /// The newest event of `project_id` stored in the last
+    /// [`SDK_EVENT_LOOKUP_DAYS`] days that an SDK reported with
+    /// `sdk_event_id` (32 hex digits, with or without dashes, any case),
+    /// through the `error_events_sdk_identity` index.
+    ///
+    /// The window is what keeps the lookup an index read: the index exists
+    /// only on chunks not yet compressed, and the compression policy leaves
+    /// the last seven days uncompressed. Without it, an ID that matches
+    /// nothing decompresses every compressed chunk of the project.
+    pub async fn find_event_by_sdk_id(
+        &self,
+        project_id: i32,
+        sdk_event_id: &str,
+    ) -> Result<ErrorEventDomain, ErrorTrackingError> {
+        let normalized = normalize_sdk_event_id(sdk_event_id).ok_or_else(|| {
+            ErrorTrackingError::Validation(format!(
+                "'{}' is not an SDK event ID: expected 32 hexadecimal digits",
+                sdk_event_id.chars().take(64).collect::<String>()
+            ))
+        })?;
+        // SDKs send the ID as they hold it; match the forms they use.
+        let dashed = format!(
+            "{}-{}-{}-{}-{}",
+            &normalized[..8],
+            &normalized[8..12],
+            &normalized[12..16],
+            &normalized[16..20],
+            &normalized[20..]
+        );
+        let forms = vec![
+            normalized.clone(),
+            normalized.to_ascii_uppercase(),
+            dashed.clone(),
+            dashed.to_ascii_uppercase(),
+        ];
+        let row = self
+            .db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT id, timestamp FROM error_events \
+                 WHERE project_id = $1 AND (data #>> '{sentry,event_id}') = ANY($2) \
+                   AND timestamp >= NOW() - make_interval(days => $3) \
+                 ORDER BY timestamp DESC LIMIT 1",
+                [
+                    project_id.into(),
+                    forms.into(),
+                    SDK_EVENT_LOOKUP_DAYS.into(),
+                ],
+            ))
+            .await?
+            .ok_or(ErrorTrackingError::SdkEventNotFound {
+                project_id,
+                event_id: normalized,
+                searched_days: SDK_EVENT_LOOKUP_DAYS,
+            })?;
+        let id: i64 = row.try_get("", "id")?;
+        let timestamp: chrono::DateTime<chrono::Utc> = row.try_get("", "timestamp")?;
+        // The timestamp confines the row read to the chunk the index found.
+        let event = error_events::Entity::find_by_id(id)
+            .filter(error_events::Column::ProjectId.eq(project_id))
+            .filter(error_events::Column::Timestamp.eq(timestamp))
+            .one(self.db.as_ref())
+            .await?
+            .ok_or(ErrorTrackingError::EventNotFound)?;
+        Ok(Self::to_domain(event))
+    }
+
     /// Check if project has any error groups
     pub async fn has_error_groups(&self, project_id: i32) -> Result<bool, ErrorTrackingError> {
         let count = error_groups::Entity::find()
@@ -894,6 +1040,23 @@ impl ErrorCRUDService {
 
         Ok(count > 0)
     }
+}
+
+/// How far back an SDK event ID is looked up: the events the compression
+/// policy leaves uncompressed, which the `error_events_sdk_identity` index
+/// covers.
+pub const SDK_EVENT_LOOKUP_DAYS: i32 = 7;
+
+/// `sdk_event_id` as 32 lowercase hex digits, or `None` when it is not an
+/// event ID (dashes are allowed, as in a UUID).
+pub fn normalize_sdk_event_id(sdk_event_id: &str) -> Option<String> {
+    let id: String = sdk_event_id
+        .trim()
+        .chars()
+        .filter(|c| *c != '-')
+        .collect::<String>()
+        .to_ascii_lowercase();
+    (id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())).then_some(id)
 }
 
 /// The statuses a group can hold. Anything else would drop the group out of every
@@ -922,6 +1085,79 @@ pub(crate) fn canonical_group_status(status: &str) -> Result<&'static str, Error
         })
 }
 
+/// One group a ProGuard mapping renames: the obfuscated type `from` it
+/// still carries, and the type `to` the mapping revealed.
+pub(crate) struct DeobfuscatedRename {
+    pub group_id: i32,
+    pub from: String,
+    pub to: String,
+}
+
+/// Give group `group_id` the exception type `to` that a ProGuard mapping
+/// revealed for `from`, and the title that goes with it (`Type: message`).
+/// Only a group still named `from` changes, so a group renamed since, or
+/// one that took another type, is left alone. True when the group changed.
+pub(crate) async fn rename_deobfuscated_group<C: ConnectionTrait>(
+    db: &C,
+    project_id: i32,
+    group_id: i32,
+    from: &str,
+    to: &str,
+) -> Result<bool, sea_orm::DbErr> {
+    let rename = DeobfuscatedRename {
+        group_id,
+        from: from.to_string(),
+        to: to.to_string(),
+    };
+    Ok(rename_deobfuscated_groups(db, project_id, &[rename]).await? > 0)
+}
+
+/// [`rename_deobfuscated_group`] for many groups of one project, in one
+/// statement. A rename that changes nothing (same type, or an empty one) is
+/// skipped. The number of groups changed.
+pub(crate) async fn rename_deobfuscated_groups<C: ConnectionTrait>(
+    db: &C,
+    project_id: i32,
+    renames: &[DeobfuscatedRename],
+) -> Result<usize, sea_orm::DbErr> {
+    let renames: Vec<&DeobfuscatedRename> = renames
+        .iter()
+        .filter(|rename| rename.from != rename.to && !rename.to.trim().is_empty())
+        .collect();
+    if renames.is_empty() {
+        return Ok(0);
+    }
+    let ids: Vec<i32> = renames.iter().map(|rename| rename.group_id).collect();
+    let froms: Vec<String> = renames.iter().map(|rename| rename.from.clone()).collect();
+    let tos: Vec<String> = renames.iter().map(|rename| rename.to.clone()).collect();
+    let rows = db
+        .query_all(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE error_groups g SET error_type = v.to_type, updated_at = NOW(), \
+               title = CASE WHEN left(g.title, char_length(v.from_type)) = v.from_type \
+                 THEN v.to_type || substr(g.title, char_length(v.from_type) + 1) \
+                 ELSE g.title END \
+             FROM unnest($2::int4[], $3::text[], $4::text[]) AS v(id, from_type, to_type) \
+             WHERE g.id = v.id AND g.project_id = $1 AND g.error_type = v.from_type \
+             RETURNING g.id, v.from_type, v.to_type",
+            [project_id.into(), ids.into(), froms.into(), tos.into()],
+        ))
+        .await?;
+    for row in &rows {
+        let group_id: i32 = row.try_get("", "id")?;
+        let from: String = row.try_get("", "from_type")?;
+        let to: String = row.try_get("", "to_type")?;
+        tracing::info!(
+            project_id,
+            group_id,
+            from,
+            to,
+            "Error group renamed after its ProGuard mapping was uploaded"
+        );
+    }
+    Ok(rows.len())
+}
+
 #[cfg(test)]
 mod group_status_tests {
     use super::*;
@@ -947,7 +1183,13 @@ mod group_status_tests {
         // An empty mock fails on any query, so a pass proves nothing was read.
         let db = sea_orm::MockDatabase::new(DatabaseBackend::Postgres).into_connection();
         let result = ErrorCRUDService::new(Arc::new(db))
-            .update_error_group_status(1, 1, "definitely-not-a-status".to_string(), None, false)
+            .update_error_group_status(
+                1,
+                1,
+                "definitely-not-a-status".to_string(),
+                None,
+                crate::services::group_workflow::ReleaseResolution::Plain,
+            )
             .await;
         assert!(matches!(result, Err(ErrorTrackingError::Validation(_))));
     }
@@ -1115,7 +1357,13 @@ mod tests {
 
         // Update status to resolved
         let result = service
-            .update_error_group_status(group_id, project_id, "resolved".to_string(), None, false)
+            .update_error_group_status(
+                group_id,
+                project_id,
+                "resolved".to_string(),
+                None,
+                crate::services::group_workflow::ReleaseResolution::Plain,
+            )
             .await;
 
         assert!(result.is_ok());
@@ -1141,7 +1389,13 @@ mod tests {
         let group_id = create_test_error_group(&db, project_id, "resolved").await;
 
         service
-            .update_error_group_status(group_id, project_id, "assigned".to_string(), None, false)
+            .update_error_group_status(
+                group_id,
+                project_id,
+                "assigned".to_string(),
+                None,
+                crate::services::group_workflow::ReleaseResolution::Plain,
+            )
             .await
             .expect("an old client's 'assigned' is accepted");
 
@@ -1165,7 +1419,13 @@ mod tests {
 
         // Ignore error
         let result = service
-            .update_error_group_status(group_id, project_id, "ignored".to_string(), None, false)
+            .update_error_group_status(
+                group_id,
+                project_id,
+                "ignored".to_string(),
+                None,
+                crate::services::group_workflow::ReleaseResolution::Plain,
+            )
             .await;
 
         assert!(result.is_ok());
@@ -1189,7 +1449,13 @@ mod tests {
 
         // Try to update non-existent group
         let result = service
-            .update_error_group_status(99999, 1, "resolved".to_string(), None, false)
+            .update_error_group_status(
+                99999,
+                1,
+                "resolved".to_string(),
+                None,
+                crate::services::group_workflow::ReleaseResolution::Plain,
+            )
             .await;
 
         assert!(result.is_err());
@@ -1211,7 +1477,13 @@ mod tests {
 
         // Try to update from wrong project
         let result = service
-            .update_error_group_status(group_id, 99999, "resolved".to_string(), None, false)
+            .update_error_group_status(
+                group_id,
+                99999,
+                "resolved".to_string(),
+                None,
+                crate::services::group_workflow::ReleaseResolution::Plain,
+            )
             .await;
 
         assert!(result.is_err());

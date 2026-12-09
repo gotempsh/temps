@@ -10,7 +10,7 @@
 
 import { requireAuth } from '../config/store.js'
 import { setupClient, getErrorMessage } from './api-client.js'
-import { withSpinner } from '../ui/spinner.js'
+import { isQuietMode, withSpinner } from '../ui/spinner.js'
 import { promptConfirm } from '../ui/prompts.js'
 import { newline, header, icons, json, success, info, warning, keyValue } from '../ui/output.js'
 
@@ -51,7 +51,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
-/** Print a response object as `key: value` lines; nested values as compact JSON. */
+/** Print a response object as `key: value` lines; a nested value as JSON, indented under its key when it is long. */
 export function printFields(value: unknown, title?: string): void {
   newline()
   if (title) header(`${icons.info} ${title}`)
@@ -61,9 +61,31 @@ export function printFields(value: unknown, title?: string): void {
     return
   }
   for (const [key, field] of Object.entries(value)) {
-    keyValue(key, field === null || typeof field !== 'object' ? (field as string | number | boolean | null) : JSON.stringify(field))
+    if (field === null || typeof field !== 'object') {
+      keyValue(key, field as string | number | boolean | null)
+      continue
+    }
+    // A short nested value stays on its line; a longer one is indented JSON
+    // under its key, so a record of records stays readable.
+    const inline = JSON.stringify(field)
+    if (inline.length <= NESTED_INLINE_WIDTH) {
+      keyValue(key, inline)
+      continue
+    }
+    keyValue(key, '')
+    if (!isQuietMode()) console.log(indentLines(JSON.stringify(field, null, 2), '    '))
   }
   newline()
+}
+
+/** Nested values up to this many characters print on their key's line. */
+const NESTED_INLINE_WIDTH = 60
+
+function indentLines(text: string, prefix: string): string {
+  return text
+    .split('\n')
+    .map((line) => prefix + line)
+    .join('\n')
 }
 
 /** Print a list of objects: one JSON line per item, or a header and fields per item. */

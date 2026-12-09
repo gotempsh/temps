@@ -19,6 +19,13 @@ pub struct Model {
     pub notification_priority: String,
     pub cooldown_minutes: i32,
     pub enabled: bool,
+    /// When the rule fires, also open an issue for the group in the
+    /// project's repository, once per group.
+    pub open_issue: bool,
+    /// Fire only for a group with at least this many events.
+    pub min_event_count: Option<i32>,
+    /// Fire only for an event at this level or a more severe one.
+    pub min_level: Option<String>,
     pub created_at: DBDateTime,
     pub updated_at: DBDateTime,
 }

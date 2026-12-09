@@ -69,6 +69,85 @@ impl AlertTriggerType {
     }
 }
 
+/// Event levels, most severe first. An event that names none is `error`,
+/// as Sentry SDKs default to.
+pub const EVENT_LEVELS: [&str; 5] = ["fatal", "error", "warning", "info", "debug"];
+
+/// Largest `min_event_count` a rule may require.
+pub const MAX_MIN_EVENT_COUNT: i32 = 1_000_000;
+
+/// What a rule does besides notifying, and its filters on the group's event
+/// count and the event's level.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuleActions {
+    /// When the rule fires, also open an issue for the group in the
+    /// project's repository, once per group.
+    pub open_issue: bool,
+    /// Fire only for a group with at least this many events.
+    pub min_event_count: Option<i32>,
+    /// Fire only for an event at this level or a more severe one.
+    pub min_level: Option<String>,
+}
+
+/// A change to [`RuleActions`]: `None` keeps a field; `Some(None)` clears a
+/// filter.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RuleActionsUpdate {
+    pub open_issue: Option<bool>,
+    pub min_event_count: Option<Option<i32>>,
+    pub min_level: Option<Option<String>>,
+}
+
+/// Where `level` ranks among [`EVENT_LEVELS`]; an unknown level ranks as
+/// `error`. `warn` and `critical` are read as `warning` and `fatal`.
+fn level_rank(level: &str) -> usize {
+    let level = level.trim().to_ascii_lowercase();
+    let level = match level.as_str() {
+        "warn" => "warning",
+        "critical" => "fatal",
+        other => other,
+    };
+    EVENT_LEVELS
+        .iter()
+        .position(|known| *known == level)
+        .unwrap_or(1)
+}
+
+/// Whether an event at `event_level` passes a rule's `min_level`. With no
+/// event (a status change) the filter does not apply.
+pub(crate) fn event_meets_level(min_level: Option<&str>, event_level: Option<&str>) -> bool {
+    match (min_level, event_level) {
+        (Some(filter), Some(level)) => level_rank(level) <= level_rank(filter),
+        _ => true,
+    }
+}
+
+fn normalize_min_level(filter: Option<String>) -> Result<Option<String>, ErrorTrackingError> {
+    let Some(filter) = filter
+        .map(|filter| filter.trim().to_ascii_lowercase())
+        .filter(|filter| !filter.is_empty())
+    else {
+        return Ok(None);
+    };
+    if !EVENT_LEVELS.contains(&filter.as_str()) {
+        return Err(invalid_rule(
+            "min_level",
+            format!("'{filter}' is not one of {}", EVENT_LEVELS.join(", ")),
+        ));
+    }
+    Ok(Some(filter))
+}
+
+fn validate_min_event_count(count: Option<i32>) -> Result<(), ErrorTrackingError> {
+    match count {
+        Some(count) if !(1..=MAX_MIN_EVENT_COUNT).contains(&count) => Err(invalid_rule(
+            "min_event_count",
+            format!("must be 1 to {MAX_MIN_EVENT_COUNT}, got {count}"),
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Longest alert rule name, in characters.
 pub const MAX_ALERT_RULE_NAME_CHARS: usize = 255;
 
@@ -376,9 +455,39 @@ pub struct StatusChangeConfig {
     pub statuses: Vec<String>,
 }
 
+/// Events of the group stored after the one being evaluated, in the same
+/// batch. The group row and the event table already count them; an
+/// evaluation subtracts them, so each event sees the group as it was when
+/// that event arrived, as it would have one event at a time.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LaterInBatch {
+    /// Later events of the group.
+    pub events: i64,
+    /// Later events of the group that carry a visitor.
+    pub visitor_events: i64,
+    /// Row IDs of the later events that carry a visitor, left out of a
+    /// count of distinct users: a user only a later event brings is not one
+    /// yet. Bounded by the batch size.
+    pub visitor_event_ids: Vec<i64>,
+}
+
+impl LaterInBatch {
+    /// The group as it was when the evaluated event arrived.
+    fn group_as_of(&self, group: &error_groups::Model) -> error_groups::Model {
+        let mut group = group.clone();
+        let later = i32::try_from(self.events).unwrap_or(i32::MAX);
+        group.total_count = group.total_count.saturating_sub(later).max(1);
+        group
+    }
+}
+
 /// Result of alert evaluation — carries rich context for notification rendering
 #[derive(Debug, Clone)]
 pub struct AlertNotification {
+    pub rule_id: i32,
+    /// When the fire was recorded; with the rule and group it names the
+    /// fire row its delivery result is written to.
+    pub fired_at: chrono::DateTime<Utc>,
     pub rule_name: String,
     pub trigger_type: String,
     pub group_title: String,
@@ -395,9 +504,107 @@ pub struct AlertNotification {
     pub total_count: i32,
     pub first_seen: String,
     pub last_seen: String,
+    /// The rule also opens an issue for the group in the repository.
+    pub open_issue: bool,
+    /// The group's number in its project; with the slug it is the short ID.
+    pub short_id_number: Option<i32>,
+}
+
+impl AlertNotification {
+    /// `SLUG-12`, once enrichment has set the project slug.
+    pub fn short_id(&self) -> Option<String> {
+        match (self.project_slug.as_deref(), self.short_id_number) {
+            (Some(slug), Some(number)) => Some(super::group_workflow::short_id::format_short_id(
+                slug, number,
+            )),
+            _ => None,
+        }
+    }
+}
+
+/// What became of an alert's notification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlertDelivery {
+    Sent,
+    /// Not sent, and why: no destination is configured, a similar
+    /// notification was sent moments ago, or the provider failed.
+    NotSent {
+        reason: String,
+    },
+}
+
+impl AlertDelivery {
+    pub fn not_sent(reason: impl Into<String>) -> Self {
+        Self::NotSent {
+            reason: reason.into(),
+        }
+    }
 }
 
 /// Service for evaluating error alert rules and firing notifications
+/// One time a rule fired, with the group it fired for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertRuleFire {
+    pub id: i32,
+    pub fired_at: chrono::DateTime<Utc>,
+    pub notification_sent: bool,
+    /// Why the notification was not sent, when it was not.
+    pub notification_error: Option<String>,
+    pub group_id: i32,
+    /// `SLUG-12`; `None` only for a group an older binary inserted.
+    pub group_short_id: Option<String>,
+    pub group_title: String,
+    pub group_status: String,
+}
+
+/// Days a rule's fires are kept, except a `new_issue` rule's: those say a
+/// group was already announced, so they are kept for good.
+pub const ALERT_FIRE_RETENTION_DAYS: i64 = 30;
+
+/// When a rule last fired and how often in the last day.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RuleFireSummary {
+    pub last_fired_at: Option<chrono::DateTime<Utc>>,
+    pub fires_24h: u64,
+}
+
+impl RuleFireSummary {
+    /// Days the rule's fires are kept; `None` for a `new_issue` rule, whose
+    /// fires are kept for good.
+    pub fn retention_days(trigger_type: &str) -> Option<i64> {
+        (trigger_type != AlertTriggerType::NewIssue.as_str()).then_some(ALERT_FIRE_RETENTION_DAYS)
+    }
+}
+
+#[derive(Debug, FromQueryResult)]
+struct RuleFireSummaryRow {
+    rule_id: i32,
+    last_fired_at: Option<chrono::DateTime<Utc>>,
+    fires_24h: i64,
+}
+
+/// A page of a rule's fires, newest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertRuleFirePage {
+    pub fires: Vec<AlertRuleFire>,
+    pub page: u64,
+    pub page_size: u64,
+    pub total: u64,
+}
+
+#[derive(Debug, FromQueryResult)]
+struct AlertRuleFireRow {
+    id: i32,
+    fired_at: chrono::DateTime<Utc>,
+    notification_sent: bool,
+    notification_error: Option<String>,
+    group_id: i32,
+    group_title: String,
+    group_status: String,
+    short_id_number: Option<i32>,
+    project_slug: String,
+}
+
 pub struct ErrorAlertService {
     db: Arc<DatabaseConnection>,
 }
@@ -413,22 +620,52 @@ impl ErrorAlertService {
         &self,
         group: &error_groups::Model,
         has_user_context: bool,
+        event_level: Option<&str>,
     ) -> Vec<AlertNotification> {
-        let mut notifications = Vec::new();
+        let Some(rules) = self.enabled_rules(group.project_id).await else {
+            return Vec::new();
+        };
+        self.evaluate_new_group_with_rules(
+            &rules,
+            group,
+            has_user_context,
+            event_level,
+            LaterInBatch::default(),
+        )
+        .await
+    }
 
-        let rules = match self.get_enabled_rules(group.project_id).await {
-            Ok(rules) => rules,
+    /// The project's enabled rules, loaded once for several evaluations;
+    /// `None` (logged) when they cannot be read, as no rule then fires.
+    pub(crate) async fn enabled_rules(
+        &self,
+        project_id: i32,
+    ) -> Option<Vec<error_alert_rules::Model>> {
+        match self.get_enabled_rules(project_id).await {
+            Ok(rules) => Some(rules),
             Err(e) => {
                 error!(
                     "Failed to load alert rules for project {}: {}",
-                    group.project_id, e
+                    project_id, e
                 );
-                return notifications;
+                None
             }
-        };
+        }
+    }
 
-        for rule in &rules {
-            if !self.matches_filters(rule, group) {
+    /// [`Self::evaluate_new_group`] against rules already loaded.
+    pub(crate) async fn evaluate_new_group_with_rules(
+        &self,
+        rules: &[error_alert_rules::Model],
+        group: &error_groups::Model,
+        has_user_context: bool,
+        event_level: Option<&str>,
+        later: LaterInBatch,
+    ) -> Vec<AlertNotification> {
+        let group = &later.group_as_of(group);
+        let mut notifications = Vec::new();
+        for rule in rules {
+            if !self.matches_filters(rule, group, event_level) {
                 continue;
             }
 
@@ -454,29 +691,48 @@ impl ErrorAlertService {
     }
 
     /// Evaluate rules after an event is added to an existing group.
-    /// Checks: regression, frequency, new_user, user_count rules.
+    /// Checks: regression, frequency, new_user, user_count rules, and
+    /// new_issue rules with a minimum event count, which cannot fire when
+    /// the group is created (it has one event then): they fire once per
+    /// group, at the first event that finds the group at or past the count
+    /// (and passing the rule's other filters).
     /// Uses pre_ingestion_status for regression detection (the status before the new event was added).
     pub async fn evaluate_event_added_with_status(
         &self,
         group: &error_groups::Model,
         has_user_context: bool,
         pre_ingestion_status: &str,
+        event_level: Option<&str>,
     ) -> Vec<AlertNotification> {
-        let mut notifications = Vec::new();
-
-        let rules = match self.get_enabled_rules(group.project_id).await {
-            Ok(rules) => rules,
-            Err(e) => {
-                error!(
-                    "Failed to load alert rules for project {}: {}",
-                    group.project_id, e
-                );
-                return notifications;
-            }
+        let Some(rules) = self.enabled_rules(group.project_id).await else {
+            return Vec::new();
         };
+        self.evaluate_event_added_with_rules(
+            &rules,
+            group,
+            has_user_context,
+            pre_ingestion_status,
+            event_level,
+            LaterInBatch::default(),
+        )
+        .await
+    }
 
-        for rule in &rules {
-            if !self.matches_filters(rule, group) {
+    /// [`Self::evaluate_event_added_with_status`] against rules already
+    /// loaded.
+    pub(crate) async fn evaluate_event_added_with_rules(
+        &self,
+        rules: &[error_alert_rules::Model],
+        group: &error_groups::Model,
+        has_user_context: bool,
+        pre_ingestion_status: &str,
+        event_level: Option<&str>,
+        later: LaterInBatch,
+    ) -> Vec<AlertNotification> {
+        let group = &later.group_as_of(group);
+        let mut notifications = Vec::new();
+        for rule in rules {
+            if !self.matches_filters(rule, group, event_level) {
                 continue;
             }
 
@@ -486,15 +742,23 @@ impl ErrorAlertService {
             };
 
             let should_fire = match &trigger_type {
+                // `matches_filters` already checked the count.
+                AlertTriggerType::NewIssue if rule.min_event_count.is_some() => {
+                    !self.has_fired_for_group(rule.id, group.id).await
+                }
                 AlertTriggerType::Regression => {
                     // Use the pre-ingestion status to detect regression correctly
                     pre_ingestion_status == "resolved" || pre_ingestion_status == "ignored"
                 }
-                AlertTriggerType::Frequency => self.check_frequency_trigger(rule, group).await,
-                AlertTriggerType::NewUser if has_user_context => {
-                    self.check_new_user_trigger(group).await
+                AlertTriggerType::Frequency => {
+                    self.check_frequency_trigger(rule, group, &later).await
                 }
-                AlertTriggerType::UserCount => self.check_user_count_trigger(rule, group).await,
+                AlertTriggerType::NewUser if has_user_context => {
+                    self.check_new_user_trigger(group, &later).await
+                }
+                AlertTriggerType::UserCount => {
+                    self.check_user_count_trigger(rule, group, &later).await
+                }
                 _ => false,
             };
 
@@ -529,7 +793,7 @@ impl ErrorAlertService {
         };
 
         for rule in &rules {
-            if !self.matches_filters(rule, group) {
+            if !self.matches_filters(rule, group, None) {
                 continue;
             }
 
@@ -605,7 +869,7 @@ impl ErrorAlertService {
             }
             let candidates: Vec<&error_groups::Model> = groups
                 .iter()
-                .filter(|group| self.matches_filters(rule, group))
+                .filter(|group| self.matches_filters(rule, group, None))
                 .collect();
             if candidates.is_empty() {
                 continue;
@@ -623,7 +887,8 @@ impl ErrorAlertService {
                 continue;
             }
             budget -= notify.len();
-            self.record_fires(rule.id, &notify.iter().map(|g| g.id).collect::<Vec<_>>())
+            let fired_at = self
+                .record_fires(rule, &notify.iter().map(|g| g.id).collect::<Vec<_>>())
                 .await;
             for group in notify {
                 info!(
@@ -631,6 +896,8 @@ impl ErrorAlertService {
                     rule.name, group.id, group.project_id
                 );
                 notifications.push(AlertNotification {
+                    rule_id: rule.id,
+                    fired_at,
                     rule_name: rule.name.clone(),
                     trigger_type: AlertTriggerType::StatusChange.as_str().to_string(),
                     group_title: group.title.clone(),
@@ -646,6 +913,8 @@ impl ErrorAlertService {
                     total_count: group.total_count,
                     first_seen: group.first_seen.to_rfc3339(),
                     last_seen: group.last_seen.to_rfc3339(),
+                    open_issue: rule.open_issue,
+                    short_id_number: group.short_id_number,
                 });
             }
         }
@@ -686,19 +955,27 @@ impl ErrorAlertService {
         }
     }
 
-    /// Record one fire per group in a single insert.
-    async fn record_fires(&self, rule_id: i32, group_ids: &[i32]) {
-        if group_ids.is_empty() {
-            return;
-        }
+    /// Record one fire per group in a single insert, and one `alert_fired`
+    /// entry per group in their activity in another. A fire starts unsent;
+    /// [`Self::record_delivery`] writes what became of its notification.
+    /// Returns the time the fires were recorded at.
+    async fn record_fires(
+        &self,
+        rule: &error_alert_rules::Model,
+        group_ids: &[i32],
+    ) -> chrono::DateTime<Utc> {
         let now = Utc::now();
+        if group_ids.is_empty() {
+            return now;
+        }
+        let rule_id = rule.id;
         let fires = group_ids
             .iter()
             .map(|group_id| error_alert_fires::ActiveModel {
                 rule_id: Set(rule_id),
                 error_group_id: Set(*group_id),
                 fired_at: Set(now),
-                notification_sent: Set(true),
+                notification_sent: Set(false),
                 ..Default::default()
             })
             .collect::<Vec<_>>();
@@ -710,6 +987,64 @@ impl ErrorAlertService {
                 "Failed to record {} alert fires for rule {}: {}",
                 group_ids.len(),
                 rule_id,
+                e
+            );
+        }
+        self.record_fired_activity(rule, group_ids).await;
+        now
+    }
+
+    /// Write what became of a fire's notification. A failed write is logged.
+    pub async fn record_delivery(
+        &self,
+        rule_id: i32,
+        group_id: i32,
+        fired_at: chrono::DateTime<Utc>,
+        delivery: &AlertDelivery,
+    ) {
+        let (sent, reason) = match delivery {
+            AlertDelivery::Sent => (true, None),
+            AlertDelivery::NotSent { reason } => (false, Some(reason.clone())),
+        };
+        let result = error_alert_fires::Entity::update_many()
+            .col_expr(error_alert_fires::Column::NotificationSent, sent.into())
+            .col_expr(error_alert_fires::Column::NotificationError, reason.into())
+            .filter(error_alert_fires::Column::RuleId.eq(rule_id))
+            .filter(error_alert_fires::Column::ErrorGroupId.eq(group_id))
+            .filter(error_alert_fires::Column::FiredAt.eq(fired_at))
+            .exec(self.db.as_ref())
+            .await;
+        if let Err(e) = result {
+            error!(
+                "Failed to record the notification result of alert rule {} for group {}: {}",
+                rule_id, group_id, e
+            );
+        }
+    }
+
+    /// The groups' activity says the rule fired. A failed write is logged
+    /// and never stops the alert.
+    async fn record_fired_activity(&self, rule: &error_alert_rules::Model, group_ids: &[i32]) {
+        let details = super::group_workflow::ActivityDetails {
+            rule_id: Some(rule.id),
+            rule_name: Some(rule.name.clone()),
+            ..Default::default()
+        };
+        if let Err(e) = super::group_workflow::activity::record_many(
+            self.db.as_ref(),
+            rule.project_id,
+            group_ids,
+            super::group_workflow::ActivityKind::AlertFired,
+            None,
+            &details,
+        )
+        .await
+        {
+            warn!(
+                "Failed to record the alert_fired activity of rule {} for {} groups in project {}: {}",
+                rule.id,
+                group_ids.len(),
+                rule.project_id,
                 e
             );
         }
@@ -733,6 +1068,54 @@ impl ErrorAlertService {
         Ok(rules)
     }
 
+    /// When each of the project's rules last fired and how often in the
+    /// last day, in one grouped query; a rule that never fired is absent.
+    /// With `rule_id`, only that rule.
+    pub async fn fire_summaries(
+        &self,
+        project_id: i32,
+        rule_id: Option<i32>,
+    ) -> Result<std::collections::HashMap<i32, RuleFireSummary>, ErrorTrackingError> {
+        let rows = RuleFireSummaryRow::find_by_statement(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            r#"SELECT f.rule_id,
+                      MAX(f.fired_at) AS last_fired_at,
+                      COUNT(*) FILTER (WHERE f.fired_at >= now() - interval '24 hours') AS fires_24h
+                 FROM error_alert_fires f
+                 JOIN error_alert_rules r ON r.id = f.rule_id
+                WHERE r.project_id = $1 AND ($2::int IS NULL OR r.id = $2)
+                GROUP BY f.rule_id"#,
+            [project_id.into(), rule_id.into()],
+        ))
+        .all(self.db.as_ref())
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                (
+                    row.rule_id,
+                    RuleFireSummary {
+                        last_fired_at: row.last_fired_at,
+                        fires_24h: row.fires_24h.max(0) as u64,
+                    },
+                )
+            })
+            .collect())
+    }
+
+    /// When the rule last fired and how often in the last day.
+    pub async fn fire_summary(
+        &self,
+        project_id: i32,
+        rule_id: i32,
+    ) -> Result<RuleFireSummary, ErrorTrackingError> {
+        Ok(self
+            .fire_summaries(project_id, Some(rule_id))
+            .await?
+            .remove(&rule_id)
+            .unwrap_or_default())
+    }
+
     pub async fn get_rule(
         &self,
         rule_id: i32,
@@ -746,6 +1129,67 @@ impl ErrorAlertService {
                 project_id,
                 rule_id,
             })
+    }
+
+    /// The rule's fires, newest first: when it fired, for which group, and
+    /// whether its notification was sent. Fires older than the retention
+    /// period are cleaned up ([`Self::cleanup_old_fires`]), except a
+    /// `new_issue` rule's, which are kept for good.
+    pub async fn list_rule_fires(
+        &self,
+        project_id: i32,
+        rule_id: i32,
+        page: u64,
+        page_size: u64,
+    ) -> Result<AlertRuleFirePage, ErrorTrackingError> {
+        // The rule must be the project's: another project's rule is a 404.
+        self.get_rule(rule_id, project_id).await?;
+        let page = page.max(1);
+        let page_size = page_size.clamp(1, 100);
+        let total = error_alert_fires::Entity::find()
+            .filter(error_alert_fires::Column::RuleId.eq(rule_id))
+            .count(self.db.as_ref())
+            .await?;
+        let rows = AlertRuleFireRow::find_by_statement(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            r#"SELECT f.id, f.fired_at, f.notification_sent, f.notification_error, g.id AS group_id,
+                      g.title AS group_title, g.status AS group_status,
+                      g.short_id_number, p.slug AS project_slug
+                 FROM error_alert_fires f
+                 JOIN error_groups g ON g.id = f.error_group_id AND g.project_id = $1
+                 JOIN projects p ON p.id = g.project_id
+                WHERE f.rule_id = $2
+                ORDER BY f.fired_at DESC, f.id DESC
+                LIMIT $3 OFFSET $4"#,
+            [
+                project_id.into(),
+                rule_id.into(),
+                (page_size as i64).into(),
+                ((page - 1).saturating_mul(page_size) as i64).into(),
+            ],
+        ))
+        .all(self.db.as_ref())
+        .await?;
+        Ok(AlertRuleFirePage {
+            fires: rows
+                .into_iter()
+                .map(|row| AlertRuleFire {
+                    id: row.id,
+                    fired_at: row.fired_at,
+                    notification_sent: row.notification_sent,
+                    notification_error: row.notification_error,
+                    group_id: row.group_id,
+                    group_short_id: row.short_id_number.map(|number| {
+                        super::group_workflow::short_id::format_short_id(&row.project_slug, number)
+                    }),
+                    group_title: row.group_title,
+                    group_status: row.group_status,
+                })
+                .collect(),
+            page,
+            page_size,
+            total,
+        })
     }
 
     /// Refuses an environment filter naming an environment the project does
@@ -827,8 +1271,11 @@ impl ErrorAlertService {
         notification_priority: String,
         cooldown_minutes: i32,
         enabled: bool,
+        actions: RuleActions,
     ) -> Result<error_alert_rules::Model, ErrorTrackingError> {
         let name = normalize_rule_name(&name)?;
+        validate_min_event_count(actions.min_event_count)?;
+        let min_level = normalize_min_level(actions.min_level)?;
         validate_trigger_type(&trigger_type)?;
         validate_priority(&notification_priority)?;
         validate_cooldown(cooldown_minutes)?;
@@ -847,6 +1294,9 @@ impl ErrorAlertService {
             notification_priority: Set(notification_priority),
             cooldown_minutes: Set(cooldown_minutes),
             enabled: Set(enabled),
+            open_issue: Set(actions.open_issue),
+            min_event_count: Set(actions.min_event_count),
+            min_level: Set(min_level),
             created_at: Set(now),
             updated_at: Set(now),
             ..Default::default()
@@ -891,8 +1341,13 @@ impl ErrorAlertService {
         notification_priority: Option<String>,
         cooldown_minutes: Option<i32>,
         enabled: Option<bool>,
+        actions: RuleActionsUpdate,
     ) -> Result<error_alert_rules::Model, ErrorTrackingError> {
         let name = name.as_deref().map(normalize_rule_name).transpose()?;
+        if let Some(count) = actions.min_event_count {
+            validate_min_event_count(count)?;
+        }
+        let min_level = actions.min_level.map(normalize_min_level).transpose()?;
         if let Some(trigger_type) = trigger_type.as_deref() {
             validate_trigger_type(trigger_type)?;
         }
@@ -966,6 +1421,15 @@ impl ErrorAlertService {
         if let Some(enabled) = enabled {
             rule.enabled = Set(enabled);
         }
+        if let Some(open_issue) = actions.open_issue {
+            rule.open_issue = Set(open_issue);
+        }
+        if let Some(min_event_count) = actions.min_event_count {
+            rule.min_event_count = Set(min_event_count);
+        }
+        if let Some(min_level) = min_level {
+            rule.min_level = Set(min_level);
+        }
 
         rule.updated_at = Set(Utc::now());
         let result = rule.update(&txn).await?;
@@ -1016,6 +1480,7 @@ impl ErrorAlertService {
                 "High".to_string(),
                 30,
                 true,
+                RuleActions::default(),
             )
             .await?,
         );
@@ -1032,6 +1497,7 @@ impl ErrorAlertService {
                 "High".to_string(),
                 30,
                 true,
+                RuleActions::default(),
             )
             .await?,
         );
@@ -1062,7 +1528,17 @@ impl ErrorAlertService {
         &self,
         rule: &error_alert_rules::Model,
         group: &error_groups::Model,
+        event_level: Option<&str>,
     ) -> bool {
+        if rule
+            .min_event_count
+            .is_some_and(|min| group.total_count < min)
+        {
+            return false;
+        }
+        if !event_meets_level(rule.min_level.as_deref(), event_level) {
+            return false;
+        }
         // Check environment filter
         if let Some(env_filter) = rule.environment_filter {
             if group.environment_id != Some(env_filter) {
@@ -1078,6 +1554,26 @@ impl ErrorAlertService {
         }
 
         true
+    }
+
+    /// Whether the rule ever fired for the group. A failed read counts as
+    /// fired, so a database error never repeats an alert.
+    async fn has_fired_for_group(&self, rule_id: i32, group_id: i32) -> bool {
+        match error_alert_fires::Entity::find()
+            .filter(error_alert_fires::Column::RuleId.eq(rule_id))
+            .filter(error_alert_fires::Column::ErrorGroupId.eq(group_id))
+            .one(self.db.as_ref())
+            .await
+        {
+            Ok(found) => found.is_some(),
+            Err(e) => {
+                error!(
+                    "Failed to read alert fires of rule {} for error group {}: {}",
+                    rule_id, group_id, e
+                );
+                true
+            }
+        }
     }
 
     async fn check_cooldown(&self, rule: &error_alert_rules::Model, group_id: i32) -> bool {
@@ -1100,12 +1596,19 @@ impl ErrorAlertService {
         }
     }
 
-    async fn record_fire(&self, rule_id: i32, group_id: i32, notification_sent: bool) {
+    /// Record a fire, unsent until [`Self::record_delivery`]; returns its time.
+    async fn record_fire(
+        &self,
+        rule: &error_alert_rules::Model,
+        group_id: i32,
+    ) -> chrono::DateTime<Utc> {
+        let rule_id = rule.id;
+        let fired_at = Utc::now();
         let fire = error_alert_fires::ActiveModel {
             rule_id: Set(rule_id),
             error_group_id: Set(group_id),
-            fired_at: Set(Utc::now()),
-            notification_sent: Set(notification_sent),
+            fired_at: Set(fired_at),
+            notification_sent: Set(false),
             ..Default::default()
         };
 
@@ -1115,6 +1618,8 @@ impl ErrorAlertService {
                 rule_id, group_id, e
             );
         }
+        self.record_fired_activity(rule, &[group_id]).await;
+        fired_at
     }
 
     async fn try_fire_rule(
@@ -1129,7 +1634,7 @@ impl ErrorAlertService {
 
         let message = self.build_notification_message(rule, group, trigger_type);
 
-        self.record_fire(rule.id, group.id, true).await;
+        let fired_at = self.record_fire(rule, group.id).await;
 
         info!(
             "Alert rule '{}' (type: {}) fired for error group {} in project {}",
@@ -1140,6 +1645,8 @@ impl ErrorAlertService {
         );
 
         Some(AlertNotification {
+            rule_id: rule.id,
+            fired_at,
             rule_name: rule.name.clone(),
             trigger_type: trigger_type.as_str().to_string(),
             group_title: group.title.clone(),
@@ -1156,6 +1663,8 @@ impl ErrorAlertService {
             total_count: group.total_count,
             first_seen: group.first_seen.to_rfc3339(),
             last_seen: group.last_seen.to_rfc3339(),
+            open_issue: rule.open_issue,
+            short_id_number: group.short_id_number,
         })
     }
 
@@ -1193,11 +1702,28 @@ impl ErrorAlertService {
         }
     }
 
-    /// Clean up old alert fire records beyond the retention period
+    /// Clean up old alert fire records beyond the retention period.
+    ///
+    /// A new_issue rule's fire is kept: it is the record that the rule
+    /// fired for the group at all, which decides whether it fires again
+    /// ([`Self::has_fired_for_group`]). There is at most one per rule and
+    /// group, so keeping them is bounded by the groups.
     pub async fn cleanup_old_fires(&self, retention_days: i64) {
         let cutoff = Utc::now() - Duration::days(retention_days);
         let result = error_alert_fires::Entity::delete_many()
             .filter(error_alert_fires::Column::FiredAt.lt(cutoff))
+            .filter(
+                error_alert_fires::Column::RuleId.not_in_subquery(
+                    sea_orm::sea_query::Query::select()
+                        .column(error_alert_rules::Column::Id)
+                        .from(error_alert_rules::Entity)
+                        .and_where(
+                            error_alert_rules::Column::TriggerType
+                                .eq(AlertTriggerType::NewIssue.as_str()),
+                        )
+                        .to_owned(),
+                ),
+            )
             .exec(self.db.as_ref())
             .await;
 
@@ -1220,6 +1746,7 @@ impl ErrorAlertService {
         &self,
         rule: &error_alert_rules::Model,
         group: &error_groups::Model,
+        later: &LaterInBatch,
     ) -> bool {
         let config: FrequencyConfig = match serde_json::from_value(rule.trigger_config.clone()) {
             Ok(c) => c,
@@ -1243,10 +1770,14 @@ impl ErrorAlertService {
             .await
             .unwrap_or(0);
 
-        count as i64 >= config.count
+        count as i64 - later.events >= config.count
     }
 
-    async fn check_new_user_trigger(&self, group: &error_groups::Model) -> bool {
+    async fn check_new_user_trigger(
+        &self,
+        group: &error_groups::Model,
+        later: &LaterInBatch,
+    ) -> bool {
         // Check if this is the first event with user context in this group
         // by counting events that have visitor_id set
         let user_event_count = error_events::Entity::find()
@@ -1257,13 +1788,17 @@ impl ErrorAlertService {
             .unwrap_or(0);
 
         // Fire only when first user event (count == 1 means we just added the first one)
-        user_event_count == 1
+        user_event_count as i64 - later.visitor_events == 1
     }
 
+    /// The group's distinct users, as of the evaluated event, reach the
+    /// rule's count. Users only later events of the same batch bring are
+    /// left out, as one event at a time would have.
     async fn check_user_count_trigger(
         &self,
         rule: &error_alert_rules::Model,
         group: &error_groups::Model,
+        later: &LaterInBatch,
     ) -> bool {
         let config: UserCountConfig = match serde_json::from_value(rule.trigger_config.clone()) {
             Ok(c) => c,
@@ -1278,8 +1813,9 @@ impl ErrorAlertService {
         let result: Option<CountResult> =
             sea_orm::FromQueryResult::find_by_statement(sea_orm::Statement::from_sql_and_values(
                 sea_orm::DatabaseBackend::Postgres,
-                "SELECT COUNT(DISTINCT visitor_id) as count FROM error_events WHERE error_group_id = $1 AND visitor_id IS NOT NULL",
-                vec![group.id.into()],
+                "SELECT COUNT(DISTINCT visitor_id) as count FROM error_events \
+                 WHERE error_group_id = $1 AND visitor_id IS NOT NULL AND id <> ALL($2::bigint[])",
+                vec![group.id.into(), later.visitor_event_ids.clone().into()],
             ))
             .one(self.db.as_ref())
             .await
@@ -1464,6 +2000,440 @@ mod tests {
         assert_eq!(config.statuses, vec!["resolved", "assigned"]);
     }
 
+    #[test]
+    fn event_levels_rank_from_fatal_to_debug() {
+        assert!(event_meets_level(Some("error"), Some("fatal")));
+        assert!(event_meets_level(Some("error"), Some("error")));
+        assert!(!event_meets_level(Some("error"), Some("warning")));
+        assert!(event_meets_level(Some("warning"), Some("WARN")));
+        assert!(event_meets_level(Some("fatal"), Some("critical")));
+        // An unknown level is an error, as is an event that names none.
+        assert!(event_meets_level(Some("error"), Some("severe")));
+        assert!(!event_meets_level(Some("fatal"), Some("severe")));
+        // No filter, or no event (a status change): the filter does not apply.
+        assert!(event_meets_level(None, Some("debug")));
+        assert!(event_meets_level(Some("fatal"), None));
+    }
+
+    #[test]
+    fn rule_filters_are_validated() {
+        assert!(validate_min_event_count(None).is_ok());
+        assert!(validate_min_event_count(Some(1)).is_ok());
+        assert!(validate_min_event_count(Some(MAX_MIN_EVENT_COUNT)).is_ok());
+        for bad in [0, -1, MAX_MIN_EVENT_COUNT + 1] {
+            let error = validate_min_event_count(Some(bad)).expect_err("out of range");
+            assert!(
+                matches!(
+                    error,
+                    ErrorTrackingError::InvalidAlertRule {
+                        field: "min_event_count",
+                        ..
+                    }
+                ),
+                "{bad}: {error}"
+            );
+        }
+        assert_eq!(
+            normalize_min_level(Some(" Warning ".into())).expect("valid"),
+            Some("warning".to_string())
+        );
+        assert_eq!(normalize_min_level(Some("  ".into())).expect("blank"), None);
+        let error = normalize_min_level(Some("loud".into())).expect_err("unknown level");
+        assert!(
+            matches!(
+                error,
+                ErrorTrackingError::InvalidAlertRule {
+                    field: "min_level",
+                    ..
+                }
+            ),
+            "{error}"
+        );
+    }
+
+    /// Retention removes old fires, but not the record that a new_issue
+    /// rule fired for a group, which is what keeps it from firing again.
+    #[test]
+    fn a_notification_names_its_group_by_short_id_once_the_slug_is_known() {
+        let mut notification = AlertNotification {
+            rule_id: 1,
+            fired_at: Utc::now(),
+            rule_name: "Busy".into(),
+            trigger_type: "frequency".into(),
+            group_title: "TypeError".into(),
+            group_id: 4,
+            project_id: 1,
+            environment_id: None,
+            priority: "High".into(),
+            message: "Error count exceeded 10 events in 5 minutes.".into(),
+            project_name: None,
+            project_slug: None,
+            environment_name: None,
+            error_type: "TypeError".into(),
+            total_count: 10,
+            first_seen: String::new(),
+            last_seen: String::new(),
+            open_issue: false,
+            short_id_number: Some(12),
+        };
+        assert_eq!(notification.short_id(), None, "not enriched yet");
+        notification.project_slug = Some("shop".into());
+        assert_eq!(notification.short_id().as_deref(), Some("SHOP-12"));
+        notification.short_id_number = None;
+        assert_eq!(notification.short_id(), None, "a group without a number");
+    }
+
+    #[tokio::test]
+    async fn a_fire_is_written_into_the_groups_activity_with_its_rule() {
+        use crate::services::group_workflow::tests::{create_group, create_project, GroupSpec};
+        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Skipping alert fire activity test: {error}");
+                return;
+            }
+            Err(error) => panic!("alert fire activity test database setup failed: {error}"),
+        };
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let group_id = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        let service = ErrorAlertService::new(db.clone());
+        let rule = service
+            .create_rule(
+                project,
+                "Seen twice".into(),
+                "new_issue".into(),
+                serde_json::json!({}),
+                None,
+                None,
+                "High".into(),
+                30,
+                true,
+                RuleActions {
+                    min_event_count: Some(2),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create rule");
+        let group = error_groups::Entity::find_by_id(group_id)
+            .one(db.as_ref())
+            .await
+            .expect("load")
+            .expect("group");
+        let fired = service
+            .evaluate_event_added_with_status(&group, false, "unresolved", Some("error"))
+            .await;
+        assert!(
+            fired.iter().any(|n| n.rule_name == "Seen twice"),
+            "{fired:?}"
+        );
+
+        let rows = db
+            .query_all(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT kind, actor_user_id, details FROM error_group_activity \
+                 WHERE error_group_id = $1 AND kind = 'alert_fired'",
+                [group_id.into()],
+            ))
+            .await
+            .expect("activity");
+        assert_eq!(rows.len(), 1, "one entry per fire");
+        let actor: Option<i32> = rows[0].try_get("", "actor_user_id").expect("actor");
+        assert_eq!(actor, None, "a rule, not a person, fired");
+        let details: serde_json::Value = rows[0].try_get("", "details").expect("details");
+        assert_eq!(details["rule_id"], rule.id);
+        assert_eq!(details["rule_name"], "Seen twice");
+
+        let summary = service
+            .fire_summary(project, rule.id)
+            .await
+            .expect("summary");
+        assert_eq!(summary.fires_24h, 1);
+        assert!(summary.last_fired_at.is_some());
+
+        // A new_issue rule fires once per group, so nothing more is written.
+        service
+            .evaluate_event_added_with_status(&group, false, "unresolved", Some("error"))
+            .await;
+        let again = db
+            .query_one(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT count(*) AS n FROM error_group_activity \
+                 WHERE error_group_id = $1 AND kind = 'alert_fired'",
+                [group_id.into()],
+            ))
+            .await
+            .expect("count")
+            .expect("row");
+        assert_eq!(again.try_get::<i64>("", "n").expect("n"), 1);
+    }
+
+    #[tokio::test]
+    async fn retention_keeps_the_fire_that_makes_a_new_issue_rule_fire_once() {
+        use crate::services::group_workflow::tests::{create_group, create_project, GroupSpec};
+        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Skipping alert fire retention test: {error}");
+                return;
+            }
+            Err(error) => panic!("alert fire retention test database setup failed: {error}"),
+        };
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let group_id = create_group(db.as_ref(), project, GroupSpec::default()).await;
+        let service = ErrorAlertService::new(db.clone());
+        let new_issue = service
+            .create_rule(
+                project,
+                "Seen twice".into(),
+                "new_issue".into(),
+                serde_json::json!({}),
+                None,
+                None,
+                "High".into(),
+                30,
+                true,
+                RuleActions {
+                    min_event_count: Some(2),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("create rule");
+        let frequency = service
+            .create_rule(
+                project,
+                "Busy".into(),
+                "frequency".into(),
+                serde_json::json!({ "count": 1, "window_minutes": 60 }),
+                None,
+                None,
+                "High".into(),
+                30,
+                true,
+                RuleActions::default(),
+            )
+            .await
+            .expect("create rule");
+        let group = error_groups::Entity::find_by_id(group_id)
+            .one(db.as_ref())
+            .await
+            .expect("load")
+            .expect("group");
+        let fired = service
+            .evaluate_event_added_with_status(&group, false, "unresolved", Some("error"))
+            .await;
+        assert!(
+            fired.iter().any(|n| n.rule_name == "Seen twice"),
+            "{fired:?}"
+        );
+        db.execute(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "UPDATE error_alert_fires SET fired_at = now() - interval '40 days'",
+        ))
+        .await
+        .expect("age fires");
+
+        service.cleanup_old_fires(30).await;
+
+        let remaining = |rule_id: i32| {
+            let db = db.clone();
+            async move {
+                db.query_one(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT count(*) AS n FROM error_alert_fires WHERE rule_id = $1",
+                    [rule_id.into()],
+                ))
+                .await
+                .expect("count")
+                .expect("row")
+                .try_get::<i64>("", "n")
+                .expect("n")
+            }
+        };
+        assert_eq!(
+            remaining(new_issue.id).await,
+            1,
+            "the once-per-group record stays"
+        );
+        assert_eq!(remaining(frequency.id).await, 0, "other old fires go");
+        let again = service
+            .evaluate_event_added_with_status(&group, false, "unresolved", Some("error"))
+            .await;
+        assert!(
+            !again.iter().any(|n| n.rule_name == "Seen twice"),
+            "a new_issue rule fires once per group: {again:?}"
+        );
+    }
+
+    /// A rule fires only for a group with enough events and an event at
+    /// its level, and says whether it opens an issue.
+    #[tokio::test]
+    async fn a_rule_filters_on_event_count_and_level_and_carries_open_issue() {
+        use crate::services::group_workflow::tests::create_project;
+        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+        use temps_test_utils::{is_container_runtime_unavailable, TestDatabase};
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(error) if is_container_runtime_unavailable(&error.to_string()) => {
+                eprintln!("Skipping alert rule filter test: {error}");
+                return;
+            }
+            Err(error) => panic!("alert rule filter test database setup failed: {error}"),
+        };
+        let db = test_db.connection_arc();
+        let project = create_project(db.as_ref()).await;
+        let service = ErrorAlertService::new(db.clone());
+        let rule = service
+            .create_rule(
+                project,
+                "Loud errors".into(),
+                "new_issue".into(),
+                serde_json::json!({}),
+                None,
+                None,
+                "High".into(),
+                30,
+                true,
+                RuleActions {
+                    open_issue: true,
+                    min_event_count: Some(5),
+                    min_level: Some("Error".into()),
+                },
+            )
+            .await
+            .expect("create rule");
+        assert_eq!(rule.min_level.as_deref(), Some("error"));
+        // The count is reached through real events, as in production: the
+        // group is created by the first one, with a count of 1.
+        let tracking =
+            crate::services::error_tracking_service::ErrorTrackingService::new(db.clone());
+        let ingest = |level: &'static str| {
+            let tracking = &tracking;
+            async move {
+                tracking
+                    .process_error_event_with_receipt(
+                        crate::services::types::CreateErrorEventData {
+                            source: Some("sentry".into()),
+                            exception_type: Some("TypeError".into()),
+                            exception_value: Some("cart total is undefined".into()),
+                            raw_sentry_event: Some(serde_json::json!({ "level": level })),
+                            project_id: project,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("ingest")
+                    .group_id
+            }
+        };
+        let fires = |group_id: i32| {
+            let db = db.clone();
+            let rule_id = rule.id;
+            async move {
+                db.query_one(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT count(*) AS n FROM error_alert_fires \
+                     WHERE rule_id = $1 AND error_group_id = $2",
+                    [rule_id.into(), group_id.into()],
+                ))
+                .await
+                .expect("count fires")
+                .expect("row")
+                .try_get::<i64>("", "n")
+                .expect("n")
+            }
+        };
+        let group_id = ingest("fatal").await;
+        for _ in 0..3 {
+            ingest("fatal").await;
+        }
+        assert_eq!(fires(group_id).await, 0, "4 events: below the rule's count");
+        // The 5th event reaches the count, but it is a warning, below the
+        // rule's level: not yet.
+        ingest("warning").await;
+        assert_eq!(
+            fires(group_id).await,
+            0,
+            "a warning is below the rule's level"
+        );
+        // The next event at the rule's level fires it, once.
+        ingest("fatal").await;
+        assert_eq!(fires(group_id).await, 1);
+        for _ in 0..3 {
+            ingest("fatal").await;
+        }
+        assert_eq!(
+            fires(group_id).await,
+            1,
+            "a new-issue rule fires once per group"
+        );
+        let group = error_groups::Entity::find_by_id(group_id)
+            .one(db.as_ref())
+            .await
+            .expect("load group")
+            .expect("group");
+        assert_eq!(group.total_count, 9);
+        assert!(rule.open_issue);
+
+        // Clearing the filters on update; omitted fields are kept.
+        let updated = service
+            .update_rule(
+                rule.id,
+                project,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                RuleActionsUpdate {
+                    open_issue: None,
+                    min_event_count: Some(None),
+                    min_level: Some(None),
+                },
+            )
+            .await
+            .expect("update rule");
+        assert!(updated.open_issue);
+        assert_eq!(updated.min_event_count, None);
+        assert_eq!(updated.min_level, None);
+        let refused = service
+            .update_rule(
+                rule.id,
+                project,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                RuleActionsUpdate {
+                    min_event_count: Some(Some(0)),
+                    ..RuleActionsUpdate::default()
+                },
+            )
+            .await
+            .expect_err("zero events");
+        assert!(matches!(
+            refused,
+            ErrorTrackingError::InvalidAlertRule {
+                field: "min_event_count",
+                ..
+            }
+        ));
+    }
+
     async fn create_numbered_rule(
         service: &ErrorAlertService,
         project_id: i32,
@@ -1480,6 +2450,7 @@ mod tests {
                 "Normal".to_string(),
                 30,
                 true,
+                RuleActions::default(),
             )
             .await
     }

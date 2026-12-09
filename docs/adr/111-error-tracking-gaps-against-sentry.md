@@ -12,8 +12,10 @@ backend requests) and D2.5 (breakdown inside an operation) have shipped, so
 D2 is complete. D3.1 (session counters), D3.2 (the release page),
 D3.3 (the crash-free alert) and D3.4 (releases tied to deployments) have
 shipped, so D3 is complete. D4 (attachments) and D5 (links to issue trackers
-and source control) have shipped; D6 and D7 are not scheduled. The questions they settled are recorded under "Settled while
-implementing".
+and source control) have shipped. D7 is partly built: ProGuard and R8
+deobfuscation of Android and JVM crashes has shipped; Apple dSYM, native
+symbolication and minidumps have not. D6 is not scheduled. The questions they
+settled are recorded under "Settled while implementing".
 
 Related: ADR 016 (ClickHouse traces backend), ADR 027 (cross-project trace
 linking), ADR 033 (release identity for symbolication), ADR 054 (autofix
@@ -185,6 +187,14 @@ with its own storage and its own volume problem.
 **Missing.** No minidump processing, no dSYM or ProGuard symbolication, no
 mobile replay. This is the largest item and the furthest from what Temps
 deploys, which is web services. It comes last and may never be worth building.
+
+**Revisited.** Android and JVM crashes arrive obfuscated, which keeps mobile
+teams out even when their backend runs on Temps. The ProGuard and R8 part
+costs no new dependency and little memory, so it is built (see D7 under
+"Settled while implementing"). Apple dSYM, native (DWARF, PDB, Breakpad)
+symbolication, source bundles for JVM and Apple context lines, and minidumps
+are still not scheduled: each needs a parser for a binary debug format, which
+is a new dependency to justify against the 2 GB target.
 
 ## Not doing
 
@@ -723,3 +733,33 @@ deploys, which is web services. It comes last and may never be worth building.
 - **Assistant.** The console assistant may read the repository status, the
   linked issues, suspect commits and the ownership rules. Opening, linking,
   unlinking and refreshing issues and replacing the rules stay with people.
+
+### D7 Native and mobile crashes
+
+- **ProGuard and R8 only.** Mappings are uploaded with
+  `sentry-cli upload-proguard` or the Android Gradle plugin and a project
+  deployment token, either chunked (`files/difs/assemble/`, advertised as
+  the `proguard` chunk-upload capability, through the same staging table and
+  quotas as artifact bundles) or as the older zip of `proguard/<uuid>.txt`
+  (`files/dsyms/`). Anything that is not a mapping, a native debug file
+  included, is refused with that reason. A mapping is at most 50 MiB; a
+  project keeps its newest 100, one per UUID, and an upload with a known UUID
+  replaces it. Each stored mapping is audited.
+- **What is deobfuscated.** An event names its build's ProGuard UUIDs in
+  `debug_meta.images`. Before it is stored, its Java frames get their
+  original class, method, line and source file back, and a call R8 inlined
+  becomes its own frames again. The exception's class and package are mapped
+  too. The group was chosen from the event as sent, so uploading a mapping
+  later never splits a group.
+- **When the mapping is missing,** each frame outside the platform packages
+  (`java.`, `android.`, `kotlin.` and the like) carries a
+  `symbolication_error` with reason `missing_proguard_mapping`, the UUID,
+  what to upload and the project's setup page, and the event is stored as it
+  came.
+- **Memory.** Only the class lines of a mapping are indexed when it is
+  loaded; a class's methods are parsed when one of its frames is
+  deobfuscated, so a mapping costs about its own size. Parsed mappings share
+  a 64 MiB cache weighed by size, a UUID without a mapping is remembered for
+  a minute so a build without one costs no lookup per event, and one worker
+  loads mappings; an event that waits more than ten seconds for it is stored
+  obfuscated.

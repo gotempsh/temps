@@ -87,6 +87,8 @@
   "POST /0/organizations/{org_slug}/artifactbundle/assemble/",
   "POST /0/organizations/{org_slug}/chunk-upload/",
   "POST /0/organizations/{org_slug}/releases/",
+  "POST /0/projects/{org_slug}/{project_slug}/files/difs/assemble/",
+  "POST /0/projects/{org_slug}/{project_slug}/files/dsyms/",
   "POST /0/projects/{org_slug}/{project_slug}/releases/",
   "POST /0/projects/{org_slug}/{project_slug}/releases/{version}/files/",
   "POST /_temps/event",

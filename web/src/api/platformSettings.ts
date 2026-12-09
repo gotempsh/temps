@@ -478,6 +478,9 @@ export function buildPlatformSettingsUpdateBody(
       // page edits it through this builder, so it must be sent for a save
       // there to take effect.
       on_demand_tls: updated.on_demand_tls,
+      // Sent only by the save that edits it: the server keeps an omitted
+      // block, so another page's save never rewrites the spool caps.
+      error_ingest: changed.error_ingest,
     }
   return body
 }

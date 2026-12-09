@@ -63,7 +63,7 @@ async fn ignored_group(
             BulkGroupSelector::Ids(vec![id]),
             BulkGroupAction::Ignore,
             Some(conditions),
-            false,
+            crate::services::group_workflow::ReleaseResolution::Plain,
         )
         .await
         .expect("ignore the group");
@@ -252,7 +252,7 @@ async fn a_new_ignore_replaces_the_conditions_and_resolving_clears_them() {
                 forever: true,
                 ..Default::default()
             }),
-            false,
+            crate::services::group_workflow::ReleaseResolution::Plain,
         )
         .await
         .expect("re-ignore");
@@ -267,7 +267,7 @@ async fn a_new_ignore_replaces_the_conditions_and_resolving_clears_them() {
             BulkGroupSelector::Ids(vec![id]),
             BulkGroupAction::Resolve,
             None,
-            false,
+            crate::services::group_workflow::ReleaseResolution::Plain,
         )
         .await
         .expect("resolve");
@@ -293,7 +293,7 @@ async fn conditions_on_a_status_other_than_ignored_are_refused() {
                 event_count: Some(3),
                 ..Default::default()
             }),
-            false,
+            crate::services::group_workflow::ReleaseResolution::Plain,
         )
         .await
         .expect_err("conditions only go with ignore");

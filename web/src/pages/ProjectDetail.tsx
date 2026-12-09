@@ -67,6 +67,7 @@ import { SourceMapArtifacts, SourceMapCredentials } from './SourceMapArtifacts'
 import { InboundFilters } from '@/components/error-tracking/InboundFilters'
 import { ErrorAttachmentsSettings } from '@/components/error-tracking/ErrorAttachmentsSettings'
 import { OwnershipRulesSettings } from '@/components/error-tracking/OwnershipRulesSettings'
+import { ErrorAutomationSettings } from '@/components/error-tracking/ErrorAutomationSettings'
 import { ProjectMonitors } from '@/components/project/ProjectMonitors'
 import {
   LegacyStatusPageRedirect,
@@ -104,7 +105,8 @@ import {
 import { useAssistantProject } from '@/components/ai/AiAssistantContext'
 import { DeploymentDetails } from '@/pages/DeploymentDetails'
 import { ErrorEventDetail } from './ErrorEventDetail'
-import { ErrorGroupDetail } from './ErrorGroupDetail'
+import { ErrorGroupRoute } from './ErrorGroupRoute'
+import { AlertRuleDetail } from './AlertRuleDetail'
 import Observe from './Observe'
 import RequestLogs from './RequestLogs'
 import ProjectAiCrawlers from './ProjectAiCrawlers'
@@ -586,6 +588,15 @@ export function ProjectDetail() {
                     }
                   />
                   <Route
+                    path="errors/alert-rules/:ruleId"
+                    element={
+                      <AlertRuleDetail
+                        projectId={project.id}
+                        projectSlug={project.slug}
+                      />
+                    }
+                  />
+                  <Route
                     path="errors/alert-rules/:ruleId/edit"
                     element={
                       <AlertRuleForm
@@ -617,8 +628,17 @@ export function ProjectDetail() {
                     element={<OwnershipRulesSettings projectId={project.id} />}
                   />
                   <Route
+                    path="errors/automation"
+                    element={
+                      <ErrorAutomationSettings
+                        projectId={project.id}
+                        projectSlug={project.slug}
+                      />
+                    }
+                  />
+                  <Route
                     path="errors/:errorGroupId"
-                    element={<ErrorGroupDetail project={project} />}
+                    element={<ErrorGroupRoute project={project} />}
                   />
                   <Route
                     path="errors/:errorGroupId/event/:eventId"
@@ -1103,6 +1123,15 @@ export function ProjectDetail() {
                   }
                 />
                 <Route
+                  path="errors/alert-rules/:ruleId"
+                  element={
+                    <AlertRuleDetail
+                      projectId={project.id}
+                      projectSlug={project.slug}
+                    />
+                  }
+                />
+                <Route
                   path="errors/alert-rules/:ruleId/edit"
                   element={
                     <AlertRuleForm
@@ -1132,8 +1161,17 @@ export function ProjectDetail() {
                   element={<OwnershipRulesSettings projectId={project.id} />}
                 />
                 <Route
+                  path="errors/automation"
+                  element={
+                    <ErrorAutomationSettings
+                      projectId={project.id}
+                      projectSlug={project.slug}
+                    />
+                  }
+                />
+                <Route
                   path="errors/:errorGroupId"
-                  element={<ErrorGroupDetail project={project} />}
+                  element={<ErrorGroupRoute project={project} />}
                 />
                 <Route
                   path="errors/:errorGroupId/autofix"

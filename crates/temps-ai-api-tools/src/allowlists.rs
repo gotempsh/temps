@@ -149,8 +149,25 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "list_error_group_issues",
     "get_error_group_suspect_commits",
     "list_error_ownership_rules",
+    // Project error-tracking settings and status: the auto-resolve window,
+    // the issue template, performance thresholds, the ingest spool's
+    // counters, and a DSN's forwarding with the target's key masked
+    // (`https://***@host/<id>`). An event looked up by its SDK id is the
+    // same data `get_error_event` returns.
+    "getErrorAutoResolve",
+    "getErrorIssueTemplate",
+    "getPerformanceThresholds",
+    "get_error_ingest_status",
+    "get_project_ingest_status",
+    "getDsnForwarding",
+    // Every forwarding DSN with its counts; targets are shown by host only.
+    "listForwardingStatus",
+    // Stored ProGuard mappings, without their text.
+    "list_proguard_mappings",
+    "getErrorEventBySdkId",
     "list_alert_rules",
     "get_alert_rule",
+    "list_alert_rule_fires",
     // ── Metric alert rules (OTel) — the rules themselves, so the AI can
     //    see what is already alerted on before proposing anything new.
     //    Without these it proposes duplicates of rules that exist.
@@ -1548,6 +1565,9 @@ pub const AI_WRITE_ALLOWLIST: &[&str] = &[
     "re_analyze",
     "create_pr",
     "delete_source_map",
+    // A deleted mapping is uploaded again from the build; stored crashes
+    // are unchanged.
+    "delete_proguard_mapping",
     "delete_release_source_maps",
     "delete_release_source_files",
     "delete_scan",
