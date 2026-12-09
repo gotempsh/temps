@@ -12,6 +12,7 @@ import { CombinedProjectSettings } from './settings/CombinedProjectSettings'
 import { ProjectAccessSettings } from './settings/ProjectAccessSettings'
 import { InternalAccessCard } from './settings/InternalAccessCard'
 import { ProjectIpAccessCard } from './settings/ProjectIpAccessCard'
+import { ProjectPostgresLoginSettings } from './settings/ProjectPostgresLoginSettings'
 import { ProjectSecuritySettings } from './settings/ProjectSecuritySettings'
 import { ContainerSecuritySettings } from './settings/ContainerSecuritySettings'
 import { SecretPage } from './settings/SecretPage'
@@ -135,6 +136,7 @@ export function ProjectSettings({ project, refetch }: ProjectSettingsProps) {
                 projectSlug={project.slug}
               />
               <ContainerSecuritySettings projectId={project.id} />
+              <ProjectPostgresLoginSettings projectId={project.id} />
             </div>
           }
         />

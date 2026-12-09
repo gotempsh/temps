@@ -805,6 +805,10 @@ async fn runtime_container_exists(
 /// upgrading while making subsequent provider operations use one canonical
 /// identity.
 #[allow(deprecated)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "matches the sealed runtime provisioning request"
+)]
 pub async fn provision_runtime_environment(
     name: String,
     service_type: ServiceType,
@@ -813,6 +817,7 @@ pub async fn provision_runtime_environment(
     environment_slug: &str,
     docker: Arc<bollard::Docker>,
     published_address: Option<IpAddr>,
+    postgres_login: Option<temps_service_protocol::RuntimePostgresLogin>,
 ) -> std::result::Result<HashMap<String, String>, RuntimeProvisioningError> {
     // The admin connection that creates the database and user must reach the
     // port where the node actually published it. The app's variables do not
@@ -859,6 +864,32 @@ pub async fn provision_runtime_environment(
         .map_err(|error| {
             RuntimeProvisioningError::Provider(error.into_engine_error(&config.name))
         })?;
+
+    if let Some(login) = postgres_login {
+        if service_type != ServiceType::Postgres {
+            return Err(RuntimeProvisioningError::Provider(
+                EngineError::invalid_input(
+                    &name,
+                    "A project PostgreSQL login can only be used with a PostgreSQL service",
+                ),
+            ));
+        }
+        let id = uuid::Uuid::parse_str(&login.id).map_err(|_| {
+            RuntimeProvisioningError::Provider(EngineError::invalid_input(
+                &name,
+                "The PostgreSQL project login identifier is invalid",
+            ))
+        })?;
+        let postgres = postgres::PostgresService::new(name, docker);
+        let database = postgres::PostgresService::normalize_database_name(&scoped_resource_name(
+            project_slug,
+            environment_slug,
+        ));
+        return postgres
+            .project_runtime_env_vars(config, &database, id, &login.password, login.adopt_existing)
+            .await
+            .map_err(RuntimeProvisioningError::Provider);
+    }
 
     instance
         .init(config.clone())

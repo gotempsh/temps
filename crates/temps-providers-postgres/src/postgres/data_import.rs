@@ -17,7 +17,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use sqlx::Connection;
 
-use super::{PostgresConfig, PostgresService};
+use super::project_login::{INITIALIZING_DATABASE_PREFIX, INSTALL_COMMON_EXTENSIONS};
+use super::{shell_escape, PostgresConfig, PostgresService};
 use crate::data_import::source::{
     parse_source_url, percent_encode_userinfo, scrub_secrets, SourceUrlRules,
 };
@@ -82,10 +83,10 @@ const COUNT_USER_RELATIONS_SQL: &str = "SELECT count(*) FROM pg_catalog.pg_class
                          AND d.objid = c.oid AND d.deptype = 'e')";
 
 /// `BEGIN`, the dump, and `COMMIT` only if the dump succeeded.
-const PRODUCER: &str = "printf 'BEGIN;\\n' && \
+pub(super) const PRODUCER: &str = "printf 'BEGIN;\\n' && \
      pg_dump --no-owner --no-privileges --no-publications --no-subscriptions --no-password \
      --dbname=\"$TEMPS_IMPORT_SOURCE\" && \
-     printf 'COMMIT;\\n'";
+     printf 'COMMIT; -- Temps import complete\\n'";
 
 /// Drops the `pg_attver` column option from the dump's
 /// `ALTER [FOREIGN] TABLE ... ALTER COLUMN ... SET (...)` statements, leaving
@@ -167,6 +168,11 @@ BEGIN { start = 1; st = ""; copy = 0 }
 copy { print; if ($0 == "\\.") copy = 0; next }
 st == "" && start && /^\\/ { print; next }
 st == "" && start && /^COPY .* FROM stdin;$/ { print; copy = 1; next }
+st == "" && start && $0 == "COMMIT; -- Temps import complete" {
+  print ENVIRON["TEMPS_IMPORT_ADOPT"]
+  print
+  next
+}
 st == "" && start && /^ALTER (FOREIGN )?TABLE .* ALTER COLUMN .* SET \([^()]*\);$/ && /pg_attver=/ {
   line = strip($0)
   if (line != "") print line
@@ -175,19 +181,51 @@ st == "" && start && /^ALTER (FOREIGN )?TABLE .* ALTER COLUMN .* SET \([^()]*\);
 { scan($0); print }
 "#;
 
-/// The shell command running [`STRIP_SERVER_COLUMN_OPTIONS_AWK`] as a filter.
-fn strip_server_column_options() -> String {
-    format!("awk -v SQ=\\' -v DQ=\\\" '{STRIP_SERVER_COLUMN_OPTIONS_AWK}'")
-}
-
 /// Stops at the first error; output other than errors is discarded.
 const PSQL: &str = "psql --no-psqlrc --quiet --no-password --set ON_ERROR_STOP=1 \
      --dbname=\"$TEMPS_IMPORT_TARGET\" >/dev/null";
 
-/// The consumer: the dump, with server-managed column options dropped, into
-/// `psql`.
-fn consumer() -> String {
-    format!("{} | {PSQL}", strip_server_column_options())
+const SCOPED_OWNER_FROM: &str = "FROM pg_catalog.pg_database database_entry
+    JOIN pg_catalog.pg_roles owner ON owner.oid = database_entry.datdba
+    JOIN pg_catalog.pg_auth_members membership ON membership.member = owner.oid
+    JOIN pg_catalog.pg_roles guard ON guard.oid = membership.roleid
+    WHERE guard.rolname = 'temps_project_login_guard'
+      AND owner.rolname ~ '^temps_project_[a-f0-9]{32}$'
+      AND NOT (owner.rolsuper OR owner.rolreplication OR owner.rolcreaterole OR owner.rolcreatedb OR owner.rolbypassrls)";
+
+/// Transfer the imported application objects before the transaction commits.
+/// The administrator still imports the dump, so it can restore declarations
+/// and comments for administrator-owned extensions.
+fn import_adoption_sql() -> String {
+    let ownership_changes = super::project_login::ADOPT_DATABASE_OBJECTS
+        .trim_end()
+        .trim_end_matches(';')
+        .replace("$1", "session_user")
+        .replace("$2", ":'temps_import_owner'");
+    format!(
+        "SELECT count(*) > 0 AS temps_import_scoped,
+                coalesce(max(owner.rolname::text), '') AS temps_import_owner
+         {SCOPED_OWNER_FROM} AND database_entry.datname = pg_catalog.current_database()
+         \\gset
+         \\if :temps_import_scoped
+         SET LOCAL search_path = pg_catalog;
+         {INSTALL_COMMON_EXTENSIONS}
+         SELECT command FROM ({ownership_changes}) AS changes
+         ORDER BY CASE type WHEN 'schema' THEN 0 WHEN 'table' THEN 1 ELSE 2 END, identity
+         \\gexec
+         \\endif"
+    )
+}
+
+/// The shell filter strips server-managed column options and inserts the
+/// project ownership transfer immediately before the producer's commit.
+fn filter_dump() -> String {
+    let adoption = shell_escape(&import_adoption_sql());
+    format!("TEMPS_IMPORT_ADOPT={adoption} awk -v SQ=\\' -v DQ=\\\" '{STRIP_SERVER_COLUMN_OPTIONS_AWK}'")
+}
+
+pub(super) fn consumer() -> String {
+    format!("{} | {PSQL}", filter_dump())
 }
 
 impl PostgresService {
@@ -298,6 +336,7 @@ impl PostgresService {
         config: &ServiceConfig,
         database: &str,
         preparation: TargetPreparation,
+        staging: &mut Option<(String, String)>,
     ) -> Result<(), DataImportError> {
         // Re-validated here: the name is interpolated into DDL below.
         self.validate_target_database(database)?;
@@ -337,6 +376,19 @@ impl PostgresService {
             } else {
                 format!("DROP DATABASE IF EXISTS \"{database}\"")
             };
+            let owner: Option<String> = sqlx::query_scalar(&format!(
+                "SELECT owner.rolname::text {SCOPED_OWNER_FROM} AND database_entry.datname = $1"
+            ))
+            .bind(database)
+            .fetch_optional(&mut admin)
+            .await
+            .map_err(|e| sql_error(service, "identify the project's database owner", &pg, e))?;
+            if let Some(owner) = owner {
+                return Self::replace_scoped_import_database(
+                    service, &pg, &mut admin, database, &owner, &drop, staging,
+                )
+                .await;
+            }
             sqlx::query(&drop)
                 .execute(&mut admin)
                 .await
@@ -354,6 +406,82 @@ impl PostgresService {
                     e.to_string(),
                 )
             })
+    }
+
+    async fn replace_scoped_import_database(
+        service: &str,
+        pg: &PostgresConfig,
+        admin: &mut sqlx::PgConnection,
+        database: &str,
+        owner: &str,
+        drop: &str,
+        staging: &mut Option<(String, String)>,
+    ) -> Result<(), DataImportError> {
+        let name = format!(
+            "{INITIALIZING_DATABASE_PREFIX}{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let failed = |error| {
+            sql_error(
+                service,
+                "replace the database with the project owner",
+                pg,
+                error,
+            )
+        };
+        // Keep the operation-owned name outside the timed future, even if the
+        // server finishes CREATE DATABASE after the connection is dropped.
+        *staging = Some((name.clone(), owner.to_string()));
+        sqlx::query(&format!("CREATE DATABASE \"{name}\" OWNER \"{owner}\""))
+            .execute(&mut *admin)
+            .await
+            .map_err(failed)?;
+        sqlx::query(&format!(
+            "REVOKE CONNECT ON DATABASE \"{name}\" FROM PUBLIC"
+        ))
+        .execute(&mut *admin)
+        .await
+        .map_err(failed)?;
+        sqlx::query(drop)
+            .execute(&mut *admin)
+            .await
+            .map_err(failed)?;
+        sqlx::query(&format!(
+            "ALTER DATABASE \"{name}\" RENAME TO \"{database}\""
+        ))
+        .execute(&mut *admin)
+        .await
+        .map_err(failed)?;
+        *staging = None;
+        Ok(())
+    }
+
+    async fn clean_import_staging(
+        &self,
+        config: &ServiceConfig,
+        name: &str,
+        owner: &str,
+    ) -> Result<(), DataImportError> {
+        let pg = self.import_config(config)?;
+        let service = config.name.as_str();
+        let mut admin = self.import_connect(service, &pg, "postgres").await?;
+        let failed = |error| sql_error(service, "clean up import staging", &pg, error);
+        let matches_owner: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_database WHERE datname = $1
+             AND pg_catalog.pg_get_userbyid(datdba)::text = $2)",
+        )
+        .bind(name)
+        .bind(owner)
+        .fetch_one(&mut admin)
+        .await
+        .map_err(failed)?;
+        if matches_owner {
+            sqlx::query(&format!("DROP DATABASE IF EXISTS \"{name}\""))
+                .execute(&mut admin)
+                .await
+                .map_err(failed)?;
+        }
+        Ok(())
     }
 }
 
@@ -447,12 +575,25 @@ impl DataImportEngine for PostgresService {
         preparation: TargetPreparation,
         _release_claim: Option<i32>,
     ) -> Result<(), DataImportError> {
-        bounded_step(
+        let mut staging = None;
+        let result = bounded_step(
             &config.name,
             &format!("prepare database '{database}'"),
-            self.import_prepare(config, database, preparation),
+            self.import_prepare(config, database, preparation, &mut staging),
         )
-        .await
+        .await;
+        if let Some((name, owner)) = staging {
+            if let Err(error) = bounded_step(
+                &config.name,
+                "remove the incomplete import staging database",
+                self.clean_import_staging(config, &name, &owner),
+            )
+            .await
+            {
+                tracing::warn!(service = %config.name, database, staging = %name, %error, "Could not remove the failed PostgreSQL import preparation database");
+            }
+        }
+        result
     }
 
     fn target_container(&self, config: &ServiceConfig) -> Result<String, DataImportError> {
@@ -663,7 +804,7 @@ mod tests {
         use std::io::Write;
         let mut child = std::process::Command::new("sh")
             .arg("-c")
-            .arg(strip_server_column_options())
+            .arg(filter_dump())
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .spawn()

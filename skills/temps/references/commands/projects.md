@@ -26,6 +26,8 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 - [`projects get-compose-security`](#projects-get-compose-security)
 - [`projects update-compose-security`](#projects-update-compose-security)
 - [`projects update-automatic-deploy`](#projects-update-automatic-deploy)
+- [`projects get-postgres-login`](#projects-get-postgres-login)
+- [`projects set-postgres-login`](#projects-set-postgres-login)
 - [`projects get-resolved-environment-variables`](#projects-get-resolved-environment-variables)
 - [`projects get-resolved-environment-variable-value`](#projects-get-resolved-environment-variable-value)
 - [`projects get-environment-variable`](#projects-get-environment-variable)
@@ -69,6 +71,8 @@ Manage services: each one deployable app (the console calls these Services). To 
 - `get-compose-security` - Get compose security
 - `update-compose-security` - Update compose security
 - `update-automatic-deploy` - Update automatic deployment setting for a project
+- `get-postgres-login` - Show which PostgreSQL login the project will use on its next deployment
+- `set-postgres-login` - Change which PostgreSQL login the project will use on its next deployment
 - `get-resolved-environment-variables` - Resolved env vars for a project (manual + integration-sourced, merged)
 - `get-resolved-environment-variable-value` - Reveal the plaintext value of a resolved environment variable
 - `get-environment-variable` - Get one environment variable of a project by its ID
@@ -552,6 +556,32 @@ Update automatic deployment setting for a project
 | `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
 | `--automatic-deploy` | Body field automatic_deploy [required] | - | No |
 | `--no-automatic-deploy` | Set automatic_deploy to false | - | No |
+| `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
+| `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `projects get-postgres-login`
+
+Show which PostgreSQL login the project will use on its next deployment
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--json` | Output in JSON format | - | No |
+
+### `projects set-postgres-login`
+
+Change which PostgreSQL login the project will use on its next deployment
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `-p, --project <slug-or-id>` | Project slug or ID (default: the linked project) | - | No |
+| `--enabled` | Use a login scoped to this project [required] | - | No |
+| `--no-enabled` | Set enabled to false | - | No |
 | `--from-file <path>` | Start the request body from a JSON file (- for stdin); flags override it | - | No |
 | `--set <field=value>` | Set a body field by path, e.g. limits.memory=512 (repeatable) | - | No |
 | `--json` | Output in JSON format | - | No |

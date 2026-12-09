@@ -146,6 +146,7 @@ impl NodeServiceRuntime for StubRuntime {
         _environment_slug: &str,
         _docker: Arc<Docker>,
         published_address: Option<std::net::IpAddr>,
+        _postgres_login: Option<temps_service_protocol::RuntimePostgresLogin>,
     ) -> Result<HashMap<String, String>, NodeServiceError> {
         self.provisioned_through
             .lock()

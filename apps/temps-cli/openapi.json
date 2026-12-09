@@ -68644,6 +68644,18 @@
         ],
         "type": "object"
       },
+      "ProjectPostgresLoginSettings": {
+        "description": "Whether future deployments use the project's PostgreSQL login.",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "type": "object"
+      },
       "ProjectPresetResponse": {
         "properties": {
           "composeFiles": {
@@ -198762,6 +198774,115 @@
         "summary": "Change the project's N+1 query detector thresholds; the next scan uses\nthem",
         "tags": [
           "error-tracking"
+        ]
+      }
+    },
+    "/projects/{project_id}/postgres-login": {
+      "get": {
+        "operationId": "get_project_postgres_login",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectPostgresLoginSettings"
+                }
+              }
+            },
+            "description": "Project PostgreSQL login setting"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Insufficient permission"
+          },
+          "404": {
+            "description": "Project not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "External Services"
+        ]
+      },
+      "put": {
+        "operationId": "set_project_postgres_login",
+        "parameters": [
+          {
+            "description": "Project ID",
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectPostgresLoginSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectPostgresLoginSettings"
+                }
+              }
+            },
+            "description": "Setting saved for future deployments"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Instance administrator required"
+          },
+          "404": {
+            "description": "Project not found"
+          },
+          "409": {
+            "description": "A linked database is shared by multiple projects"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "tags": [
+          "External Services"
         ]
       }
     },

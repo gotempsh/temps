@@ -152,7 +152,7 @@ pub fn configure_routes() -> Router<Arc<AppState>> {
 pub struct LinkDatabaseApiDoc;
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::StatusCode;
@@ -166,8 +166,8 @@ mod tests {
     const PASSWORD: &str = "link-database-handler-test";
 
     #[derive(Clone, Default)]
-    struct RecordingAuditLogger {
-        operations: Arc<Mutex<Vec<(String, String)>>>,
+    pub(in crate::handlers) struct RecordingAuditLogger {
+        pub(in crate::handlers) operations: Arc<Mutex<Vec<(String, String)>>>,
     }
 
     #[async_trait::async_trait]
@@ -185,7 +185,7 @@ mod tests {
         }
     }
 
-    fn auth(role: temps_auth::Role) -> AuthContext {
+    pub(in crate::handlers) fn auth(role: temps_auth::Role) -> AuthContext {
         let now = Utc::now();
         let user = temps_entities::users::Model {
             id: 42,
@@ -210,7 +210,7 @@ mod tests {
         AuthContext::new_session(user, role)
     }
 
-    fn metadata() -> RequestMetadata {
+    pub(in crate::handlers) fn metadata() -> RequestMetadata {
         RequestMetadata {
             ip_address: "198.51.100.7".to_string(),
             user_agent: "link-database-test".to_string(),
@@ -257,7 +257,10 @@ mod tests {
         project
     }
 
-    fn state(db: MockDatabase, audit: RecordingAuditLogger) -> Arc<AppState> {
+    pub(in crate::handlers) fn state(
+        db: MockDatabase,
+        audit: RecordingAuditLogger,
+    ) -> Arc<AppState> {
         let db = Arc::new(db.into_connection());
         let docker = Arc::new(temps_core::DockerHandle::disabled(
             "control-plane",

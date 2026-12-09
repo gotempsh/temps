@@ -696,7 +696,11 @@ const NODE_APP_USER_LOOP: &str = r#"(
 /// cluster as converged. The entrypoint does not wait on it. During the
 /// upgrade a member with no database yet exits 0, for the reason given on
 /// [`NODE_PREPARE_SNIPPET`]: its base backup brings the primary's rules.
-const NODE_APP_AUTH_SNIPPET: &str = r#"(
+const NODE_APP_AUTH_SNIPPET: &str = r#"gosu postgres sh -s -- "$PGDATA" "$NODE_PORT" "${TEMPS_AUTH_UPGRADE:-}" <<'TEMPS_APP_AUTH' &
+  set -eu
+  PGDATA=$1
+  NODE_PORT=$2
+  TEMPS_AUTH_UPGRADE=$3
   HBA="$PGDATA/pg_hba.conf"
   APP_RULE='^([[:space:]]*host(ssl)?[[:space:]]+all[[:space:]]+all[[:space:]]+(0\.0\.0\.0/0|::/0)[[:space:]]+)(md5|scram-sha-256)([[:space:]]|$)'
   for _ in $(seq 1 300); do
@@ -704,7 +708,7 @@ const NODE_APP_AUTH_SNIPPET: &str = r#"(
       echo "temps: $PGDATA holds no database yet (standby awaiting its initial base backup); it takes the primary's pg_hba rules with that backup" >&2
       exit 0
     fi
-    MD5_ROLES=$(gosu postgres psql -X -At -p "$NODE_PORT" -d postgres -c "SELECT count(*) FROM pg_authid WHERE rolcanlogin AND rolpassword LIKE 'md5%'" 2>/dev/null || true)
+    MD5_ROLES=$(psql -X -At -p "$NODE_PORT" -d postgres -c "SELECT count(*) FROM pg_authid WHERE rolcanlogin AND rolpassword LIKE 'md5%'" 2>/dev/null || true)
     case "$MD5_ROLES" in
       ''|*[!0-9]*) sleep 1; continue ;;
     esac
@@ -715,11 +719,13 @@ const NODE_APP_AUTH_SNIPPET: &str = r#"(
       echo "temps: keeping md5 for the application pg_hba rules on port $NODE_PORT: $MD5_ROLES login role(s) store an MD5 password hash, which scram-sha-256 would refuse; reset those passwords with password_encryption = scram-sha-256 and restart this member to switch" >&2
     fi
     if [ -f "$HBA" ]; then
+      exec 9>>/tmp/temps-fence.lock
+      flock -w 15 9 || exit 1
       APP_HBA=$(mktemp "$PGDATA/.temps-hba-app.XXXXXX")
       sed -E "s#${APP_RULE}#\\1${APP_AUTH}\\5#" "$HBA" > "$APP_HBA"
       if ! cmp -s "$HBA" "$APP_HBA"; then
         cat "$APP_HBA" > "$HBA"
-        gosu postgres pg_ctl reload -D "$PGDATA" >/dev/null 2>&1 || true
+        pg_ctl reload -D "$PGDATA" >/dev/null 2>&1 || true
         echo "temps: application pg_hba rules on port $NODE_PORT now use $APP_AUTH" >&2
       fi
       rm -f "$APP_HBA"
@@ -728,7 +734,7 @@ const NODE_APP_AUTH_SNIPPET: &str = r#"(
   done
   echo "temps: application pg_hba rules left unchanged: PostgreSQL on port $NODE_PORT did not accept local connections" >&2
   exit 1
-) &"#;
+TEMPS_APP_AUTH"#;
 
 /// Where the cluster image installs PostgreSQL's binaries. pg_autoctl runs
 /// `pg_basebackup` from the directory of the `pg_ctl` it uses, by absolute
@@ -1192,6 +1198,7 @@ exit "$APPLY_STATUS""#,
         //
         // Runs as the `postgres` user because pg_ctl refuses to run as root.
         let fast_checkpoint = rejoin_binary_wrappers_snippet(PG_BINDIR_GLOB, NODE_PGDATA);
+        let startup_guard = crate::postgres::project_login::cluster_start_guard_installer();
         vec![
             "bash".to_string(),
             "-c".to_string(),
@@ -1200,6 +1207,7 @@ exit "$APPLY_STATUS""#,
                 "chown -R postgres:postgres /var/lib/postgresql",
                 // Before `create` clones a standby: see the snippet.
                 fast_checkpoint.as_str(),
+                startup_guard.as_str(),
                 // Background HBA patcher: polls for pg_hba.conf and patches it
                 // as soon as it exists. pg_auto_failover only generates
                 // replication rules for peer addresses it resolves itself,
@@ -2123,6 +2131,7 @@ exit 0
     const FAKE_GOSU: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$COMMAND_LOG"
 case "$*" in
+  "postgres sh -s -- "*) shift; exec "$@" ;;
   *"pg_autoctl show file"*) printf '%s\n' "$CONFIG_FILE" ;;
   *"pg_autoctl config "*)
     CALLS=$(cat "$CONFIG_STORE.calls" 2>/dev/null || echo 0)
@@ -2985,23 +2994,23 @@ exit 0
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
-        let gosu = bin.join("gosu");
-        std::fs::write(
-            &gosu,
-            r#"#!/bin/sh
-shift
-case "$1" in
-  psql) printf '%s\n' "$MD5_ROLES_STUB" ;;
-  pg_ctl) printf 'reload\n' >> "$COMMAND_LOG" ;;
-esac
-exit 0
-"#,
-        )
-        .unwrap();
-        std::fs::set_permissions(gosu, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let sleep = bin.join("sleep");
-        std::fs::write(&sleep, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(sleep, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for (command, body) in [
+            (
+                "gosu",
+                "[ \"$1\" = postgres ] || exit 1\nshift\nexec \"$@\"",
+            ),
+            ("psql", "printf '%s\\n' \"$MD5_ROLES_STUB\""),
+            ("pg_ctl", "printf 'reload\\n' >> \"$COMMAND_LOG\""),
+            (
+                "flock",
+                "[ \"$*\" = '-w 15 9' ] && [ -f \"$COMMAND_LOG.lock\" ]",
+            ),
+            ("sleep", "exit 0"),
+        ] {
+            let path = bin.join(command);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let pgdata = dir.path().join("pgdata");
         std::fs::create_dir(&pgdata).unwrap();
         std::fs::write(pgdata.join("pg_hba.conf"), hba).unwrap();
@@ -3009,7 +3018,10 @@ exit 0
         std::fs::write(&log, "").unwrap();
         let output = std::process::Command::new("bash")
             .arg("-c")
-            .arg(format!("{NODE_APP_AUTH_SNIPPET}\nwait $!"))
+            .arg(format!(
+                "{}\nwait $!",
+                NODE_APP_AUTH_SNIPPET.replace("/tmp/temps-fence.lock", "$COMMAND_LOG.lock")
+            ))
             .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
             .env("PGDATA", &pgdata)
             .env("NODE_PORT", "5432")

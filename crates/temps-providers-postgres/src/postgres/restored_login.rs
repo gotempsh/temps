@@ -272,7 +272,7 @@ fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> Option<[
 /// What the login step sends as the new password: a verifier, or, for a
 /// password SASLprep maps to nothing, the password itself for the server to
 /// hash (see [`scram_sha256_verifier`]).
-fn login_secret(password: &str) -> std::result::Result<String, String> {
+pub(super) fn login_secret(password: &str) -> std::result::Result<String, String> {
     let mut salt = [0u8; 16];
     use rand::TryRng;
     rand::rngs::SysRng

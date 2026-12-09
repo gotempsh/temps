@@ -26,7 +26,8 @@ pub(super) const WALG_RESTORE_TEMP: &str = "/var/lib/postgresql/restore_temp";
 /// carried out of the pipeline in a file (removed first, so a filter that
 /// never wrote one reads as a failure); a failed filter exits 70. Names and
 /// the program arrive in the environment, never in the script.
-const CLUSTER_DUMP_RESTORE_SCRIPT: &str = "rc=/tmp/temps-restore-filter.rc; rm -f \"$rc\"; \
+const CLUSTER_DUMP_RESTORE_SCRIPT: &str =
+    "rc=$(mktemp /tmp/temps-restore-filter.XXXXXX) || exit 70; \
      { awk \"$TEMPS_RESTORE_FILTER\" /backup.sql; echo $? > \"$rc\"; } \
      | psql -X -v ON_ERROR_STOP=1 --no-password -U \"$TEMPS_RESTORE_USER\" -d postgres; \
      psql_rc=$?; filter_rc=$(cat \"$rc\" 2>/dev/null); rm -f \"$rc\"; \
@@ -397,13 +398,24 @@ impl PostgresService {
                 )
             })?;
         let password_env = format!("PGPASSWORD={}", password);
+        let admin_env = format!("PGUSER={}", username);
         let user_env = format!("TEMPS_RESTORE_USER={}", username);
         let filter_env = format!(
             "TEMPS_RESTORE_FILTER={}",
             crate::dump_filter::PG_DUMPALL_RESTORE_FILTER_AWK
         );
+        let mut env = vec![
+            password_env.as_str(),
+            user_env.as_str(),
+            filter_env.as_str(),
+        ];
+        let guarded_replay;
         let cmd = if cluster_dump {
-            vec!["sh", "-c", CLUSTER_DUMP_RESTORE_SCRIPT]
+            env.extend([admin_env.as_str(), "PGHOST=", "PGHOSTADDR="]);
+            guarded_replay = super::project_login::ProjectLoginAccess::guarded_cluster_dump_command(
+                CLUSTER_DUMP_RESTORE_SCRIPT,
+            );
+            vec!["sh", "-c", guarded_replay.as_str()]
         } else {
             vec![
                 "psql",
@@ -421,11 +433,8 @@ impl PostgresService {
                 container_name,
                 bollard::exec::CreateExecOptions {
                     cmd: Some(cmd),
-                    env: Some(vec![
-                        password_env.as_str(),
-                        user_env.as_str(),
-                        filter_env.as_str(),
-                    ]),
+                    env: Some(env),
+                    user: cluster_dump.then_some("postgres"),
                     attach_stdout: Some(true),
                     attach_stderr: Some(true),
                     ..Default::default()
@@ -436,35 +445,63 @@ impl PostgresService {
                 EngineError::failed(&self.name, format!("Failed to create exec: {}", e))
             })?;
 
-        let output = docker.start_exec(&exec.id, None).await?;
-        let mut stderr_tail = String::new();
-        if let bollard::exec::StartExecResults::Attached { mut output, .. } = output {
-            while let Some(Ok(output)) = output.next().await {
-                match output {
-                    bollard::container::LogOutput::StdOut { message } => {
-                        info!("stdout: {}", String::from_utf8_lossy(&message));
+        let mut replay_finished = false;
+        let replay = async {
+            let output = docker.start_exec(&exec.id, None).await?;
+            let mut stderr_tail = String::new();
+            if let bollard::exec::StartExecResults::Attached { mut output, .. } = output {
+                while let Some(Ok(output)) = output.next().await {
+                    match output {
+                        bollard::container::LogOutput::StdOut { message } => {
+                            info!("stdout: {}", String::from_utf8_lossy(&message));
+                        }
+                        bollard::container::LogOutput::StdErr { message } => {
+                            let stderr = String::from_utf8_lossy(&message);
+                            error!("stderr: {}", stderr);
+                            crate::externalsvc::exec_util::keep_tail(
+                                &mut stderr_tail,
+                                &stderr,
+                                crate::externalsvc::exec_util::RESTORE_ERROR_TAIL,
+                            );
+                        }
+                        _ => {}
                     }
-                    bollard::container::LogOutput::StdErr { message } => {
-                        let stderr = String::from_utf8_lossy(&message);
-                        error!("stderr: {}", stderr);
-                        crate::externalsvc::exec_util::keep_tail(
-                            &mut stderr_tail,
-                            &stderr,
-                            crate::externalsvc::exec_util::RESTORE_ERROR_TAIL,
-                        );
-                    }
-                    _ => {}
                 }
             }
+            let inspect = docker.inspect_exec(&exec.id).await?;
+            replay_finished = inspect.running != Some(true) && inspect.exit_code.is_some();
+            if !replay_finished {
+                return Err(EngineError::failed(
+                    &self.name,
+                    format!("Could not confirm the end of the PostgreSQL dump replay in '{container_name}'"),
+                ));
+            }
+            crate::externalsvc::exec_util::restore_tool_outcome(
+                &self.name,
+                "psql",
+                container_name,
+                inspect.exit_code,
+                &stderr_tail,
+            )
+        }.await;
+        if cluster_dump && replay_finished {
+            let rules = super::project_login::ProjectLoginAccess::restore_database_rules(
+                docker,
+                container_name,
+                username,
+                password,
+                "postgres",
+            )
+            .await;
+            if let (Err(replay_error), Err(rules_error)) = (&replay, &rules) {
+                return Err(EngineError::failed(
+                    &self.name,
+                    format!("Cluster dump replay failed: {replay_error}. Could not restore project login rules: {rules_error}"),
+                ));
+            }
+            return replay.and(rules);
         }
-        let inspect = docker.inspect_exec(&exec.id).await?;
-        crate::externalsvc::exec_util::restore_tool_outcome(
-            &self.name,
-            "psql",
-            container_name,
-            inspect.exit_code,
-            &stderr_tail,
-        )
+        replay
     }
 
     /// Restore a custom-format pg_dump backup via pg_restore inside the container.
@@ -2139,6 +2176,20 @@ mod tests {
             // backup format) restores over the live server while an
             // application holds the database open.
             run_exec(&docker, &container, psql("CREATE DATABASE orders"), None, timeout).await?;
+            let project_role = "temps_project_00000000000000000000000000000001";
+            run_exec(
+                &docker,
+                &container,
+                psql(&format!(
+                    "CREATE ROLE temps_project_login_guard NOLOGIN;
+                     CREATE ROLE {project_role} LOGIN;
+                     GRANT temps_project_login_guard TO {project_role};
+                     ALTER DATABASE orders OWNER TO {project_role};"
+                )),
+                None,
+                timeout,
+            )
+            .await?;
             let orders = |sql: &str| {
                 vec!["psql".to_string(), "-U".to_string(), "postgres".to_string(), "-d".to_string(), "orders".to_string(), "-tAc".to_string(), sql.to_string()]
             };
@@ -2211,6 +2262,33 @@ mod tests {
                 .await?
                 .output;
             anyhow::ensure!(allowed.trim().ends_with('t'), "a restored database refuses connections: {allowed}");
+            let as_project = |database: &str| {
+                ["psql", "-Xw", "-U", project_role, "-d", database, "-tAc", "SELECT 1"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect()
+            };
+            run_exec(&docker, &container, as_project("orders"), None, timeout).await?;
+            let peer = run_exec(&docker, &container, as_project("postgres"), None, timeout).await;
+            anyhow::ensure!(
+                matches!(&peer, Err(EngineError::ContainerExec { reason, .. }) if reason.contains("pg_hba.conf rejects connection")),
+                "the restored project login was not rejected by the database connection rules: {peer:?}"
+            );
+            let failing_cluster = staging.path().join("failing-cluster.dump");
+            std::fs::write(
+                &failing_cluster,
+                format!("{}\nSELECT 1 / 0;\n", crate::dump_filter::PG_DUMPALL_HEADER),
+            )?;
+            let failure = service
+                .restore_backup_file(&docker, &container, &failing_cluster, "postgres", password)
+                .await;
+            anyhow::ensure!(failure.is_err(), "an invalid cluster dump restored successfully");
+            run_exec(&docker, &container, as_project("orders"), None, timeout).await?;
+            let peer = run_exec(&docker, &container, as_project("postgres"), None, timeout).await;
+            anyhow::ensure!(
+                matches!(&peer, Err(EngineError::ContainerExec { reason, .. }) if reason.contains("pg_hba.conf rejects connection")),
+                "failed replay weakened project login restrictions: {peer:?}"
+            );
             Ok((plain, custom))
         }
         .await;

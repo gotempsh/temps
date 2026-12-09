@@ -33042,6 +33042,13 @@ export type ProjectPersonTeam = {
     team_name: string;
 };
 
+/**
+ * Whether future deployments use the project's PostgreSQL login.
+ */
+export type ProjectPostgresLoginSettings = {
+    enabled: boolean;
+};
+
 export type ProjectPresetResponse = {
     /**
      * Compose file paths found in the repository (only for docker-compose preset)
@@ -106913,6 +106920,90 @@ export type UpdatePerformanceThresholdsResponses = {
 };
 
 export type UpdatePerformanceThresholdsResponse = UpdatePerformanceThresholdsResponses[keyof UpdatePerformanceThresholdsResponses];
+
+export type GetProjectPostgresLoginData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/postgres-login';
+};
+
+export type GetProjectPostgresLoginErrors = {
+    /**
+     * Authentication required
+     */
+    401: unknown;
+    /**
+     * Insufficient permission
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetProjectPostgresLoginResponses = {
+    /**
+     * Project PostgreSQL login setting
+     */
+    200: ProjectPostgresLoginSettings;
+};
+
+export type GetProjectPostgresLoginResponse = GetProjectPostgresLoginResponses[keyof GetProjectPostgresLoginResponses];
+
+export type SetProjectPostgresLoginData = {
+    body: ProjectPostgresLoginSettings;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/postgres-login';
+};
+
+export type SetProjectPostgresLoginErrors = {
+    /**
+     * Authentication required
+     */
+    401: unknown;
+    /**
+     * Instance administrator required
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * A linked database is shared by multiple projects
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type SetProjectPostgresLoginResponses = {
+    /**
+     * Setting saved for future deployments
+     */
+    200: ProjectPostgresLoginSettings;
+};
+
+export type SetProjectPostgresLoginResponse = SetProjectPostgresLoginResponses[keyof SetProjectPostgresLoginResponses];
 
 export type ListProguardMappingsData = {
     body?: never;
