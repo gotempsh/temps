@@ -65,6 +65,12 @@ impl From<AddressRecordError> for Problem {
                     )
                     .build()
             }
+            error @ AddressRecordError::ProviderCannotWrite { .. } => {
+                ErrorBuilder::new(StatusCode::BAD_REQUEST)
+                    .title("DNS Provider Cannot Write This Record")
+                    .detail(error.to_string())
+                    .build()
+            }
             error @ AddressRecordError::PublicAddressUnknown { .. } => {
                 ErrorBuilder::new(StatusCode::SERVICE_UNAVAILABLE)
                     .title("Server Public Address Unknown")

@@ -38,11 +38,20 @@ export function AddressRecordProvision({
   onCreated?: () => void
 }) {
   const queryClient = useQueryClient()
-  const [proxied, setProxied] = useState(false)
   const plan = useQuery({
     ...getAddressRecordPlanOptions({ path: { domain_id: domainId } }),
     retry: false,
   })
+  // The choice belongs to the provider and zone it was made for: when a
+  // refresh names another one, or this one stops proxying, it falls back
+  // to DNS only instead of sending a stale "proxied".
+  const target = proxyTarget(plan.data)
+  const [choice, setChoice] = useState<{ target: string; proxied: boolean }>()
+  const proxied =
+    target !== null && choice?.target === target ? choice.proxied : false
+  const setProxied = (value: boolean) => {
+    if (target !== null) setChoice({ target, proxied: value })
+  }
   const create = useMutation({
     ...createAddressRecordMutation(),
     meta: { errorTitle: 'Failed to create the DNS record' },
@@ -132,6 +141,12 @@ export function AddressRecordProvision({
       )}
     </div>
   )
+}
+
+/** Who would proxy the record, or `null` when proxying is not offered. */
+function proxyTarget(plan: AddressRecordPlan | undefined): string | null {
+  if (plan?.availability !== 'ready' || !plan.proxy.supported) return null
+  return `${plan.provider?.id ?? ''}:${plan.zone ?? ''}`
 }
 
 function createFailure(error: unknown): string {
@@ -232,6 +247,17 @@ function PlanStatus({
           text={`${plan.reason ?? 'This name is outside the provider’s record scope.'} Add the record above at your DNS host instead.`}
           href={plan.setup_path ?? DNS_PROVIDERS_PATH}
           label="Provider settings"
+        />
+      )
+    case 'provider_cannot_write':
+      return (
+        <SetupHint
+          text={
+            plan.reason ??
+            'The DNS provider for this zone cannot write a single record. Add the record above at your DNS host.'
+          }
+          href={plan.setup_path ?? DNS_PROVIDERS_PATH}
+          label="DNS providers"
         />
       )
     case 'no_public_address':

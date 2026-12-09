@@ -114,6 +114,71 @@ test('switching the proxy on sends a proxied request', async () => {
   await waitFor(() => expect(body).toEqual({ proxied: true }))
 })
 
+test('a proxy choice is not carried over to another provider after a refresh', async () => {
+  const bodies: unknown[] = []
+  let plans = 0
+  const created = {
+    name: 'app.example.com',
+    record_type: 'A',
+    value: '203.0.113.10',
+    proxied: false,
+    provider: ready.provider,
+    zone: 'example.com',
+  }
+  const { view } = renderCard({
+    // After the first create the zone has moved to another provider.
+    [PLAN_PATH]: () =>
+      jsonResponse(
+        plans++ === 0
+          ? ready
+          : {
+              ...ready,
+              provider: {
+                id: 8,
+                name: 'Other CDN',
+                provider_type: 'cloudflare',
+              },
+            }
+      ),
+    [CREATE_PATH]: async (request) => {
+      bodies.push(await request.json())
+      return jsonResponse(created)
+    },
+  })
+
+  fireEvent.click(await view.findByRole('switch'))
+  fireEvent.click(view.getByRole('button', { name: /Create record/ }))
+  await waitFor(() => expect(bodies).toEqual([{ proxied: true }]))
+
+  await view.findByText(/Proxied through Other CDN/)
+  expect(view.getByRole('switch').getAttribute('aria-checked')).toBe('false')
+  fireEvent.click(view.getByRole('button', { name: /Create record/ }))
+  await waitFor(() =>
+    expect(bodies).toEqual([{ proxied: true }, { proxied: false }])
+  )
+})
+
+test('a provider that cannot write one record says so and offers no create', async () => {
+  const { view } = renderCard({
+    [PLAN_PATH]: () =>
+      jsonResponse({
+        ...ready,
+        provider: { id: 9, name: 'Example DNS', provider_type: 'namecheap' },
+        availability: 'provider_cannot_write',
+        reason:
+          "DNS provider 'Example DNS' cannot write the A record for app.example.com in zone example.com: its API can only rewrite the whole zone.",
+        proxy: { supported: false, default_proxied: false, note: null },
+      }),
+  })
+
+  expect(await view.findByText(/can only rewrite the whole zone/)).toBeTruthy()
+  expect(
+    view.getByRole('link', { name: 'DNS providers' }).getAttribute('href')
+  ).toBe('/dns-providers')
+  expect(view.queryByRole('button', { name: /Create record/ })).toBeNull()
+  expect(view.queryByRole('switch')).toBeNull()
+})
+
 test('a record Temps does not own is refused with the record and its value', async () => {
   const { view } = renderCard({
     [PLAN_PATH]: () => jsonResponse(ready),

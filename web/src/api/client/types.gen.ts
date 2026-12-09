@@ -921,7 +921,7 @@ export type AddressReachability = {
 /**
  * Whether Temps can write a domain's address record through a provider.
  */
-export type AddressRecordAvailability = 'ready' | 'no_provider' | 'no_zone' | 'outside_scope' | 'no_public_address' | 'wildcard';
+export type AddressRecordAvailability = 'ready' | 'no_provider' | 'no_zone' | 'outside_scope' | 'provider_cannot_write' | 'no_public_address' | 'wildcard';
 
 /**
  * The record Temps wrote.

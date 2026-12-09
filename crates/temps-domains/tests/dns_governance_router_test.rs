@@ -566,6 +566,7 @@ impl AddressRecordDns for ZoneDns {
                 proxy: true,
                 ..Default::default()
             },
+            per_record_writes: true,
         }))
     }
     async fn write(

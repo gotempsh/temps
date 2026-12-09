@@ -2299,6 +2299,7 @@
           "no_provider",
           "no_zone",
           "outside_scope",
+          "provider_cannot_write",
           "no_public_address",
           "wildcard"
         ],

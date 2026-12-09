@@ -6,7 +6,8 @@
 //!
 //! [`DomainAddressRecordService::plan`] says whether a configured DNS
 //! provider can write it, and if not, why (no provider, no zone, outside the
-//! provider's record scope, no detectable public address, a wildcard).
+//! provider's record scope, a provider that cannot write one record on its
+//! own, no detectable public address, a wildcard).
 //! [`DomainAddressRecordService::create`] writes it through
 //! [`ManagedDnsRecordService::set_managed_record`], the ownership-guarded
 //! path every routing record goes through (ADR-031): an existing A, AAAA or
@@ -58,6 +59,10 @@ pub struct AddressZone {
     /// The names this provider may touch, `None` for whole zones.
     pub record_scope: Option<RecordScope>,
     pub capabilities: DnsProviderCapabilities,
+    /// The provider writes one record without rewriting the rest of the
+    /// zone, which the ownership-guarded write requires (ADR-031).
+    /// Namecheap (whole-zone writes) and Manual (no writes) do not.
+    pub per_record_writes: bool,
 }
 
 /// What [`DomainAddressRecordService`] needs from DNS: which zone covers a
@@ -101,17 +106,15 @@ impl AddressRecordDns for ManagedAddressRecords {
             return Ok(None);
         };
         // Building the client decrypts its credentials; it makes no call.
-        let capabilities = self
-            .providers
-            .create_provider_instance(&provider)?
-            .capabilities();
+        let instance = self.providers.create_provider_instance(&provider)?;
         Ok(Some(AddressZone {
             provider_id: provider.id,
             provider_name: provider.name.clone(),
             provider_type: provider.provider_type.clone(),
             zone: normalize(&managed.domain),
             record_scope: RecordScope::from_stored(provider.record_scope.as_deref()),
-            capabilities,
+            capabilities: instance.capabilities(),
+            per_record_writes: instance.lossless_per_record_writes(),
         }))
     }
 
@@ -144,6 +147,15 @@ pub enum AddressRecordError {
         looked_for: String,
     },
 
+    #[error("DNS provider '{provider}' cannot write the {record_type} record for {name} in zone {zone}: {why}. Create the record at your DNS host, or manage the zone with a provider that writes one record at a time (e.g. Cloudflare, Route 53, PowerDNS)")]
+    ProviderCannotWrite {
+        name: String,
+        record_type: String,
+        provider: String,
+        zone: String,
+        why: &'static str,
+    },
+
     #[error("This server's public address could not be detected, so Temps cannot tell what the address record for {name} should point at. Create the record at your DNS host")]
     PublicAddressUnknown { name: String },
 
@@ -163,6 +175,9 @@ pub enum AddressRecordAvailability {
     NoZone,
     /// The provider that manages the zone may not touch this name.
     OutsideScope,
+    /// The provider cannot write one record on its own: its API rewrites
+    /// the whole zone (Namecheap), or it has none (Manual).
+    ProviderCannotWrite,
     /// The server could not detect its public address.
     NoPublicAddress,
     /// A wildcard domain cannot use HTTP-01.
@@ -281,6 +296,9 @@ impl DomainAddressRecordService {
                     name: plan.name,
                     record_type: plan.record_type,
                 })
+            }
+            (AddressRecordAvailability::ProviderCannotWrite, Some(zone), _) => {
+                return Err(cannot_write(&zone, &plan.name, &plan.record_type))
             }
             (AddressRecordAvailability::OutsideScope, Some(zone), _) => {
                 return Err(DnsError::OutsideRecordScope {
@@ -438,6 +456,14 @@ impl DomainAddressRecordService {
                 .to_string(),
             );
             plan.setup_path = Some(format!("{DNS_PROVIDERS_SETUP_PATH}/{}", zone.provider_id));
+        } else if !zone.per_record_writes {
+            plan.availability = AddressRecordAvailability::ProviderCannotWrite;
+            plan.reason = Some(cannot_write(&zone, &name, &record_type).to_string());
+            plan.proxy = AddressRecordProxy {
+                supported: false,
+                default_proxied: false,
+                note: None,
+            };
         } else if ip.is_none() {
             plan.availability = AddressRecordAvailability::NoPublicAddress;
             plan.reason =
@@ -449,6 +475,22 @@ impl DomainAddressRecordService {
             zone: Some(zone),
             ip,
         })
+    }
+}
+
+/// Why `zone`'s provider cannot write `name` itself.
+fn cannot_write(zone: &AddressZone, name: &str, record_type: &str) -> AddressRecordError {
+    let why = if zone.provider_type == "manual" {
+        "it is a manual provider, with no API Temps can write through"
+    } else {
+        "its API can only rewrite the whole zone, so writing this record would also rewrite every other record in it and could drop ones it cannot represent"
+    };
+    AddressRecordError::ProviderCannotWrite {
+        name: name.to_string(),
+        record_type: record_type.to_string(),
+        provider: zone.provider_name.clone(),
+        zone: zone.zone.clone(),
+        why,
     }
 }
 
@@ -562,6 +604,7 @@ mod tests {
                         proxy: true,
                         ..Default::default()
                     },
+                    per_record_writes: true,
                 }),
                 records: Mutex::new(HashMap::new()),
                 fail_writes: false,
@@ -791,6 +834,45 @@ mod tests {
             other => panic!("expected OutsideRecordScope, got {other:?}"),
         }
         assert!(dns.writes.lock().unwrap().is_empty());
+    }
+
+    /// A provider that rewrites the whole zone (Namecheap) or has no API
+    /// (Manual) cannot take the ownership-guarded write: the plan says so,
+    /// naming the provider and record, instead of offering a create that
+    /// would fail, and create refuses without writing.
+    #[tokio::test]
+    async fn a_provider_that_cannot_write_one_record_is_reported_not_offered() {
+        for (provider_type, why) in [("namecheap", "whole zone"), ("manual", "manual provider")] {
+            let mut dns = FakeDns::cloudflare("example.com", None);
+            if let Some(zone) = dns.zone.as_mut() {
+                zone.provider_name = "Example DNS".into();
+                zone.provider_type = provider_type.into();
+                zone.per_record_writes = false;
+            }
+            let (service, dns) = service(dns, server_ip());
+
+            let plan = service.plan(&domain("app.example.com")).await.unwrap();
+            assert_eq!(
+                plan.availability,
+                AddressRecordAvailability::ProviderCannotWrite,
+                "{provider_type}"
+            );
+            assert!(!plan.proxy.supported);
+            let reason = plan.reason.unwrap();
+            for expected in ["'Example DNS'", "A record for app.example.com", why] {
+                assert!(reason.contains(expected), "{expected}: {reason}");
+            }
+
+            let error = service
+                .create(&domain("app.example.com"), None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, AddressRecordError::ProviderCannotWrite { .. }),
+                "{error:?}"
+            );
+            assert!(dns.writes.lock().unwrap().is_empty());
+        }
     }
 
     #[tokio::test]
