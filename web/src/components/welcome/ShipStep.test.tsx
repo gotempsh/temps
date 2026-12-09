@@ -12,7 +12,7 @@ import {
   render,
   waitFor,
 } from '@testing-library/react'
-import { MemoryRouter, Route, Routes } from 'react-router'
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router'
 import { ShipStep } from './ShipStep'
 
 installBrowserWindow()
@@ -29,19 +29,30 @@ const project = (id: number, name: string, created_at = BEFORE) => ({
   created_at,
 })
 
+/** The step's query string, where it keeps the sample it follows. */
+function Search() {
+  return <output aria-label="Search">{useLocation().search}</output>
+}
+
 function renderStep(
   client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   }),
-  onContinue: () => void = () => {}
+  onContinue: () => void = () => {},
+  entry = '/welcome'
 ) {
   const view = render(
     <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={['/welcome']}>
+      <MemoryRouter initialEntries={[entry]}>
         <Routes>
           <Route
             path="/welcome"
-            element={<ShipStep onContinue={onContinue} />}
+            element={
+              <>
+                <ShipStep onContinue={onContinue} />
+                <Search />
+              </>
+            }
           />
           <Route path="/projects/new" element={<p>New project page</p>} />
           <Route path="/projects/:slug" element={<p>Project page</p>} />
@@ -225,24 +236,19 @@ test('an older project redeployed onto the first page is not offered as new', as
   api.restore()
 })
 
-test('without an agent, the sample leads, is followed in place, and the step is done once it is live', async () => {
-  // The sample's production environment: nothing live until it is set.
-  const current: Record<number, (number | null)[]> = { 5: [null] }
-  const deployed: unknown[] = []
-  const created: unknown[] = []
+/** The sample's API: creating it, deploying it, and its environment. */
+function sampleApi() {
+  const state = {
+    // The production environment's live deployment: none until it is set.
+    current: null as number | null,
+    environmentsFail: false,
+    created: [] as unknown[],
+    deployed: [] as unknown[],
+    // Holds the create request open until released, when set.
+    hold: null as Promise<void> | null,
+  }
   const sampleProject = { id: 5, name: 'hello-temps', slug: 'hello-temps' }
-  const environments = () =>
-    jsonResponse(
-      (current[5] ?? []).map((deployment) => ({
-        id: 7,
-        project_id: 5,
-        name: 'production',
-        slug: 'production',
-        is_preview: false,
-        current_deployment_id: deployment,
-      }))
-    )
-  const { api, patches } = mock('missing', () => [], current, {
+  const routes: Parameters<typeof mockApi>[0] = {
     'GET /nodes/capability': () =>
       jsonResponse({
         schedulable: true,
@@ -250,16 +256,57 @@ test('without an agent, the sample leads, is followed in place, and the step is 
         setup_path: '/settings/nodes',
       }),
     'POST /projects': async (request) => {
-      created.push(await request.json())
+      state.created.push(await request.json())
+      if (state.hold) await state.hold
       return jsonResponse(sampleProject)
     },
-    'GET /projects/5/environments': environments,
+    'GET /projects/5/environments': () =>
+      state.environmentsFail
+        ? jsonResponse(
+            { title: 'Unavailable', detail: 'Database is down' },
+            503
+          )
+        : jsonResponse([
+            {
+              id: 7,
+              project_id: 5,
+              name: 'production',
+              slug: 'production',
+              is_preview: false,
+              current_deployment_id: state.current,
+            },
+          ]),
     'POST /projects/5/environments/7/deploy/image': async (request) => {
-      deployed.push(await request.json())
+      state.deployed.push(await request.json())
       return jsonResponse({ id: 9 })
     },
     'GET /projects/by-slug/hello-temps': () => jsonResponse(sampleProject),
-  })
+    // What the tracker follows: running until the environment serves it.
+    'GET /projects/5/last-deployment': () =>
+      jsonResponse({
+        deployment: {
+          id: 9,
+          project_id: 5,
+          environment_id: 7,
+          status: state.current === null ? 'running' : 'completed',
+          is_current: state.current !== null,
+          created_at: 1_700_000_000_000,
+          url: 'hello-temps-9.example.test',
+          environment: {
+            id: 7,
+            name: 'production',
+            slug: 'production',
+            domains: ['hello-temps-production.example.test'],
+          },
+        },
+      }),
+  }
+  return { state, routes }
+}
+
+test('without an agent, the sample leads, is followed in place, and the step is done once it is live', async () => {
+  const sample = sampleApi()
+  const { api, patches } = mock('missing', () => [], {}, sample.routes)
   let continued = 0
   const { view, client } = renderStep(undefined, () => continued++)
 
@@ -276,23 +323,102 @@ test('without an agent, the sample leads, is followed in place, and the step is 
 
   // Deployed from the wizard, which stays open to follow it.
   await view.findByText('Continue opens once the sample is live.')
-  expect(created).toHaveLength(1)
-  expect(deployed).toEqual([
+  expect(sample.state.created).toHaveLength(1)
+  expect(sample.state.deployed).toEqual([
     { image_ref: 'nginxinc/nginx-unprivileged:alpine' },
   ])
+  // The sample is in the URL, so a reload keeps following it.
+  expect(view.getByRole('status', { name: 'Search' }).textContent).toBe(
+    '?sample=hello-temps'
+  )
   const next = view.getByRole('button', { name: 'Continue' })
   expect(next.getAttribute('aria-disabled')).toBe('true')
   fireEvent.click(next)
   expect(patches).toEqual([])
   expect(continued).toBe(0)
 
-  current[5] = [9]
+  sample.state.current = 9
   await act(() => client.refetchQueries())
   await view.findByText('The sample is live.')
   fireEvent.click(view.getByRole('button', { name: 'Continue' }))
   await waitFor(() => expect(continued).toBe(1))
   // Done, and the wizard goes on: setup is not finished by the first step.
   expect(patches).toEqual([{ done: ['app'] }])
+  api.restore()
+})
+
+test('picking another choice while the sample is being created does not offer a second one', async () => {
+  const sample = sampleApi()
+  let release: () => void = () => {}
+  sample.state.hold = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const { api } = mock('missing', () => [], {}, sample.routes)
+  const { view } = renderStep()
+
+  fireEvent.click(
+    await view.findByRole('button', { name: /Deploy sample app/ })
+  )
+  await waitFor(() => expect(sample.state.created).toHaveLength(1))
+  fireEvent.click(view.getByRole('radio', { name: /A new project/ }))
+  fireEvent.click(view.getByRole('radio', { name: /A sample app/ }))
+  // Still the same request, not a fresh card with an idle button.
+  expect(view.queryByRole('button', { name: /Deploy sample app/ })).toBeNull()
+
+  await act(async () => release())
+  await view.findByText('Continue opens once the sample is live.')
+  expect(sample.state.created).toHaveLength(1)
+  expect(sample.state.deployed).toHaveLength(1)
+  api.restore()
+})
+
+test('after a reload, the sample in the URL is followed again, not deployed again', async () => {
+  const sample = sampleApi()
+  sample.state.current = 9
+  const { api, patches } = mock('connected', () => [], {}, sample.routes)
+  let continued = 0
+  const { view } = renderStep(
+    undefined,
+    () => continued++,
+    '/welcome?sample=hello-temps'
+  )
+
+  // The sample leads even with an agent connected: it is what was started.
+  await view.findByText('The sample is live.')
+  expect(
+    view
+      .getByRole('radio', { name: /A sample app/ })
+      .getAttribute('aria-checked')
+  ).toBe('true')
+  expect(view.queryByRole('button', { name: /Deploy sample app/ })).toBeNull()
+  fireEvent.click(view.getByRole('button', { name: 'Continue' }))
+  await waitFor(() => expect(continued).toBe(1))
+  expect(patches).toEqual([{ done: ['app'] }])
+  expect(sample.state.created).toEqual([])
+  api.restore()
+})
+
+test('a failed liveness check says so and can be retried, instead of looking like waiting', async () => {
+  const sample = sampleApi()
+  sample.state.environmentsFail = true
+  const { api } = mock('missing', () => [], {}, sample.routes)
+  const { view } = renderStep(
+    undefined,
+    () => {},
+    '/welcome?sample=hello-temps'
+  )
+
+  await view.findByText('Database is down')
+  expect(view.queryByText('Continue opens once the sample is live.')).toBeNull()
+  expect(
+    view.getByRole('button', { name: 'Continue' }).getAttribute('aria-disabled')
+  ).toBe('true')
+
+  sample.state.environmentsFail = false
+  sample.state.current = 9
+  fireEvent.click(view.getByRole('button', { name: 'Check again' }))
+  await view.findByText('The sample is live.')
+  expect(view.queryByRole('button', { name: 'Check again' })).toBeNull()
   api.restore()
 })
 

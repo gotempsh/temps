@@ -19,7 +19,7 @@ import { sampleStartError } from '@/lib/first-deploy'
 import { Button, Callout } from '@temps-sdk/ds'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
-import { useNavigate } from 'react-router'
+import { useNavigate, useSearchParams } from 'react-router'
 import { ChoiceList } from './ChoiceList'
 import { LATER_REASONS, deployAppPrompt } from './onboarding'
 import {
@@ -33,6 +33,9 @@ import { useUpdateOnboarding } from './useOnboarding'
 type Source = 'sample' | 'agent' | 'project'
 
 const QUESTION = 'What should go live first?'
+
+/** The search parameter holding the sample being followed, across reloads. */
+const SAMPLE_PARAM = 'sample'
 
 /** How often the step checks whether the sample is live. */
 const SAMPLE_LIVE_POLL_MS = 3000
@@ -51,16 +54,30 @@ export function ShipStep({ onContinue }: { onContinue: () => void }) {
   const updateOnboarding = useUpdateOnboarding()
   const harness = useQuery(getAiHarnessStatusOptions())
   const agentConnected = harness.data?.status === 'connected'
-  // Until the user picks, the agent leads when one is connected, and the
-  // sample otherwise: one click to something live.
-  const [picked, setPicked] = useState<Source | null>(null)
-  const source: Source = picked ?? (agentConnected ? 'agent' : 'sample')
+  // The sample project once its deployment was asked for. Its slug is in
+  // the URL, so a reload keeps following it instead of offering another;
+  // why it did not start is only known to the visit that started it.
+  const [searchParams, setSearchParams] = useSearchParams()
+  const sampleSlug = searchParams.get(SAMPLE_PARAM)
+  const [startError, setStartError] = useState<string | undefined>()
+  const sample = sampleSlug ? { slug: sampleSlug, startError } : null
+  const followSample = (slug: string, error: string | undefined) => {
+    setStartError(error)
+    setSearchParams(
+      (params) => {
+        params.set(SAMPLE_PARAM, slug)
+        return params
+      },
+      { replace: true }
+    )
+  }
 
-  // The sample project once its deployment was asked for.
-  const [sample, setSample] = useState<{
-    slug: string
-    startError?: string
-  } | null>(null)
+  // Until the user picks, the agent leads when one is connected, and the
+  // sample otherwise (or when one is already being followed): one click to
+  // something live.
+  const [picked, setPicked] = useState<Source | null>(null)
+  const source: Source =
+    picked ?? (agentConnected && !sample ? 'agent' : 'sample')
   // Live once one of its environments serves a deployment: what marks the
   // step done, as for a project the agent made.
   const sampleLive = useQuery({
@@ -204,8 +221,11 @@ export function ShipStep({ onContinue }: { onContinue: () => void }) {
         ]}
       />
 
-      {source === 'sample' &&
-        (sample ? (
+      {/* Hidden, not unmounted, while another choice is picked: the card
+          owns the request that creates the sample, and a fresh one would
+          offer a second sample while the first is still being made. */}
+      <div hidden={source !== 'sample'}>
+        {sample ? (
           <SampleDeployTracker
             projectSlug={sample.slug}
             startError={sample.startError}
@@ -213,13 +233,11 @@ export function ShipStep({ onContinue }: { onContinue: () => void }) {
         ) : (
           <SampleDeployCard
             onStarted={(result) =>
-              setSample({
-                slug: result.projectSlug,
-                startError: sampleStartError(result),
-              })
+              followSample(result.projectSlug, sampleStartError(result))
             }
           />
-        ))}
+        )}
+      </div>
 
       {source === 'agent' && (
         <div className="space-y-2">
@@ -318,8 +336,23 @@ export function ShipStep({ onContinue }: { onContinue: () => void }) {
             >
               {sampleLive.data === true
                 ? 'The sample is live.'
-                : 'Continue opens once the sample is live.'}
+                : sampleLive.isError
+                  ? problemDetail(
+                      sampleLive.error,
+                      'Could not check whether the sample is live.'
+                    )
+                  : 'Continue opens once the sample is live.'}
             </span>
+            {sampleLive.isError && sampleLive.data !== true && (
+              <Button
+                variant="outline"
+                busy={sampleLive.isFetching}
+                busyLabel="Checking…"
+                onClick={() => void sampleLive.refetch()}
+              >
+                Check again
+              </Button>
+            )}
           </>
         )}
         {source === 'agent' && appeared.length === 0 && (
