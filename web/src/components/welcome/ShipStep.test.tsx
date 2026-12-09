@@ -388,6 +388,31 @@ test('picking another choice while the sample is being created does not offer a 
   api.restore()
 })
 
+test('leaving the step while the sample is being created stays where the user went', async () => {
+  const sample = sampleApi()
+  let release: () => void = () => {}
+  sample.state.hold = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const { api } = mock('missing', () => [], {}, sample.routes)
+  const { view } = renderStep()
+
+  fireEvent.click(
+    await view.findByRole('button', { name: /Deploy sample app/ })
+  )
+  await waitFor(() => expect(sample.state.created).toHaveLength(1))
+  fireEvent.click(view.getByRole('radio', { name: /A new project/ }))
+  fireEvent.click(view.getByRole('button', { name: 'Go to New project' }))
+  await view.findByText('New project page')
+
+  // The late result neither brings the step back nor follows the sample.
+  await act(async () => release())
+  await act(() => new Promise((resolve) => setTimeout(resolve, 50)))
+  expect(view.getByText('New project page')).toBeTruthy()
+  expect(view.queryByText('What should go live first?')).toBeNull()
+  api.restore()
+})
+
 test('after a reload, the sample in the URL is followed again, not deployed again', async () => {
   const sample = sampleApi()
   sample.state.status = 'completed'

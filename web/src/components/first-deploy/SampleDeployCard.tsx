@@ -22,6 +22,7 @@ import {
 import { cn } from '@/lib/utils'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Network, Rocket } from 'lucide-react'
+import { useEffect, useRef } from 'react'
 import { Link, useNavigate } from 'react-router'
 import { toast } from 'sonner'
 import { createAndDeploySample } from './sample-deploy-api'
@@ -52,12 +53,23 @@ export function SampleDeployCard({
   const queryClient = useQueryClient()
   const capability = useNodeCapability()
   const cannotSchedule = shouldShowWorkerNodeBanner(capability.data)
+  // The request outlives the card: its result arrives even after the user
+  // went elsewhere, and following it then would pull them back here.
+  const mounted = useRef(false)
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
 
   const deploy = useMutation({
     mutationFn: createAndDeploySample,
     meta: { errorTitle: 'Could not create the sample app' },
     onSuccess: async (result) => {
       await queryClient.invalidateQueries({ queryKey: getProjectsQueryKey() })
+      // Left meanwhile: the sample is listed with the projects, not followed.
+      if (!mounted.current) return
       if (onStarted) {
         onStarted(result)
         return
