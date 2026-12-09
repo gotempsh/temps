@@ -390,13 +390,49 @@ mod tests {
     /// lists when no environment is picked) include a worker's database.
     #[tokio::test]
     async fn a_worker_service_lists_its_connection_variables() {
-        let (manager, _) = control_plane_answering(2);
+        let service = worker_service_row();
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![service.clone()], vec![service]])
+                .append_query_results([
+                    Vec::<temps_entities::project_postgres_login_settings::Model>::new(),
+                ])
+                .into_connection(),
+        );
+        let manager = crate::services::test_support::control_plane_manager_with_db(db);
         let variables = manager
             .get_service_environment_variables(11, 1)
             .await
             .expect("connection variables need no Docker");
         assert_eq!(variables["POSTGRES_HOST"], "postgres-orders");
         assert_eq!(variables["POSTGRES_PORT"], "5432");
+    }
+
+    #[tokio::test]
+    async fn a_project_login_preview_never_uses_the_service_administrator() {
+        let service = worker_service_row();
+        let db = Arc::new(
+            sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![service.clone()], vec![service]])
+                .append_query_results([vec![
+                    temps_entities::project_postgres_login_settings::Model {
+                        project_id: 1,
+                        enabled: true,
+                        legacy_databases: serde_json::json!({}),
+                    },
+                ]])
+                .append_query_results(
+                    [Vec::<temps_entities::project_postgres_logins::Model>::new()],
+                )
+                .into_connection(),
+        );
+        let manager = crate::services::test_support::control_plane_manager_with_db(db);
+        let variables = manager
+            .get_service_environment_variables(11, 1)
+            .await
+            .unwrap();
+        assert_eq!(variables["POSTGRES_USER"], "project_login_pending");
+        assert_eq!(variables["POSTGRES_PASSWORD"], "***");
     }
 
     /// Building an engine for an operation still needs Docker, and still

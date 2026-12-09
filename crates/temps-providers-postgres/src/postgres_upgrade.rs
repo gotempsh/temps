@@ -32,7 +32,7 @@ use temps_deployment_logs::LogService;
 use temps_entities::postgres_major_upgrades;
 use thiserror::Error;
 
-use super::postgres::{shell_escape, validate_pg_username};
+use super::postgres::{project_login::ProjectLoginAccess, shell_escape, validate_pg_username};
 
 /// Pre-upgrade backup provider trait.
 ///
@@ -1189,6 +1189,18 @@ impl PostgresUpgradeOrchestrator {
                 service_id: row.service_id,
                 reason: format!("failed to load connection params: {}", e),
             })?;
+        ProjectLoginAccess::install_restore_guard(
+            &self.docker,
+            &container_name,
+            &conn.username,
+            &conn.password,
+        )
+        .await
+        .map_err(|error| PostgresUpgradeError::RestoreFailed {
+            upgrade_id: row.id,
+            service_id: row.service_id,
+            reason: format!("Could not protect project logins before loading the dump: {error}"),
+        })?;
 
         // Use the new-version image for psql so we can reach server-side
         // catalogs that the dump may reference.
@@ -1335,6 +1347,20 @@ impl PostgresUpgradeOrchestrator {
                 reason: format!("psql restore exited with code {}", exit_code),
             });
         }
+
+        ProjectLoginAccess::restore_database_rules(
+            &self.docker,
+            &container_name,
+            &conn.username,
+            &conn.password,
+            "postgres",
+        )
+        .await
+        .map_err(|error| PostgresUpgradeError::RestoreFailed {
+            upgrade_id: row.id,
+            service_id: row.service_id,
+            reason: format!("Could not restore project login rules: {error}"),
+        })?;
 
         self.log_info(&row.log_id, "phase=restore done (dump applied)")
             .await?;

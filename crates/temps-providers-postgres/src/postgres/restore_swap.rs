@@ -478,6 +478,22 @@ impl PostgresService {
             );
         }
         self.wait_for_restored_database(postgres_config).await?;
+        if let Err(error) = super::project_login::ProjectLoginAccess::restore_database_rules(
+            &self.docker,
+            container_name,
+            &postgres_config.username,
+            &postgres_config.password,
+            &postgres_config.database,
+        )
+        .await
+        {
+            warn!(
+                service = %self.name,
+                container = container_name,
+                %error,
+                "Could not refresh PostgreSQL project logins after restore"
+            );
+        }
         let (mode, _) = self
             .active_archive_settings(postgres_config, "/bin/true")
             .await?;

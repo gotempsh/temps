@@ -84,7 +84,7 @@ impl ExternalServiceManager {
             .lost_nodes(members.iter().filter_map(|member| member.node_id))
             .await?;
         let data_nodes = reachable_data_members(&members, &lost);
-        if purpose == ClusterEnvPurpose::Deployment {
+        if purpose != ClusterEnvPurpose::Preview {
             if let Some(node) = all_data_members_lost(&members, &data_nodes, &lost) {
                 return Err(super::node_loss::service_node_lost(service, node));
             }
@@ -139,7 +139,7 @@ impl ExternalServiceManager {
         // Without one, the single-host URL should name the writable member.
         // Only a deployment asks the monitor: previews and name listings must
         // not wait on it, and the deployment is what bakes the value in.
-        let primary = if endpoint_port.is_none() && purpose == ClusterEnvPurpose::Deployment {
+        let primary = if endpoint_port.is_none() && purpose != ClusterEnvPurpose::Preview {
             warn!(
                 service_id = service.id,
                 cluster_has_endpoint_port = cluster_port.is_some(),
@@ -217,7 +217,7 @@ impl ExternalServiceManager {
     pub async fn get_service_environment_variables(
         &self,
         service_id_val: i32,
-        _project_id_val: i32,
+        project_id_val: i32,
     ) -> Result<HashMap<String, String>, ExternalServiceError> {
         let service = self.get_service(service_id_val).await?;
         let service_type = ServiceType::from_str(&service.service_type).map_err(|_| {
@@ -227,6 +227,12 @@ impl ExternalServiceManager {
             }
         })?;
         let parameters = self.get_service_parameters(service_id_val).await?;
+        let parameters = if service_type == ServiceType::Postgres {
+            self.project_postgres_environment_parameters(parameters, service_id_val, project_id_val)
+                .await?
+        } else {
+            parameters
+        };
 
         // Cluster services: use multi-host env vars from service_members
         if let Some(cluster_vars) = self.build_cluster_env_vars(&service, &parameters).await? {
@@ -342,18 +348,59 @@ impl ExternalServiceManager {
         let resource_name = crate::externalsvc::postgres::PostgresService::normalize_database_name(
             &crate::externalsvc::scoped_resource_name(&project_scope, &environment_scope),
         );
+        let scoped_postgres = if service_type == ServiceType::Postgres {
+            self.enabled_postgres_login_settings(project_id).await?
+        } else {
+            None
+        };
+        let project_login = if let Some(settings) = scoped_postgres {
+            self.check_project_database_assignment(service_id_val, project_id, &resource_name)
+                .await?;
+            let login = self
+                .allocate_project_postgres_login(self.db.as_ref(), project_id, service_id_val)
+                .await?;
+            let adopt_existing = super::project_postgres_login::can_adopt_database(
+                &settings,
+                service_id_val,
+                &resource_name,
+            );
+            Some((login, adopt_existing))
+        } else {
+            None
+        };
 
         // Cluster services: build multi-host env vars from
         // service_members AND provision the per-tenant database on
         // the live primary so apps get isolation parity with the
         // standalone path.
         if service.topology == "cluster" && service.service_type == "postgres" {
+            let (scoped_parameters, purpose) = if let Some((login, adopt_existing)) = &project_login
+            {
+                let role = self
+                    .provision_cluster_project_postgres_login(
+                        &service,
+                        &parameters,
+                        &resource_name,
+                        login,
+                        *adopt_existing,
+                    )
+                    .await?;
+                let mut scoped_parameters = parameters.clone();
+                scoped_parameters.insert("username".into(), serde_json::Value::String(role));
+                scoped_parameters.insert(
+                    "password".into(),
+                    serde_json::Value::String(login.password.clone()),
+                );
+                (Some(scoped_parameters), ClusterEnvPurpose::ScopedDeployment)
+            } else {
+                (None, ClusterEnvPurpose::Deployment)
+            };
             if let Some(cluster_vars) = self
                 .build_cluster_env_vars_for_resource(
                     &service,
-                    &parameters,
+                    scoped_parameters.as_ref().unwrap_or(&parameters),
                     Some(&resource_name),
-                    ClusterEnvPurpose::Deployment,
+                    purpose,
                 )
                 .await?
             {
@@ -387,12 +434,34 @@ impl ExternalServiceManager {
             // service and node and what to do.
             self.ensure_service_node_reachable(&service).await?;
             let client = self.get_remote_client(node_id).await?;
+            let request = crate::remote_service_client::RemoteRuntimeEnvRequest {
+                service_config,
+                project_slug: project_scope,
+                environment_slug: environment_scope,
+            };
+            if let Some((login, adopt_existing)) = project_login {
+                let expected = temps_providers_postgres::postgres::project_login::ProjectLoginAccess::role_name(login.id);
+                let response = client
+                    .get_scoped_postgres_runtime_env(
+                        request,
+                        temps_service_protocol::RuntimePostgresLogin {
+                            id: login.id.to_string(),
+                            password: login.password,
+                            adopt_existing,
+                        },
+                    )
+                    .await?;
+                if response.environment.get("POSTGRES_USER") != Some(&expected) {
+                    return Err(ExternalServiceError::InternalError {
+                        reason: format!(
+                            "Worker {node_id} did not return the PostgreSQL login expected for project {project_id} on service {service_id_val}"
+                        ),
+                    });
+                }
+                return Ok(response.environment);
+            }
             return client
-                .get_runtime_env_vars(crate::remote_service_client::RemoteRuntimeEnvRequest {
-                    service_config,
-                    project_slug: project_scope,
-                    environment_slug: environment_scope,
-                })
+                .get_runtime_env_vars(request)
                 .await
                 .map(|response| response.environment)
                 .map_err(|error| ExternalServiceError::InternalError {
@@ -400,6 +469,31 @@ impl ExternalServiceManager {
                         "Failed to provision runtime environment for service {} on node {}: {}",
                         service_id_val, node_id, error
                     ),
+                });
+        }
+
+        if let Some((login, adopt_existing)) = project_login {
+            let postgres = crate::externalsvc::postgres::PostgresService::new(
+                service.name.clone(),
+                self.require_docker()?,
+            );
+            return postgres
+                .project_runtime_env_vars(
+                    service_config,
+                    &resource_name,
+                    login.id,
+                    &login.password,
+                    adopt_existing,
+                )
+                .await
+                .map_err(|error| {
+                    ExternalServiceError::from_engine(service_id_val, error, |error| {
+                        ExternalServiceError::InternalError {
+                            reason: format!(
+                                "Could not provision scoped PostgreSQL access for project {project_id} on service {service_id_val}: {error}"
+                            ),
+                        }
+                    })
                 });
         }
 
@@ -606,6 +700,12 @@ impl ExternalServiceManager {
                 project_id: project_id_val,
             });
         }
+        let parameters = if service_type == ServiceType::Postgres {
+            self.project_postgres_environment_parameters(parameters, service_id_val, project_id_val)
+                .await?
+        } else {
+            parameters
+        };
 
         let metadata =
             self.service_metadata(service_id_val, &service.name, service_type, &parameters)?;
@@ -763,6 +863,16 @@ impl ExternalServiceManager {
             }
         })?;
         let parameters = self.get_service_parameters(service_id_val).await?;
+        let parameters = if service_type == ServiceType::Postgres {
+            self.project_postgres_environment_parameters(
+                parameters,
+                service_id_val,
+                link.project_id,
+            )
+            .await?
+        } else {
+            parameters
+        };
         let provisioning = DatabaseProvisioningConfig::from_link(link)?;
         let (project_scope, environment_scope) = provisioning.runtime_scope(
             project_slug,
@@ -887,6 +997,13 @@ impl ExternalServiceManager {
         })?;
 
         let parameters = self.get_service_parameters(service_id).await?;
+        let parameters =
+            if let (ServiceType::Postgres, Some(project_id)) = (service_type, project_id) {
+                self.project_postgres_environment_parameters(parameters, service_id, project_id)
+                    .await?
+            } else {
+                parameters
+            };
         let params_str = Self::params_to_strings(&parameters);
         // Naming and connection variables only: no Docker daemon needed.
         let metadata =
@@ -1296,6 +1413,9 @@ enum ClusterEnvPurpose {
     /// database and asks the monitor which member is primary, so
     /// `POSTGRES_PRIMARY_URL` names it.
     Deployment,
+    /// The scoped login's database was already provisioned with the service
+    /// administrator. Only the cluster's current addresses are needed here.
+    ScopedDeployment,
     /// A preview or listing: side-effect free and never waits on the
     /// monitor. The app's database is named, not created, and
     /// `POSTGRES_PRIMARY_URL` names the first running member.
@@ -2283,6 +2403,9 @@ mod tests {
         let db = Arc::new(
             sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
                 .append_query_results([vec![service.clone()], vec![service]])
+                .append_query_results([
+                    Vec::<temps_entities::project_postgres_login_settings::Model>::new(),
+                ])
                 .append_query_results([vec![node]])
                 .into_connection(),
         );

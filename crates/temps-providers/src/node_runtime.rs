@@ -77,6 +77,7 @@ impl NodeServiceRuntime for ProvidersNodeRuntime {
         environment_slug: &str,
         docker: Arc<Docker>,
         published_address: Option<IpAddr>,
+        postgres_login: Option<temps_service_protocol::RuntimePostgresLogin>,
     ) -> Result<HashMap<String, String>, NodeServiceError> {
         externalsvc::provision_runtime_environment(
             name,
@@ -86,6 +87,7 @@ impl NodeServiceRuntime for ProvidersNodeRuntime {
             environment_slug,
             docker,
             published_address,
+            postgres_login,
         )
         .await
         .map_err(engine_error)

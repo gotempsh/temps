@@ -543,6 +543,8 @@ fn container_error_status(error: &temps_deployer::DeployerError) -> StatusCode {
         crate::ServiceExecRequest,
         crate::ServiceExecResponse,
         temps_service_protocol::RemoteRuntimeEnvRequest,
+        temps_service_protocol::ProvisionRuntimeEnvRequest,
+        temps_service_protocol::RuntimePostgresLogin,
         temps_service_protocol::RemoteRuntimeEnvResponse,
         temps_service_protocol::RemoteHealthProbeRequest,
         temps_service_protocol::RemoteHealthProbeResponse,

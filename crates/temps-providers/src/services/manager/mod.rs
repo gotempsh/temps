@@ -34,6 +34,7 @@ mod node_loss;
 mod pending_removals;
 mod persistence;
 mod project_links;
+mod project_postgres_login;
 mod readiness;
 mod remote;
 mod restore_network;

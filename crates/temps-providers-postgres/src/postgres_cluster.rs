@@ -1192,6 +1192,7 @@ exit "$APPLY_STATUS""#,
         //
         // Runs as the `postgres` user because pg_ctl refuses to run as root.
         let fast_checkpoint = rejoin_binary_wrappers_snippet(PG_BINDIR_GLOB, NODE_PGDATA);
+        let startup_guard = crate::postgres::project_login::cluster_start_guard_installer();
         vec![
             "bash".to_string(),
             "-c".to_string(),
@@ -1200,6 +1201,7 @@ exit "$APPLY_STATUS""#,
                 "chown -R postgres:postgres /var/lib/postgresql",
                 // Before `create` clones a standby: see the snippet.
                 fast_checkpoint.as_str(),
+                startup_guard.as_str(),
                 // Background HBA patcher: polls for pg_hba.conf and patches it
                 // as soon as it exists. pg_auto_failover only generates
                 // replication rules for peer addresses it resolves itself,
