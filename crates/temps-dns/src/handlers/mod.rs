@@ -742,6 +742,11 @@ impl From<DnsError> for Problem {
             DnsError::OutsideRecordScope { .. } => problemdetails::new(StatusCode::BAD_REQUEST)
                 .with_title("Outside The Provider's Record Scope")
                 .with_detail(error.to_string()),
+            DnsError::RecordScopeNeedsPerRecordWrites { .. } => {
+                problemdetails::new(StatusCode::BAD_REQUEST)
+                    .with_title("Provider Cannot Be Limited To A Record Scope")
+                    .with_detail(error.to_string())
+            }
             DnsError::ConnectionFailed(_) | DnsError::Request(_) => {
                 problemdetails::new(StatusCode::BAD_GATEWAY)
                     .with_title("DNS Provider Unreachable")

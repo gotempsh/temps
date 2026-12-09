@@ -190,6 +190,17 @@ pub enum DnsError {
         scope: String,
     },
 
+    /// A record scope on a provider whose API can only rewrite the whole
+    /// zone: a write to a name in the scope would also rewrite every record
+    /// outside it, so the scope could not keep Temps away from them.
+    #[error("DNS provider '{provider}' ({provider_type}) can only rewrite every record in a zone at once, so it cannot be limited to {scope}: a change to one name would also rewrite the records outside it. Remove the record scope, or use a provider that writes one record at a time (e.g. Cloudflare, Route 53, PowerDNS)")]
+    RecordScopeNeedsPerRecordWrites {
+        provider: String,
+        provider_type: String,
+        /// The scope's entries, comma-separated.
+        scope: String,
+    },
+
     /// A domain delivery apply found its DNS provider or managed zone gone,
     /// deactivated, unverified, or no longer auto-managed when it went to
     /// reserve the binding.

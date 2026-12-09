@@ -194,6 +194,30 @@ impl ScopedDnsProvider {
         }
     }
 
+    /// Refuse a write through a provider that can only rewrite the whole
+    /// zone: writing one name in the scope would rewrite the names outside
+    /// it too. Saving such a scope is refused; this holds for a row written
+    /// before that check existed.
+    fn ensure_per_record_writes(&self) -> Result<(), DnsError> {
+        // Manual has no write API: its own error says so.
+        if self.inner.lossless_per_record_writes()
+            || self.inner.provider_type() == DnsProviderType::Manual
+        {
+            return Ok(());
+        }
+        Err(DnsError::RecordScopeNeedsPerRecordWrites {
+            provider: self.provider_name.clone(),
+            provider_type: self.inner.provider_type().to_string(),
+            scope: self.scope.describe(),
+        })
+    }
+
+    /// [`Self::ensure_per_record_writes`], then [`Self::check`].
+    fn check_write(&self, operation: &'static str, zone: &str, name: &str) -> Result<(), DnsError> {
+        self.ensure_per_record_writes()?;
+        self.check(operation, zone, name)
+    }
+
     /// Refuse `operation` on `name` in `zone` unless the scope covers it.
     fn check(&self, operation: &'static str, zone: &str, name: &str) -> Result<(), DnsError> {
         let fqdn = record_fqdn(name, zone);
@@ -309,7 +333,7 @@ impl DnsProvider for ScopedDnsProvider {
         domain: &str,
         request: DnsRecordRequest,
     ) -> Result<DnsRecord, DnsError> {
-        self.check("create", domain, &request.name)?;
+        self.check_write("create", domain, &request.name)?;
         self.inner.create_record(domain, request).await
     }
 
@@ -320,17 +344,19 @@ impl DnsProvider for ScopedDnsProvider {
         request: DnsRecordRequest,
     ) -> Result<DnsRecord, DnsError> {
         // Both ends: the record as it is, and the name it would get.
-        self.check("update", domain, &request.name)?;
+        self.check_write("update", domain, &request.name)?;
         self.in_scope_record("update", domain, record_id).await?;
         self.inner.update_record(domain, record_id, request).await
     }
 
     async fn delete_record(&self, domain: &str, record_id: &str) -> Result<(), DnsError> {
+        self.ensure_per_record_writes()?;
         self.in_scope_record("delete", domain, record_id).await?;
         self.inner.delete_record(domain, record_id).await
     }
 
     async fn delete_exact_record(&self, domain: &str, record: &DnsRecord) -> Result<(), DnsError> {
+        self.ensure_per_record_writes()?;
         let fqdn = fqdn_of_record(record, domain);
         if !self.scope.covers(&fqdn) {
             return Err(self.refusal("delete", domain, fqdn));
@@ -343,7 +369,7 @@ impl DnsProvider for ScopedDnsProvider {
         domain: &str,
         request: DnsRecordRequest,
     ) -> Result<DnsRecord, DnsError> {
-        self.check("write", domain, &request.name)?;
+        self.check_write("write", domain, &request.name)?;
         self.inner.set_record(domain, request).await
     }
 
@@ -353,7 +379,7 @@ impl DnsProvider for ScopedDnsProvider {
         name: &str,
         record_type: DnsRecordType,
     ) -> Result<(), DnsError> {
-        self.check("delete", domain, name)?;
+        self.check_write("delete", domain, name)?;
         self.inner.remove_record(domain, name, record_type).await
     }
 }
@@ -491,6 +517,8 @@ mod tests {
     struct FakeZone {
         records: Mutex<Vec<DnsRecord>>,
         writes: Mutex<Vec<String>>,
+        /// Answers as a provider that rewrites the whole zone (Namecheap).
+        whole_zone_writer: bool,
     }
 
     fn record(id: &str, name: &str, zone: &str) -> DnsRecord {
@@ -511,7 +539,11 @@ mod tests {
     #[async_trait]
     impl DnsProvider for std::sync::Arc<FakeZone> {
         fn provider_type(&self) -> DnsProviderType {
-            DnsProviderType::Cloudflare
+            if self.whole_zone_writer {
+                DnsProviderType::Namecheap
+            } else {
+                DnsProviderType::Cloudflare
+            }
         }
         fn capabilities(&self) -> DnsProviderCapabilities {
             DnsProviderCapabilities::default()
@@ -762,5 +794,57 @@ mod tests {
             "www.example.com",
             "read",
         );
+    }
+
+    /// A provider that can only rewrite the whole zone would rewrite the
+    /// names outside the scope with any write inside it: every write is
+    /// refused before it reaches the provider. Reads still work.
+    #[tokio::test]
+    async fn a_whole_zone_writer_writes_nothing_even_inside_the_scope() {
+        let zone = std::sync::Arc::new(FakeZone {
+            whole_zone_writer: true,
+            ..FakeZone::default()
+        });
+        *zone.records.lock().unwrap() = vec![record("app", "myapp.apps", ZONE)];
+        let provider = ScopedDnsProvider::new(
+            Box::new(zone.clone()),
+            scope(&["apps.example.com"]),
+            "Namecheap (example)".to_string(),
+        );
+
+        let refusals = [
+            provider.create_record(ZONE, request("myapp.apps")).await,
+            provider.set_record(ZONE, request("myapp.apps")).await,
+            provider
+                .update_record(ZONE, "app", request("myapp.apps"))
+                .await,
+        ];
+        for refused in refusals {
+            assert!(
+                matches!(
+                    refused,
+                    Err(DnsError::RecordScopeNeedsPerRecordWrites { .. })
+                ),
+                "{refused:?}"
+            );
+        }
+        for refused in [
+            provider.delete_record(ZONE, "app").await,
+            provider
+                .remove_record(ZONE, "myapp.apps", DnsRecordType::TXT)
+                .await,
+            provider
+                .delete_exact_record(ZONE, &record("app", "myapp.apps", ZONE))
+                .await,
+        ] {
+            let error = refused.expect_err("refused");
+            assert!(
+                matches!(error, DnsError::RecordScopeNeedsPerRecordWrites { .. }),
+                "{error:?}"
+            );
+            assert!(error.to_string().contains("apps.example.com"), "{error}");
+        }
+        assert!(zone.writes.lock().unwrap().is_empty());
+        assert_eq!(provider.list_records(ZONE).await.unwrap().len(), 1);
     }
 }
