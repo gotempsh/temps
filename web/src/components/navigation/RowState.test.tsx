@@ -13,8 +13,9 @@ afterEach(cleanup)
 function dot(state: TreeState) {
   const { container } = render(<RowState state={state} />)
   const element = container.querySelector<HTMLElement>('[data-tone]')
-  if (!element) throw new Error('no dot rendered')
-  return element
+  const mark = element?.querySelector<HTMLElement>('[data-dot]')
+  if (!element || !mark) throw new Error('no dot rendered')
+  return Object.assign(element, { mark })
 }
 
 test('each tone is a dot in its colour, with its word kept for hover and screen readers', () => {
@@ -27,7 +28,8 @@ test('each tone is a dot in its colour, with its word kept for hover and screen 
   for (const [tone, label, colour] of cases) {
     const element = dot({ tone, label })
     expect(element.dataset.tone).toBe(tone)
-    expect(element.className).toContain(colour)
+    expect(element.mark.className).toContain(colour)
+    expect(element.mark.getAttribute('aria-hidden')).toBe('true')
     expect(element.title).toBe(label)
     expect(element.textContent).toBe(label)
     expect(element.querySelector('.sr-only')?.textContent).toBe(label)
@@ -35,10 +37,14 @@ test('each tone is a dot in its colour, with its word kept for hover and screen 
   }
 })
 
-test('trouble is no longer written out beside the name', () => {
+test('the words are hidden beside the dot, and shown while the row has keyboard focus', () => {
   const element = dot({ tone: 'warn', label: 'Degraded' })
-  // The only text is the screen-reader copy inside the dot.
-  expect(element.firstElementChild?.className).toBe('sr-only')
+  const words = element.querySelector<HTMLElement>('.sr-only')
+  // Screen-reader only until a focused ancestor (the row's link) shows it:
+  // a focused link never shows the dot's title.
+  expect(words?.textContent).toBe('Degraded')
+  expect(words?.className).toContain('in-focus-visible:not-sr-only')
+  expect(words?.className).toContain('text-amber-700')
 })
 
 test('a service visitors cannot reach takes the worse of its two states', () => {
@@ -58,7 +64,7 @@ test('a service visitors cannot reach takes the worse of its two states', () => 
   ).toBe('bad')
   const element = dot(upNotReachable)
   expect(element.title).toBe('Up · not reachable')
-  expect(element.className).toContain('bg-red-500')
+  expect(element.mark.className).toContain('bg-red-500')
 })
 
 test('a row that is not about health keeps its words', () => {

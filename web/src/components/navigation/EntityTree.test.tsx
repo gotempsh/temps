@@ -211,11 +211,11 @@ describe('the tree', () => {
     const api = await view.findByRole('link', { name: /api/ })
     await waitFor(() => expect(api.textContent).toContain('Down'))
     // Down is a red dot; its word is on hover and for assistive technology.
-    expect(within(api).getByText('Down').className).toBe('sr-only')
+    expect(within(api).getByText('Down').className).toContain('sr-only')
     expect(dotOf(api).dataset.tone).toBe('bad')
     expect(dotOf(api).title).toBe('Down')
     const web = view.getByRole('link', { name: /web/ })
-    expect(within(web).getByText('Up').className).toBe('sr-only')
+    expect(within(web).getByText('Up').className).toContain('sr-only')
     expect(dotOf(web).dataset.tone).toBe('ok')
     // A service nothing checks is not called up.
     const blog = view.getByRole('link', { name: /blog/ })
@@ -253,7 +253,7 @@ describe('the tree', () => {
     expect(dotOf(api).dataset.tone).toBe('bad')
     // Up and reachable: a green dot, nothing added.
     const blog = view.getByRole('link', { name: /blog/ })
-    expect(within(blog).getByText('Up').className).toBe('sr-only')
+    expect(within(blog).getByText('Up').className).toContain('sr-only')
     expect(dotOf(blog).dataset.tone).toBe('ok')
     expect(blog.textContent).not.toContain('reachable')
   })
@@ -415,7 +415,7 @@ describe('the Server row', () => {
     await waitFor(() =>
       expect(
         within(serverRow(healthy.view)).getByText('Healthy').className
-      ).toBe('sr-only')
+      ).toContain('sr-only')
     )
   })
 
