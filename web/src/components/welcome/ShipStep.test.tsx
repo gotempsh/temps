@@ -239,9 +239,12 @@ test('an older project redeployed onto the first page is not offered as new', as
 /** The sample's API: creating it, deploying it, and its environment. */
 function sampleApi() {
   const state = {
-    // The production environment's live deployment: none until it is set.
-    current: null as number | null,
-    environmentsFail: false,
+    // The sample's deployment, as the tracker and the step read it.
+    status: 'running' as 'running' | 'completed',
+    // The environment's current deployment. The server sets it before the
+    // proxy confirms the route, so it may run ahead of `status`.
+    pointer: null as number | null,
+    lookupFails: false,
     created: [] as unknown[],
     deployed: [] as unknown[],
     // Holds the create request open until released, when set.
@@ -261,35 +264,36 @@ function sampleApi() {
       return jsonResponse(sampleProject)
     },
     'GET /projects/5/environments': () =>
-      state.environmentsFail
-        ? jsonResponse(
-            { title: 'Unavailable', detail: 'Database is down' },
-            503
-          )
-        : jsonResponse([
-            {
-              id: 7,
-              project_id: 5,
-              name: 'production',
-              slug: 'production',
-              is_preview: false,
-              current_deployment_id: state.current,
-            },
-          ]),
+      jsonResponse([
+        {
+          id: 7,
+          project_id: 5,
+          name: 'production',
+          slug: 'production',
+          is_preview: false,
+          current_deployment_id: state.pointer,
+        },
+      ]),
     'POST /projects/5/environments/7/deploy/image': async (request) => {
       state.deployed.push(await request.json())
       return jsonResponse({ id: 9 })
     },
-    'GET /projects/by-slug/hello-temps': () => jsonResponse(sampleProject),
-    // What the tracker follows: running until the environment serves it.
+    'GET /projects/by-slug/hello-temps': () =>
+      state.lookupFails
+        ? jsonResponse(
+            { title: 'Unavailable', detail: 'Database is down' },
+            503
+          )
+        : jsonResponse(sampleProject),
+    // What the tracker and the step follow.
     'GET /projects/5/last-deployment': () =>
       jsonResponse({
         deployment: {
           id: 9,
           project_id: 5,
           environment_id: 7,
-          status: state.current === null ? 'running' : 'completed',
-          is_current: state.current !== null,
+          status: state.status,
+          is_current: state.status === 'completed',
           created_at: 1_700_000_000_000,
           url: 'hello-temps-9.example.test',
           environment: {
@@ -337,7 +341,19 @@ test('without an agent, the sample leads, is followed in place, and the step is 
   expect(patches).toEqual([])
   expect(continued).toBe(0)
 
-  sample.state.current = 9
+  // The environment already points at it while the proxy confirms the
+  // route, which can still time out and be set back: not live yet.
+  sample.state.pointer = 9
+  await act(() => client.refetchQueries())
+  // Give a wrong answer the time to render.
+  await act(() => new Promise((resolve) => setTimeout(resolve, 50)))
+  expect(view.queryByText('The sample is live.')).toBeNull()
+  expect(view.getByText('Continue opens once the sample is live.')).toBeTruthy()
+  expect(
+    view.getByRole('button', { name: 'Continue' }).getAttribute('aria-disabled')
+  ).toBe('true')
+
+  sample.state.status = 'completed'
   await act(() => client.refetchQueries())
   await view.findByText('The sample is live.')
   fireEvent.click(view.getByRole('button', { name: 'Continue' }))
@@ -374,7 +390,8 @@ test('picking another choice while the sample is being created does not offer a 
 
 test('after a reload, the sample in the URL is followed again, not deployed again', async () => {
   const sample = sampleApi()
-  sample.state.current = 9
+  sample.state.status = 'completed'
+  sample.state.pointer = 9
   const { api, patches } = mock('connected', () => [], {}, sample.routes)
   let continued = 0
   const { view } = renderStep(
@@ -400,7 +417,7 @@ test('after a reload, the sample in the URL is followed again, not deployed agai
 
 test('a failed liveness check says so and can be retried, instead of looking like waiting', async () => {
   const sample = sampleApi()
-  sample.state.environmentsFail = true
+  sample.state.lookupFails = true
   const { api } = mock('missing', () => [], {}, sample.routes)
   const { view } = renderStep(
     undefined,
@@ -414,8 +431,8 @@ test('a failed liveness check says so and can be retried, instead of looking lik
     view.getByRole('button', { name: 'Continue' }).getAttribute('aria-disabled')
   ).toBe('true')
 
-  sample.state.environmentsFail = false
-  sample.state.current = 9
+  sample.state.lookupFails = false
+  sample.state.status = 'completed'
   fireEvent.click(view.getByRole('button', { name: 'Check again' }))
   await view.findByText('The sample is live.')
   expect(view.queryByRole('button', { name: 'Check again' })).toBeNull()

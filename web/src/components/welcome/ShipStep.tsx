@@ -7,6 +7,7 @@ import {
 } from '@/api/client/@tanstack/react-query.gen'
 import {
   getEnvironments,
+  getLastDeployment,
   getProjectBySlug,
   getProjects,
 } from '@/api/client/sdk.gen'
@@ -15,7 +16,7 @@ import { SampleDeployTracker } from '@/components/first-deploy/SampleDeployTrack
 import { Badge } from '@/components/ui/badge'
 import { CopyButton } from '@/components/ui/copy-button'
 import { problemDetail } from '@/lib/api-problem'
-import { sampleStartError } from '@/lib/first-deploy'
+import { firstDeployPhase, sampleStartError } from '@/lib/first-deploy'
 import { Button, Callout } from '@temps-sdk/ds'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
@@ -78,8 +79,10 @@ export function ShipStep({ onContinue }: { onContinue: () => void }) {
   const [picked, setPicked] = useState<Source | null>(null)
   const source: Source =
     picked ?? (agentConnected && !sample ? 'agent' : 'sample')
-  // Live once one of its environments serves a deployment: what marks the
-  // step done, as for a project the agent made.
+  // Live once its deployment completed, the moment the tracker shows its
+  // URL. Not the environment's current deployment: that is set before the
+  // proxy confirms the route, and set back if it never does. Polling goes on
+  // while it failed, so a retry from the tracker is followed too.
   const sampleLive = useQuery({
     queryKey: ['welcome', 'ship', 'sample-live', sample?.slug],
     enabled: sample !== null,
@@ -90,12 +93,12 @@ export function ShipStep({ onContinue }: { onContinue: () => void }) {
         signal,
         throwOnError: true,
       })
-      const { data } = await getEnvironments({
-        path: { project_id: project.id },
+      const { data } = await getLastDeployment({
+        path: { id: project.id },
         signal,
         throwOnError: true,
       })
-      return hasLiveEnvironment(data)
+      return firstDeployPhase(data.deployment?.status) === 'succeeded'
     },
     refetchInterval: (query) =>
       query.state.data === true ? false : SAMPLE_LIVE_POLL_MS,
