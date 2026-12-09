@@ -17,7 +17,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use sqlx::Connection;
 
-use super::{PostgresConfig, PostgresService};
+use super::project_login::{INITIALIZING_DATABASE_PREFIX, INSTALL_COMMON_EXTENSIONS};
+use super::{shell_escape, PostgresConfig, PostgresService};
 use crate::data_import::source::{
     parse_source_url, percent_encode_userinfo, scrub_secrets, SourceUrlRules,
 };
@@ -184,10 +185,25 @@ fn strip_server_column_options() -> String {
 const PSQL: &str = "psql --no-psqlrc --quiet --no-password --set ON_ERROR_STOP=1 \
      --dbname=\"$TEMPS_IMPORT_TARGET\" >/dev/null";
 
+const SCOPED_OWNER_FROM: &str = "FROM pg_catalog.pg_database database_entry
+    JOIN pg_catalog.pg_roles owner ON owner.oid = database_entry.datdba
+    JOIN pg_catalog.pg_auth_members membership ON membership.member = owner.oid
+    JOIN pg_catalog.pg_roles guard ON guard.oid = membership.roleid
+    WHERE guard.rolname = 'temps_project_login_guard'
+      AND owner.rolname ~ '^temps_project_[a-f0-9]{32}$'
+      AND NOT (owner.rolsuper OR owner.rolreplication OR owner.rolcreaterole OR owner.rolcreatedb OR owner.rolbypassrls)";
+
 /// The consumer: the dump, with server-managed column options dropped, into
-/// `psql`.
-fn consumer() -> String {
-    format!("{} | {PSQL}", strip_server_column_options())
+/// `psql`. On a scoped database, imported objects are created by its owner.
+pub(super) fn consumer() -> String {
+    let owner = shell_escape(&format!(
+        "SELECT pg_catalog.format('SET ROLE %I', owner.rolname)
+         {SCOPED_OWNER_FROM} AND database_entry.datname = pg_catalog.current_database()\n\\gexec"
+    ));
+    format!(
+        "{{ printf '%s\\n' {owner}; {}; }} | {PSQL}",
+        strip_server_column_options()
+    )
 }
 
 impl PostgresService {
@@ -337,6 +353,20 @@ impl PostgresService {
             } else {
                 format!("DROP DATABASE IF EXISTS \"{database}\"")
             };
+            let owner: Option<String> = sqlx::query_scalar(&format!(
+                "SELECT owner.rolname::text {SCOPED_OWNER_FROM} AND database_entry.datname = $1"
+            ))
+            .bind(database)
+            .fetch_optional(&mut admin)
+            .await
+            .map_err(|e| sql_error(service, "identify the project's database owner", &pg, e))?;
+            if let Some(owner) = owner {
+                return self
+                    .replace_scoped_import_database(
+                        service, &pg, &mut admin, database, &owner, &drop,
+                    )
+                    .await;
+            }
             sqlx::query(&drop)
                 .execute(&mut admin)
                 .await
@@ -354,6 +384,68 @@ impl PostgresService {
                     e.to_string(),
                 )
             })
+    }
+
+    async fn replace_scoped_import_database(
+        &self,
+        service: &str,
+        pg: &PostgresConfig,
+        admin: &mut sqlx::PgConnection,
+        database: &str,
+        owner: &str,
+        drop: &str,
+    ) -> Result<(), DataImportError> {
+        let staging = format!(
+            "{INITIALIZING_DATABASE_PREFIX}{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let failed = |error| {
+            sql_error(
+                service,
+                "replace the database with the project owner",
+                pg,
+                error,
+            )
+        };
+        sqlx::query(&format!("CREATE DATABASE \"{staging}\" OWNER \"{owner}\""))
+            .execute(&mut *admin)
+            .await
+            .map_err(failed)?;
+        let result = async {
+            sqlx::query(&format!(
+                "REVOKE CONNECT ON DATABASE \"{staging}\" FROM PUBLIC"
+            ))
+            .execute(&mut *admin)
+            .await
+            .map_err(failed)?;
+            let mut connection = self.import_connect(service, pg, &staging).await?;
+            sqlx::query(INSTALL_COMMON_EXTENSIONS)
+                .execute(&mut connection)
+                .await
+                .map_err(failed)?;
+            connection.close().await.map_err(failed)?;
+            sqlx::query(drop)
+                .execute(&mut *admin)
+                .await
+                .map_err(failed)?;
+            sqlx::query(&format!(
+                "ALTER DATABASE \"{staging}\" RENAME TO \"{database}\""
+            ))
+            .execute(&mut *admin)
+            .await
+            .map_err(failed)?;
+            Ok(())
+        }
+        .await;
+        if result.is_err() {
+            if let Err(error) = sqlx::query(&format!("DROP DATABASE IF EXISTS \"{staging}\""))
+                .execute(&mut *admin)
+                .await
+            {
+                tracing::warn!(service, database, staging, error = %failed(error), "Could not remove the failed PostgreSQL import preparation database");
+            }
+        }
+        result
     }
 }
 

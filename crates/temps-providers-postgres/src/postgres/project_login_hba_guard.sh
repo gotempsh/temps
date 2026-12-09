@@ -30,6 +30,10 @@ project_login_guarded_hba() {
     printf '%s\n' "local all $selector reject" "host all $selector all reject" \
         "local replication $selector reject" "host replication $selector all reject" \
         '# temps-project-login guard end'
+    project_login_operator_hba "$1"
+}
+
+project_login_operator_hba() {
     awk '
         /^# temps-project-login (temps_project_[a-f0-9]+|guard) begin$/ { skip = 1 }
         !skip { print }

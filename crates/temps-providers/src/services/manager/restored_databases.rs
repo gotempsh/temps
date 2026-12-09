@@ -595,6 +595,12 @@ impl ExternalServiceManager {
         project_id: i32,
         provisioning: DatabaseProvisioningConfig,
     ) -> Result<ProjectServiceInfo, ExternalServiceError> {
+        let _assignment_guard = self
+            .project_database_assignment_locks
+            .for_service(service_id)
+            .await
+            .lock_owned()
+            .await;
         let service_info = self.get_service_info(service_id).await?;
         provisioning.validate(
             service_id,

@@ -227,6 +227,16 @@ impl ExternalServiceManager {
 
         let claims = claims.clone();
         let provisioning_by_service = provisioning_by_service.clone();
+        let mut assignment_guards = Vec::with_capacity(ordered_service_ids.len());
+        for &service_id in &ordered_service_ids {
+            assignment_guards.push(
+                self.project_database_assignment_locks
+                    .for_service(service_id)
+                    .await
+                    .lock_owned()
+                    .await,
+            );
+        }
         self.db
             .transaction::<_, Vec<project_services::Model>, ExternalServiceError>(|txn| {
                 Box::pin(async move {

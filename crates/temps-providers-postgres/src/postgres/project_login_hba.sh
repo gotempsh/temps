@@ -50,7 +50,7 @@ if [ "$version" -lt 160000 ] && [ -n "$TEMPS_PROJECT_ROLE" ]; then
         /^# temps-project-login (temps_project_[a-z0-9_]+|guard) begin$/ { skip = 1 }
         !skip { sub(/#.*/, ""); print }
         /^# temps-project-login (temps_project_[a-z0-9_]+|guard) end$/ { skip = 0 }
-    ' "$hba" | grep -Eq '"(all|sameuser|samerole|samegroup|replication)"|@'; then
+    ' "$hba" | grep -Eq '"(all|sameuser|samerole|samegroup|replication)"|"\+|@'; then
         echo 'Cannot derive PostgreSQL 15 project login rules from quoted selectors or external lists' >&2
         exit 1
     fi
@@ -71,10 +71,29 @@ FROM pg_hba_file_rules r
 CROSS JOIN LATERAL (
     SELECT string_agg(format('"%s"', name), ',' ORDER BY name) AS names
     FROM application_databases
-    WHERE ('all' = ANY(r.database) OR name = ANY(r.database))
-        AND name <> 'replication'
+    WHERE name <> 'replication'
+        AND (
+            'all' = ANY(r.database) OR name = ANY(r.database)
+            OR ('sameuser' = ANY(r.database) AND name = :'role')
+            OR (
+                r.database && ARRAY['samerole', 'samegroup']
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_roles g
+                    WHERE g.rolname = name
+                        AND (g.rolname = 'temps_project_login_guard' OR pg_catalog.pg_has_role(:'role', g.oid, 'MEMBER'))
+                )
+            )
+        )
 ) scoped
-WHERE ('all' = ANY(r.user_name) OR :'role' = ANY(r.user_name))
+WHERE (
+        'all' = ANY(r.user_name) OR :'role' = ANY(r.user_name)
+        OR '+temps_project_login_guard' = ANY(r.user_name)
+        OR EXISTS (
+            SELECT 1 FROM pg_catalog.pg_roles g
+            WHERE ('+' || g.rolname) = ANY(r.user_name)
+                AND pg_catalog.pg_has_role(:'role', g.oid, 'MEMBER')
+        )
+    )
     AND scoped.names IS NOT NULL AND r.error IS NULL
     AND r.line_number = ANY(string_to_array(:'operators_rules', ',')::integer[])
 ORDER BY r.line_number;
@@ -90,17 +109,21 @@ next=$(mktemp "$hba.temps-project-next.XXXXXX")
 blocks=$(mktemp "$hba.temps-project-blocks.XXXXXX")
 trap 'rm -f -- "$next" "$backup" "$blocks"' EXIT
 cat "$hba" > "$backup"
-{
-    if [ -n "$TEMPS_PROJECT_ROLE" ]; then
-        printf '%s\n' "$begin" "$TEMPS_PROJECT_HBA_RULES" "$end"
-    fi
-    awk -v begin="$begin" -v end="$end" '
-        $0 == begin { skip = 1; next }
-        $0 == end { skip = 0; next }
-        !skip { print }
-        END { if (skip) exit 1 }
-    ' "$backup"
-} > "$blocks"
+if [ "${TEMPS_RESET_PROJECT_HBA:-}" = 1 ]; then
+    project_login_operator_hba "$backup" > "$blocks"
+else
+    {
+        if [ -n "$TEMPS_PROJECT_ROLE" ]; then
+            printf '%s\n' "$begin" "$TEMPS_PROJECT_HBA_RULES" "$end"
+        fi
+        awk -v begin="$begin" -v end="$end" '
+            $0 == begin { skip = 1; next }
+            $0 == end { skip = 0; next }
+            !skip { print }
+            END { if (skip) exit 1 }
+        ' "$backup"
+    } > "$blocks"
+fi
 project_login_guarded_hba "$blocks" "$((version / 10000))" > "$next"
 mv -f -- "$next" "$hba"
 

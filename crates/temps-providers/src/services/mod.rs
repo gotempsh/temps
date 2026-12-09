@@ -186,7 +186,10 @@ pub struct ExternalServiceManager {
     /// mode they create the container with (ADR 093), so they never
     /// interleave and none acts on a stale setting. Taken before a
     /// container's recreate lock, never after.
-    service_tls_locks: Arc<manager::ServiceTlsLocks>,
+    service_tls_locks: Arc<manager::ServiceLocks>,
+    /// Keep a link's database assignment stable from validation through
+    /// scoped provisioning, without holding a database transaction open.
+    project_database_assignment_locks: Arc<manager::ServiceLocks>,
     /// The control plane's cluster resolver address (ADR-024), published by
     /// the deployer's probe only while cluster DNS is enabled and the
     /// resolver answers. Empty otherwise, and on processes that run no
@@ -245,6 +248,7 @@ impl ExternalServiceManager {
             dns_registry,
             reconciler_shutdowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             service_tls_locks: Arc::default(),
+            project_database_assignment_locks: Arc::default(),
             cluster_dns_slot: Arc::new(std::sync::RwLock::new(None)),
             worker_credentials,
             cpu_limits_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -274,6 +278,7 @@ impl ExternalServiceManager {
             dns_registry,
             reconciler_shutdowns: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             service_tls_locks: Arc::default(),
+            project_database_assignment_locks: Arc::default(),
             cluster_dns_slot: Arc::new(std::sync::RwLock::new(None)),
             worker_credentials,
             cpu_limits_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),

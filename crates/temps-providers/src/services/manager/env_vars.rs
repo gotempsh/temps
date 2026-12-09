@@ -292,6 +292,17 @@ impl ExternalServiceManager {
                 service_type: service.service_type.clone(),
             }
         })?;
+        let assignment_guard = if service_type == ServiceType::Postgres {
+            Some(
+                self.project_database_assignment_locks
+                    .for_service(service_id_val)
+                    .await
+                    .lock_owned()
+                    .await,
+            )
+        } else {
+            None
+        };
 
         // Verify service is linked to project
         let link = project_services::Entity::find()
@@ -353,6 +364,7 @@ impl ExternalServiceManager {
         } else {
             None
         };
+        let _assignment_guard = assignment_guard.filter(|_| scoped_postgres.is_some());
         let project_login = if let Some(settings) = scoped_postgres {
             self.check_project_database_assignment(service_id_val, project_id, &resource_name)
                 .await?;
@@ -1508,7 +1520,7 @@ fn cluster_app_env_vars(
 
 /// The running data members (not the monitor) whose node is not in `lost`,
 /// in the order drivers try them.
-fn reachable_data_members<'a>(
+pub(super) fn reachable_data_members<'a>(
     members: &'a [ServiceMemberInfo],
     lost: &HashMap<i32, super::node_loss::LostNode>,
 ) -> Vec<&'a ServiceMemberInfo> {

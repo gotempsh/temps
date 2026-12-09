@@ -715,6 +715,8 @@ const NODE_APP_AUTH_SNIPPET: &str = r#"(
       echo "temps: keeping md5 for the application pg_hba rules on port $NODE_PORT: $MD5_ROLES login role(s) store an MD5 password hash, which scram-sha-256 would refuse; reset those passwords with password_encryption = scram-sha-256 and restart this member to switch" >&2
     fi
     if [ -f "$HBA" ]; then
+      exec 9>>/tmp/temps-fence.lock
+      flock -w 15 9 || exit 1
       APP_HBA=$(mktemp "$PGDATA/.temps-hba-app.XXXXXX")
       sed -E "s#${APP_RULE}#\\1${APP_AUTH}\\5#" "$HBA" > "$APP_HBA"
       if ! cmp -s "$HBA" "$APP_HBA"; then

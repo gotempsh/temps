@@ -22,10 +22,28 @@ const INSTALL_HBA: &str = concat!(
     include_str!("project_login_hba.sh")
 );
 const ADOPT_DATABASE_OBJECTS: &str = include_str!("project_login_adopt.sql");
+const COPY_DEFAULT_GRANTS: &str = include_str!("project_login_default_grants.sql");
+const ADOPT_DATABASE_CONNECT: &str = include_str!("project_login_adopt_connect.sql");
 const ROLE_PREFIX: &str = "temps_project_";
 const GUARD_ROLE: &str = "temps_project_login_guard";
 const STANDALONE_PORT: u16 = 5432;
-const INITIALIZING_DATABASE_PREFIX: &str = "temps_project_init_";
+pub(super) const INITIALIZING_DATABASE_PREFIX: &str = "temps_project_init_";
+pub(super) const INSTALL_COMMON_EXTENSIONS: &str = r#"
+    DO $temps$
+    DECLARE
+        extension_name text;
+    BEGIN
+        PERFORM pg_catalog.set_config('search_path', 'pg_catalog', true);
+        FOR extension_name IN
+            SELECT name FROM pg_available_extensions
+            WHERE name IN ('pgcrypto', 'uuid-ossp', 'pg_trgm', 'vector')
+            ORDER BY name
+        LOOP
+            EXECUTE format('CREATE EXTENSION IF NOT EXISTS %I WITH SCHEMA public', extension_name);
+        END LOOP;
+    END
+    $temps$;
+"#;
 const SERVER_IDENTITY_SQL: &str = concat!(
     "SELECT system_identifier::text || ':' || ",
     "(EXTRACT(EPOCH FROM pg_catalog.pg_postmaster_start_time()) * 1000000)::bigint::text ",
@@ -459,6 +477,12 @@ impl ProjectLoginAccess {
             }
         }
         let outcome = async {
+            bootstrap
+                .batch_execute(&format!(
+                    "REVOKE CONNECT ON DATABASE \"{staging}\" FROM PUBLIC"
+                ))
+                .await
+                .map_err(failed)?;
             let admin = server.connect(&staging).await?;
             Self::install_extensions(&admin, &staging).await?;
             drop(admin);
@@ -595,28 +619,10 @@ impl ProjectLoginAccess {
     /// allowing the project login to connect to it. Do not retry on a live
     /// project database where application roles can already create objects.
     pub async fn install_extensions(admin: &Client, database: &str) -> Result<()> {
-        // PostgreSQL uses the extension name "vector" for pgvector. Its
-        // control files are installed only in the images that include it.
+        // PostgreSQL uses the extension name "vector" for pgvector. Images
+        // can omit individual extension control files.
         admin
-            .batch_execute(
-                r#"
-                BEGIN;
-                SET LOCAL search_path = pg_catalog;
-                CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public;
-                CREATE EXTENSION IF NOT EXISTS "uuid-ossp" WITH SCHEMA public;
-                CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;
-                DO $temps$
-                BEGIN
-                    IF EXISTS (
-                        SELECT 1 FROM pg_available_extensions WHERE name = 'vector'
-                    ) THEN
-                        CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;
-                    END IF;
-                END
-                $temps$;
-                COMMIT;
-                "#,
-            )
+            .batch_execute(INSTALL_COMMON_EXTENSIONS)
             .await
             .map_err(|error| {
                 EngineError::engine_failure(
@@ -692,11 +698,25 @@ impl ProjectLoginAccess {
             };
             transaction.batch_execute(&command).await.map_err(failed)?;
         }
+        if current_owner.as_deref() == Some(previous_owner) {
+            let grants = transaction
+                .query(COPY_DEFAULT_GRANTS, &[&previous_owner, &self.role])
+                .await
+                .map_err(failed)?;
+            for grant in grants {
+                let command: String = grant.try_get("command").map_err(failed)?;
+                transaction.batch_execute(&command).await.map_err(failed)?;
+            }
+        }
         transaction
             .batch_execute(&format!(
                 "ALTER DATABASE \"{database}\" OWNER TO \"{}\"",
                 self.role
             ))
+            .await
+            .map_err(failed)?;
+        transaction
+            .batch_execute(ADOPT_DATABASE_CONNECT)
             .await
             .map_err(failed)?;
         transaction.commit().await.map_err(failed)
@@ -790,6 +810,7 @@ impl ProjectLoginAccess {
             ("TEMPS_PROJECT_ROLE".into(), String::new()),
             ("TEMPS_PROJECT_DATABASES".into(), String::new()),
             ("TEMPS_PROJECT_HBA_RULES".into(), String::new()),
+            ("TEMPS_RESET_PROJECT_HBA".into(), "1".into()),
         ]);
         run_exec_as(
             docker,
@@ -883,6 +904,7 @@ impl ProjectLoginAccess {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::data_import::{DataImportEngine, TargetPreparation};
     use temps_test_containers::TestContainerExt;
     use testcontainers::{
         core::{ContainerPort, WaitFor},
@@ -1088,7 +1110,10 @@ mod tests {
             .unwrap();
         legacy
             .batch_execute(
-                "CREATE SCHEMA application;
+                "CREATE ROLE reporting LOGIN PASSWORD 'test-reporting-password';
+                 CREATE SCHEMA application;
+                 GRANT USAGE ON SCHEMA application TO reporting;
+                 ALTER DEFAULT PRIVILEGES IN SCHEMA application GRANT SELECT ON TABLES TO reporting;
                  CREATE TABLE application.existing (
                     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY
                  );
@@ -1120,10 +1145,23 @@ mod tests {
         scoped
             .batch_execute(
                 "ALTER TABLE application.existing ADD COLUMN migrated boolean NOT NULL DEFAULT true;
-                 INSERT INTO application.existing DEFAULT VALUES;",
+                 INSERT INTO application.existing DEFAULT VALUES;
+                 CREATE TABLE application.after_switch (value text);
+                 INSERT INTO application.after_switch VALUES ('after switch');",
             )
             .await
             .unwrap();
+        let reporting = connect(port, "reporting", "test-reporting-password", "legacy")
+            .await
+            .unwrap();
+        assert_eq!(
+            reporting
+                .query_one("SELECT value FROM application.after_switch", &[])
+                .await
+                .unwrap()
+                .get::<_, String>(0),
+            "after switch"
+        );
         // The connection that was open during the switch keeps its old
         // credentials. A deployment that rolls back can also reconnect as
         // the administrator, including to tables the project now owns.
@@ -1173,6 +1211,103 @@ mod tests {
         assert!(connect(port, alpha.role(), "test-scoped-password", "beta")
             .await
             .is_err());
+
+        root.batch_execute("DROP DATABASE alpha WITH (FORCE)")
+            .await
+            .unwrap();
+        let replacement = server
+            .prepare("alpha", Uuid::from_u128(4), false, &identity)
+            .await
+            .unwrap();
+        replacement
+            .access
+            .install(
+                &docker,
+                container.id(),
+                "postgres",
+                "test-admin-password",
+                5432,
+                Some(&identity),
+            )
+            .await
+            .unwrap();
+        replacement.enable("test-scoped-password").await.unwrap();
+        let old_owner_can_connect = root
+            .query_one(
+                "SELECT has_database_privilege($1, 'alpha', 'CONNECT')",
+                &[&alpha.role()],
+            )
+            .await
+            .unwrap()
+            .get::<_, bool>(0);
+        assert!(!old_owner_can_connect);
+        assert!(connect(port, alpha.role(), "test-scoped-password", "alpha")
+            .await
+            .is_err());
+
+        let service =
+            PostgresService::new("test-postgres".into(), std::sync::Arc::new(docker.clone()));
+        let config = ServiceConfig {
+            name: "test-postgres".into(),
+            service_type: crate::externalsvc::ServiceType::Postgres,
+            version: None,
+            parameters: serde_json::json!({
+                "host": "127.0.0.1",
+                "port": port.to_string(),
+                "database": "postgres",
+                "username": "postgres",
+                "password": "test-admin-password",
+            }),
+        };
+        service
+            .prepare_target(&config, "alpha_preview", TargetPreparation::Recreate, None)
+            .await
+            .unwrap();
+        let consumer = super::super::data_import::consumer();
+        run_exec_as(
+            &docker,
+            container.id(),
+            vec!["sh".into(), "-c".into(), format!(
+                "printf '%s\\n' 'BEGIN;' 'CREATE TABLE restored (value int);' 'COMMIT;' | {consumer}"
+            )],
+            Some(vec![
+                "TEMPS_IMPORT_TARGET=postgres://postgres:test-admin-password@127.0.0.1:5432/alpha_preview".into(),
+            ]),
+            Duration::from_secs(30),
+            Some("postgres"),
+        )
+        .await
+        .unwrap();
+        let imported = connect(port, alpha.role(), "test-scoped-password", "alpha_preview")
+            .await
+            .unwrap();
+        imported
+            .batch_execute("ALTER TABLE restored ADD COLUMN notes text")
+            .await
+            .unwrap();
+
+        if tag.starts_with("15") {
+            run("sed -i '1i host all +temps_project_login_guard all reject' \"$PGDATA/pg_hba.conf\"")
+                .await
+                .unwrap();
+            ProjectLoginAccess::new(Uuid::from_u128(1), ["alpha_preview"])
+                .unwrap()
+                .install(
+                    &docker,
+                    container.id(),
+                    "postgres",
+                    "test-admin-password",
+                    5432,
+                    Some(&identity),
+                )
+                .await
+                .unwrap();
+            assert!(
+                connect(port, alpha.role(), "test-scoped-password", "alpha_preview")
+                    .await
+                    .is_err()
+            );
+        }
     }
 
     #[tokio::test]

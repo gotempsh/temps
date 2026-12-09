@@ -403,6 +403,13 @@ impl PostgresService {
             crate::dump_filter::PG_DUMPALL_RESTORE_FILTER_AWK
         );
         let cmd = if cluster_dump {
+            super::project_login::ProjectLoginAccess::install_restore_guard(
+                docker,
+                container_name,
+                username,
+                password,
+            )
+            .await?;
             vec!["sh", "-c", CLUSTER_DUMP_RESTORE_SCRIPT]
         } else {
             vec![
@@ -464,7 +471,18 @@ impl PostgresService {
             container_name,
             inspect.exit_code,
             &stderr_tail,
-        )
+        )?;
+        if cluster_dump {
+            super::project_login::ProjectLoginAccess::restore_database_rules(
+                docker,
+                container_name,
+                username,
+                password,
+                "postgres",
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     /// Restore a custom-format pg_dump backup via pg_restore inside the container.
@@ -2139,6 +2157,20 @@ mod tests {
             // backup format) restores over the live server while an
             // application holds the database open.
             run_exec(&docker, &container, psql("CREATE DATABASE orders"), None, timeout).await?;
+            let project_role = "temps_project_00000000000000000000000000000001";
+            run_exec(
+                &docker,
+                &container,
+                psql(&format!(
+                    "CREATE ROLE temps_project_login_guard NOLOGIN;
+                     CREATE ROLE {project_role} LOGIN;
+                     GRANT temps_project_login_guard TO {project_role};
+                     ALTER DATABASE orders OWNER TO {project_role};"
+                )),
+                None,
+                timeout,
+            )
+            .await?;
             let orders = |sql: &str| {
                 vec!["psql".to_string(), "-U".to_string(), "postgres".to_string(), "-d".to_string(), "orders".to_string(), "-tAc".to_string(), sql.to_string()]
             };
@@ -2211,6 +2243,18 @@ mod tests {
                 .await?
                 .output;
             anyhow::ensure!(allowed.trim().ends_with('t'), "a restored database refuses connections: {allowed}");
+            let as_project = |database: &str| {
+                ["psql", "-Xw", "-U", project_role, "-d", database, "-tAc", "SELECT 1"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect()
+            };
+            run_exec(&docker, &container, as_project("orders"), None, timeout).await?;
+            let peer = run_exec(&docker, &container, as_project("postgres"), None, timeout).await;
+            anyhow::ensure!(
+                matches!(&peer, Err(EngineError::ContainerExec { reason, .. }) if reason.contains("pg_hba.conf rejects connection")),
+                "the restored project login was not rejected by the database connection rules: {peer:?}"
+            );
             Ok((plain, custom))
         }
         .await;

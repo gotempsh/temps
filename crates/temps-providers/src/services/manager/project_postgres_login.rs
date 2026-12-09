@@ -6,11 +6,12 @@
 use crate::services::*;
 use sea_orm::{
     sea_query::{LockType, OnConflict},
-    ConnectionTrait, EntityTrait, QuerySelect, Set, TransactionTrait,
+    ConnectionTrait, DatabaseBackend, EntityTrait, QuerySelect, Set, Statement, TransactionTrait,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use temps_entities::{
     project_postgres_login_settings, project_postgres_logins, project_services, projects,
+    service_member_postgres_login_guards as member_guards,
 };
 use temps_providers_postgres::postgres::project_login::{
     cluster_start_guard_installer, project_login_identity_command, ProjectLoginAccess,
@@ -33,6 +34,33 @@ pub(super) fn can_adopt_database(
         .get(service_id.to_string())
         .and_then(serde_json::Value::as_array)
         .is_some_and(|names| names.iter().any(|name| name.as_str() == Some(database)))
+}
+
+fn first_unguarded_unavailable_member<'a>(
+    members: &[&'a ServiceMemberInfo],
+    reachable_ids: &BTreeSet<i32>,
+    guards: &BTreeMap<i32, member_guards::Model>,
+) -> Option<&'a ServiceMemberInfo> {
+    members.iter().copied().find(|member| {
+        !reachable_ids.contains(&member.id)
+            && !guards
+                .get(&member.id)
+                .is_some_and(member_guards::Model::is_guarded)
+    })
+}
+
+fn bind_member_container(
+    member: &ServiceMemberInfo,
+    guards: &BTreeMap<i32, member_guards::Model>,
+) -> ServiceMemberInfo {
+    let mut target = member.clone();
+    if let Some(id) = guards
+        .get(&member.id)
+        .and_then(|guard| guard.container_id.as_ref())
+    {
+        target.container_name = id.clone();
+    }
+    target
 }
 
 impl ExternalServiceManager {
@@ -89,11 +117,31 @@ impl ExternalServiceManager {
             .iter()
             .filter(|member| member.is_data_member())
             .collect();
-        let installed_members: BTreeSet<_> = data_members.iter().map(|member| member.id).collect();
-        if installed_members.is_empty() {
+        let member_ids: BTreeSet<_> = data_members.iter().map(|member| member.id).collect();
+        if member_ids.is_empty() {
             return Err(failed(format!(
                 "PostgreSQL cluster {} has no data members for project login provisioning",
                 service.id
+            )));
+        }
+        let guards = self.postgres_login_member_guards(&member_ids).await?;
+        let lost = self
+            .lost_nodes(data_members.iter().filter_map(|member| member.node_id))
+            .await?;
+        let reachable: Vec<_> = super::env_vars::reachable_data_members(&members, &lost)
+            .into_iter()
+            .filter(|member| member.is_data_member())
+            .collect();
+        let reachable_ids = reachable.iter().map(|member| member.id).collect();
+        // A protected standby rejects a login replayed from WAL until it
+        // has that login's rules. An unverified standby could admit it
+        // through a general rule as soon as it returns.
+        if let Some(member) =
+            first_unguarded_unavailable_member(&data_members, &reachable_ids, &guards)
+        {
+            return Err(failed(format!(
+                "PostgreSQL cluster {} cannot verify login protection on unavailable member '{}'. Bring this member online before deploying with a project login",
+                service.id, member.container_name
             )));
         }
         let writer = self
@@ -105,10 +153,17 @@ impl ExternalServiceManager {
                     service.id
                 ))
             })?;
+        if !reachable_ids.contains(&writer.id) {
+            return Err(failed(format!(
+                "PostgreSQL cluster {} changed its writer during project login provisioning. Retry the deployment",
+                service.id
+            )));
+        }
+        let writer_container = bind_member_container(&writer, &guards);
         let (host, port) = self.stored_member_endpoint(service.id, &writer).await?;
         let (command, environment) = project_login_identity_command(user, password, port);
         let (exit, identity, stderr) = self
-            .exec_in_member_with_env(&writer, command, Some("postgres"), environment)
+            .exec_in_member_with_env(&writer_container, command, Some("postgres"), environment)
             .await?;
         if exit != 0 {
             return Err(failed(format!(
@@ -124,10 +179,20 @@ impl ExternalServiceManager {
             ))
         })?;
         let installer = cluster_start_guard_installer();
-        for member in &data_members {
+        let targets: Vec<_> = reachable
+            .iter()
+            .map(|&member| (member, bind_member_container(member, &guards)))
+            .collect();
+        for (member, target) in &targets {
+            if guards
+                .get(&member.id)
+                .is_some_and(member_guards::Model::is_guarded)
+            {
+                continue;
+            }
             let (exit, _, stderr) = self
                 .exec_in_member_with_env(
-                    member,
+                    target,
                     vec!["sh".into(), "-c".into(), installer.clone()],
                     Some("0"),
                     HashMap::new(),
@@ -159,7 +224,8 @@ impl ExternalServiceManager {
                     ))
                 })
             })?;
-        for member in data_members {
+        let mut verified = Vec::new();
+        for (member, target) in targets {
             let port = member
                 .port
                 .and_then(|port| u16::try_from(port).ok())
@@ -177,14 +243,41 @@ impl ExternalServiceManager {
                 system_identifier
             };
             environment.insert("TEMPS_PROJECT_POSTGRES_IDENTITY".into(), expected.into());
-            let (exit, _, stderr) = self
-                .exec_in_member_with_env(member, command, Some("postgres"), environment)
-                .await?;
-            if exit != 0 {
-                return Err(failed(format!(
-                    "Could not update the project login rules on PostgreSQL member {}: {stderr}",
-                    member.container_name
-                )));
+            let result = self
+                .exec_in_member_with_env(&target, command, Some("postgres"), environment)
+                .await
+                .and_then(|(exit, _, stderr)| {
+                    if exit == 0 {
+                        Ok(())
+                    } else {
+                        Err(failed(format!(
+                            "Could not update the project login rules on PostgreSQL member {}: {stderr}",
+                            member.container_name
+                        )))
+                    }
+                });
+            if let Err(error) = result {
+                if member.id != writer.id
+                    && guards
+                        .get(&member.id)
+                        .is_some_and(member_guards::Model::is_guarded)
+                {
+                    tracing::warn!(
+                        service_id = service.id,
+                        member_id = member.id,
+                        %error,
+                        "Could not refresh project login rules on a protected PostgreSQL standby"
+                    );
+                    continue;
+                }
+                return Err(error);
+            }
+            if let Some(container_id) = guards
+                .get(&member.id)
+                .filter(|guard| !guard.is_guarded())
+                .and_then(|guard| guard.container_id.as_deref())
+            {
+                verified.push(serde_json::json!({ "id": member.id, "container_id": container_id }));
             }
         }
         let current_members: BTreeSet<_> = self
@@ -194,12 +287,20 @@ impl ExternalServiceManager {
             .filter(ServiceMemberInfo::is_data_member)
             .map(|member| member.id)
             .collect();
-        if current_members != installed_members {
+        let current_guards = self.postgres_login_member_guards(&current_members).await?;
+        if current_members != member_ids
+            || current_guards
+                .iter()
+                .map(|(id, guard)| (id, &guard.container_id))
+                .ne(guards.iter().map(|(id, guard)| (id, &guard.container_id)))
+        {
             return Err(failed(format!(
                 "PostgreSQL cluster {} changed its data members during project login provisioning. Retry the deployment",
                 service.id
             )));
         }
+        self.record_postgres_login_member_guards(service.id, verified)
+            .await?;
         let role = prepared.access.role().to_string();
         prepared.enable(&login.password).await.map_err(|error| {
             failed(format!(
@@ -208,6 +309,50 @@ impl ExternalServiceManager {
             ))
         })?;
         Ok(role)
+    }
+
+    async fn postgres_login_member_guards(
+        &self,
+        ids: &BTreeSet<i32>,
+    ) -> Result<BTreeMap<i32, member_guards::Model>, ExternalServiceError> {
+        Ok(member_guards::Entity::find()
+            .filter(member_guards::Column::Id.is_in(ids.iter().copied()))
+            .all(self.db.as_ref())
+            .await?
+            .into_iter()
+            .map(|guard| (guard.id, guard))
+            .collect())
+    }
+
+    async fn record_postgres_login_member_guards(
+        &self,
+        service_id: i32,
+        verified: Vec<serde_json::Value>,
+    ) -> Result<(), ExternalServiceError> {
+        if verified.is_empty() {
+            return Ok(());
+        }
+        let verified_count = verified.len() as u64;
+        let updated = self
+            .db
+            .execute(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE service_members AS member
+                 SET project_login_guard_container_id = checked.container_id
+                 FROM jsonb_to_recordset($1::jsonb) AS checked(id integer, container_id text)
+                 WHERE member.service_id = $2 AND member.id = checked.id
+                    AND member.container_id = checked.container_id",
+                [serde_json::Value::Array(verified).into(), service_id.into()],
+            ))
+            .await?;
+        if updated.rows_affected() != verified_count {
+            return Err(ExternalServiceError::InternalError {
+                reason: format!(
+                    "PostgreSQL cluster {service_id} replaced a member while recording its login protection. Retry the deployment"
+                ),
+            });
+        }
+        Ok(())
     }
 
     /// Existing projects have no settings row until someone opts in.
@@ -414,6 +559,7 @@ impl ExternalServiceManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::test_support::service_member_info;
 
     #[test]
     fn opt_in_only_authorizes_the_recorded_database_on_its_service() {
@@ -430,5 +576,59 @@ mod tests {
             10,
             "application_preview_extra"
         ));
+    }
+
+    #[test]
+    fn a_guarded_standby_can_be_unavailable_during_provisioning() {
+        let primary = service_member_info(1, "primary", "primary", "running");
+        let standby = service_member_info(2, "standby", "replica", "stopped");
+        let members = [&primary, &standby];
+        let reachable = BTreeSet::from([primary.id]);
+        let mut guards = BTreeMap::new();
+        assert_eq!(
+            first_unguarded_unavailable_member(&members, &reachable, &guards)
+                .map(|member| member.id),
+            Some(standby.id)
+        );
+
+        guards.insert(
+            standby.id,
+            member_guards::Model {
+                id: standby.id,
+                container_id: Some("guarded-container".into()),
+                project_login_guard_container_id: Some("guarded-container".into()),
+            },
+        );
+        assert!(first_unguarded_unavailable_member(&members, &reachable, &guards).is_none());
+        assert_eq!(
+            bind_member_container(&standby, &guards).container_name,
+            "guarded-container"
+        );
+
+        guards.get_mut(&standby.id).unwrap().container_id = Some("replacement-container".into());
+        assert_eq!(
+            first_unguarded_unavailable_member(&members, &reachable, &guards)
+                .map(|member| member.id),
+            Some(standby.id)
+        );
+    }
+
+    #[tokio::test]
+    async fn link_updates_wait_for_database_assignment() {
+        let db = sea_orm::MockDatabase::new(DatabaseBackend::Postgres).into_connection();
+        let manager = crate::services::test_support::control_plane_manager_with_db(Arc::new(db));
+        let assignment = manager
+            .project_database_assignment_locks
+            .for_service(4)
+            .await
+            .lock_owned()
+            .await;
+        let change = manager.set_link_database(4, 5, DatabaseProvisioningConfig::default());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), change)
+                .await
+                .is_err()
+        );
+        drop(assignment);
     }
 }

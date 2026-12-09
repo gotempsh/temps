@@ -12,10 +12,10 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
 import { problemDetail } from '@/lib/api-problem'
-import { SettingsSection } from '@temps-sdk/ds'
+import { SaveRow, SettingsSection } from '@temps-sdk/ds'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Database } from 'lucide-react'
-import { useId } from 'react'
+import { useId, useState } from 'react'
 import { toast } from 'sonner'
 
 export function ProjectPostgresLoginSettings({
@@ -27,9 +27,13 @@ export function ProjectPostgresLoginSettings({
   const queryClient = useQueryClient()
   const switchId = useId()
   const detailId = useId()
+  const [draft, setDraft] = useState<{ projectId: number; enabled: boolean }>()
   const path = { project_id: projectId }
   const options = getProjectPostgresLoginOptions({ path })
   const setting = useQuery(options)
+  const enabled =
+    draft?.projectId === projectId ? draft.enabled : setting.data?.enabled
+  const dirty = setting.data !== undefined && enabled !== setting.data.enabled
   const save = useMutation({
     ...setProjectPostgresLoginMutation(),
     onSuccess: (updated, request) => {
@@ -37,6 +41,12 @@ export function ProjectPostgresLoginSettings({
         path: request.path,
       })
       queryClient.setQueryData(queryKey, updated)
+      setDraft((current) =>
+        current?.projectId === request.path.project_id &&
+        current.enabled === request.body.enabled
+          ? undefined
+          : current
+      )
       void queryClient.invalidateQueries({ queryKey })
       toast.success('Login setting saved. Redeploy to apply it.')
     },
@@ -73,41 +83,54 @@ export function ProjectPostgresLoginSettings({
           </AlertDescription>
         </Alert>
       )}
-      {setting.data && (
-        <div className="flex items-start justify-between gap-4">
-          <div className="min-w-0 space-y-1">
-            <Label htmlFor={switchId}>Use a project login</Label>
-            <div
-              id={detailId}
-              className="space-y-1 text-sm text-muted-foreground"
-            >
-              <p>
-                {setting.data.enabled
-                  ? 'The next deployment will use a login that can connect only to this project’s databases. Turning it off restores the service administrator login.'
-                  : 'The next deployment will use the service administrator login. Turning this on transfers the project’s databases and app tables to a project login.'}
-              </p>
-              <p>
-                Changes apply at the next deployment. Open connections keep
-                their current login.
-              </p>
-              {!isAdmin && (
-                <p>An instance administrator can change this setting.</p>
-              )}
+      {enabled !== undefined && (
+        <>
+          <div className="flex items-start justify-between gap-4">
+            <div className="min-w-0 space-y-1">
+              <Label htmlFor={switchId}>Use a project login</Label>
+              <div
+                id={detailId}
+                className="space-y-1 text-sm text-muted-foreground"
+              >
+                <p>
+                  {enabled
+                    ? 'Use a login that can connect only to this project’s databases. Enabling this setting transfers the project’s databases and app tables to that login.'
+                    : 'Use the service administrator login.'}
+                </p>
+                <p>
+                  Changes apply at the next deployment. Open connections keep
+                  their current login.
+                </p>
+                {!isAdmin && (
+                  <p>An instance administrator can change this setting.</p>
+                )}
+              </div>
             </div>
+            <Switch
+              id={switchId}
+              aria-describedby={detailId}
+              aria-busy={save.isPending}
+              aria-disabled={!isAdmin || save.isPending}
+              className="aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
+              checked={enabled}
+              onCheckedChange={(enabled) => {
+                if (isAdmin && !save.isPending) {
+                  setDraft({ projectId, enabled })
+                }
+              }}
+            />
           </div>
-          <Switch
-            id={switchId}
-            aria-describedby={detailId}
-            aria-busy={save.isPending}
-            aria-disabled={!isAdmin || save.isPending}
-            checked={setting.data.enabled}
-            onCheckedChange={(enabled) => {
-              if (isAdmin && !save.isPending) {
+          <SaveRow
+            dirty={dirty}
+            saving={save.isPending}
+            disabled={!isAdmin}
+            onSave={() => {
+              if (isAdmin && dirty && !save.isPending) {
                 save.mutate({ path, body: { enabled } })
               }
             }}
           />
-        </div>
+        </>
       )}
     </SettingsSection>
   )

@@ -196,6 +196,7 @@ pub mod secret_environments;
 pub mod secrets;
 pub mod service_data_imports;
 pub mod service_endpoints;
+pub mod service_member_postgres_login_guards;
 pub mod service_members;
 pub mod sessions;
 pub mod shield_bypass_tokens;

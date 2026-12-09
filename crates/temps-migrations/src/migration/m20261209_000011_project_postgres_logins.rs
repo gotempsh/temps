@@ -37,6 +37,9 @@ impl MigrationTrait for Migration {
                 CREATE INDEX IF NOT EXISTS idx_project_postgres_logins_service_id
                     ON project_postgres_logins (service_id);
 
+                ALTER TABLE service_members
+                    ADD COLUMN IF NOT EXISTS project_login_guard_container_id text;
+
                 CREATE OR REPLACE FUNCTION set_new_project_postgres_login_default()
                 RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog AS $$
                 BEGIN
@@ -81,6 +84,7 @@ impl MigrationTrait for Migration {
             DROP FUNCTION IF EXISTS set_new_project_postgres_login_default();
             DROP TABLE IF EXISTS project_postgres_logins;
             DROP TABLE IF EXISTS project_postgres_login_settings;
+            ALTER TABLE service_members DROP COLUMN IF EXISTS project_login_guard_container_id;
             ",
         )
         .await?;
@@ -104,12 +108,30 @@ mod tests {
         db.execute_unprepared(
             "CREATE TABLE projects (id integer PRIMARY KEY);
              CREATE TABLE external_services (id integer PRIMARY KEY);
-             INSERT INTO projects (id) VALUES (10);",
+             CREATE TABLE service_members (id integer PRIMARY KEY, container_id text);
+             INSERT INTO projects (id) VALUES (10);
+             INSERT INTO service_members (id, container_id) VALUES (1, 'existing-container');",
         )
         .await
         .unwrap();
         let manager = SchemaManager::new(db.as_ref());
         Migration.up(&manager).await.unwrap();
+        let member = db
+            .query_one(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT container_id, project_login_guard_container_id FROM service_members WHERE id = 1",
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            member.try_get::<String>("", "container_id").unwrap(),
+            "existing-container"
+        );
+        assert!(member
+            .try_get::<Option<String>>("", "project_login_guard_container_id")
+            .unwrap()
+            .is_none());
         db.execute_unprepared("INSERT INTO projects (id) VALUES (20)")
             .await
             .unwrap();

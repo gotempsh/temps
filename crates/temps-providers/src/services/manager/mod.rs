@@ -85,7 +85,7 @@ pub use restored_databases::{
 pub use s3_reach::{
     BackupUploadContainer, ContainerS3Endpoint, ManagedS3SourceDefaults, ServiceContainerProbe,
 };
-pub(super) use server_tls::ServiceTlsLocks;
+pub(super) use server_tls::ServiceLocks;
 pub use service_addresses::StandaloneAddressFollower;
 pub use stats_poll::{
     cpu_utilization_percent, ContainerStatsBaseline, CpuLimit, PolledContainerStats,
