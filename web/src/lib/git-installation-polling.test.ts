@@ -60,13 +60,17 @@ async function eventually(assertion: () => void) {
   }
 }
 
+// React Query's server check is process-wide: put back the value this file
+// found, never a fixed one, or every later test file loses interval polling.
+const wasServer = environmentManager.isServer()
+
 beforeEach(() => {
   environmentManager.setIsServer(() => false)
   focusManager.setFocused(true)
 })
 
 afterEach(() => {
-  environmentManager.setIsServer(() => true)
+  environmentManager.setIsServer(() => wasServer)
   focusManager.setFocused(undefined)
 })
 
