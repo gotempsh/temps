@@ -79,10 +79,9 @@ fn project_login_guard_script() -> &'static str {
         include_str!("project_login_hba_guard.sh"),
         "\n",
         r#"
-if [ -f "$D/PG_VERSION" ] && [ -f "$D/pg_hba.conf" ]; then
-  TEMPS_PG_MAJOR=$(cat "$D/PG_VERSION")
+if [ -f "$D/PG_VERSION" ] && [ -f "$D/pg_hba.conf" ] && [ "$(cat "$D/PG_VERSION")" -ge 16 ]; then
   TEMPS_HBA=$(mktemp "$D/.temps-restored-hba.XXXXXX")
-  if project_login_guarded_hba "$D/pg_hba.conf" "$TEMPS_PG_MAJOR" > "$TEMPS_HBA"; then
+  if project_login_guarded_hba "$D/pg_hba.conf" > "$TEMPS_HBA"; then
     mv -f "$TEMPS_HBA" "$D/pg_hba.conf"
   else
     rm -f "$TEMPS_HBA"

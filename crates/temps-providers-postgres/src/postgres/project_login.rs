@@ -27,6 +27,7 @@ const ADOPT_DATABASE_CONNECT: &str = include_str!("project_login_adopt_connect.s
 const ROLE_PREFIX: &str = "temps_project_";
 const GUARD_ROLE: &str = "temps_project_login_guard";
 const STANDALONE_PORT: u16 = 5432;
+const MIN_PROJECT_LOGIN_MAJOR: u32 = 16;
 pub(super) const INITIALIZING_DATABASE_PREFIX: &str = "temps_project_init_";
 pub(super) const INSTALL_COMMON_EXTENSIONS: &str = r#"
     DO $temps$
@@ -140,8 +141,14 @@ temps_install_project_login_guard || {{
 /// identifies the role.
 pub struct ProjectLoginAccess {
     role: String,
-    databases: String,
     hba_rules: String,
+}
+
+/// Interpret the version tag stored for a managed PostgreSQL service.
+/// Provisioning also verifies the running server's version before any write.
+pub fn project_login_supported_by_tag(tag: &str) -> Option<bool> {
+    crate::postgres_upgrade::postgres_major_from_tag(tag)
+        .map(|major| major >= MIN_PROJECT_LOGIN_MAJOR)
 }
 
 pub struct ProjectLoginServer<'a> {
@@ -186,6 +193,22 @@ impl ProjectLoginServer<'_> {
             ));
         }
         let bootstrap = self.connect("postgres").await?;
+        let version: i32 = bootstrap
+            .query_one("SELECT current_setting('server_version_num')::integer", &[])
+            .await
+            .and_then(|row| row.try_get(0))
+            .map_err(|error| {
+                EngineError::failed(
+                    self.service,
+                    format!("Could not determine the PostgreSQL server version: {error}"),
+                )
+            })?;
+        if version < MIN_PROJECT_LOGIN_MAJOR as i32 * 10_000 {
+            return Err(EngineError::conflict(
+                self.service,
+                "Project logins require PostgreSQL 16 or newer",
+            ));
+        }
         let identity: String = bootstrap
             .query_one(SERVER_IDENTITY_SQL, &[])
             .await
@@ -377,7 +400,6 @@ impl ProjectLoginAccess {
         for database in &databases {
             PostgresService::validate_database_name(database)?;
         }
-        let database_list = databases.iter().copied().collect::<Vec<_>>().join(",");
         let database_selector = if databases.is_empty() {
             "all".to_string()
         } else {
@@ -390,11 +412,7 @@ impl ProjectLoginAccess {
              local replication {role} reject\n\
              host replication {role} all reject"
         );
-        Ok(Self {
-            role,
-            databases: database_list,
-            hba_rules,
-        })
+        Ok(Self { role, hba_rules })
     }
 
     pub fn role(&self) -> &str {
@@ -767,7 +785,6 @@ impl ProjectLoginAccess {
         let mut environment = local_admin_environment(admin_user, admin_password, server_port);
         environment.extend([
             ("TEMPS_PROJECT_ROLE".into(), self.role.clone()),
-            ("TEMPS_PROJECT_DATABASES".into(), self.databases.clone()),
             ("TEMPS_PROJECT_HBA_RULES".into(), self.hba_rules.clone()),
         ]);
         (
@@ -808,7 +825,6 @@ impl ProjectLoginAccess {
         let mut environment = local_admin_environment(admin_user, admin_password, STANDALONE_PORT);
         environment.extend([
             ("TEMPS_PROJECT_ROLE".into(), String::new()),
-            ("TEMPS_PROJECT_DATABASES".into(), String::new()),
             ("TEMPS_PROJECT_HBA_RULES".into(), String::new()),
             ("TEMPS_RESET_PROJECT_HBA".into(), "1".into()),
         ]);
@@ -822,6 +838,15 @@ impl ProjectLoginAccess {
         )
         .await
         .map(|_| ())
+    }
+
+    /// Run the guard inside the same exec as a logical replay so a Docker
+    /// failure creating or starting that exec leaves the current HBA intact.
+    pub(super) fn guarded_cluster_dump_command(replay: &str) -> String {
+        format!(
+            "set -e\n(export TEMPS_PROJECT_ROLE='' TEMPS_PROJECT_HBA_RULES='' \
+             TEMPS_RESET_PROJECT_HBA=1 TEMPS_CHECK_LEGACY_RESTORE_DUMP=1\n{INSTALL_HBA}\n)\nset +e\n{replay}"
+        )
     }
 
     /// WAL and logical dumps preserve role membership and database ownership,
@@ -1016,6 +1041,30 @@ mod tests {
         )
         .await
         .unwrap();
+        if tag.starts_with("15") {
+            let error = server
+                .prepare("alpha", Uuid::from_u128(1), false, &identity)
+                .await
+                .err()
+                .expect("older server must refuse scoped provisioning");
+            assert!(error.to_string().contains("PostgreSQL 16 or newer"));
+            ProjectLoginAccess::install_restore_guard(
+                &docker,
+                container.id(),
+                "postgres",
+                "test-admin-password",
+            )
+            .await
+            .unwrap();
+            run("cmp \"$PGDATA/pg_hba.conf\" /tmp/temps-original-hba")
+                .await
+                .unwrap();
+            root.batch_execute("CREATE DATABASE alpha").await.unwrap();
+            assert!(connect(port, "postgres", "test-admin-password", "alpha")
+                .await
+                .is_ok());
+            return;
+        }
         assert!(server
             .prepare("wrong_server", Uuid::from_u128(4), false, "other")
             .await
@@ -1271,9 +1320,11 @@ mod tests {
             .unwrap();
         source
             .batch_execute(
-                "CREATE EXTENSION pgcrypto;
+                "CREATE SCHEMA app_extensions;
+             CREATE EXTENSION pgcrypto WITH SCHEMA app_extensions;
              COMMENT ON EXTENSION pgcrypto IS 'source extension comment';
              CREATE TABLE restored (value int);
+             CREATE VIEW restored_hash AS SELECT app_extensions.digest('sample', 'sha256') AS hash;
              COMMENT ON TABLE restored IS 'source table comment';",
             )
             .await
@@ -1312,32 +1363,29 @@ mod tests {
         assert_eq!(comments.get::<_, String>(0), "source extension comment");
         assert_eq!(comments.get::<_, String>(1), "source table comment");
 
-        if tag.starts_with("15") {
-            run("sed -i '1i host all +temps_project_login_guard all reject' \"$PGDATA/pg_hba.conf\"")
+        imported
+            .query_one("SELECT hash FROM restored_hash", &[])
+            .await
+            .unwrap();
+
+        // On PostgreSQL 16+, the managed rules never copy an operator
+        // admission. An edit and reload takes effect for an existing role.
+        run("sed -i '/^# temps-project-login guard end$/a host all temps_project_00000000000000000000000000000001 all reject' \"$PGDATA/pg_hba.conf\" && psql -d postgres -Atc 'SELECT pg_reload_conf()'")
+            .await.unwrap();
+        for _ in 0..20 {
+            if connect(port, alpha.role(), "test-scoped-password", "alpha_preview")
                 .await
-                .unwrap();
-            ProjectLoginAccess::new(Uuid::from_u128(1), ["alpha_preview"])
-                .unwrap()
-                .install(
-                    &docker,
-                    container.id(),
-                    "postgres",
-                    "test-admin-password",
-                    5432,
-                    Some(&identity),
-                )
-                .await
-                .unwrap();
-            assert!(
-                connect(port, alpha.role(), "test-scoped-password", "alpha_preview")
-                    .await
-                    .is_err()
-            );
+                .is_err()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        panic!("a project login must inherit a later operator policy change");
     }
 
     #[tokio::test]
-    async fn project_login_isolation_and_adoption_on_postgres_15() {
+    async fn project_login_preserves_legacy_access_on_postgres_15() {
         check_scoped_logins("15-alpine").await;
     }
 

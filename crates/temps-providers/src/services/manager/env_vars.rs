@@ -228,7 +228,7 @@ impl ExternalServiceManager {
         })?;
         let parameters = self.get_service_parameters(service_id_val).await?;
         let parameters = if service_type == ServiceType::Postgres {
-            self.project_postgres_environment_parameters(parameters, service_id_val, project_id_val)
+            self.project_postgres_environment_parameters(parameters, &service, project_id_val)
                 .await?
         } else {
             parameters
@@ -359,7 +359,11 @@ impl ExternalServiceManager {
         let resource_name = crate::externalsvc::postgres::PostgresService::normalize_database_name(
             &crate::externalsvc::scoped_resource_name(&project_scope, &environment_scope),
         );
-        let scoped_postgres = if service_type == ServiceType::Postgres {
+        let scoped_postgres = if service_type == ServiceType::Postgres
+            && super::project_postgres_login::project_login_applies_to_service(
+                &service,
+                &parameters,
+            ) {
             self.enabled_postgres_login_settings(project_id).await?
         } else {
             None
@@ -712,8 +716,24 @@ impl ExternalServiceManager {
                 project_id: project_id_val,
             });
         }
+        if service_type == ServiceType::Postgres
+            && matches!(var_name, "POSTGRES_PASSWORD" | "POSTGRES_URL")
+            && super::project_postgres_login::project_login_applies_to_service(
+                &service,
+                &parameters,
+            )
+            && self
+                .enabled_postgres_login_settings(project_id_val)
+                .await?
+                .is_some()
+        {
+            return Err(ExternalServiceError::EncryptedVariableAccessDenied {
+                service_id: service_id_val,
+                var_name: var_name.to_string(),
+            });
+        }
         let parameters = if service_type == ServiceType::Postgres {
-            self.project_postgres_environment_parameters(parameters, service_id_val, project_id_val)
+            self.project_postgres_environment_parameters(parameters, &service, project_id_val)
                 .await?
         } else {
             parameters
@@ -876,12 +896,8 @@ impl ExternalServiceManager {
         })?;
         let parameters = self.get_service_parameters(service_id_val).await?;
         let parameters = if service_type == ServiceType::Postgres {
-            self.project_postgres_environment_parameters(
-                parameters,
-                service_id_val,
-                link.project_id,
-            )
-            .await?
+            self.project_postgres_environment_parameters(parameters, &service, link.project_id)
+                .await?
         } else {
             parameters
         };
@@ -1011,7 +1027,7 @@ impl ExternalServiceManager {
         let parameters = self.get_service_parameters(service_id).await?;
         let parameters =
             if let (ServiceType::Postgres, Some(project_id)) = (service_type, project_id) {
-                self.project_postgres_environment_parameters(parameters, service_id, project_id)
+                self.project_postgres_environment_parameters(parameters, &service, project_id)
                     .await?
             } else {
                 parameters

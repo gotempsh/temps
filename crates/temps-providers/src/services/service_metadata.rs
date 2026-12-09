@@ -435,6 +435,56 @@ mod tests {
         assert_eq!(variables["POSTGRES_PASSWORD"], "***");
     }
 
+    #[tokio::test]
+    async fn a_postgres_15_preview_keeps_the_legacy_service_login() {
+        let mut service = worker_service_row();
+        service.version = Some("15-bookworm".to_string());
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+            .append_query_results([vec![service.clone()], vec![service]])
+            .into_connection();
+        let manager = crate::services::test_support::control_plane_manager_with_db(Arc::new(db));
+        let variables = manager
+            .get_service_environment_variables(11, 1)
+            .await
+            .unwrap();
+        assert_eq!(variables["POSTGRES_USER"], "app");
+        assert_eq!(variables["POSTGRES_PASSWORD"], "s3cret");
+    }
+
+    #[tokio::test]
+    async fn scoped_postgres_credentials_cannot_be_revealed_from_a_preview() {
+        for variable in ["POSTGRES_PASSWORD", "POSTGRES_URL"] {
+            let service = worker_service_row();
+            let now = chrono::Utc::now();
+            let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
+                .append_query_results([vec![service.clone()], vec![service]])
+                .append_query_results([vec![temps_entities::project_services::Model {
+                    id: 1,
+                    project_id: 1,
+                    service_id: 11,
+                    database_provisioning_mode: "per_environment".into(),
+                    custom_database_name: None,
+                    env_aliases: serde_json::json!({}),
+                    created_at: now,
+                    updated_at: now,
+                }]])
+                .append_query_results([vec![
+                    temps_entities::project_postgres_login_settings::Model {
+                        project_id: 1,
+                        enabled: true,
+                        legacy_databases: serde_json::json!({}),
+                    },
+                ]])
+                .into_connection();
+            let manager =
+                crate::services::test_support::control_plane_manager_with_db(Arc::new(db));
+            assert!(matches!(
+                manager.get_service_environment_variable(11, 1, variable).await,
+                Err(ExternalServiceError::EncryptedVariableAccessDenied { service_id: 11, var_name }) if var_name == variable
+            ));
+        }
+    }
+
     /// Building an engine for an operation still needs Docker, and still
     /// says so with the typed error.
     #[test]

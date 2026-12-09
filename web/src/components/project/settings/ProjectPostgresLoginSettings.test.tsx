@@ -3,6 +3,7 @@
 
 import { afterEach, expect, test } from 'bun:test'
 import { AuthContext } from '@/contexts/AuthContext-shared'
+import { clearFormDraft } from '@/lib/form-draft'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -10,7 +11,10 @@ import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
 import { ProjectPostgresLoginSettings } from './ProjectPostgresLoginSettings'
 
 installBrowserWindow()
-afterEach(cleanup)
+afterEach(() => {
+  cleanup()
+  clearFormDraft('projects:9:postgres-login')
+})
 
 const PATH = '/projects/9/postgres-login'
 const LABEL = 'Use a project login'
@@ -89,4 +93,24 @@ test('shows the mode without sending writes for non-administrators', async () =>
   ).toBe(true)
   fireEvent.click(toggle)
   expect(api.called('PUT', PATH)).toBe(false)
+})
+
+test('preserves an unsaved choice across navigation and shows save errors inline', async () => {
+  const api = mockApi({
+    [`GET ${PATH}`]: () => jsonResponse({ enabled: false }),
+    [`PUT ${PATH}`]: () => jsonResponse({ detail: 'The service is busy' }, 409),
+  })
+  const first = renderSettings('admin')
+  fireEvent.click(await first.findByRole('switch', { name: LABEL }))
+  first.unmount()
+
+  const second = renderSettings('admin')
+  const toggle = await second.findByRole('switch', { name: LABEL })
+  expect(toggle.getAttribute('aria-checked')).toBe('true')
+  expect(api.called('PUT', PATH)).toBe(false)
+  const save = second.getByRole('button', { name: 'Save' })
+  await waitFor(() => expect(save.hasAttribute('disabled')).toBe(false))
+  fireEvent.click(save)
+  expect(await second.findByText('The service is busy')).toBeTruthy()
+  expect(toggle.getAttribute('aria-checked')).toBe('true')
 })

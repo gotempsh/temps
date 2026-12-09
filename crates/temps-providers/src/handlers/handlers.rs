@@ -3538,18 +3538,16 @@ async fn get_service_environment_variable(
                 Json(var_info),
             ))
         }
-        Err(e) => match e.to_string().as_str() {
-            "Service not found" | "Project not found" | "Variable not found" => {
-                Err(not_found().detail(e.to_string()).build())
-            }
-            "Access denied for encrypted variable" => {
-                Err(forbidden().detail(e.to_string()).build())
-            }
-            _ => Err(external_service_problem(
-                &e,
-                format!("Failed to get environment variable: {}", e),
-            )),
-        },
+        Err(e @ crate::services::ExternalServiceError::EncryptedVariableAccessDenied { .. }) => {
+            Err(forbidden().detail(e.to_string()).build())
+        }
+        Err(e @ crate::services::ExternalServiceError::EnvironmentVariableNotFound { .. }) => {
+            Err(not_found().detail(e.to_string()).build())
+        }
+        Err(e) => Err(external_service_problem(
+            &e,
+            format!("Failed to get environment variable: {e}"),
+        )),
     }
 }
 

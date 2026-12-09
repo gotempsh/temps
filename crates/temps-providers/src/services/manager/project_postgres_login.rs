@@ -14,8 +14,8 @@ use temps_entities::{
     service_member_postgres_login_guards as member_guards,
 };
 use temps_providers_postgres::postgres::project_login::{
-    cluster_start_guard_installer, project_login_identity_command, ProjectLoginAccess,
-    ProjectLoginServer,
+    cluster_start_guard_installer, project_login_identity_command, project_login_supported_by_tag,
+    ProjectLoginAccess, ProjectLoginServer,
 };
 use uuid::Uuid;
 
@@ -36,17 +36,35 @@ pub(super) fn can_adopt_database(
         .is_some_and(|names| names.iter().any(|name| name.as_str() == Some(database)))
 }
 
-fn first_unguarded_unavailable_member<'a>(
+/// Keep the existing credential path for services configured with an older
+/// PostgreSQL version. Unknown tags still require a live capability check in
+/// the engine before any scoped role or database can be changed.
+pub(super) fn project_login_applies_to_service(
+    service: &external_services::Model,
+    parameters: &HashMap<String, serde_json::Value>,
+) -> bool {
+    parameters
+        .get("docker_image")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|image| image.rsplit_once(':'))
+        .and_then(|(_, tag)| project_login_supported_by_tag(tag))
+        .or_else(|| {
+            service
+                .version
+                .as_deref()
+                .and_then(project_login_supported_by_tag)
+        })
+        .unwrap_or(true)
+}
+
+fn first_unavailable_member<'a>(
     members: &[&'a ServiceMemberInfo],
     reachable_ids: &BTreeSet<i32>,
-    guards: &BTreeMap<i32, member_guards::Model>,
 ) -> Option<&'a ServiceMemberInfo> {
-    members.iter().copied().find(|member| {
-        !reachable_ids.contains(&member.id)
-            && !guards
-                .get(&member.id)
-                .is_some_and(member_guards::Model::is_guarded)
-    })
+    members
+        .iter()
+        .copied()
+        .find(|member| !reachable_ids.contains(&member.id))
 }
 
 fn bind_member_container(
@@ -64,18 +82,28 @@ fn bind_member_container(
 }
 
 impl ExternalServiceManager {
+    pub(crate) async fn postgres_database_assignment_lock(
+        &self,
+        service_id: i32,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        self.project_database_assignment_locks
+            .for_service(service_id)
+            .await
+    }
+
     /// Project-scoped previews describe the login without exposing a stored
     /// password. Runtime provisioning supplies the credential to deployments.
     pub(super) async fn project_postgres_environment_parameters(
         &self,
         mut parameters: HashMap<String, serde_json::Value>,
-        service_id: i32,
+        service: &external_services::Model,
         project_id: i32,
     ) -> Result<HashMap<String, serde_json::Value>, ExternalServiceError> {
-        if self
-            .enabled_postgres_login_settings(project_id)
-            .await?
-            .is_none()
+        if !project_login_applies_to_service(service, &parameters)
+            || self
+                .enabled_postgres_login_settings(project_id)
+                .await?
+                .is_none()
         {
             return Ok(parameters);
         }
@@ -83,7 +111,7 @@ impl ExternalServiceManager {
             .select_only()
             .column(project_postgres_logins::Column::Id)
             .filter(project_postgres_logins::Column::ProjectId.eq(project_id))
-            .filter(project_postgres_logins::Column::ServiceId.eq(service_id))
+            .filter(project_postgres_logins::Column::ServiceId.eq(service.id))
             .into_tuple::<Uuid>()
             .one(self.db.as_ref())
             .await?;
@@ -133,14 +161,11 @@ impl ExternalServiceManager {
             .filter(|member| member.is_data_member())
             .collect();
         let reachable_ids = reachable.iter().map(|member| member.id).collect();
-        // A protected standby rejects a login replayed from WAL until it
-        // has that login's rules. An unverified standby could admit it
-        // through a general rule as soon as it returns.
-        if let Some(member) =
-            first_unguarded_unavailable_member(&data_members, &reachable_ids, &guards)
-        {
+        // A standby may become primary as soon as it rejoins. Require all
+        // members to load the rules before publishing the new credential.
+        if let Some(member) = first_unavailable_member(&data_members, &reachable_ids) {
             return Err(failed(format!(
-                "PostgreSQL cluster {} cannot verify login protection on unavailable member '{}'. Bring this member online before deploying with a project login",
+                "PostgreSQL cluster {} cannot refresh login protection on unavailable member '{}'. Bring this member online before deploying with a project login",
                 service.id, member.container_name
             )));
         }
@@ -243,7 +268,7 @@ impl ExternalServiceManager {
                 system_identifier
             };
             environment.insert("TEMPS_PROJECT_POSTGRES_IDENTITY".into(), expected.into());
-            let result = self
+            self
                 .exec_in_member_with_env(&target, command, Some("postgres"), environment)
                 .await
                 .and_then(|(exit, _, stderr)| {
@@ -255,23 +280,7 @@ impl ExternalServiceManager {
                             member.container_name
                         )))
                     }
-                });
-            if let Err(error) = result {
-                if member.id != writer.id
-                    && guards
-                        .get(&member.id)
-                        .is_some_and(member_guards::Model::is_guarded)
-                {
-                    tracing::warn!(
-                        service_id = service.id,
-                        member_id = member.id,
-                        %error,
-                        "Could not refresh project login rules on a protected PostgreSQL standby"
-                    );
-                    continue;
-                }
-                return Err(error);
-            }
+                })?;
             if let Some(container_id) = guards
                 .get(&member.id)
                 .filter(|guard| !guard.is_guarded())
@@ -579,37 +588,17 @@ mod tests {
     }
 
     #[test]
-    fn a_guarded_standby_can_be_unavailable_during_provisioning() {
+    fn a_standby_must_be_available_before_a_project_login_is_published() {
         let primary = service_member_info(1, "primary", "primary", "running");
         let standby = service_member_info(2, "standby", "replica", "stopped");
         let members = [&primary, &standby];
-        let reachable = BTreeSet::from([primary.id]);
-        let mut guards = BTreeMap::new();
         assert_eq!(
-            first_unguarded_unavailable_member(&members, &reachable, &guards)
+            first_unavailable_member(&members, &BTreeSet::from([primary.id]))
                 .map(|member| member.id),
             Some(standby.id)
         );
-
-        guards.insert(
-            standby.id,
-            member_guards::Model {
-                id: standby.id,
-                container_id: Some("guarded-container".into()),
-                project_login_guard_container_id: Some("guarded-container".into()),
-            },
-        );
-        assert!(first_unguarded_unavailable_member(&members, &reachable, &guards).is_none());
-        assert_eq!(
-            bind_member_container(&standby, &guards).container_name,
-            "guarded-container"
-        );
-
-        guards.get_mut(&standby.id).unwrap().container_id = Some("replacement-container".into());
-        assert_eq!(
-            first_unguarded_unavailable_member(&members, &reachable, &guards)
-                .map(|member| member.id),
-            Some(standby.id)
+        assert!(
+            first_unavailable_member(&members, &BTreeSet::from([primary.id, standby.id])).is_none()
         );
     }
 

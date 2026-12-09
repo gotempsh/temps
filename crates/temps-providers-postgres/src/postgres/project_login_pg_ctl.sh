@@ -16,7 +16,7 @@ for arg in "$@"; do
     esac
     previous=$arg
 done
-if [ "$start" = 1 ] && [ -n "$data" ] && [ -f "$data/PG_VERSION" ] && [ -f "$data/pg_hba.conf" ]; then
+if [ "$start" = 1 ] && [ -n "$data" ] && [ -f "$data/PG_VERSION" ] && [ -f "$data/pg_hba.conf" ] && [ "$(cat "$data/PG_VERSION")" -ge 16 ]; then
     (
         exec 9>>/tmp/temps-fence.lock
         flock 9
@@ -28,7 +28,7 @@ if [ "$start" = 1 ] && [ -n "$data" ] && [ -f "$data/PG_VERSION" ] && [ -f "$dat
         else
             cat "$data/pg_hba.conf" > "$combined"
         fi
-        project_login_guarded_hba "$combined" "$(cat "$data/PG_VERSION")" > "$next"
+        project_login_guarded_hba "$combined" > "$next"
         mv -f -- "$next" "$data/pg_hba.conf"
     )
 fi

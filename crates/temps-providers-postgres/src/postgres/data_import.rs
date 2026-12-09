@@ -209,6 +209,7 @@ fn import_adoption_sql() -> String {
          \\gset
          \\if :temps_import_scoped
          SET LOCAL search_path = pg_catalog;
+         {INSTALL_COMMON_EXTENSIONS}
          SELECT command FROM ({ownership_changes}) AS changes
          ORDER BY CASE type WHEN 'schema' THEN 0 WHEN 'table' THEN 1 ELSE 2 END, identity
          \\gexec
@@ -335,6 +336,7 @@ impl PostgresService {
         config: &ServiceConfig,
         database: &str,
         preparation: TargetPreparation,
+        staging: &mut Option<(String, String)>,
     ) -> Result<(), DataImportError> {
         // Re-validated here: the name is interpolated into DDL below.
         self.validate_target_database(database)?;
@@ -382,11 +384,10 @@ impl PostgresService {
             .await
             .map_err(|e| sql_error(service, "identify the project's database owner", &pg, e))?;
             if let Some(owner) = owner {
-                return self
-                    .replace_scoped_import_database(
-                        service, &pg, &mut admin, database, &owner, &drop,
-                    )
-                    .await;
+                return Self::replace_scoped_import_database(
+                    service, &pg, &mut admin, database, &owner, &drop, staging,
+                )
+                .await;
             }
             sqlx::query(&drop)
                 .execute(&mut admin)
@@ -408,15 +409,15 @@ impl PostgresService {
     }
 
     async fn replace_scoped_import_database(
-        &self,
         service: &str,
         pg: &PostgresConfig,
         admin: &mut sqlx::PgConnection,
         database: &str,
         owner: &str,
         drop: &str,
+        staging: &mut Option<(String, String)>,
     ) -> Result<(), DataImportError> {
-        let staging = format!(
+        let name = format!(
             "{INITIALIZING_DATABASE_PREFIX}{}",
             uuid::Uuid::new_v4().simple()
         );
@@ -428,45 +429,59 @@ impl PostgresService {
                 error,
             )
         };
-        sqlx::query(&format!("CREATE DATABASE \"{staging}\" OWNER \"{owner}\""))
+        // Keep the operation-owned name outside the timed future, even if the
+        // server finishes CREATE DATABASE after the connection is dropped.
+        *staging = Some((name.clone(), owner.to_string()));
+        sqlx::query(&format!("CREATE DATABASE \"{name}\" OWNER \"{owner}\""))
             .execute(&mut *admin)
             .await
             .map_err(failed)?;
-        let result = async {
-            sqlx::query(&format!(
-                "REVOKE CONNECT ON DATABASE \"{staging}\" FROM PUBLIC"
-            ))
+        sqlx::query(&format!(
+            "REVOKE CONNECT ON DATABASE \"{name}\" FROM PUBLIC"
+        ))
+        .execute(&mut *admin)
+        .await
+        .map_err(failed)?;
+        sqlx::query(drop)
             .execute(&mut *admin)
             .await
             .map_err(failed)?;
-            let mut connection = self.import_connect(service, pg, &staging).await?;
-            sqlx::query(INSTALL_COMMON_EXTENSIONS)
-                .execute(&mut connection)
+        sqlx::query(&format!(
+            "ALTER DATABASE \"{name}\" RENAME TO \"{database}\""
+        ))
+        .execute(&mut *admin)
+        .await
+        .map_err(failed)?;
+        *staging = None;
+        Ok(())
+    }
+
+    async fn clean_import_staging(
+        &self,
+        config: &ServiceConfig,
+        name: &str,
+        owner: &str,
+    ) -> Result<(), DataImportError> {
+        let pg = self.import_config(config)?;
+        let service = config.name.as_str();
+        let mut admin = self.import_connect(service, &pg, "postgres").await?;
+        let failed = |error| sql_error(service, "clean up import staging", &pg, error);
+        let matches_owner: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_database WHERE datname = $1
+             AND pg_catalog.pg_get_userbyid(datdba)::text = $2)",
+        )
+        .bind(name)
+        .bind(owner)
+        .fetch_one(&mut admin)
+        .await
+        .map_err(failed)?;
+        if matches_owner {
+            sqlx::query(&format!("DROP DATABASE IF EXISTS \"{name}\""))
+                .execute(&mut admin)
                 .await
                 .map_err(failed)?;
-            connection.close().await.map_err(failed)?;
-            sqlx::query(drop)
-                .execute(&mut *admin)
-                .await
-                .map_err(failed)?;
-            sqlx::query(&format!(
-                "ALTER DATABASE \"{staging}\" RENAME TO \"{database}\""
-            ))
-            .execute(&mut *admin)
-            .await
-            .map_err(failed)?;
-            Ok(())
         }
-        .await;
-        if result.is_err() {
-            if let Err(error) = sqlx::query(&format!("DROP DATABASE IF EXISTS \"{staging}\""))
-                .execute(&mut *admin)
-                .await
-            {
-                tracing::warn!(service, database, staging, error = %failed(error), "Could not remove the failed PostgreSQL import preparation database");
-            }
-        }
-        result
+        Ok(())
     }
 }
 
@@ -560,12 +575,25 @@ impl DataImportEngine for PostgresService {
         preparation: TargetPreparation,
         _release_claim: Option<i32>,
     ) -> Result<(), DataImportError> {
-        bounded_step(
+        let mut staging = None;
+        let result = bounded_step(
             &config.name,
             &format!("prepare database '{database}'"),
-            self.import_prepare(config, database, preparation),
+            self.import_prepare(config, database, preparation, &mut staging),
         )
-        .await
+        .await;
+        if let Some((name, owner)) = staging {
+            if let Err(error) = bounded_step(
+                &config.name,
+                "remove the incomplete import staging database",
+                self.clean_import_staging(config, &name, &owner),
+            )
+            .await
+            {
+                tracing::warn!(service = %config.name, database, staging = %name, %error, "Could not remove the failed PostgreSQL import preparation database");
+            }
+        }
+        result
     }
 
     fn target_container(&self, config: &ServiceConfig) -> Result<String, DataImportError> {

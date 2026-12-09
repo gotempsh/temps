@@ -26,7 +26,8 @@ pub(super) const WALG_RESTORE_TEMP: &str = "/var/lib/postgresql/restore_temp";
 /// carried out of the pipeline in a file (removed first, so a filter that
 /// never wrote one reads as a failure); a failed filter exits 70. Names and
 /// the program arrive in the environment, never in the script.
-const CLUSTER_DUMP_RESTORE_SCRIPT: &str = "rc=/tmp/temps-restore-filter.rc; rm -f \"$rc\"; \
+const CLUSTER_DUMP_RESTORE_SCRIPT: &str =
+    "rc=$(mktemp /tmp/temps-restore-filter.XXXXXX) || exit 70; \
      { awk \"$TEMPS_RESTORE_FILTER\" /backup.sql; echo $? > \"$rc\"; } \
      | psql -X -v ON_ERROR_STOP=1 --no-password -U \"$TEMPS_RESTORE_USER\" -d postgres; \
      psql_rc=$?; filter_rc=$(cat \"$rc\" 2>/dev/null); rm -f \"$rc\"; \
@@ -397,20 +398,24 @@ impl PostgresService {
                 )
             })?;
         let password_env = format!("PGPASSWORD={}", password);
+        let admin_env = format!("PGUSER={}", username);
         let user_env = format!("TEMPS_RESTORE_USER={}", username);
         let filter_env = format!(
             "TEMPS_RESTORE_FILTER={}",
             crate::dump_filter::PG_DUMPALL_RESTORE_FILTER_AWK
         );
+        let mut env = vec![
+            password_env.as_str(),
+            user_env.as_str(),
+            filter_env.as_str(),
+        ];
+        let guarded_replay;
         let cmd = if cluster_dump {
-            super::project_login::ProjectLoginAccess::install_restore_guard(
-                docker,
-                container_name,
-                username,
-                password,
-            )
-            .await?;
-            vec!["sh", "-c", CLUSTER_DUMP_RESTORE_SCRIPT]
+            env.extend([admin_env.as_str(), "PGHOST=", "PGHOSTADDR="]);
+            guarded_replay = super::project_login::ProjectLoginAccess::guarded_cluster_dump_command(
+                CLUSTER_DUMP_RESTORE_SCRIPT,
+            );
+            vec!["sh", "-c", guarded_replay.as_str()]
         } else {
             vec![
                 "psql",
@@ -428,11 +433,8 @@ impl PostgresService {
                 container_name,
                 bollard::exec::CreateExecOptions {
                     cmd: Some(cmd),
-                    env: Some(vec![
-                        password_env.as_str(),
-                        user_env.as_str(),
-                        filter_env.as_str(),
-                    ]),
+                    env: Some(env),
+                    user: cluster_dump.then_some("postgres"),
                     attach_stdout: Some(true),
                     attach_stderr: Some(true),
                     ..Default::default()

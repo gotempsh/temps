@@ -322,6 +322,15 @@ impl DataImportService {
             "Starting data import"
         );
 
+        let assignment_lock = if config.service_type == ServiceType::Postgres {
+            Some(
+                self.manager
+                    .postgres_database_assignment_lock(service_id)
+                    .await,
+            )
+        } else {
+            None
+        };
         let job = ImportJob {
             run_id: run.id,
             service_id,
@@ -336,6 +345,7 @@ impl DataImportService {
             target_port,
             atomic: spec.atomic,
             instance: resolved.instance,
+            assignment_lock,
             db: self.db.clone(),
             docker,
         };
@@ -973,6 +983,7 @@ struct ImportJob {
     target_port: String,
     atomic: bool,
     instance: Box<dyn ExternalService>,
+    assignment_lock: Option<Arc<tokio::sync::Mutex<()>>>,
     db: Arc<DatabaseConnection>,
     docker: Arc<bollard::Docker>,
 }
@@ -1006,6 +1017,12 @@ impl ImportJob {
         };
         let mut secrets = self.source.secrets();
 
+        // A deployment may adopt this PostgreSQL database. Serialize target
+        // inspection and replacement with the same guard as that adoption.
+        let assignment = match &self.assignment_lock {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
         // `start` inspected the target before the run held the database
         // lock: since then a deployment may have created tables, or another
         // import may have created and filled a database that was missing.
@@ -1044,6 +1061,8 @@ impl ImportJob {
         if preparation == TargetPreparation::Create {
             *creation = TargetCreation::Created;
         }
+
+        drop(assignment);
 
         let plan = match engine
             .transfer_plan(
@@ -1680,6 +1699,7 @@ mod tests {
                 target_port: "6379".to_string(),
                 atomic: false,
                 instance: Box::new(RedisService::new("cache".to_string(), docker_arc.clone())),
+                assignment_lock: None,
                 db: db.clone(),
                 docker: docker_arc.clone(),
             }

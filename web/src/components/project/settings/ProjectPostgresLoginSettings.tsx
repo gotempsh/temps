@@ -12,6 +12,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { useIsInstanceAdmin } from '@/hooks/useIsInstanceAdmin'
 import { problemDetail } from '@/lib/api-problem'
+import { clearFormDraft, readFormDraft, saveFormDraft } from '@/lib/form-draft'
 import { SaveRow, SettingsSection } from '@temps-sdk/ds'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Database } from 'lucide-react'
@@ -23,16 +24,23 @@ export function ProjectPostgresLoginSettings({
 }: {
   projectId: number
 }) {
+  return <ProjectPostgresLoginForm key={projectId} projectId={projectId} />
+}
+
+function ProjectPostgresLoginForm({ projectId }: { projectId: number }) {
   const isAdmin = useIsInstanceAdmin()
   const queryClient = useQueryClient()
   const switchId = useId()
   const detailId = useId()
-  const [draft, setDraft] = useState<{ projectId: number; enabled: boolean }>()
+  const draftKey = `projects:${projectId}:postgres-login`
+  const [draft, setDraft] = useState(() => {
+    const stored = readFormDraft(draftKey)
+    return typeof stored === 'boolean' ? stored : undefined
+  })
   const path = { project_id: projectId }
   const options = getProjectPostgresLoginOptions({ path })
   const setting = useQuery(options)
-  const enabled =
-    draft?.projectId === projectId ? draft.enabled : setting.data?.enabled
+  const enabled = (isAdmin ? draft : undefined) ?? setting.data?.enabled
   const dirty = setting.data !== undefined && enabled !== setting.data.enabled
   const save = useMutation({
     ...setProjectPostgresLoginMutation(),
@@ -41,11 +49,11 @@ export function ProjectPostgresLoginSettings({
         path: request.path,
       })
       queryClient.setQueryData(queryKey, updated)
+      if (readFormDraft(draftKey) === request.body.enabled) {
+        clearFormDraft(draftKey)
+      }
       setDraft((current) =>
-        current?.projectId === request.path.project_id &&
-        current.enabled === request.body.enabled
-          ? undefined
-          : current
+        current === request.body.enabled ? undefined : current
       )
       void queryClient.invalidateQueries({ queryKey })
       toast.success('Login setting saved. Redeploy to apply it.')
@@ -101,6 +109,10 @@ export function ProjectPostgresLoginSettings({
                   Changes apply at the next deployment. Open connections keep
                   their current login.
                 </p>
+                <p>
+                  Project logins require PostgreSQL 16 or newer. Older services
+                  use the service administrator login.
+                </p>
                 {!isAdmin && (
                   <p>An instance administrator can change this setting.</p>
                 )}
@@ -115,7 +127,14 @@ export function ProjectPostgresLoginSettings({
               checked={enabled}
               onCheckedChange={(enabled) => {
                 if (isAdmin && !save.isPending) {
-                  setDraft({ projectId, enabled })
+                  save.reset()
+                  if (enabled === setting.data?.enabled) {
+                    clearFormDraft(draftKey)
+                    setDraft(undefined)
+                  } else {
+                    saveFormDraft(draftKey, enabled)
+                    setDraft(enabled)
+                  }
                 }
               }}
             />
@@ -124,6 +143,16 @@ export function ProjectPostgresLoginSettings({
             dirty={dirty}
             saving={save.isPending}
             disabled={!isAdmin}
+            hint={
+              save.isError ? (
+                <span role="alert" className="text-destructive">
+                  {problemDetail(
+                    save.error,
+                    'Could not save the PostgreSQL login setting. Try again.'
+                  )}
+                </span>
+              ) : undefined
+            }
             onSave={() => {
               if (isAdmin && dirty && !save.isPending) {
                 save.mutate({ path, body: { enabled } })

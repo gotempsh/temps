@@ -2131,6 +2131,7 @@ exit 0
     const FAKE_GOSU: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$COMMAND_LOG"
 case "$*" in
+  "postgres sh -s -- "*) shift; exec "$@" ;;
   *"pg_autoctl show file"*) printf '%s\n' "$CONFIG_FILE" ;;
   *"pg_autoctl config "*)
     CALLS=$(cat "$CONFIG_STORE.calls" 2>/dev/null || echo 0)

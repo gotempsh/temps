@@ -423,10 +423,11 @@ pub fn validate_os_family(
 }
 
 fn image_major_version(image: &str) -> Option<u32> {
-    image
-        .rsplit_once(':')
-        .map(|(_, tag)| tag)?
-        .trim_start_matches("pg")
+    postgres_major_from_tag(image.rsplit_once(':')?.1)
+}
+
+pub(crate) fn postgres_major_from_tag(tag: &str) -> Option<u32> {
+    tag.trim_start_matches("pg")
         .split(['-', '.'])
         .next()?
         .parse()
