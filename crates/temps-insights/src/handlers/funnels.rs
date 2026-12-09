@@ -86,12 +86,18 @@ pub async fn explain_funnel_drop_off(
         project_id,
         &state.project_access_checker
     );
-    Ok(Json(
-        state
-            .drop_off
-            .explain(project_id, funnel_id, &query, Utc::now())
-            .await?,
-    ))
+    let mut response = state
+        .drop_off
+        .explain(project_id, funnel_id, &query, Utc::now())
+        .await?;
+    if super::persons::may_read_errors(&auth, project_id, &state)
+        .await
+        .is_err()
+    {
+        response.errors.clear();
+        response.findings = crate::funnels::service::findings(&response);
+    }
+    Ok(Json(response))
 }
 
 #[cfg(test)]

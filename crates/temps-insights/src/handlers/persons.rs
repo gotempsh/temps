@@ -259,8 +259,9 @@ async fn may_read_emails(
     Ok(())
 }
 
-/// Likewise for `error_tracking:read`.
-async fn may_read_errors(
+/// Likewise for `error_tracking:read`. Error titles quote exception
+/// messages, so every analytics read that returns them checks it.
+pub(super) async fn may_read_errors(
     auth: &AuthContext,
     project_id: i32,
     state: &InsightsAppState,

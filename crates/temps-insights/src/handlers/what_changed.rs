@@ -88,12 +88,19 @@ pub async fn explain_what_changed(
         project_id,
         &state.project_access_checker
     );
-    Ok(Json(
-        state
-            .what_changed
-            .what_changed(project_id, &query, ai_call.is_none(), Utc::now())
-            .await?,
-    ))
+    let mut response = state
+        .what_changed
+        .what_changed(project_id, &query, ai_call.is_none(), Utc::now())
+        .await?;
+    if super::persons::may_read_errors(&auth, project_id, &state)
+        .await
+        .is_err()
+    {
+        response
+            .causes
+            .retain(|cause| cause.kind != crate::what_changed::types::CauseKind::ErrorGroup);
+    }
+    Ok(Json(response))
 }
 
 #[cfg(test)]

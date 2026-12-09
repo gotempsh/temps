@@ -91,6 +91,14 @@ pub async fn rank_errors_by_impact(
         project_id,
         &state.project_access_checker
     );
+    // Error titles quote exception messages, readable only with
+    // `error_tracking:read`.
+    project_permission_guard!(
+        auth,
+        ErrorTrackingRead,
+        project_id,
+        &state.project_access_checker
+    );
     Ok(Json(
         state
             .error_impact
@@ -186,6 +194,24 @@ mod tests {
             assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
             assert_eq!(body["title"], "Cross-Project Access Denied");
         }
+    }
+
+    #[tokio::test]
+    async fn ranking_errors_needs_error_tracking_read_too() {
+        // An API reader holds analytics:read but not error_tracking:read,
+        // and error titles quote exception messages.
+        let api_reader =
+            temps_authz::AuthContext::new_session(test_user(), temps_authz::Role::ApiReader);
+        let (status, body) = send(
+            state(empty_db()),
+            "GET",
+            "/projects/1/insights/errors",
+            Some(api_reader),
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     }
 
     #[tokio::test]
