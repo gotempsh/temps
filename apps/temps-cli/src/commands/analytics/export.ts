@@ -59,8 +59,15 @@ function environment(options: ExportOptions): number | undefined {
   return options.environment ? parsePositive(options.environment, '--environment') : undefined
 }
 
+/** `--after-id` resumes a truncated export inside `--start`'s timestamp, so it needs `--start`. */
+export function parseAfterId(raw: string | undefined, start: string | undefined): number | undefined {
+  if (raw === undefined) return undefined
+  if (!start) throw new Error('--after-id needs --start (both come from the #truncated row)')
+  return parsePositive(raw, '--after-id')
+}
+
 async function events(
-  options: ExportOptions & { event?: string; crawlers?: boolean; maxRows?: string },
+  options: ExportOptions & { event?: string; crawlers?: boolean; maxRows?: string; afterId?: string },
 ): Promise<void> {
   const query = {
     start: options.start,
@@ -69,6 +76,7 @@ async function events(
     environment_id: environment(options),
     include_crawlers: options.crawlers ? true : undefined,
     max_rows: options.maxRows ? parseMaxRows(options.maxRows) : undefined,
+    after_id: parseAfterId(options.afterId, options.start),
   }
   const project_id = await projectId(options)
   await save(await exportEventsCsv({ client, path: { project_id }, query, parseAs: 'stream' }), options)
@@ -117,6 +125,7 @@ export function registerAnalyticsExportCommands(analytics: Command): void {
     .option('--event <name>', 'Only events with this name')
     .option('--crawlers', 'Include crawler traffic')
     .option('--max-rows <n>', `Stop after this many events (default and most ${MAX_EXPORT_ROWS})`)
+    .option('--after-id <id>', 'Resume a truncated export: with --start, both from its #truncated row')
     .action(events)
 
   common(

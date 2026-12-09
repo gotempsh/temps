@@ -2,7 +2,7 @@
 
 > Auto-generated documentation for the Temps CLI.
 >
-> Generated on: 2026-12-08
+> Generated on: 2026-12-09
 
 ## Installation
 
@@ -5355,6 +5355,7 @@ Every event, oldest first, streamed (at most 1,000,000)
 | `--event <name>` | Only events with this name | - | No |
 | `--crawlers` | Include crawler traffic | - | No |
 | `--max-rows <n>` | Stop after this many events (default and most 1000000) | - | No |
+| `--after-id <id>` | Resume a truncated export: with --start, both from its #truncated row | - | No |
 
 #### `analytics export breakdown <property>`
 
