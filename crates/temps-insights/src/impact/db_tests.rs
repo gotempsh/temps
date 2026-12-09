@@ -478,6 +478,47 @@ async fn the_alert_series_counts_visitors_and_conversions_per_window() {
         .await
         .expect("visitor buckets");
     assert_eq!(visitor_buckets.iter().map(|(_, v)| *v).sum::<f64>(), 3.0);
+
+    // A goal that also tracks revenue counts the same conversions, in the
+    // alert series and in deploy and incident impact.
+    let goals = Arc::new(AnalyticsGoalService::new(db.clone()));
+    let paid = goals
+        .create(
+            project_id,
+            AnalyticsGoalInput {
+                name: "Paid signup".into(),
+                kind: AnalyticsGoalKind::Event,
+                event_name: Some("signup".into()),
+                event_filter: vec![],
+                page_path: None,
+                revenue_property: Some("amount".into()),
+                revenue_currency: Some("EUR".into()),
+            },
+        )
+        .await
+        .expect("revenue goal");
+    let counted = series
+        .value(
+            AnalyticsSeriesScope::project(project_id).with_environment(Some(environment_id)),
+            AnalyticsSeriesKind::Conversions,
+            Some(paid.id),
+            start,
+            now,
+        )
+        .await
+        .expect("conversions on a revenue goal");
+    assert_eq!(counted, 2.0);
+    let impact = ImpactService::new(
+        db.clone(),
+        goals,
+        Arc::new(AnalyticsEventsService::new(db.clone())),
+        Arc::new(PivotTraffic { pivot: now }),
+    );
+    let row = impact
+        .conversion(project_id, &paid, (start, now))
+        .await
+        .expect("conversion impact on a revenue goal");
+    assert_eq!((row.visitors, row.converted), (4, 3));
 }
 
 /// A site with a daily rhythm: 8 visitors an hour at night (00:00 to 08:00

@@ -23,7 +23,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Duration, Utc};
 use sea_orm::{DatabaseConnection, FromQueryResult};
 use temps_analytics_funnels::goals::{
-    goal_match_sql, AnalyticsGoal, AnalyticsGoalService, CONVERSION_TRAFFIC,
+    goal_condition_sql, AnalyticsGoal, AnalyticsGoalService, CONVERSION_TRAFFIC,
 };
 
 use super::types::*;
@@ -477,7 +477,7 @@ impl ErrorImpactService {
         let end = b.push(window.end);
         let limit_bind = b.push(limit as i64);
         let threshold = b.push(LCP_GOOD_MS);
-        let matched = goal_match_sql(&goal, b.next_index()).ok_or_else(|| {
+        let matched = goal_condition_sql(&goal, b.next_index()).ok_or_else(|| {
             InsightsError::validation(
                 project_id,
                 format!(

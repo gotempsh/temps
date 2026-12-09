@@ -19,7 +19,7 @@ use temps_analytics_events::services::{
     AnalyticsEvents, AnalyticsScope, TimeRange, UniqueCountsSpec, VisitorBucketsSpec,
 };
 use temps_analytics_funnels::goals::{
-    goal_match_sql, AnalyticsGoal, AnalyticsGoalService, CONVERSION_TRAFFIC,
+    goal_condition_sql, AnalyticsGoal, AnalyticsGoalService, CONVERSION_TRAFFIC,
 };
 use temps_core::analytics_series::{
     AnalyticsSeriesError, AnalyticsSeriesKind, AnalyticsSeriesScope, AnalyticsSeriesSource,
@@ -128,13 +128,14 @@ impl AnalyticsSeriesProvider {
             Some(id) => format!(" AND e.environment_id = {}", binds.push(id)),
             None => String::new(),
         };
-        let matched =
-            goal_match_sql(goal, binds.next_index()).ok_or(AnalyticsSeriesError::Unavailable {
+        let matched = goal_condition_sql(goal, binds.next_index()).ok_or(
+            AnalyticsSeriesError::Unavailable {
                 reason: format!(
                     "goal {} of project {project_id} cannot be matched safely",
                     goal.id
                 ),
-            })?;
+            },
+        )?;
         binds.extend(matched.values);
         Ok(format!(
             "FROM events e WHERE e.project_id = {p}{environment} AND e.timestamp >= {s} AND e.timestamp < {e} \

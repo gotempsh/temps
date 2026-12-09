@@ -64,6 +64,32 @@ pub fn goal_match_sql(goal: &AnalyticsGoal, first: usize) -> Option<GoalMatchSql
     })
 }
 
+/// A goal's match rule alone, for a statement that counts conversions
+/// without reading revenue.
+#[derive(Debug, Clone)]
+pub struct GoalConditionSql {
+    /// True for an `events e` row that is a conversion of the goal.
+    pub condition: String,
+    /// Exactly the values `condition`'s placeholders take, in order.
+    pub values: Vec<Value>,
+}
+
+/// [`goal_match_sql`] without the revenue expression: placeholders from
+/// `$first` and only the values the condition uses, so a statement that
+/// embeds just the condition binds no value it never reads (a goal with a
+/// `revenue_property` would otherwise add one).
+pub fn goal_condition_sql(goal: &AnalyticsGoal, first: usize) -> Option<GoalConditionSql> {
+    let mut params = Params {
+        values: Vec::new(),
+        offset: first.saturating_sub(1),
+    };
+    let condition = goal_condition(goal, &mut params)?;
+    Some(GoalConditionSql {
+        condition,
+        values: params.values,
+    })
+}
+
 /// True for a key that may be written into the SQL text as a JSON key.
 pub(crate) fn validate_json_key(key: &str) -> bool {
     !key.is_empty() && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -367,6 +393,19 @@ mod tests {
             standalone.condition,
             "e.event_type = 'page_view' AND e.pathname = $1"
         );
+    }
+
+    #[test]
+    fn a_condition_alone_binds_no_revenue_value() {
+        let mut g = goal(AnalyticsGoalKind::Event);
+        g.revenue_property = Some("amount".into());
+        let sql = goal_condition_sql(&g, 4).expect("an event goal renders");
+        assert_eq!(sql.condition, "COALESCE(e.event_name, e.event_type) = $4");
+        assert_eq!(sql.values.len(), 1, "only the event name is bound");
+        // The same rule as the full match, minus the revenue property.
+        let full = goal_match_sql(&g, 4).expect("an event goal renders");
+        assert_eq!(full.condition, sql.condition);
+        assert_eq!(full.values.len(), sql.values.len() + 1);
     }
 
     #[test]

@@ -25,7 +25,7 @@ use temps_analytics_events::services::{
     AnalyticsEvents, AnalyticsScope, SessionBounceSpec, TimeRange, UniqueCountsSpec,
 };
 use temps_analytics_funnels::goals::{
-    goal_match_sql, AnalyticsGoal, AnalyticsGoalService, CONVERSION_TRAFFIC, VISITOR_TRAFFIC,
+    goal_condition_sql, AnalyticsGoal, AnalyticsGoalService, CONVERSION_TRAFFIC, VISITOR_TRAFFIC,
 };
 
 use super::stats::{self, Difference};
@@ -986,7 +986,7 @@ impl ImpactService {
         let p = b.push(project_id);
         let start = b.push(window.0);
         let end = b.push(window.1);
-        let matched = goal_match_sql(goal, b.next_index()).ok_or_else(|| {
+        let matched = goal_condition_sql(goal, b.next_index()).ok_or_else(|| {
             InsightsError::validation(
                 project_id,
                 format!("Goal {} cannot be matched safely", goal.id),
