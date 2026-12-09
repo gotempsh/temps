@@ -197,9 +197,11 @@ impl ZoneFact {
 
     /// The domains addresses are suggested under: the zone, or the scope's
     /// entries inside it when the provider is limited to part of the zone.
+    /// A scope at or above the zone's apex admits the whole zone.
     pub fn suggestion_domains(&self) -> Vec<String> {
         match &self.record_scope {
             None => vec![self.name()],
+            Some(scope) if scope.covers(&self.name()) => vec![self.name()],
             Some(scope) => scope
                 .entries()
                 .iter()
@@ -6135,6 +6137,28 @@ mod tests {
         // Not in the zone at all: neither.
         assert!(zone_for("apps.example.com.attacker.test", &zones).is_none());
         assert!(zone_scoped_out("apps.example.com.attacker.test", &zones).is_none());
+    }
+
+    /// Addresses are suggested where the scope lets Temps write: under the
+    /// scope's entries inside the zone, or under the zone itself when an
+    /// entry is the zone's apex or a parent of it.
+    #[test]
+    fn suggestions_follow_the_scope_including_one_above_the_zone() {
+        assert_eq!(
+            scoped_zone(false).suggestion_domains(),
+            vec!["apps.example.com".to_string()]
+        );
+        for wider in ["example.com", "sub.example.com"] {
+            let zone = ZoneFact {
+                record_scope: temps_dns::RecordScope::parse(&[wider]).expect("valid scope"),
+                ..zone("sub.example.com", "cloudflare")
+            };
+            assert_eq!(
+                zone.suggestion_domains(),
+                vec!["sub.example.com".to_string()],
+                "{wider}"
+            );
+        }
     }
 
     /// A whole-zone parent and a scoped child zone: the DNS service writes
