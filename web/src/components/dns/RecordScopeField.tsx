@@ -17,10 +17,21 @@ import { Input } from '@/components/ui/input'
 
 export function RecordScopeField<T extends FieldValues>({
   control,
+  unsupportedReason,
 }: {
   /** A form with a `record_scope` text field (`recordScopeSchema`). */
   control: Control<T>
+  /** Why this provider cannot be scoped (`recordScopeUnsupportedReason`). */
+  unsupportedReason?: string
 }) {
+  if (unsupportedReason) {
+    return (
+      <div className="space-y-1">
+        <p className="text-sm font-medium">Only manage records under</p>
+        <p className="text-sm text-muted-foreground">{unsupportedReason}</p>
+      </div>
+    )
+  }
   return (
     <FormField
       control={control}

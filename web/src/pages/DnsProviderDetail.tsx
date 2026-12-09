@@ -103,10 +103,13 @@ import { useEffect, useState } from 'react'
 import { useForm } from 'react-hook-form'
 import { RecordScopeField } from '@/components/dns/RecordScopeField'
 import {
+  type ProviderEditFormData,
+  useProviderEditForm,
+} from '@/components/dns/use-provider-edit-form'
+import {
   describeRecordScope,
-  formatRecordScope,
   parseRecordScope,
-  recordScopeSchema,
+  recordScopeUnsupportedReason,
   sameRecordScope,
 } from '@/lib/record-scope'
 import { Link, useNavigate, useParams } from 'react-router'
@@ -149,16 +152,6 @@ function formatProviderType(type: string): string {
       return type.charAt(0).toUpperCase() + type.slice(1)
   }
 }
-
-// Edit form schema
-const editFormSchema = z.object({
-  name: z.string().min(1, 'Name is required'),
-  description: z.string().optional(),
-  is_active: z.boolean(),
-  record_scope: recordScopeSchema,
-})
-
-type EditFormData = z.infer<typeof editFormSchema>
 
 // Add domain form schema
 const addDomainFormSchema = z.object({
@@ -345,7 +338,7 @@ export default function DnsProviderDetail() {
 
   // Mutations
   const updateProviderMut = useMutation({
-    mutationFn: async (data: Partial<EditFormData>) => {
+    mutationFn: async (data: Partial<ProviderEditFormData>) => {
       const scope = parseRecordScope(data.record_scope).entries
       const body: UpdateDnsProviderRequest = {
         name: data.name,
@@ -645,15 +638,7 @@ export default function DnsProviderDetail() {
   })
 
   // Forms
-  const editForm = useForm<EditFormData>({
-    resolver: zodResolver(editFormSchema),
-    defaultValues: {
-      name: provider?.name || '',
-      description: provider?.description || '',
-      is_active: provider?.is_active ?? true,
-      record_scope: formatRecordScope(provider?.record_scope),
-    },
-  })
+  const editForm = useProviderEditForm(provider, isEditDialogOpen)
 
   const addDomainForm = useForm<AddDomainFormData>({
     resolver: zodResolver(addDomainFormSchema),
@@ -663,18 +648,6 @@ export default function DnsProviderDetail() {
       proxied_by_default: false,
     },
   })
-
-  // Update form values when provider loads
-  useEffect(() => {
-    if (provider) {
-      editForm.reset({
-        name: provider.name,
-        description: provider.description || '',
-        is_active: provider.is_active,
-        record_scope: formatRecordScope(provider.record_scope),
-      })
-    }
-  }, [provider, editForm])
 
   useEffect(() => {
     if (provider) {
@@ -1263,7 +1236,12 @@ export default function DnsProviderDetail() {
                 )}
               />
 
-              <RecordScopeField control={editForm.control} />
+              <RecordScopeField
+                control={editForm.control}
+                unsupportedReason={recordScopeUnsupportedReason(
+                  provider.provider_type
+                )}
+              />
 
               <FormField
                 control={editForm.control}

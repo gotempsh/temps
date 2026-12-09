@@ -77,3 +77,21 @@ export function sameRecordScope(
   const b = [...new Set(right ?? [])].sort()
   return a.length === b.length && a.every((entry, i) => entry === b[i])
 }
+
+/**
+ * Why a provider of this type cannot be limited to a record scope, or
+ * `undefined` when it can. The server refuses the same types
+ * (`RecordScopeNeedsPerRecordWrites` in temps-dns).
+ */
+export function recordScopeUnsupportedReason(
+  providerType: string | null | undefined
+): string | undefined {
+  switch (providerType?.toLowerCase()) {
+    case 'namecheap':
+      return 'Namecheap can only rewrite every record in a zone at once, so a change to one name would also rewrite the rest: it cannot be limited to part of a zone.'
+    case 'manual':
+      return 'Temps writes no records through a manual provider, so there is nothing to limit.'
+    default:
+      return undefined
+  }
+}

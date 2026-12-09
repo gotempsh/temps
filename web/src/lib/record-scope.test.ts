@@ -8,6 +8,7 @@ import {
   MAX_RECORD_SCOPE_ENTRIES,
   parseRecordScope,
   recordScopeSchema,
+  recordScopeUnsupportedReason,
   sameRecordScope,
 } from './record-scope'
 
@@ -68,4 +69,17 @@ test('compares scopes whatever their order', () => {
   ).toBe(true)
   expect(sameRecordScope([], undefined)).toBe(true)
   expect(sameRecordScope(['a.example.com'], [])).toBe(false)
+})
+
+test('a whole-zone writer and a manual provider cannot be scoped', () => {
+  expect(recordScopeUnsupportedReason('namecheap')).toContain(
+    'every record in a zone at once'
+  )
+  expect(recordScopeUnsupportedReason('Manual')).toContain('manual provider')
+})
+
+test('a per-record provider can be scoped', () => {
+  for (const type of ['cloudflare', 'route53', 'powerdns', undefined]) {
+    expect(recordScopeUnsupportedReason(type)).toBeUndefined()
+  }
 })

@@ -58,7 +58,11 @@ import { useUrlSearchText } from '@temps-sdk/ds'
 import { z } from 'zod'
 import { useEnterSubmit } from '@/hooks/useEnterSubmit'
 import { RecordScopeField } from '@/components/dns/RecordScopeField'
-import { parseRecordScope, recordScopeSchema } from '@/lib/record-scope'
+import {
+  parseRecordScope,
+  recordScopeSchema,
+  recordScopeUnsupportedReason,
+} from '@/lib/record-scope'
 import {
   BunnyIcon,
   AwsRoute53Icon,
@@ -71,6 +75,9 @@ import {
 } from '@/components/icons/DnsProviderIcons'
 
 type DnsProviderType = Exclude<ApiDnsProviderType, 'manual' | 'pebble'>
+
+/** The fields the basic information step shows, validated on Next. */
+const INFO_STEP_FIELDS: ['name', 'record_scope'] = ['name', 'record_scope']
 
 // Provider info for the selection step
 interface ProviderInfo {
@@ -530,32 +537,33 @@ export function AddDnsProvider() {
       }
       setCurrentStep('info')
     } else if (currentStep === 'info') {
-      // Validate name field based on provider type
+      // Validate this step's fields (name and record scope) before
+      // moving on, so a bad scope is shown where it was typed.
       let nameValid = false
       switch (providerType) {
         case 'cloudflare':
-          nameValid = await cloudflareForm.trigger('name')
+          nameValid = await cloudflareForm.trigger(INFO_STEP_FIELDS)
           break
         case 'bunny':
-          nameValid = await bunnyForm.trigger('name')
+          nameValid = await bunnyForm.trigger(INFO_STEP_FIELDS)
           break
         case 'namecheap':
-          nameValid = await namecheapForm.trigger('name')
+          nameValid = await namecheapForm.trigger(INFO_STEP_FIELDS)
           break
         case 'route53':
-          nameValid = await route53Form.trigger('name')
+          nameValid = await route53Form.trigger(INFO_STEP_FIELDS)
           break
         case 'digitalocean':
-          nameValid = await digitaloceanForm.trigger('name')
+          nameValid = await digitaloceanForm.trigger(INFO_STEP_FIELDS)
           break
         case 'gcp':
-          nameValid = await gcpForm.trigger('name')
+          nameValid = await gcpForm.trigger(INFO_STEP_FIELDS)
           break
         case 'azure':
-          nameValid = await azureForm.trigger('name')
+          nameValid = await azureForm.trigger(INFO_STEP_FIELDS)
           break
         case 'powerdns':
-          nameValid = await powerdnsForm.trigger('name')
+          nameValid = await powerdnsForm.trigger(INFO_STEP_FIELDS)
           break
       }
       if (nameValid) {
@@ -1098,7 +1106,10 @@ export function AddDnsProvider() {
                   </FormItem>
                 )}
               />
-              <RecordScopeField control={namecheapForm.control} />
+              <RecordScopeField
+                control={namecheapForm.control}
+                unsupportedReason={recordScopeUnsupportedReason('namecheap')}
+              />
             </div>
           </Form>
         )
