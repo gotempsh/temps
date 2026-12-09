@@ -96,6 +96,13 @@ function renderAt(path: string, routes: Parameters<typeof mockApi>[0]) {
   return { api, view, client }
 }
 
+/** A row's state dot: its colour in `data-tone`, its words in `title`. */
+const dotOf = (row: HTMLElement) => {
+  const dot = row.querySelector<HTMLElement>('[data-tone]')
+  if (!dot) throw new Error(`no state dot in row "${row.textContent}"`)
+  return dot
+}
+
 const hrefs = (root: HTMLElement) =>
   [...root.querySelectorAll('a')].map((a) => a.getAttribute('href'))
 
@@ -199,13 +206,17 @@ describe('the tree', () => {
     )
   })
 
-  test('a row says how its service is doing: trouble in a word, health quietly', async () => {
+  test('a row shows how its service is doing as a coloured dot', async () => {
     const { view } = renderAt('/projects', projects)
     const api = await view.findByRole('link', { name: /api/ })
     await waitFor(() => expect(api.textContent).toContain('Down'))
+    // Down is a red dot; its word is on hover and for assistive technology.
+    expect(within(api).getByText('Down').className).toBe('sr-only')
+    expect(dotOf(api).dataset.tone).toBe('bad')
+    expect(dotOf(api).title).toBe('Down')
     const web = view.getByRole('link', { name: /web/ })
-    // Up is a dot, with its word for assistive technology only.
     expect(within(web).getByText('Up').className).toBe('sr-only')
+    expect(dotOf(web).dataset.tone).toBe('ok')
     // A service nothing checks is not called up.
     const blog = view.getByRole('link', { name: /blog/ })
     expect(blog.textContent).not.toMatch(/Up|Healthy|Down/)
@@ -234,17 +245,16 @@ describe('the tree', () => {
     })
     const web = await view.findByRole('link', { name: /web/ })
     await waitFor(() => expect(web.textContent).toContain('Up · not reachable'))
-    // Each status keeps its own colour: the app answers, the route is broken.
-    expect(within(web).getByText('Up').className).toContain('text-emerald')
-    expect(within(web).getByText('not reachable').className).toContain(
-      'text-red'
-    )
+    // The dot takes the worse of the two: the app answers, the route is broken.
+    expect(dotOf(web).dataset.tone).toBe('bad')
+    expect(dotOf(web).title).toBe('Up · not reachable')
     const api = view.getByRole('link', { name: /api/ })
     expect(api.textContent).toContain('Down · not reachable')
-    expect(within(api).getByText('Down').className).toContain('text-red')
-    // Up and reachable: the quiet dot, nothing added.
+    expect(dotOf(api).dataset.tone).toBe('bad')
+    // Up and reachable: a green dot, nothing added.
     const blog = view.getByRole('link', { name: /blog/ })
     expect(within(blog).getByText('Up').className).toBe('sr-only')
+    expect(dotOf(blog).dataset.tone).toBe('ok')
     expect(blog.textContent).not.toContain('reachable')
   })
 
