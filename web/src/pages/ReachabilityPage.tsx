@@ -77,6 +77,7 @@ import {
   missingAnswers,
   parsePrincipals,
   planIsCurrent,
+  stepsWithAnswers,
   privateDnsWarning,
   SIGN_IN_GATES,
   stalePlan,
@@ -786,7 +787,7 @@ function PlanForm({
                     className="space-y-1.5 text-sm"
                     aria-label="What Temps will do"
                   >
-                    {option.steps.map((step, index) => (
+                    {stepsWithAnswers(option, answers).map((step, index) => (
                       <li key={`${step.kind}-${index}`} className="flex gap-2">
                         <span
                           aria-hidden="true"

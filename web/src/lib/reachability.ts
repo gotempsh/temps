@@ -666,3 +666,32 @@ function principalOf(value: string): TailnetPrincipal | null {
     !/[\u0000-\u001f\u007f]/.test(value)
   return ok ? { kind: 'login', value } : null
 }
+
+/** The setup field asking whether the record is proxied (`FIELD_DNS_PROXY`). */
+export const DNS_PROXY_FIELD = 'dns_proxy'
+
+/**
+ * The steps an option will take, as answered so far: when the proxy
+ * question is answered with something other than the plan's default, the
+ * DNS record step says which (the plan labelled it with the default, and
+ * the server applies the answer).
+ */
+export function stepsWithAnswers(
+  option: PlanOption,
+  answers: Record<string, string | undefined> | undefined
+): PlanOption['steps'] {
+  const field = option.fields.find((f) => f.key === DNS_PROXY_FIELD)
+  const answer = answers?.[DNS_PROXY_FIELD]?.trim()
+  if (!field || !answer || answer === field.placeholder) return option.steps
+  if (field.kind.type !== 'choice') return option.steps
+  const choice = field.kind.choices.find((c) => c.value === answer)
+  if (!choice) return option.steps
+  return option.steps.map((step) =>
+    step.kind === 'set_dns_record'
+      ? {
+          ...step,
+          label: `${step.label.replace(/\s*\([^()]*\)$/, '')} (${choice.label})`,
+        }
+      : step
+  )
+}
