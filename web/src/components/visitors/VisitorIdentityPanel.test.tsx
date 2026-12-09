@@ -31,6 +31,9 @@ describe('VisitorIdentityPanel', () => {
     expect(html).toContain('Verified by backend')
     expect(html).toContain('Same user on other devices')
     expect(html).toContain('filter_user_id=user_123')
+    expect(html).toContain(
+      '/projects/site/analytics/people/person?user_id=user_123'
+    )
   })
 
   test('a browser claim is labelled as one', () => {
@@ -42,7 +45,7 @@ describe('VisitorIdentityPanel', () => {
   test('an anonymous visitor explains how to identify users and links to setup', () => {
     const html = render({})
     expect(html).toContain('Anonymous')
-    expect(html).toContain('/projects/site/analytics/settings')
+    expect(html).toContain('/projects/site/analytics/settings#identify-users')
   })
 })
 

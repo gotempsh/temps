@@ -1,40 +1,24 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import {
-  useBarPicksEnvironment,
-  useEnvironmentFilter,
-} from '@/components/project-frame/use-environment-filter'
+import { useEnvironmentFilter } from '@/components/project-frame/use-environment-filter'
 import { ActivityReportPage } from '@/components/analytics/ActivityReport'
-import { PageHeader } from '@/components/layout/PageContainer'
+import { ProjectAnalyticsOverview } from '@/components/analytics/overview/OverviewPage'
+import { AnalyticsFilters } from '@/components/analytics/AnalyticsFilters'
 
-import { AnalyticsTrafficChart } from '@/components/analytics/overview/AnalyticsTrafficChart'
-import { AnalyticsBreakdowns } from '@/components/analytics/overview/AnalyticsBreakdowns'
-import {
-  FileDownloadsCard,
-  NotFoundCard,
-  OutboundLinksCard,
-} from '@/components/analytics/overview/AutoEventsCards'
-import { ConversionsCard } from '@/components/analytics/overview/ConversionsCard'
-import {
-  CookielessFactLine,
-  VisitorIdentityCard,
-} from '@/components/analytics/VisitorIdentityCard'
-import { IdentifyUsersCard } from '@/components/analytics/IdentifyUsersCard'
+export { AnalyticsFilters, ProjectAnalyticsOverview }
+export type { AnalyticsFiltersProps } from '@/components/analytics/AnalyticsFilters'
+import { CookielessFactLine } from '@/components/analytics/VisitorIdentityCard'
+import { AnalyticsSettingsPage } from '@/components/analytics/AnalyticsSettingsPage'
+import { AnalyticsConversionsPage } from '@/components/analytics/AnalyticsConversionsPage'
 import {
   fetchAllIngestKeys,
   INGEST_KEYS_PAGE_SIZE,
   ingestKeyState,
 } from '@/components/project/ingest-keys'
 
-import { DateTimeRange } from '@/components/ui/date-time-range'
-
 import {
   createAnalyticsIngestKeyMutation,
-  getEnvironmentsOptions,
-  getEventsCountOptions,
-  getHourlyVisitsOptions,
-  hasAnalyticsEventsOptions,
   getAiAgentBreakdownQueryKey,
   getAiPageBreakdownQueryKey,
   getAiStatusBreakdownQueryKey,
@@ -43,7 +27,6 @@ import {
   getEventEntriesQueryKey,
   getEventVisitorsQueryKey,
   getEventsCountQueryKey,
-  getHourlyVisitsQueryKey,
   getPageFlowQueryKey,
   getPagePathDetailQueryKey,
   getPagePathVisitorsQueryKey,
@@ -51,9 +34,7 @@ import {
   getPagePathsSparklinesQueryKey,
   getProjectSessionReplaysQueryKey,
   getPropertyBreakdownQueryKey,
-  getUniqueCountsQueryKey,
   getVisitorsQueryKey,
-  hasAnalyticsEventsQueryKey,
   listAnalyticsIngestKeysOptions,
   getAnalyticsIngestKeyEndpointOptions,
   getProjectIngestSetupQueryKey,
@@ -62,24 +43,6 @@ import {
 } from '@/api/client/@tanstack/react-query.gen'
 import { useAnalyticsCheck } from './use-analytics-check'
 import { AnalyticsIngestKey, ProjectResponse } from '@/api/client/types.gen'
-import {
-  AiAgentsChart,
-  AnalyticsMetrics,
-  BrowsersChart,
-  ChannelsChart,
-  DevicesChart,
-  LanguagesChart,
-  LocationsChart,
-  OperatingSystemChart,
-  PagesChart,
-  ReferrersChart,
-  UTMCampaignsChart,
-} from '@/components/analytics/overview'
-import {
-  InsightsToggleButton,
-  OverviewInsights,
-  useInsightsOpen,
-} from '@/components/analytics/insights'
 import { AiAgentsDetail } from '@/components/analytics/AiAgentsDetail'
 import { VisitorGlobePage } from '@/components/analytics/VisitorGlobe'
 import { LiveGlobePage } from '@/components/analytics/LiveGlobe'
@@ -88,48 +51,34 @@ import { PageDetail } from '@/components/analytics/PageDetail'
 import { Pages } from '@/components/analytics/Pages'
 import { SessionReplays } from '@/components/analytics/SessionReplays'
 import { ApiTrafficTab } from '@/components/analytics/ApiTraffic'
-import { AnalyticsTrafficSettings } from '@/components/analytics/AnalyticsTrafficSettings'
 import { FunnelDetail } from '@/components/funnel/FunnelDetail'
 import { FunnelManagement } from '@/components/funnel/FunnelManagement'
 import { ProjectSurveys } from '@/components/project/surveys/ProjectSurveys'
 import { LiveVisitors } from '@/pages/LiveVisitors'
 import { AnalyticsOnboardingGate } from '@/components/analytics/AnalyticsOnboardingGate'
 import { RequestLogsRedirect } from '@/components/analytics/RequestLogsRedirect'
-import { useProjectTourActive } from '@/components/project/ProjectTour'
 import { Button } from '@/components/ui/button'
+import { BreakdownActions } from '@/components/analytics/BreakdownActions'
 import {
   Card,
   CardContent,
   CardDescription,
-  CardFooter,
   CardHeader,
   CardTitle,
 } from '@/components/ui/card'
-import { ChartRangeSelectionBar } from '@/components/charts/chart-range-selection-bar'
 import { CodeBlock } from '@/components/ui/code-block'
 import { CopyButton } from '@/components/ui/copy-button'
 
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select'
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from '@/components/ui/table'
 import {
   SetupWizardShell,
   WizardStepId,
 } from '@/components/project/setup/SetupWizardShell'
 import { useInvalidateGroups } from '@/components/project-groups/useProjectGroups'
 import VisitorAnalytics from '@/components/visitors/VisitorAnalytics'
+import PeopleAnalytics from '@/components/people/PeopleAnalytics'
+import InsightsAnalytics from '@/components/insights/reports/InsightsAnalytics'
+import ExperimentsAnalytics from '@/components/experiments/ExperimentsAnalytics'
+import { ExperimentSafetySettings } from '@/components/experiments/ExperimentSafetySettings'
 import { Input } from '@/components/ui/input'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
@@ -150,8 +99,6 @@ import {
   ScrollableTabsList,
   TabsTrigger,
 } from '@/components/ui/tabs'
-import { RefreshButton } from '@/components/ui/refresh-button'
-import { useWindowQuery } from '@/hooks/useWindowQuery'
 import { HAND_OFF_LABEL } from '@/lib/agent-handoff'
 import { queryKeyPrefix } from '@/lib/refresh'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -161,18 +108,10 @@ import {
   type IngestBaseUrlSource,
 } from '@/lib/analytics-ingest-url'
 import { cn } from '@/lib/utils'
-import type { ChartDateRange } from '@/lib/chart-range-selection'
 import { CreateFunnel } from '@/pages/CreateFunnel'
 import { EditFunnel } from '@/pages/EditFunnel'
-import {
-  useMutation,
-  useQuery,
-  useQueryClient,
-  type QueryKey,
-} from '@tanstack/react-query'
-import { format } from 'date-fns'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
-import { useUrlState } from '@temps-sdk/ds'
 import {
   listAnalyticsIngestKeys,
   setProjectHosting,
@@ -180,7 +119,6 @@ import {
 import { getErrorMessage } from '@/utils/errorHandling'
 import {
   dateFilterFromParams,
-  getDateRangeFromFilter,
   QUICK_FILTERS,
   type QuickFilter,
   type AnalyticsDateFilter,
@@ -195,14 +133,12 @@ import {
   Code2,
   FileCode,
   Globe,
-  Info,
   KeyRound,
   Loader2,
   RotateCcw,
   Terminal,
 } from 'lucide-react'
 import * as React from 'react'
-import { DateRange } from 'react-day-picker'
 import {
   Link,
   Route,
@@ -224,176 +160,6 @@ import {
 } from '@/components/analytics/SegmentVisitors'
 
 import { Badge } from '@/components/ui/badge'
-
-interface VisitorChartProps {
-  project: ProjectResponse
-  startDate: Date | undefined
-  endDate: Date | undefined
-  environment: number | undefined
-  onZoom?: (from: Date, to: Date) => void
-  selectedRange?: ChartDateRange | null
-}
-
-export function VisitorChart({
-  project,
-  startDate,
-  endDate,
-  environment,
-  onZoom,
-  selectedRange,
-}: VisitorChartProps) {
-  const [aggregationLevel, setAggregationLevel] = React.useState<
-    'events' | 'sessions' | 'visitors'
-  >('visitors')
-
-  const { data, isLoading, error } = useWindowQuery({
-    ...getHourlyVisitsOptions({
-      path: {
-        project_id: project.id,
-      },
-      query: {
-        start_date: startDate ? startDate.toISOString() : '',
-        end_date: endDate ? endDate.toISOString() : '',
-        environment_id: environment,
-        aggregation_level: aggregationLevel,
-      },
-    }),
-    enabled: !!startDate && !!endDate,
-  })
-
-  return (
-    <AnalyticsTrafficChart
-      data={data}
-      startDate={startDate}
-      endDate={endDate}
-      isLoading={isLoading}
-      error={error}
-      aggregationLevel={aggregationLevel}
-      onAggregationChange={setAggregationLevel}
-      onZoom={onZoom}
-      selectedRange={selectedRange}
-    />
-  )
-}
-
-export interface AnalyticsFiltersProps {
-  project: ProjectResponse
-  activeFilter: QuickFilter
-  dateRange: DateRange | undefined
-  selectedEnvironment: number | undefined
-  onFilterChange: (filter: QuickFilter) => void
-  onDateRangeChange: (range: DateRange | undefined) => void
-  onEnvironmentChange: (environment: number | undefined) => void
-  /**
-   * The queries the page shows; with them the bar offers Refresh (see
-   * `RefreshButton`). Leave out on a page that should offer only the filters.
-   */
-  refreshQueryKeys?: readonly QueryKey[]
-  /** Moves a relative range to now before refreshing (`useAdvancingDateRange`'s `advance`). */
-  onRefresh?: () => void
-  /** Extra page-level actions rendered after the refresh button. */
-  actions?: React.ReactNode
-  /** Extra controls rendered next to the environment selector, on the left side. */
-  leftActions?: React.ReactNode
-}
-
-export function AnalyticsFilters({
-  project,
-  activeFilter,
-  dateRange,
-  selectedEnvironment,
-  onFilterChange,
-  onDateRangeChange,
-  onEnvironmentChange,
-  refreshQueryKeys,
-  onRefresh,
-  actions,
-  leftActions,
-}: AnalyticsFiltersProps) {
-  // In a project the bar above picks the environment; a second picker here
-  // would disagree with it.
-  const barPicksEnvironment = useBarPicksEnvironment()
-  const { data: environments } = useQuery({
-    ...getEnvironmentsOptions({
-      path: {
-        project_id: project.id,
-      },
-    }),
-    enabled: !barPicksEnvironment,
-  })
-
-  return (
-    <div className="flex flex-wrap items-center justify-between gap-2">
-      <div className="flex flex-wrap items-center gap-2">
-        {leftActions}
-        {!barPicksEnvironment && (
-          <Select
-            value={selectedEnvironment?.toString()}
-            onValueChange={(value) =>
-              onEnvironmentChange(value ? parseInt(value) : undefined)
-            }
-          >
-            <SelectTrigger aria-label="Environment" className="w-[200px]">
-              <SelectValue placeholder="All environments" />
-            </SelectTrigger>
-            <SelectContent>
-              {environments?.map((env) => (
-                <SelectItem key={env.id} value={env.id.toString()}>
-                  {env.name}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        )}
-      </div>
-
-      <div className="flex flex-wrap items-center gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          {refreshQueryKeys ? (
-            <RefreshButton queryKeys={refreshQueryKeys} onRefresh={onRefresh} />
-          ) : null}
-          {actions}
-          <DateTimeRange
-            value={(() => {
-              const { startDate, endDate } = getDateRangeFromFilter({
-                quickFilter: activeFilter,
-                dateRange,
-              })
-              const presets = {
-                lasthour: '1h',
-                '6hours': '6h',
-                '24hours': '1d',
-                '7days': '7d',
-              } as const
-              return {
-                from: (startDate ?? new Date()).toISOString(),
-                to: (endDate ?? new Date()).toISOString(),
-                preset:
-                  presets[activeFilter as keyof typeof presets] ?? 'custom',
-              }
-            })()}
-            onChange={(range) => {
-              if (range.preset === 'custom') {
-                onDateRangeChange({
-                  from: new Date(range.from),
-                  to: new Date(range.to),
-                })
-              } else {
-                const filters = {
-                  '1h': 'lasthour',
-                  '6h': '6hours',
-                  '1d': '24hours',
-                  '7d': '7days',
-                } as const
-                onFilterChange(filters[range.preset])
-              }
-            }}
-          />
-        </div>
-      </div>
-    </div>
-  )
-}
 
 // Pages Tab Component
 interface PagesTabProps {
@@ -717,6 +483,14 @@ function DimensionTab({ project }: DimensionTabProps) {
           queryKeyPrefix(getEventsCountQueryKey),
         ]}
         onRefresh={advance}
+      />
+
+      <BreakdownActions
+        project={project}
+        dimension={dimension}
+        startDate={startDate}
+        endDate={endDate}
+        environmentId={selectedEnvironment ?? undefined}
       />
 
       <DimensionList
@@ -1150,6 +924,19 @@ export function ProjectAnalytics({ project }: ProjectAnalyticsProps) {
         path="visitors/*"
         element={<VisitorAnalytics project={project} />}
       />
+      <Route path="people/*" element={<PeopleAnalytics project={project} />} />
+      <Route
+        path="experiments/*"
+        element={<ExperimentsAnalytics project={project} />}
+      />
+      <Route
+        path="settings/experiment-safety"
+        element={<ExperimentSafetySettings project={project} />}
+      />
+      <Route
+        path="insights/*"
+        element={<InsightsAnalytics project={project} />}
+      />
       <Route path="pages" element={<PagesTab project={project} />} />
       <Route
         path="events/:eventName"
@@ -1173,13 +960,11 @@ export function ProjectAnalytics({ project }: ProjectAnalyticsProps) {
       <Route path="setup" element={<AnalyticsSetup project={project} />} />
       <Route
         path="settings"
-        element={
-          <div className="space-y-6">
-            <AnalyticsTrafficSettings project={project} />
-            <VisitorIdentityCard project={project} />
-            <IdentifyUsersCard project={project} />
-          </div>
-        }
+        element={<AnalyticsSettingsPage project={project} />}
+      />
+      <Route
+        path="conversions/*"
+        element={<AnalyticsConversionsPage project={project} />}
       />
       <Route
         path="live"
@@ -1201,498 +986,6 @@ export function ProjectAnalytics({ project }: ProjectAnalyticsProps) {
     </Routes>
   )
 }
-interface ProjectAnalyticsOverviewProps {
-  project: ProjectResponse
-}
-export function ProjectAnalyticsOverview({
-  project,
-}: ProjectAnalyticsOverviewProps) {
-  const navigate = useNavigate()
-  const [searchParams] = useSearchParams()
-  const { patch: patchUrl } = useUrlState<'filter' | 'from' | 'to'>()
-
-  // Restore date filter from URL search params (enables browser back/forward)
-  // Keyed on the three date parameters only: unrelated query parameters (the
-  // section page finder's `find`) must not recompute the rolling window.
-  const filterParam = searchParams.get('filter')
-  const fromParam = searchParams.get('from')
-  const toParam = searchParams.get('to')
-  const dateFilter = React.useMemo<AnalyticsDateFilter>(
-    () => dateFilterFromParams(filterParam, fromParam, toParam),
-    [filterParam, fromParam, toParam]
-  )
-  const [pendingChartRange, setPendingChartRange] =
-    React.useState<ChartDateRange | null>(null)
-
-  // Sync date filter to URL search params
-  const updateDateFilter = React.useCallback(
-    (next: AnalyticsDateFilter) => {
-      setPendingChartRange(null)
-      const custom =
-        next.quickFilter === 'custom' &&
-        next.dateRange?.from &&
-        next.dateRange?.to
-      // Only the date keys are written, so unrelated parameters (the section
-      // page finder's `find`) survive a range change.
-      patchUrl(
-        {
-          filter: next.quickFilter,
-          from: custom ? next.dateRange?.from?.toISOString() : undefined,
-          to: custom ? next.dateRange?.to?.toISOString() : undefined,
-        },
-        { replace: false }
-      )
-    },
-    [patchUrl]
-  )
-
-  const [selectedEnvironment, setSelectedEnvironment] = useEnvironmentFilter()
-  // While the guided tour is showing off this page, don't yank the user to
-  // /setup — the empty-state banner below already covers "no data yet".
-  const showSetupOverride = useProjectTourActive()
-  const [insightsOpen, setInsightsOpen] = useInsightsOpen()
-  // A relative range moves forward on its own; Refresh moves it right away.
-  const { startDate, endDate, advance } = useAdvancingDateRange(dateFilter)
-
-  // Keep chart selections provisional until the user reviews the timestamps.
-  const handleChartZoom = React.useCallback((from: Date, to: Date) => {
-    setPendingChartRange({ from, to })
-  }, [])
-
-  const applyChartZoom = React.useCallback(() => {
-    if (!pendingChartRange) return
-    updateDateFilter({
-      quickFilter: 'custom',
-      dateRange: pendingChartRange,
-    })
-  }, [pendingChartRange, updateDateFilter])
-
-  // Check if we have any analytics data using the new endpoint
-  const hasAnalyticsEventsQuery = useQuery({
-    ...hasAnalyticsEventsOptions({
-      path: {
-        project_id: project.id,
-      },
-    }),
-    enabled: true,
-  })
-
-  const hasNoData = React.useMemo(() => {
-    if (hasAnalyticsEventsQuery.isLoading || !hasAnalyticsEventsQuery.data)
-      return false
-    return !hasAnalyticsEventsQuery.data.has_events
-  }, [hasAnalyticsEventsQuery.data, hasAnalyticsEventsQuery.isLoading])
-
-  React.useEffect(() => {
-    if (hasNoData && !showSetupOverride) {
-      navigate(`/projects/${project.slug}/analytics/setup`)
-    }
-  }, [hasNoData, showSetupOverride, project.slug, navigate])
-
-  return (
-    <>
-      <div className="space-y-6">
-        <PageHeader
-          title="Analytics"
-          description={`Traffic, audience, and engagement for ${project.name}.`}
-          className="sm:items-center"
-          actions={
-            <AnalyticsFilters
-              project={project}
-              activeFilter={dateFilter.quickFilter}
-              dateRange={dateFilter.dateRange}
-              selectedEnvironment={selectedEnvironment}
-              onFilterChange={(filter) =>
-                updateDateFilter({
-                  ...dateFilter,
-                  quickFilter: filter,
-                  dateRange: undefined,
-                })
-              }
-              onDateRangeChange={(range) =>
-                updateDateFilter({
-                  quickFilter: range ? 'custom' : dateFilter.quickFilter,
-                  dateRange: range,
-                })
-              }
-              onEnvironmentChange={setSelectedEnvironment}
-              refreshQueryKeys={[
-                queryKeyPrefix(hasAnalyticsEventsQueryKey),
-                queryKeyPrefix(getUniqueCountsQueryKey),
-                queryKeyPrefix(getHourlyVisitsQueryKey),
-                queryKeyPrefix(getEventsCountQueryKey),
-                queryKeyPrefix(getPropertyBreakdownQueryKey),
-                queryKeyPrefix(getAiAgentBreakdownQueryKey),
-              ]}
-              onRefresh={advance}
-            />
-          }
-        />
-
-        {hasNoData && (
-          <Card className="border-yellow-200 bg-yellow-50 dark:border-yellow-800 dark:bg-yellow-950/50">
-            <CardHeader className="pb-3">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <Info className="h-4 w-4 text-yellow-600 dark:text-yellow-400" />
-                  <p className="text-sm font-medium text-yellow-900 dark:text-yellow-100">
-                    No analytics data detected yet
-                  </p>
-                </div>
-                <Button
-                  variant="link"
-                  size="sm"
-                  className="text-yellow-700 dark:text-yellow-400"
-                  onClick={() =>
-                    navigate(`/projects/${project.slug}/analytics/setup`)
-                  }
-                >
-                  View setup instructions
-                </Button>
-              </div>
-            </CardHeader>
-          </Card>
-        )}
-
-        <div className="flex flex-col gap-6">
-          {/* Analytics Metrics */}
-          <AnalyticsMetrics
-            project={project}
-            startDate={startDate}
-            endDate={endDate}
-            environment={selectedEnvironment}
-          />
-          <div className="flex justify-end">
-            <InsightsToggleButton
-              open={insightsOpen}
-              onToggle={setInsightsOpen}
-              showLabel
-            />
-          </div>
-          {insightsOpen && (
-            <OverviewInsights
-              project={project}
-              startDate={startDate}
-              endDate={endDate}
-              environment={selectedEnvironment}
-            />
-          )}
-          <div className="relative">
-            {dateFilter.quickFilter === 'custom' && dateFilter.dateRange && (
-              <div className="flex justify-end mb-2">
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="h-7 text-xs gap-1.5"
-                  onClick={() =>
-                    updateDateFilter({
-                      quickFilter: '30days',
-                      dateRange: undefined,
-                    })
-                  }
-                >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  Reset zoom
-                </Button>
-              </div>
-            )}
-            <VisitorChart
-              project={project}
-              startDate={startDate}
-              endDate={endDate}
-              environment={selectedEnvironment}
-              onZoom={handleChartZoom}
-              selectedRange={pendingChartRange}
-            />
-            {pendingChartRange && (
-              <ChartRangeSelectionBar
-                range={pendingChartRange}
-                onApply={applyChartZoom}
-                onCancel={() => setPendingChartRange(null)}
-              />
-            )}
-          </div>
-          <ConversionsCard
-            project={project}
-            startDate={startDate}
-            endDate={endDate}
-            environment={selectedEnvironment}
-          />
-          <AnalyticsBreakdowns
-            traffic={
-              <div className="grid min-w-0 grid-cols-1 gap-4 md:grid-cols-2">
-                <PagesChart
-                  project={project}
-                  startDate={startDate}
-                  endDate={endDate}
-                  environment={selectedEnvironment}
-                />
-                <ReferrersChart
-                  project={project}
-                  startDate={startDate}
-                  endDate={endDate}
-                  environment={selectedEnvironment}
-                />
-                <ChannelsChart
-                  project={project}
-                  startDate={startDate}
-                  endDate={endDate}
-                  environment={selectedEnvironment}
-                />
-                <UTMCampaignsChart
-                  project={project}
-                  startDate={startDate}
-                  endDate={endDate}
-                  environment={selectedEnvironment}
-                />
-              </div>
-            }
-            audience={
-              <div className="grid min-w-0 grid-cols-1 gap-4 md:grid-cols-2">
-                <LocationsChart
-                  project={project}
-                  startDate={startDate}
-                  endDate={endDate}
-                  environment={selectedEnvironment}
-                />
-                <LanguagesChart
-                  project={project}
-                  startDate={startDate}
-                  endDate={endDate}
-                  environment={selectedEnvironment}
-                />
-                <AiAgentsChart
-                  project={project}
-                  startDate={startDate}
-                  endDate={endDate}
-                  environment={selectedEnvironment}
-                />
-              </div>
-            }
-            technology={
-              <div className="grid min-w-0 grid-cols-1 gap-4 md:grid-cols-2">
-                <BrowsersChart
-                  project={project}
-                  startDate={startDate}
-                  endDate={endDate}
-                  environment={selectedEnvironment}
-                />
-                <OperatingSystemChart
-                  project={project}
-                  startDate={startDate}
-                  endDate={endDate}
-                  environment={selectedEnvironment}
-                />
-                <DevicesChart
-                  project={project}
-                  startDate={startDate}
-                  endDate={endDate}
-                  environment={selectedEnvironment}
-                />
-              </div>
-            }
-            events={
-              <div className="grid min-w-0 grid-cols-1 gap-4 md:grid-cols-2">
-                <EventsChart
-                  project={project}
-                  startDate={startDate}
-                  endDate={endDate}
-                  environment={selectedEnvironment}
-                />
-                <NotFoundCard
-                  project={project}
-                  startDate={startDate}
-                  endDate={endDate}
-                  environment={selectedEnvironment}
-                />
-                <OutboundLinksCard
-                  project={project}
-                  startDate={startDate}
-                  endDate={endDate}
-                  environment={selectedEnvironment}
-                />
-                <FileDownloadsCard
-                  project={project}
-                  startDate={startDate}
-                  endDate={endDate}
-                  environment={selectedEnvironment}
-                />
-              </div>
-            }
-          />
-        </div>
-      </div>
-    </>
-  )
-}
-interface ChartProps {
-  project: ProjectResponse
-  startDate: Date | undefined
-  endDate: Date | undefined
-  environment: number | undefined
-}
-
-function EventsChart({ project, startDate, endDate, environment }: ChartProps) {
-  const navigate = useNavigate()
-  const [searchParams] = useSearchParams()
-  const { data, isLoading, error } = useWindowQuery({
-    ...getEventsCountOptions({
-      path: {
-        project_id: project.id,
-      },
-      query: {
-        start_date: startDate ? startDate.toISOString() : '',
-        end_date: endDate ? endDate.toISOString() : '',
-        environment_id: environment,
-      },
-    }),
-    enabled: !!startDate && !!endDate,
-  })
-
-  const chartData = React.useMemo(() => {
-    if (!data) return []
-
-    return data
-      .sort((a, b) => b.count - a.count)
-      .slice(0, 5)
-      .map((item) => ({
-        event: item.event_name,
-        count: item.count,
-        percentage: item.percentage.toFixed(1),
-      }))
-  }, [data])
-
-  const totalEvents = data?.length ?? 0
-  const hasMore = totalEvents > chartData.length
-
-  const handleViewAll = React.useCallback(() => {
-    const params = new URLSearchParams()
-    const filter = searchParams.get('filter')
-    const from = searchParams.get('from')
-    const to = searchParams.get('to')
-    if (filter) params.set('filter', filter)
-    if (from) params.set('from', from)
-    if (to) params.set('to', to)
-    const qs = params.toString()
-    navigate(
-      `/projects/${project.slug}/analytics/dimensions/events${qs ? `?${qs}` : ''}`
-    )
-  }, [navigate, project.slug, searchParams])
-
-  return (
-    <Card>
-      <CardHeader>
-        <div className="flex items-center justify-between">
-          <div>
-            <CardTitle>Events</CardTitle>
-            <CardDescription>
-              {startDate && endDate
-                ? `${format(startDate, 'LLL dd, y')} - ${format(endDate, 'LLL dd, y')}`
-                : 'Select a date range'}
-            </CardDescription>
-          </div>
-          {!isLoading && !error && chartData.length > 0 && (
-            <Button
-              variant="ghost"
-              size="sm"
-              className="text-xs"
-              onClick={handleViewAll}
-            >
-              View all
-            </Button>
-          )}
-        </div>
-      </CardHeader>
-      <CardContent>
-        {isLoading ? (
-          <div className="space-y-4 py-4">
-            <div className="space-y-2">
-              {['e1', 'e2', 'e3', 'e4', 'e5'].map((key) => (
-                <div key={key} className="flex items-center justify-between">
-                  <div className="h-4 w-[150px] bg-muted animate-pulse rounded" />
-                  <div className="h-4 w-[100px] bg-muted animate-pulse rounded" />
-                </div>
-              ))}
-            </div>
-          </div>
-        ) : error ? (
-          <div className="flex flex-col items-center justify-center py-8 text-center">
-            <p className="text-sm text-muted-foreground mb-2">
-              Failed to load events data
-            </p>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => window.location.reload()}
-            >
-              Try again
-            </Button>
-          </div>
-        ) : !chartData.length ? (
-          <div className="flex flex-col items-center justify-center py-8 text-center">
-            <p className="text-sm text-muted-foreground">
-              No data available for the selected period
-            </p>
-          </div>
-        ) : (
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Event</TableHead>
-                <TableHead className="text-right">Total</TableHead>
-                <TableHead className="text-right">Percentage</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {chartData.map((item) => (
-                <TableRow
-                  key={item.event}
-                  className="cursor-pointer hover:bg-muted/50"
-                  onClick={(e) => {
-                    // Carry the active date filter into the event detail page.
-                    const params = new URLSearchParams()
-                    const filter = searchParams.get('filter')
-                    const from = searchParams.get('from')
-                    const to = searchParams.get('to')
-                    if (filter) params.set('filter', filter)
-                    if (from) params.set('from', from)
-                    if (to) params.set('to', to)
-                    const qs = params.toString()
-                    const url = `/projects/${project.slug}/analytics/events/${encodeURIComponent(item.event)}${qs ? `?${qs}` : ''}`
-                    if (e.metaKey || e.ctrlKey) {
-                      window.open(url, '_blank')
-                    } else {
-                      navigate(url)
-                    }
-                  }}
-                >
-                  <TableCell className="font-medium">{item.event}</TableCell>
-                  <TableCell className="text-right">
-                    {item.count.toLocaleString()}
-                  </TableCell>
-                  <TableCell className="text-right">
-                    {item.percentage}%
-                  </TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-        )}
-      </CardContent>
-      {!isLoading && !error && chartData.length > 0 && (
-        <CardFooter className="flex-col gap-2 text-sm">
-          <div className="leading-none text-muted-foreground">
-            Showing top {chartData.length} of {totalEvents.toLocaleString()}{' '}
-            event{totalEvents === 1 ? '' : 's'} by count
-            {hasMore ? ' — click "View all" to see the rest' : ''}
-          </div>
-        </CardFooter>
-      )}
-    </Card>
-  )
-}
-
-// Funnel Analytics Component
 function FunnelAnalytics({ project }: ProjectAnalyticsProps) {
   const location = useLocation()
 

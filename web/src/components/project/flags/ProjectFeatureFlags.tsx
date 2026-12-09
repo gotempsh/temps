@@ -1,7 +1,11 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import type { FlagResponse, ProjectResponse } from '@/api/client'
+import type {
+  ExperimentResponse,
+  FlagResponse,
+  ProjectResponse,
+} from '@/api/client'
 import {
   getEnvironmentsOptions,
   listFlagsOptions,
@@ -44,6 +48,8 @@ import { useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import { CreateFlagDialog } from './CreateFlagDialog'
 import { FlagDetailSheet } from './FlagDetailSheet'
+import { ExperimentBadge } from '@/components/experiments/FlagExperiment'
+import { useRunningExperiments } from '@/components/experiments/flag-experiments'
 import { FlagsSetupGuide } from './FlagsSetupGuide'
 import {
   asFlagValueType,
@@ -76,6 +82,8 @@ export function ProjectFeatureFlags({ project }: ProjectFeatureFlagsProps) {
       query: { include_archived: showArchived, page },
     }),
   })
+
+  const runningExperiments = useRunningExperiments(project.id)
 
   const environments = useMemo(
     () => environmentsQuery.data ?? [],
@@ -277,6 +285,8 @@ export function ProjectFeatureFlags({ project }: ProjectFeatureFlagsProps) {
                     <FlagRow
                       key={flag.key}
                       flag={flag}
+                      projectSlug={project.slug}
+                      experiment={runningExperiments.get(flag.key)}
                       environmentId={environmentId}
                       environmentName={selectedEnvironment?.name}
                       pending={setEnvironmentValue.isPending}
@@ -343,6 +353,10 @@ export function ProjectFeatureFlags({ project }: ProjectFeatureFlagsProps) {
 
       <FlagDetailSheet
         projectId={project.id}
+        projectSlug={project.slug}
+        runningExperiment={
+          selectedKey ? runningExperiments.get(selectedKey) : undefined
+        }
         flag={selectedFlag}
         environments={environments}
         open={selectedKey !== null}
@@ -357,6 +371,9 @@ export function ProjectFeatureFlags({ project }: ProjectFeatureFlagsProps) {
 
 interface FlagRowProps {
   flag: FlagResponse
+  projectSlug: string
+  /** The flag's running experiment, if any. */
+  experiment: ExperimentResponse | undefined
   environmentId: number | undefined
   environmentName: string | undefined
   pending: boolean
@@ -366,6 +383,8 @@ interface FlagRowProps {
 
 function FlagRow({
   flag,
+  projectSlug,
+  experiment,
   environmentId,
   environmentName,
   pending,
@@ -396,6 +415,12 @@ function FlagRow({
               <Badge variant="outline" className="shrink-0">
                 Archived
               </Badge>
+            )}
+            {experiment && (
+              <ExperimentBadge
+                projectSlug={projectSlug}
+                experiment={experiment}
+              />
             )}
             {enabled && (override?.rules?.length ?? 0) > 0 && (
               <Badge

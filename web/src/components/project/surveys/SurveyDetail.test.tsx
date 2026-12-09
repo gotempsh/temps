@@ -139,6 +139,10 @@ test('results and responses follow the environment picked in the project bar', a
     expect(scoped('/results')).toEqual(['5'])
     expect(scoped('/responses')).toEqual(['5'])
   })
+  // Editing is a page of its own, not a dialog over the results.
+  expect(screen.getByRole('link', { name: 'Edit' }).getAttribute('href')).toBe(
+    '/projects/sample-app/analytics/surveys/3/edit'
+  )
 
   // Back to every environment: a new request without the filter, not the
   // staging answers left on screen.

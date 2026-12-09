@@ -1491,6 +1491,49 @@ export type AiConfigSettings = {
     config_repo_branch?: string;
 };
 
+export type AiCostByCustomerResponse = {
+    /**
+     * Cost of requests tagged with a person the project knows.
+     */
+    attributed_cost_usd: number;
+    /**
+     * How a request is attributed, for a caller that sees no customers.
+     */
+    attribution: string;
+    cost_per_paying_customer_usd?: number | null;
+    /**
+     * Most expensive first.
+     */
+    customers: Array<CustomerAiCost>;
+    /**
+     * Costs this report does not include, and why.
+     */
+    not_included: Array<string>;
+    page: number;
+    page_size: number;
+    /**
+     * Attributed persons with an active or past-due subscription, and
+     * their cost.
+     */
+    paying_customers: number;
+    paying_customers_cost_usd: number;
+    /**
+     * Every plan, most expensive first.
+     */
+    plans: Array<PlanAiCost>;
+    project_id: number;
+    total: number;
+    total_pages: number;
+    /**
+     * Cost of the project's requests with no person tag, or a tag naming
+     * no known person. Reported, never spread over customers.
+     */
+    unattributed_cost_usd: number;
+    unattributed_requests: number;
+    window_end: string;
+    window_start: string;
+};
+
 /**
  * The credential that authenticated the harness. Never carries the secret,
  * only the identifiers the API-key list already shows.
@@ -1896,6 +1939,14 @@ export type AlertSeriesSource = {
      * `log_saved_searches.id`, in the rule's own project.
      */
     saved_search_id: number;
+} | {
+    /**
+     * `analytics_goals.id` in the rule's own project; required for
+     * `conversions`, refused for `visitors`.
+     */
+    goal_id?: number | null;
+    kind: 'analytics';
+    series: AnalyticsSeriesKind;
 };
 
 /**
@@ -2302,6 +2353,11 @@ export type AnalyticsRetentionSettings = {
      */
     visitor_days?: number | null;
 };
+
+/**
+ * Which analytics series a rule watches.
+ */
+export type AnalyticsSeriesKind = 'visitors' | 'conversions';
 
 export type AnalyticsSessionEventsResponse = {
     events: Array<SessionEvent>;
@@ -4554,6 +4610,21 @@ export type BackupStorageStatus = {
 };
 
 /**
+ * How the window compares with the same weekday and hour of earlier weeks.
+ */
+export type BaselineVerdict = 'below_normal' | 'within_normal' | 'above_normal' | 'not_enough_data';
+
+/**
+ * The same window, `weeks_ago` weeks earlier.
+ */
+export type BaselineWeek = {
+    end: string;
+    start: string;
+    value: number;
+    weeks_ago: number;
+};
+
+/**
  * A batch object as returned by the provider.
  */
 export type BatchObject = {
@@ -5434,6 +5505,40 @@ export type Candidate = {
 };
 
 /**
+ * One candidate cause, with the evidence behind its score.
+ */
+export type CandidateCause = {
+    after?: number | null;
+    api_path?: string | null;
+    /**
+     * When it happened, for a change or an incident.
+     */
+    at?: string | null;
+    /**
+     * The candidate's own measure in the previous window and this one:
+     * error events, mean latency in ms, or visitors.
+     */
+    before?: number | null;
+    /**
+     * The evidence, in one sentence.
+     */
+    evidence: string;
+    /**
+     * Deployment, audit log, experiment, incident or error group id; the
+     * route (`GET /path`) or channel name.
+     */
+    id: string;
+    impact?: ImpactComparison | null;
+    kind: CauseKind;
+    /**
+     * 0 to 1, higher first: relevance of the kind to the metric times the
+     * strength of the evidence times whether it moved the same way.
+     */
+    score: number;
+    title: string;
+};
+
+/**
  * What the catalog knows about a saved service's destination: how to show it
  * and where its credential is created, so a key can be rotated from the edit page.
  */
@@ -5447,6 +5552,11 @@ export type CatalogReference = {
     logo: string;
     name: string;
 };
+
+/**
+ * What kind of candidate cause.
+ */
+export type CauseKind = 'deployment' | 'flag_change' | 'experiment' | 'uptime_incident' | 'error_group' | 'route_shift' | 'channel_shift';
 
 /**
  * Why the last certificate attempt for a domain failed.
@@ -5573,6 +5683,54 @@ export type ChallengeValidationStatus = {
      */
     validated?: string | null;
 };
+
+/**
+ * The change a comparison is about.
+ */
+export type ChangeEvent = {
+    /**
+     * API path of the change itself, when there is one.
+     */
+    api_path?: string | null;
+    /**
+     * When the change happened (ISO 8601).
+     */
+    at: string;
+    /**
+     * When it ended, for an alarm that resolved.
+     */
+    ended_at?: string | null;
+    /**
+     * Deployment, audit log or alarm id; `None` for an instant.
+     */
+    id?: number | null;
+    kind: ChangeKind;
+    /**
+     * Human label: the commit message, the flag key, the alarm title.
+     */
+    label: string;
+};
+
+/**
+ * A 95% interval on `after - before`.
+ */
+export type ChangeInterval = {
+    lower: number;
+    /**
+     * `normal_approximation` (a difference of two proportions),
+     * `seasonal_baseline` (a 95% prediction interval from the spread of the
+     * same clock hours on earlier periods, never narrower than chance) or
+     * `poisson_difference` (a count or an amount against the window just
+     * before, with the noise chance alone gives each; "what changed").
+     */
+    method: string;
+    upper: number;
+};
+
+/**
+ * What kind of change a comparison is centred on.
+ */
+export type ChangeKind = 'deployment' | 'flag_change' | 'alarm' | 'instant';
 
 export type ChangePasswordRequest = {
     current_password: string;
@@ -9639,6 +9797,42 @@ export type CreateErrorSavedSearchRequest = {
     shared?: boolean;
 };
 
+export type CreateExperimentRequest = {
+    /**
+     * The variant the others are compared with.
+     */
+    control_variant: string;
+    /**
+     * Share of subjects whose exposure is recorded while it runs, `(0, 1]`.
+     * Default 1.
+     */
+    exposure_sample_rate?: number | null;
+    /**
+     * The flag whose variants are compared. It must declare the variants.
+     */
+    flag_key: string;
+    hypothesis?: string | null;
+    name: string;
+    /**
+     * How long it runs once started, 1 to 90 days. Default 14.
+     */
+    planned_days?: number | null;
+    primary_funnel_id?: number | null;
+    /**
+     * The primary metric: a conversion goal, or else a funnel completed.
+     * Exactly one of the two.
+     */
+    primary_goal_id?: number | null;
+    /**
+     * Up to five more goals reported alongside.
+     */
+    secondary_goal_ids?: Array<number> | null;
+    /**
+     * Variant keys compared (2 to 10). Default: every variant of the flag.
+     */
+    variants?: Array<string> | null;
+};
+
 export type CreateExternalServiceRequest = {
     /**
      * Cluster member specifications for topology "cluster". Optional: when
@@ -10116,7 +10310,10 @@ export type CreateMetricAlertRequest = {
     /**
      * What the rule watches: the metric above (the default), or the number
      * of log lines matching a saved search per window (ADR 108 D1):
-     * `{"kind":"logs","saved_search_id":3}`.
+     * `{"kind":"logs","saved_search_id":3}`, or an analytics series per
+     * window (ADR-126 D5): `{"kind":"analytics","series":"visitors"}` or
+     * `{"kind":"analytics","series":"conversions","goal_id":4}`, with a
+     * static or anomaly detector and a window of 300 to 86400 seconds.
      */
     source?: AlertSeriesSource;
     window_secs: number;
@@ -10259,6 +10456,17 @@ export type CreateOidcRoleMappingRequest = {
     idp_group: string;
     priority: number;
     role: string;
+};
+
+export type CreatePersonDeletionRequest = {
+    /**
+     * Delete every visitor identified with this user id.
+     */
+    user_id?: string | null;
+    /**
+     * Delete one anonymous visitor.
+     */
+    visitor_id?: number | null;
 };
 
 /**
@@ -10946,6 +11154,15 @@ export type CreateSandboxPreviewSessionRequest = {
     url: string;
 };
 
+export type CreateSavedInsightRequest = {
+    definition: SavedInsightDefinition;
+    description?: string | null;
+    /**
+     * Unique in the project, 1 to 200 characters.
+     */
+    name: string;
+};
+
 export type CreateSavedSearchRequest = {
     description?: string | null;
     /**
@@ -11577,6 +11794,42 @@ export type CustomDomainResponse = {
     status: string;
     status_code?: number | null;
     updated_at: string;
+};
+
+/**
+ * One person's AI gateway cost in the window.
+ */
+export type CustomerAiCost = {
+    /**
+     * `cost / MRR` over the window scaled to 30 days, when the person pays
+     * in US dollars only.
+     */
+    cost_share_of_mrr?: number | null;
+    /**
+     * Estimated cost in US dollars, from the gateway's price table.
+     */
+    cost_usd: number;
+    input_tokens: number;
+    /**
+     * Monthly recurring revenue of the person's active or past-due
+     * subscriptions (through the `customer_ref` trait), per currency.
+     */
+    mrr: Array<Money>;
+    output_tokens: number;
+    person_path: string;
+    /**
+     * The person's plan trait, from their most recent visitor.
+     */
+    plan?: string | null;
+    /**
+     * Gateway requests tagged with the person.
+     */
+    requests: number;
+    /**
+     * Requests whose model had no known price, so no cost is included.
+     */
+    requests_without_price: number;
+    user_id: string;
 };
 
 export type CustomerMovementResponse = {
@@ -12802,6 +13055,28 @@ export type DeploymentFailureInfo = {
  */
 export type DeploymentFailureStage = 'source' | 'configuration' | 'dependency_install' | 'build' | 'image' | 'deploy' | 'runtime' | 'health_check' | 'resource' | 'platform' | 'unknown';
 
+export type DeploymentImpactListResponse = {
+    deployments: Array<DeploymentImpactSummary>;
+    page: number;
+    page_size: number;
+    total: number;
+    total_pages: number;
+};
+
+/**
+ * One deployment with its impact on one metric.
+ */
+export type DeploymentImpactSummary = {
+    api_path: string;
+    commit_message?: string | null;
+    commit_sha?: string | null;
+    comparison?: ImpactComparison | null;
+    deployment_id: number;
+    environment_id: number;
+    ready_at: string;
+    unavailable_reason?: string | null;
+};
+
 export type DeploymentJobResponse = {
     created_at: string;
     dependencies?: unknown;
@@ -13155,6 +13430,14 @@ export type DeviceCount = {
     count: number;
     device_type: string;
     percentage: number;
+};
+
+/**
+ * The device a timeline entry came from.
+ */
+export type DeviceLabel = {
+    label: string;
+    visitor_id: number;
 };
 
 /**
@@ -14831,6 +15114,32 @@ export type DropInspectionResponse = {
 };
 
 /**
+ * An error group hit by sampled sessions while they were on the site.
+ */
+export type DropOffErrorGroup = {
+    api_path: string;
+    continued_sessions: number;
+    continued_share: number;
+    difference: number;
+    dropped_sessions: number;
+    dropped_share: number;
+    error_group_id: number;
+    title: string;
+};
+
+/**
+ * Response times of the requests sampled sessions made.
+ */
+export type DropOffLatency = {
+    continued_p50_ms?: number | null;
+    continued_p95_ms?: number | null;
+    continued_requests: number;
+    dropped_p50_ms?: number | null;
+    dropped_p95_ms?: number | null;
+    dropped_requests: number;
+};
+
+/**
  * Drop-off point: pages where visitors leave the site
  */
 export type DropOffPoint = {
@@ -14850,6 +15159,77 @@ export type DropOffPoint = {
      * Total views of this page
      */
     total_views: number;
+};
+
+/**
+ * One replay of a compared session, with the ids its console page takes.
+ */
+export type DropOffReplay = {
+    /**
+     * The replay record's id.
+     */
+    id: number;
+    /**
+     * The recorder's own session id.
+     */
+    session_replay_id: string;
+    /**
+     * The visitor whose session it recorded.
+     */
+    visitor_id: number;
+};
+
+/**
+ * Replays recorded during sampled sessions, most recent first.
+ */
+export type DropOffReplays = {
+    continued: Array<DropOffReplay>;
+    dropped: Array<DropOffReplay>;
+};
+
+export type DropOffResponse = {
+    browsers: Array<ShareDifference>;
+    /**
+     * Of those, sessions that went on to the next step.
+     */
+    continued: number;
+    devices: Array<ShareDifference>;
+    /**
+     * Of those, sessions that stopped.
+     */
+    dropped: number;
+    /**
+     * At most 10 error groups, largest over-representation among dropped
+     * sessions first.
+     */
+    errors: Array<DropOffErrorGroup>;
+    /**
+     * The largest differences, in plain sentences, most telling first.
+     */
+    findings: Array<string>;
+    funnel_id: number;
+    funnel_name: string;
+    latency?: DropOffLatency | null;
+    next_step_name: string;
+    project_id: number;
+    /**
+     * Sessions that reached `step` in the window.
+     */
+    reached: number;
+    replays: DropOffReplays;
+    /**
+     * Sessions compared on each side: the most recent, at most 2,000.
+     */
+    sampled_continued: number;
+    sampled_dropped: number;
+    /**
+     * The step compared, from 1.
+     */
+    step: number;
+    step_name: string;
+    unavailable: Array<UnavailableSection>;
+    window_end: string;
+    window_start: string;
 };
 
 export type DropPresetCandidate = {
@@ -14930,6 +15310,23 @@ export type DsnForwardingResponse = {
      */
     target?: string | null;
     target_host?: string | null;
+};
+
+/**
+ * A stopped or completed experiment copied into a new draft ("Run
+ * again").
+ */
+export type DuplicateExperimentResponse = {
+    /**
+     * The new draft.
+     */
+    experiment: ExperimentResponse;
+    /**
+     * What could not be copied as it was and must be fixed before the
+     * draft can start (a goal since deleted, a variant the flag no longer
+     * declares). Empty when the copy is ready to start.
+     */
+    needs_fixing: Array<string>;
 };
 
 /**
@@ -16565,6 +16962,47 @@ export type ErrorGroupFingerprintsResponse = {
     merged_group_ids: Array<number>;
 };
 
+/**
+ * One error group and who it reached.
+ */
+export type ErrorGroupImpact = {
+    api_path: string;
+    error_group_id: number;
+    /**
+     * Events in the window that carried a visitor.
+     */
+    events: number;
+    first_seen_in_window: string;
+    /**
+     * Revenue of goal conversions by the affected visitors in the window,
+     * per currency (at most 10 goals with a revenue property and currency).
+     */
+    goal_revenue: Array<RevenueAmount>;
+    last_seen_in_window: string;
+    /**
+     * Monthly recurring revenue of those customers, per currency.
+     */
+    mrr_at_risk: Array<Money>;
+    /**
+     * Distinct customers among them with an active or past-due
+     * subscription, matched through the `customer_ref` trait.
+     */
+    paying_customers: number;
+    /**
+     * Distinct identified persons (user ids) among them.
+     */
+    persons: number;
+    /**
+     * `unresolved`, `resolved` or `ignored`.
+     */
+    status: string;
+    title: string;
+    /**
+     * Distinct visitors who hit it.
+     */
+    visitors: number;
+};
+
 export type ErrorGroupResponse = {
     /**
      * Count of distinct affected visitors/users within the requested time window.
@@ -16624,6 +17062,25 @@ export type ErrorGroupStatsResponse = {
     resolved_groups: number;
     total_groups: number;
     unresolved_groups: number;
+};
+
+export type ErrorImpactResponse = {
+    /**
+     * Paying customers first, then persons, then visitors.
+     */
+    error_groups: Array<ErrorGroupImpact>;
+    /**
+     * Error events with no visitor (server-side errors) are left out;
+     * this many were in the window.
+     */
+    events_without_visitor: number;
+    page: number;
+    page_size: number;
+    project_id: number;
+    total: number;
+    total_pages: number;
+    window_end: string;
+    window_start: string;
 };
 
 /**
@@ -17644,6 +18101,133 @@ export type ExecuteOperationRequest = {
     operation: string;
 };
 
+export type ExperimentListResponse = {
+    items: Array<ExperimentResponse>;
+    page: number;
+    page_size: number;
+    total: number;
+};
+
+export type ExperimentResponse = {
+    /**
+     * When a safety breach was notified while automatic stop was off.
+     */
+    breach_notified_at?: string | null;
+    control_variant: string;
+    created_at: string;
+    ends_at?: string | null;
+    exposure_sample_rate: number;
+    flag_id: number;
+    flag_key: string;
+    hypothesis?: string | null;
+    id: number;
+    name: string;
+    planned_days: number;
+    /**
+     * The flag's rate before the experiment raised it; restored when it
+     * ends.
+     */
+    previous_exposure_sample_rate?: number | null;
+    primary_funnel_id?: number | null;
+    primary_goal_id?: number | null;
+    project_id: number;
+    /**
+     * Rules a stop replaced to serve the control, per environment. They
+     * are the flag's targeting rules, so a read without `flags:read` gets
+     * `null` here (an empty list means nothing was replaced).
+     */
+    replaced_rules?: Array<ReplacedEnvironment> | null;
+    /**
+     * Where the results are.
+     */
+    results_path: string;
+    /**
+     * When the safety check last looked at it (every five minutes while
+     * it runs).
+     */
+    safety_checked_at?: string | null;
+    secondary_goal_ids: Array<number>;
+    started_at?: string | null;
+    status: ExperimentStatus;
+    stop_reason?: string | null;
+    /**
+     * Whether the stop serves the control in every environment. A stop
+     * that failed part way resumes with this choice.
+     */
+    stop_serve_control: boolean;
+    stop_source?: ExperimentStopSource | null;
+    stopped_at?: string | null;
+    /**
+     * The user who stopped it, when `stop_source` is `user`.
+     */
+    stopped_by?: number | null;
+    updated_at: string;
+    variants: Array<string>;
+};
+
+export type ExperimentResultsResponse = {
+    experiment_id: number;
+    /**
+     * Visitors with a recorded exposure, all variants.
+     */
+    exposed_total: number;
+    /**
+     * Exposures of this experiment that this server lost since it started,
+     * because the recording queue was full, a batch failed to insert, or
+     * the exposure was stored without a visitor (so it could not be
+     * attributed). Non-zero means exposure counts are low.
+     */
+    exposures_dropped: number;
+    /**
+     * The answer in plain sentences, most important first.
+     */
+    findings: Array<string>;
+    metrics: Array<MetricResult>;
+    safety: Array<SafetyCheck>;
+    status: ExperimentStatus;
+    unavailable: Array<UnavailableSection>;
+    window_end: string;
+    window_start?: string | null;
+};
+
+export type ExperimentSafetySettings = {
+    /**
+     * Stop a running experiment automatically on a breach and serve the
+     * control. When false a breach is only notified.
+     */
+    auto_stop: boolean;
+    /**
+     * True when the project never saved settings and these are defaults.
+     */
+    is_default: boolean;
+    /**
+     * Largest acceptable rise of a variant's error rate over control,
+     * absolute (`0.02` is two percentage points).
+     */
+    max_error_rate_increase: number;
+    /**
+     * Largest acceptable rise of a variant's p95 latency over control,
+     * relative (`0.25` is 25% slower).
+     */
+    max_p95_latency_increase: number;
+    /**
+     * Exposed visitors each side needs before a breach is called.
+     */
+    min_exposed_per_variant: number;
+    project_id: number;
+    updated_at?: string | null;
+};
+
+/**
+ * Where an experiment is in its life.
+ */
+export type ExperimentStatus = 'draft' | 'running' | 'stopping' | 'stopped' | 'completed';
+
+/**
+ * What ended an experiment.
+ */
+export type ExperimentStopSource = 'user' | 'safety_check' | 'planned_end';
+
 export type ExpirationRule = {
     field: ResponseField;
     warning_days: Array<number>;
@@ -18019,6 +18603,31 @@ export type FailureReportPreviewResponse = {
  */
 export type FailureSettingsSection = 'source' | 'build' | 'deploy' | 'environment_variables' | 'git' | 'docker_registry' | 'build_limits' | 'container_security';
 
+/**
+ * Whether one feature works for this project now.
+ */
+export type FeatureCapability = {
+    /**
+     * True when the feature answers with data right now.
+     */
+    configured: boolean;
+    feature: InsightsFeature;
+    /**
+     * Why it is not available, when it is not.
+     */
+    reason?: string | null;
+    /**
+     * Where to set it up, when something is missing: a route of the web
+     * console (`/projects/{slug}/...`, `/settings/...`), never an API path.
+     */
+    setup_path?: string | null;
+    /**
+     * True when this installation's storage can compute it at all. False
+     * means a typed "not supported on this backend" error, never wrong data.
+     */
+    supported_on_backend: boolean;
+};
+
 export type FeatureMaturity = {
     docs_path: string;
     key: string;
@@ -18246,6 +18855,34 @@ export type FiringSeriesEntry = {
      * The human-readable joined label, e.g. `endpoint=/checkout, region=eu-west`.
      */
     series_label: string;
+};
+
+export type FirstConversion = {
+    at: string;
+    goal_id: number;
+    goal_name: string;
+};
+
+/**
+ * How the person first arrived and when they first converted.
+ */
+export type FirstTouch = {
+    channel?: string | null;
+    first_conversion?: FirstConversion | null;
+    first_seen: string;
+    referrer?: string | null;
+    referrer_hostname?: string | null;
+    /**
+     * Seconds from first seen to the first conversion.
+     */
+    seconds_to_first_conversion?: number | null;
+    utm_campaign?: string | null;
+    utm_medium?: string | null;
+    utm_source?: string | null;
+    /**
+     * The visitor the person was first seen as.
+     */
+    visitor_id: number;
 };
 
 export type FlagEnvironmentResponse = {
@@ -21570,6 +22207,87 @@ export type ImageRuntimeConfig = {
     imageRef: string;
 };
 
+export type ImpactComparison = {
+    absolute_change?: number | null;
+    after: ImpactWindow;
+    /**
+     * Set when the value is an approximation (p95 from bucket percentiles).
+     */
+    approximation?: string | null;
+    /**
+     * For `visitors` and `revenue`: the same clock hours on each earlier
+     * period (one day back each, or the window's length in whole days for
+     * longer windows), newest first. Empty for the other metrics.
+     */
+    baseline: Array<ImpactWindow>;
+    /**
+     * The window compared with. For `visitors` and `revenue` it spans the
+     * earlier periods in `baseline`, and its value is their mean.
+     */
+    before: ImpactWindow;
+    /**
+     * ISO 4217 code of a `revenue` comparison.
+     */
+    currency?: string | null;
+    /**
+     * The goal of a `conversion` comparison.
+     */
+    goal_id?: number | null;
+    interval?: ChangeInterval | null;
+    metric: ImpactMetric;
+    /**
+     * `absolute_change / before`, when `before` is not zero.
+     */
+    relative_change?: number | null;
+    /**
+     * What `value` is in: `visitors_per_hour`, `ratio`, `milliseconds`,
+     * `minor_units_per_hour`.
+     */
+    unit: string;
+    verdict: ImpactVerdict;
+    /**
+     * Why the verdict is what it is, in one sentence.
+     */
+    verdict_reason: string;
+};
+
+/**
+ * What an impact comparison measures.
+ */
+export type ImpactMetric = 'visitors' | 'conversion' | 'bounce_rate' | 'error_rate' | 'p95_latency' | 'revenue';
+
+export type ImpactResponse = {
+    change: ChangeEvent;
+    comparisons: Array<ImpactComparison>;
+    project_id: number;
+    unavailable: Array<UnavailableMetric>;
+    /**
+     * Length of each window, in hours.
+     */
+    window_hours: number;
+};
+
+/**
+ * The plain answer to "did this change move the metric?".
+ */
+export type ImpactVerdict = 'not_enough_data' | 'no_significant_change' | 'improved' | 'regressed';
+
+/**
+ * One side of a comparison.
+ */
+export type ImpactWindow = {
+    end: string;
+    /**
+     * Visitors, sessions, requests or payments behind the value.
+     */
+    sample_size: number;
+    start: string;
+    /**
+     * The metric over the window; `None` when there was nothing to measure.
+     */
+    value?: number | null;
+};
+
 export type ImportApplicationWorkspaceGitRequest = {
     depth?: number | null;
     /**
@@ -22138,6 +22856,23 @@ export type IncidentBucketedResponse = {
     project_id: number;
 };
 
+export type IncidentImpactResponse = {
+    /**
+     * Earlier weeks that could be compared (weeks before the project
+     * existed are left out), at most 4.
+     */
+    baseline_weeks: number;
+    incident: IncidentWindow;
+    /**
+     * How the baseline is built, for a caller reading the numbers.
+     */
+    method: string;
+    metrics: Array<IncidentMetric>;
+    project_id: number;
+    unavailable: Array<IncidentUnavailable>;
+    window_minutes: number;
+};
+
 /**
  * A page of incidents, newest first.
  */
@@ -22145,6 +22880,56 @@ export type IncidentListResponse = {
     incidents: Array<IncidentResponse>;
     total: number;
 };
+
+export type IncidentMetric = {
+    /**
+     * Earlier weeks compared, most recent first.
+     */
+    baseline: Array<BaselineWeek>;
+    baseline_max?: number | null;
+    baseline_mean?: number | null;
+    baseline_min?: number | null;
+    /**
+     * `during - baseline_mean`.
+     */
+    change?: number | null;
+    /**
+     * ISO 4217 code of `revenue`.
+     */
+    currency?: string | null;
+    /**
+     * The value during the incident.
+     */
+    during: number;
+    /**
+     * `baseline_mean - during` when the incident fell short of it: the
+     * visitors, conversions or revenue it likely cost. `None` otherwise.
+     */
+    estimated_shortfall?: number | null;
+    /**
+     * The goal of `conversions`.
+     */
+    goal_id?: number | null;
+    metric: IncidentMetricKind;
+    /**
+     * `change / baseline_mean`, when the mean is not zero.
+     */
+    relative_change?: number | null;
+    /**
+     * `visitors`, `converted_visitors` or `minor_units`.
+     */
+    unit: string;
+    verdict: BaselineVerdict;
+    /**
+     * Why the verdict is what it is, in one sentence.
+     */
+    verdict_reason: string;
+};
+
+/**
+ * What an incident metric counts.
+ */
+export type IncidentMetricKind = 'visitors' | 'conversions' | 'revenue';
 
 export type IncidentResponse = {
     created_at: string;
@@ -22166,6 +22951,20 @@ export type IncidentResponse = {
      */
     title: string;
     updated_at: string;
+};
+
+/**
+ * What the incident window comes from.
+ */
+export type IncidentSource = 'alarm' | 'uptime_incident' | 'window';
+
+/**
+ * A metric that could not be measured, and why.
+ */
+export type IncidentUnavailable = {
+    metric: IncidentMetricKind;
+    reason: string;
+    setup_path?: string | null;
 };
 
 /**
@@ -22204,6 +23003,28 @@ export type IncidentUpdateResponse = {
     is_system: boolean;
     message: string;
     status: string;
+};
+
+/**
+ * The window being measured.
+ */
+export type IncidentWindow = {
+    api_path?: string | null;
+    /**
+     * The resolution, or now while the incident is still open.
+     */
+    end: string;
+    id?: number | null;
+    /**
+     * The alarm or incident title, or the window itself.
+     */
+    label: string;
+    /**
+     * True when the incident is not resolved yet, so `end` is now.
+     */
+    ongoing: boolean;
+    source: IncidentSource;
+    start: string;
 };
 
 /**
@@ -22519,6 +23340,32 @@ export type InsightSeverity = 'low' | 'medium' | 'high' | 'critical';
  * Status of an insight.
  */
 export type InsightStatus = 'active' | 'resolved';
+
+/**
+ * What the insights API can answer for a project.
+ */
+export type InsightsCapabilities = {
+    /**
+     * Where analytics events are read from: `postgres` or `clickhouse`.
+     */
+    events_backend: string;
+    features: Array<FeatureCapability>;
+    /**
+     * `persistent` or `cookieless`. Cookieless projects cannot follow a
+     * visitor across days, so retention and person history are limited.
+     */
+    identity_mode: string;
+    project_id: number;
+    /**
+     * Where request logs (latency, status codes) live: `postgres` or `clickhouse`.
+     */
+    request_logs_backend: string;
+};
+
+/**
+ * One insight the API can compute.
+ */
+export type InsightsFeature = 'persons' | 'person_conversions' | 'person_revenue' | 'person_deletion' | 'change_impact' | 'conversion_impact' | 'revenue_impact' | 'analytics_alerts' | 'funnel_drop_off' | 'funnel_drop_off_latency' | 'error_impact' | 'error_revenue_impact' | 'page_speed_conversion' | 'experiments' | 'experiment_latency_safety' | 'ai_cost_per_customer' | 'incident_impact' | 'what_changed' | 'retention' | 'retention_error_split' | 'saved_insights' | 'csv_export';
 
 export type InsightsResponse = {
     count: number;
@@ -24833,6 +25680,32 @@ export type MetricDataPoint = {
 };
 
 /**
+ * Which way the metric moved against the previous window.
+ */
+export type MetricDirection = 'worse' | 'better' | 'unchanged' | 'unknown';
+
+export type MetricResult = {
+    /**
+     * Every variant has at least 100 exposed visitors and 10 conversions.
+     */
+    enough_data: boolean;
+    funnel_id?: number | null;
+    goal_id?: number | null;
+    /**
+     * `goal` or `funnel`.
+     */
+    kind: string;
+    /**
+     * The variant most likely best, once there is enough data and it is at
+     * least 95% likely.
+     */
+    leader?: string | null;
+    name: string;
+    primary: boolean;
+    variants: Array<VariantResult>;
+};
+
+/**
  * The type of an OTel metric.
  */
 export type MetricType = 'gauge' | 'sum' | 'histogram' | 'exponential_histogram' | 'summary';
@@ -25483,6 +26356,21 @@ export type ModelUsage = {
     provider: string;
     request_count: number;
     total_tokens: number;
+};
+
+/**
+ * Recurring revenue in one currency, in minor units.
+ */
+export type Money = {
+    /**
+     * In minor units (cents).
+     */
+    amount_minor: number;
+    /**
+     * ISO 4217 code, as the payment provider reported it; `XXX` when the
+     * subscription carries none.
+     */
+    currency: string;
 };
 
 /**
@@ -27921,8 +28809,8 @@ export type OtelMetricAlertRuleResponse = {
     };
     severity: string;
     /**
-     * What the rule watches: the named metric, or a saved log search
-     * (ADR 108 D1).
+     * What the rule watches: the named metric, a saved log search
+     * (ADR 108 D1), or an analytics series (ADR-126 D5).
      */
     source: AlertSeriesSource;
     updated_at: string;
@@ -28091,6 +28979,75 @@ export type OverprovisioningAssessment = {
  * Overall overprovisioning verdict
  */
 export type OverprovisioningVerdict = 'severe' | 'moderate' | 'reasonable' | 'unknown';
+
+/**
+ * The overview's headline numbers for one window. Crawlers are excluded.
+ */
+export type OverviewSummaryCounts = {
+    /**
+     * Sessions that viewed exactly one page, as a percentage of sessions
+     * (0 to 100). Absent when the window has no session.
+     */
+    bounce_rate?: number | null;
+    /**
+     * Page view events.
+     */
+    page_views: number;
+    /**
+     * Distinct sessions with a page view.
+     */
+    sessions: number;
+    /**
+     * Distinct visitors with a page view.
+     */
+    visitors: number;
+};
+
+/**
+ * Query parameters of the overview summary.
+ */
+export type OverviewSummaryQuery = {
+    /**
+     * End of the window (exclusive), ISO 8601. At most 366 days after
+     * `start_date`.
+     */
+    end_date: string;
+    /**
+     * Only this environment of the project.
+     */
+    environment_id?: number | null;
+    /**
+     * Start of the window (inclusive), ISO 8601.
+     */
+    start_date: string;
+};
+
+/**
+ * Response of `GET /projects/{project_id}/analytics/overview-summary`: a
+ * window and the window of the same length just before it, so each number
+ * can be shown with its change.
+ */
+export type OverviewSummaryResponse = {
+    current: OverviewSummaryCounts;
+    previous: OverviewSummaryCounts;
+    /**
+     * `[start - (end - start), start)`.
+     */
+    previous_window: OverviewSummaryWindow;
+    /**
+     * Visitors in `window` who had a page view before it.
+     */
+    returning_visitors: number;
+    window: OverviewSummaryWindow;
+};
+
+/**
+ * A half-open window `[start, end)` of the overview summary.
+ */
+export type OverviewSummaryWindow = {
+    end: string;
+    start: string;
+};
 
 /**
  * The project's ownership rules, in order.
@@ -28551,6 +29508,57 @@ export type PageSessionStatsQuery = {
     page_path: string;
     project_id: number;
     start_date: string;
+};
+
+/**
+ * Conversion of visitors whose page loaded fast, against those whose page
+ * loaded slowly.
+ */
+export type PageSpeedConversion = {
+    /**
+     * `slow - fast` conversion rate with its 95% interval, when both sides
+     * have at least 30 visitors.
+     */
+    difference?: number | null;
+    difference_lower?: number | null;
+    difference_upper?: number | null;
+    fast_conversion_rate?: number | null;
+    /**
+     * Visitors whose slowest LCP was at most 2,500 ms ("good").
+     */
+    fast_visitors: number;
+    /**
+     * 75th percentile of each visitor's slowest LCP on the page, in ms.
+     */
+    lcp_p75_ms?: number | null;
+    pathname: string;
+    slow_conversion_rate?: number | null;
+    /**
+     * Visitors whose slowest LCP was over 2,500 ms.
+     */
+    slow_visitors: number;
+    /**
+     * `slower_converts_less`, `no_significant_difference` or
+     * `not_enough_data`; `slower_converts_more` when the data says so.
+     */
+    verdict: string;
+    /**
+     * Visitors with an LCP measurement on the page.
+     */
+    visitors: number;
+};
+
+export type PageSpeedResponse = {
+    goal_id: number;
+    goal_name: string;
+    pages: Array<PageSpeedConversion>;
+    project_id: number;
+    /**
+     * The LCP threshold between fast and slow, in ms.
+     */
+    threshold_ms: number;
+    window_end: string;
+    window_start: string;
 };
 
 /**
@@ -29176,6 +30184,217 @@ export type PermissionRequestedEvent = {
 
 export type PermissionState = 'present' | 'missing' | 'unverified';
 
+export type PersonDeletionListResponse = {
+    deletions: Array<PersonDeletionResponse>;
+    page: number;
+    page_size: number;
+    total: number;
+    total_pages: number;
+};
+
+export type PersonDeletionResponse = {
+    /**
+     * AI usage rows whose `user:<user id>` tag was removed; token counts
+     * and cost stay.
+     */
+    ai_usage_untagged: number;
+    /**
+     * Error alarms of those groups (Monitoring → Alarms), deleted with the
+     * old title.
+     */
+    alarms_deleted: number;
+    attempts: number;
+    completed_at?: string | null;
+    created_at: string;
+    /**
+     * `customer_ref` traits whose billing records were kept, for the same
+     * reasons: set by the browser, or shared with another person (two
+     * people of one company can share a billing customer).
+     */
+    customer_refs_kept: number;
+    /**
+     * Sent emails addressed only to the person, deleted with their opens
+     * and clicks.
+     */
+    emails_deleted: number;
+    /**
+     * Email addresses among the person's traits whose mail was kept: the
+     * browser set the address (so the backend never vouched for it), or a
+     * visitor of another person in the project carries it too.
+     */
+    emails_kept: number;
+    /**
+     * Sent emails also addressed to others: the person's address and their
+     * opens and clicks were removed, the email kept for the others.
+     */
+    emails_redacted: number;
+    error_events_deleted: number;
+    /**
+     * Error groups opened by one of the person's events, whose title and
+     * message (taken from that event) were replaced with those of the
+     * group's earliest remaining event, or the bare error type.
+     */
+    error_groups_redacted: number;
+    events_deleted: number;
+    id: number;
+    last_error?: string | null;
+    /**
+     * In-app notifications of those errors, deleted with the old title.
+     * Copies already sent by email, Slack or webhook cannot be recalled.
+     */
+    notifications_deleted: number;
+    /**
+     * Web-vitals samples deleted.
+     */
+    performance_metrics_deleted: number;
+    project_id: number;
+    replays_deleted: number;
+    /**
+     * When the final ClickHouse sweep runs: the proxy can write request
+     * logs under a deleted visitor's id for up to an hour after the
+     * purge, so the job purges the same ids once more then. `null` when
+     * it ran, or when there is no ClickHouse replica to sweep.
+     */
+    replica_sweep_after?: string | null;
+    /**
+     * Visitors already deleted from PostgreSQL whose ClickHouse replica
+     * copies are still to be purged. A completed job always has 0.
+     */
+    replica_visitors_pending: number;
+    /**
+     * Request logs deleted (PostgreSQL `proxy_logs` and `request_logs`;
+     * the ClickHouse copies are purged with the events).
+     */
+    request_logs_deleted: number;
+    /**
+     * When a `pending` job that failed a pass is tried again. Each failure
+     * doubles the wait, from 30 seconds up to one hour.
+     */
+    retry_after?: string | null;
+    /**
+     * Revenue records kept for accounting (amount, currency, time,
+     * product) with the customer and subscription references, trace id and
+     * raw provider payload removed.
+     */
+    revenue_events_anonymized: number;
+    /**
+     * Request sessions deleted (IP address, user agent, referrer).
+     */
+    sessions_deleted: number;
+    started_at?: string | null;
+    status: PersonDeletionStatus;
+    /**
+     * `user_id` or `visitor`. The user id itself is never stored.
+     */
+    subject_kind: string;
+    visitors_deleted: number;
+    visitors_requested: number;
+};
+
+export type PersonDeletionStatus = 'pending' | 'running' | 'completed' | 'failed';
+
+/**
+ * One visitor of a person, labelled so an agent can tell devices apart.
+ */
+export type PersonDevice = {
+    browser?: string | null;
+    device_type?: string | null;
+    first_seen: string;
+    /**
+     * `server` when the app's backend identified this visitor, `browser`
+     * when the page claimed it.
+     */
+    identity_source?: string | null;
+    /**
+     * `"Chrome on macOS (desktop)"`, from the visitor's latest event.
+     */
+    label: string;
+    last_seen: string;
+    operating_system?: string | null;
+    visitor_id: number;
+};
+
+export type PersonProfile = {
+    /**
+     * At most 100 visitors, most recently seen first.
+     */
+    devices: Array<PersonDevice>;
+    /**
+     * `true` when the person has more visitors than `devices` lists.
+     */
+    devices_truncated: boolean;
+    first_touch: FirstTouch;
+    person: PersonSummary;
+    /**
+     * Other traits set by `identify` or enrichment, as text, at most 50.
+     */
+    traits: {
+        [key: string]: string;
+    };
+};
+
+/**
+ * Which trait a search matched on.
+ */
+export type PersonSearchField = 'any' | 'user_id' | 'email' | 'name' | 'plan' | 'customer_ref';
+
+export type PersonSearchResponse = {
+    page: number;
+    page_size: number;
+    persons: Array<PersonSummary>;
+    /**
+     * Persons matching, across pages. Matching reads the 5,000 most
+     * recently seen matching visitors.
+     */
+    total: number;
+    total_pages: number;
+    /**
+     * More than 5,000 visitors matched: the persons of the less recently
+     * seen ones are left out. Narrow the query (an exact email, user id or
+     * customer reference) to reach them. False on a page past the end.
+     */
+    truncated: boolean;
+};
+
+/**
+ * Who a person request is about: exactly one of the two.
+ */
+export type PersonSelector = {
+    /**
+     * The app's user id. Every visitor identified with it is the person.
+     */
+    user_id?: string | null;
+    /**
+     * A visitor's numeric id, for a person who never identified.
+     */
+    visitor_id?: number | null;
+};
+
+/**
+ * One person: a user id with every visitor that carries it, or one
+ * anonymous visitor.
+ */
+export type PersonSummary = {
+    customer_ref?: string | null;
+    email?: string | null;
+    first_seen: string;
+    last_seen: string;
+    name?: string | null;
+    plan?: string | null;
+    /**
+     * The app's user id; `None` for an anonymous visitor.
+     */
+    user_id?: string | null;
+    /**
+     * Visitors (devices and browsers) that belong to the person.
+     */
+    visitor_count: number;
+    /**
+     * The visitor id when the person is anonymous.
+     */
+    visitor_id?: number | null;
+};
+
 export type PgUpgradeLogResponse = {
     content: string;
     log_id: string;
@@ -29427,6 +30646,19 @@ export type PlacementNode = {
      * allow-list, whether sandboxes created without a node would fail.
      */
     takes_unrequested_sandboxes?: boolean;
+};
+
+/**
+ * Cost per plan, over every attributed person in the window.
+ */
+export type PlanAiCost = {
+    cost_per_customer_usd: number;
+    cost_usd: number;
+    customers: number;
+    /**
+     * The plan trait's value; `None` for persons without one.
+     */
+    plan?: string | null;
 };
 
 /**
@@ -31641,6 +32873,11 @@ export type PropertyBreakdownQuery = {
      * Aggregation level
      */
     aggregation_level?: AggregationLevel;
+    /**
+     * Only custom events: none without a name, and no page views, page
+     * leaves or heartbeats. The population of the console's Events page.
+     */
+    custom_events_only?: boolean | null;
     /**
      * Optional deployment filter
      */
@@ -33887,6 +35124,27 @@ export type ReplaceOwnershipRulesRequest = {
 };
 
 /**
+ * What an automatic or requested stop replaced in one environment.
+ */
+export type ReplacedEnvironment = {
+    /**
+     * Whether the environment's override was switched on; `None` when the
+     * environment had no override row and served the flag's default.
+     */
+    enabled?: boolean | null;
+    environment_id: number;
+    /**
+     * The rules the environment had.
+     */
+    rules: Array<FlagRule>;
+    /**
+     * The environment's value override before, as JSON text; `None` when
+     * it inherited the flag's default.
+     */
+    value_json?: string | null;
+};
+
+/**
  * Deliberately, explicitly move where a service's continuous archiving
  * process (Postgres/Timescale WAL-G, MariaDB's binlog shipper) points. See
  * `ExternalServiceManager::repoint_continuous_archive_source` for why this is a
@@ -34800,6 +36058,87 @@ export type RetentionCleanupReport = {
     schedule_id?: number | null;
 };
 
+export type RetentionCohort = {
+    /**
+     * Monday 00:00 UTC of the cohort's week.
+     */
+    cohort_start: string;
+    /**
+     * Only weeks that have started.
+     */
+    periods: Array<RetentionPeriod>;
+    /**
+     * The flag variant, or `error_in_first_session` /
+     * `no_error_in_first_session`; `None` unsplit or for visitors never
+     * exposed to the flag.
+     */
+    segment?: string | null;
+    visitors: number;
+};
+
+/**
+ * One week after a cohort's week.
+ */
+export type RetentionPeriod = {
+    /**
+     * False while the week has not ended, so the rate can still rise.
+     */
+    complete: boolean;
+    /**
+     * Weeks after the cohort's week; 0 is the cohort's own week.
+     */
+    period: number;
+    /**
+     * `visitors / cohort visitors`.
+     */
+    rate: number;
+    /**
+     * Cohort visitors who did the return event in that week.
+     */
+    visitors: number;
+};
+
+export type RetentionResponse = {
+    /**
+     * Oldest first, then by segment. Weeks without a new visitor are left
+     * out.
+     */
+    cohorts: Array<RetentionCohort>;
+    /**
+     * What a cohort and a return mean, for a caller reading the numbers.
+     */
+    definition: string;
+    flag_key?: string | null;
+    project_id: number;
+    return_event: string;
+    /**
+     * A split reads at most 50,000 cohort visitors. When more joined, it
+     * reads a fixed sample of 50,000 (the same visitors on every call), the
+     * counts in `cohorts` are the sample's and the rates estimate the
+     * whole. Always false without a split.
+     */
+    sampled: boolean;
+    split?: RetentionSplitKind | null;
+    /**
+     * `page_view` or the event name.
+     */
+    start_event: string;
+    /**
+     * Visitors who joined a cohort, before any sampling.
+     */
+    visitors_total: number;
+    window_end: string;
+    /**
+     * Monday of the first cohort.
+     */
+    window_start: string;
+};
+
+/**
+ * How each cohort is split.
+ */
+export type RetentionSplitKind = 'flag_variant' | 'error_in_first_session';
+
 /**
  * Request body for retrying a failed cluster initialization.
  */
@@ -34819,6 +36158,18 @@ export type RetryWorkflowRunRequest = {
      * Defaults to the entry that failed, or the end of the journal.
      */
     from_sequence?: number | null;
+};
+
+/**
+ * Goal revenue in one currency, in the units the goal's revenue property
+ * records (usually major units, e.g. `49.90`).
+ */
+export type RevenueAmount = {
+    amount: number;
+    /**
+     * ISO 4217 code of the goal.
+     */
+    currency: string;
 };
 
 export type RevenueRow = {
@@ -35429,6 +36780,32 @@ export type S3SourceResponse = {
      * What a worker node receives from this source (ADR-102).
      */
     worker_credentials: WorkerCredentialsPolicy;
+};
+
+/**
+ * One safety check of one treatment variant against control.
+ */
+export type SafetyCheck = {
+    /**
+     * The variant is worse than control by more than the threshold.
+     */
+    breached: boolean;
+    /**
+     * `error_rate` or `p95_latency`.
+     */
+    check: string;
+    control_value?: number | null;
+    detail: string;
+    /**
+     * Both sides have the project's minimum of exposed visitors.
+     */
+    enough_data: boolean;
+    /**
+     * The project's threshold for this check.
+     */
+    threshold: number;
+    variant: string;
+    variant_value?: number | null;
 };
 
 /**
@@ -36150,6 +37527,123 @@ export type SaveHttpCheck = {
      */
     secret_id?: number | null;
     spec?: HttpCheckSpec | null;
+};
+
+/**
+ * The question a saved insight asks, tagged by `kind`. Windows are
+ * relative (`window_days`, `window_hours` back from the time it runs), so a
+ * saved insight always answers from current data. Unknown fields are
+ * refused, so a misspelt parameter is not silently dropped.
+ */
+export type SavedInsightDefinition = {
+    /**
+     * 1 to 12.
+     */
+    cohorts?: number | null;
+    environment_id?: number | null;
+    /**
+     * Required with the `flag_variant` split.
+     */
+    flag_key?: string | null;
+    kind: 'retention';
+    /**
+     * 1 to 12.
+     */
+    periods?: number | null;
+    return_event?: string | null;
+    split?: RetentionSplitKind | null;
+    start_event?: string | null;
+} | {
+    /**
+     * Required for `instant`.
+     */
+    at?: string | null;
+    /**
+     * Required except for `instant`.
+     */
+    change_id?: number | null;
+    change_kind: ChangeKind;
+    goal_id?: number | null;
+    kind: 'impact';
+    metrics?: Array<ImpactMetric> | null;
+    /**
+     * 1 to 168.
+     */
+    window_hours?: number | null;
+} | {
+    goal_id?: number | null;
+    kind: 'what_changed';
+    /**
+     * 1 to 50.
+     */
+    limit?: number | null;
+    metric: ImpactMetric;
+    /**
+     * 1 to 168. Default 24.
+     */
+    window_hours?: number | null;
+} | {
+    environment_id?: number | null;
+    funnel_id: number;
+    kind: 'funnel_drop_off';
+    /**
+     * From 1; not the funnel's last step.
+     */
+    step: number;
+    /**
+     * 1 to 90. Default 30.
+     */
+    window_days?: number | null;
+} | {
+    aggregation_level?: AggregationLevel | null;
+    /**
+     * Only custom events: none without a name, and no page views, page
+     * leaves or heartbeats. The population of the console's Events page.
+     */
+    custom_events_only?: boolean | null;
+    environment_id?: number | null;
+    event_name?: string | null;
+    group_by: PropertyColumn;
+    kind: 'breakdown';
+    /**
+     * 1 to 100. Default 20.
+     */
+    limit?: number | null;
+    /**
+     * 1 to 90. Default 30.
+     */
+    window_days?: number | null;
+};
+
+export type SavedInsightListResponse = {
+    /**
+     * Most recently created first.
+     */
+    items: Array<SavedInsightResponse>;
+    page: number;
+    page_size: number;
+    total: number;
+    total_pages: number;
+};
+
+export type SavedInsightResponse = {
+    created_at: string;
+    created_by?: number | null;
+    definition: SavedInsightDefinition;
+    description?: string | null;
+    id: number;
+    name: string;
+    project_id: number;
+    /**
+     * The `operation_id` that answers it.
+     */
+    run_operation_id: string;
+    /**
+     * The GET path, with its windows resolved against the time of this
+     * response, that answers it now.
+     */
+    run_path: string;
+    updated_at: string;
 };
 
 /**
@@ -38708,6 +40202,26 @@ export type SetupMfaRequest = {
 };
 
 /**
+ * One value (a browser, a device type) and how common it is on each side.
+ */
+export type ShareDifference = {
+    /**
+     * Share of sampled sessions that went on to the next step.
+     */
+    continued_share: number;
+    /**
+     * `dropped_share - continued_share`: positive means over-represented
+     * among sessions that dropped.
+     */
+    difference: number;
+    /**
+     * Share of sampled sessions that stopped at this step.
+     */
+    dropped_share: number;
+    value: string;
+};
+
+/**
  * Challenges in the window.
  */
 export type ShieldChallengeCounts = {
@@ -40572,6 +42086,19 @@ export type StepUpResponse = {
     expires_at: string;
 };
 
+export type StopExperimentRequest = {
+    /**
+     * Why it is stopped, kept on the experiment and in the audit log.
+     */
+    reason: string;
+    /**
+     * Also make the flag serve the control variant in every environment
+     * (its rules are replaced by none and kept on the experiment). Default
+     * false: the flag keeps serving what it serves.
+     */
+    serve_control?: boolean;
+};
+
 export type StopSequence = string | Array<string>;
 
 /**
@@ -42066,6 +43593,116 @@ export type TimeBucketStatsResponse = {
     stats: Array<TimeBucketStats>;
 };
 
+export type TimeSpan = {
+    end: string;
+    start: string;
+};
+
+/**
+ * What a timeline entry is about. One variant per kind.
+ */
+export type TimelineDetail = {
+    channel?: string | null;
+    path: string;
+    referrer_hostname?: string | null;
+    session_id?: string | null;
+    /**
+     * The first page of a session.
+     */
+    starts_session: boolean;
+    title?: string | null;
+    type: 'page_view';
+    utm_campaign?: string | null;
+} | {
+    event_name: string;
+    /**
+     * Top-level properties as text, at most 20, values cut at 200 characters.
+     */
+    properties: {
+        [key: string]: string;
+    };
+    session_id?: string | null;
+    type: 'custom_event';
+} | {
+    event_id: number;
+    goal_id: number;
+    goal_name: string;
+    type: 'conversion';
+} | {
+    event_id: number;
+    survey_id?: string | null;
+    type: 'survey_response';
+} | {
+    flag_key?: string | null;
+    type: 'flag_evaluation';
+    variant?: string | null;
+} | {
+    error_event_id: number;
+    error_group_id: number;
+    exception_type: string;
+    message?: string | null;
+    type: 'error';
+} | {
+    duration_ms?: number | null;
+    /**
+     * The replay's record id, which the console's replay page and
+     * `/visitors/{visitor_id}/session-replays/{id}` take.
+     */
+    id: number;
+    replay_id: string;
+    type: 'replay';
+    url?: string | null;
+} | {
+    email_id: string;
+    link_url?: string | null;
+    status: string;
+    subject: string;
+    type: 'email';
+} | {
+    amount_minor?: number | null;
+    currency?: string | null;
+    event_type: string;
+    mrr_minor?: number | null;
+    provider: string;
+    revenue_event_id: number;
+    type: 'revenue';
+};
+
+export type TimelineItem = {
+    /**
+     * The API path with the full record, when one exists.
+     */
+    api_path?: string | null;
+    at: string;
+    detail: TimelineDetail;
+    device?: DeviceLabel | null;
+    kind: TimelineKind;
+};
+
+/**
+ * Kinds of timeline entries, in the order ties at the same instant sort.
+ */
+export type TimelineKind = 'page_view' | 'custom_event' | 'conversion' | 'survey_response' | 'flag_evaluation' | 'error' | 'replay' | 'email_sent' | 'email_opened' | 'email_clicked' | 'revenue';
+
+export type TimelineResponse = {
+    first_touch: FirstTouch;
+    /**
+     * Newest first.
+     */
+    items: Array<TimelineItem>;
+    /**
+     * Pass as `cursor` for the next page; `None` on the last page.
+     */
+    next_cursor?: string | null;
+    person: PersonSummary;
+    /**
+     * Sources left out, such as emails when the person has no `email` trait.
+     */
+    unavailable_sources: Array<UnavailableSource>;
+    window_end: string;
+    window_start: string;
+};
+
 export type TimeseriesBucket = {
     avg_latency_ms: number;
     /**
@@ -42827,6 +44464,34 @@ export type TxtRecord = {
 };
 
 /**
+ * A metric that could not be compared, and why.
+ */
+export type UnavailableMetric = {
+    metric: ImpactMetric;
+    reason: string;
+    setup_path?: string | null;
+};
+
+/**
+ * A part of the comparison that could not be computed, and why.
+ */
+export type UnavailableSection = {
+    reason: string;
+    /**
+     * `errors`, `latency`, `browsers`, `devices` or `replays`.
+     */
+    section: string;
+};
+
+/**
+ * A source the timeline could not include, and why.
+ */
+export type UnavailableSource = {
+    kind: TimelineKind;
+    reason: string;
+};
+
+/**
  * What undoing one resource did.
  */
 export type UndoResult = {
@@ -42916,6 +44581,26 @@ export type UniqueCountsQuery = {
 
 export type UniqueCountsResponse = {
     count: number;
+};
+
+export type UnlinkVisitorRequest = {
+    /**
+     * The visitor whose `user_id` to clear.
+     */
+    visitor_id: number;
+};
+
+export type UnlinkVisitorResponse = {
+    /**
+     * The user id the visitor carried before; `None` if it had none.
+     */
+    previous_user_id?: string | null;
+    /**
+     * The traits removed with it (`email`, `customer_ref`, and any other
+     * key identify or enrichment set), sorted.
+     */
+    traits_cleared: Array<string>;
+    visitor_id: number;
 };
 
 /**
@@ -43943,6 +45628,41 @@ export type UpdateErrorSavedSearchRequest = {
     shared?: boolean | null;
 };
 
+/**
+ * Changes to a draft. Absent fields stay; setting one primary metric clears
+ * the other.
+ */
+export type UpdateExperimentRequest = {
+    control_variant?: string | null;
+    exposure_sample_rate?: number | null;
+    /**
+     * An empty string clears it.
+     */
+    hypothesis?: string | null;
+    name?: string | null;
+    planned_days?: number | null;
+    primary_funnel_id?: number | null;
+    primary_goal_id?: number | null;
+    secondary_goal_ids?: Array<number> | null;
+    variants?: Array<string> | null;
+};
+
+export type UpdateExperimentSafetySettingsRequest = {
+    auto_stop?: boolean | null;
+    /**
+     * 0 to 1.
+     */
+    max_error_rate_increase?: number | null;
+    /**
+     * 0 or more.
+     */
+    max_p95_latency_increase?: number | null;
+    /**
+     * 100 or more.
+     */
+    min_exposed_per_variant?: number | null;
+};
+
 export type UpdateExternalServiceRequest = {
     /**
      * Docker image to use for the service (e.g., "gotempsh/postgres-walg:18-bookworm", "timescale/timescaledb-ha:pg18")
@@ -44732,6 +46452,15 @@ export type UpdateSandboxPlacementBody = {
      * sandboxes keep running wherever they are.
      */
     allowed_node_ids: Array<number> | null;
+};
+
+/**
+ * Fields left out keep their value. An empty `description` clears it.
+ */
+export type UpdateSavedInsightRequest = {
+    definition?: SavedInsightDefinition | null;
+    description?: string | null;
+    name?: string | null;
 };
 
 export type UpdateSavedSearchRequest = {
@@ -45671,6 +47400,38 @@ export type VariableHistoryList = {
 };
 
 /**
+ * One variant on one metric.
+ */
+export type VariantResult = {
+    conversion_rate?: number | null;
+    /**
+     * Of those, visitors who converted after their exposure.
+     */
+    converted: number;
+    /**
+     * Visitors whose first exposure was to this variant.
+     */
+    exposed: number;
+    is_control: boolean;
+    /**
+     * `(rate - control rate) / control rate`.
+     */
+    lift_vs_control?: number | null;
+    /**
+     * Probability that this variant has the highest true rate, under a
+     * Beta(1, 1) prior.
+     */
+    probability_best: number;
+    /**
+     * 95% Wilson score interval of the rate (frequentist; not the
+     * posterior's credible interval, which `probability_best` uses).
+     */
+    rate_lower?: number | null;
+    rate_upper?: number | null;
+    variant: string;
+};
+
+/**
  * One arm of a weighted split.
  */
 export type VariantWeight = {
@@ -46368,6 +48129,39 @@ export type WebhookTriggerRequest = unknown;
 export type WebhookTriggerResponse = {
     run_id: number;
     status: string;
+};
+
+export type WhatChangedResponse = {
+    /**
+     * Candidates that were looked at, before the limit.
+     */
+    candidates_considered: number;
+    /**
+     * Highest score first.
+     */
+    causes: Array<CandidateCause>;
+    direction: MetricDirection;
+    goal_id?: number | null;
+    headline?: ImpactComparison | null;
+    /**
+     * Why there is no headline, when there is none.
+     */
+    headline_unavailable?: string | null;
+    metric: ImpactMetric;
+    /**
+     * The window of the same length just before.
+     */
+    previous_window: TimeSpan;
+    project_id: number;
+    /**
+     * How `score` is computed.
+     */
+    scoring: string;
+    /**
+     * Sources that could not be read, and why.
+     */
+    unavailable: Array<UnavailableSection>;
+    window: TimeSpan;
 };
 
 export type WireguardHandshakeReport = {
@@ -85760,6 +87554,10 @@ export type DeleteAnalyticsGoalErrors = {
      */
     404: unknown;
     /**
+     * Alert rules watch the goal; delete them first
+     */
+    409: unknown;
+    /**
      * Internal server error
      */
     500: unknown;
@@ -86325,6 +88123,406 @@ export type RotateAnalyticsIngestKeyResponses = {
 };
 
 export type RotateAnalyticsIngestKeyResponse = RotateAnalyticsIngestKeyResponses[keyof RotateAnalyticsIngestKeyResponses];
+
+export type GetAnalyticsOverviewSummaryData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query: {
+        /**
+         * Start of the window (inclusive), ISO 8601.
+         */
+        start_date: string;
+        /**
+         * End of the window (exclusive), ISO 8601. At most 366 days after
+         * `start_date`.
+         */
+        end_date: string;
+        /**
+         * Only this environment of the project.
+         */
+        environment_id?: number;
+    };
+    url: '/projects/{project_id}/analytics/overview-summary';
+};
+
+export type GetAnalyticsOverviewSummaryErrors = {
+    /**
+     * The window ends before it starts or is longer than 366 days
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * No analytics:read permission, or no access to the project
+     */
+    403: unknown;
+    /**
+     * A count failed
+     */
+    500: unknown;
+};
+
+export type GetAnalyticsOverviewSummaryResponses = {
+    /**
+     * The window's numbers and the previous window's
+     */
+    200: OverviewSummaryResponse;
+};
+
+export type GetAnalyticsOverviewSummaryResponse = GetAnalyticsOverviewSummaryResponses[keyof GetAnalyticsOverviewSummaryResponses];
+
+export type SearchAnalyticsPersonsData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query: {
+        /**
+         * Text to look for, 1 to 256 characters. Example: `ada@example.com`.
+         */
+        q: string;
+        /**
+         * Restrict the search to one field. Default `any`.
+         */
+        field?: PersonSearchField;
+        /**
+         * 1-based page. Default 1.
+         */
+        page?: number;
+        /**
+         * Page size, 1 to 100. Default 20.
+         */
+        page_size?: number;
+    };
+    url: '/projects/{project_id}/analytics/persons';
+};
+
+export type SearchAnalyticsPersonsErrors = {
+    /**
+     * Empty or too long query, or an invalid page
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read; deployment tokens are refused)
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type SearchAnalyticsPersonsResponses = {
+    /**
+     * Matching persons, most recently seen first
+     */
+    200: PersonSearchResponse;
+};
+
+export type SearchAnalyticsPersonsResponse = SearchAnalyticsPersonsResponses[keyof SearchAnalyticsPersonsResponses];
+
+export type ListAnalyticsPersonDeletionsData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: {
+        page?: number;
+        page_size?: number;
+    };
+    url: '/projects/{project_id}/analytics/persons/deletions';
+};
+
+export type ListAnalyticsPersonDeletionsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read; deployment tokens are refused)
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ListAnalyticsPersonDeletionsResponses = {
+    /**
+     * Deletions, newest first
+     */
+    200: PersonDeletionListResponse;
+};
+
+export type ListAnalyticsPersonDeletionsResponse = ListAnalyticsPersonDeletionsResponses[keyof ListAnalyticsPersonDeletionsResponses];
+
+export type DeleteAnalyticsPersonData = {
+    body: CreatePersonDeletionRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/analytics/persons/deletions';
+};
+
+export type DeleteAnalyticsPersonErrors = {
+    /**
+     * Neither or both of user_id and visitor_id
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics_persons:delete), or an assistant call without a person's confirmation
+     */
+    403: unknown;
+    /**
+     * No visitor carries this user_id, or the visitor does not exist
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type DeleteAnalyticsPersonResponses = {
+    /**
+     * Deletion queued
+     */
+    202: PersonDeletionResponse;
+};
+
+export type DeleteAnalyticsPersonResponse = DeleteAnalyticsPersonResponses[keyof DeleteAnalyticsPersonResponses];
+
+export type GetAnalyticsPersonDeletionData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Deletion ID
+         */
+        deletion_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/analytics/persons/deletions/{deletion_id}';
+};
+
+export type GetAnalyticsPersonDeletionErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read; deployment tokens are refused)
+     */
+    403: unknown;
+    /**
+     * Deletion not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetAnalyticsPersonDeletionResponses = {
+    /**
+     * The deletion
+     */
+    200: PersonDeletionResponse;
+};
+
+export type GetAnalyticsPersonDeletionResponse = GetAnalyticsPersonDeletionResponses[keyof GetAnalyticsPersonDeletionResponses];
+
+export type GetAnalyticsPersonData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: {
+        /**
+         * The app's user id. Every visitor identified with it is the person.
+         */
+        user_id?: string;
+        /**
+         * A visitor's numeric id, for a person who never identified.
+         */
+        visitor_id?: number;
+    };
+    url: '/projects/{project_id}/analytics/persons/profile';
+};
+
+export type GetAnalyticsPersonErrors = {
+    /**
+     * Neither or both of user_id and visitor_id
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read; deployment tokens are refused)
+     */
+    403: unknown;
+    /**
+     * No visitor carries this user_id, or the visitor does not exist
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetAnalyticsPersonResponses = {
+    /**
+     * The person
+     */
+    200: PersonProfile;
+};
+
+export type GetAnalyticsPersonResponse = GetAnalyticsPersonResponses[keyof GetAnalyticsPersonResponses];
+
+export type GetAnalyticsPersonTimelineData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: {
+        /**
+         * The app's user id (or give `visitor_id`).
+         */
+        user_id?: string;
+        /**
+         * A visitor's numeric id, for a person who never identified.
+         */
+        visitor_id?: number;
+        /**
+         * ISO 8601 start. Default: 90 days before `end`. At most 366 days.
+         */
+        start?: string;
+        /**
+         * ISO 8601 end. Default: now.
+         */
+        end?: string;
+        /**
+         * `next_cursor` of the previous page.
+         */
+        cursor?: string;
+        /**
+         * Entries per page, 1 to 100. Default 20.
+         */
+        limit?: number;
+    };
+    url: '/projects/{project_id}/analytics/persons/timeline';
+};
+
+export type GetAnalyticsPersonTimelineErrors = {
+    /**
+     * Invalid selector, window, limit or cursor
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read; deployment tokens are refused)
+     */
+    403: unknown;
+    /**
+     * Person not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetAnalyticsPersonTimelineResponses = {
+    /**
+     * One page of the person's timeline, newest first
+     */
+    200: TimelineResponse;
+};
+
+export type GetAnalyticsPersonTimelineResponse = GetAnalyticsPersonTimelineResponses[keyof GetAnalyticsPersonTimelineResponses];
+
+export type UnlinkAnalyticsVisitorData = {
+    body: UnlinkVisitorRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/analytics/persons/unlink';
+};
+
+export type UnlinkAnalyticsVisitorErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:write)
+     */
+    403: unknown;
+    /**
+     * Visitor not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type UnlinkAnalyticsVisitorResponses = {
+    /**
+     * The visitor and the user id it carried before
+     */
+    200: UnlinkVisitorResponse;
+};
+
+export type UnlinkAnalyticsVisitorResponse = UnlinkAnalyticsVisitorResponses[keyof UnlinkAnalyticsVisitorResponses];
 
 export type GetProjectAnalyticsSettingsData = {
     body?: never;
@@ -98357,6 +100555,746 @@ export type GetUniqueEventsResponses = {
 
 export type GetUniqueEventsResponse = GetUniqueEventsResponses[keyof GetUniqueEventsResponses];
 
+export type GetExperimentSafetySettingsData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/experiment-safety-settings';
+};
+
+export type GetExperimentSafetySettingsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetExperimentSafetySettingsResponses = {
+    /**
+     * The settings
+     */
+    200: ExperimentSafetySettings;
+};
+
+export type GetExperimentSafetySettingsResponse = GetExperimentSafetySettingsResponses[keyof GetExperimentSafetySettingsResponses];
+
+export type UpdateExperimentSafetySettingsData = {
+    body: UpdateExperimentSafetySettingsRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/experiment-safety-settings';
+};
+
+export type UpdateExperimentSafetySettingsErrors = {
+    /**
+     * A threshold out of range; the detail names it
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires flags:write)
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type UpdateExperimentSafetySettingsResponses = {
+    /**
+     * The saved settings
+     */
+    200: ExperimentSafetySettings;
+};
+
+export type UpdateExperimentSafetySettingsResponse = UpdateExperimentSafetySettingsResponses[keyof UpdateExperimentSafetySettingsResponses];
+
+export type ListExperimentsData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: {
+        /**
+         * Only experiments in this state.
+         */
+        status?: ExperimentStatus;
+        page?: number;
+        /**
+         * 1 to 100. Default 20.
+         */
+        page_size?: number;
+    };
+    url: '/projects/{project_id}/experiments';
+};
+
+export type ListExperimentsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ListExperimentsResponses = {
+    /**
+     * A page of experiments
+     */
+    200: ExperimentListResponse;
+};
+
+export type ListExperimentsResponse = ListExperimentsResponses[keyof ListExperimentsResponses];
+
+export type CreateExperimentData = {
+    body: CreateExperimentRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/experiments';
+};
+
+export type CreateExperimentErrors = {
+    /**
+     * Invalid definition; the detail names the field
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires flags:write)
+     */
+    403: unknown;
+    /**
+     * Flag, goal or funnel not found in the project
+     */
+    404: unknown;
+    /**
+     * The flag is archived
+     */
+    409: unknown;
+    /**
+     * The project tracks visitors in cookieless mode, where a returning visitor cannot be kept on the variant they saw
+     */
+    422: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type CreateExperimentResponses = {
+    /**
+     * The draft
+     */
+    201: ExperimentResponse;
+};
+
+export type CreateExperimentResponse = CreateExperimentResponses[keyof CreateExperimentResponses];
+
+export type DeleteExperimentData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Experiment ID
+         */
+        experiment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/experiments/{experiment_id}';
+};
+
+export type DeleteExperimentErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires flags:delete)
+     */
+    403: unknown;
+    /**
+     * Experiment not found in the project
+     */
+    404: unknown;
+    /**
+     * The experiment is running; stop it first
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type DeleteExperimentResponses = {
+    /**
+     * The deleted experiment
+     */
+    200: ExperimentResponse;
+};
+
+export type DeleteExperimentResponse = DeleteExperimentResponses[keyof DeleteExperimentResponses];
+
+export type GetExperimentData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Experiment ID
+         */
+        experiment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/experiments/{experiment_id}';
+};
+
+export type GetExperimentErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Experiment not found in the project
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetExperimentResponses = {
+    /**
+     * The experiment
+     */
+    200: ExperimentResponse;
+};
+
+export type GetExperimentResponse = GetExperimentResponses[keyof GetExperimentResponses];
+
+export type UpdateExperimentData = {
+    body: UpdateExperimentRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Experiment ID
+         */
+        experiment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/experiments/{experiment_id}';
+};
+
+export type UpdateExperimentErrors = {
+    /**
+     * Invalid definition; the detail names the field
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires flags:write)
+     */
+    403: unknown;
+    /**
+     * Experiment, goal or funnel not found in the project
+     */
+    404: unknown;
+    /**
+     * The experiment is not a draft
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type UpdateExperimentResponses = {
+    /**
+     * The updated draft
+     */
+    200: ExperimentResponse;
+};
+
+export type UpdateExperimentResponse = UpdateExperimentResponses[keyof UpdateExperimentResponses];
+
+export type DuplicateExperimentData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Experiment ID
+         */
+        experiment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/experiments/{experiment_id}/duplicate';
+};
+
+export type DuplicateExperimentErrors = {
+    /**
+     * The flag declares fewer than two variants now
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires flags:write)
+     */
+    403: unknown;
+    /**
+     * Experiment not found in the project
+     */
+    404: unknown;
+    /**
+     * The experiment is a draft, running or stopping; or its flag is archived
+     */
+    409: unknown;
+    /**
+     * The project tracks visitors in cookieless mode
+     */
+    422: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type DuplicateExperimentResponses = {
+    /**
+     * The new draft, and what to fix before it can start
+     */
+    201: DuplicateExperimentResponse;
+};
+
+export type DuplicateExperimentResponse2 = DuplicateExperimentResponses[keyof DuplicateExperimentResponses];
+
+export type GetExperimentResultsData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Experiment ID
+         */
+        experiment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/experiments/{experiment_id}/results';
+};
+
+export type GetExperimentResultsErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Experiment not found in the project
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetExperimentResultsResponses = {
+    /**
+     * Results and safety checks
+     */
+    200: ExperimentResultsResponse;
+};
+
+export type GetExperimentResultsResponse = GetExperimentResultsResponses[keyof GetExperimentResultsResponses];
+
+export type StartExperimentData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Experiment ID
+         */
+        experiment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/experiments/{experiment_id}/start';
+};
+
+export type StartExperimentErrors = {
+    /**
+     * The definition no longer holds (a variant, goal or funnel was removed)
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires flags:write)
+     */
+    403: unknown;
+    /**
+     * Experiment not found in the project
+     */
+    404: unknown;
+    /**
+     * Not a draft, or the flag already runs an experiment
+     */
+    409: unknown;
+    /**
+     * The project tracks visitors in cookieless mode, where a returning visitor cannot be kept on the variant they saw
+     */
+    422: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type StartExperimentResponses = {
+    /**
+     * The running experiment
+     */
+    200: ExperimentResponse;
+};
+
+export type StartExperimentResponse = StartExperimentResponses[keyof StartExperimentResponses];
+
+export type StopExperimentData = {
+    body: StopExperimentRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Experiment ID
+         */
+        experiment_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/experiments/{experiment_id}/stop';
+};
+
+export type StopExperimentErrors = {
+    /**
+     * Missing reason, or the control variant is no longer declared
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires flags:write)
+     */
+    403: unknown;
+    /**
+     * Experiment not found in the project
+     */
+    404: unknown;
+    /**
+     * Not running, or the flag changed while its rules were replaced
+     */
+    409: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type StopExperimentResponses = {
+    /**
+     * The stopped experiment
+     */
+    200: ExperimentResponse;
+};
+
+export type StopExperimentResponse = StopExperimentResponses[keyof StopExperimentResponses];
+
+export type ExportBreakdownCsvData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query: {
+        /**
+         * The property to group by, e.g. `country` or `utm_source`.
+         */
+        group_by: PropertyColumn;
+        /**
+         * ISO 8601 start. Default: 30 days before `end`. At most 366 days.
+         */
+        start?: string;
+        /**
+         * ISO 8601 end. Default: now.
+         */
+        end?: string;
+        event_name?: string;
+        /**
+         * `events` (default), `sessions` or `visitors`.
+         */
+        aggregation_level?: AggregationLevel;
+        environment_id?: number;
+        /**
+         * Values, 1 to 100. Default 100.
+         */
+        limit?: number;
+        /**
+         * Only custom events: none without a name, and no page views, page
+         * leaves or heartbeats. The population of the console's Events page.
+         */
+        custom_events_only?: boolean;
+    };
+    url: '/projects/{project_id}/exports/breakdown.csv';
+};
+
+export type ExportBreakdownCsvErrors = {
+    /**
+     * Invalid window or limit
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read; deployment tokens are refused)
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ExportBreakdownCsvResponses = {
+    /**
+     * The breakdown, as CSV
+     */
+    200: string;
+};
+
+export type ExportBreakdownCsvResponse = ExportBreakdownCsvResponses[keyof ExportBreakdownCsvResponses];
+
+export type ExportEventsCsvData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: {
+        /**
+         * ISO 8601 start. Default: 30 days before `end`. At most 366 days.
+         */
+        start?: string;
+        /**
+         * ISO 8601 end. Default: now.
+         */
+        end?: string;
+        /**
+         * Only events with this name, e.g. `signup` or `page_view`.
+         */
+        event_name?: string;
+        environment_id?: number;
+        /**
+         * Include crawler traffic. Default false.
+         */
+        include_crawlers?: boolean;
+        /**
+         * Stop after this many events, 1 to 1,000,000. Default 1,000,000.
+         */
+        max_rows?: number;
+        /**
+         * Resume a truncated export: skip events at exactly `start` whose id is
+         * at or below this one. Needs `start`; both come from the `#truncated`
+         * row.
+         */
+        after_id?: number;
+    };
+    url: '/projects/{project_id}/exports/events.csv';
+};
+
+export type ExportEventsCsvErrors = {
+    /**
+     * Invalid window, max_rows or event_name, or after_id without start
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read; deployment tokens are refused)
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * Two event exports are already running on this server; a stalled one frees its slot within a minute. `Retry-After` says how many seconds to wait
+     */
+    429: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ExportEventsCsvResponses = {
+    /**
+     * The events, as CSV
+     */
+    200: string;
+};
+
+export type ExportEventsCsvResponse = ExportEventsCsvResponses[keyof ExportEventsCsvResponses];
+
+export type ExportFunnelCsvData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Funnel ID
+         */
+        funnel_id: number;
+    };
+    query?: {
+        /**
+         * ISO 8601 start. Default: 30 days before `end`. At most 366 days.
+         */
+        start?: string;
+        /**
+         * ISO 8601 end. Default: now.
+         */
+        end?: string;
+        environment_id?: number;
+    };
+    url: '/projects/{project_id}/exports/funnels/{funnel_id}';
+};
+
+export type ExportFunnelCsvErrors = {
+    /**
+     * Invalid window
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read; deployment tokens are refused)
+     */
+    403: unknown;
+    /**
+     * No funnel with this id in the project
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ExportFunnelCsvResponses = {
+    /**
+     * The funnel's steps, as CSV
+     */
+    200: string;
+};
+
+export type ExportFunnelCsvResponse = ExportFunnelCsvResponses[keyof ExportFunnelCsvResponses];
+
 export type ListRemoteExternalImagesData = {
     body?: never;
     path: {
@@ -98806,7 +101744,7 @@ export type ArchiveFlagErrors = {
      */
     404: unknown;
     /**
-     * `purge=true` on a flag that is not archived, or one restored concurrently
+     * `purge=true` on a flag that is not archived, or one restored concurrently; or an experiment on the flag is running (stop it first; the problem carries `experiment_id`)
      */
     409: unknown;
     /**
@@ -100551,6 +103489,701 @@ export type GetInheritedEnvVarsResponses = {
 };
 
 export type GetInheritedEnvVarsResponse = GetInheritedEnvVarsResponses[keyof GetInheritedEnvVarsResponses];
+
+export type ListAiCostByCustomerData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: {
+        /**
+         * ISO 8601 start. Default: 30 days before `end`. At most 90 days.
+         */
+        start?: string;
+        /**
+         * ISO 8601 end. Default: now.
+         */
+        end?: string;
+        /**
+         * The trait that names a person's plan. Default `plan`. Letters,
+         * digits and underscores.
+         */
+        plan_trait?: string;
+        /**
+         * Only persons whose plan trait is this.
+         */
+        plan?: string;
+        page?: number;
+        /**
+         * 1 to 100. Default 20.
+         */
+        page_size?: number;
+    };
+    url: '/projects/{project_id}/insights/ai-cost/customers';
+};
+
+export type ListAiCostByCustomerErrors = {
+    /**
+     * Invalid window
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read; deployment tokens are refused)
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ListAiCostByCustomerResponses = {
+    /**
+     * AI cost per customer and per plan
+     */
+    200: AiCostByCustomerResponse;
+};
+
+export type ListAiCostByCustomerResponse = ListAiCostByCustomerResponses[keyof ListAiCostByCustomerResponses];
+
+export type GetInsightsCapabilitiesData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/insights/capabilities';
+};
+
+export type GetInsightsCapabilitiesErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetInsightsCapabilitiesResponses = {
+    /**
+     * What can be answered for the project
+     */
+    200: InsightsCapabilities;
+};
+
+export type GetInsightsCapabilitiesResponse = GetInsightsCapabilitiesResponses[keyof GetInsightsCapabilitiesResponses];
+
+export type ListDeploymentImpactsData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: {
+        /**
+         * The one metric to compare for each deployment. Default `error_rate`.
+         */
+        metric?: ImpactMetric;
+        goal_id?: number;
+        /**
+         * Only this environment's deployments.
+         */
+        environment_id?: number;
+        /**
+         * Hours on each side, 1 to 168. Default 24.
+         */
+        window_hours?: number;
+        page?: number;
+        /**
+         * 1 to 100. Default 20.
+         */
+        page_size?: number;
+    };
+    url: '/projects/{project_id}/insights/deployments';
+};
+
+export type ListDeploymentImpactsErrors = {
+    /**
+     * Invalid metric or window
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ListDeploymentImpactsResponses = {
+    /**
+     * Deployments with their impact
+     */
+    200: DeploymentImpactListResponse;
+};
+
+export type ListDeploymentImpactsResponse = ListDeploymentImpactsResponses[keyof ListDeploymentImpactsResponses];
+
+export type GetDeploymentImpactData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Deployment ID
+         */
+        deployment_id: number;
+    };
+    query?: {
+        /**
+         * Comma-separated metrics. Default: every metric the project can answer.
+         */
+        metrics?: string;
+        goal_id?: number;
+        /**
+         * Hours on each side, 1 to 168. Default 24.
+         */
+        window_hours?: number;
+    };
+    url: '/projects/{project_id}/insights/deployments/{deployment_id}/impact';
+};
+
+export type GetDeploymentImpactErrors = {
+    /**
+     * Invalid metric or window
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Deployment not found in the project
+     */
+    404: unknown;
+    /**
+     * Every metric failed to load
+     */
+    500: unknown;
+};
+
+export type GetDeploymentImpactResponses = {
+    /**
+     * Before and after the deployment, per metric
+     */
+    200: ImpactResponse;
+};
+
+export type GetDeploymentImpactResponse = GetDeploymentImpactResponses[keyof GetDeploymentImpactResponses];
+
+export type RankErrorsByImpactData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: {
+        /**
+         * ISO 8601 start. Default: 7 days before `end`. At most 90 days.
+         */
+        start?: string;
+        /**
+         * ISO 8601 end. Default: now.
+         */
+        end?: string;
+        /**
+         * Only this environment's errors.
+         */
+        environment_id?: number;
+        page?: number;
+        /**
+         * 1 to 100. Default 20.
+         */
+        page_size?: number;
+    };
+    url: '/projects/{project_id}/insights/errors';
+};
+
+export type RankErrorsByImpactErrors = {
+    /**
+     * Invalid window
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type RankErrorsByImpactResponses = {
+    /**
+     * Error groups, most damaging first
+     */
+    200: ErrorImpactResponse;
+};
+
+export type RankErrorsByImpactResponse = RankErrorsByImpactResponses[keyof RankErrorsByImpactResponses];
+
+export type ExplainFunnelDropOffData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Funnel ID
+         */
+        funnel_id: number;
+    };
+    query: {
+        /**
+         * The step sessions reached, from 1; they are split on whether they
+         * went on to the next step. Must not be the last step.
+         */
+        step: number;
+        /**
+         * ISO 8601 start. Default: 30 days before `end`. At most 90 days.
+         */
+        start?: string;
+        /**
+         * ISO 8601 end. Default: now.
+         */
+        end?: string;
+        /**
+         * Only this environment's events.
+         */
+        environment_id?: number;
+    };
+    url: '/projects/{project_id}/insights/funnels/{funnel_id}/drop-off';
+};
+
+export type ExplainFunnelDropOffErrors = {
+    /**
+     * Invalid step or window
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Funnel not found in the project
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ExplainFunnelDropOffResponses = {
+    /**
+     * The two sides of the step compared
+     */
+    200: DropOffResponse;
+};
+
+export type ExplainFunnelDropOffResponse = ExplainFunnelDropOffResponses[keyof ExplainFunnelDropOffResponses];
+
+export type GetChangeImpactData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query: {
+        /**
+         * `deployment`, `flag_change`, `alarm` or `instant`.
+         */
+        change_kind: ChangeKind;
+        /**
+         * Deployment id, audit log id of the flag change, or alarm id.
+         */
+        change_id?: number;
+        /**
+         * The instant to compare around, for `instant` (ISO 8601).
+         */
+        at?: string;
+        /**
+         * Comma-separated metrics. Default: every metric the project can answer.
+         * Example: `error_rate,p95_latency`.
+         */
+        metrics?: string;
+        /**
+         * Goal for the `conversion` metric. Default: the project's first goal.
+         */
+        goal_id?: number;
+        /**
+         * Hours on each side, 1 to 168. Default 24.
+         */
+        window_hours?: number;
+    };
+    url: '/projects/{project_id}/insights/impact';
+};
+
+export type GetChangeImpactErrors = {
+    /**
+     * Invalid change, metric or window
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Project not found, or the deployment, flag change or alarm is not in it
+     */
+    404: unknown;
+    /**
+     * Every metric failed to load
+     */
+    500: unknown;
+};
+
+export type GetChangeImpactResponses = {
+    /**
+     * Before and after, per metric
+     */
+    200: ImpactResponse;
+};
+
+export type GetChangeImpactResponse = GetChangeImpactResponses[keyof GetChangeImpactResponses];
+
+export type GetIncidentImpactData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query: {
+        /**
+         * `alarm`, `uptime_incident` or `window`.
+         */
+        source: IncidentSource;
+        /**
+         * The alarm or uptime incident id. Required unless `source=window`.
+         */
+        id?: number;
+        /**
+         * Window start (ISO 8601), for `source=window`.
+         */
+        start?: string;
+        /**
+         * Window end (ISO 8601), for `source=window`. Cut at now.
+         */
+        end?: string;
+        /**
+         * Goal for conversions. Default: the project's first goal.
+         */
+        goal_id?: number;
+    };
+    url: '/projects/{project_id}/insights/incident-impact';
+};
+
+export type GetIncidentImpactErrors = {
+    /**
+     * Missing id, start or end; a window under 5 minutes or over 7 days
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Project, alarm or uptime incident not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetIncidentImpactResponses = {
+    /**
+     * The incident against the same hours of earlier weeks
+     */
+    200: IncidentImpactResponse;
+};
+
+export type GetIncidentImpactResponse = GetIncidentImpactResponses[keyof GetIncidentImpactResponses];
+
+export type ComparePageSpeedConversionData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: {
+        /**
+         * The goal whose conversion is compared. Default: the project's first goal.
+         */
+        goal_id?: number;
+        /**
+         * ISO 8601 start. Default: 30 days before `end`. At most 90 days.
+         */
+        start?: string;
+        /**
+         * ISO 8601 end. Default: now.
+         */
+        end?: string;
+        /**
+         * Pages to compare, the most visited first: 1 to 100. Default 20.
+         */
+        limit?: number;
+    };
+    url: '/projects/{project_id}/insights/page-speed';
+};
+
+export type ComparePageSpeedConversionErrors = {
+    /**
+     * Invalid window
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Goal not found in the project
+     */
+    404: unknown;
+    /**
+     * The project defines no conversion goals; the detail says where to create one
+     */
+    422: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ComparePageSpeedConversionResponses = {
+    /**
+     * Conversion of fast and slow loads per page
+     */
+    200: PageSpeedResponse;
+};
+
+export type ComparePageSpeedConversionResponse = ComparePageSpeedConversionResponses[keyof ComparePageSpeedConversionResponses];
+
+export type GetRetentionData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: {
+        /**
+         * The event that puts a visitor in a cohort (its first occurrence).
+         * Default: a page view. Example: `signup`.
+         */
+        start_event?: string;
+        /**
+         * The event that counts as returning. Default: a page view.
+         */
+        return_event?: string;
+        /**
+         * Weekly cohorts, 1 to 12. Default 8.
+         */
+        cohorts?: number;
+        /**
+         * Weeks followed after each cohort's own week, 1 to 12. Default 8.
+         */
+        periods?: number;
+        /**
+         * Any instant in the first cohort's week (weeks start Monday 00:00
+         * UTC). Default: so the last cohort is this week.
+         */
+        start?: string;
+        environment_id?: number;
+        /**
+         * `flag_variant` (with `flag_key`) or `error_in_first_session`.
+         */
+        split?: RetentionSplitKind;
+        flag_key?: string;
+    };
+    url: '/projects/{project_id}/insights/retention';
+};
+
+export type GetRetentionErrors = {
+    /**
+     * Cohorts or periods outside 1 to 12, a first week in the future, or a flag split without flag_key
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * The project is cookieless, or the error split is asked of ClickHouse events
+     */
+    422: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetRetentionResponses = {
+    /**
+     * Weekly cohorts and their return rates
+     */
+    200: RetentionResponse;
+};
+
+export type GetRetentionResponse = GetRetentionResponses[keyof GetRetentionResponses];
+
+export type ExplainWhatChangedData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query: {
+        /**
+         * The metric that moved: `visitors`, `conversion`, `bounce_rate`,
+         * `error_rate`, `p95_latency` or `revenue`.
+         */
+        metric: ImpactMetric;
+        /**
+         * Window start (ISO 8601). Default: 24 hours before `end`.
+         */
+        start?: string;
+        /**
+         * Window end (ISO 8601). Default and at most: now.
+         */
+        end?: string;
+        /**
+         * Goal for `conversion`. Default: the project's first goal.
+         */
+        goal_id?: number;
+        /**
+         * Causes returned, 1 to 50. Default 10.
+         */
+        limit?: number;
+    };
+    url: '/projects/{project_id}/insights/what-changed';
+};
+
+export type ExplainWhatChangedErrors = {
+    /**
+     * Unknown metric, a window under 1 hour or over 7 days, or a limit outside 1 to 50
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ExplainWhatChangedResponses = {
+    /**
+     * The metric's move and its candidate causes, highest score first
+     */
+    200: WhatChangedResponse;
+};
+
+export type ExplainWhatChangedResponse = ExplainWhatChangedResponses[keyof ExplainWhatChangedResponses];
 
 export type ListInternalAccessGrantsData = {
     body?: never;
@@ -103429,6 +107062,253 @@ export type RevokeSandboxServiceResponses = {
 };
 
 export type RevokeSandboxServiceResponse = RevokeSandboxServiceResponses[keyof RevokeSandboxServiceResponses];
+
+export type ListSavedInsightsData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: {
+        /**
+         * Only this kind: `retention`, `impact`, `what_changed`,
+         * `funnel_drop_off` or `breakdown`.
+         */
+        kind?: string;
+        page?: number;
+        /**
+         * 1 to 100. Default 20.
+         */
+        page_size?: number;
+    };
+    url: '/projects/{project_id}/saved-insights';
+};
+
+export type ListSavedInsightsErrors = {
+    /**
+     * Unknown kind
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type ListSavedInsightsResponses = {
+    /**
+     * A page of saved insights
+     */
+    200: SavedInsightListResponse;
+};
+
+export type ListSavedInsightsResponse = ListSavedInsightsResponses[keyof ListSavedInsightsResponses];
+
+export type CreateSavedInsightData = {
+    body: CreateSavedInsightRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/saved-insights';
+};
+
+export type CreateSavedInsightErrors = {
+    /**
+     * Invalid name or definition; the detail names the field
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:write; deployment tokens are refused)
+     */
+    403: unknown;
+    /**
+     * Project not found
+     */
+    404: unknown;
+    /**
+     * The name is taken, or the project keeps the most saved insights allowed
+     */
+    409: unknown;
+    /**
+     * The body does not parse, or has an unknown field
+     */
+    422: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type CreateSavedInsightResponses = {
+    /**
+     * The saved insight
+     */
+    201: SavedInsightResponse;
+};
+
+export type CreateSavedInsightResponse = CreateSavedInsightResponses[keyof CreateSavedInsightResponses];
+
+export type DeleteSavedInsightData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Saved insight ID
+         */
+        saved_insight_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/saved-insights/{saved_insight_id}';
+};
+
+export type DeleteSavedInsightErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:write; deployment tokens are refused)
+     */
+    403: unknown;
+    /**
+     * No saved insight with this id in the project
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type DeleteSavedInsightResponses = {
+    /**
+     * The deleted saved insight
+     */
+    200: SavedInsightResponse;
+};
+
+export type DeleteSavedInsightResponse = DeleteSavedInsightResponses[keyof DeleteSavedInsightResponses];
+
+export type GetSavedInsightData = {
+    body?: never;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Saved insight ID
+         */
+        saved_insight_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/saved-insights/{saved_insight_id}';
+};
+
+export type GetSavedInsightErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:read)
+     */
+    403: unknown;
+    /**
+     * No saved insight with this id in the project
+     */
+    404: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type GetSavedInsightResponses = {
+    /**
+     * The saved insight
+     */
+    200: SavedInsightResponse;
+};
+
+export type GetSavedInsightResponse = GetSavedInsightResponses[keyof GetSavedInsightResponses];
+
+export type UpdateSavedInsightData = {
+    body: UpdateSavedInsightRequest;
+    path: {
+        /**
+         * Project ID
+         */
+        project_id: number;
+        /**
+         * Saved insight ID
+         */
+        saved_insight_id: number;
+    };
+    query?: never;
+    url: '/projects/{project_id}/saved-insights/{saved_insight_id}';
+};
+
+export type UpdateSavedInsightErrors = {
+    /**
+     * Invalid name or definition; the detail names the field
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions (requires analytics:write; deployment tokens are refused)
+     */
+    403: unknown;
+    /**
+     * No saved insight with this id in the project
+     */
+    404: unknown;
+    /**
+     * The new name is taken
+     */
+    409: unknown;
+    /**
+     * The body does not parse, or has an unknown field
+     */
+    422: unknown;
+    /**
+     * Internal server error
+     */
+    500: unknown;
+};
+
+export type UpdateSavedInsightResponses = {
+    /**
+     * The saved insight
+     */
+    200: SavedInsightResponse;
+};
+
+export type UpdateSavedInsightResponse = UpdateSavedInsightResponses[keyof UpdateSavedInsightResponses];
 
 export type ListProjectSecretsData = {
     body?: never;

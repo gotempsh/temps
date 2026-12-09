@@ -20,6 +20,7 @@ import { CopyButton } from '@/components/ui/copy-button'
 import { identitySourceLabel, sameUserHref } from '@/lib/visitor-identity'
 import { format } from 'date-fns'
 import { Link } from 'react-router'
+import { analyticsSettingsHref } from '@/lib/analytics-links'
 
 export interface VisitorIdentityFields {
   user_id?: string | null
@@ -69,19 +70,27 @@ export function VisitorIdentityPanel({
                 Identified {format(new Date(visitor.identified_at), 'PPp')}
               </p>
             )}
-            <Link
-              to={sameUserHref(project.slug, visitor.user_id)}
-              className="text-sm text-primary underline-offset-4 hover:underline"
-            >
-              Same user on other devices
-            </Link>
+            <div className="flex flex-wrap gap-x-4 gap-y-1">
+              <Link
+                to={`/projects/${project.slug}/analytics/people/person?user_id=${encodeURIComponent(visitor.user_id)}`}
+                className="text-sm text-primary hover:text-primary/80"
+              >
+                View person
+              </Link>
+              <Link
+                to={sameUserHref(project.slug, visitor.user_id)}
+                className="text-sm text-primary hover:text-primary/80"
+              >
+                Same user on other devices
+              </Link>
+            </div>
           </>
         ) : (
           <p className="text-muted-foreground">
             Call <code>identify(user.id)</code> at signup or sign-in to link
             visits to your users.{' '}
             <Link
-              to={`/projects/${project.slug}/analytics/settings`}
+              to={analyticsSettingsHref(project.slug, 'identify-users')}
               className="text-primary underline-offset-4 hover:underline"
             >
               How to identify users

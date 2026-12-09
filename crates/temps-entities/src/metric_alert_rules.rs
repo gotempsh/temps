@@ -112,6 +112,12 @@ pub struct Model {
     /// saved searches) removes its log rules too. The saved-search service
     /// refuses a direct delete while a rule counts the search.
     pub saved_search_id: Option<i32>,
+    /// For `source = 'analytics'` (ADR-126 D5): `visitors` or `conversions`.
+    pub analytics_series: Option<String>,
+    /// FK to `analytics_goals(id)` for a `conversions` series, `ON DELETE
+    /// CASCADE` like `saved_search_id`: a rule counting a deleted goal has
+    /// nothing left to watch.
+    pub analytics_goal_id: Option<i32>,
     /// Bumped by a database trigger whenever an edit changes what the rule
     /// decides (series, detector, window, duration, enabled). The evaluator
     /// writes a verdict only while the revision it read is current, so an

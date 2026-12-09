@@ -58,9 +58,14 @@ export function AnalyticsOnboardingGate({
 export function AnalyticsNotInstalledState({
   project,
   feature,
+  size = 'default',
+  secondaryAction,
 }: {
   project: ProjectResponse
   feature: AnalyticsOnboardingFeature
+  size?: 'default' | 'compact'
+  /** Shown beside "Set up analytics", e.g. asking the AI for setup help. */
+  secondaryAction?: ReactNode
 }) {
   const copy = ANALYTICS_ONBOARDING_COPY[feature]
   return (
@@ -68,7 +73,8 @@ export function AnalyticsNotInstalledState({
       <CardContent>
         <EmptyState
           icon={Activity}
-          title={`${copy.title} needs web analytics`}
+          size={size}
+          title={copy.heading ?? `${copy.title} needs web analytics`}
           description={
             <div className="space-y-2 text-sm text-muted-foreground">
               <p>{copy.example}</p>
@@ -80,11 +86,14 @@ export function AnalyticsNotInstalledState({
             </div>
           }
           action={
-            <Button asChild>
-              <Link to={`/projects/${project.slug}/analytics/setup`}>
-                Set up analytics
-              </Link>
-            </Button>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <Button asChild>
+                <Link to={`/projects/${project.slug}/analytics/setup`}>
+                  Set up analytics
+                </Link>
+              </Button>
+              {secondaryAction}
+            </div>
           }
         />
       </CardContent>

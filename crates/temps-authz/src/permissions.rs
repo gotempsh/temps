@@ -34,6 +34,10 @@ pub enum Permission {
     // Analytics permissions
     AnalyticsRead,
     AnalyticsWrite,
+    // Deleting a person and everything recorded about them (ADR-126 D3), for
+    // data-subject requests. Its own permission: `analytics:write` changes
+    // settings, this destroys visitor data.
+    AnalyticsPersonsDelete,
 
     // User management permissions
     UsersRead,
@@ -307,6 +311,7 @@ impl fmt::Display for Permission {
             Permission::EnvironmentsCreate => "environments:create",
             Permission::AnalyticsRead => "analytics:read",
             Permission::AnalyticsWrite => "analytics:write",
+            Permission::AnalyticsPersonsDelete => "analytics_persons:delete",
             Permission::UsersRead => "users:read",
             Permission::UsersWrite => "users:write",
             Permission::UsersDelete => "users:delete",
@@ -476,6 +481,7 @@ impl Permission {
             "environments:create" => Some(Permission::EnvironmentsCreate),
             "analytics:read" => Some(Permission::AnalyticsRead),
             "analytics:write" => Some(Permission::AnalyticsWrite),
+            "analytics_persons:delete" => Some(Permission::AnalyticsPersonsDelete),
             "users:read" => Some(Permission::UsersRead),
             "users:write" => Some(Permission::UsersWrite),
             "users:delete" => Some(Permission::UsersDelete),
@@ -642,6 +648,7 @@ impl Permission {
             Permission::EnvironmentsCreate,
             Permission::AnalyticsRead,
             Permission::AnalyticsWrite,
+            Permission::AnalyticsPersonsDelete,
             Permission::UsersRead,
             Permission::UsersWrite,
             Permission::UsersDelete,
@@ -849,6 +856,7 @@ impl Role {
             Role::Admin => &[
                 Permission::AnalyticsRead,
                 Permission::AnalyticsWrite,
+                Permission::AnalyticsPersonsDelete,
                 Permission::ApiKeysCreate,
                 Permission::ApiKeysDelete,
                 Permission::ApiKeysRead,

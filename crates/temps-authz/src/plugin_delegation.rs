@@ -202,6 +202,7 @@ impl Permission {
             | Permission::FlagsWrite
             | Permission::FlagsDelete
             | Permission::SurveysWrite
+            | Permission::AnalyticsPersonsDelete
             | Permission::StatusPageWrite
             | Permission::StatusPageCreate
             | Permission::StatusPageDelete

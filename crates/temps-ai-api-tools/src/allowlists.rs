@@ -352,6 +352,8 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "get_active_visitors",
     "get_hourly_visits",
     "get_unique_counts",
+    // The overview's counts and bounce rate with the previous period.
+    "get_analytics_overview_summary",
     "get_aggregated_buckets",
     "get_dashboard_projects_analytics",
     "get_metrics_over_time",
@@ -398,6 +400,81 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "get_live_visitors_list",
     "get_visitor_by_id",
     "get_visitor_by_guid",
+    // Persons (ADR-126 D3): visitors grouped by user id, with the traits
+    // (`customer_ref` included, which get_visitor_details already returns in
+    // custom_data), devices and timeline the per-visitor tools above already
+    // expose, plus error messages and email subjects the error and email
+    // tools expose. Payments are not: the revenue tools here are totals
+    // only, so the timeline handler leaves per-payment rows out of an
+    // assistant call (`AiToolCall`) and says so in `unavailable_sources`.
+    // Replays appear as ids only, never their DOM capture. Deletion reads
+    // carry counts and a status, never the deleted user id. Capabilities say
+    // what is configured, no credential.
+    "search_analytics_persons",
+    "get_analytics_person",
+    "get_analytics_person_timeline",
+    "list_analytics_person_deletions",
+    "get_analytics_person_deletion",
+    "get_insights_capabilities",
+    // Impact (ADR-126 D4): aggregate counts, rates, intervals and verdicts
+    // before and after a change. The change is named by its commit message,
+    // flag key or alarm title, which the deployment, flag and alarm tools
+    // already return; no visitor, request or payment row is exposed.
+    "get_change_impact",
+    "get_deployment_impact",
+    "list_deployment_impacts",
+    // Funnel drop-off (ADR-126 D6): counts and shares per side, error group
+    // ids and titles (as list_error_groups returns them), browser and
+    // device names, latency percentiles, and replay ids only, never their
+    // DOM capture.
+    "explain_funnel_drop_off",
+    // Errors by impact and page speed (ADR-126 D6): per error group its id,
+    // title and status (as list_error_groups returns them), counts of
+    // visitors, persons and paying customers, and revenue totals per
+    // currency; per page its pathname, LCP percentile and conversion
+    // rates. No customer reference, user id, email or event payload.
+    "rank_errors_by_impact",
+    // Experiments (ADR-126 D7): definitions (flag key, variant keys, goal
+    // ids), per-variant counts, rates and probabilities, safety checks, and
+    // the project's thresholds. Replaced rules are the flag's own rules, as
+    // get_flag returns them. No visitor or person identifiers.
+    "list_experiments",
+    "get_experiment",
+    "get_experiment_results",
+    "get_experiment_safety_settings",
+    "compare_page_speed_conversion",
+    // AI cost per customer (ADR-126 D8): per person their user id (as
+    // search_analytics_persons returns it), plan trait value, request and
+    // token counts, estimated cost and recurring revenue per currency; per
+    // plan the totals. No customer reference, email, prompt or completion.
+    "list_ai_cost_by_customer",
+    // Incident impact (ADR-126 D6): the alarm or uptime incident's title
+    // and times (as the alarm and incident reads return them), then counts
+    // of visitors and converted visitors and revenue totals per currency for
+    // the window and the same hours of earlier weeks. No visitor, person or
+    // customer identifier.
+    "get_incident_impact",
+    // What changed (ADR-126 D9): the metric's comparison, then candidate
+    // causes with ids, scores and counts. Titles are a deployment's first
+    // commit line, a flag key, an experiment name, an incident title or an
+    // error group title, as get_project_deployments, get_flag, the
+    // experiment reads, get_incident and list_error_groups return them.
+    // Request paths are attacker-written, so on an assistant call
+    // (AiToolCall) a route is named by method and hash, never its path.
+    "explain_what_changed",
+    // Retention (ADR-126 D10): counts and rates per weekly cohort, split by
+    // a flag variant name or an error flag. No visitor or person identifier.
+    "get_retention",
+    // Saved insights (ADR-126 D10): a name, a description and typed query
+    // parameters written by project members, plus the path that runs them.
+    // They store no results, so reading one reveals no analytics data; the
+    // run path is answered under that endpoint's own permission.
+    "list_saved_insights",
+    "get_saved_insight",
+    // Excluded on purpose: export_events_csv, export_breakdown_csv and
+    // export_funnel_csv (ADR-126 D10) stream CSV for people to download:
+    // up to a million raw rows of visitor-written text and custom
+    // properties, not a typed answer an assistant can read.
     // Excluded on purpose: get_property_breakdown /
     // get_property_timeline (developer custom-property VALUES
     // by name — held pending explicit review), get_session_logs
@@ -1539,6 +1616,29 @@ pub const AI_WRITE_ALLOWLIST: &[&str] = &[
     "create_analytics_goal",
     "update_analytics_goal",
     "delete_analytics_goal",
+    // Unlinking a visitor undoes a wrong identify; identifying again
+    // links it back.
+    "unlink_analytics_visitor",
+    // Deleting a person is irreversible. Proposable, and the handler also
+    // demands a person's confirmation (HUMAN_CONSENT_OPERATIONS).
+    "delete_analytics_person",
+    // Experiments change a flag's exposure rate and, on a stop that serves
+    // the control, its rules; each is a confirmed write, audit-logged, and
+    // the replaced rules are kept on the experiment to restore by hand.
+    "create_experiment",
+    "update_experiment",
+    "start_experiment",
+    // Run again: copies a stopped experiment into a new draft; nothing
+    // runs until the draft is started.
+    "duplicate_experiment",
+    "stop_experiment",
+    "delete_experiment",
+    "update_experiment_safety_settings",
+    // Saved insights hold query parameters only: deleting one deletes no
+    // data, and each write is confirmed and audit-logged.
+    "create_saved_insight",
+    "update_saved_insight",
+    "delete_saved_insight",
     "update_project_cloud_telemetry",
     // Which traffic analytics counts: reversible (a rule is deleted, a
     // switch flipped back) and takes no credential.

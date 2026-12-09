@@ -101,6 +101,13 @@ impl TempsPlugin for EventsPlugin {
             .unwrap_or_else(|| Arc::new(temps_core::telemetry::NoopTelemetryReporter));
         let project_access_checker = context.get_service::<dyn temps_core::ProjectAccessChecker>();
 
+        let overview_state = Arc::new(crate::handlers::OverviewSummaryAppState {
+            service: Arc::new(crate::services::OverviewSummaryService::new(
+                events_backend.clone(),
+            )),
+            project_access_checker: project_access_checker.clone(),
+        });
+
         let state = Arc::new(crate::handlers::AppState {
             events_service: events_backend,
             events_writer: events_service,
@@ -137,10 +144,13 @@ impl TempsPlugin for EventsPlugin {
             project_access_checker: context.get_service::<dyn temps_core::ProjectAccessChecker>(),
         });
 
-        let routes = crate::handlers::configure_routes().with_state(state).merge(
-            crate::traffic_settings::configure_traffic_settings_routes()
-                .with_state(traffic_settings_state),
-        );
+        let routes = crate::handlers::configure_routes()
+            .with_state(state)
+            .merge(
+                crate::traffic_settings::configure_traffic_settings_routes()
+                    .with_state(traffic_settings_state),
+            )
+            .merge(crate::handlers::configure_overview_routes().with_state(overview_state));
         Some(PluginRoutes::new(routes))
     }
 
@@ -202,6 +212,7 @@ impl TempsPlugin for EventsPlugin {
         schema
             .merge(<crate::traffic_settings::TrafficSettingsApiDoc as utoipa::OpenApi>::openapi());
         schema.merge(<crate::traffic_settings::TrafficFiltersApiDoc as utoipa::OpenApi>::openapi());
+        schema.merge(<crate::handlers::OverviewSummaryApiDoc as utoipa::OpenApi>::openapi());
         Some(schema)
     }
 }

@@ -4,6 +4,7 @@
 import { describe, expect, test } from 'bun:test'
 import {
   LOG_SIGNAL_FIELDS,
+  analyticsSignalFields,
   parseStashedSignal,
   switchSignal,
   type SignalFields,
@@ -19,23 +20,45 @@ const metric: SignalFields = {
 
 describe('switchSignal', () => {
   test('a round trip through logs restores the metric settings', () => {
-    const toLogs = switchSignal(true, metric, null)
+    const toLogs = switchSignal('logs', metric, null)
     expect(toLogs.apply).toEqual(LOG_SIGNAL_FIELDS)
     expect(toLogs.stashed).toBe(metric)
 
-    const back = switchSignal(false, LOG_SIGNAL_FIELDS, toLogs.stashed)
+    const back = switchSignal('metric', LOG_SIGNAL_FIELDS, toLogs.stashed)
     expect(back.apply).toBe(metric)
     expect(back.stashed).toBeNull()
   })
 
   test('staying on logs keeps the first stash', () => {
-    const first = switchSignal(true, metric, null)
-    const again = switchSignal(true, LOG_SIGNAL_FIELDS, first.stashed)
+    const first = switchSignal('logs', metric, null)
+    const again = switchSignal('logs', LOG_SIGNAL_FIELDS, first.stashed)
     expect(again.stashed).toBe(metric)
   })
 
+  test('analytics counts but keeps the detection kind', () => {
+    const toVisitors = switchSignal('analytics', metric, null)
+    expect(toVisitors.apply).toEqual(analyticsSignalFields('anomaly'))
+    expect(toVisitors.apply?.aggregation).toBe('count')
+    expect(toVisitors.apply?.group_by).toEqual([])
+    expect(toVisitors.stashed).toBe(metric)
+
+    const back = switchSignal('metric', toVisitors.apply!, toVisitors.stashed)
+    expect(back.apply).toBe(metric)
+  })
+
+  test('moving from logs to analytics keeps the original metric stash', () => {
+    const toLogs = switchSignal('logs', metric, null)
+    const toAnalytics = switchSignal(
+      'analytics',
+      LOG_SIGNAL_FIELDS,
+      toLogs.stashed
+    )
+    expect(toAnalytics.stashed).toBe(metric)
+    expect(toAnalytics.apply?.detection_kind).toBe('static')
+  })
+
   test('a metric form that never visited logs is left alone', () => {
-    expect(switchSignal(false, metric, null)).toEqual({
+    expect(switchSignal('metric', metric, null)).toEqual({
       apply: null,
       stashed: null,
     })
@@ -58,11 +81,11 @@ describe('parseStashedSignal', () => {
       aggregations
     )
     const onMount = switchSignal<SignalFields>(
-      true,
+      'logs',
       LOG_SIGNAL_FIELDS,
       restored
     )
-    const back = switchSignal(false, LOG_SIGNAL_FIELDS, onMount.stashed)
+    const back = switchSignal('metric', LOG_SIGNAL_FIELDS, onMount.stashed)
     expect(back.apply).toEqual(metric)
   })
 

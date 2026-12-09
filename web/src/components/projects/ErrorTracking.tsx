@@ -34,7 +34,7 @@ import {
   mergeErrorGroupsMutation,
 } from '@/api/client/@tanstack/react-query.gen'
 import { ErrorTimeSeriesChart } from '@/components/error-tracking/ErrorTimeSeriesChart'
-import { AnalyticsFilters } from '@/components/project/ProjectAnalytics'
+import { AnalyticsFilters } from '@/components/analytics/AnalyticsFilters'
 import { queryKeyPrefix } from '@/lib/refresh'
 import { useProjectTourActive } from '@/components/project/ProjectTour'
 import { useAuth } from '@/contexts/AuthContext'

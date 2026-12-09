@@ -35,10 +35,10 @@ describe('cookielessSnippets', () => {
 
 describe('cookielessFactLine', () => {
   test('each affected view gets its own sentence', () => {
-    const lines = (['visitors', 'journey', 'replays'] as const).map(
+    const lines = (['visitors', 'journey', 'replays', 'people'] as const).map(
       cookielessFactLine
     )
-    expect(new Set(lines).size).toBe(3)
+    expect(new Set(lines).size).toBe(4)
     for (const line of lines)
       expect(line.startsWith('Cookieless tracking:')).toBe(true)
   })

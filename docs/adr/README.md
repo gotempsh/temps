@@ -127,8 +127,8 @@ the number of the ADR they belong to; they do not take a number of their own.
 | [106](./106-durable-workflows.md) | Durable workflows orchestrated by Temps | Proposed |  |
 | [107](./107-control-plane-tunnel-connectors.md) | The control plane runs tunnel connectors for the apps it serves | Proposed | amends [058](./058-ingress-modes-and-a-shared-app-domain.md) |
 | [108](./108-uptime-and-logs-gaps-against-better-stack.md) | What logs, uptime and status pages are missing to match Better Stack | Proposed |  |
-| [109](./109-web-analytics-gaps-against-plausible.md) | What web analytics is missing to match Plausible | Proposed |  |
-| [110](./110-product-analytics-gaps-against-posthog.md) | What product analytics is missing to match PostHog | Accepted | amends [034](./034-feature-flags.md) |
+| [109](./109-web-analytics-gaps-against-plausible.md) | What web analytics is missing to match Plausible | Proposed | amended by [126](./126-integrated-analytics-for-agents.md) |
+| [110](./110-product-analytics-gaps-against-posthog.md) | What product analytics is missing to match PostHog | Accepted | amends [034](./034-feature-flags.md); amended by [126](./126-integrated-analytics-for-agents.md) |
 | [111](./111-error-tracking-gaps-against-sentry.md) | What error tracking and performance are missing to match Sentry | Proposed |  |
 | [112](./112-project-focused-console.md) | A project-focused console | Proposed |  |
 | [113](./113-runtime-model-catalog-and-coding-agent-updates.md) | New models and coding-agent releases without a Temps release | Accepted |  |
@@ -144,6 +144,7 @@ the number of the ADR they belong to; they do not take a number of their own.
 | [123](./123-mac-worker-edge-runs-in-the-vm.md) | A Mac worker's edge runs in the Docker app's VM | Proposed | amends [090](./090-macos-workers.md) |
 | [124](./124-worker-labels-need-approval.md) | A worker asks for labels, an operator approves them | Accepted | amends [091](./091-change-worker-labels-after-join.md) |
 | [125](./125-plugins-read-any-api-data-by-permission-and-project.md) | Plugins read any API data, by permission and by project | Proposed | amends [120](./120-plugin-tiers-permissions-builds-and-controls.md) |
+| [126](./126-integrated-analytics-for-agents.md) | Analytics that join Temps' own signals, as an API agents can use | Proposed | amends [109](./109-web-analytics-gaps-against-plausible.md); amends [110](./110-product-analytics-gaps-against-posthog.md) |
 | [127](./127-postgres-ha-apps-reach-the-primary-only-through-the-endpoint.md) | PostgreSQL HA apps reach the primary only through the stable endpoint | Accepted | supersedes in part [011](./011-internal-dns-ha-databases.md) |
 
 ## Supporting documents

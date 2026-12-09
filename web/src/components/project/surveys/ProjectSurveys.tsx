@@ -22,19 +22,30 @@ import { MessageSquareText, Plus } from 'lucide-react'
 import { useState } from 'react'
 import { Route, Routes, useNavigate } from 'react-router'
 import { SurveyDetail } from './SurveyDetail'
-import { SurveyEditorDialog } from './SurveyEditorDialog'
-import { describeTargeting, STATUS_LABELS, statusVariant } from './survey-form'
+import { SurveyFormPage } from './SurveyFormPage'
+import {
+  describeTargeting,
+  STATUS_LABELS,
+  statusVariant,
+  surveyHref,
+  surveysHref,
+} from './survey-form'
 
 interface ProjectSurveysProps {
   project: ProjectResponse
 }
 
-/** `analytics/surveys/*`: the list, and one survey's results. */
+/** `analytics/surveys/*`: the list, one survey's results, and its form. */
 export function ProjectSurveys({ project }: ProjectSurveysProps) {
   return (
     <Routes>
       <Route index element={<SurveyList project={project} />} />
+      <Route path="new" element={<SurveyFormPage project={project} />} />
       <Route path=":surveyId" element={<SurveyDetail project={project} />} />
+      <Route
+        path=":surveyId/edit"
+        element={<SurveyFormPage project={project} />}
+      />
     </Routes>
   )
 }
@@ -42,7 +53,6 @@ export function ProjectSurveys({ project }: ProjectSurveysProps) {
 function SurveyList({ project }: ProjectSurveysProps) {
   const navigate = useNavigate()
   const [page, setPage] = useState(1)
-  const [createOpen, setCreateOpen] = useState(false)
   const surveysQuery = useQuery({
     ...listSurveysOptions({
       path: { project_id: project.id },
@@ -51,7 +61,8 @@ function SurveyList({ project }: ProjectSurveysProps) {
   })
   const surveys = surveysQuery.data?.surveys ?? []
   const open = (survey: SurveyResponse) =>
-    navigate(`/projects/${project.slug}/analytics/surveys/${survey.id}`)
+    navigate(surveyHref(project.slug, survey.id))
+  const create = () => navigate(`${surveysHref(project.slug)}/new`)
 
   return (
     <div className="space-y-6">
@@ -60,7 +71,7 @@ function SurveyList({ project }: ProjectSurveysProps) {
       <div className="flex justify-end">
         <CreateActionButton
           className="w-full sm:w-auto"
-          onClick={() => setCreateOpen(true)}
+          onClick={create}
           label="New survey"
           icon={<Plus className="mr-1.5 h-4 w-4" />}
         />
@@ -90,7 +101,7 @@ function SurveyList({ project }: ProjectSurveysProps) {
           description='For example, "How likely are you to recommend us?" after checkout. Add <TempsSurveys /> or set surveys: { enabled: true } in the analytics SDK and active surveys appear in your app.'
           action={
             <CreateActionButton
-              onClick={() => setCreateOpen(true)}
+              onClick={create}
               label="Create a survey"
               hideShortcut
               icon={<Plus className="mr-1.5 h-4 w-4" />}
@@ -155,16 +166,6 @@ function SurveyList({ project }: ProjectSurveysProps) {
           </div>
         )
       )}
-
-      <SurveyEditorDialog
-        projectId={project.id}
-        open={createOpen}
-        onOpenChange={setCreateOpen}
-        onSaved={(survey) => {
-          void surveysQuery.refetch()
-          open(survey)
-        }}
-      />
     </div>
   )
 }

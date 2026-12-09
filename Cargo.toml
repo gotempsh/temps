@@ -102,6 +102,7 @@ members = [
     "crates/temps-kv",
     "crates/temps-flags",
     "crates/temps-surveys",
+    "crates/temps-insights",
     "crates/temps-workflows",
     "crates/temps-workflows-sdk",
     "crates/temps-service-access",
