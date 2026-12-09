@@ -12183,6 +12183,1057 @@ async fn test_external_services_claim_token_is_nullable_and_reverses() -> anyhow
     Ok(())
 }
 
+#[tokio::test]
+async fn test_error_group_short_ids_backfill_in_first_seen_order_and_keep_counting(
+) -> anyhow::Result<()> {
+    if external_db_configured() {
+        println!("Skipping error group short id migration test: external database configured");
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!("Skipping error group short id migration test: Docker unavailable: {error}");
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let target = "m20261209_000001_error_group_short_ids";
+    let steps = steps_back_to(target);
+    Migrator::up(&db, Some(Migrator::migrations().len() as u32 - steps)).await?;
+
+    let project = |slug: &str| {
+        format!(
+            "INSERT INTO projects (name, repo_name, repo_owner, directory, main_branch, preset, \
+             created_at, updated_at, slug) \
+             VALUES ('{slug}', '', '', '.', 'main', 'dockerfile', now(), now(), '{slug}') RETURNING id"
+        )
+    };
+    let mut project_ids = Vec::new();
+    for slug in ["shop", "blog"] {
+        let row = db
+            .query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                project(slug),
+            ))
+            .await?
+            .expect("inserted project");
+        project_ids.push(row.try_get::<i32>("", "id")?);
+    }
+    let (shop, blog) = (project_ids[0], project_ids[1]);
+    let group = |project_id: i32, title: &str, days_ago: i32| {
+        format!(
+            "INSERT INTO error_groups (title, error_type, first_seen, last_seen, total_count, \
+             status, project_id, created_at, updated_at) \
+             VALUES ('{title}', 'TypeError', now() - interval '{days_ago} days', now(), 1, \
+                     'unresolved', {project_id}, now(), now())"
+        )
+    };
+    // Inserted out of first-seen order: numbering follows first_seen.
+    db.execute_unprepared(&group(shop, "newest", 1)).await?;
+    db.execute_unprepared(&group(shop, "oldest", 9)).await?;
+    db.execute_unprepared(&group(shop, "middle", 5)).await?;
+    db.execute_unprepared(&group(blog, "only", 3)).await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    // The migration adds the columns and the trigger only: existing groups
+    // are numbered afterwards, in committed batches.
+    let unnumbered: i64 = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM error_groups WHERE short_id_number IS NULL".to_string(),
+        ))
+        .await?
+        .expect("count")
+        .try_get("", "n")?;
+    assert_eq!(unnumbered, 4, "the migration rewrites no existing group");
+    // A group created before the backfill runs takes the counter's number;
+    // the backfill continues after it instead of reusing it.
+    db.execute_unprepared(&group(blog, "between", 0)).await?;
+
+    // Batches read unnumbered groups through a partial index in the order
+    // they number them, instead of scanning and sorting every remaining
+    // group of the project per batch.
+    temps_migrations::index_unnumbered_error_groups(&db).await;
+    let txn = db.begin().await?;
+    txn.execute_unprepared("SET LOCAL enable_seqscan = off")
+        .await?;
+    let plan = txn
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            format!(
+                "EXPLAIN SELECT id, first_seen FROM error_groups \
+                 WHERE project_id = {shop} AND short_id_number IS NULL \
+                 ORDER BY first_seen, id LIMIT 2000"
+            ),
+        ))
+        .await?
+        .into_iter()
+        .map(|row| row.try_get_by_index::<String>(0))
+        .collect::<Result<Vec<_>, _>>()?
+        .join("\n");
+    txn.rollback().await?;
+    assert!(
+        plan.contains(temps_migrations::UNNUMBERED_GROUPS_INDEX) && !plan.contains("Sort"),
+        "a batch reads its groups in order through the index:\n{plan}"
+    );
+
+    // Another server mid-batch holds the upgrade's lock: this one leaves the
+    // work to it instead of waiting or failing.
+    let holder = db.begin().await?;
+    holder
+        .execute_unprepared(
+            "SELECT pg_advisory_xact_lock(hashtext('temps:error-group-short-id-backfill'))",
+        )
+        .await?;
+    assert_eq!(
+        temps_migrations::short_id_batch(&db).await?,
+        temps_migrations::Batch::Busy
+    );
+    holder.rollback().await?;
+
+    temps_migrations::backfill_error_group_short_ids(&db).await?;
+    // A server that saw the marker before this one dropped it finds the
+    // work done instead of failing on the missing table.
+    assert_eq!(
+        temps_migrations::short_id_batch(&db).await?,
+        temps_migrations::Batch::Finished
+    );
+    let index_left: bool = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            format!(
+                "SELECT to_regclass('{}') IS NOT NULL AS present",
+                temps_migrations::UNNUMBERED_GROUPS_INDEX
+            ),
+        ))
+        .await?
+        .expect("index lookup")
+        .try_get("", "present")?;
+    assert!(!index_left, "a finished backfill drops its index");
+    let marker_left: bool = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT to_regclass('error_group_short_id_backfill') IS NOT NULL AS present"
+                .to_string(),
+        ))
+        .await?
+        .expect("marker")
+        .try_get("", "present")?;
+    assert!(!marker_left, "a finished backfill removes its marker");
+    let numbers = || {
+        db.query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT p.slug, g.title, g.short_id_number FROM error_groups g \
+             JOIN projects p ON p.id = g.project_id ORDER BY p.slug, g.short_id_number"
+                .to_string(),
+        ))
+    };
+    let read = |rows: Vec<sea_orm::QueryResult>| {
+        rows.into_iter()
+            .map(|row| {
+                Ok((
+                    row.try_get::<String>("", "slug")?,
+                    row.try_get::<String>("", "title")?,
+                    row.try_get::<i32>("", "short_id_number")?,
+                ))
+            })
+            .collect::<Result<Vec<_>, sea_orm::DbErr>>()
+    };
+    let expected = |rows: &[(&str, &str, i32)]| {
+        rows.iter()
+            .map(|(s, t, n)| (s.to_string(), t.to_string(), *n))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        read(numbers().await?)?,
+        expected(&[
+            ("blog", "between", 1),
+            ("blog", "only", 2),
+            ("shop", "oldest", 1),
+            ("shop", "middle", 2),
+            ("shop", "newest", 3),
+        ])
+    );
+
+    // New groups continue after the backfilled numbers, per project.
+    db.execute_unprepared(&group(shop, "after upgrade", 0))
+        .await?;
+    db.execute_unprepared(&group(blog, "after upgrade", 0))
+        .await?;
+    let after = read(numbers().await?)?;
+    assert!(after.contains(&("shop".to_string(), "after upgrade".to_string(), 4)));
+    assert!(after.contains(&("blog".to_string(), "after upgrade".to_string(), 3)));
+
+    // Only the target was applied above, so one step reverts exactly it.
+    Migrator::down(&db, Some(1)).await?;
+    let column = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT 1 FROM information_schema.columns \
+             WHERE table_name = 'error_groups' AND column_name IN ('short_id_number', 'resolved_in_release')"
+                .to_string(),
+        ))
+        .await?;
+    assert!(column.is_empty(), "both columns are gone after down");
+    db.execute_unprepared(&group(shop, "after downgrade", 0))
+        .await?;
+
+    Migrator::up(&db, None).await?;
+    temps_migrations::backfill_error_group_short_ids(&db).await?;
+    let renumbered = read(numbers().await?)?;
+    assert_eq!(renumbered.len(), 8);
+    assert!(renumbered.contains(&("shop".to_string(), "after downgrade".to_string(), 5)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_error_release_order_backfill_takes_the_deployment_time_of_a_deployed_release(
+) -> anyhow::Result<()> {
+    if external_db_configured() {
+        println!("Skipping error release deployment backfill test: external database configured");
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!(
+                "Skipping error release deployment backfill test: Docker unavailable: {error}"
+            );
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let steps = steps_back_to("m20261209_000003_error_release_order");
+    Migrator::up(&db, Some(Migrator::migrations().len() as u32 - steps)).await?;
+
+    let project: i32 = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "INSERT INTO projects (name, repo_name, repo_owner, directory, main_branch, preset, \
+             created_at, updated_at, slug) \
+             VALUES ('shop', '', '', '.', 'main', 'dockerfile', now(), now(), 'shop') RETURNING id"
+                .to_string(),
+        ))
+        .await?
+        .expect("inserted project")
+        .try_get("", "id")?;
+    db.execute_unprepared(&format!(
+        "INSERT INTO environments (name, slug, subdomain, host, upstreams, created_at, updated_at, project_id) \
+         VALUES ('production', 'production', 'prod-shop', 'prod.example.test', '[]', now(), now(), {project})"
+    ))
+    .await?;
+    // Two deployments of the same commit, 30 and 20 minutes ago; its release
+    // was first seen an hour ago, before either, as when it was named as a fix.
+    for (slug, minutes_ago) in [("deploy-a", 30), ("deploy-b", 20)] {
+        db.execute_unprepared(&format!(
+            "INSERT INTO deployments (project_id, environment_id, created_at, updated_at, ready_at, \
+                                      slug, state, metadata, commit_sha) \
+             SELECT {project}, e.id, now() - interval '{minutes_ago} minutes', now(), now(), \
+                    '{slug}', 'completed', '{{}}'::json, 'abc1234' \
+             FROM environments e WHERE e.project_id = {project}"
+        ))
+        .await?;
+    }
+    db.execute_unprepared(&format!(
+        "INSERT INTO error_releases (project_id, version, released_at, first_seen_at) \
+         VALUES ({project}, 'abc1234', now() - interval '60 minutes', now() - interval '60 minutes')"
+    ))
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    let untouched: bool = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT NOT ordered_by_deployment AND semver IS NULL AS untouched \
+             FROM error_releases WHERE version = 'abc1234'"
+                .to_string(),
+        ))
+        .await?
+        .expect("release exists")
+        .try_get("", "untouched")?;
+    assert!(untouched, "the migration rewrites no existing release");
+
+    // Another server mid-batch holds the upgrade's lock: this one leaves the
+    // work to it instead of waiting or failing.
+    let holder = db.begin().await?;
+    holder
+        .execute_unprepared(
+            "SELECT pg_advisory_xact_lock(hashtext('temps:error-release-order-backfill'))",
+        )
+        .await?;
+    assert_eq!(
+        temps_migrations::release_order_batch(&db).await?,
+        temps_migrations::Batch::Busy
+    );
+    holder.rollback().await?;
+
+    temps_migrations::backfill_error_release_order(&db).await?;
+    // Run again, as on the next boot: the finished backfill left no marker.
+    temps_migrations::backfill_error_release_order(&db).await?;
+    // A server that saw the cursor table before this one dropped it finds
+    // the work done instead of failing on the missing table.
+    assert_eq!(
+        temps_migrations::release_order_batch(&db).await?,
+        temps_migrations::Batch::Finished
+    );
+    let row = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT r.ordered_by_deployment, r.released_at = d.created_at AS deployment_time, \
+                    r.deployment_id = d.id AS first_deployment \
+             FROM error_releases r \
+             JOIN deployments d ON d.slug = 'deploy-a' \
+             WHERE r.version = 'abc1234'"
+                .to_string(),
+        ))
+        .await?
+        .expect("release exists");
+    assert!(row.try_get::<bool>("", "ordered_by_deployment")?);
+    assert!(
+        row.try_get::<bool>("", "deployment_time")?,
+        "a release ordered by its deployment takes the first deployment's time, \
+         not the time it was first seen"
+    );
+    assert!(row.try_get::<bool>("", "first_deployment")?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_error_release_order_backfills_semver_and_compares_releases() -> anyhow::Result<()> {
+    if external_db_configured() {
+        println!("Skipping error release order migration test: external database configured");
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!("Skipping error release order migration test: Docker unavailable: {error}");
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let target = "m20261209_000003_error_release_order";
+    let steps = steps_back_to(target);
+    Migrator::up(&db, Some(Migrator::migrations().len() as u32 - steps)).await?;
+
+    let project: i32 = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "INSERT INTO projects (name, repo_name, repo_owner, directory, main_branch, preset, \
+             created_at, updated_at, slug) \
+             VALUES ('shop', '', '', '.', 'main', 'dockerfile', now(), now(), 'shop') RETURNING id"
+                .to_string(),
+        ))
+        .await?
+        .expect("inserted project")
+        .try_get("", "id")?;
+    // Seen newest version first, so first-seen order and version order disagree.
+    for (version, minutes_ago) in [
+        ("2.0.0", 50),
+        ("1.9.7", 40),
+        ("2.0.0-rc.1", 30),
+        ("web@v1.2.3+build.7", 20),
+        ("not-a-version", 10),
+    ] {
+        db.execute_unprepared(&format!(
+            "INSERT INTO error_releases (project_id, version, released_at, first_seen_at) \
+             VALUES ({project}, '{version}', now() - interval '{minutes_ago} minutes', now())"
+        ))
+        .await?;
+    }
+
+    Migrator::up(&db, Some(1)).await?;
+    temps_migrations::backfill_error_release_order(&db).await?;
+    let parsed = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT version, package, semver, semver_pre, ordered_by_deployment \
+             FROM error_releases ORDER BY id"
+                .to_string(),
+        ))
+        .await?
+        .into_iter()
+        .map(|row| {
+            Ok((
+                row.try_get::<String>("", "version")?,
+                row.try_get::<Option<String>>("", "package")?,
+                row.try_get::<Option<Vec<i32>>>("", "semver")?,
+                row.try_get::<Option<String>>("", "semver_pre")?,
+                row.try_get::<bool>("", "ordered_by_deployment")?,
+            ))
+        })
+        .collect::<Result<Vec<_>, sea_orm::DbErr>>()?;
+    assert_eq!(
+        parsed,
+        vec![
+            ("2.0.0".into(), None, Some(vec![2, 0, 0, 1]), None, false),
+            ("1.9.7".into(), None, Some(vec![1, 9, 7, 1]), None, false),
+            (
+                "2.0.0-rc.1".into(),
+                None,
+                Some(vec![2, 0, 0, 0]),
+                Some("rc.1".into()),
+                false
+            ),
+            (
+                "web@v1.2.3+build.7".into(),
+                Some("web".into()),
+                Some(vec![1, 2, 3, 1]),
+                None,
+                false
+            ),
+            ("not-a-version".into(), None, None, None, false),
+        ],
+        "existing rows are backfilled"
+    );
+
+    let cmp = |a: &str, b: &str| {
+        let sql = format!(
+            "SELECT error_release_cmp(a, b) AS cmp FROM error_releases a, error_releases b \
+             WHERE a.version = '{a}' AND b.version = '{b}'"
+        );
+        let db = &db;
+        async move {
+            db.query_one(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                sql,
+            ))
+            .await?
+            .expect("both releases exist")
+            .try_get::<i32>("", "cmp")
+        }
+    };
+    assert_eq!(
+        cmp("1.9.7", "2.0.0").await?,
+        -1,
+        "by version, not first seen"
+    );
+    assert_eq!(cmp("2.0.0", "1.9.7").await?, 1);
+    assert_eq!(
+        cmp("2.0.0-rc.1", "2.0.0").await?,
+        -1,
+        "a pre-release is older"
+    );
+    assert_eq!(cmp("2.0.0", "2.0.0").await?, 0);
+    assert_eq!(
+        cmp("web@v1.2.3+build.7", "2.0.0").await?,
+        1,
+        "another package compares by first seen"
+    );
+    assert_eq!(
+        cmp("not-a-version", "1.9.7").await?,
+        1,
+        "so does a non-version"
+    );
+
+    // A release inserted after the migration is parsed by the trigger.
+    db.execute_unprepared(&format!(
+        "INSERT INTO error_releases (project_id, version, released_at, first_seen_at) \
+         VALUES ({project}, '1.10.0', now(), now())"
+    ))
+    .await?;
+    assert_eq!(cmp("1.10.0", "2.0.0").await?, -1);
+    assert_eq!(cmp("1.10.0", "1.9.7").await?, 1, "numeric, not text, order");
+
+    // Pre-releases of one version follow semantic version precedence.
+    for version in [
+        "2.0.0-rc.2",
+        "2.0.0-rc.10",
+        "2.0.0-alpha",
+        "2.0.0-alpha.1",
+        "2.0.0-beta.2",
+        "2.0.0-1",
+    ] {
+        db.execute_unprepared(&format!(
+            "INSERT INTO error_releases (project_id, version, released_at, first_seen_at) \
+             VALUES ({project}, '{version}', now(), now())"
+        ))
+        .await?;
+    }
+    assert_eq!(
+        cmp("2.0.0-rc.2", "2.0.0-rc.10").await?,
+        -1,
+        "rc.2 before rc.10"
+    );
+    assert_eq!(cmp("2.0.0-rc.10", "2.0.0-rc.2").await?, 1);
+    assert_eq!(cmp("2.0.0-rc.1", "2.0.0-rc.2").await?, -1);
+    assert_eq!(
+        cmp("2.0.0-alpha", "2.0.0-alpha.1").await?,
+        -1,
+        "a shorter prefix first"
+    );
+    assert_eq!(cmp("2.0.0-alpha.1", "2.0.0-beta.2").await?, -1);
+    assert_eq!(
+        cmp("2.0.0-1", "2.0.0-alpha").await?,
+        -1,
+        "numbers before text"
+    );
+    assert_eq!(
+        cmp("2.0.0-rc.10", "2.0.0").await?,
+        -1,
+        "every pre-release before the release"
+    );
+
+    Migrator::down(&db, Some(1)).await?;
+    let columns = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT 1 FROM information_schema.columns WHERE table_name = 'error_releases' \
+             AND column_name IN ('ordered_by_deployment', 'package', 'semver', 'semver_pre')"
+                .to_string(),
+        ))
+        .await?;
+    assert!(
+        columns.is_empty(),
+        "the ordering columns are gone after down"
+    );
+    db.execute_unprepared(&format!(
+        "INSERT INTO error_releases (project_id, version, released_at, first_seen_at) \
+         VALUES ({project}, '3.0.0', now(), now())"
+    ))
+    .await?;
+    Migrator::up(&db, None).await?;
+    assert_eq!(cmp("3.0.0", "2.0.0").await?, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_performance_detection_thresholds_default_and_are_checked() -> anyhow::Result<()> {
+    if external_db_configured() {
+        println!("Skipping performance thresholds migration test: external database configured");
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!(
+                "Skipping performance thresholds migration test: Docker unavailable: {error}"
+            );
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let target = "m20261209_000004_performance_detection_thresholds";
+    let steps = steps_back_to(target);
+    Migrator::up(&db, Some(Migrator::migrations().len() as u32 - steps)).await?;
+
+    let project: i32 = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "INSERT INTO projects (name, repo_name, repo_owner, directory, main_branch, preset, \
+             created_at, updated_at, slug) \
+             VALUES ('shop', '', '', '.', 'main', 'dockerfile', now(), now(), 'shop') RETURNING id"
+                .to_string(),
+        ))
+        .await?
+        .expect("inserted project")
+        .try_get("", "id")?;
+    db.execute_unprepared(&format!(
+        "INSERT INTO error_project_settings (project_id, auto_resolve_after_hours) \
+         VALUES ({project}, 24)"
+    ))
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    let row = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            format!(
+                "SELECT auto_resolve_after_hours, n_plus_one_min_repeats, n_plus_one_min_total_ms \
+                 FROM error_project_settings WHERE project_id = {project}"
+            ),
+        ))
+        .await?
+        .expect("settings row");
+    assert_eq!(
+        row.try_get::<Option<i32>>("", "auto_resolve_after_hours")?,
+        Some(24)
+    );
+    assert_eq!(row.try_get::<i32>("", "n_plus_one_min_repeats")?, 5);
+    assert_eq!(row.try_get::<i32>("", "n_plus_one_min_total_ms")?, 50);
+    for invalid in [
+        "n_plus_one_min_repeats = 1",
+        "n_plus_one_min_repeats = 101",
+        "n_plus_one_min_total_ms = -1",
+        "n_plus_one_min_total_ms = 60001",
+    ] {
+        assert!(
+            db.execute_unprepared(&format!(
+                "UPDATE error_project_settings SET {invalid} WHERE project_id = {project}"
+            ))
+            .await
+            .is_err(),
+            "{invalid} is refused"
+        );
+    }
+
+    Migrator::down(&db, Some(1)).await?;
+    let columns = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT 1 FROM information_schema.columns WHERE table_name = 'error_project_settings' \
+             AND column_name IN ('n_plus_one_min_repeats', 'n_plus_one_min_total_ms')"
+                .to_string(),
+        ))
+        .await?;
+    assert!(
+        columns.is_empty(),
+        "the threshold columns are gone after down"
+    );
+    Migrator::up(&db, None).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_dsn_forwarding_column_is_added_and_removed() -> anyhow::Result<()> {
+    if external_db_configured() {
+        println!("Skipping DSN forwarding migration test: external database configured");
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!("Skipping DSN forwarding migration test: Docker unavailable: {error}");
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let target = "m20261209_000005_dsn_forwarding";
+    let steps = steps_back_to(target);
+    Migrator::up(&db, Some(Migrator::migrations().len() as u32 - steps)).await?;
+    let column = || {
+        db.query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT is_nullable FROM information_schema.columns \
+             WHERE table_name = 'project_dsns' AND column_name = 'forward_dsn_encrypted'"
+                .to_string(),
+        ))
+    };
+    assert!(column().await?.is_empty());
+    Migrator::up(&db, Some(1)).await?;
+    let rows = column().await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].try_get::<String>("", "is_nullable")?,
+        "YES",
+        "off by default"
+    );
+    Migrator::down(&db, Some(1)).await?;
+    assert!(column().await?.is_empty(), "the column is gone after down");
+    Migrator::up(&db, None).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_error_issue_automation_columns_default_off_and_are_checked() -> anyhow::Result<()> {
+    if external_db_configured() {
+        println!("Skipping issue automation migration test: external database configured");
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!("Skipping issue automation migration test: Docker unavailable: {error}");
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let target = "m20261209_000006_error_issue_automation";
+    let steps = steps_back_to(target);
+    Migrator::up(&db, Some(Migrator::migrations().len() as u32 - steps)).await?;
+
+    let project: i32 = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "INSERT INTO projects (name, repo_name, repo_owner, directory, main_branch, preset, \
+             created_at, updated_at, slug) \
+             VALUES ('shop', '', '', '.', 'main', 'dockerfile', now(), now(), 'shop') RETURNING id"
+                .to_string(),
+        ))
+        .await?
+        .expect("inserted project")
+        .try_get("", "id")?;
+    db.execute_unprepared(&format!(
+        "INSERT INTO error_project_settings (project_id, auto_resolve_after_hours) \
+         VALUES ({project}, 24);
+         INSERT INTO error_alert_rules (project_id, name, trigger_type, trigger_config, \
+             notification_priority, cooldown_minutes, enabled, created_at, updated_at) \
+         VALUES ({project}, 'New issue', 'new_issue', '{{}}', 'High', 30, TRUE, now(), now());"
+    ))
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    let rule = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            format!(
+                "SELECT open_issue, min_event_count, min_level FROM error_alert_rules \
+                 WHERE project_id = {project}"
+            ),
+        ))
+        .await?
+        .expect("rule row");
+    assert!(!rule.try_get::<bool>("", "open_issue")?, "off by default");
+    assert_eq!(rule.try_get::<Option<i32>>("", "min_event_count")?, None);
+    assert_eq!(rule.try_get::<Option<String>>("", "min_level")?, None);
+    let settings = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            format!(
+                "SELECT issue_title_prefix, cardinality(issue_labels) AS labels, \
+                        issue_body_footer \
+                 FROM error_project_settings WHERE project_id = {project}"
+            ),
+        ))
+        .await?
+        .expect("settings row");
+    assert_eq!(
+        settings.try_get::<Option<String>>("", "issue_title_prefix")?,
+        None
+    );
+    assert_eq!(settings.try_get::<i32>("", "labels")?, 0);
+    for invalid in ["min_event_count = 0", "min_level = 'loud'"] {
+        assert!(
+            db.execute_unprepared(&format!(
+                "UPDATE error_alert_rules SET {invalid} WHERE project_id = {project}"
+            ))
+            .await
+            .is_err(),
+            "{invalid} is refused"
+        );
+    }
+    db.execute_unprepared(&format!(
+        "UPDATE error_alert_rules SET open_issue = TRUE, min_event_count = 10, \
+         min_level = 'warning' WHERE project_id = {project}"
+    ))
+    .await?;
+
+    Migrator::down(&db, Some(1)).await?;
+    let columns = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT 1 FROM information_schema.columns \
+             WHERE (table_name = 'error_alert_rules' \
+                    AND column_name IN ('open_issue', 'min_event_count', 'min_level')) \
+                OR (table_name = 'error_project_settings' \
+                    AND column_name IN ('issue_title_prefix', 'issue_labels', 'issue_body_footer'))"
+                .to_string(),
+        ))
+        .await?;
+    assert!(columns.is_empty(), "the columns are gone after down");
+    Migrator::up(&db, None).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_proguard_mappings_table_is_unique_per_project_and_uuid() -> anyhow::Result<()> {
+    if external_db_configured() {
+        println!("Skipping ProGuard mappings migration test: external database configured");
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!("Skipping ProGuard mappings migration test: Docker unavailable: {error}");
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let target = "m20261209_000007_proguard_mappings";
+    let steps = steps_back_to(target);
+    Migrator::up(&db, Some(Migrator::migrations().len() as u32 - steps)).await?;
+    let project: i32 = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "INSERT INTO projects (name, repo_name, repo_owner, directory, main_branch, preset, \
+             created_at, updated_at, slug) \
+             VALUES ('shop', '', '', '.', 'main', 'dockerfile', now(), now(), 'shop') RETURNING id"
+                .to_string(),
+        ))
+        .await?
+        .expect("inserted project")
+        .try_get("", "id")?;
+
+    Migrator::up(&db, Some(1)).await?;
+    let insert = |size: i64| {
+        format!(
+            "INSERT INTO proguard_mappings (project_id, uuid, data, size_bytes, checksum) \
+             VALUES ({project}, '5b3c1f0e-8d2a-4e61-9c7b-2a4f6e8d0c13', 'a.B -> a:', {size}, 'x')"
+        )
+    };
+    db.execute_unprepared(&insert(9)).await?;
+    assert!(
+        db.execute_unprepared(&insert(9)).await.is_err(),
+        "one mapping per project and UUID"
+    );
+    assert!(
+        db.execute_unprepared(&insert(0)).await.is_err(),
+        "an empty mapping is refused"
+    );
+    // Deleting the project deletes its mappings.
+    db.execute_unprepared(&format!("DELETE FROM projects WHERE id = {project}"))
+        .await?;
+    let left = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM proguard_mappings".to_string(),
+        ))
+        .await?
+        .expect("count");
+    assert_eq!(left.try_get::<i64>("", "n")?, 0);
+
+    Migrator::down(&db, Some(1)).await?;
+    let tables = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT 1 FROM information_schema.tables WHERE table_name = 'proguard_mappings'"
+                .to_string(),
+        ))
+        .await?;
+    assert!(tables.is_empty(), "the table is gone after down");
+    Migrator::up(&db, None).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_error_issue_claims_allow_one_claim_per_group() -> anyhow::Result<()> {
+    if external_db_configured() {
+        println!("Skipping error issue claims migration test: external database configured");
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!("Skipping error issue claims migration test: Docker unavailable: {error}");
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let target = "m20261209_000008_error_issue_claims";
+    let steps = steps_back_to(target);
+    Migrator::up(&db, Some(Migrator::migrations().len() as u32 - steps)).await?;
+    let project: i32 = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "INSERT INTO projects (name, repo_name, repo_owner, directory, main_branch, preset, \
+             created_at, updated_at, slug) \
+             VALUES ('shop', '', '', '.', 'main', 'dockerfile', now(), now(), 'shop') RETURNING id"
+                .to_string(),
+        ))
+        .await?
+        .expect("inserted project")
+        .try_get("", "id")?;
+    let group: i32 = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            format!(
+                "INSERT INTO error_groups (title, error_type, first_seen, last_seen, total_count, \
+                 status, project_id, created_at, updated_at) \
+                 VALUES ('TypeError', 'TypeError', now(), now(), 1, 'unresolved', {project}, \
+                 now(), now()) RETURNING id"
+            ),
+        ))
+        .await?
+        .expect("inserted group")
+        .try_get("", "id")?;
+
+    Migrator::up(&db, Some(1)).await?;
+    let claim = format!(
+        "INSERT INTO error_group_issue_claims (project_id, error_group_id) \
+         VALUES ({project}, {group})"
+    );
+    db.execute_unprepared(&claim).await?;
+    assert!(
+        db.execute_unprepared(&claim).await.is_err(),
+        "one claim per project and group"
+    );
+    // Deleting the group deletes its claim.
+    db.execute_unprepared(&format!("DELETE FROM error_groups WHERE id = {group}"))
+        .await?;
+    let left = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM error_group_issue_claims".to_string(),
+        ))
+        .await?
+        .expect("count");
+    assert_eq!(left.try_get::<i64>("", "n")?, 0);
+
+    Migrator::down(&db, Some(1)).await?;
+    let tables = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT 1 FROM information_schema.tables \
+             WHERE table_name = 'error_group_issue_claims'"
+                .to_string(),
+        ))
+        .await?;
+    assert!(tables.is_empty(), "the table is gone after down");
+    Migrator::up(&db, None).await?;
+    Ok(())
+}
+
 /// The stopped-sandbox retention's clock starts when the migration runs, so
 /// sandboxes existing at the upgrade get a full period from it; `down`
 /// removes the table, and up again starts the clock afresh.
@@ -12429,6 +13480,183 @@ async fn test_address_reachability_status_migration_up_down_up() -> anyhow::Resu
         "transitions go with their environment"
     );
 
+    Ok(())
+}
+
+/// `error_groups.status_changed_at` is added empty, so no existing group
+/// looks changed by hand, and `down` removes it.
+#[tokio::test]
+async fn test_error_group_status_changed_at_starts_empty_and_reverses() -> anyhow::Result<()> {
+    if external_db_configured() {
+        println!(
+            "Skipping error group status_changed_at migration test: external database configured"
+        );
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!(
+                "Skipping error group status_changed_at migration test: Docker unavailable: {error}"
+            );
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let target = "m20261209_000009_error_group_status_changed_at";
+    let steps = steps_back_to(target);
+    Migrator::up(&db, Some(Migrator::migrations().len() as u32 - steps)).await?;
+    let project: i32 = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "INSERT INTO projects (name, repo_name, repo_owner, directory, main_branch, preset, \
+             created_at, updated_at, slug) \
+             VALUES ('shop', '', '', '.', 'main', 'dockerfile', now(), now(), 'shop') RETURNING id"
+                .to_string(),
+        ))
+        .await?
+        .expect("inserted project")
+        .try_get("", "id")?;
+    db.execute_unprepared(&format!(
+        "INSERT INTO error_groups (title, error_type, first_seen, last_seen, total_count, \
+         status, project_id, created_at, updated_at) \
+         VALUES ('TypeError', 'TypeError', now(), now(), 1, 'unresolved', {project}, now(), now())"
+    ))
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    let changed = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT count(*) AS n FROM error_groups WHERE status_changed_at IS NOT NULL"
+                .to_string(),
+        ))
+        .await?
+        .expect("count");
+    assert_eq!(
+        changed.try_get::<i64>("", "n")?,
+        0,
+        "no group looks changed by hand"
+    );
+
+    Migrator::down(&db, Some(1)).await?;
+    let columns = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT 1 FROM information_schema.columns \
+             WHERE table_name = 'error_groups' AND column_name = 'status_changed_at'"
+                .to_string(),
+        ))
+        .await?;
+    assert!(columns.is_empty(), "the column is gone after down");
+    Migrator::up(&db, None).await?;
+    Ok(())
+}
+
+/// `error_alert_fires.notification_error` is added empty: an existing fire
+/// keeps whether it was sent and has no reason. `down` removes it.
+#[tokio::test]
+async fn test_error_alert_fire_delivery_keeps_existing_fires_and_reverses() -> anyhow::Result<()> {
+    if external_db_configured() {
+        println!("Skipping error alert fire delivery migration test: external database configured");
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!(
+                "Skipping error alert fire delivery migration test: Docker unavailable: {error}"
+            );
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let target = "m20261209_000010_error_alert_fire_delivery";
+    let steps = steps_back_to(target);
+    Migrator::up(&db, Some(Migrator::migrations().len() as u32 - steps)).await?;
+    db.execute_unprepared(
+        "WITH project AS ( \
+           INSERT INTO projects (name, repo_name, repo_owner, directory, main_branch, preset, \
+             created_at, updated_at, slug) \
+           VALUES ('shop', '', '', '.', 'main', 'dockerfile', now(), now(), 'shop') RETURNING id), \
+         grp AS ( \
+           INSERT INTO error_groups (title, error_type, first_seen, last_seen, total_count, \
+             status, project_id, created_at, updated_at) \
+           SELECT 'TypeError', 'TypeError', now(), now(), 1, 'unresolved', id, now(), now() \
+           FROM project RETURNING id, project_id), \
+         rule AS ( \
+           INSERT INTO error_alert_rules (project_id, name, trigger_type) \
+           SELECT project_id, 'new issues', 'new_issue' FROM grp RETURNING id) \
+         INSERT INTO error_alert_fires (rule_id, error_group_id, notification_sent) \
+         SELECT rule.id, grp.id, false FROM rule, grp",
+    )
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    let fire = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT notification_sent, notification_error FROM error_alert_fires".to_string(),
+        ))
+        .await?
+        .expect("the fire");
+    assert!(!fire.try_get::<bool>("", "notification_sent")?);
+    assert_eq!(
+        fire.try_get::<Option<String>>("", "notification_error")?,
+        None
+    );
+
+    Migrator::down(&db, Some(1)).await?;
+    let columns = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT 1 FROM information_schema.columns \
+             WHERE table_name = 'error_alert_fires' AND column_name = 'notification_error'"
+                .to_string(),
+        ))
+        .await?;
+    assert!(columns.is_empty(), "the column is gone after down");
+    Migrator::up(&db, None).await?;
     Ok(())
 }
 
@@ -12986,4 +14214,167 @@ async fn test_create_database_backups_migration_up_down_up() -> anyhow::Result<(
     Migrator::up(&db, Some(1)).await?;
     assert!(table_exists(&db, "database_backups").await?);
     Ok(())
+}
+
+#[tokio::test]
+async fn test_error_project_settings_migration_builds_no_index_on_error_groups(
+) -> anyhow::Result<()> {
+    if external_db_configured() {
+        println!("Skipping error project settings migration test: external database configured");
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!(
+                "Skipping error project settings migration test: Docker unavailable: {error}"
+            );
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let steps = steps_back_to("m20261209_000002_error_project_settings");
+    Migrator::up(&db, Some(Migrator::migrations().len() as u32 - steps)).await?;
+    let state = || {
+        db.query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT to_regclass('error_project_settings') IS NOT NULL AS settings, \
+                    (SELECT count(*) FROM pg_indexes WHERE tablename = 'error_groups') AS indexes"
+                .to_string(),
+        ))
+    };
+    let before = state().await?.expect("state");
+    assert!(!before.try_get::<bool>("", "settings")?);
+    let indexes_before = before.try_get::<i64>("", "indexes")?;
+
+    Migrator::up(&db, Some(1)).await?;
+    let after = state().await?.expect("state");
+    assert!(after.try_get::<bool>("", "settings")?);
+    // A plain CREATE INDEX here would stop writes to error_groups for the
+    // whole scan; the auto-resolve index is built concurrently after boot.
+    assert_eq!(
+        after.try_get::<i64>("", "indexes")?,
+        indexes_before,
+        "the migration builds no index on error_groups"
+    );
+
+    Migrator::down(&db, Some(1)).await?;
+    assert!(!state()
+        .await?
+        .expect("state")
+        .try_get::<bool>("", "settings")?);
+    Migrator::up(&db, None).await?;
+    Ok(())
+}
+
+/// A DNS provider that existed before `record_scope` keeps managing its
+/// whole zones (NULL); a scope round-trips; down drops only the column.
+#[tokio::test]
+async fn test_dns_provider_record_scope_migration_up_and_down() -> anyhow::Result<()> {
+    if external_db_configured() {
+        println!("Skipping DNS record scope migration test: external database configured");
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!("Skipping DNS record scope migration test: Docker unavailable: {error}");
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let name = "m20261209_000011_dns_provider_record_scope";
+    let before = Migrator::migrations().len() as u32 - steps_back_to(name);
+    Migrator::up(&db, Some(before)).await?;
+    db.execute_unprepared(
+        "INSERT INTO dns_providers (id, name, provider_type, credentials, is_active, created_at, updated_at) \
+         VALUES (7301, 'existing', 'cloudflare', 'encrypted', true, now(), now())",
+    )
+    .await?;
+
+    Migrator::up(&db, Some(1)).await?;
+    assert_eq!(
+        provider_record_scope(&db, 7301).await?,
+        None,
+        "existing providers keep whole zones"
+    );
+    db.execute_unprepared(
+        "UPDATE dns_providers SET record_scope = ARRAY['apps.example.com'] WHERE id = 7301",
+    )
+    .await?;
+    assert_eq!(
+        provider_record_scope(&db, 7301).await?,
+        Some(vec!["apps.example.com".to_string()])
+    );
+
+    Migrator::down(&db, Some(1)).await?;
+    let columns = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT column_name FROM information_schema.columns WHERE table_name = 'dns_providers' AND column_name = 'record_scope'".to_string(),
+        ))
+        .await?;
+    assert!(columns.is_empty(), "down must remove record_scope");
+    let survivors = db
+        .query_all(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT id FROM dns_providers WHERE id = 7301".to_string(),
+        ))
+        .await?;
+    assert_eq!(survivors.len(), 1, "down must keep the provider");
+    Ok(())
+}
+
+async fn provider_record_scope(
+    db: &DatabaseConnection,
+    id: i32,
+) -> Result<Option<Vec<String>>, sea_orm::DbErr> {
+    let row = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            format!("SELECT record_scope FROM dns_providers WHERE id = {id}"),
+        ))
+        .await?
+        .expect("the provider row");
+    row.try_get::<Option<Vec<String>>>("", "record_scope")
 }

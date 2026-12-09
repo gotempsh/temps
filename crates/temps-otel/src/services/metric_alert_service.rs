@@ -25,6 +25,9 @@ use temps_entities::metric_alert_rules::{ActiveModel, Column, Entity, Model};
 
 use crate::detectors::{Comparator, DetectionConfig};
 use crate::error::OtelError;
+use temps_core::analytics_series::{
+    AnalyticsSeriesKind, ANALYTICS_ALERT_MAX_WINDOW_SECS, ANALYTICS_ALERT_MIN_WINDOW_SECS,
+};
 use temps_core::log_series::{LOG_ALERT_COUNT_CAP, LOG_ALERT_MAX_WINDOW_SECS};
 
 /// Metric alert rules one project may create through the API (#1210). Each
@@ -75,6 +78,10 @@ pub const LOG_ALERT_METRIC_NAME: &str = "logs.matched_lines";
 /// counted, never averaged.
 pub const LOG_ALERT_AGGREGATION: &str = "count";
 
+/// Prefix of the series name an analytics alert reports (ADR-126 D5):
+/// `analytics.visitors` or `analytics.conversions`. Set by this service.
+pub const ANALYTICS_ALERT_METRIC_PREFIX: &str = "analytics.";
+
 /// What series a rule is evaluated on (ADR 108 D1).
 ///
 /// A log rule carries its saved search in the same value, so "a log alert
@@ -100,6 +107,15 @@ pub enum AlertSeriesSource {
         /// `log_saved_searches.id`, in the rule's own project.
         saved_search_id: i32,
     },
+    /// An analytics series per window (ADR-126 D5): distinct visitors, or
+    /// distinct visitors converting on a goal.
+    Analytics {
+        series: AnalyticsSeriesKind,
+        /// `analytics_goals.id` in the rule's own project; required for
+        /// `conversions`, refused for `visitors`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        goal_id: Option<i32>,
+    },
 }
 
 impl AlertSeriesSource {
@@ -108,6 +124,7 @@ impl AlertSeriesSource {
         match self {
             Self::Metric => "metric",
             Self::Logs { .. } => "logs",
+            Self::Analytics { .. } => "analytics",
         }
     }
 
@@ -116,17 +133,61 @@ impl AlertSeriesSource {
     /// evaluator can skip the rule loudly instead of evaluating the wrong
     /// series.
     pub fn from_columns(source: &str, saved_search_id: Option<i32>) -> Option<Self> {
+        Self::from_row(source, saved_search_id, None, None)
+    }
+
+    /// [`Self::from_columns`] with the analytics columns (ADR-126 D5). An
+    /// `analytics` row with an unknown series, or a `conversions` series
+    /// whose goal was deleted, reads as `None`.
+    pub fn from_row(
+        source: &str,
+        saved_search_id: Option<i32>,
+        analytics_series: Option<&str>,
+        analytics_goal_id: Option<i32>,
+    ) -> Option<Self> {
         match (source, saved_search_id) {
             ("metric", _) => Some(Self::Metric),
             ("logs", Some(saved_search_id)) => Some(Self::Logs { saved_search_id }),
+            ("analytics", None) => {
+                let series = AnalyticsSeriesKind::parse(analytics_series?)?;
+                match (series, analytics_goal_id) {
+                    (AnalyticsSeriesKind::Conversions, None) => None,
+                    (AnalyticsSeriesKind::Visitors, Some(_)) => None,
+                    (series, goal_id) => Some(Self::Analytics { series, goal_id }),
+                }
+            }
             _ => None,
         }
     }
 
+    /// The source of a stored rule.
+    pub fn from_model(model: &Model) -> Option<Self> {
+        Self::from_row(
+            &model.source,
+            model.saved_search_id,
+            model.analytics_series.as_deref(),
+            model.analytics_goal_id,
+        )
+    }
+
     pub fn saved_search_id(self) -> Option<i32> {
         match self {
-            Self::Metric => None,
             Self::Logs { saved_search_id } => Some(saved_search_id),
+            Self::Metric | Self::Analytics { .. } => None,
+        }
+    }
+
+    pub fn analytics_series(self) -> Option<AnalyticsSeriesKind> {
+        match self {
+            Self::Analytics { series, .. } => Some(series),
+            Self::Metric | Self::Logs { .. } => None,
+        }
+    }
+
+    pub fn analytics_goal_id(self) -> Option<i32> {
+        match self {
+            Self::Analytics { goal_id, .. } => goal_id,
+            Self::Metric | Self::Logs { .. } => None,
         }
     }
 }
@@ -183,6 +244,85 @@ pub fn validate_group_by(group_by: &[String]) -> Result<(), OtelError> {
         }
     }
     Ok(())
+}
+
+/// Validate the parts of an analytics alert that differ from a metric alert
+/// (ADR-126 D5): one series, counted over a bounded window, judged by a
+/// static threshold or an anomaly band built from the same series.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the rule fields an analytics series constrains, as validate_log_rule takes them"
+)]
+fn validate_analytics_rule(
+    series: AnalyticsSeriesKind,
+    goal_id: Option<i32>,
+    aggregation: &str,
+    window_secs: i32,
+    detection_config: &DetectionConfig,
+    label_filters: &[(String, String)],
+    group_by: &[String],
+    dynamic_alerts: bool,
+) -> Result<(), OtelError> {
+    match (series, goal_id) {
+        (AnalyticsSeriesKind::Conversions, None) => {
+            return Err(OtelError::Validation {
+                message: "A conversions alert needs goal_id: the goal whose conversions it counts"
+                    .to_string(),
+            })
+        }
+        (AnalyticsSeriesKind::Visitors, Some(goal_id)) => {
+            return Err(OtelError::Validation {
+                message: format!(
+                    "A visitors alert counts every visitor, so it takes no goal_id (got {goal_id})"
+                ),
+            })
+        }
+        _ => {}
+    }
+    if !label_filters.is_empty() || !group_by.is_empty() || dynamic_alerts {
+        return Err(OtelError::Validation {
+            message: "An analytics alert watches one series, so it takes no label_filters, no \
+                      group_by keys and no per-series alerting"
+                .to_string(),
+        });
+    }
+    if aggregation.trim().to_ascii_lowercase() != LOG_ALERT_AGGREGATION {
+        return Err(OtelError::Validation {
+            message: format!(
+                "An analytics alert counts visitors, so its aggregation must be \
+                 '{LOG_ALERT_AGGREGATION}' (got '{aggregation}')"
+            ),
+        });
+    }
+    if !(ANALYTICS_ALERT_MIN_WINDOW_SECS..=ANALYTICS_ALERT_MAX_WINDOW_SECS).contains(&window_secs) {
+        return Err(OtelError::Validation {
+            message: format!(
+                "An analytics alert's window must be between {ANALYTICS_ALERT_MIN_WINDOW_SECS} and \
+                 {ANALYTICS_ALERT_MAX_WINDOW_SECS} seconds (got {window_secs})"
+            ),
+        });
+    }
+    match detection_config {
+        DetectionConfig::Static(params) => {
+            if !params.threshold.is_finite() || params.threshold < 0.0 {
+                return Err(OtelError::Validation {
+                    message: format!(
+                        "An analytics alert's threshold is a number of visitors, so it must be \
+                         finite and not negative (got {})",
+                        params.threshold
+                    ),
+                });
+            }
+            Ok(())
+        }
+        DetectionConfig::Anomaly(_) => Ok(()),
+        other => Err(OtelError::Validation {
+            message: format!(
+                "An analytics alert supports static and anomaly detectors, not '{}'",
+                other.kind_str()
+            ),
+        }),
+    }
 }
 
 /// Validate the parts of a log alert that differ from a metric alert
@@ -306,6 +446,10 @@ fn normalize_series(
             LOG_ALERT_METRIC_NAME.to_string(),
             LOG_ALERT_AGGREGATION.to_string(),
         ),
+        AlertSeriesSource::Analytics { series, .. } => (
+            format!("{ANALYTICS_ALERT_METRIC_PREFIX}{}", series.as_str()),
+            LOG_ALERT_AGGREGATION.to_string(),
+        ),
     }
 }
 
@@ -344,24 +488,36 @@ fn validate_rule(
     // A log rule has no metric: its series is the count of lines matching a
     // saved search, and this service names it (`LOG_ALERT_METRIC_NAME`), so
     // a caller cannot label a log alert with a misleading metric.
-    let is_log_rule = matches!(series_source, AlertSeriesSource::Logs { .. });
+    let is_metric_rule = matches!(series_source, AlertSeriesSource::Metric);
     let trimmed_metric = metric_name.trim();
-    if is_log_rule {
-        validate_log_rule(
+    match series_source {
+        AlertSeriesSource::Logs { .. } => validate_log_rule(
             aggregation,
             window_secs,
             detection_config,
             label_filters,
             group_by,
             dynamic_alerts,
-        )?;
-    } else if trimmed_metric.is_empty() {
-        return Err(OtelError::Validation {
-            message: "Alert rule metric_name cannot be empty (required unless the rule's source is a saved log search)"
-                .to_string(),
-        });
+        )?,
+        AlertSeriesSource::Analytics { series, goal_id } => validate_analytics_rule(
+            series,
+            goal_id,
+            aggregation,
+            window_secs,
+            detection_config,
+            label_filters,
+            group_by,
+            dynamic_alerts,
+        )?,
+        AlertSeriesSource::Metric if trimmed_metric.is_empty() => {
+            return Err(OtelError::Validation {
+                message: "Alert rule metric_name cannot be empty (required unless the rule's source is a saved log search or an analytics series)"
+                    .to_string(),
+            });
+        }
+        AlertSeriesSource::Metric => {}
     }
-    if !is_log_rule {
+    if is_metric_rule {
         if trimmed_metric.len() > MAX_METRIC_NAME_LEN {
             return Err(OtelError::Validation {
                 message: format!("Alert rule metric_name exceeds {MAX_METRIC_NAME_LEN} characters"),
@@ -465,20 +621,35 @@ impl MetricAlertService {
         Self { db }
     }
 
-    /// A log rule may only count a saved search of its own project.
+    /// A log rule may only count a saved search of its own project, and a
+    /// conversions rule only a goal of its own project.
     ///
-    /// The evaluator's lookup is project-scoped too, so a foreign id could
-    /// never read another project's lines; this refuses it at write time
+    /// The evaluator's lookups are project-scoped too, so a foreign id could
+    /// never read another project's data; this refuses it at write time
     /// instead of storing a rule that silently never evaluates.
     ///
     /// It runs on `conn`, so `update` reuses the connection its transaction
     /// already holds instead of taking a second one from the pool.
-    async fn ensure_saved_search_in_project<C: sea_orm::ConnectionTrait>(
+    async fn ensure_source_in_project<C: sea_orm::ConnectionTrait>(
         conn: &C,
         project_id: i32,
         source: AlertSeriesSource,
     ) -> Result<(), OtelError> {
-        use temps_entities::log_saved_searches;
+        use temps_entities::{analytics_goals, log_saved_searches};
+        if let Some(goal_id) = source.analytics_goal_id() {
+            let found = analytics_goals::Entity::find_by_id(goal_id)
+                .filter(analytics_goals::Column::ProjectId.eq(project_id))
+                .count(conn)
+                .await?;
+            if found == 0 {
+                return Err(OtelError::Validation {
+                    message: format!(
+                        "Analytics goal {goal_id} not found in project {project_id}; a conversions \
+                         alert can only count a goal of its own project"
+                    ),
+                });
+            }
+        }
         let Some(saved_search_id) = source.saved_search_id() else {
             return Ok(());
         };
@@ -558,7 +729,7 @@ impl MetricAlertService {
             grouped_notification_threshold,
             series_source,
         )?;
-        Self::ensure_saved_search_in_project(self.db.as_ref(), project_id, series_source).await?;
+        Self::ensure_source_in_project(self.db.as_ref(), project_id, series_source).await?;
 
         let model = ActiveModel {
             project_id: Set(project_id),
@@ -567,6 +738,10 @@ impl MetricAlertService {
             aggregation: Set(aggregation.trim().to_ascii_lowercase()),
             source: Set(series_source.as_str().to_string()),
             saved_search_id: Set(series_source.saved_search_id()),
+            analytics_series: Set(series_source
+                .analytics_series()
+                .map(|s| s.as_str().to_string())),
+            analytics_goal_id: Set(series_source.analytics_goal_id()),
             detection_kind: Set(detection_config.kind_str().to_string()),
             detection_config: Set(detection_config.to_value()?),
             window_secs: Set(window_secs),
@@ -697,20 +872,23 @@ impl MetricAlertService {
         // watches a metric nobody asked for.
         let eff_source = match series_source {
             Some(source) => source,
-            None => AlertSeriesSource::from_columns(&existing.source, existing.saved_search_id)
-                .ok_or_else(|| OtelError::Validation {
-                    message: format!(
-                        "Alert rule {id} has source '{}' with saved_search_id {:?}, which is not \
-                         a series this binary can evaluate; set the source explicitly to repair it",
-                        existing.source, existing.saved_search_id
-                    ),
-                })?,
+            None => AlertSeriesSource::from_model(&existing).ok_or_else(|| OtelError::Validation {
+                message: format!(
+                    "Alert rule {id} has source '{}' with saved_search_id {:?}, analytics_series \
+                     {:?} and analytics_goal_id {:?}, which is not a series this binary can \
+                     evaluate (a deleted goal or saved search); set the source explicitly to repair it",
+                    existing.source,
+                    existing.saved_search_id,
+                    existing.analytics_series,
+                    existing.analytics_goal_id
+                ),
+            })?,
         };
         // A log rule's stored metric name is the placeholder this service
         // gives it. Becoming a metric rule must name the metric to watch, or
         // the rule would quietly query that placeholder.
-        let was_log_rule = existing.saved_search_id.is_some() || existing.source == "logs";
-        if was_log_rule
+        let was_derived_rule = existing.saved_search_id.is_some() || existing.source != "metric";
+        if was_derived_rule
             && matches!(eff_source, AlertSeriesSource::Metric)
             && metric_name
                 .as_deref()
@@ -721,7 +899,8 @@ impl MetricAlertService {
             txn.rollback().await?;
             return Err(OtelError::Validation {
                 message: format!(
-                    "Alert rule {id} counts a saved log search; switching it to a metric needs                      metric_name (and aggregation) for the metric to watch"
+                    "Alert rule {id} counts a saved log search or an analytics series; switching it \
+                     to a metric needs metric_name (and aggregation) for the metric to watch"
                 ),
             });
         }
@@ -742,7 +921,7 @@ impl MetricAlertService {
             eff_source,
         )?;
         if series_source.is_some() {
-            Self::ensure_saved_search_in_project(&txn, project_id, eff_source).await?;
+            Self::ensure_source_in_project(&txn, project_id, eff_source).await?;
         }
 
         // A rule that now watches a different series (another source or
@@ -750,7 +929,10 @@ impl MetricAlertService {
         // and per-series snapshot say nothing about the new one. The caller
         // resolves the alarms the old series left open.
         let series_changed = existing.source != eff_source.as_str()
-            || existing.saved_search_id != eff_source.saved_search_id();
+            || existing.saved_search_id != eff_source.saved_search_id()
+            || existing.analytics_series.as_deref()
+                != eff_source.analytics_series().map(|s| s.as_str())
+            || existing.analytics_goal_id != eff_source.analytics_goal_id();
         let mut active: ActiveModel = existing.into();
         if series_changed {
             active.last_state = Set("ok".to_string());
@@ -763,6 +945,10 @@ impl MetricAlertService {
         // a metric rule must lose it, or the two columns disagree.
         active.source = Set(eff_source.as_str().to_string());
         active.saved_search_id = Set(eff_source.saved_search_id());
+        active.analytics_series = Set(eff_source
+            .analytics_series()
+            .map(|s| s.as_str().to_string()));
+        active.analytics_goal_id = Set(eff_source.analytics_goal_id());
         active.metric_name = Set(eff_metric.trim().to_string());
         active.aggregation = Set(eff_agg.trim().to_ascii_lowercase());
         if let Some(n) = name {
@@ -1010,6 +1196,8 @@ mod tests {
             last_evaluated_at: None,
             source: "metric".to_string(),
             saved_search_id: None,
+            analytics_series: None,
+            analytics_goal_id: None,
             created_at: now,
             updated_at: now,
         }
@@ -2329,6 +2517,196 @@ mod tests {
         assert!(
             serde_json::from_value::<AlertSeriesSource>(serde_json::json!({ "kind": "logs" }))
                 .is_err()
+        );
+    }
+
+    // ── Analytics alerts (ADR-126 D5) ───────────────────────────────────
+
+    fn visitors() -> AlertSeriesSource {
+        AlertSeriesSource::Analytics {
+            series: AnalyticsSeriesKind::Visitors,
+            goal_id: None,
+        }
+    }
+
+    fn validate_analytics(
+        source: AlertSeriesSource,
+        window_secs: i32,
+        detection: DetectionConfig,
+        group_by: Vec<String>,
+    ) -> Result<(), OtelError> {
+        let (metric, aggregation) = normalize_series(source, String::new(), "avg".to_string());
+        validate_rule(
+            "Traffic dropped",
+            &metric,
+            &aggregation,
+            "warning",
+            window_secs,
+            60,
+            &detection,
+            &[],
+            &group_by,
+            false,
+            20,
+            5,
+            source,
+        )
+    }
+
+    #[test]
+    fn an_analytics_rule_takes_a_static_or_anomaly_detector_over_a_bounded_window() {
+        let threshold = log_threshold(Comparator::Lt, 10.0);
+        assert!(validate_analytics(visitors(), 3_600, threshold.clone(), vec![]).is_ok());
+        let anomaly = DetectionConfig::Anomaly(crate::detectors::AnomalyParams {
+            algorithm: Default::default(),
+            deviations: 3.0,
+            direction: Default::default(),
+            seasonality: Default::default(),
+            pct_anomalous: 1.0,
+            baseline_lookback_days: Some(14),
+        });
+        assert!(validate_analytics(visitors(), 3_600, anomaly, vec![]).is_ok());
+
+        for window in [299, 86_401] {
+            let error = validate_analytics(visitors(), window, threshold.clone(), vec![])
+                .expect_err("window out of bounds");
+            assert!(
+                error.to_string().contains("between 300 and 86400"),
+                "{error}"
+            );
+        }
+        let error = validate_analytics(visitors(), 3_600, threshold.clone(), vec!["path".into()])
+            .expect_err("no breakdowns");
+        assert!(error.to_string().contains("no group_by"), "{error}");
+        let error = validate_analytics(
+            visitors(),
+            3_600,
+            log_threshold(Comparator::Lt, -1.0),
+            vec![],
+        )
+        .expect_err("negative threshold");
+        assert!(error.to_string().contains("not negative"), "{error}");
+    }
+
+    #[test]
+    fn a_conversions_rule_needs_a_goal_and_a_visitors_rule_refuses_one() {
+        let threshold = log_threshold(Comparator::Lt, 1.0);
+        let error = validate_analytics(
+            AlertSeriesSource::Analytics {
+                series: AnalyticsSeriesKind::Conversions,
+                goal_id: None,
+            },
+            3_600,
+            threshold.clone(),
+            vec![],
+        )
+        .expect_err("conversions without a goal");
+        assert!(error.to_string().contains("needs goal_id"), "{error}");
+        let error = validate_analytics(
+            AlertSeriesSource::Analytics {
+                series: AnalyticsSeriesKind::Visitors,
+                goal_id: Some(4),
+            },
+            3_600,
+            threshold,
+            vec![],
+        )
+        .expect_err("visitors with a goal");
+        assert!(
+            error.to_string().contains("takes no goal_id (got 4)"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn analytics_rules_are_named_by_the_server_and_round_trip_through_their_columns() {
+        let conversions = AlertSeriesSource::Analytics {
+            series: AnalyticsSeriesKind::Conversions,
+            goal_id: Some(4),
+        };
+        let (metric, aggregation) = normalize_series(conversions, "anything".into(), "p95".into());
+        assert_eq!(metric, "analytics.conversions");
+        assert_eq!(aggregation, LOG_ALERT_AGGREGATION);
+
+        assert_eq!(
+            AlertSeriesSource::from_row("analytics", None, Some("conversions"), Some(4)),
+            Some(conversions)
+        );
+        assert_eq!(
+            AlertSeriesSource::from_row("analytics", None, Some("visitors"), None),
+            Some(visitors())
+        );
+        // A deleted goal, an unknown series or a stray saved search is
+        // unreadable, never another series.
+        assert_eq!(
+            AlertSeriesSource::from_row("analytics", None, Some("conversions"), None),
+            None
+        );
+        assert_eq!(
+            AlertSeriesSource::from_row("analytics", None, Some("revenue"), None),
+            None
+        );
+        assert_eq!(
+            AlertSeriesSource::from_row("analytics", Some(3), Some("visitors"), None),
+            None
+        );
+        assert_eq!(
+            AlertSeriesSource::from_row("analytics", None, None, None),
+            None
+        );
+
+        let json = serde_json::to_value(conversions).expect("serialize");
+        assert_eq!(
+            json,
+            serde_json::json!({"kind": "analytics", "series": "conversions", "goal_id": 4})
+        );
+        assert_eq!(
+            serde_json::from_value::<AlertSeriesSource>(
+                serde_json::json!({"kind": "analytics", "series": "visitors"})
+            )
+            .expect("deserialize"),
+            visitors()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_conversions_rule_cannot_count_another_projects_goal() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            // The rule, locked.
+            .append_query_results([vec![sample_model(1)]])
+            // The goal is not in project 7.
+            .append_query_results([vec![count_row(0)]])
+            .into_connection();
+        let service = MetricAlertService::new(Arc::new(db));
+        let error = service
+            .update(
+                7,
+                1,
+                None,
+                None,
+                Some("count".to_string()),
+                Some(log_threshold(Comparator::Lt, 1.0)),
+                Some(3_600),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(AlertSeriesSource::Analytics {
+                    series: AnalyticsSeriesKind::Conversions,
+                    goal_id: Some(99),
+                }),
+            )
+            .await
+            .expect_err("a foreign goal is refused");
+        assert!(
+            error
+                .to_string()
+                .contains("Analytics goal 99 not found in project 7"),
+            "{error}"
         );
     }
 }

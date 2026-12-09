@@ -197,8 +197,8 @@ export const VOLUMES_REQUIREMENT =
 
 /**
  * Why the next deployment would not mount volumes, in the user's terms. The
- * workload mode is an internal migration setting the console does not show,
- * so the server's reason, which names it, is not repeated here.
+ * console describes the workload mode in terms of whether deployments can
+ * mount volumes.
  */
 export function volumeBlockerText(status: EnvironmentVolumeStatus): string {
   if (status.workload_mode !== 'enforce') {

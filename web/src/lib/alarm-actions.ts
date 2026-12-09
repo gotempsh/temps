@@ -97,7 +97,7 @@ export function alarmScopeLinks(
   const groupId = metadataString(alarm, 'group_id')
   if (alarm.alarm_type === 'error_tracking_threshold' && groupId) {
     links.push({
-      label: `error group #${groupId}`,
+      label: metadataString(alarm, 'short_id') ?? `error group #${groupId}`,
       href: projectBase ? `${projectBase}/errors/${groupId}` : undefined,
     })
   }

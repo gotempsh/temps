@@ -10,7 +10,9 @@ import { installBrowserWindow } from '@/test/dom'
 import { ProjectSectionTabs } from './ProjectSectionTabs'
 
 installBrowserWindow()
-type HappyDomWindow = { happyDOM?: { setViewport(viewport: { width: number }): void } }
+type HappyDomWindow = {
+  happyDOM?: { setViewport(viewport: { width: number }): void }
+}
 // `window.innerWidth` is happy-dom's accessor on the global every test file
 // shares. Resize through happy-dom, as the other viewport tests do; when that
 // is unavailable, shadow the accessor and put the original descriptor back
@@ -24,12 +26,17 @@ function setWidth(width: number) {
     happyDOM.setViewport({ width })
     return
   }
-  Object.defineProperty(window, 'innerWidth', { value: width, configurable: true, writable: true })
+  Object.defineProperty(window, 'innerWidth', {
+    value: width,
+    configurable: true,
+    writable: true,
+  })
 }
 function restoreWidth() {
   const happyDOM = (window as unknown as HappyDomWindow).happyDOM
   if (happyDOM) happyDOM.setViewport({ width: desktopWidth })
-  if (originalInnerWidth) Object.defineProperty(window, 'innerWidth', originalInnerWidth)
+  if (originalInnerWidth)
+    Object.defineProperty(window, 'innerWidth', originalInnerWidth)
   else Reflect.deleteProperty(window, 'innerWidth')
 }
 afterEach(() => {
@@ -158,7 +165,7 @@ test('a page that holds several is a tab that opens a menu, not a second row', a
   const view = renderTabs('errors/inbound-filters')
   expect(view.getAllByRole('navigation')).toHaveLength(1)
   const pages = view.getByRole('navigation', { name: 'Errors pages' })
-  expect(titles(pages)).toEqual(['Issues', 'Feedback', 'Releases'])
+  expect(titles(pages)).toEqual(['Issues', 'Impact', 'Feedback', 'Releases'])
   // The tab is marked on any of its pages, and says which one is shown.
   const settings = view.getByRole('button', { name: /^Settings/ })
   expect(settings.getAttribute('aria-current')).toBe('true')
@@ -172,10 +179,11 @@ test('a page that holds several is a tab that opens a menu, not a second row', a
       a.getAttribute('href'),
     ])
   ).toEqual([
-    ['Source maps', '/projects/synthetic-api/errors/source-maps'],
+    ['Source maps and mappings', '/projects/synthetic-api/errors/source-maps'],
     ['Inbound filters', '/projects/synthetic-api/errors/inbound-filters'],
     ['Attachments', '/projects/synthetic-api/errors/attachments'],
     ['Ownership', '/projects/synthetic-api/errors/ownership'],
+    ['Automation', '/projects/synthetic-api/errors/automation'],
     ['SDK health', '/projects/synthetic-api/client-outcomes'],
     ['Setup', '/projects/synthetic-api/errors/setup'],
   ])

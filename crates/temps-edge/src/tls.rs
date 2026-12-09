@@ -298,7 +298,7 @@ impl TlsAccept for EdgeTlsAccept {
 /// No key exchange group list is set, on purpose: the listener then offers
 /// what the linked OpenSSL offers by default, which for the vendored OpenSSL
 /// 3.6 is the X25519MLKEM768 hybrid first and the classical groups after it
-/// (ADR-126). The tests below hold both halves of that against a real
+/// (ADR-129). The tests below hold both halves of that against a real
 /// listener.
 pub(crate) fn listener_tls_settings(
     cert_store: Arc<EdgeCertStore>,

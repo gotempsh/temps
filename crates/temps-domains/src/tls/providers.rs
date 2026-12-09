@@ -48,7 +48,7 @@ pub fn build_http_client_for_test(ca_pem: &[u8]) -> Result<Box<dyn HttpClient>, 
 /// CryptoProvider". The server binary already installs one at startup
 /// (`temps-cli`), so this only bites in standalone test/library contexts.
 ///
-/// The provider is the workspace's (`temps_core::tls_provider`, ADR-126), and
+/// The provider is the workspace's (`temps_core::tls_provider`, ADR-129), and
 /// installing it is idempotent, mirroring the lazy install in
 /// `temps-providers-postgres` and `temps-cli`.
 fn ensure_crypto_provider_installed() {
@@ -242,6 +242,22 @@ pub trait CertificateProvider: Send + Sync {
         challenge: ChallengeType,
         email: &str,
     ) -> Result<ProvisioningResult, ProviderError>;
+
+    /// [`Self::provision`], calling `order_going_out` right before the order
+    /// is sent to the certificate authority: after every step that can fail
+    /// without sending one (loading or creating the ACME account), so a
+    /// caller charging orders against a cap charges only real ones. The
+    /// default calls it first, for a provider with no such step.
+    async fn provision_announcing_order(
+        &self,
+        domain: &str,
+        challenge: ChallengeType,
+        email: &str,
+        order_going_out: &(dyn Fn() + Send + Sync),
+    ) -> Result<ProvisioningResult, ProviderError> {
+        order_going_out();
+        self.provision(domain, challenge, email).await
+    }
 
     async fn complete_challenge(
         &self,
@@ -1046,6 +1062,17 @@ impl CertificateProvider for LetsEncryptProvider {
         challenge: ChallengeType,
         email: &str,
     ) -> Result<ProvisioningResult, ProviderError> {
+        self.provision_announcing_order(domain, challenge, email, &|| {})
+            .await
+    }
+
+    async fn provision_announcing_order(
+        &self,
+        domain: &str,
+        challenge: ChallengeType,
+        email: &str,
+        order_going_out: &(dyn Fn() + Send + Sync),
+    ) -> Result<ProvisioningResult, ProviderError> {
         info!(
             "Provisioning certificate for domain: {} using {:?} with email: {}",
             domain, challenge, email
@@ -1076,6 +1103,9 @@ impl CertificateProvider for LetsEncryptProvider {
 
         let (acme_account, _) = self.get_or_create_acme_account(email).await?;
 
+        // Every step that could fail without an order is done: from here the
+        // order is sent, and counts as sent even if it then fails.
+        order_going_out();
         // 0.8.5: `NewOrder` fields are private — use the constructor.
         let mut order = acme_account.new_order(&NewOrder::new(&identifiers)).await?;
 

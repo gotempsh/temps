@@ -6,6 +6,7 @@ import {
   canCreateApiKeys,
   canDeleteProjects,
   canGrantProjectWrites,
+  canWriteErrorTracking,
   isInstanceAdmin,
 } from './instance-admin'
 
@@ -68,4 +69,25 @@ test('a platform administrator creates keys, but none that change projects', () 
   expect(canGrantProjectWrites('user')).toBe(true)
   for (const role of ['platform_admin', 'reader', undefined])
     expect(canGrantProjectWrites(role)).toBe(false)
+})
+
+describe('canWriteErrorTracking', () => {
+  test('the roles holding error_tracking:write, platform_admin included', () => {
+    for (const role of ['admin', 'platform_admin', 'user']) {
+      expect(canWriteErrorTracking(role)).toBe(true)
+    }
+  })
+
+  test('readers and unknown roles cannot', () => {
+    for (const role of [
+      'reader',
+      'api_reader',
+      'custom',
+      '',
+      null,
+      undefined,
+    ]) {
+      expect(canWriteErrorTracking(role)).toBe(false)
+    }
+  })
 })

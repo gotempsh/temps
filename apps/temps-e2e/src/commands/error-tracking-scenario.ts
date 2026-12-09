@@ -30,9 +30,9 @@
  *      real auth-boundary check this endpoint has
  *   9. teardown: delete the project (cascades the DSN + both error groups)
  */
-import { createDsn, getErrorGroup, getErrorEvent, listErrorEvents, listErrorGroups, getErrorStats, updateErrorGroup } from '@temps-sdk/api'
+import { createDsn, getErrorGroup, getErrorEvent, listErrorEvents, listErrorGroups, getErrorStats, updateErrorGroup, type ErrorGroupResponse } from '@temps-sdk/api'
 import { makeClient, normalizeApiUrl, resolveConfig, unwrap } from '../lib/client.ts'
-import { createE2eProject, getProductionEnvironment, teardown, makeRunId } from '../lib/flows.ts'
+import { createE2eProject, getProductionEnvironment, teardown, makeRunId, pollUntil } from '../lib/flows.ts'
 import { buildSentryEvent, sendSentryEvent } from '../lib/sentry-events.ts'
 
 export interface ErrorTrackingScenarioOptions {
@@ -94,6 +94,21 @@ export async function errorTrackingScenarioCommand(opts: ErrorTrackingScenarioOp
     projectIds.push(project.id)
     log(`  project #${project.id} (${project.slug})`)
 
+    // Store acknowledges the durable spool write before the digester commits
+    // the event and its group to Postgres.
+    const waitForGroups = (label: string, ready: (groups: ErrorGroupResponse[]) => boolean) => {
+      const timeoutMs = 30_000
+      const signal = AbortSignal.timeout(timeoutMs)
+      return pollUntil(
+        async () => unwrap(
+          await listErrorGroups({ client, path: { project_id: project.id }, signal }),
+          'listErrorGroups',
+        ).data,
+        ready,
+        { label, timeoutMs, intervalMs: 250 },
+      )
+    }
+
     const env = await step('resolve production environment', () => getProductionEnvironment(client, project.id))
     log(`  env #${env.id} (${env.name})`)
 
@@ -136,12 +151,9 @@ export async function errorTrackingScenarioCommand(opts: ErrorTrackingScenarioOp
     })
 
     await step('it created exactly one error group with the expected title/type/status', async () => {
-      const groups = unwrap(
-        await listErrorGroups({ client, path: { project_id: project.id } }),
-        'listErrorGroups',
-      )
-      if (groups.data.length !== 1) throw new Error(`expected 1 error group, got ${groups.data.length}`)
-      const group = groups.data[0]!
+      const groups = await waitForGroups('first error group', (groups) => groups.length >= 1)
+      if (groups.length !== 1) throw new Error(`expected 1 error group, got ${groups.length}`)
+      const group = groups[0]!
       groupId = group.id
       const expectedTitle = `SyntheticTestError: ${exceptionValue}`
       if (group.title !== expectedTitle) throw new Error(`title="${group.title}", expected "${expectedTitle}"`)
@@ -190,15 +202,13 @@ export async function errorTrackingScenarioCommand(opts: ErrorTrackingScenarioOp
       })
       if (res.status !== 200) throw new Error(`store returned HTTP ${res.status}: ${JSON.stringify(res.body)}`)
 
-      const groups = unwrap(
-        await listErrorGroups({ client, path: { project_id: project.id } }),
-        'listErrorGroups',
+      const groups = await waitForGroups(
+        'repeat exception to be counted',
+        (groups) => groups.length > 1 || groups.some((group) => group.total_count >= 2),
       )
-      if (groups.data.length !== 1) throw new Error(`expected still 1 error group after a repeat, got ${groups.data.length}`)
-      const group = unwrap(
-        await getErrorGroup({ client, path: { project_id: project.id, group_id: groupId! } }),
-        'getErrorGroup',
-      )
+      if (groups.length !== 1) throw new Error(`expected still 1 error group after a repeat, got ${groups.length}`)
+      const group = groups[0]!
+      if (group.id !== groupId) throw new Error(`expected repeat in group ${groupId}, got ${group.id}`)
       if (group.total_count !== 2) throw new Error(`total_count=${group.total_count}, expected 2 after the repeat`)
     })
 
@@ -218,13 +228,10 @@ export async function errorTrackingScenarioCommand(opts: ErrorTrackingScenarioOp
       })
       if (res.status !== 200) throw new Error(`store returned HTTP ${res.status}: ${JSON.stringify(res.body)}`)
 
-      const groups = unwrap(
-        await listErrorGroups({ client, path: { project_id: project.id } }),
-        'listErrorGroups',
-      )
-      if (groups.data.length !== 2) throw new Error(`expected 2 error groups after a distinct exception, got ${groups.data.length}`)
-      secondGroupId = groups.data.find((g) => g.id !== groupId)?.id
-      if (!secondGroupId) throw new Error(`could not find the new group among ${JSON.stringify(groups.data)}`)
+      const groups = await waitForGroups('distinct exception to create a group', (groups) => groups.length >= 2)
+      if (groups.length !== 2) throw new Error(`expected 2 error groups after a distinct exception, got ${groups.length}`)
+      secondGroupId = groups.find((g) => g.id !== groupId)?.id
+      if (!secondGroupId) throw new Error(`could not find the new group among ${JSON.stringify(groups)}`)
     })
     log(`  second group #${secondGroupId}`)
 

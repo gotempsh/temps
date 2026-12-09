@@ -176,6 +176,31 @@ pub enum DnsError {
     #[error("DNS provider '{provider}' does not support proxied records; disable proxying for this record or use a provider with proxy support (e.g. Cloudflare)")]
     ProxyNotSupportedByProvider { provider: String },
 
+    /// A record outside the provider's record scope ("delegated
+    /// subdomain"): Temps refused to touch it, before calling the provider.
+    #[error("DNS provider '{provider}' may only manage records under {scope}; refusing to {operation} '{name}' in zone {zone}. Use a hostname under {scope}, or widen the provider's record scope under Settings → DNS providers")]
+    OutsideRecordScope {
+        /// `create`, `update`, `write`, `delete` or `read`.
+        operation: &'static str,
+        /// The record's fully qualified name.
+        name: String,
+        zone: String,
+        provider: String,
+        /// The scope's entries, comma-separated.
+        scope: String,
+    },
+
+    /// A record scope on a provider whose API can only rewrite the whole
+    /// zone: a write to a name in the scope would also rewrite every record
+    /// outside it, so the scope could not keep Temps away from them.
+    #[error("DNS provider '{provider}' ({provider_type}) can only rewrite every record in a zone at once, so it cannot be limited to {scope}: a change to one name would also rewrite the records outside it. Remove the record scope, or use a provider that writes one record at a time (e.g. Cloudflare, Route 53, PowerDNS)")]
+    RecordScopeNeedsPerRecordWrites {
+        provider: String,
+        provider_type: String,
+        /// The scope's entries, comma-separated.
+        scope: String,
+    },
+
     /// A domain delivery apply found its DNS provider or managed zone gone,
     /// deactivated, unverified, or no longer auto-managed when it went to
     /// reserve the binding.

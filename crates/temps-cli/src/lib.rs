@@ -345,7 +345,7 @@ pub fn dispatch_with_request_policy_gate(
 /// Several dependencies (e.g. `temps-domains`, lettre, tonic, and reqwest
 /// clients built with `use_rustls_tls()`) construct rustls clients and expect
 /// a default `CryptoProvider` to be present. The provider is the workspace's
-/// (`temps_core::tls_provider`, ADR-126), which prefers the X25519MLKEM768
+/// (`temps_core::tls_provider`, ADR-129), which prefers the X25519MLKEM768
 /// hybrid key exchange and still accepts classical-only peers. Installing it
 /// again changes nothing, so every entry point may call this.
 pub fn install_crypto_provider() {
@@ -1160,7 +1160,7 @@ mod crypto_provider_tests {
     /// instant-acme. With the provider `temps` installs at startup, such a
     /// request offers the post-quantum hybrid first and then X25519, so a
     /// classical-only server keeps the group it has always agreed on
-    /// (ADR-126).
+    /// (ADR-129).
     #[tokio::test]
     async fn outbound_https_over_rustls_offers_the_hybrid_first_and_the_classical_groups_after_it()
     {
@@ -1187,7 +1187,7 @@ mod crypto_provider_tests {
     /// workspace turns reqwest's default features off, so it has no OpenSSL
     /// backend to fall back to, and reqwest builds its configuration from the
     /// process default. It therefore offers exactly what the rustls client
-    /// above does, on every platform (ADR-126, D8).
+    /// above does, on every platform (ADR-129, D8).
     #[tokio::test]
     async fn outbound_https_through_a_default_reqwest_client_offers_the_same_groups() {
         install_crypto_provider();

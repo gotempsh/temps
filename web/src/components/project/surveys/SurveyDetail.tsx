@@ -47,7 +47,6 @@ import { ArrowLeft, Loader2, Pencil, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
 import { toast } from 'sonner'
-import { SurveyEditorDialog } from './SurveyEditorDialog'
 import {
   describeTargeting,
   formatAnswer,
@@ -57,6 +56,7 @@ import {
   statusVariant,
   surveyErrorMessage,
   windowEndingNow,
+  surveyHref,
 } from './survey-form'
 
 const WINDOWS = [7, 30, 90] as const
@@ -84,7 +84,6 @@ export function SurveyDetail({ project }: SurveyDetailProps) {
   }
   const page = pageState.environmentId === environmentId ? pageState.page : 1
   const setPage = (next: number) => setPageState({ page: next, environmentId })
-  const [editOpen, setEditOpen] = useState(false)
   const [deleteOpen, setDeleteOpen] = useState(false)
   const path = { project_id: project.id, survey_id: surveyId }
 
@@ -238,9 +237,11 @@ export function SurveyDetail({ project }: SurveyDetailProps) {
               {action.label}
             </Button>
           ))}
-          <Button variant="outline" onClick={() => setEditOpen(true)}>
-            <Pencil className="mr-1.5 h-4 w-4" />
-            Edit
+          <Button variant="outline" asChild>
+            <Link to={`${surveyHref(project.slug, survey.id)}/edit`}>
+              <Pencil className="mr-1.5 h-4 w-4" />
+              Edit
+            </Link>
           </Button>
           <Button
             variant="outline"
@@ -416,13 +417,6 @@ export function SurveyDetail({ project }: SurveyDetailProps) {
         )}
       </section>
 
-      <SurveyEditorDialog
-        projectId={project.id}
-        survey={survey}
-        open={editOpen}
-        onOpenChange={setEditOpen}
-        onSaved={invalidateSurvey}
-      />
       <ConfirmDeleteDialog
         open={deleteOpen}
         onOpenChange={setDeleteOpen}

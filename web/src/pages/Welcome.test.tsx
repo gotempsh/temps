@@ -9,7 +9,7 @@ import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
-import { MemoryRouter } from 'react-router'
+import { MemoryRouter, Route, Routes } from 'react-router'
 import { Welcome } from './Welcome'
 
 installBrowserWindow()
@@ -119,6 +119,109 @@ test('the reach step waits for the settings, and starts from the domain they ser
         .getByRole('radio', { name: /Open ports 80 and 443/ })
         .getAttribute('aria-checked')
     ).toBe('true')
+  } finally {
+    api.restore()
+  }
+})
+
+function renderAdmin(entry: string) {
+  return render(
+    <QueryClientProvider
+      client={
+        new QueryClient({
+          defaultOptions: {
+            queries: { retry: false },
+            mutations: { retry: false },
+          },
+        })
+      }
+    >
+      <MemoryRouter initialEntries={[entry]}>
+        <AuthContext.Provider
+          value={{
+            user: user('admin'),
+            isLoading: false,
+            error: null,
+            logout: async () => {},
+            refetch: () => {},
+          }}
+        >
+          <BreadcrumbProvider>
+            <Routes>
+              <Route path="/welcome" element={<Welcome />} />
+              <Route path="/projects" element={<p>All projects page</p>} />
+            </Routes>
+          </BreadcrumbProvider>
+        </AuthContext.Provider>
+      </MemoryRouter>
+    </QueryClientProvider>
+  )
+}
+
+test('a fresh install opens on deploying something, with the one-click sample chosen', async () => {
+  const api = mockApi({
+    'GET /settings/onboarding': () => jsonResponse({ done: [], later: [] }),
+    'GET /api-keys/ai-harness/status': () =>
+      jsonResponse({ status: 'missing', reason: null, connected_via: null }),
+    'GET /projects': () =>
+      jsonResponse({ projects: [], page: 1, per_page: 20, total: 0 }),
+  })
+  try {
+    const view = renderAdmin('/welcome')
+    await view.findByText('What should go live first?')
+    await view.findByText(/No agent is connected yet/)
+    expect(
+      view
+        .getByRole('radio', { name: /A sample app/ })
+        .getAttribute('aria-checked')
+    ).toBe('true')
+    // Nothing about the machine or the network is asked first.
+    expect(view.queryByRole('button', { name: 'Finish setup' })).toBeNull()
+    expect(view.queryByText('Who should reach your apps?')).toBeNull()
+  } finally {
+    api.restore()
+  }
+})
+
+test('the machine check is the last step: passing it finishes setup', async () => {
+  const patches: unknown[] = []
+  const api = mockApi({
+    'GET /settings/onboarding': () =>
+      jsonResponse({
+        done: ['app', 'agents', 'reach'],
+        later: [],
+      }),
+    'GET /platform/host-facts': () =>
+      jsonResponse({
+        hostname: 'box-01',
+        cpu_cores: 2,
+        memory: { total_bytes: 4 * 1024 ** 3, available_bytes: 3 * 1024 ** 3 },
+        swap_total_bytes: 0,
+        disk: {
+          mount_point: '/',
+          total_bytes: 80 * 1024 ** 3,
+          available_bytes: 60 * 1024 ** 3,
+        },
+        docker: { running: true, version: '27.3.1' },
+        ports: [],
+        public_ip: '203.0.113.7',
+        tailscale: { running: false, magic_dns: false },
+        inbound: { checked: false },
+      }),
+    'PATCH /settings/onboarding': async (request) => {
+      patches.push(await request.json())
+      return jsonResponse({
+        done: ['app', 'agents', 'reach', 'host'],
+        later: [],
+        completed: true,
+      })
+    },
+  })
+  try {
+    const view = renderAdmin('/welcome')
+    fireEvent.click(await view.findByRole('button', { name: 'Finish setup' }))
+    await view.findByText('All projects page')
+    expect(patches).toEqual([{ done: ['host'], completed: true }])
   } finally {
     api.restore()
   }

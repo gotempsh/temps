@@ -42,7 +42,7 @@ const TAB_ICONS: Record<AgentPath, ReactNode> = {
 }
 
 /**
- * Step 3: connect the agent you already use. A coding agent gets a prompt
+ * Step 2: connect the agent you already use. A coding agent gets a prompt
  * (or two commands) that log it in to this console; the Claude app gets the
  * Temps extension and a read-only key. Continue works once either has
  * connected. "Do this later" leaves the step for the Setup page.

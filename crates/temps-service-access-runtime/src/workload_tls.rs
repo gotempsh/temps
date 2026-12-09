@@ -66,7 +66,7 @@ impl WorkloadTls {
             rcgen::ExtendedKeyUsagePurpose::ServerAuth,
         )?;
         // The provider the rest of the workspace takes from
-        // `temps_core::tls_provider` (ADR-126), named directly because this
+        // `temps_core::tls_provider` (ADR-129), named directly because this
         // crate does not depend on `temps-core`. Both ends of the connection
         // are built from it, so they agree on X25519MLKEM768, which rustls
         // puts first in its default key exchange groups.

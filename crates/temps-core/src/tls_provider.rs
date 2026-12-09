@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The rustls crypto provider every Temps TLS connection uses (ADR-126).
+//! The rustls crypto provider every Temps TLS connection uses (ADR-129).
 //!
 //! rustls is compiled with two providers, `ring` and `aws-lc-rs`, so it cannot
 //! pick one by itself: a provider is either named when a TLS configuration is

@@ -1337,8 +1337,8 @@ mod tests {
     #[test]
     fn project_permission_guard_coverage_snapshot() {
         let expected_crates: &[&str] = &[
-            // A project's members read its own AI usage and limits, scoped to
-            // the project in the path.
+            // A project's own AI usage and limits: reading them narrows
+            // ProjectsRead to the project whose usage is requested.
             "temps-ai-gateway",
             // Per-database backups narrow backup permissions to the project
             // whose database is backed up, restored or downloaded.
@@ -1353,6 +1353,10 @@ mod tests {
             // Reachability (ADR 064) reads and changes how one project's
             // environment reaches visitors.
             "temps-ingress",
+            // Persons, their timelines and their deletion (ADR-126) are one
+            // project's visitor data: every handler narrows AnalyticsRead,
+            // AnalyticsWrite or AnalyticsPersonsDelete to that project.
+            "temps-insights",
             // Internal access grants (ADR 101) are a project's own setting:
             // listing them narrows ProjectsRead, and granting or revoking
             // narrows ProjectsWrite, to the project being called.

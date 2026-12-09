@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { test, expect, describe } from 'bun:test'
-import { resolveDnsProviderCredentials, resolveStdinSecret, rotatedCredentials } from './index.js'
+import { parseRecordScope, resolveDnsProviderCredentials, resolveStdinSecret, rotatedCredentials } from './index.js'
 import type { DnsProviderType } from '../../api/types.gen.js'
 
 describe('resolveDnsProviderCredentials', () => {
@@ -380,5 +380,20 @@ describe('rotatedCredentials', () => {
       expect(() => rotatedCredentials(type, { type }, 'k')).toThrow('more than one secret')
     }
     expect(() => rotatedCredentials('manual', {}, 'k')).toThrow('no API key')
+  })
+})
+
+describe('parseRecordScope', () => {
+  test('splits domains on commas and whitespace', () => {
+    expect(parseRecordScope('apps.example.com, internal.example.com  edge.example.com')).toEqual([
+      'apps.example.com',
+      'internal.example.com',
+      'edge.example.com',
+    ])
+  })
+
+  test('an empty value removes the limit', () => {
+    expect(parseRecordScope('')).toEqual([])
+    expect(parseRecordScope(' , ')).toEqual([])
   })
 })

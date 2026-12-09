@@ -113,7 +113,7 @@ fn build_tls_config() -> Option<ClientConfig> {
     );
 
     // Named rather than taken from the process default, which only some
-    // binaries install (ADR-126): every outbound client prefers the
+    // binaries install (ADR-129): every outbound client prefers the
     // X25519MLKEM768 hybrid, whichever binary builds it.
     let provider = crate::tls_provider::crypto_provider();
     let mut config = match ClientConfig::builder_with_provider(provider)

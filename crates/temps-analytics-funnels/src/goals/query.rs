@@ -21,14 +21,73 @@ use crate::services::SmartFilter;
 #[derive(Debug, Default)]
 pub(crate) struct Params {
     pub values: Vec<Value>,
+    /// Placeholders already taken by the statement this is embedded in.
+    offset: usize,
 }
 
 impl Params {
     /// Bind `value` and return its placeholder.
     pub fn push(&mut self, value: impl Into<Value>) -> String {
         self.values.push(value.into());
-        format!("${}", self.values.len())
+        format!("${}", self.offset + self.values.len())
     }
+}
+
+/// A goal's match rule over an `events e` row, rendered for another
+/// statement to embed (ADR-126: impact, experiments, timelines). The
+/// condition and revenue expression use placeholders `$first..`, bound by
+/// `values` in order.
+#[derive(Debug, Clone)]
+pub struct GoalMatchSql {
+    /// True for an `events e` row that is a conversion of the goal.
+    pub condition: String,
+    /// The row's revenue for the goal, `NULL::numeric` when it has none.
+    pub revenue: String,
+    pub values: Vec<Value>,
+}
+
+/// Render `goal`'s match rule with placeholders starting at `$first`, the
+/// same rule the Conversions card counts with. `None` when the stored goal
+/// cannot be matched safely. Combine with [`CONVERSION_TRAFFIC`] so bots and
+/// filtered traffic never convert.
+pub fn goal_match_sql(goal: &AnalyticsGoal, first: usize) -> Option<GoalMatchSql> {
+    let mut params = Params {
+        values: Vec::new(),
+        offset: first.saturating_sub(1),
+    };
+    let condition = goal_condition(goal, &mut params)?;
+    let revenue = revenue_expression(goal, &mut params);
+    Some(GoalMatchSql {
+        condition,
+        revenue,
+        values: params.values,
+    })
+}
+
+/// A goal's match rule alone, for a statement that counts conversions
+/// without reading revenue.
+#[derive(Debug, Clone)]
+pub struct GoalConditionSql {
+    /// True for an `events e` row that is a conversion of the goal.
+    pub condition: String,
+    /// Exactly the values `condition`'s placeholders take, in order.
+    pub values: Vec<Value>,
+}
+
+/// [`goal_match_sql`] without the revenue expression: placeholders from
+/// `$first` and only the values the condition uses, so a statement that
+/// embeds just the condition binds no value it never reads (a goal with a
+/// `revenue_property` would otherwise add one).
+pub fn goal_condition_sql(goal: &AnalyticsGoal, first: usize) -> Option<GoalConditionSql> {
+    let mut params = Params {
+        values: Vec::new(),
+        offset: first.saturating_sub(1),
+    };
+    let condition = goal_condition(goal, &mut params)?;
+    Some(GoalConditionSql {
+        condition,
+        values: params.values,
+    })
 }
 
 /// True for a key that may be written into the SQL text as a JSON key.
@@ -59,11 +118,11 @@ pub(crate) fn page_like_pattern(pattern: &str) -> String {
 /// bots and traffic a project filter excluded never convert; an excluded
 /// event carries its filter reason as `crawler_name`, so it is never
 /// `unknown`.
-pub(crate) const CONVERSION_TRAFFIC: &str = "(e.is_crawler = false OR e.crawler_name = 'unknown')";
+pub const CONVERSION_TRAFFIC: &str = "(e.is_crawler = false OR e.crawler_name = 'unknown')";
 
 /// Rows that count as a visitor in a conversion-rate denominator: people's
 /// page views, as the overview counts visitors.
-pub(crate) const VISITOR_TRAFFIC: &str = "e.is_crawler = false AND e.event_type = 'page_view'";
+pub const VISITOR_TRAFFIC: &str = "e.is_crawler = false AND e.event_type = 'page_view'";
 
 /// Rows the reports consider: one project, one period. Callers add
 /// [`CONVERSION_TRAFFIC`] or [`VISITOR_TRAFFIC`].
@@ -318,6 +377,35 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
+    }
+
+    #[test]
+    fn embedded_goal_sql_numbers_its_placeholders_after_the_host_statement() {
+        let mut g = goal(AnalyticsGoalKind::Event);
+        g.revenue_property = Some("amount".into());
+        let sql = goal_match_sql(&g, 4).expect("an event goal renders");
+        assert_eq!(sql.condition, "COALESCE(e.event_name, e.event_type) = $4");
+        assert!(sql.revenue.contains("$5"), "{}", sql.revenue);
+        assert_eq!(sql.values.len(), 2);
+        // Starting at 1 is the standalone numbering.
+        let standalone = goal_match_sql(&goal(AnalyticsGoalKind::Page), 1).expect("page goal");
+        assert_eq!(
+            standalone.condition,
+            "e.event_type = 'page_view' AND e.pathname = $1"
+        );
+    }
+
+    #[test]
+    fn a_condition_alone_binds_no_revenue_value() {
+        let mut g = goal(AnalyticsGoalKind::Event);
+        g.revenue_property = Some("amount".into());
+        let sql = goal_condition_sql(&g, 4).expect("an event goal renders");
+        assert_eq!(sql.condition, "COALESCE(e.event_name, e.event_type) = $4");
+        assert_eq!(sql.values.len(), 1, "only the event name is bound");
+        // The same rule as the full match, minus the revenue property.
+        let full = goal_match_sql(&g, 4).expect("an event goal renders");
+        assert_eq!(full.condition, sql.condition);
+        assert_eq!(full.values.len(), sql.values.len() + 1);
     }
 
     #[test]

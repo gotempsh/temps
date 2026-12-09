@@ -40,12 +40,19 @@ struct ReferenceIndex {
     /// Index only rows where the column is set. Most rows of the high-volume
     /// tables carry no address, so a partial index costs them nothing.
     partial: bool,
+    /// The partial index's condition, when it is not `column IS NOT NULL`
+    /// (an expression index over one key of a JSON column). Only read when
+    /// `partial` is set.
+    predicate: Option<&'static str>,
     /// TimescaleDB does not support `CREATE INDEX CONCURRENTLY` on a
     /// hypertable; it builds one chunk per transaction instead, so a write is
     /// only ever blocked behind a single chunk's build. Must match the
     /// migrations: `error_events` and `proxy_logs` are hypertables
     /// (`m20250101_000001_initial_schema`), the other tables are not.
     hypertable: bool,
+    /// A unique index. Only a plain table's index can be unique here: a
+    /// hypertable's unique index must include its time column.
+    unique: bool,
 }
 
 const REFERENCE_INDEXES: &[ReferenceIndex] = &[
@@ -55,7 +62,9 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
         column: "last_seen",
         key: None,
         partial: false,
+        predicate: None,
         hypertable: false,
+        unique: false,
     },
     ReferenceIndex {
         name: "idx_error_events_ip_geolocation",
@@ -63,7 +72,9 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
         column: "ip_geolocation_id",
         key: None,
         partial: true,
+        predicate: None,
         hypertable: true,
+        unique: false,
     },
     ReferenceIndex {
         name: "idx_proxy_logs_ip_geolocation",
@@ -71,7 +82,9 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
         column: "ip_geolocation_id",
         key: None,
         partial: true,
+        predicate: None,
         hypertable: true,
+        unique: false,
     },
     ReferenceIndex {
         name: "idx_visitor_ip_address",
@@ -79,7 +92,9 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
         column: "ip_address_id",
         key: None,
         partial: true,
+        predicate: None,
         hypertable: false,
+        unique: false,
     },
     ReferenceIndex {
         name: "idx_performance_metrics_ip_address",
@@ -87,7 +102,9 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
         column: "ip_address_id",
         key: None,
         partial: true,
+        predicate: None,
         hypertable: false,
+        unique: false,
     },
     ReferenceIndex {
         name: "idx_audit_logs_ip_address",
@@ -95,7 +112,9 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
         column: "ip_address_id",
         key: None,
         partial: true,
+        predicate: None,
         hypertable: false,
+        unique: false,
     },
     // Not an IP reference: the deleted-project image cleanup and the nightly
     // sweep of orphaned images ask which deployments still name a given
@@ -107,7 +126,9 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
         column: "image_name",
         key: None,
         partial: true,
+        predicate: None,
         hypertable: false,
+        unique: false,
     },
     // Not an IP reference either: the visitors list filters by the user id
     // `identify` sets (ADR 109 D4), and finding a person's other devices asks
@@ -119,7 +140,9 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
         column: "user_id",
         key: None,
         partial: true,
+        predicate: None,
         hypertable: false,
+        unique: false,
     },
     // Not an IP reference either: records the platform observes about a
     // workload (its recorded outbound connections) are read by the workload,
@@ -133,14 +156,113 @@ const REFERENCE_INDEXES: &[ReferenceIndex] = &[
         column: "workload_id",
         key: Some("workload_kind, workload_id, timestamp DESC"),
         partial: true,
+        predicate: None,
+        unique: false,
         hypertable: true,
+    },
+    // Not an IP reference either: person search finds visitors by the email
+    // trait `identify` sets (ADR-126 D3), case-insensitively, within one
+    // project. Only visitors that carry an email are indexed.
+    ReferenceIndex {
+        name: "idx_visitor_project_email",
+        table: "visitor",
+        column: "custom_data",
+        key: Some("project_id, lower(custom_data ->> 'email')"),
+        partial: true,
+        predicate: Some("(custom_data ->> 'email') IS NOT NULL"),
+        unique: false,
+        hypertable: false,
+    },
+    // Revenue joins a person through the `customer_ref` trait, the payment
+    // provider's customer id (ADR-126 D3).
+    ReferenceIndex {
+        name: "idx_visitor_project_customer_ref",
+        table: "visitor",
+        column: "custom_data",
+        key: Some("project_id, (custom_data ->> 'customer_ref')"),
+        partial: true,
+        predicate: Some("(custom_data ->> 'customer_ref') IS NOT NULL"),
+        unique: false,
+        hypertable: false,
+    },
+    // Deleting a person (ADR-126 D3) deletes their request sessions and
+    // web-vitals samples by visitor, and deleting a visitor makes
+    // PostgreSQL look for both through their foreign keys.
+    ReferenceIndex {
+        name: "idx_request_sessions_visitor",
+        table: "request_sessions",
+        column: "visitor_id",
+        key: None,
+        partial: true,
+        predicate: None,
+        unique: false,
+        hypertable: false,
+    },
+    ReferenceIndex {
+        name: "idx_performance_metrics_visitor",
+        table: "performance_metrics",
+        column: "visitor_id",
+        key: None,
+        partial: true,
+        predicate: None,
+        unique: false,
+        hypertable: false,
+    },
+    // Deleting a person deletes their error events by project and visitor,
+    // and a person's timeline reads them newest first; without this each
+    // is a scan of the project's errors. `error_events` is a compressed
+    // hypertable: the index is built one chunk per transaction, and a
+    // compressed chunk keeps its rows in the compressed form, which
+    // TimescaleDB reads by its `project_id` segment rather than this index.
+    ReferenceIndex {
+        name: "idx_error_events_project_visitor_timestamp",
+        table: "error_events",
+        column: "visitor_id",
+        key: Some("project_id, visitor_id, timestamp DESC"),
+        partial: true,
+        predicate: None,
+        hypertable: true,
+        unique: false,
+    },
+    // Error groups are looked up by their short ID (`SHOP-12`), and the
+    // number is unique per project. The insert trigger hands numbers out
+    // from a per-project counter, so the index only backs what the counter
+    // already guarantees; building it inside the migration would block
+    // writes to error_groups for the whole scan
+    // (`m20261209_000001_error_group_short_ids`).
+    ReferenceIndex {
+        name: "idx_error_groups_project_short_id",
+        table: "error_groups",
+        column: "short_id_number",
+        key: Some("project_id, short_id_number"),
+        partial: false,
+        predicate: None,
+        hypertable: false,
+        unique: true,
+    },
+    // The auto-resolve pass reads a project's unresolved groups that have
+    // been quiet for a while, oldest first
+    // (`m20261209_000002_error_project_settings`). Every group has a
+    // `last_seen`, so the index covers all rows.
+    ReferenceIndex {
+        name: "idx_error_groups_project_status_last_seen",
+        table: "error_groups",
+        column: "last_seen",
+        key: Some("project_id, status, last_seen"),
+        partial: false,
+        predicate: None,
+        hypertable: false,
+        unique: false,
     },
 ];
 
 impl ReferenceIndex {
     fn create_sql(&self) -> String {
         let predicate = if self.partial {
-            format!(" WHERE {} IS NOT NULL", self.column)
+            match self.predicate {
+                Some(predicate) => format!(" WHERE {predicate}"),
+                None => format!(" WHERE {} IS NOT NULL", self.column),
+            }
         } else {
             String::new()
         };
@@ -155,7 +277,8 @@ impl ReferenceIndex {
             )
         } else {
             format!(
-                "CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} ON {table} ({key}){predicate}",
+                "CREATE {unique}INDEX CONCURRENTLY IF NOT EXISTS {name} ON {table} ({key}){predicate}",
+                unique = if self.unique { "UNIQUE " } else { "" },
                 name = self.name,
                 table = self.table,
                 key = self.key.unwrap_or(self.column),
@@ -1516,10 +1639,12 @@ mod tests {
     fn plain_table_reference_indexes_build_concurrently() {
         for index in REFERENCE_INDEXES.iter().filter(|i| !i.hypertable) {
             let sql = index.create_sql();
-            assert!(
-                sql.starts_with("CREATE INDEX CONCURRENTLY IF NOT EXISTS "),
-                "{sql}"
-            );
+            let create = if index.unique {
+                "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS "
+            } else {
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS "
+            };
+            assert!(sql.starts_with(create), "{sql}");
             assert!(!sql.contains("transaction_per_chunk"), "{sql}");
             assert!(
                 index
@@ -1564,6 +1689,7 @@ mod tests {
             .map(|i| i.table)
             .collect();
         hypertables.sort_unstable();
+        hypertables.dedup();
         assert_eq!(
             hypertables,
             ["error_events", "otel_log_events", "proxy_logs"]
@@ -1602,6 +1728,32 @@ mod tests {
     }
 
     #[test]
+    fn error_group_short_ids_are_unique_per_project_once_numbered() {
+        let index = REFERENCE_INDEXES
+            .iter()
+            .find(|index| index.name == "idx_error_groups_project_short_id")
+            .expect("the short ID index is built after boot");
+        assert_eq!(
+            index.create_sql(),
+            "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_error_groups_project_short_id \
+             ON error_groups (project_id, short_id_number)"
+        );
+    }
+
+    #[test]
+    fn quiet_unresolved_error_groups_are_found_without_blocking_writes() {
+        let index = REFERENCE_INDEXES
+            .iter()
+            .find(|index| index.name == "idx_error_groups_project_status_last_seen")
+            .expect("the auto-resolve index is built after boot");
+        assert_eq!(
+            index.create_sql(),
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_error_groups_project_status_last_seen \
+             ON error_groups (project_id, status, last_seen)"
+        );
+    }
+
+    #[test]
     fn visitors_are_indexed_by_user_id_for_identity_lookups() {
         let index = REFERENCE_INDEXES
             .iter()
@@ -1615,11 +1767,137 @@ mod tests {
     }
 
     #[test]
+    fn person_deletion_finds_sessions_and_web_vitals_by_visitor() {
+        let sql = |name: &str| {
+            REFERENCE_INDEXES
+                .iter()
+                .find(|index| index.name == name)
+                .map(ReferenceIndex::create_sql)
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            sql("idx_request_sessions_visitor"),
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_request_sessions_visitor ON request_sessions \
+             (visitor_id) WHERE visitor_id IS NOT NULL"
+        );
+        assert_eq!(
+            sql("idx_performance_metrics_visitor"),
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_performance_metrics_visitor ON performance_metrics \
+             (visitor_id) WHERE visitor_id IS NOT NULL"
+        );
+    }
+
+    #[test]
+    fn error_events_are_indexed_by_project_visitor_and_time() {
+        let index = REFERENCE_INDEXES
+            .iter()
+            .find(|index| index.name == "idx_error_events_project_visitor_timestamp")
+            .expect("the person index on error events is built");
+        assert_eq!(
+            index.create_sql(),
+            "CREATE INDEX IF NOT EXISTS idx_error_events_project_visitor_timestamp ON error_events \
+             (project_id, visitor_id, timestamp DESC) WITH (timescaledb.transaction_per_chunk) \
+             WHERE visitor_id IS NOT NULL"
+        );
+    }
+
+    /// The index builds on an install whose error events are already
+    /// compressed, one chunk per transaction, without decompressing them.
+    #[tokio::test]
+    async fn the_error_events_visitor_index_builds_over_compressed_chunks() -> anyhow::Result<()> {
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(test_db) => test_db,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping compressed hypertable index test: {error}");
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        // Foreign keys are not what this test is about: rows referencing no
+        // project or group are enough to fill and compress a chunk.
+        test_db
+            .db
+            .execute_unprepared(
+                "SET session_replication_role = replica; \
+                 INSERT INTO error_events (error_group_id, project_id, visitor_id, fingerprint_hash, \
+                                           timestamp, exception_type, source, created_at) \
+                 SELECT 1, 1, v, 'fp', now() - interval '30 days' + v * interval '1 minute', \
+                        'TypeError', 'custom', now() \
+                 FROM generate_series(1, 50) v; \
+                 SET session_replication_role = DEFAULT; \
+                 SELECT compress_chunk(c) FROM show_chunks('error_events') c;",
+            )
+            .await?;
+        let compressed = test_db
+            .query_sql(
+                "SELECT 1 FROM timescaledb_information.chunks \
+                 WHERE hypertable_name = 'error_events' AND is_compressed",
+            )
+            .await?;
+        assert!(!compressed.is_empty(), "the chunk is compressed");
+
+        let index = REFERENCE_INDEXES
+            .iter()
+            .find(|index| index.name == "idx_error_events_project_visitor_timestamp")
+            .ok_or_else(|| anyhow::anyhow!("index missing"))?;
+        test_db.db.execute_unprepared(&index.create_sql()).await?;
+
+        let built = test_db
+            .query_sql(
+                "SELECT 1 FROM pg_indexes \
+                 WHERE tablename = 'error_events' \
+                   AND indexname = 'idx_error_events_project_visitor_timestamp'",
+            )
+            .await?;
+        assert_eq!(built.len(), 1, "the index exists on the hypertable");
+        let rows = test_db
+            .query_sql("SELECT count(*) FROM error_events WHERE project_id = 1 AND visitor_id = 7")
+            .await?;
+        assert_eq!(rows.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn visitors_are_indexed_by_email_and_customer_ref_for_person_search() {
+        let sql = |name: &str| {
+            REFERENCE_INDEXES
+                .iter()
+                .find(|index| index.name == name)
+                .map(ReferenceIndex::create_sql)
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            sql("idx_visitor_project_email"),
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_visitor_project_email ON visitor \
+             (project_id, lower(custom_data ->> 'email')) \
+             WHERE (custom_data ->> 'email') IS NOT NULL"
+        );
+        assert_eq!(
+            sql("idx_visitor_project_customer_ref"),
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_visitor_project_customer_ref ON visitor \
+             (project_id, (custom_data ->> 'customer_ref')) \
+             WHERE (custom_data ->> 'customer_ref') IS NOT NULL"
+        );
+    }
+
+    #[test]
     fn reference_indexes_are_partial_except_last_seen_and_names_are_unique() {
         for index in REFERENCE_INDEXES {
             let sql = index.create_sql();
-            let partial = sql.contains(&format!("WHERE {} IS NOT NULL", index.column));
-            assert_eq!(partial, index.column != "last_seen", "{sql}");
+            let condition = match index.predicate {
+                Some(predicate) => format!("WHERE {predicate}"),
+                None => format!("WHERE {} IS NOT NULL", index.column),
+            };
+            let partial = sql.contains(&condition);
+            // A unique index covers every row: a partial one would let a
+            // number repeat among the rows it leaves out.
+            assert_eq!(
+                partial,
+                index.column != "last_seen" && !index.unique,
+                "{sql}"
+            );
             assert!(sql.contains("IF NOT EXISTS"), "{sql}");
         }
         let mut names: Vec<_> = REFERENCE_INDEXES.iter().map(|i| i.name).collect();

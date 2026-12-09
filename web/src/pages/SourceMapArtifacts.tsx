@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import { PageHeader } from '@temps-sdk/ds'
 import type { ProjectResponse } from '@/api/client'
+import { ProguardMappings } from '@/components/error-tracking/ProguardMappings'
 import { SourceMaps } from '@/components/error-tracking/SourceMaps'
 import { DeploymentTokensSettings } from '@/components/project/settings/DeploymentTokensSettings'
 
@@ -11,10 +12,11 @@ export function SourceMapArtifacts({ project }: { project: ProjectResponse }) {
   return (
     <div className="space-y-6">
       <PageHeader
-        title="Source maps"
-        description="Resolve minified JavaScript with Debug IDs or release source maps. Artifacts are stored and managed by Temps."
+        title="Source maps and mappings"
+        description="Resolve minified JavaScript with Debug IDs or release source maps, and obfuscated Android and JVM stacks with ProGuard/R8 mappings."
       />
       <SourceMaps project={project} />
+      <ProguardMappings project={project} />
     </div>
   )
 }

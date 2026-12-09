@@ -23,6 +23,18 @@ import { enrichVisitorAction } from './enrich.js'
 import { registerAnalyticsKeysCommands } from './keys.js'
 import { registerAnalyticsConversionsCommands } from './conversions.js'
 import { registerAnalyticsIdentityCommands } from './identity.js'
+import { registerAnalyticsPersonsCommands } from './persons.js'
+import { registerAnalyticsImpactCommands } from './impact.js'
+import { registerAnalyticsDropOffCommands } from './drop-off.js'
+import { registerAnalyticsErrorImpactCommands } from './error-impact.js'
+import { registerAnalyticsAiCostCommands } from './ai-cost.js'
+import { registerAnalyticsIncidentImpactCommands } from './incident-impact.js'
+import { registerAnalyticsWhatChangedCommands } from './what-changed.js'
+import { registerAnalyticsCompareCommands } from './compare.js'
+import { registerAnalyticsRetentionCommands } from './retention.js'
+import { registerAnalyticsSavedCommands } from './saved.js'
+import { registerAnalyticsExportCommands } from './export.js'
+import { registerAnalyticsExperimentsCommands } from './experiments.js'
 import { identifyVisitorAction } from './identify.js'
 import { fileDownloads, notFound, outboundLinks } from './auto-events.js'
 
@@ -39,6 +51,18 @@ export function registerAnalyticsCommands(program: Command): void {
   registerAnalyticsKeysCommands(analytics)
   registerAnalyticsConversionsCommands(analytics)
   registerAnalyticsIdentityCommands(analytics)
+  registerAnalyticsPersonsCommands(analytics)
+  registerAnalyticsImpactCommands(analytics)
+  registerAnalyticsDropOffCommands(analytics)
+  registerAnalyticsErrorImpactCommands(analytics)
+  registerAnalyticsExperimentsCommands(analytics)
+  registerAnalyticsAiCostCommands(analytics)
+  registerAnalyticsIncidentImpactCommands(analytics)
+  registerAnalyticsWhatChangedCommands(analytics)
+  registerAnalyticsCompareCommands(analytics)
+  registerAnalyticsRetentionCommands(analytics)
+  registerAnalyticsSavedCommands(analytics)
+  registerAnalyticsExportCommands(analytics)
 
   SCOPE_FILTERS.addTo(
     analytics
@@ -489,6 +513,48 @@ Examples:
   $ temps analytics identity set -p my-site --mode cookieless
   $ temps analytics identity set -p my-site --browser-identify refuse
   $ temps analytics identify enc_AbC123 -p my-site --user-id user_123
+
+  Persons (every visitor identified with one user id):
+  $ temps analytics persons search ada@example.com -p my-site
+  $ temps analytics persons show -p my-site --user-id user_123
+  $ temps analytics persons timeline -p my-site --user-id user_123 --limit 50
+  $ temps analytics capabilities -p my-site
+
+  Why a metric moved (start here):
+  $ temps analytics what-changed -p my-site --metric conversion
+
+  Impact of a change (before and after, with a verdict):
+  $ temps analytics impact -p my-site --deployment 345 --metrics error_rate,p95_latency
+  $ temps analytics impact -p my-site --at 2026-11-20T10:00:00Z --metrics conversion --goal-id 3
+  $ temps analytics deploy-impact -p my-site --metric conversion --goal-id 3
+  $ temps analytics incident-impact -p my-site --alarm 88
+
+  Why sessions leave a funnel at a step:
+  $ temps analytics drop-off 3 -p my-site --step 2
+
+  Errors by who they reach, and whether slow pages convert less:
+  $ temps analytics error-impact -p my-site --page-size 10
+  $ temps analytics page-speed -p my-site --goal-id 3
+
+  Experiments on a flag's variants, with safety checks:
+  $ temps analytics experiments create -p my-site --name "New button" --flag checkout-button --control control --goal-id 3
+  $ temps analytics experiments start 5 -p my-site
+  $ temps analytics experiments results 5 -p my-site
+  $ temps analytics experiments safety-set -p my-site --auto-stop on
+
+  Weekly retention, split by a flag variant:
+  $ temps analytics retention -p my-site --start-event signup --split flag_variant --flag-key checkout-button
+
+  Save a question to run again, then read the path that answers it now:
+  $ temps analytics saved create -p my-site --name "Errors this week" --definition '{"kind":"what_changed","metric":"error_rate","window_hours":168}'
+  $ temps analytics saved list -p my-site
+
+  Download as CSV (streamed, safe to open in a spreadsheet):
+  $ temps analytics export events -p my-site --start 2026-11-01T00:00:00Z -o events.csv
+  $ temps analytics export breakdown country -p my-site --level visitors -o countries.csv
+
+  AI cost per customer and plan (gateway requests tagged user:<user id>):
+  $ temps analytics ai-cost -p my-site --plan pro
 
   Ingest keys (for apps Temps does not deploy):
   $ temps analytics keys list   --project-id 7

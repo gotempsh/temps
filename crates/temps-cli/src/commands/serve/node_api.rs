@@ -853,7 +853,7 @@ mod tests {
     }
 
     /// A node and the node API, both on this release, exchange keys with the
-    /// post-quantum hybrid (ADR-126).
+    /// post-quantum hybrid (ADR-129).
     #[tokio::test]
     async fn a_node_and_the_node_api_agree_on_the_hybrid_key_exchange() {
         let ca = temps_core::node_pki::generate_cluster_ca().unwrap();

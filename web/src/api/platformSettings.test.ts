@@ -163,4 +163,16 @@ describe('buildPlatformSettingsUpdateBody', () => {
 
     expect(body.on_demand_tls).toEqual(onDemandTls)
   })
+
+  test('sends the error spool caps only from the save that edits them', () => {
+    const errorIngest = { spool_max_bytes: 512 * 1024 * 1024, max_attempts: 8 }
+    const stored = { error_ingest: errorIngest } as PlatformSettings
+    expect(
+      buildPlatformSettingsUpdateBody(stored, {}).error_ingest
+    ).toBeUndefined()
+    expect(
+      buildPlatformSettingsUpdateBody(stored, { error_ingest: errorIngest })
+        .error_ingest
+    ).toEqual(errorIngest)
+  })
 })

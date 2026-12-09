@@ -4,6 +4,7 @@
 import { PageHeader } from '@/components/layout/PageContainer'
 import {
   deleteAlertRuleMutation,
+  getErrorSourceControlOptions,
   listAlertRulesOptions,
   updateAlertRuleMutation,
   getProjectsOptions,
@@ -41,19 +42,9 @@ import {
 import { useMemo, useState } from 'react'
 import { Link, useNavigate } from 'react-router'
 import { toast } from 'sonner'
-
-const TRIGGER_TYPES = [
-  { value: 'new_issue', label: 'New issue' },
-  { value: 'regression', label: 'Regression' },
-  { value: 'frequency', label: 'Frequency' },
-  { value: 'new_user', label: 'New user affected' },
-  { value: 'user_count', label: 'User count' },
-  { value: 'status_change', label: 'Status change' },
-] as const
-
-function triggerTypeLabel(type: string): string {
-  return TRIGGER_TYPES.find((t) => t.value === type)?.label ?? type
-}
+import { ruleFilterBadges } from '@/components/error-tracking/alert-rule-actions'
+import { triggerTypeLabel } from '@/components/error-tracking/alert-rule-fires'
+import { LastFired } from '@/components/error-tracking/LastFired'
 
 function priorityVariant(
   priority: string
@@ -115,7 +106,7 @@ export function AlertRulesManagement({
   // even with a single project, to make that scope explicit.
   const showProjectSelector = !fixedProjectId && (projectList?.length ?? 0) > 0
 
-  const navigateToRule = (suffix: 'new' | `${number}/edit`) => {
+  const navigateToRule = (suffix: 'new' | `${number}` | `${number}/edit`) => {
     if (fixedProjectId) {
       navigate(suffix)
       return
@@ -131,6 +122,18 @@ export function AlertRulesManagement({
     }),
     enabled: !!projectId,
   })
+
+  // Only read when a rule opens issues, to flag the ones that cannot.
+  const opensIssues = rules?.some((rule) => rule.open_issue) ?? false
+  const sourceControl = useQuery({
+    ...getErrorSourceControlOptions({ path: { project_id: projectId! } }),
+    enabled: !!projectId && opensIssues,
+    staleTime: 60_000,
+  })
+  const repositoryMissing =
+    sourceControl.data !== undefined && !sourceControl.data.configured
+      ? (sourceControl.data.reason ?? 'No repository is connected')
+      : null
 
   const updateMutation = useMutation({
     ...updateAlertRuleMutation(),
@@ -284,7 +287,7 @@ export function AlertRulesManagement({
             <Card
               key={rule.id}
               className="cursor-pointer hover:border-primary/50 transition-colors"
-              onClick={() => navigateToRule(`${rule.id}/edit`)}
+              onClick={() => navigateToRule(`${rule.id}`)}
             >
               <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
                 <div className="space-y-1 min-w-0 flex-1">
@@ -344,8 +347,36 @@ export function AlertRulesManagement({
                   {rule.error_level_filter && (
                     <Badge variant="secondary">{rule.error_level_filter}</Badge>
                   )}
+                  {ruleFilterBadges(rule).map((label) => (
+                    <Badge key={label} variant="secondary">
+                      {label}
+                    </Badge>
+                  ))}
+                  {rule.open_issue && (
+                    <Badge
+                      variant="outline"
+                      className="gap-1"
+                      title={
+                        repositoryMissing
+                          ? `Cannot open issues: ${repositoryMissing}`
+                          : undefined
+                      }
+                    >
+                      {repositoryMissing && (
+                        <AlertTriangle
+                          className="h-3 w-3 text-amber-600"
+                          aria-label="Cannot open issues"
+                        />
+                      )}
+                      Opens issue
+                    </Badge>
+                  )}
                 </div>
                 <div className="space-y-1 text-xs text-muted-foreground">
+                  <p>
+                    {rule.last_fired_at ? 'Last fired ' : null}
+                    <LastFired rule={rule} />
+                  </p>
                   <p>Cooldown: {rule.cooldown_minutes} min</p>
                   {renderTriggerConfig(rule)}
                 </div>

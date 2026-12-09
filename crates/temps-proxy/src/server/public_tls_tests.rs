@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The key exchange the public HTTPS listener negotiates (ADR-126), measured
+//! The key exchange the public HTTPS listener negotiates (ADR-129), measured
 //! against a real Pingora listener built from [`public_tls_settings`].
 
 use super::public_tls_settings;

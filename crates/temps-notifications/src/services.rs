@@ -2443,6 +2443,25 @@ impl NotificationService {
         self.send_with_batch_key(notification, batch_key).await
     }
 
+    /// Send `notification` like [`Self::send_notification`] and say what
+    /// became of it, for callers that record whether an alert reached
+    /// anyone.
+    pub async fn deliver_notification(
+        &self,
+        notification: Notification,
+    ) -> Result<NotificationOutcome> {
+        let batch_key = Self::get_batch_key(&notification);
+        Ok(
+            match self.deliver_with_batch_key(notification, batch_key).await? {
+                Delivery::Batched => NotificationOutcome::Throttled,
+                Delivery::Sent { accepted: 0, .. } => NotificationOutcome::Undelivered,
+                Delivery::Sent { accepted, .. } => NotificationOutcome::Delivered {
+                    destinations: accepted,
+                },
+            },
+        )
+    }
+
     /// The marker an episode's row carries once its condition cleared
     /// (ADR 068 D5).
     const EPISODE_CLEARED_AT: &'static str = "episode_cleared_at";
@@ -3679,6 +3698,19 @@ impl CoreNotificationService for NotificationService {
         }
     }
 
+    async fn send_notification_confirmed(
+        &self,
+        notification_data: NotificationData,
+    ) -> Result<bool, CoreNotificationError> {
+        let notification = notification_from_core(notification_data);
+        let batch_key = Self::get_batch_key(&notification);
+        let delivery = self
+            .deliver_with_batch_key(notification, batch_key)
+            .await
+            .map_err(|e| CoreNotificationError::SendError(e.to_string()))?;
+        Ok(matches!(delivery, Delivery::Sent { accepted, .. } if accepted > 0))
+    }
+
     async fn open_episode(
         &self,
         batch_key: &str,
@@ -3722,6 +3754,18 @@ impl CoreNotificationService for NotificationService {
 }
 
 /// What became of a notification sent under a batch key.
+/// What became of a notification, from [`NotificationService::deliver_notification`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationOutcome {
+    /// `destinations` accepted it.
+    Delivered { destinations: usize },
+    /// Held back: a similar notification was sent moments ago, and this one
+    /// is counted on it.
+    Throttled,
+    /// No destination accepted it: none is configured, or every one failed.
+    Undelivered,
+}
+
 enum Delivery {
     /// Throttled: counted on the previous row, not sent.
     Batched,
@@ -4276,6 +4320,45 @@ mod tests {
             format!("{:?}", update.values).contains("episode_undelivered_at"),
             "the row is left retryable"
         );
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_send_reports_whether_anyone_received_it() {
+        let test_db = test_database_or_skip!();
+        let service = |cloud: MockManagedNotificationSender| {
+            service_with_managed_sender(
+                test_db.db.clone(),
+                Arc::new(temps_core::EncryptionService::new_from_password(
+                    "confirmed-send-test",
+                )),
+                Arc::new(cloud),
+            )
+        };
+        let data = |title: &str| NotificationData {
+            id: "confirmed-send".into(),
+            title: title.into(),
+            message: "m".into(),
+            notification_type: temps_core::notifications::NotificationType::Warning,
+            priority: temps_core::notifications::NotificationPriority::High,
+            severity: None,
+            timestamp: Utc::now(),
+            metadata: Default::default(),
+            bypass_throttling: false,
+        };
+        let failing = service(MockManagedNotificationSender::failing());
+        let working = service(MockManagedNotificationSender::new(true, true));
+        let (failing, working): (&dyn CoreNotificationService, &dyn CoreNotificationService) =
+            (&failing, &working);
+
+        let lost = failing.send_notification_confirmed(data("lost")).await;
+        assert!(!lost.expect("send"), "every destination failed");
+        let batched = working.send_notification_confirmed(data("lost")).await;
+        assert!(
+            !batched.expect("send"),
+            "throttled behind a send that reached nobody"
+        );
+        let delivered = working.send_notification_confirmed(data("delivered")).await;
+        assert!(delivered.expect("send"));
     }
 
     #[tokio::test]

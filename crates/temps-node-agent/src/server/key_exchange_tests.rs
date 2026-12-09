@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The key exchange the agent's mTLS listener negotiates (ADR-126): the
+//! The key exchange the agent's mTLS listener negotiates (ADR-129): the
 //! post-quantum hybrid with a control plane on this release, a classical
 //! group with one on the previous release.
 
@@ -105,7 +105,7 @@ fn agent_key_exchange(
 }
 
 /// The control plane and a node agent, both on this release, exchange
-/// keys with the post-quantum hybrid (ADR-126).
+/// keys with the post-quantum hybrid (ADR-129).
 #[test]
 fn the_control_plane_and_the_agent_agree_on_the_hybrid_key_exchange() {
     let agent = agent_identity();

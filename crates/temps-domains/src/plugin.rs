@@ -13,7 +13,7 @@ use utoipa::openapi::OpenApi;
 use utoipa::OpenApi as OpenApiTrait;
 
 use crate::{
-    handlers::{self, create_domain_app_state_with_dns, DomainAppState},
+    handlers::{self, DomainAppState},
     tls::{repository::DefaultCertificateRepository, TlsServiceBuilder},
 };
 use temps_dns::services::DnsProviderService;
@@ -145,16 +145,30 @@ impl TempsPlugin for DomainsPlugin {
             let sensitive_action_authorizer =
                 context.require_service::<dyn temps_core::SensitiveActionAuthorizer>();
 
+            // The A/AAAA record an HTTP-01 challenge needs, written through
+            // the ownership-guarded managed-record path at the server's own
+            // detected public address.
+            let address_records = Arc::new(crate::address_record::DomainAddressRecordService::new(
+                Arc::new(crate::address_record::ManagedAddressRecords::new(
+                    dns_provider_service.clone(),
+                    context.require_service::<temps_dns::services::ManagedDnsRecordService>(),
+                )),
+                context
+                    .require_service::<dyn temps_core::server_public_address::ServerPublicAddress>(
+                    ),
+            ));
+
             // Create DomainAppState for handlers
-            let domain_app_state = create_domain_app_state_with_dns(
+            let domain_app_state = Arc::new(DomainAppState {
                 tls_service,
                 repository,
                 domain_service,
-                dns_provider_service,
+                dns_provider_service: Some(dns_provider_service),
                 audit_service,
                 telemetry,
                 sensitive_action_authorizer,
-            );
+                address_records,
+            });
             context.register_service(domain_app_state);
 
             tracing::debug!("Domains plugin services registered successfully");

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { PageHeader } from '@/components/layout/PageContainer'
+import { PageSpeedConversionCard } from '@/components/speed-insights/PageSpeedConversionCard'
 import { TimeRangeFilter } from '@/components/ui/time-range-filter'
 import { resolveTimeRange } from '@/lib/time-range-filter'
 
@@ -1059,6 +1060,13 @@ export function ProjectSpeedInsights({ project }: ProjectSpeedInsightsProps) {
             includeBots={includeBots}
             filters={filters}
             onFilter={addFilter}
+          />
+
+          <PageSpeedConversionCard
+            projectId={project.id}
+            projectSlug={project.slug}
+            startDate={startDate}
+            endDate={endDate}
           />
 
           {/* Targeted recommendations */}

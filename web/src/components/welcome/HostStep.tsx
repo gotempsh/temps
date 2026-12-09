@@ -7,6 +7,10 @@ import { problemDetail } from '@/lib/api-problem'
 import { Button, Callout } from '@temps-sdk/ds'
 import { hostRows } from './host'
 
+/**
+ * Step 4, the last: what this machine runs and whether it can run apps.
+ * Passing it finishes setup.
+ */
 export function HostStep({
   facts,
   isPending,
@@ -88,7 +92,7 @@ export function HostStep({
           aria-describedby={dockerDown ? 'host-blocked' : undefined}
           onClick={() => !dockerDown && !saving && onContinue()}
         >
-          Continue
+          Finish setup
         </Button>
         <Button
           variant="outline"
