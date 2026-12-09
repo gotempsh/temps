@@ -17,7 +17,6 @@ import {
   verifyManagedDomain,
   type HostnamePreviewResponse,
   type ManagedDomainResponse,
-  type UpdateDnsProviderRequest,
 } from '@/api/client'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
@@ -104,13 +103,12 @@ import { useForm } from 'react-hook-form'
 import { RecordScopeField } from '@/components/dns/RecordScopeField'
 import {
   type ProviderEditFormData,
+  providerUpdateBody,
   useProviderEditForm,
 } from '@/components/dns/use-provider-edit-form'
 import {
   describeRecordScope,
-  parseRecordScope,
   recordScopeUnsupportedReason,
-  sameRecordScope,
 } from '@/lib/record-scope'
 import { Link, useNavigate, useParams } from 'react-router'
 import { toast } from 'sonner'
@@ -338,18 +336,14 @@ export default function DnsProviderDetail() {
 
   // Mutations
   const updateProviderMut = useMutation({
-    mutationFn: async (data: Partial<ProviderEditFormData>) => {
-      const scope = parseRecordScope(data.record_scope).entries
-      const body: UpdateDnsProviderRequest = {
-        name: data.name,
-        description: data.description,
-        is_active: data.is_active,
-        // Sent only when it changed, so an edit of the name is not audited
-        // as a change of what the provider may touch.
-        record_scope: sameRecordScope(scope, provider?.record_scope)
-          ? undefined
-          : scope,
-      }
+    mutationFn: async ({
+      draft,
+      openedScope,
+    }: {
+      draft: ProviderEditFormData
+      openedScope: string | undefined
+    }) => {
+      const body = providerUpdateBody(draft, openedScope)
       const response = await updateProvider({ path: { id: providerId }, body })
       return requireDeliveryData(response)
     },
@@ -1203,8 +1197,11 @@ export default function DnsProviderDetail() {
           </DialogHeader>
           <Form {...editForm}>
             <form
-              onSubmit={editForm.handleSubmit((data) =>
-                updateProviderMut.mutate(data)
+              onSubmit={editForm.handleSubmit((draft) =>
+                updateProviderMut.mutate({
+                  draft,
+                  openedScope: editForm.formState.defaultValues?.record_scope,
+                })
               )}
               className="space-y-4"
             >
