@@ -94,6 +94,19 @@ describe('captureReturnTo', () => {
     expect(consumeReturnTo('/dashboard')).toBe('/dashboard')
   })
 
+  test('keeps the device approval through password change and re-login', () => {
+    setLocation('/cli-login/ABCD-1234')
+    captureReturnTo()
+
+    setLocation('/auth/change-password')
+    captureReturnTo()
+    setLocation('/login')
+    captureReturnTo()
+
+    expect(consumeReturnTo()).toBe('/cli-login/ABCD-1234')
+    expect(consumeReturnTo()).toBe('/dashboard')
+  })
+
   test('ignores an auth path that carries a query string', () => {
     setLocation('/login?next=%2Fstorage')
     captureReturnTo()
