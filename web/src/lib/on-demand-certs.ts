@@ -94,8 +94,10 @@ export function errorCategoryLabel(
       return `Rate limit from Let's Encrypt${retry}`
     case 'dns_failure':
       return 'DNS lookup failed for hostname — does it resolve to this server?'
+    case 'unreachable':
+      return "Let's Encrypt could not connect to port 80 — is it open and reachable from the internet?"
     case 'challenge_mismatch':
-      return 'HTTP-01 challenge not served — is port 80 open and reachable?'
+      return 'HTTP-01 challenge not served — something else answered on port 80 (a CDN, tunnel or another web server?)'
     case 'acme_order_expired':
       return 'ACME order expired before validation completed'
     case 'timeout':
