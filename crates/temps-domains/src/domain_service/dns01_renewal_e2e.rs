@@ -294,6 +294,7 @@ async fn scheduled_wildcard_dns01_renewal_through_the_zone_provider_end_to_end()
                 temps_dns::providers::PebbleCredentials { management_url },
             ),
             description: None,
+            record_scope: Vec::new(),
         })
         .await
         .expect("create the DNS provider");

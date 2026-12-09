@@ -22,7 +22,7 @@ import {
 import { cn } from '@/lib/utils'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Network, Rocket } from 'lucide-react'
-import { useEffect, useRef } from 'react'
+import { useLayoutEffect, useRef } from 'react'
 import { Link, useNavigate } from 'react-router'
 import { toast } from 'sonner'
 import { createAndDeploySample } from './sample-deploy-api'
@@ -54,9 +54,12 @@ export function SampleDeployCard({
   const capability = useNodeCapability()
   const cannotSchedule = shouldShowWorkerNodeBanner(capability.data)
   // The request outlives the card: its result arrives even after the user
-  // went elsewhere, and following it then would pull them back here.
+  // went elsewhere, and following it then would pull them back here. A
+  // layout effect, so the flag drops in the commit that removes the card:
+  // a passive cleanup runs in a later task, and a result landing between
+  // the two would still be followed.
   const mounted = useRef(false)
-  useEffect(() => {
+  useLayoutEffect(() => {
     mounted.current = true
     return () => {
       mounted.current = false

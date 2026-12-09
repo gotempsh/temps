@@ -77,6 +77,7 @@ import {
   missingAnswers,
   parsePrincipals,
   planIsCurrent,
+  stepsWithAnswers,
   privateDnsWarning,
   SIGN_IN_GATES,
   stalePlan,
@@ -397,6 +398,12 @@ function PlanForm({
   }, [options, form, params.way])
   const option = options.find((o) => o.kind === chosen)
   const fields = (option?.fields ?? []).filter((f) => f.key !== 'address')
+  // Every option's field labels, so an error on an answer names its field.
+  const fieldLabels = useMemo(
+    () =>
+      new Map(options.flatMap((o) => o.fields.map((f) => [f.key, f.label]))),
+    [options]
+  )
 
   const apply = useMutation({
     ...applyEnvironmentReachabilityMutation(),
@@ -725,7 +732,7 @@ function PlanForm({
               name="values"
               render={() => (
                 <FormItem>
-                  <FormMessage />
+                  <FormMessage label={(key) => fieldLabels.get(key)} />
                 </FormItem>
               )}
             />
@@ -780,7 +787,7 @@ function PlanForm({
                     className="space-y-1.5 text-sm"
                     aria-label="What Temps will do"
                   >
-                    {option.steps.map((step, index) => (
+                    {stepsWithAnswers(option, answers).map((step, index) => (
                       <li key={`${step.kind}-${index}`} className="flex gap-2">
                         <span
                           aria-hidden="true"

@@ -6,6 +6,7 @@ import { requireAuth } from '../../config/store.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
 import {
   listDomains as listDomainsApi,
+  getDomainByHost,
   createDomain,
   deleteDomain,
   provisionDomain,
@@ -18,11 +19,14 @@ import {
   cancelDomainOrder,
   setupDnsChallenge as setupDnsChallengeApi,
   getHttpChallengeDebug,
+  getAddressRecordPlan,
+  createAddressRecord,
   listRenewalAttempts as listRenewalAttemptsApi,
   listDnsProviders,
   listManagedDomains,
 } from '../../api/sdk.gen.js'
 import type {
+  AddressRecordPlan,
   DomainResponse,
   AcmeOrderResponse,
   RenewalAttemptResponse,
@@ -38,19 +42,18 @@ import { chooseDns01Route, waitForTxt, type Dns01Route, type ProviderZones } fro
 import { fieldFlags } from '../../lib/endpoint.js'
 import type { ListDomainsData, ListOrdersData } from '../../api/types.gen.js'
 
-// Exact match only — a case-insensitive or partial match here would let
-// `domains ssl`/`domains status` silently target the wrong domain.
-export function findDomainByName(domains: DomainResponse[], domainName: string): number | null {
-  const domain = domains.find((d) => d.domain === domainName)
-  return domain?.id ?? null
-}
-
-// Helper function to find domain ID by domain name
+// Looks the domain up by its exact name on the server, so a domain past the
+// first page of `domains list` is still found and `domains ssl`/`status`/
+// `address-record` never target a near match. Not found is null; any other
+// failure is an error, never mistaken for "not found".
 async function findDomainIdByName(domainName: string): Promise<number | null> {
-  const { data, error } = await listDomainsApi({ client })
-  if (error || !data?.domains) return null
-
-  return findDomainByName(data.domains, domainName)
+  const { data, error, response } = await getDomainByHost({
+    client,
+    path: { hostname: domainName },
+  })
+  if (response?.status === 404) return null
+  if (error) throw new Error(getErrorMessage(error))
+  return data?.id ?? null
 }
 
 // The ACME TXT record for a wildcard domain (`*.example.com`) is always
@@ -248,6 +251,35 @@ export function registerDomainsCommands(program: Command): void {
     .requiredOption('-d, --domain <domain>', 'Domain name')
     .option('--json', 'Output in JSON format')
     .action(httpChallengeDebug)
+
+  domains
+    .command('address-record')
+    .description(
+      'Show, or create with --create, the A record an HTTP-01 challenge needs, through the DNS provider that manages the zone',
+    )
+    .requiredOption('-d, --domain <domain>', 'Domain name')
+    .option('--create', 'Create the record (never overwrites a record Temps does not own)')
+    .option('--proxied', 'Proxy the record through the provider (default: DNS only, which HTTP-01 needs)')
+    .option('--json', 'Output in JSON format')
+    .action(addressRecord)
+}
+
+interface AddressRecordOptions {
+  domain: string
+  create?: boolean
+  proxied?: boolean
+  json?: boolean
+}
+
+/**
+ * What the plan says Temps would do, or why it cannot, as one line. Pure, so
+ * the wording of each availability is tested.
+ */
+export function addressRecordPlanLine(plan: AddressRecordPlan): string {
+  if (plan.availability === 'ready') {
+    return `${plan.provider?.name ?? 'The DNS provider'} can create ${plan.record_type} ${plan.name} → ${plan.value} in zone ${plan.zone}.`
+  }
+  return plan.reason ?? `Temps cannot create the record (${plan.availability}).`
 }
 
 const DOMAIN_LIST_QUERY = fieldFlags<NonNullable<ListDomainsData['query']>>(
@@ -1044,5 +1076,66 @@ async function httpChallengeDebug(options: HttpDebugOptions): Promise<void> {
     info('Create an order first: temps domains orders create --domain-id <id>')
   }
 
+  newline()
+}
+
+// --- HTTP-01 address record ---
+
+async function addressRecord(options: AddressRecordOptions): Promise<void> {
+  await requireAuth()
+  await setupClient()
+
+  const domainId = await withSpinner('Finding domain...', async () => findDomainIdByName(options.domain))
+  if (domainId === null) {
+    throw new Error(`Domain ${options.domain} not found. List domains with: temps domains list`)
+  }
+
+  if (options.create) {
+    const created = await withSpinner(`Creating the address record for ${options.domain}...`, async () => {
+      const { data, error } = await createAddressRecord({
+        client,
+        path: { domain_id: domainId },
+        body: { proxied: options.proxied ?? false },
+      })
+      if (error) throw new Error(getErrorMessage(error))
+      return data
+    })
+    if (options.json) {
+      json(created)
+      return
+    }
+    success(
+      `Created ${created.record_type} ${created.name} → ${created.value}${created.proxied ? ' (proxied)' : ''} with ${created.provider.name} in zone ${created.zone}`,
+    )
+    info(`Once it resolves, verify: temps domains orders finalize --domain-id ${domainId}`)
+    return
+  }
+
+  const plan = await withSpinner(`Checking DNS providers for ${options.domain}...`, async () => {
+    const { data, error } = await getAddressRecordPlan({ client, path: { domain_id: domainId } })
+    if (error) throw new Error(getErrorMessage(error))
+    return data
+  })
+  if (options.json) {
+    json(plan)
+    return
+  }
+
+  newline()
+  header(`${icons.globe} Address record: ${plan.name}`)
+  keyValue('Record', `${plan.record_type} ${plan.name} → ${plan.value ?? colors.muted('unknown address')}`)
+  if (plan.provider) keyValue('Provider', `${plan.provider.name} (${plan.provider.provider_type})`)
+  if (plan.zone) keyValue('Zone', plan.zone)
+  if (plan.record_scope.length > 0) keyValue('Record Scope', plan.record_scope.join(', '))
+  newline()
+  if (plan.availability === 'ready') {
+    info(addressRecordPlanLine(plan))
+    if (plan.proxy.note) info(plan.proxy.note)
+    info(`Create it: temps domains address-record --domain ${options.domain} --create`)
+  } else {
+    warning(addressRecordPlanLine(plan))
+    info('Or add the record above at your DNS host.')
+    if (plan.setup_path) info(`Fix it in the console: ${plan.setup_path}`)
+  }
   newline()
 }

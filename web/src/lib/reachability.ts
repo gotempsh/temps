@@ -431,9 +431,15 @@ export function defaultOption(options: PlanOption[]): PlanOption | undefined {
  * as a list of numbers; text list fields as a list of strings. Blank answers
  * are left out.
  */
+/**
+ * What the user typed for an option's setup fields, by field key. A key can
+ * be there with no value: a field shown and never answered.
+ */
+export type SetupAnswers = Readonly<Partial<Record<string, string>>>
+
 export function applyValues(
   fields: SetupField[],
-  answers: Record<string, string>,
+  answers: SetupAnswers,
   address: string | null | undefined
 ): Record<string, string | number | number[] | string[]> {
   const values: Record<string, string | number | number[] | string[]> = {}
@@ -496,7 +502,7 @@ export function toggleId(value: string | undefined, id: number): string {
 /** The required fields still unanswered, by label. */
 export function missingAnswers(
   fields: SetupField[],
-  answers: Record<string, string>
+  answers: SetupAnswers
 ): string[] {
   return fields
     .filter((f) => f.required && !answers[f.key]?.trim())
@@ -585,7 +591,7 @@ export function planGate(
  */
 export function accessPolicyMissing(
   fields: SetupField[],
-  answers: Record<string, string>
+  answers: SetupAnswers
 ): string | null {
   const asks = fields.some(
     (f) => f.key === 'access_emails' || f.key === 'access_email_domains'
@@ -659,4 +665,33 @@ function principalOf(value: string): TailnetPrincipal | null {
     // eslint-disable-next-line no-control-regex
     !/[\u0000-\u001f\u007f]/.test(value)
   return ok ? { kind: 'login', value } : null
+}
+
+/** The setup field asking whether the record is proxied (`FIELD_DNS_PROXY`). */
+export const DNS_PROXY_FIELD = 'dns_proxy'
+
+/**
+ * The steps an option will take, as answered so far: when the proxy
+ * question is answered with something other than the plan's default, the
+ * DNS record step says which (the plan labelled it with the default, and
+ * the server applies the answer).
+ */
+export function stepsWithAnswers(
+  option: PlanOption,
+  answers: Record<string, string | undefined> | undefined
+): PlanOption['steps'] {
+  const field = option.fields.find((f) => f.key === DNS_PROXY_FIELD)
+  const answer = answers?.[DNS_PROXY_FIELD]?.trim()
+  if (!field || !answer || answer === field.placeholder) return option.steps
+  if (field.kind.type !== 'choice') return option.steps
+  const choice = field.kind.choices.find((c) => c.value === answer)
+  if (!choice) return option.steps
+  return option.steps.map((step) =>
+    step.kind === 'set_dns_record'
+      ? {
+          ...step,
+          label: `${step.label.replace(/\s*\([^()]*\)$/, '')} (${choice.label})`,
+        }
+      : step
+  )
 }

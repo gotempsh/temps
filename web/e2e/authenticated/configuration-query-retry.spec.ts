@@ -141,6 +141,7 @@ test('Retry DNS providers restores the configured provider and clears the lookup
     provider_type: 'cloudflare',
     credentials: {},
     flat_hostnames_supported: true,
+    record_scope: [],
     is_active: true,
     created_at: timestamp,
     updated_at: timestamp,

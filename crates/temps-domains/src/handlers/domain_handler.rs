@@ -577,6 +577,8 @@ impl From<DomainServiceError> for Problem {
         list_orders,
         get_http_challenge_debug,
         setup_dns_challenge,
+        super::address_record::get_address_record_plan,
+        super::address_record::create_address_record,
         list_on_demand_certs,
         get_on_demand_cert_status
     ),
@@ -609,7 +611,13 @@ impl From<DomainServiceError> for Problem {
             OnDemandCertAttemptResponse,
             CertStatusResponse,
             ListRenewalAttemptsResponse,
-            RenewalAttemptResponse
+            RenewalAttemptResponse,
+            super::address_record::CreateAddressRecordRequest,
+            crate::address_record::AddressRecordPlan,
+            crate::address_record::AddressRecordAvailability,
+            crate::address_record::AddressRecordProvider,
+            crate::address_record::AddressRecordProxy,
+            crate::address_record::AddressRecordCreated
         )
     ),
     info(
@@ -4064,6 +4072,8 @@ pub fn configure_routes() -> Router<Arc<DomainAppState>> {
         .route("/domains/{domain_id}/order/finalize", post(finalize_order))
         // DNS challenge auto-provisioning
         .route("/domains/{domain_id}/setup-dns", post(setup_dns_challenge))
+        // The A/AAAA record an HTTP-01 challenge needs, through a provider
+        .merge(super::address_record::routes())
         .route("/orders", get(list_orders))
 }
 
@@ -4235,6 +4245,7 @@ mod tests {
             description: None,
             last_used_at: None,
             last_error: None,
+            record_scope: None,
             created_at: now,
             updated_at: now,
         };

@@ -57,6 +57,12 @@ import { toast } from 'sonner'
 import { useUrlSearchText } from '@temps-sdk/ds'
 import { z } from 'zod'
 import { useEnterSubmit } from '@/hooks/useEnterSubmit'
+import { RecordScopeField } from '@/components/dns/RecordScopeField'
+import {
+  parseRecordScope,
+  recordScopeSchema,
+  recordScopeUnsupportedReason,
+} from '@/lib/record-scope'
 import {
   BunnyIcon,
   AwsRoute53Icon,
@@ -69,6 +75,9 @@ import {
 } from '@/components/icons/DnsProviderIcons'
 
 type DnsProviderType = Exclude<ApiDnsProviderType, 'manual' | 'pebble'>
+
+/** The fields the basic information step shows, validated on Next. */
+const INFO_STEP_FIELDS: ['name', 'record_scope'] = ['name', 'record_scope']
 
 // Provider info for the selection step
 interface ProviderInfo {
@@ -83,6 +92,7 @@ interface ProviderInfo {
 const cloudflareFormSchema = z.object({
   name: z.string().min(1, 'Name is required'),
   description: z.string().optional(),
+  record_scope: recordScopeSchema,
   api_token: z.string().min(1, 'API token is required'),
   account_id: z.string().optional(),
 })
@@ -92,6 +102,7 @@ type CloudflareFormData = z.infer<typeof cloudflareFormSchema>
 const bunnyFormSchema = z.object({
   name: z.string().trim().min(1, 'Name is required'),
   description: z.string().optional(),
+  record_scope: recordScopeSchema,
   api_key: z.string().trim().min(1, 'API key is required'),
 })
 type BunnyFormData = z.infer<typeof bunnyFormSchema>
@@ -100,6 +111,7 @@ type BunnyFormData = z.infer<typeof bunnyFormSchema>
 const namecheapFormSchema = z.object({
   name: z.string().min(1, 'Name is required'),
   description: z.string().optional(),
+  record_scope: recordScopeSchema,
   api_user: z.string().min(1, 'API user is required'),
   api_key: z.string().min(1, 'API key is required'),
   client_ip: z.string().optional(),
@@ -112,6 +124,7 @@ type NamecheapFormData = z.infer<typeof namecheapFormSchema>
 const route53FormSchema = z.object({
   name: z.string().min(1, 'Name is required'),
   description: z.string().optional(),
+  record_scope: recordScopeSchema,
   access_key_id: z.string().min(1, 'Access Key ID is required'),
   secret_access_key: z.string().min(1, 'Secret Access Key is required'),
   session_token: z.string().optional(),
@@ -124,6 +137,7 @@ type Route53FormData = z.infer<typeof route53FormSchema>
 const digitaloceanFormSchema = z.object({
   name: z.string().min(1, 'Name is required'),
   description: z.string().optional(),
+  record_scope: recordScopeSchema,
   api_token: z.string().min(1, 'API token is required'),
 })
 
@@ -133,6 +147,7 @@ type DigitalOceanFormData = z.infer<typeof digitaloceanFormSchema>
 const gcpFormSchema = z.object({
   name: z.string().min(1, 'Name is required'),
   description: z.string().optional(),
+  record_scope: recordScopeSchema,
   service_account_email: z.string().email('Valid email is required'),
   private_key: z.string().min(1, 'Private key is required'),
   project_id: z.string().min(1, 'Project ID is required'),
@@ -144,6 +159,7 @@ type GcpFormData = z.infer<typeof gcpFormSchema>
 const azureFormSchema = z.object({
   name: z.string().min(1, 'Name is required'),
   description: z.string().optional(),
+  record_scope: recordScopeSchema,
   tenant_id: z.string().min(1, 'Tenant ID is required'),
   client_id: z.string().min(1, 'Client ID is required'),
   client_secret: z.string().min(1, 'Client Secret is required'),
@@ -157,6 +173,7 @@ type AzureFormData = z.infer<typeof azureFormSchema>
 const powerdnsFormSchema = z.object({
   name: z.string().trim().min(1, 'Name is required'),
   description: z.string().optional(),
+  record_scope: recordScopeSchema,
   api_url: z
     .string()
     .trim()
@@ -387,6 +404,7 @@ export function AddDnsProvider() {
     defaultValues: {
       name: '',
       description: '',
+      record_scope: '',
       api_token: '',
       account_id: '',
     },
@@ -394,7 +412,7 @@ export function AddDnsProvider() {
 
   const bunnyForm = useForm<BunnyFormData>({
     resolver: zodResolver(bunnyFormSchema),
-    defaultValues: { name: '', description: '', api_key: '' },
+    defaultValues: { name: '', description: '', record_scope: '', api_key: '' },
   })
 
   const namecheapForm = useForm<NamecheapFormData>({
@@ -402,6 +420,7 @@ export function AddDnsProvider() {
     defaultValues: {
       name: '',
       description: '',
+      record_scope: '',
       api_user: '',
       api_key: '',
       client_ip: '',
@@ -414,6 +433,7 @@ export function AddDnsProvider() {
     defaultValues: {
       name: '',
       description: '',
+      record_scope: '',
       access_key_id: '',
       secret_access_key: '',
       session_token: '',
@@ -426,6 +446,7 @@ export function AddDnsProvider() {
     defaultValues: {
       name: '',
       description: '',
+      record_scope: '',
       api_token: '',
     },
   })
@@ -435,6 +456,7 @@ export function AddDnsProvider() {
     defaultValues: {
       name: '',
       description: '',
+      record_scope: '',
       service_account_email: '',
       private_key: '',
       project_id: '',
@@ -446,6 +468,7 @@ export function AddDnsProvider() {
     defaultValues: {
       name: '',
       description: '',
+      record_scope: '',
       tenant_id: '',
       client_id: '',
       client_secret: '',
@@ -459,6 +482,7 @@ export function AddDnsProvider() {
     defaultValues: {
       name: '',
       description: '',
+      record_scope: '',
       api_url: '',
       api_key: '',
       server_id: '',
@@ -513,32 +537,33 @@ export function AddDnsProvider() {
       }
       setCurrentStep('info')
     } else if (currentStep === 'info') {
-      // Validate name field based on provider type
+      // Validate this step's fields (name and record scope) before
+      // moving on, so a bad scope is shown where it was typed.
       let nameValid = false
       switch (providerType) {
         case 'cloudflare':
-          nameValid = await cloudflareForm.trigger('name')
+          nameValid = await cloudflareForm.trigger(INFO_STEP_FIELDS)
           break
         case 'bunny':
-          nameValid = await bunnyForm.trigger('name')
+          nameValid = await bunnyForm.trigger(INFO_STEP_FIELDS)
           break
         case 'namecheap':
-          nameValid = await namecheapForm.trigger('name')
+          nameValid = await namecheapForm.trigger(INFO_STEP_FIELDS)
           break
         case 'route53':
-          nameValid = await route53Form.trigger('name')
+          nameValid = await route53Form.trigger(INFO_STEP_FIELDS)
           break
         case 'digitalocean':
-          nameValid = await digitaloceanForm.trigger('name')
+          nameValid = await digitaloceanForm.trigger(INFO_STEP_FIELDS)
           break
         case 'gcp':
-          nameValid = await gcpForm.trigger('name')
+          nameValid = await gcpForm.trigger(INFO_STEP_FIELDS)
           break
         case 'azure':
-          nameValid = await azureForm.trigger('name')
+          nameValid = await azureForm.trigger(INFO_STEP_FIELDS)
           break
         case 'powerdns':
-          nameValid = await powerdnsForm.trigger('name')
+          nameValid = await powerdnsForm.trigger(INFO_STEP_FIELDS)
           break
       }
       if (nameValid) {
@@ -566,6 +591,7 @@ export function AddDnsProvider() {
       name: data.name,
       provider_type: 'cloudflare',
       description: data.description || null,
+      record_scope: parseRecordScope(data.record_scope).entries,
       credentials,
     }
     createProviderMut.mutate(request)
@@ -577,6 +603,7 @@ export function AddDnsProvider() {
       name: data.name,
       provider_type: 'bunny',
       description: data.description || null,
+      record_scope: parseRecordScope(data.record_scope).entries,
       credentials: { type: 'bunny', api_key: data.api_key },
     })
   }
@@ -594,6 +621,7 @@ export function AddDnsProvider() {
       name: data.name,
       provider_type: 'namecheap',
       description: data.description || null,
+      record_scope: parseRecordScope(data.record_scope).entries,
       credentials,
     }
     createProviderMut.mutate(request)
@@ -612,6 +640,7 @@ export function AddDnsProvider() {
       name: data.name,
       provider_type: 'route53',
       description: data.description || null,
+      record_scope: parseRecordScope(data.record_scope).entries,
       credentials,
     }
     createProviderMut.mutate(request)
@@ -627,6 +656,7 @@ export function AddDnsProvider() {
       name: data.name,
       provider_type: 'digitalocean',
       description: data.description || null,
+      record_scope: parseRecordScope(data.record_scope).entries,
       credentials,
     }
     createProviderMut.mutate(request)
@@ -644,6 +674,7 @@ export function AddDnsProvider() {
       name: data.name,
       provider_type: 'gcp',
       description: data.description || null,
+      record_scope: parseRecordScope(data.record_scope).entries,
       credentials,
     }
     createProviderMut.mutate(request)
@@ -663,6 +694,7 @@ export function AddDnsProvider() {
       name: data.name,
       provider_type: 'azure',
       description: data.description || null,
+      record_scope: parseRecordScope(data.record_scope).entries,
       credentials,
     }
     createProviderMut.mutate(request)
@@ -680,6 +712,7 @@ export function AddDnsProvider() {
       name: data.name,
       provider_type: 'powerdns',
       description: data.description || null,
+      record_scope: parseRecordScope(data.record_scope).entries,
       credentials,
     }
     createProviderMut.mutate(request)
@@ -768,6 +801,7 @@ export function AddDnsProvider() {
                   </FormItem>
                 )}
               />
+              <RecordScopeField control={cloudflareForm.control} />
             </div>
           </Form>
         )
@@ -811,6 +845,7 @@ export function AddDnsProvider() {
                   </FormItem>
                 )}
               />
+              <RecordScopeField control={bunnyForm.control} />
             </div>
           </Form>
         )
@@ -854,6 +889,7 @@ export function AddDnsProvider() {
                   </FormItem>
                 )}
               />
+              <RecordScopeField control={route53Form.control} />
             </div>
           </Form>
         )
@@ -897,6 +933,7 @@ export function AddDnsProvider() {
                   </FormItem>
                 )}
               />
+              <RecordScopeField control={gcpForm.control} />
             </div>
           </Form>
         )
@@ -940,6 +977,7 @@ export function AddDnsProvider() {
                   </FormItem>
                 )}
               />
+              <RecordScopeField control={azureForm.control} />
             </div>
           </Form>
         )
@@ -983,6 +1021,7 @@ export function AddDnsProvider() {
                   </FormItem>
                 )}
               />
+              <RecordScopeField control={digitaloceanForm.control} />
             </div>
           </Form>
         )
@@ -1023,6 +1062,7 @@ export function AddDnsProvider() {
                   </FormItem>
                 )}
               />
+              <RecordScopeField control={powerdnsForm.control} />
             </div>
           </Form>
         )
@@ -1065,6 +1105,10 @@ export function AddDnsProvider() {
                     <FormMessage />
                   </FormItem>
                 )}
+              />
+              <RecordScopeField
+                control={namecheapForm.control}
+                unsupportedReason={recordScopeUnsupportedReason('namecheap')}
               />
             </div>
           </Form>
