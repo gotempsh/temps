@@ -6,6 +6,7 @@ import { requireAuth } from '../../config/store.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
 import {
   listDomains as listDomainsApi,
+  getDomainByHost,
   createDomain,
   deleteDomain,
   provisionDomain,
@@ -41,19 +42,18 @@ import { chooseDns01Route, waitForTxt, type Dns01Route, type ProviderZones } fro
 import { fieldFlags } from '../../lib/endpoint.js'
 import type { ListDomainsData, ListOrdersData } from '../../api/types.gen.js'
 
-// Exact match only — a case-insensitive or partial match here would let
-// `domains ssl`/`domains status` silently target the wrong domain.
-export function findDomainByName(domains: DomainResponse[], domainName: string): number | null {
-  const domain = domains.find((d) => d.domain === domainName)
-  return domain?.id ?? null
-}
-
-// Helper function to find domain ID by domain name
+// Looks the domain up by its exact name on the server, so a domain past the
+// first page of `domains list` is still found and `domains ssl`/`status`/
+// `address-record` never target a near match. Not found is null; any other
+// failure is an error, never mistaken for "not found".
 async function findDomainIdByName(domainName: string): Promise<number | null> {
-  const { data, error } = await listDomainsApi({ client })
-  if (error || !data?.domains) return null
-
-  return findDomainByName(data.domains, domainName)
+  const { data, error, response } = await getDomainByHost({
+    client,
+    path: { hostname: domainName },
+  })
+  if (response?.status === 404) return null
+  if (error) throw new Error(getErrorMessage(error))
+  return data?.id ?? null
 }
 
 // The ACME TXT record for a wildcard domain (`*.example.com`) is always
