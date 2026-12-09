@@ -132,12 +132,19 @@ Two code paths build these variables, and both change:
     connections. With no member attached, that removes nothing, so endpoint
     access is scoped to the link instead: linking adds a firewall rule admitting
     that sandbox's network to that cluster's endpoint port, and unlinking (one
-    service or the whole project) removes the rule, closes the endpoint's
-    forwarded connections that came from that network, and terminates the
-    sandbox role's sessions on the cluster and sets it `NOLOGIN`, so a
-    connection opened before the unlink, or credentials the sandbox copied,
-    stop working at once. Relinking re-enables the role. A sandbox with no link
-    to the cluster never has a rule to its endpoint.
+    service or the whole project) removes the rule and closes the endpoint's
+    forwarded connections that came from that network. Without the rule the
+    sandbox cannot reach the endpoint at all, so a connection opened before the
+    unlink ends and credentials it copied are of no use from it. A sandbox with
+    no link to the cluster never has a rule to its endpoint.
+
+    Revocation stays at the network, per sandbox, as it is today; the database
+    role is not disabled on unlink. That role is not per sandbox: every sandbox
+    linked through the same project gets the project namespace's role and
+    database (`issue_sandbox_runtime_env` → `SandboxNamespace::project`), so
+    disabling it, or ending its sessions, would cut off the project's other
+    linked sandboxes, and their next credential refresh would turn it back on.
+    Only a sandbox linked to the cluster directly has a role of its own.
   - *The URL's parameters.* The sandbox `POSTGRES_URL` carries no query string
     today, on purpose (`a_cluster_url_names_only_the_writable_member` asserts
     it), and the variables are resolved again on every command, so a change
@@ -288,6 +295,10 @@ concrete need:
   the data browser, crons), which today each pick addresses with their own code.
 - **A PostgreSQL error message from the endpoint** when it has no target,
   instead of a closed connection.
+- **A database login per sandbox** under a project's shared sandbox database,
+  so a sandbox's credentials could be revoked on their own and not only its
+  network path. It changes the sandbox credential model for every database
+  engine, not only HA clusters.
 
 ## Rejected alternatives
 
@@ -351,7 +362,9 @@ test) passes after each.
    string; a cluster whose members all run on other nodes can be linked from a
    sandbox host that serves its endpoint, and is refused with the reason from
    one that does not; unlinking a sandbox whose only link is an HA cluster
-   removes its endpoint rule and ends a connection it had open; and the
+   removes its endpoint rule and ends a connection it had open; with two
+   sandboxes linked through one project, unlinking one ends its connection and
+   leaves the other connected and able to reconnect; and the
    lost-write test's writer switches to the app's
    URL through the endpoint (D6).
 5. **Existing apps (D4).** The per-cluster list and the redeploy action in the
