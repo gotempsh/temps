@@ -35,8 +35,8 @@ use temps_database::DbConnection;
 use temps_domains::{DefaultCertificateRepository, DomainService, LetsEncryptProvider};
 use temps_entities::{domains, settings};
 use temps_proxy::on_demand_cert::{
-    AcmeOrderBudget, CertProvisionFailure, OnDemandCertConfig, OnDemandCertManager,
-    OnDemandCertProvisioner, OnDemandCertState,
+    attempt_may_run_until, AcmeOrderBudget, CertProvisionFailure, OnDemandCertConfig,
+    OnDemandCertManager, OnDemandCertProvisioner, OnDemandCertState,
 };
 use temps_proxy::CachedPeerTable;
 use tracing::{info, warn};
@@ -379,32 +379,101 @@ async fn seed_state_from_db(
 
     let mut seeds = Vec::with_capacity(rows.len());
     for row in rows {
-        let state = match row.status.as_str() {
-            "on_demand_pending" => OnDemandCertState::Pending,
-            "on_demand_issuing" => OnDemandCertState::Issuing,
-            "on_demand_failed" => {
-                // Mirror the persisted backoff; a failed row with no backoff (or
-                // one already elapsed) seeds epoch 0 so the gate treats it as
-                // "retry allowed" rather than blocking forever.
-                let backoff_until_epoch = row
-                    .on_demand_backoff_until
-                    .map(deadline_epoch_secs)
-                    .unwrap_or(0);
-                OnDemandCertState::Failed {
-                    backoff_until_epoch,
-                }
-            }
-            // Filtered out above; defensively skip anything else.
-            _ => continue,
+        let Some(state) = seed_for_row(&row.status, row.updated_at, row.on_demand_backoff_until)
+        else {
+            continue;
         };
         seeds.push((row.domain, state));
     }
     Ok(seeds)
 }
 
+/// The in-process state a stored on-demand row seeds, or `None` for a status
+/// that is not an on-demand one.
+///
+/// A row still `on_demand_pending` or `on_demand_issuing` at startup belongs
+/// to an attempt that died with the previous process: the job queue and the
+/// task are in memory, and nothing now running will ever finish it. Seeding it
+/// as in progress would hold its host for good, since nothing clears an
+/// in-progress state. It is seeded as a failure that holds the host only until
+/// any attempt that could still be running elsewhere has timed out; starting a
+/// new attempt overwrites the row, so retrying it is safe.
+fn seed_for_row(
+    status: &str,
+    updated_at: chrono::DateTime<chrono::Utc>,
+    backoff_until: Option<chrono::DateTime<chrono::Utc>>,
+) -> Option<OnDemandCertState> {
+    match status {
+        "on_demand_pending" | "on_demand_issuing" => Some(OnDemandCertState::Failed {
+            backoff_until_epoch: attempt_may_run_until(deadline_epoch_secs(updated_at)),
+        }),
+        "on_demand_failed" => {
+            // Mirror the persisted backoff; a failed row with no backoff (or
+            // one already elapsed) seeds epoch 0 so the gate treats it as
+            // "retry allowed" rather than blocking forever.
+            let backoff_until_epoch = backoff_until.map(deadline_epoch_secs).unwrap_or(0);
+            Some(OnDemandCertState::Failed {
+                backoff_until_epoch,
+            })
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn seeded_backoff(status: &str, updated_ago_secs: i64) -> u64 {
+        let updated_at = Utc::now() - ChronoDuration::seconds(updated_ago_secs);
+        match seed_for_row(status, updated_at, None) {
+            Some(OnDemandCertState::Failed {
+                backoff_until_epoch,
+            }) => backoff_until_epoch,
+            other => panic!("{status} seeded {other:?}, not a failure with a deadline"),
+        }
+    }
+
+    /// A row left `pending` or `issuing` by a process that is gone must not
+    /// seed an in-progress state: nothing running now would ever clear it,
+    /// and the host would stay blocked.
+    #[test]
+    fn a_row_left_in_progress_by_a_dead_process_does_not_block_its_host_for_good() {
+        let now = Utc::now().timestamp() as u64;
+        for status in ["on_demand_pending", "on_demand_issuing"] {
+            // Abandoned long ago: the host may be retried straight away.
+            assert!(
+                seeded_backoff(status, 3600) <= now,
+                "{status} row from an hour ago still blocks its host"
+            );
+            // Updated just now: held only until its attempt could have timed out.
+            let fresh = seeded_backoff(status, 0);
+            assert!(fresh > now, "{status} row from now does not hold its host");
+            assert!(
+                fresh <= attempt_may_run_until(now) + 1,
+                "{status} row from now holds its host past an attempt's timeout"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_row_seeds_its_stored_backoff_and_other_statuses_seed_nothing() {
+        let now = Utc::now();
+        let until = now + ChronoDuration::minutes(30);
+        assert_eq!(
+            seed_for_row("on_demand_failed", now, Some(until)),
+            Some(OnDemandCertState::Failed {
+                backoff_until_epoch: deadline_epoch_secs(until)
+            })
+        );
+        assert_eq!(
+            seed_for_row("on_demand_failed", now, None),
+            Some(OnDemandCertState::Failed {
+                backoff_until_epoch: 0
+            })
+        );
+        assert_eq!(seed_for_row("active", now, None), None);
+    }
 
     #[test]
     fn acme_email_is_read_trimmed_from_stored_settings() {

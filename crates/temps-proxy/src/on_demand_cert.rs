@@ -219,7 +219,20 @@ const HOURLY_WINDOW_SECS: u64 = 3600;
 /// `max_concurrent` slots, that many hangs would wedge the feature until process
 /// restart. On timeout we abort the task, record a `timeout` failure with
 /// backoff, and free the permit. (ADR-018 security review, MEDIUM.)
-const ISSUANCE_TIMEOUT_SECS: u64 = 120;
+pub const ISSUANCE_TIMEOUT_SECS: u64 = 120;
+
+/// The first second at which an attempt recorded as in progress at
+/// `updated_epoch` can no longer be running: its timeout, then the time an
+/// aborted task may take to stop. A `domains` row still `on_demand_issuing`
+/// past it belongs to an attempt that died with its process, so startup
+/// seeding holds the host only until then.
+pub fn attempt_may_run_until(updated_epoch: u64) -> u64 {
+    updated_epoch.saturating_add(ISSUANCE_TIMEOUT_SECS + ABORTED_TASK_DRAIN.as_secs())
+}
+
+/// The most orders an hour the cap can count: each of its counts has 16 bits.
+/// A configured cap above it is enforced as this, with a warning.
+pub const MAX_HOURLY_CAP: u32 = 0xFFFF;
 
 /// How long a host whose attempt ended with a certificate is not enqueued
 /// again. It must outlast the certificate loader's negative cache, which keeps
@@ -327,8 +340,17 @@ struct HourlyOrderCap {
 
 impl HourlyOrderCap {
     fn new(cap: u32, now: u64) -> Self {
+        let enforced = u16::try_from(cap).unwrap_or(u16::MAX);
+        if cap > MAX_HOURLY_CAP {
+            warn!(
+                configured_hourly_cap = cap,
+                enforced_hourly_cap = MAX_HOURLY_CAP,
+                "on-demand TLS: the configured hourly cap is above the most the order counter \
+                 holds; enforcing the maximum"
+            );
+        }
         Self {
-            cap: u16::try_from(cap).unwrap_or(u16::MAX),
+            cap: enforced,
             window: AtomicU64::new(
                 CapWindow {
                     start: cap_seconds(now),
@@ -1476,6 +1498,34 @@ mod tests {
         assert_eq!(outcome, EnqueueOutcome::SkippedBackoff);
     }
 
+    /// After a restart, a host whose stored attempt was abandoned (the
+    /// process that ran it is gone) is held only until that attempt could
+    /// have timed out, then retried: nothing is left to clear the hold.
+    #[tokio::test]
+    async fn a_host_seeded_from_an_abandoned_attempt_is_retried_once_it_could_have_timed_out() {
+        let host = "myapp.1.2.3.4.sslip.io";
+        let now = now_epoch_secs();
+        let run = |updated: u64| async move {
+            let (p, _) = fake(true);
+            let rt = empty_route_table();
+            rt.insert_route_for_test(host, route(true));
+            let mgr = manager_with("1.2.3.4.sslip.io", rt, p);
+            mgr.seed_state(vec![(
+                host.to_string(),
+                OnDemandCertState::Failed {
+                    backoff_until_epoch: attempt_may_run_until(updated),
+                },
+            )]);
+            mgr.try_enqueue(host, ip())
+        };
+
+        // Updated just now: an attempt may still be running somewhere.
+        assert_eq!(run(now).await, EnqueueOutcome::SkippedBackoff);
+        // Updated longer ago than a timeout plus the drain: nothing runs.
+        let stale = now - (ISSUANCE_TIMEOUT_SECS + ABORTED_TASK_DRAIN.as_secs() + 1);
+        assert_eq!(run(stale).await, EnqueueOutcome::Enqueued);
+    }
+
     #[tokio::test]
     async fn test_gate_reenqueues_after_backoff_elapsed() {
         let (p, _) = fake(true);
@@ -1737,6 +1787,35 @@ mod tests {
             });
             assert_eq!(taken, 1, "trial {trial}: a cap of one gave {taken} slots");
         }
+    }
+
+    /// A cap above what the counter holds is enforced as that maximum, not
+    /// wrapped or dropped to something lower: 65,535 slots are taken, then
+    /// the next is refused. The cap that fits is enforced as configured.
+    #[test]
+    fn a_cap_above_the_counter_range_is_enforced_as_the_maximum() {
+        let cap = HourlyOrderCap::new(MAX_HOURLY_CAP + 1, 1_000);
+        assert_eq!(u32::from(cap.cap), MAX_HOURLY_CAP);
+        for _ in 0..MAX_HOURLY_CAP {
+            assert!(cap.try_take(1_000).is_ok());
+        }
+        assert!(cap.try_take(1_000).is_err());
+
+        let exact = HourlyOrderCap::new(MAX_HOURLY_CAP, 1_000);
+        assert_eq!(u32::from(exact.cap), MAX_HOURLY_CAP);
+        let small = HourlyOrderCap::new(25, 1_000);
+        assert_eq!(small.cap, 25);
+    }
+
+    /// An attempt recorded at `t` may still be running until its timeout and
+    /// the abort's drain have passed, and not a second longer.
+    #[test]
+    fn an_attempt_may_run_until_its_timeout_and_the_abort_drain_pass() {
+        assert_eq!(
+            attempt_may_run_until(1_000),
+            1_000 + ISSUANCE_TIMEOUT_SECS + ABORTED_TASK_DRAIN.as_secs()
+        );
+        assert_eq!(attempt_may_run_until(u64::MAX), u64::MAX);
     }
 
     /// A slot reserved before a rollover and spent after it is counted in
