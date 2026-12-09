@@ -72,7 +72,7 @@ import {
 const PAGE_SIZE = 20
 const TITLE = 'Volumes'
 const DESCRIPTION =
-  'Keep data such as uploads or a SQLite file across deployments by mounting a volume into every replica.'
+  'Keep data such as uploads or a SQLite file across container deployments.'
 
 /**
  * An environment's volumes (ADR-055 §12): create, attach at a mount path,
@@ -84,10 +84,7 @@ export function EnvironmentVolumesCard({
   project,
 }: {
   environmentId: number
-  project: Pick<
-    ProjectResponse,
-    'preset' | 'source_type' | 'hosting' | 'project_type'
-  >
+  project: Pick<ProjectResponse, 'preset' | 'source_type' | 'hosting'>
 }) {
   let mountsUnavailable: string | null = null
   if (isComposePreset(project.preset ?? '')) {
@@ -98,13 +95,6 @@ export function EnvironmentVolumesCard({
     project.source_type === 'external'
   ) {
     mountsUnavailable = 'Manage storage where this service is hosted.'
-  } else if (
-    project.source_type === 'static_files' ||
-    project.project_type === 'static' ||
-    project.preset === 'static'
-  ) {
-    mountsUnavailable =
-      'Static deployments serve files directly. Attach volumes to a service that runs a container.'
   }
   const isAdmin = useIsInstanceAdmin()
   const queryClient = useQueryClient()
@@ -661,8 +651,8 @@ function StatusView({
   const status = query.data
   if (status.active) {
     return (
-      <Callout tone="success" title="Mounted on the next deployment">
-        The next deployment mounts{' '}
+      <Callout tone="success" title="Mounted on the next container deployment">
+        The next container deployment mounts{' '}
         {status.attached === 1
           ? '1 attached volume'
           : `${status.attached} attached volumes`}
@@ -683,7 +673,8 @@ function StatusView({
         </p>
         {status.attached > 0 && (
           <p className="mt-1">
-            Deployments with attached volumes fail while mounting is disabled.
+            Container deployments with attached volumes fail while mounting is
+            disabled.
           </p>
         )}
         <ActionButton
