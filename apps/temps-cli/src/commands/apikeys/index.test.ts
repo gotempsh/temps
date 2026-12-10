@@ -181,3 +181,70 @@ describe('apikeys create --yes', () => {
     expect(printed.join('\n')).not.toContain('Using the custom role')
   })
 })
+
+describe('apikeys list', () => {
+  const realFetch = globalThis.fetch
+  const savedEnv = { token: process.env.TEMPS_TOKEN, url: process.env.TEMPS_API_URL }
+  const spies: { mockRestore: () => void }[] = []
+  let printed: string[] = []
+
+  const key = (id: number, name: string, status: string) => ({
+    id,
+    name,
+    key_prefix: 'tk_example',
+    role_type: 'reader',
+    permissions: null,
+    is_active: true,
+    status,
+    expiring_soon: false,
+    created_at: '2026-01-01T00:00:00Z',
+    expires_at: '2026-12-08T00:00:00Z',
+    last_used_at: null,
+  })
+
+  beforeEach(() => {
+    printed = []
+    process.env.TEMPS_TOKEN = 'tk_test'
+    process.env.TEMPS_API_URL = 'http://temps.test'
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const request = new Request(input, init)
+      if (request.method !== 'GET' || !new URL(request.url).pathname.endsWith('/api-keys')) {
+        return new Response('no route', { status: 599 })
+      }
+      return new Response(
+        JSON.stringify({
+          api_keys: [key(2, 'ci-runner-1', 'expired'), key(1, 'ci-runner-2', 'active')],
+          total: 45,
+          summary: { active: 30, expired: 10, inactive: 5, expiring_soon: 1, expiring_soon_days: 30 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )
+    }) as typeof fetch
+    const capture = (...args: unknown[]) => { printed.push(args.map(String).join(' ')) }
+    spies.push(spyOn(console, 'log').mockImplementation(capture))
+    spies.push(spyOn(console, 'warn').mockImplementation(capture))
+    spies.push(spyOn(console, 'error').mockImplementation(capture))
+  })
+
+  afterEach(() => {
+    globalThis.fetch = realFetch
+    for (const s of spies.splice(0)) s.mockRestore()
+    if (savedEnv.token === undefined) delete process.env.TEMPS_TOKEN
+    else process.env.TEMPS_TOKEN = savedEnv.token
+    if (savedEnv.url === undefined) delete process.env.TEMPS_API_URL
+    else process.env.TEMPS_API_URL = savedEnv.url
+  })
+
+  test('an enabled key past its expiry is listed as expired, with the total across pages', async () => {
+    const program = new Command()
+    program.exitOverride()
+    registerApiKeysCommands(program)
+    await program.parseAsync(['apikeys', 'list'], { from: 'user' })
+
+    const output = printed.join('\n')
+    const expiredRow = output.split('\n').find((line) => line.includes('ci-runner-1')) ?? ''
+    expect(expiredRow).toContain('expired')
+    expect(expiredRow).not.toContain('active')
+    expect(output).toContain('2 of 45')
+  })
+})

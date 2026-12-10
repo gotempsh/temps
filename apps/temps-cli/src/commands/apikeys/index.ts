@@ -208,6 +208,7 @@ async function listApiKeysAction(options: { json?: boolean }): Promise<void> {
   })
 
   const keys = keysData?.api_keys ?? []
+  const total = keysData?.total ?? keys.length
 
   if (options.json) {
     json(keys)
@@ -215,7 +216,11 @@ async function listApiKeysAction(options: { json?: boolean }): Promise<void> {
   }
 
   newline()
-  header(`${icons.info} API Keys (${keys.length})`)
+  header(
+    total > keys.length
+      ? `${icons.info} API Keys (${keys.length} of ${total}; use --page for more)`
+      : `${icons.info} API Keys (${total})`
+  )
 
   if (keys.length === 0) {
     info('No API keys found')
@@ -229,7 +234,8 @@ async function listApiKeysAction(options: { json?: boolean }): Promise<void> {
     { header: 'Name', key: 'name', color: (v) => colors.bold(v) },
     { header: 'Prefix', key: 'key_prefix' },
     { header: 'Role', key: 'role_type' },
-    { header: 'Status', accessor: (k) => k.is_active ? 'active' : 'inactive', color: (v) => statusBadge(v === 'active' ? 'active' : 'inactive') },
+    // The server's status: an enabled key past its expiry is `expired`.
+    { header: 'Status', key: 'status', color: (v) => statusBadge(v) },
     { header: 'Last Used', accessor: (k) => k.last_used_at ? new Date(k.last_used_at).toLocaleDateString() : 'Never' },
     { header: 'Expires', accessor: (k) => k.expires_at ? new Date(k.expires_at).toLocaleDateString() : 'Never' },
   ]
@@ -441,7 +447,7 @@ async function showApiKey(options: ShowOptions): Promise<void> {
   keyValue('Prefix', key.key_prefix)
   if (key.created_by_user_id != null) keyValue('Created by User ID', key.created_by_user_id)
   keyValue('Role', key.role_type)
-  keyValue('Status', key.is_active ? colors.success('Active') : colors.muted('Inactive'))
+  keyValue('Status', statusBadge(key.status))
   if (key.permissions && key.permissions.length > 0) {
     keyValue('Permissions', key.permissions.join(', '))
   }
