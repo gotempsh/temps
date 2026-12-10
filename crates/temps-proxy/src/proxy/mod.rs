@@ -721,6 +721,9 @@ pub struct LoadBalancer {
     /// The control plane's private path (ADR-115 D3). `None` outside
     /// `temps serve`: nothing is ever served privately here then.
     private_ingress: Option<Arc<PrivateIngressPath>>,
+    /// The reachability observer's pending one-time challenges (#2003).
+    /// `None` outside `temps serve`, where no measurement runs in process.
+    reach_challenges: Option<Arc<temps_core::public_reach::ReachChallenges>>,
 }
 
 /// Status recorded in proxy logs when the client disconnected before a
@@ -956,6 +959,7 @@ impl LoadBalancer {
             console_unavailable: None,
             gate: None,
             private_ingress: None,
+            reach_challenges: None,
         }
     }
 
@@ -1187,6 +1191,16 @@ impl LoadBalancer {
     /// (ADR-115 D3).
     pub fn with_private_ingress(mut self, path: Option<Arc<PrivateIngressPath>>) -> Self {
         self.private_ingress = path;
+        self
+    }
+
+    /// Answer the reachability observer's one-time challenges from `store`
+    /// (#2003).
+    pub fn with_reach_challenges(
+        mut self,
+        store: Option<Arc<temps_core::public_reach::ReachChallenges>>,
+    ) -> Self {
+        self.reach_challenges = store;
         self
     }
 

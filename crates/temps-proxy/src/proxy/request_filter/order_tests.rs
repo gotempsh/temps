@@ -3489,3 +3489,71 @@ async fn a_dead_direct_address_keeps_the_replica_and_retries_its_published_port(
     assert!(!error.retry(), "a request is replayed once");
     assert!(state.out_of_rotation());
 }
+
+// ── Reachability observer challenges (#2003) ───────────────────────────────
+
+/// The observer's one-time challenge is answered before anything can route
+/// or redirect it: a host forced to HTTPS still answers it on plain HTTP,
+/// under the console host or a bare address, once. Unknown tokens, and the
+/// same token a second time, fall through to the host's normal handling.
+#[tokio::test]
+async fn a_reach_challenge_answers_once_before_the_https_redirect() {
+    let f = fixture();
+    f.route_host(|_, env| env.force_https = Some(true));
+    let store = temps_core::public_reach::ReachChallenges::new();
+    let lb = f.lb.with_reach_challenges(Some(store.clone()));
+    let issued = store.issue().expect("issue a challenge");
+    let path = format!(
+        "{}{}",
+        temps_core::public_reach::REACH_CHALLENGE_PREFIX,
+        issued.token()
+    );
+
+    let reply = send(&lb, &get(&path), CLEAN_IP).await;
+    reply.assert_answered("reach_challenge", "200");
+    assert_eq!(reply.body, issued.nonce());
+    assert!(
+        reply.head.contains("Cache-Control: no-store"),
+        "{}",
+        reply.head
+    );
+
+    // Answered once: a replay is the host's, which redirects to HTTPS.
+    send(&lb, &get(&path), CLEAN_IP)
+        .await
+        .assert_answered("http_to_https_redirect", "301");
+
+    // A second challenge answers under a bare address as the Host.
+    let other = store.issue().expect("issue a challenge");
+    let bare = format!(
+        "{}{}",
+        temps_core::public_reach::REACH_CHALLENGE_PREFIX,
+        other.token()
+    );
+    let reply = send(&lb, &get_on("11.22.33.44", &bare), CLEAN_IP).await;
+    reply.assert_answered("reach_challenge", "200");
+    assert_eq!(reply.body, other.nonce());
+
+    // An unknown token is not answered here.
+    let unknown = format!(
+        "{}not-a-pending-token",
+        temps_core::public_reach::REACH_CHALLENGE_PREFIX
+    );
+    send(&lb, &get(&unknown), CLEAN_IP)
+        .await
+        .assert_answered("http_to_https_redirect", "301");
+}
+
+/// A proxy with no store (split topology) never answers the path.
+#[tokio::test]
+async fn without_a_store_the_reach_path_is_the_hosts() {
+    let f = fixture();
+    f.route_host(|_, env| env.force_https = Some(true));
+    let path = format!(
+        "{}anything",
+        temps_core::public_reach::REACH_CHALLENGE_PREFIX
+    );
+    send(&f.lb, &get(&path), CLEAN_IP)
+        .await
+        .assert_answered("http_to_https_redirect", "301");
+}
