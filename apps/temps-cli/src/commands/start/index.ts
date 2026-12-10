@@ -34,6 +34,7 @@ import {
   LOCAL_ADMIN_EMAIL,
   LOCAL_CONTEXT,
   StartError,
+  clickhouseOf,
   clickhousePortCandidates,
   consoleApiUrl,
   consolePortCandidates,
@@ -95,6 +96,8 @@ interface StartOptions {
   email?: string
   makeDefault?: boolean
   json?: boolean
+  /** False with `--no-clickhouse`: a fresh install keeps logs, analytics and traces in its TimescaleDB. */
+  clickhouse?: boolean
 }
 
 interface StopOptions {
@@ -298,21 +301,26 @@ async function adminEmailFor(options: StartOptions): Promise<string> {
   return parseAdminEmail(answer)
 }
 
-/** A fresh install's state, ClickHouse included. */
+/** A fresh install's state, with ClickHouse unless `--no-clickhouse` asked for none. */
 export async function freshState(options: StartOptions, target: string, adminEmail: string): Promise<LocalState> {
   const preferred = options.port === undefined ? undefined : parsePort(options.port)
   const isRoot = typeof process.getuid === 'function' && process.getuid() === 0
   const proxyPort = await pickPort(proxyPortCandidates(preferred, process.platform, isRoot), [], 'apps and console')
   const consolePort = await pickPort(consolePortCandidates(), [proxyPort], 'console API')
   const dbPort = await pickPort(dbPortCandidates(), [proxyPort, consolePort], 'database')
-  const clickhousePort = await pickPort(clickhousePortCandidates(), [proxyPort, consolePort, dbPort], 'ClickHouse')
+  const clickhouse =
+    options.clickhouse === false
+      ? {}
+      : {
+          clickhousePort: await pickPort(clickhousePortCandidates(), [proxyPort, consolePort, dbPort], 'ClickHouse'),
+          clickhousePassword: generateDbPassword(),
+        }
   const version = options.runtimeVersion ?? (await resolveVersion(parseChannel(options.channel), target))
   return {
     version,
     dbPort,
     dbPassword: generateDbPassword(),
-    clickhousePort,
-    clickhousePassword: generateDbPassword(),
+    ...clickhouse,
     proxyPort,
     consolePort,
     adminEmail,
@@ -486,6 +494,8 @@ export function startResult(input: {
     context_active: cli.active,
     api_key_created: cli.minted,
     admin_email: state.adminEmail,
+    // Where request logs, analytics and traces are kept.
+    telemetry_store: clickhouseOf(state) ? 'clickhouse' : 'timescaledb',
     credentials_file: paths.state,
     binary: {
       path: binary.path,
@@ -529,6 +539,7 @@ function printSummary(input: {
     row('Agents', `The Temps skill is not bundled in this build. Add it with \`bunx skills add gotempsh/temps --skill ${BUNDLED_SKILL}\``)
   }
   row('Apps', urls.app('<project>'))
+  row('Logs', `request logs, analytics and traces in ${clickhouseOf(state) ? 'ClickHouse' : 'TimescaleDB'}`)
   console.log()
   console.log(`  ${colors.bold('Next:')} cd into your app and run ${colors.bold('temps up')},`)
   console.log(`        or ask your agent: "Deploy this app to Temps"`)
@@ -651,6 +662,7 @@ export function registerStartCommands(program: Command): void {
     .option('--email <email>', 'Email for the admin account of a fresh install (asked in a terminal; default: admin@localhost)')
     .option('--make-default', 'Make "local" the default CLI context even if another one is active')
     .option('--json', 'Print the result as JSON, for scripts and agents')
+    .option('--no-clickhouse', 'Keep request logs, analytics and traces in the TimescaleDB database instead of a ClickHouse container (fresh install only)')
     .addHelpText(
       'after',
       '\nNeeds Docker (Docker Desktop, OrbStack or Colima). Everything listens on 127.0.0.1 only.\n' +

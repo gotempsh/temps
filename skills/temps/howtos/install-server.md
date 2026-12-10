@@ -108,7 +108,10 @@ Never accept, add or remove a host key yourself. `ssh-keyscan` verifies nothing.
 container for request logs, analytics and traces, the Temps binary, a `temps`
 service), and one question: go ahead, reachable by whom and at
 which address? Offer the choices below that fit, and take what the user says
-over them.
+over them. Say in the same message that ClickHouse is optional: with
+TimescaleDB only, Temps keeps request logs, analytics and traces there, one
+container less. Install ClickHouse unless the user asks for TimescaleDB only,
+then or before.
 
 | Who reaches it | Address | Means |
 |---|---|---|
@@ -387,9 +390,10 @@ echo "database=failed not ready after two minutes"; exit 1
 Expect `database=ready`. If an earlier piece is in the way, tell the user as in
 step 1; never delete it yourself.
 
-Then ClickHouse, which every install gets: Temps keeps request logs, analytics
-and traces there instead of in PostgreSQL. Skip this script only when the user
-asked for no ClickHouse; Temps then keeps them in TimescaleDB. Its settings go
+Then ClickHouse, which every install gets unless the user asked for TimescaleDB
+only: Temps keeps request logs, analytics and traces there instead of in
+PostgreSQL. With TimescaleDB only, skip this script; Temps keeps them in
+TimescaleDB. Its settings go
 in the same `/etc/temps/temps.env`. The image is pinned: a newer one can change
 the wire compression Temps reads.
 

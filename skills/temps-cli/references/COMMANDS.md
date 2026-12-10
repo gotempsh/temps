@@ -26648,6 +26648,7 @@ Run Temps on this computer, sign in the CLI and add the Temps skill for your cod
 | `--email <email>` | Email for the admin account of a fresh install (asked in a terminal; default: admin@localhost) | - | No |
 | `--make-default` | Make "local" the default CLI context even if another one is active | - | No |
 | `--json` | Print the result as JSON, for scripts and agents | - | No |
+| `--no-clickhouse` | Keep request logs, analytics and traces in the TimescaleDB database instead of a ClickHouse container (fresh install only) | - | No |
 
 ## `stop`
 
