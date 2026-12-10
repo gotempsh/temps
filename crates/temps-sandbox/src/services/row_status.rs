@@ -20,13 +20,24 @@ use temps_entities::sandboxes;
 /// Status of a row that is gone for good.
 pub const DESTROYED: &str = "destroyed";
 
+/// Status of a row whose container removal has started but whose row is not
+/// yet `destroyed`: the removal is in flight, timed out on a worker that may
+/// still carry it out, or succeeded while marking the row failed. Set before
+/// the provider is asked to remove anything and cleared only by marking the
+/// row destroyed, so nothing can extend, resume or wake a sandbox whose
+/// files may already be gone. Rows left here are finished by
+/// `SandboxService::finish_pending_removals`.
+pub const REMOVAL_PENDING: &str = "removal_pending";
+
 /// Which current statuses a conditional write accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Expect<'a> {
     /// The row must be in exactly this status.
     Status(&'a str),
-    /// The row must not be destroyed (any live status).
+    /// The row must be live: neither destroyed nor being removed.
     Live,
+    /// The row must not be destroyed yet (any live status, or being removed).
+    NotDestroyed,
     /// The row must be `running` and untouched since `last_activity_at` was
     /// read. For a verdict about a VM reached from a row snapshot: a resume
     /// (or any later activity) moves the timestamp, so a stale verdict cannot
@@ -38,7 +49,8 @@ impl Expect<'_> {
     fn condition(self) -> SimpleExpr {
         match self {
             Expect::Status(status) => sandboxes::Column::Status.eq(status),
-            Expect::Live => sandboxes::Column::Status.ne(DESTROYED),
+            Expect::Live => sandboxes::Column::Status.is_not_in([DESTROYED, REMOVAL_PENDING]),
+            Expect::NotDestroyed => sandboxes::Column::Status.ne(DESTROYED),
             Expect::RunningSince(since) => sandboxes::Column::Status
                 .eq("running")
                 .and(sandboxes::Column::LastActivityAt.eq(since)),
@@ -173,24 +185,40 @@ mod tests {
         assert!(updated.is_none());
     }
 
-    #[tokio::test]
-    async fn live_condition_excludes_destroyed_rows() {
+    async fn condition_sql(expect: Expect<'_>) -> String {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results([Vec::<sandboxes::Model>::new()])
             .into_connection();
-
-        assert!(update_when(&db, stop(7), Expect::Live)
+        assert!(update_when(&db, stop(7), expect)
             .await
             .expect("update")
             .is_none());
-        let sql = db
-            .into_transaction_log()
+        db.into_transaction_log()
             .iter()
             .flat_map(|t| t.statements())
             .map(ToString::to_string)
             .collect::<Vec<_>>()
-            .join("\n");
+            .join("\n")
+    }
+
+    /// A live write (extend, restart, wake) matches neither a destroyed row
+    /// nor one whose removal has started: its files may already be gone.
+    #[tokio::test]
+    async fn live_condition_excludes_destroyed_and_removal_pending_rows() {
+        let sql = condition_sql(Expect::Live).await;
+        assert!(
+            sql.contains(r#""status" NOT IN ('destroyed', 'removal_pending')"#),
+            "{sql}"
+        );
+    }
+
+    /// Starting a removal accepts a row already being removed (a retry), and
+    /// never a destroyed one.
+    #[tokio::test]
+    async fn not_destroyed_condition_accepts_a_removal_in_progress() {
+        let sql = condition_sql(Expect::NotDestroyed).await;
         assert!(sql.contains(r#""status" <> 'destroyed'"#), "{sql}");
+        assert!(!sql.contains("removal_pending"), "{sql}");
     }
 
     #[tokio::test]
