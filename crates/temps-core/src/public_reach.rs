@@ -13,14 +13,17 @@
 //! replayed or cached answer never counts again.
 //!
 //! The proxy consults the store for every request whose path starts with
-//! [`REACH_CHALLENGE_PREFIX`]. While no measurement runs the store is empty
-//! and the check is one atomic load, with no lock. The lock is taken only
-//! while challenges are pending, which is for a few seconds per measurement,
-//! and the store never holds more than [`MAX_PENDING_CHALLENGES`].
+//! [`REACH_CHALLENGE_PREFIX`], without any lock. While no measurement runs
+//! the check is one atomic load. While challenges are pending it scans at
+//! most [`MAX_PENDING_CHALLENGES`] slots, each an atomic pointer, and claims
+//! a matching challenge with one compare-and-swap, so of any number of
+//! concurrent requests for the same token exactly one gets the nonce.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use arc_swap::{ArcSwapOption, Guard};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -60,9 +63,18 @@ struct Pending {
 /// and the proxy in the same process (which answers them).
 #[derive(Default)]
 pub struct ReachChallenges {
-    /// Mirrors `entries.len()`, so an empty store is told without the lock.
+    /// Occupied slots. Raised before a slot is filled and lowered after one
+    /// is emptied, so it never undercounts and an empty store is told by
+    /// one load.
     pending: AtomicUsize,
-    entries: Mutex<Vec<Pending>>,
+    slots: [ArcSwapOption<Pending>; MAX_PENDING_CHALLENGES],
+}
+
+type Loaded = Guard<Option<Arc<Pending>>>;
+
+/// The challenge a loaded slot holds, if any.
+fn held(current: &Loaded) -> Option<&Arc<Pending>> {
+    Option::as_ref(current)
 }
 
 impl std::fmt::Debug for ReachChallenges {
@@ -110,9 +122,8 @@ impl Drop for IssuedChallenge {
 /// Length of a token as issued: `RANDOM_BYTES` in unpadded base64url.
 const TOKEN_LEN: usize = (RANDOM_BYTES * 4).div_ceil(3);
 
-/// Whether `token` could be one this store issued. Checked before taking
-/// the lock, so while a measurement is pending only paths shaped like a
-/// real token contend for it; everything else is rejected lock-free.
+/// Whether `token` could be one this store issued. Checked before scanning,
+/// so anything else is rejected at once.
 fn token_shaped(token: &str) -> bool {
     token.len() == TOKEN_LEN
         && token
@@ -130,14 +141,18 @@ impl ReachChallenges {
         Arc::new(Self::default())
     }
 
-    fn lock(&self) -> MutexGuard<'_, Vec<Pending>> {
-        // The guarded data is a plain list; a panic elsewhere cannot leave it
-        // in a state worse than "some challenges are pending".
-        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn prune(entries: &mut Vec<Pending>, now: Instant) {
-        entries.retain(|entry| entry.expires_at > now);
+    /// Empty `slot` if it still holds `current`. True only for the caller
+    /// that emptied it.
+    fn take(&self, slot: &ArcSwapOption<Pending>, current: &Loaded) -> bool {
+        let Some(expected) = held(current) else {
+            return false;
+        };
+        let previous = slot.compare_and_swap(current, None);
+        let taken = held(&previous).is_some_and(|previous| Arc::ptr_eq(previous, expected));
+        if taken {
+            self.pending.fetch_sub(1, Ordering::AcqRel);
+        }
+        taken
     }
 
     /// Issue a challenge with a fresh random token and nonce.
@@ -148,27 +163,36 @@ impl ReachChallenges {
     fn issue_at(self: &Arc<Self>, now: Instant) -> Result<IssuedChallenge, ReachChallengeError> {
         let token = random_value();
         let nonce = random_value();
-        let mut entries = self.lock();
-        Self::prune(&mut entries, now);
-        if entries.len() >= MAX_PENDING_CHALLENGES {
-            let pending = entries.len();
-            self.pending.store(pending, Ordering::Release);
-            return Err(ReachChallengeError::Full {
-                pending,
-                max: MAX_PENDING_CHALLENGES,
-            });
-        }
-        entries.push(Pending {
+        let entry = Arc::new(Pending {
             token: token.clone(),
             nonce: nonce.clone(),
             expires_at: now + CHALLENGE_TTL,
         });
-        self.pending.store(entries.len(), Ordering::Release);
-        drop(entries);
-        Ok(IssuedChallenge {
-            store: Arc::clone(self),
-            token,
-            nonce,
+        // Free the slots of expired challenges first.
+        for slot in &self.slots {
+            let current = slot.load();
+            if held(&current).is_some_and(|entry| entry.expires_at <= now) {
+                self.take(slot, &current);
+            }
+        }
+        self.pending.fetch_add(1, Ordering::AcqRel);
+        for slot in &self.slots {
+            let current = slot.load();
+            if held(&current).is_none() {
+                let previous = slot.compare_and_swap(&current, Some(Arc::clone(&entry)));
+                if held(&previous).is_none() {
+                    return Ok(IssuedChallenge {
+                        store: Arc::clone(self),
+                        token,
+                        nonce,
+                    });
+                }
+            }
+        }
+        self.pending.fetch_sub(1, Ordering::AcqRel);
+        Err(ReachChallengeError::Full {
+            pending: MAX_PENDING_CHALLENGES,
+            max: MAX_PENDING_CHALLENGES,
         })
     }
 
@@ -185,20 +209,31 @@ impl ReachChallenges {
         if self.pending.load(Ordering::Acquire) == 0 || !token_shaped(token) {
             return None;
         }
-        let mut entries = self.lock();
-        Self::prune(&mut entries, now);
-        let position = entries.iter().position(|entry| {
-            crate::crypto::constant_time_eq(entry.token.as_bytes(), token.as_bytes())
-        });
-        let answer = position.map(|index| entries.swap_remove(index).nonce);
-        self.pending.store(entries.len(), Ordering::Release);
-        answer
+        for slot in &self.slots {
+            let current = slot.load();
+            let Some(entry) = held(&current) else {
+                continue;
+            };
+            if entry.expires_at <= now {
+                self.take(slot, &current);
+                continue;
+            }
+            if crate::crypto::constant_time_eq(entry.token.as_bytes(), token.as_bytes()) {
+                // Losing the race to a concurrent request means it was
+                // answered already.
+                return self.take(slot, &current).then(|| entry.nonce.clone());
+            }
+        }
+        None
     }
 
     fn withdraw(&self, token: &str) {
-        let mut entries = self.lock();
-        entries.retain(|entry| entry.token != token);
-        self.pending.store(entries.len(), Ordering::Release);
+        for slot in &self.slots {
+            let current = slot.load();
+            if held(&current).is_some_and(|entry| entry.token == token) {
+                self.take(slot, &current);
+            }
+        }
     }
 
     /// Challenges pending now, for tests and diagnostics.
@@ -315,5 +350,33 @@ mod tests {
         // A wrong-shaped path is not answered even while one is pending.
         assert_eq!(store.answer(&format!("{REACH_CHALLENGE_PREFIX}x")), None);
         assert_eq!(store.pending(), 1);
+    }
+
+    #[test]
+    fn concurrent_requests_for_one_token_get_one_answer() {
+        let store = ReachChallenges::new();
+        let issued = store.issue().unwrap();
+        let target = path(issued.token());
+        let answers: Vec<Option<String>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..16)
+                .map(|_| scope.spawn(|| store.answer(&target)))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let answered: Vec<_> = answers.into_iter().flatten().collect();
+        assert_eq!(answered, vec![issued.nonce().to_string()]);
+        assert_eq!(store.pending(), 0);
+    }
+
+    #[test]
+    fn expired_challenges_free_their_slots_for_new_ones() {
+        let store = ReachChallenges::new();
+        let start = Instant::now();
+        let held: Vec<_> = (0..MAX_PENDING_CHALLENGES)
+            .map(|_| store.issue_at(start).unwrap())
+            .collect();
+        let later = start + CHALLENGE_TTL + Duration::from_secs(1);
+        assert!(store.issue_at(later).is_ok(), "expired slots are reused");
+        drop(held);
     }
 }
