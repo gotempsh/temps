@@ -17,7 +17,8 @@ Docker volumes and starts a background process.
 
 Always pass `--json` to `start`: the plain output prints the password. Never open
 `credentials_file`. Running `start` again only starts what is stopped; `--email`
-applies to a fresh install only.
+applies to a fresh install only. An install made before `start` ran ClickHouse
+keeps its logs, analytics and traces in PostgreSQL, where its history is.
 
 It signs the CLI in as the context `local` and installs the Temps skill. The
 console and the apps use `http://`. Its options are in

@@ -64,8 +64,9 @@ export interface LocalState {
   dbPort: number
   dbPassword: string
   /**
-   * The local ClickHouse. Absent only in a state written before `temps start`
-   * ran ClickHouse; the next start adds them (`withClickHouse`).
+   * The local ClickHouse, set on a fresh install. An install made before
+   * `temps start` ran ClickHouse has neither and keeps TimescaleDB: switching
+   * it would hide the request logs and traces it already holds there.
    */
   clickhousePort?: number
   clickhousePassword?: string
@@ -497,11 +498,19 @@ export function clickhousePortCandidates(): number[] {
   return out
 }
 
-/** The state's ClickHouse settings, once it has them. */
+/** The state's ClickHouse settings, when it has them. */
 export function clickhouseOf(state: LocalState): { port: number; password: string } | null {
   return state.clickhousePort && state.clickhousePassword
     ? { port: state.clickhousePort, password: state.clickhousePassword }
     : null
+}
+
+/**
+ * Whether this start brings up ClickHouse: only for an install that has it,
+ * and not while its server runs (it already started with what it uses).
+ */
+export function startsClickHouse(state: LocalState, serverRunning: boolean): boolean {
+  return !serverRunning && clickhouseOf(state) !== null
 }
 
 /**

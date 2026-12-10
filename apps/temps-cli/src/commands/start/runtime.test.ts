@@ -29,6 +29,7 @@ import {
   releaseIdentity,
   releaseTarget,
   resolveSkillsScope,
+  startsClickHouse,
   volumeOwnership,
   type WorkloadContainer,
   skillTargets,
@@ -375,6 +376,19 @@ describe('ClickHouse settings', () => {
   test('a state without ClickHouse sets none of them', () => {
     expect(clickhouseEnv(base)).toEqual({})
     expect(clickhouseEnv({ ...base, clickhousePort: 58124 })).toEqual({})
+  })
+
+  test('a fresh install starts its ClickHouse', () => {
+    expect(startsClickHouse({ ...base, clickhousePort: 58123, clickhousePassword: 'c' }, false)).toBe(true)
+  })
+
+  test('an install made before ClickHouse keeps TimescaleDB, where its history is', () => {
+    expect(startsClickHouse(base, false)).toBe(false)
+    expect(clickhouseEnv(base)).toEqual({})
+  })
+
+  test('a running server is left with what it started with', () => {
+    expect(startsClickHouse({ ...base, clickhousePort: 58123, clickhousePassword: 'c' }, true)).toBe(false)
   })
 
   test('ports are tried from 58123, away from the database and console ranges', () => {

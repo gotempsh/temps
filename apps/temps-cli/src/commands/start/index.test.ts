@@ -7,8 +7,8 @@ import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { clearContextDefaultProject, getContext } from '../../config/contexts.js'
-import { carriedDefaultProject, savedDefaultElsewhere, startResult } from './index.js'
-import { localPaths } from './runtime.js'
+import { carriedDefaultProject, freshState, savedDefaultElsewhere, startResult } from './index.js'
+import { clickhouseOf, localPaths } from './runtime.js'
 
 const LOCAL_URL = 'http://127.0.0.1:8700/api'
 const saved = { HOME: process.env.HOME, TEMPS_CONTEXT: process.env.TEMPS_CONTEXT }
@@ -113,4 +113,17 @@ test('start --json names the credentials file and carries no password', () => {
   expect(result.credentials_file).toBe(paths.state)
   expect(result.admin_email).toBe('ada@example.com')
   expect(JSON.stringify(result)).not.toMatch(/secret/)
+})
+
+describe('a fresh install', () => {
+  test('gets ClickHouse, on a port of its own and with its own password', async () => {
+    const state = await freshState({ runtimeVersion: 'v0.1.0-beta.67' }, 'darwin-arm64', 'admin@localhost')
+    const clickhouse = clickhouseOf(state)
+    expect(clickhouse).not.toBeNull()
+    expect(clickhouse!.port).toBeGreaterThanOrEqual(58123)
+    expect(clickhouse!.port).toBeLessThan(58143)
+    expect(new Set([state.proxyPort, state.consolePort, state.dbPort, clickhouse!.port]).size).toBe(4)
+    expect(clickhouse!.password).toMatch(/^[0-9a-f]{48}$/)
+    expect(clickhouse!.password).not.toBe(state.dbPassword)
+  })
 })

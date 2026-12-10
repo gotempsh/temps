@@ -34,7 +34,6 @@ import {
   LOCAL_ADMIN_EMAIL,
   LOCAL_CONTEXT,
   StartError,
-  clickhouseOf,
   clickhousePortCandidates,
   consoleApiUrl,
   consolePortCandidates,
@@ -50,6 +49,7 @@ import {
   proxyPortCandidates,
   releaseTarget,
   resolveSkillsScope,
+  startsClickHouse,
   type LocalPaths,
   type LocalState,
   type SkillsScope,
@@ -298,7 +298,8 @@ async function adminEmailFor(options: StartOptions): Promise<string> {
   return parseAdminEmail(answer)
 }
 
-async function freshState(options: StartOptions, target: string, adminEmail: string): Promise<LocalState> {
+/** A fresh install's state, ClickHouse included. */
+export async function freshState(options: StartOptions, target: string, adminEmail: string): Promise<LocalState> {
   const preferred = options.port === undefined ? undefined : parsePort(options.port)
   const isRoot = typeof process.getuid === 'function' && process.getuid() === 0
   const proxyPort = await pickPort(proxyPortCandidates(preferred, process.platform, isRoot), [], 'apps and console')
@@ -318,31 +319,6 @@ async function freshState(options: StartOptions, target: string, adminEmail: str
     adminPassword: generateAdminPassword(),
     setupComplete: false,
   }
-}
-
-/**
- * An install made before `temps start` ran ClickHouse gets a port and a
- * password for it. A ClickHouse container this state does not know about
- * has a password nobody has, so it is refused rather than reused.
- */
-async function withClickHouse(state: LocalState, paths: LocalPaths): Promise<LocalState> {
-  if (clickhouseOf(state)) return state
-  if ((await containerState(CLICKHOUSE_CONTAINER)) !== 'missing') {
-    throw new StartError(
-      'state',
-      'orphan_clickhouse',
-      `A ${CLICKHOUSE_CONTAINER} container exists but ${paths.state} has no ClickHouse password for it. ` +
-        `Remove it with \`docker rm -f ${CLICKHOUSE_CONTAINER}\` and \`docker volume rm ${CLICKHOUSE_VOLUME}\`, then run \`temps start\` again.`,
-    )
-  }
-  const clickhousePort = await pickPort(
-    clickhousePortCandidates(),
-    [state.proxyPort, state.consolePort, state.dbPort],
-    'ClickHouse',
-  )
-  const updated = { ...state, clickhousePort, clickhousePassword: generateDbPassword() }
-  await writeState(paths, updated)
-  return updated
 }
 
 async function startAction(options: StartOptions): Promise<void> {
@@ -399,10 +375,6 @@ async function startLocked(options: StartOptions, paths: LocalPaths): Promise<vo
       state = { ...state, version: options.runtimeVersion }
       await writeState(paths, state)
     }
-    // A running server keeps the environment it started with: ClickHouse is
-    // added at its next start.
-    if (!running) state = await withClickHouse(state, paths)
-
     const current = state
     const bundled = scope === 'none' ? null : findBundledSkill()
     const skillsBase = scope === 'global' ? homedir() : cwd
@@ -419,7 +391,7 @@ async function startLocked(options: StartOptions, paths: LocalPaths): Promise<vo
             () => ensureDatabase(current),
             (db) => (db.created ? `Database created${db.pulled ? ' (image downloaded)' : ''}` : 'Database started'),
           ),
-      running
+      !startsClickHouse(current, running)
         ? Promise.resolve(null)
         : steps.time(
             'Starting ClickHouse',
