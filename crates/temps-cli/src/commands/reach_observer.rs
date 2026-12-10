@@ -133,7 +133,12 @@ mod tests {
     #[test]
     fn tls_is_required_unless_plain_http_is_explicit() {
         let cli = Cli::try_parse_from(["temps"]).unwrap();
-        let error = cli.command.tls_acceptor().err().expect("refused").to_string();
+        let error = cli
+            .command
+            .tls_acceptor()
+            .err()
+            .expect("refused")
+            .to_string();
         assert!(error.contains("--tls-cert"), "{error}");
 
         let cli = Cli::try_parse_from(["temps", "--plain-http"]).unwrap();
@@ -161,7 +166,12 @@ mod tests {
             "/nonexistent/observer-key.pem",
         ])
         .unwrap();
-        let error = cli.command.tls_acceptor().err().expect("refused").to_string();
+        let error = cli
+            .command
+            .tls_acceptor()
+            .err()
+            .expect("refused")
+            .to_string();
         assert!(error.contains("/nonexistent/observer-cert.pem"), "{error}");
     }
 }
