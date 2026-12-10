@@ -134,6 +134,11 @@ describe('terminalUnavailableReason', () => {
       terminalUnavailableReason({ ...base, status: 'destroyed' })
     ).toContain('destroyed')
   })
+  test('explains a sandbox whose removal is still in progress', () => {
+    expect(
+      terminalUnavailableReason({ ...base, status: 'removal_pending' })
+    ).toContain('being removed')
+  })
   test('a sleeping workspace can still be opened (it wakes on use)', () => {
     expect(
       terminalUnavailableReason({
