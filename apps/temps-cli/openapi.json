@@ -5794,6 +5794,14 @@
             "format": "date-time",
             "type": "string"
           },
+          "created_by_user_id": {
+            "description": "ID of the instance admin who issued this key for its owner, when applicable.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "environment_id": {
             "format": "int32",
             "type": [
@@ -19422,8 +19430,16 @@
             ]
           },
           "name": {
-            "description": "Up to 255 characters, unique among the caller's keys. Surrounding\nwhitespace is trimmed; a blank name is refused.",
+            "description": "Up to 255 characters, unique among the owner's keys. Surrounding\nwhitespace is trimmed; a blank name is refused.",
             "type": "string"
+          },
+          "owner_user_id": {
+            "description": "Optional user ID to own the key. Defaults to the caller. Only instance\nadmins can choose another active user, with `role_type: custom` and an\nexplicit list within that user's permissions. The owner's project\naccess rules still apply, including access to unrestricted projects.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "permissions": {
             "description": "The key's permissions, required with `role_type: custom`. Any other\nrole carries its own: a non-empty list with it is refused, while an\nempty list or none gives the role's permissions. Fixed once the key is\ncreated.",
@@ -19468,6 +19484,14 @@
             "example": "2024-01-01T00:00:00Z",
             "format": "date-time",
             "type": "string"
+          },
+          "created_by_user_id": {
+            "description": "ID of the instance admin who issued this key for its owner, when applicable.",
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "environment_id": {
             "format": "int32",
@@ -122552,13 +122576,16 @@
             "description": "API key created successfully"
           },
           "400": {
-            "description": "Bad request: a blank name, an expiry in the past, permissions with a role other than custom, or an invalid scope"
+            "description": "Bad request: a blank name, an expiry in the past, invalid permissions or scope, or an inactive owner"
           },
           "401": {
             "description": "Unauthorized"
           },
           "403": {
-            "description": "Forbidden"
+            "description": "Forbidden: only instance admins can issue a key for another user, and the permissions must be held by the caller and owner"
+          },
+          "404": {
+            "description": "API key owner does not exist"
           },
           "409": {
             "description": "Conflict - API key name already exists"
