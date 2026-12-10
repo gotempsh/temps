@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { clearContextDefaultProject, getContext } from '../../config/contexts.js'
 import { carriedDefaultProject, freshState, savedDefaultElsewhere, startResult } from './index.js'
-import { clickhouseOf, localPaths, startsClickHouse, type LocalState } from './runtime.js'
+import { clickhouseOf, hasClickHouse, localPaths, type LocalState } from './runtime.js'
 
 const LOCAL_URL = 'http://127.0.0.1:8700/api'
 const saved = { HOME: process.env.HOME, TEMPS_CONTEXT: process.env.TEMPS_CONTEXT }
@@ -146,6 +146,6 @@ describe('a fresh install', () => {
     expect(clickhouseOf(state)).toBeNull()
     expect(state.clickhousePort).toBeUndefined()
     expect(state.clickhousePassword).toBeUndefined()
-    expect(startsClickHouse(state, false)).toBe(false)
+    expect(hasClickHouse(state)).toBe(false)
   })
 })

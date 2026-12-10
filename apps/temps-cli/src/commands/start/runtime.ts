@@ -506,11 +506,13 @@ export function clickhouseOf(state: LocalState): { port: number; password: strin
 }
 
 /**
- * Whether this start brings up ClickHouse: only for an install that has it,
- * and not while its server runs (it already started with what it uses).
+ * Whether this install has a ClickHouse: its state records one. Only then does
+ * `start` bring `temps-local-clickhouse` up (also under a running server, if
+ * it was stopped) and `stop` stop it. An install without one (`--no-clickhouse`,
+ * or made before `start` ran ClickHouse) never touches a container of that name.
  */
-export function startsClickHouse(state: LocalState, serverRunning: boolean): boolean {
-  return !serverRunning && clickhouseOf(state) !== null
+export function hasClickHouse(state: LocalState | null): boolean {
+  return state !== null && clickhouseOf(state) !== null
 }
 
 /**

@@ -42,6 +42,7 @@ import {
   formatSeconds,
   generateAdminPassword,
   generateDbPassword,
+  hasClickHouse,
   localPaths,
   localUrls,
   parseAdminEmail,
@@ -50,7 +51,6 @@ import {
   proxyPortCandidates,
   releaseTarget,
   resolveSkillsScope,
-  startsClickHouse,
   type LocalPaths,
   type LocalState,
   type SkillsScope,
@@ -399,7 +399,7 @@ async function startLocked(options: StartOptions, paths: LocalPaths): Promise<vo
             () => ensureDatabase(current),
             (db) => (db.created ? `Database created${db.pulled ? ' (image downloaded)' : ''}` : 'Database started'),
           ),
-      !startsClickHouse(current, running)
+      !hasClickHouse(current)
         ? Promise.resolve(null)
         : steps.time(
             'Starting ClickHouse',
@@ -600,7 +600,7 @@ async function stopLocked(options: StopOptions, paths: LocalPaths): Promise<void
     }
   }
   const stoppedDb = await stopOrDelete(stopDatabase)
-  const stoppedClickHouse = await stopOrDelete(() => stopClickHouse())
+  const stoppedClickHouse = hasClickHouse(state) ? await stopOrDelete(() => stopClickHouse()) : false
   if (!options.deleteData && state?.pid !== undefined) await writeState(paths, { ...state, pid: undefined })
   console.log(stoppedServer ? `${colors.success('✔')} Temps stopped` : colors.muted('Temps was not running'))
   console.log(stoppedDb ? `${colors.success('✔')} Database stopped` : colors.muted('The database was not running'))
