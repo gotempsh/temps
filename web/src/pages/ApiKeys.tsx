@@ -5,14 +5,21 @@ import { PageHeader } from '@/components/layout/PageContainer'
 
 import { useState } from 'react'
 import { useNavigate } from 'react-router'
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import {
+  keepPreviousData,
+  useQuery,
+  useMutation,
+  useQueryClient,
+} from '@tanstack/react-query'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { CreateActionButton } from '@/components/ui/create-action-button'
+import { Skeleton } from '@/components/ui/skeleton'
 import { toast } from 'sonner'
 import {
   deleteApiKey,
   activateApiKey,
   deactivateApiKey,
+  type ApiKeyListResponse,
   type ApiKeyResponse,
 } from '@/api/client'
 import { listApiKeysOptions } from '@/api/client/@tanstack/react-query.gen'
@@ -21,21 +28,102 @@ import { ApiKeyTable } from '@/components/api-keys'
 import { ConfirmDeleteDialog } from '@/components/ui/confirm-delete-dialog'
 import { usePageTitle } from '@/hooks/usePageTitle'
 
+export const API_KEYS_PAGE_SIZE = 20
+const API_KEYS_PAGE_SIZE_OPTIONS = [20, 50, 100] as const
+
+interface StatCardProps {
+  title: string
+  value: number
+  caption: string
+}
+
+function StatCard({ title, value, caption }: StatCardProps) {
+  return (
+    <Card>
+      <CardHeader className="pb-3">
+        <CardTitle className="text-sm font-medium">{title}</CardTitle>
+      </CardHeader>
+      <CardContent>
+        <div className="text-2xl font-bold tabular-nums">{value}</div>
+        <p className="text-xs text-muted-foreground">{caption}</p>
+      </CardContent>
+    </Card>
+  )
+}
+
+const STATS_GRID = 'grid grid-cols-2 gap-3 md:grid-cols-4 sm:gap-4'
+
+/**
+ * Counts over every key the user owns, from the server's summary: the table
+ * shows one page, so counting its rows would cap every card at the page size.
+ */
+function ApiKeyStats({ data }: { data: ApiKeyListResponse }) {
+  const { summary, total } = data
+  return (
+    <div className={STATS_GRID}>
+      <StatCard title="Total keys" value={total} caption="All API keys" />
+      <StatCard
+        title="Active keys"
+        value={summary.active}
+        caption="Working now"
+      />
+      <StatCard
+        title="Expiring soon"
+        value={summary.expiring_soon}
+        caption={`Within ${summary.expiring_soon_days} days`}
+      />
+      <StatCard
+        title="Expired"
+        value={summary.expired}
+        caption="No longer accepted"
+      />
+    </div>
+  )
+}
+
+function ApiKeyStatsSkeleton() {
+  return (
+    <div className={STATS_GRID} aria-hidden>
+      {[0, 1, 2, 3].map((i) => (
+        <Card key={i}>
+          <CardHeader className="pb-3">
+            <Skeleton className="h-4 w-24" />
+          </CardHeader>
+          <CardContent className="space-y-2">
+            <Skeleton className="h-7 w-12" />
+            <Skeleton className="h-3 w-20" />
+          </CardContent>
+        </Card>
+      ))}
+    </div>
+  )
+}
+
 export default function ApiKeys() {
   usePageTitle('API keys')
   const navigate = useNavigate()
   const [keyToDelete, setKeyToDelete] = useState<ApiKeyResponse | null>(null)
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState<number>(API_KEYS_PAGE_SIZE)
   const queryClient = useQueryClient()
 
   // The generated options throw the server's Problem Details on a non-2xx
   // response, so a refused or failed read reaches react-query as an error
   // instead of resolving to `undefined` and looking like an empty list.
   const apiKeysQuery = useQuery({
-    ...listApiKeysOptions({ query: { page: 1, page_size: 100 } }),
+    ...listApiKeysOptions({ query: { page, page_size: pageSize } }),
+    // Keep the current rows on screen while the next page loads.
+    placeholderData: keepPreviousData,
   })
   const { data: apiKeysData, isLoading } = apiKeysQuery
 
   const apiKeys = apiKeysData?.api_keys
+  const total = apiKeysData?.total ?? 0
+  const totalPages = Math.max(1, Math.ceil(total / pageSize))
+  // Deleting the last key on the last page leaves it past the end: move to
+  // the last page that still has rows rather than showing an empty one.
+  if (apiKeysData && !apiKeysQuery.isPlaceholderData && page > totalPages)
+    setPage(totalPages)
 
   // Delete mutation
   const deleteMutation = useMutation({
@@ -107,60 +195,33 @@ export default function ApiKeys() {
         }
       />
 
-      {/* Statistics Cards */}
-      {apiKeys && apiKeys.length > 0 && (
-        <div className="grid gap-3 grid-cols-1 sm:grid-cols-3 sm:gap-4">
-          <Card>
-            <CardHeader className="pb-3">
-              <CardTitle className="text-sm font-medium">Total keys</CardTitle>
-            </CardHeader>
-            <CardContent>
-              <div className="text-2xl font-bold">{apiKeys.length}</div>
-              <p className="text-xs text-muted-foreground">API keys created</p>
-            </CardContent>
-          </Card>
-          <Card>
-            <CardHeader className="pb-3">
-              <CardTitle className="text-sm font-medium">Active keys</CardTitle>
-            </CardHeader>
-            <CardContent>
-              <div className="text-2xl font-bold">
-                {apiKeys.filter((k: ApiKeyResponse) => k.is_active).length}
-              </div>
-              <p className="text-xs text-muted-foreground">Currently active</p>
-            </CardContent>
-          </Card>
-          <Card>
-            <CardHeader className="pb-3">
-              <CardTitle className="text-sm font-medium">
-                Expiring soon
-              </CardTitle>
-            </CardHeader>
-            <CardContent>
-              <div className="text-2xl font-bold">
-                {
-                  apiKeys.filter((k: ApiKeyResponse) => {
-                    if (!k.expires_at) return false
-                    const daysUntilExpiry = Math.ceil(
-                      (new Date(k.expires_at).getTime() -
-                        new Date().getTime()) /
-                        (1000 * 60 * 60 * 24)
-                    )
-                    return daysUntilExpiry > 0 && daysUntilExpiry <= 30
-                  }).length
-                }
-              </div>
-              <p className="text-xs text-muted-foreground">Within 30 days</p>
-            </CardContent>
-          </Card>
-        </div>
-      )}
+      {isLoading && <ApiKeyStatsSkeleton />}
+      {apiKeysData && total > 0 && <ApiKeyStats data={apiKeysData} />}
 
       {/* API Keys Table */}
       <Card>
         <CardContent className="pt-6">
           <ApiKeyTable
             apiKeys={apiKeys}
+            total={apiKeysData?.total}
+            expiringSoonDays={apiKeysData?.summary.expiring_soon_days}
+            pagination={
+              total > API_KEYS_PAGE_SIZE_OPTIONS[0]
+                ? {
+                    page,
+                    pageSize,
+                    total,
+                    totalPages,
+                    onPageChange: setPage,
+                    onPageSizeChange: (size) => {
+                      setPageSize(size)
+                      setPage(1)
+                    },
+                    pageSizeOptions: API_KEYS_PAGE_SIZE_OPTIONS,
+                    ariaLabel: 'API key pages',
+                  }
+                : undefined
+            }
             isLoading={isLoading}
             error={apiKeysQuery.isError ? apiKeysQuery.error : undefined}
             onRetry={() => apiKeysQuery.refetch()}

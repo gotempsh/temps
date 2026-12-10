@@ -8,10 +8,10 @@ import type { QueryKey } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router'
 import { listApiKeysOptions } from '@/api/client/@tanstack/react-query.gen'
 import type { ApiKeyListResponse } from '@/api/client'
-import ApiKeys from './ApiKeys'
+import ApiKeys, { API_KEYS_PAGE_SIZE } from './ApiKeys'
 
 const listKey = listApiKeysOptions({
-  query: { page: 1, page_size: 100 },
+  query: { page: 1, page_size: API_KEYS_PAGE_SIZE },
 }).queryKey
 
 const noSummary: ApiKeyListResponse['summary'] = {
