@@ -2703,8 +2703,8 @@ export type ApiKeyResponse = {
     expiring_soon: boolean;
     id: number;
     /**
-     * Whether the owner has enabled the key. Use `status` to tell whether
-     * it works: an enabled key stops working once it expires.
+     * Whether the owner has enabled the key. `status` combines this with
+     * the expiry: an enabled key past its expiry is `expired`.
      */
     is_active: boolean;
     key_prefix: string;
@@ -2720,8 +2720,10 @@ export type ApiKeyResponse = {
 };
 
 /**
- * Whether a key authenticates right now, computed by the service so every
- * client shows the same answer `validate_api_key` gives.
+ * A key's enabled and expiry state at the time of the response, computed by
+ * the service so every client classifies a key the same way. `active` does
+ * not by itself mean a request with the key is accepted: validation also
+ * checks the key's owner and scope.
  */
 export type ApiKeyStatus = 'active' | 'expired' | 'inactive';
 

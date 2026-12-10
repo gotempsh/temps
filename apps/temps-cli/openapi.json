@@ -5831,7 +5831,7 @@
             "type": "integer"
           },
           "is_active": {
-            "description": "Whether the owner has enabled the key. Use `status` to tell whether\nit works: an enabled key stops working once it expires.",
+            "description": "Whether the owner has enabled the key. `status` combines this with\nthe expiry: an enabled key past its expiry is `expired`.",
             "type": "boolean"
           },
           "key_prefix": {
@@ -5885,7 +5885,7 @@
         "type": "object"
       },
       "ApiKeyStatus": {
-        "description": "Whether a key authenticates right now, computed by the service so every\nclient shows the same answer `validate_api_key` gives.",
+        "description": "A key's enabled and expiry state at the time of the response, computed by\nthe service so every client classifies a key the same way. `active` does\nnot by itself mean a request with the key is accepted: validation also\nchecks the key's owner and scope.",
         "enum": [
           "active",
           "expired",
