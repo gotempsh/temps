@@ -2682,6 +2682,10 @@ export type ApiCallersResponse = {
 
 export type ApiKeyListResponse = {
     api_keys: Array<ApiKeyResponse>;
+    summary: ApiKeySummary;
+    /**
+     * Every key the caller owns, across all pages.
+     */
     total: number;
 };
 
@@ -2693,7 +2697,15 @@ export type ApiKeyResponse = {
     created_by_user_id?: number | null;
     environment_id?: number | null;
     expires_at?: string | null;
+    /**
+     * Active and expiring within `ApiKeySummary.expiring_soon_days` days.
+     */
+    expiring_soon: boolean;
     id: number;
+    /**
+     * Whether the owner has enabled the key. Use `status` to tell whether
+     * it works: an enabled key stops working once it expires.
+     */
     is_active: boolean;
     key_prefix: string;
     last_used_at?: string | null;
@@ -2704,6 +2716,27 @@ export type ApiKeyResponse = {
      */
     project_id?: number | null;
     role_type: string;
+    status: ApiKeyStatus;
+};
+
+/**
+ * Whether a key authenticates right now, computed by the service so every
+ * client shows the same answer `validate_api_key` gives.
+ */
+export type ApiKeyStatus = 'active' | 'expired' | 'inactive';
+
+/**
+ * Counts over all of the caller's keys, not just the returned page. Every key
+ * is exactly one of `active`, `expired` or `inactive`, so they add up to the
+ * list's `total`; `expiring_soon` is the part of `active` that expires within
+ * `expiring_soon_days` days.
+ */
+export type ApiKeySummary = {
+    active: number;
+    expired: number;
+    expiring_soon: number;
+    expiring_soon_days: number;
+    inactive: number;
 };
 
 /**

@@ -128,6 +128,8 @@ test('a failed refresh over a cached API key keeps it and says it is stale', () 
     role_type: 'custom',
     permissions: [],
     is_active: true,
+    status: 'active',
+    expiring_soon: false,
     key_prefix: 'tk_abc',
     created_at: '2026-01-01T00:00:00Z',
   })

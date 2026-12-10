@@ -5775,7 +5775,11 @@
             },
             "type": "array"
           },
+          "summary": {
+            "$ref": "#/components/schemas/ApiKeySummary"
+          },
           "total": {
+            "description": "Every key the caller owns, across all pages.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"
@@ -5783,7 +5787,8 @@
         },
         "required": [
           "api_keys",
-          "total"
+          "total",
+          "summary"
         ],
         "type": "object"
       },
@@ -5817,11 +5822,16 @@
               "null"
             ]
           },
+          "expiring_soon": {
+            "description": "Active and expiring within `ApiKeySummary.expiring_soon_days` days.",
+            "type": "boolean"
+          },
           "id": {
             "format": "int32",
             "type": "integer"
           },
           "is_active": {
+            "description": "Whether the owner has enabled the key. Use `status` to tell whether\nit works: an enabled key stops working once it expires.",
             "type": "boolean"
           },
           "key_prefix": {
@@ -5857,6 +5867,9 @@
           },
           "role_type": {
             "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ApiKeyStatus"
           }
         },
         "required": [
@@ -5865,7 +5878,55 @@
           "key_prefix",
           "role_type",
           "is_active",
+          "status",
+          "expiring_soon",
           "created_at"
+        ],
+        "type": "object"
+      },
+      "ApiKeyStatus": {
+        "description": "Whether a key authenticates right now, computed by the service so every\nclient shows the same answer `validate_api_key` gives.",
+        "enum": [
+          "active",
+          "expired",
+          "inactive"
+        ],
+        "type": "string"
+      },
+      "ApiKeySummary": {
+        "description": "Counts over all of the caller's keys, not just the returned page. Every key\nis exactly one of `active`, `expired` or `inactive`, so they add up to the\nlist's `total`; `expiring_soon` is the part of `active` that expires within\n`expiring_soon_days` days.",
+        "properties": {
+          "active": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expired": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expiring_soon": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expiring_soon_days": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "inactive": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "active",
+          "expired",
+          "inactive",
+          "expiring_soon",
+          "expiring_soon_days"
         ],
         "type": "object"
       },
