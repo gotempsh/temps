@@ -1114,7 +1114,7 @@ mod tests {
 
     #[test]
     fn tls_offers_http2_first_and_writes_records_that_fit_a_new_connection() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        temps_core::tls_provider::install_default();
         let tls = tls_config(Arc::new(NoCertificates));
         assert_eq!(
             tls.alpn_protocols,
@@ -1124,6 +1124,103 @@ mod tests {
         let record = tls.max_fragment_size.expect("a record size is set");
         assert_eq!(record, TLS_RECORD_BYTES);
         assert!(3 * (record + 22) <= 10 * 1460, "{record}");
+    }
+
+    #[derive(Debug)]
+    struct OneCertificate(Arc<rustls::sign::CertifiedKey>);
+
+    impl rustls::server::ResolvesServerCert for OneCertificate {
+        fn resolve(
+            &self,
+            _hello: rustls::server::ClientHello<'_>,
+        ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+            Some(self.0.clone())
+        }
+    }
+
+    /// Handshake a visitor on `visitor` with the public listener's own TLS
+    /// settings, serving a certificate for `app.example.test`, and return
+    /// the key exchange group each end reports, visitor first.
+    fn visitor_key_exchange(
+        visitor: Arc<rustls::crypto::CryptoProvider>,
+    ) -> (rustls::NamedGroup, rustls::NamedGroup) {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+
+        // `temps` installs the process provider at startup.
+        temps_core::tls_provider::install_default();
+        let ca = temps_core::node_pki::generate_cluster_ca().expect("test CA");
+        let sans = ["app.example.test".to_string()];
+        let csr = temps_core::node_pki::generate_node_keypair_csr("app.example.test", &sans)
+            .expect("test CSR");
+        let leaf =
+            temps_core::node_pki::sign_node_csr(&ca.cert_pem, &ca.key_pem, &csr.csr_pem, &sans)
+                .expect("test leaf");
+        let key = temps_core::tls_provider::crypto_provider()
+            .key_provider
+            .load_private_key(PrivateKeyDer::from_pem_slice(csr.key_pem.as_bytes()).expect("key"))
+            .expect("load key");
+        let certified = rustls::sign::CertifiedKey::new(
+            vec![CertificateDer::from_pem_slice(leaf.cert_pem.as_bytes()).expect("leaf")],
+            key,
+        );
+        let server = tls_config(Arc::new(OneCertificate(Arc::new(certified))));
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_slice(ca.cert_pem.as_bytes()).expect("CA"))
+            .expect("trust the test CA");
+        let client = rustls::ClientConfig::builder_with_provider(visitor)
+            .with_safe_default_protocol_versions()
+            .expect("protocol versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        crate::server::key_exchange_tests::key_exchange(
+            rustls::ClientConnection::new(
+                Arc::new(client),
+                ServerName::try_from("app.example.test").expect("name"),
+            )
+            .expect("client"),
+            rustls::ServerConnection::new(Arc::new(server)).expect("server"),
+        )
+    }
+
+    /// A visitor that offers the post-quantum hybrid, as current browsers
+    /// do, gets it from an edge node's public listener (ADR-129).
+    #[test]
+    fn the_public_listener_agrees_on_the_hybrid_key_exchange_when_the_visitor_offers_it() {
+        assert_eq!(
+            visitor_key_exchange(temps_core::tls_provider::crypto_provider()),
+            (
+                rustls::NamedGroup::X25519MLKEM768,
+                rustls::NamedGroup::X25519MLKEM768
+            )
+        );
+    }
+
+    /// The hybrid is preferred, not required: a visitor with classical key
+    /// exchange only is served as before.
+    #[test]
+    fn the_public_listener_still_serves_a_classical_only_visitor() {
+        #[allow(
+            clippy::disallowed_methods,
+            deprecated,
+            reason = "ring is the classical-only client: it has no ML-KEM"
+        )]
+        let classical = Arc::new(rustls::crypto::CryptoProvider {
+            // The order of ring's key exchange groups before rustls 0.23.48, which
+            // every release from before the switch shipped with.
+            kx_groups: vec![
+                rustls::crypto::ring::kx_group::X25519,
+                rustls::crypto::ring::kx_group::SECP256R1,
+                rustls::crypto::ring::kx_group::SECP384R1,
+            ],
+            ..rustls::crypto::ring::default_provider()
+        });
+        assert_eq!(
+            visitor_key_exchange(classical),
+            (rustls::NamedGroup::X25519, rustls::NamedGroup::X25519)
+        );
     }
 
     #[tokio::test]

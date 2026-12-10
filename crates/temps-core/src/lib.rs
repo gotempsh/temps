@@ -77,6 +77,7 @@ pub mod registry_prefix;
 #[cfg(test)]
 mod release_manifest;
 pub mod request_policy_gate;
+pub mod tls_provider;
 pub mod trusted_proxies;
 pub mod tunnel_origin;
 pub mod workflow_ingress;

@@ -143,7 +143,7 @@ fn client_config_for_roots(
     // Named rather than taken from the process default, which only some
     // binaries install and which rustls cannot infer with two providers
     // compiled in.
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crate::tls_provider::crypto_provider();
     let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(
         Arc::new(roots),
         provider.clone(),
@@ -311,7 +311,7 @@ pub fn node_agent_client_config(
 
     // Named rather than taken from the process default, as in
     // `client_config_for_roots`.
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crate::tls_provider::crypto_provider();
     let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(
         Arc::new(roots),
         provider.clone(),
@@ -813,6 +813,20 @@ mod tests {
         key_pem: &str,
         address: std::net::IpAddr,
     ) -> Result<(), rustls::Error> {
+        let server = crate::tls_provider::crypto_provider();
+        handshake_with(server, client, ca, cert_pem, key_pem, address).map(|_| ())
+    }
+
+    /// [`handshake`] against a server on `provider`, returning the key
+    /// exchange group the two ends agreed on.
+    fn handshake_with(
+        provider: Arc<rustls::crypto::CryptoProvider>,
+        client: rustls::ClientConfig,
+        ca: &ClusterCa,
+        cert_pem: &str,
+        key_pem: &str,
+        address: std::net::IpAddr,
+    ) -> Result<rustls::NamedGroup, rustls::Error> {
         use rustls::pki_types::pem::PemObject;
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 
@@ -822,32 +836,73 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
-        let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(chain, key)
-        .unwrap();
+        let server_config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .unwrap();
         let mut server = rustls::ServerConnection::new(Arc::new(server_config)).unwrap();
         let mut client =
             rustls::ClientConnection::new(Arc::new(client), ServerName::IpAddress(address.into()))
                 .unwrap();
-        for _ in 0..16 {
-            let mut buffer = Vec::new();
-            client.write_tls(&mut buffer).unwrap();
-            server.read_tls(&mut buffer.as_slice()).unwrap();
-            server.process_new_packets()?;
-            let mut buffer = Vec::new();
-            server.write_tls(&mut buffer).unwrap();
-            client.read_tls(&mut buffer.as_slice()).unwrap();
-            client.process_new_packets()?;
-            if !client.is_handshaking() && !server.is_handshaking() {
-                return Ok(());
-            }
-        }
-        panic!("handshake did not finish");
+        crate::tls_provider::testing::complete_handshake(&mut client, &mut server)
+    }
+
+    /// The provider of a node or control plane on a release from before
+    /// `tls_provider`: classical key exchange only.
+    #[allow(
+        clippy::disallowed_methods,
+        deprecated,
+        reason = "ring is the stand-in for a release from before the switch: it has no ML-KEM"
+    )]
+    fn previous_release_provider() -> Arc<rustls::crypto::CryptoProvider> {
+        Arc::new(rustls::crypto::CryptoProvider {
+            // The order of ring's key exchange groups before rustls 0.23.48, which
+            // every release from before the switch shipped with.
+            kx_groups: vec![
+                rustls::crypto::ring::kx_group::X25519,
+                rustls::crypto::ring::kx_group::SECP256R1,
+                rustls::crypto::ring::kx_group::SECP384R1,
+            ],
+            ..rustls::crypto::ring::default_provider()
+        })
+    }
+
+    #[test]
+    fn a_node_and_the_control_plane_agree_on_the_hybrid_key_exchange() {
+        let ca = generate_cluster_ca().unwrap();
+        let address: std::net::IpAddr = "10.201.0.1".parse().unwrap();
+        let (cert, key) = leaf(&ca, &control_plane_node_api_sans(address));
+        let client = control_plane_client_config(ca.cert_pem.as_bytes()).unwrap();
+        let group = handshake_with(
+            crate::tls_provider::crypto_provider(),
+            client,
+            &ca,
+            &cert,
+            &key,
+            address,
+        )
+        .unwrap();
+        assert_eq!(group, rustls::NamedGroup::X25519MLKEM768);
+    }
+
+    #[test]
+    fn an_upgraded_node_still_reaches_a_control_plane_on_the_previous_release() {
+        let ca = generate_cluster_ca().unwrap();
+        let address: std::net::IpAddr = "10.201.0.1".parse().unwrap();
+        let (cert, key) = leaf(&ca, &control_plane_node_api_sans(address));
+        let client = control_plane_client_config(ca.cert_pem.as_bytes()).unwrap();
+        let group = handshake_with(
+            previous_release_provider(),
+            client,
+            &ca,
+            &cert,
+            &key,
+            address,
+        )
+        .expect("a classical-only control plane is not refused");
+        assert_eq!(group, rustls::NamedGroup::X25519);
     }
 
     #[test]
@@ -960,10 +1015,23 @@ mod tests {
         key_pem: &str,
         dialed: std::net::IpAddr,
     ) -> Result<(), rustls::Error> {
+        let server = crate::tls_provider::crypto_provider();
+        mutual_handshake_with(server, client, ca, cert_pem, key_pem, dialed).map(|_| ())
+    }
+
+    /// [`mutual_handshake`] against an agent on `provider`, returning the key
+    /// exchange group the two ends agreed on.
+    fn mutual_handshake_with(
+        provider: Arc<rustls::crypto::CryptoProvider>,
+        client: rustls::ClientConfig,
+        ca: &ClusterCa,
+        cert_pem: &str,
+        key_pem: &str,
+        dialed: std::net::IpAddr,
+    ) -> Result<rustls::NamedGroup, rustls::Error> {
         use rustls::pki_types::pem::PemObject;
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
         let chain: Vec<CertificateDer<'static>> = [cert_pem, ca.cert_pem.as_str()]
             .iter()
             .flat_map(|pem| CertificateDer::pem_slice_iter(pem.as_bytes()))
@@ -990,20 +1058,41 @@ mod tests {
         let mut client =
             rustls::ClientConnection::new(Arc::new(client), ServerName::IpAddress(dialed.into()))
                 .unwrap();
-        for _ in 0..16 {
-            let mut buffer = Vec::new();
-            client.write_tls(&mut buffer).unwrap();
-            server.read_tls(&mut buffer.as_slice()).unwrap();
-            server.process_new_packets()?;
-            let mut buffer = Vec::new();
-            server.write_tls(&mut buffer).unwrap();
-            client.read_tls(&mut buffer.as_slice()).unwrap();
-            client.process_new_packets()?;
-            if !client.is_handshaking() && !server.is_handshaking() {
-                return Ok(());
-            }
-        }
-        panic!("handshake did not finish");
+        crate::tls_provider::testing::complete_handshake(&mut client, &mut server)
+    }
+
+    #[test]
+    fn the_control_plane_and_a_node_agent_agree_on_the_hybrid_key_exchange() {
+        let ca = generate_cluster_ca().unwrap();
+        let mesh: std::net::IpAddr = "10.201.0.5".parse().unwrap();
+        let (cert, key) = leaf(&ca, &["worker-1".into(), "203.0.113.10".into()]);
+        let client =
+            node_agent_client_config(&control_plane_identity(&ca), &ca.cert_pem, "worker-1")
+                .unwrap();
+        let group = mutual_handshake_with(
+            crate::tls_provider::crypto_provider(),
+            client,
+            &ca,
+            &cert,
+            &key,
+            mesh,
+        )
+        .unwrap();
+        assert_eq!(group, rustls::NamedGroup::X25519MLKEM768);
+    }
+
+    #[test]
+    fn an_upgraded_control_plane_still_reaches_a_node_agent_on_the_previous_release() {
+        let ca = generate_cluster_ca().unwrap();
+        let mesh: std::net::IpAddr = "10.201.0.5".parse().unwrap();
+        let (cert, key) = leaf(&ca, &["worker-1".into(), "203.0.113.10".into()]);
+        let client =
+            node_agent_client_config(&control_plane_identity(&ca), &ca.cert_pem, "worker-1")
+                .unwrap();
+        let group =
+            mutual_handshake_with(previous_release_provider(), client, &ca, &cert, &key, mesh)
+                .expect("a classical-only agent is not refused, and client auth still works");
+        assert_eq!(group, rustls::NamedGroup::X25519);
     }
 
     /// The control plane's client identity, as `cluster_ca::cp_client_identity`

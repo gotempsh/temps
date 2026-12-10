@@ -14,7 +14,6 @@ use clap::Args;
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
 use rand::RngExt;
-use rustls::crypto::CryptoProvider;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use std::fs;
 use std::io::{self, Write};
@@ -2421,7 +2420,7 @@ impl SetupCommand {
         println!();
 
         // Initialize TLS crypto provider (required by rustls)
-        let _ = CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+        temps_core::tls_provider::install_default();
 
         // Step 1: Verify Cloudflare zone and detect server IP
         print_step(1, 8, "Verifying Cloudflare zone and detecting server IP");

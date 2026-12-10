@@ -176,7 +176,7 @@ async fn scheduled_wildcard_dns01_renewal_through_the_zone_provider_end_to_end()
     use testcontainers::core::{IntoContainerPort, WaitFor};
     use testcontainers::{runners::AsyncRunner, GenericImage, ImageExt};
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    temps_core::tls_provider::install_default();
     let Some(docker) = docker_available().await else {
         println!("Docker not available, skipping the DNS-01 auto-renewal E2E test");
         return;

@@ -147,6 +147,7 @@ the number of the ADR they belong to; they do not take a number of their own.
 | [126](./126-integrated-analytics-for-agents.md) | Analytics that join Temps' own signals, as an API agents can use | Proposed | amends [109](./109-web-analytics-gaps-against-plausible.md); amends [110](./110-product-analytics-gaps-against-posthog.md) |
 | [127](./127-postgres-ha-apps-reach-the-primary-only-through-the-endpoint.md) | PostgreSQL HA apps reach the primary only through the stable endpoint | Accepted | supersedes in part [011](./011-internal-dns-ha-databases.md) |
 | [128](./128-dns-provider-record-scope.md) | A DNS provider can be limited to part of its zones | Accepted |  |
+| [129](./129-post-quantum-cryptography-migration.md) | Post-quantum cryptography migration | Proposed |  |
 
 ## Supporting documents
 

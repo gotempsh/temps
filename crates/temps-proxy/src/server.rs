@@ -985,13 +985,10 @@ pub fn setup_proxy_server(
         });
 
         // Create TLS settings with dynamic certificate callback and HTTP/2 support
-        let mut tls_settings = TlsSettings::with_callbacks(tls_callbacks)
+        let tls_settings = public_tls_settings(tls_callbacks)
             .map_err(|e| anyhow::anyhow!("Failed to create TLS settings: {}", e))?;
 
-        // Enable HTTP/2 via ALPN (Application-Layer Protocol Negotiation)
-        tls_settings.enable_h2();
-        read_records_in_one_recv(&mut tls_settings);
-
+        // HTTP/2 via ALPN and read-ahead are set in `public_tls_settings`.
         proxy_service.add_listener(
             ListenerConfig::tcp(tls_address)
                 .tls(tls_settings)
@@ -1042,6 +1039,30 @@ pub fn setup_proxy_server(
 
     Ok(())
 }
+
+/// The TLS settings of the public HTTPS listener: the certificate is chosen
+/// per handshake by `callbacks`, HTTP/2 is offered through ALPN, and OpenSSL
+/// reads whole records per `recv` ([`read_records_in_one_recv`]).
+///
+/// No key exchange group list is set, on purpose: the listener then offers
+/// what the linked OpenSSL offers by default, which for the vendored OpenSSL
+/// 3.6 is the X25519MLKEM768 hybrid first and the classical groups after it
+/// (ADR-129). `public_tls_tests` holds both halves of that against a real
+/// listener, so setting a group list here, or linking an OpenSSL without the
+/// hybrid, fails a test instead of silently dropping it.
+fn public_tls_settings(
+    callbacks: Box<dyn TlsAccept + Send + Sync>,
+) -> pingora::Result<TlsSettings> {
+    let mut tls_settings = TlsSettings::with_callbacks(callbacks)?;
+    // HTTP/2 via ALPN (Application-Layer Protocol Negotiation).
+    tls_settings.enable_h2();
+    // The listener has no read buffer of its own (`DOWNSTREAM_READ_BUFFER`).
+    read_records_in_one_recv(&mut tls_settings);
+    Ok(tls_settings)
+}
+
+#[cfg(test)]
+mod public_tls_tests;
 
 /// Bind every configured proxy listener address, holding all of them open
 /// simultaneously until every check has run, so a port conflict is reported

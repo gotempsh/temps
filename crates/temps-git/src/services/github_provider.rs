@@ -3100,7 +3100,7 @@ mod tag_pagination_tests {
     use super::*;
 
     fn install_test_crypto_provider() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        temps_core::tls_provider::install_default();
     }
 
     fn provider(api_url: String) -> GitHubProvider {

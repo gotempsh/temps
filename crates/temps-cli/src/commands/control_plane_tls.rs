@@ -104,7 +104,7 @@ mod tests {
     /// A TLS server on loopback presenting `certificate`, answering every
     /// request with `204 No Content` once the handshake succeeds.
     async fn serve(certificate: &rcgen::Certificate, key: &rcgen::KeyPair) -> std::net::SocketAddr {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = temps_core::tls_provider::crypto_provider();
         let config = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
