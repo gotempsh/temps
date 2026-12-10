@@ -35861,6 +35861,12 @@ export type RestoreCapabilities = {
      */
     restore_in_place: boolean;
     /**
+     * Why `restore_in_place` is false for this service when it is a
+     * limitation of its current setup the operator can act on (an HA
+     * cluster with members on worker nodes), for the console to show.
+     */
+    restore_in_place_unavailable_reason?: string | null;
+    /**
      * Restore a backup into a freshly provisioned service.
      */
     restore_to_new_service: boolean;

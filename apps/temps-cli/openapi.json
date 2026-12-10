@@ -75776,6 +75776,13 @@
             "description": "Restore a backup onto the same running service (destructive).",
             "type": "boolean"
           },
+          "restore_in_place_unavailable_reason": {
+            "description": "Why `restore_in_place` is false for this service when it is a\nlimitation of its current setup the operator can act on (an HA\ncluster with members on worker nodes), for the console to show.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "restore_to_new_service": {
             "description": "Restore a backup into a freshly provisioned service.",
             "type": "boolean"
