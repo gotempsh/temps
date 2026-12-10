@@ -67,6 +67,28 @@ pub fn label_referrer_value(raw: String) -> String {
     }
 }
 
+/// [`label_referrer_value`] when `is_referrer`, otherwise the value untouched.
+pub fn label_if_referrer(is_referrer: bool, raw: String) -> String {
+    if is_referrer {
+        label_referrer_value(raw)
+    } else {
+        raw
+    }
+}
+
+/// [`load_site_hosts`] when `enabled`, otherwise no hosts and no query.
+pub async fn load_site_hosts_if(
+    enabled: bool,
+    db: &DatabaseConnection,
+    project_id: i32,
+) -> Result<Vec<String>, EventsError> {
+    if enabled {
+        load_site_hosts(db, project_id).await
+    } else {
+        Ok(Vec::new())
+    }
+}
+
 /// Postgres `AND`-able condition keeping rows whose referrer is NOT same-site.
 ///
 /// `hosts_param` is the 1-based index of a `text[]` parameter holding
@@ -170,6 +192,12 @@ mod tests {
     fn no_referrer_label_applies_only_to_empty_key() {
         assert_eq!(label_referrer_value(String::new()), "Direct");
         assert_eq!(label_referrer_value("google.com".into()), "google.com");
+    }
+
+    #[test]
+    fn label_if_referrer_leaves_other_columns_alone() {
+        assert_eq!(label_if_referrer(false, String::new()), "");
+        assert_eq!(label_if_referrer(true, String::new()), "Direct");
     }
 
     #[test]

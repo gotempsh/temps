@@ -7,6 +7,7 @@ use std::sync::Arc;
 use temps_core::{DBDateTime, UtcDateTime};
 use thiserror::Error;
 
+use crate::services::referrer_scope;
 use crate::types::{
     AggregationLevel, AnalyticsSessionEventsResponse, DashboardProjectsAnalyticsResponse,
     EventCount, EventTimeline, EventTypeBreakdown, ProjectDashboardAnalytics,
@@ -692,9 +693,6 @@ impl AnalyticsEventsService {
                 )
             }
         } else if is_referrer_column {
-            // Raw key: the no-referrer bucket is the empty string and is only
-            // given its display label when the response is built, so a real
-            // hostname can never merge into it.
             (
                 "events e",
                 format!("COALESCE(NULLIF(e.{}, ''), '')", group_by_str),
@@ -728,16 +726,14 @@ impl AnalyticsEventsService {
             conditions.push(format!("e.{} IS NOT NULL", agg_field));
         }
 
-        // For referrer_hostname, filter out self-referrals (the project's own
-        // hosts and subdomains, same rule as channel classification). Skip
-        // this filter when drilling down from a channel (filter_channel is
-        // set) because the channel overview already counted these visitors.
+        // Drop same-site referrers unless drilling down from a channel.
         let exclude_self_referrals = is_referrer_column && filters.channel.is_none();
-        let site_hosts = if exclude_self_referrals {
-            crate::services::referrer_scope::load_site_hosts(self.db.as_ref(), project_id).await?
-        } else {
-            Vec::new()
-        };
+        let site_hosts = referrer_scope::load_site_hosts_if(
+            exclude_self_referrals,
+            self.db.as_ref(),
+            project_id,
+        )
+        .await?;
 
         let mut param_idx = 4;
         if environment_id.is_some() {
@@ -790,11 +786,9 @@ impl AnalyticsEventsService {
                 param_idx += 1;
             }
         }
-        if exclude_self_referrals {
-            conditions.push(crate::services::referrer_scope::pg_exclude_self_referrals(
-                param_idx,
-            ));
-        }
+        conditions.extend(
+            exclude_self_referrals.then(|| referrer_scope::pg_exclude_self_referrals(param_idx)),
+        );
 
         let sql_query = format!(
             r#"
@@ -873,9 +867,7 @@ impl AnalyticsEventsService {
                 params.push(referrer.into());
             }
         }
-        if exclude_self_referrals {
-            params.push(site_hosts.into());
-        }
+        params.extend(exclude_self_referrals.then(|| sea_orm::Value::from(site_hosts)));
 
         let results = BreakdownResult::find_by_statement(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
@@ -892,11 +884,7 @@ impl AnalyticsEventsService {
             items: results
                 .into_iter()
                 .map(|r| PropertyBreakdownItem {
-                    value: if is_referrer_column {
-                        crate::services::referrer_scope::label_referrer_value(r.value)
-                    } else {
-                        r.value
-                    },
+                    value: referrer_scope::label_if_referrer(is_referrer_column, r.value),
                     count: r.count,
                     percentage: r.percentage,
                 })

@@ -846,12 +846,12 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
         // down from a channel, as in the Postgres path.
         let is_referrer = matches!(q.group_by_column, PropertyColumn::ReferrerHostname);
         let exclude_self_referrals = is_referrer && f.channel.is_none();
-        let site_hosts = if exclude_self_referrals {
-            crate::services::referrer_scope::load_site_hosts(self.db.as_ref(), q.scope.project_id)
-                .await?
-        } else {
-            Vec::new()
-        };
+        let site_hosts = crate::services::referrer_scope::load_site_hosts_if(
+            exclude_self_referrals,
+            self.db.as_ref(),
+            q.scope.project_id,
+        )
+        .await?;
         let sql = property_breakdown_sql(col, sentinel, count_sql, exclude_self_referrals);
 
         #[derive(Row, Deserialize)]
@@ -909,11 +909,7 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
             items: rows
                 .into_iter()
                 .map(|r| PropertyBreakdownItem {
-                    value: if is_referrer {
-                        crate::services::referrer_scope::label_referrer_value(r.value)
-                    } else {
-                        r.value
-                    },
+                    value: crate::services::referrer_scope::label_if_referrer(is_referrer, r.value),
                     count: r.count as i64,
                     percentage: r.percentage,
                 })
