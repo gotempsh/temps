@@ -264,6 +264,22 @@ describe('apikeys list', () => {
     expect(output).not.toContain('temps apikeys create')
   })
 
+  for (const [given, applied, lastPage] of [
+    ['0', 1, 45],
+    ['500', 100, 1],
+  ] as const) {
+    test(`an empty page suggests a page that exists at the size the server applied (--page-size ${given})`, async () => {
+      listBody = { ...listBody, api_keys: [] }
+      const program = new Command()
+      program.exitOverride()
+      registerApiKeysCommands(program)
+      await program.parseAsync(['apikeys', 'list', '--page', '46', '--page-size', given], { from: 'user' })
+
+      const output = printed.join('\n')
+      expect(output).toContain(`--page ${lastPage} --page-size ${applied}`)
+    })
+  }
+
   test('an account with no keys gets the create guidance', async () => {
     listBody = { ...listBody, api_keys: [], total: 0 }
     const program = new Command()

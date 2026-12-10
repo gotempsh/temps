@@ -223,11 +223,13 @@ async function listApiKeysAction(options: { json?: boolean }): Promise<void> {
   )
 
   if (keys.length === 0 && total > 0) {
-    // The account has keys; the requested page is past the last one.
-    const pageSize = query?.page_size ?? 20
-    const lastPage = Math.max(1, Math.ceil(total / Math.max(1, pageSize)))
+    // The account has keys; the requested page is past the last one. Use the
+    // page size the server applied (default 20, clamped to 1..100) so the
+    // suggested page really has rows.
+    const pageSize = Math.min(100, Math.max(1, query?.page_size ?? 20))
+    const lastPage = Math.max(1, Math.ceil(total / pageSize))
     info(`Page ${query?.page ?? 1} is empty: ${total} keys fit on ${lastPage} page${lastPage === 1 ? '' : 's'} of ${pageSize}`)
-    info(`Run: temps apikeys list --page ${lastPage}${query?.page_size ? ` --page-size ${pageSize}` : ''}`)
+    info(`Run: temps apikeys list --page ${lastPage}${query?.page_size !== undefined ? ` --page-size ${pageSize}` : ''}`)
     newline()
     return
   }
