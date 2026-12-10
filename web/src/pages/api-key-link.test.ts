@@ -165,12 +165,38 @@ const cases: Case[] = [
     title: 'malformed percent-encoding degrades instead of throwing',
     search: '?name=%E0%A4%A&scope=%ZZ&expires_in=%',
     expect: (p) => {
-      expect(p.scope).toBeNull()
+      expect(p).toEqual({
+        ...emptyPrefill(),
+        fromLink: true,
+        ignored: { ...emptyPrefill().ignored, malformed: true },
+      })
+    },
+  },
+  {
+    title: 'one garbled parameter keeps the well-formed ones from applying too',
+    search: '?name=ci&expires_in=1d&access=reader&scope=%ZZ',
+    expect: (p) => {
+      expect(p.ignored.malformed).toBe(true)
+      expect(p.name).toBe('')
       expect(p.expiresIn).toBeNull()
-      expect(p.ignored.invalid.map((i) => i.param)).toEqual([
-        'expires_in',
-        'scope',
-      ])
+      expect(p.access).toBeNull()
+      expect(p.scope).toBeNull()
+    },
+  },
+  {
+    title: 'an escape that is valid hex but not UTF-8 is garbled',
+    search: '?name=%FF',
+    expect: (p) => {
+      expect(p.ignored.malformed).toBe(true)
+      expect(p.name).toBe('')
+    },
+  },
+  {
+    title: 'well-formed escapes and + still decode',
+    search: '?name=ci+runner%201',
+    expect: (p) => {
+      expect(p.ignored.malformed).toBe(false)
+      expect(p.name).toBe('ci runner 1')
     },
   },
   {

@@ -61,6 +61,8 @@ export interface ApiKeyLinkCatalog {
 export interface ApiKeyLinkIgnored {
   /** The query string was too long and nothing in it was used. */
   tooLong: boolean
+  /** The query string had broken percent-encoding and nothing in it was used. */
+  malformed: boolean
   /** Not a permission the server knows. Shown cut to a safe length. */
   unknownPermissions: string[]
   /** A real permission the signed-in user does not hold, so cannot grant. */
@@ -99,6 +101,7 @@ const CONFIG_PARAMS = [
 function emptyIgnored(): ApiKeyLinkIgnored {
   return {
     tooLong: false,
+    malformed: false,
     unknownPermissions: [],
     notHeldPermissions: [],
     permissionsWithRole: false,
@@ -189,12 +192,15 @@ export function parseApiKeyLink(
     prefill.ignored.tooLong = true
     return prefill
   }
-  let params: URLSearchParams
-  try {
-    params = new URLSearchParams(search)
-  } catch {
+  // URLSearchParams decodes a broken `%` escape leniently instead of
+  // failing, so check every component first: a link that is partly garbled
+  // is not trusted for any of its fields.
+  if (!isWellEncoded(search)) {
+    prefill.fromLink = true
+    prefill.ignored.malformed = true
     return prefill
   }
+  const params = new URLSearchParams(search)
   prefill.fromLink = CONFIG_PARAMS.some((param) => params.has(param))
   const ignored = prefill.ignored
 
@@ -281,10 +287,29 @@ export function parseApiKeyLink(
   return prefill
 }
 
+/**
+ * Whether every key and value of a query string is valid percent-encoding
+ * of UTF-8 (`%ZZ`, a cut-off `%E0%A4%A` and `%FF` are not).
+ */
+function isWellEncoded(search: string): boolean {
+  const query = search.startsWith('?') ? search.slice(1) : search
+  for (const pair of query.split('&')) {
+    for (const part of pair.split('=')) {
+      try {
+        decodeURIComponent(part.replace(/\+/g, ' '))
+      } catch {
+        return false
+      }
+    }
+  }
+  return true
+}
+
 /** Whether a link dropped anything the user should know about. */
 export function hasIgnored(ignored: ApiKeyLinkIgnored): boolean {
   return (
     ignored.tooLong ||
+    ignored.malformed ||
     ignored.nameCut ||
     ignored.permissionsWithRole ||
     ignored.role !== null ||

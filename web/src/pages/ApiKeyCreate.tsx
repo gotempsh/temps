@@ -95,8 +95,11 @@ function LinkNotice({ ignored }: { ignored: ApiKeyLinkIgnored }) {
   if (!hasIgnored(ignored)) return null
   return (
     <Callout tone="warning" title="Part of this link was not applied">
-      {ignored.tooLong ? (
-        <p>The link was too long, so the form starts empty.</p>
+      {ignored.tooLong || ignored.malformed ? (
+        <p>
+          The link was {ignored.tooLong ? 'too long' : 'garbled'}, so the form
+          starts empty.
+        </p>
       ) : (
         <ul className="list-disc space-y-1 pl-4">
           {ignored.unknownPermissions.length > 0 && (
