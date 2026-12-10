@@ -74,13 +74,16 @@ describe('parseApiKeyScope', () => {
   })
 })
 
-test('invalid scope fails before authentication', async () => {
-  const previous = process.exitCode
+test('invalid resource or owner IDs fail before authentication', async () => {
+  const previous = process.exitCode ?? 0
   try {
-    const program = new Command()
-    registerApiKeysCommands(program)
-    await program.parseAsync(['apikeys', 'create', '--environment-id', '9'], { from: 'user' })
-    expect(process.exitCode).toBe(1)
+    for (const flags of [['--environment-id', '9'], ['--owner-user-id', '2147483648']]) {
+      const program = new Command()
+      registerApiKeysCommands(program)
+      process.exitCode = 0
+      await program.parseAsync(['apikeys', 'create', ...flags], { from: 'user' })
+      expect(process.exitCode).toBe(1)
+    }
   } finally { process.exitCode = previous }
 })
 
@@ -147,8 +150,18 @@ describe('apikeys create --yes', () => {
     expect(printed.join('\n')).toContain('Using the custom role')
   })
 
+  test('passes the requested owner and exact permissions to the API', async () => {
+    await create('--name', 'ci', '--role', 'custom', '--owner-user-id', '42', '--permissions', 'projects:read')
+    expect(bodies).toHaveLength(1)
+    expect(bodies[0]).toMatchObject({
+      owner_user_id: 42,
+      role_type: 'custom',
+      permissions: ['projects:read'],
+    })
+  })
+
   test('a --permissions list with an empty entry creates nothing', async () => {
-    const previous = process.exitCode
+    const previous = process.exitCode ?? 0
     try {
       await create('--name', 'ci', '--role', 'user', '--permissions', 'projects:read,,')
       expect(bodies).toEqual([])
@@ -163,7 +176,119 @@ describe('apikeys create --yes', () => {
     await create('--name', 'ci', '--role', 'reader')
     expect(bodies).toHaveLength(1)
     expect(bodies[0]!.role_type).toBe('reader')
+    expect(bodies[0]).not.toHaveProperty('owner_user_id')
     expect(bodies[0]!.permissions ?? null).toBeNull()
     expect(printed.join('\n')).not.toContain('Using the custom role')
+  })
+})
+
+describe('apikeys list', () => {
+  const realFetch = globalThis.fetch
+  const savedEnv = { token: process.env.TEMPS_TOKEN, url: process.env.TEMPS_API_URL }
+  const spies: { mockRestore: () => void }[] = []
+  let printed: string[] = []
+  let listBody: Record<string, unknown> = {}
+
+  const key = (id: number, name: string, status: string) => ({
+    id,
+    name,
+    key_prefix: 'tk_example',
+    role_type: 'reader',
+    permissions: null,
+    is_active: true,
+    status,
+    expiring_soon: false,
+    created_at: '2026-01-01T00:00:00Z',
+    expires_at: '2026-12-08T00:00:00Z',
+    last_used_at: null,
+  })
+
+  beforeEach(() => {
+    printed = []
+    listBody = {
+      api_keys: [key(2, 'ci-runner-1', 'expired'), key(1, 'ci-runner-2', 'active')],
+      total: 45,
+      summary: { active: 30, expired: 10, inactive: 5, expiring_soon: 1, expiring_soon_days: 30 },
+    }
+    process.env.TEMPS_TOKEN = 'tk_test'
+    process.env.TEMPS_API_URL = 'http://temps.test'
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const request = new Request(input, init)
+      if (request.method !== 'GET' || !new URL(request.url).pathname.endsWith('/api-keys')) {
+        return new Response('no route', { status: 599 })
+      }
+      return new Response(JSON.stringify(listBody), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }) as typeof fetch
+    const capture = (...args: unknown[]) => { printed.push(args.map(String).join(' ')) }
+    spies.push(spyOn(console, 'log').mockImplementation(capture))
+    spies.push(spyOn(console, 'warn').mockImplementation(capture))
+    spies.push(spyOn(console, 'error').mockImplementation(capture))
+  })
+
+  afterEach(() => {
+    globalThis.fetch = realFetch
+    for (const s of spies.splice(0)) s.mockRestore()
+    if (savedEnv.token === undefined) delete process.env.TEMPS_TOKEN
+    else process.env.TEMPS_TOKEN = savedEnv.token
+    if (savedEnv.url === undefined) delete process.env.TEMPS_API_URL
+    else process.env.TEMPS_API_URL = savedEnv.url
+  })
+
+  test('an enabled key past its expiry is listed as expired, with the total across pages', async () => {
+    const program = new Command()
+    program.exitOverride()
+    registerApiKeysCommands(program)
+    await program.parseAsync(['apikeys', 'list'], { from: 'user' })
+
+    const output = printed.join('\n')
+    const expiredRow = output.split('\n').find((line) => line.includes('ci-runner-1')) ?? ''
+    expect(expiredRow).toContain('expired')
+    expect(expiredRow).not.toContain('active')
+    expect(output).toContain('2 of 45')
+  })
+
+  test('a page past the last one says so instead of offering to create a key', async () => {
+    listBody = { ...listBody, api_keys: [] }
+    const program = new Command()
+    program.exitOverride()
+    registerApiKeysCommands(program)
+    await program.parseAsync(['apikeys', 'list', '--page', '4', '--page-size', '20'], { from: 'user' })
+
+    const output = printed.join('\n')
+    expect(output).toContain('Page 4 is empty')
+    expect(output).toContain('--page 3')
+    expect(output).not.toContain('No API keys found')
+    expect(output).not.toContain('temps apikeys create')
+  })
+
+  for (const [given, applied, lastPage] of [
+    ['0', 1, 45],
+    ['500', 100, 1],
+  ] as const) {
+    test(`an empty page suggests a page that exists at the size the server applied (--page-size ${given})`, async () => {
+      listBody = { ...listBody, api_keys: [] }
+      const program = new Command()
+      program.exitOverride()
+      registerApiKeysCommands(program)
+      await program.parseAsync(['apikeys', 'list', '--page', '46', '--page-size', given], { from: 'user' })
+
+      const output = printed.join('\n')
+      expect(output).toContain(`--page ${lastPage} --page-size ${applied}`)
+    })
+  }
+
+  test('an account with no keys gets the create guidance', async () => {
+    listBody = { ...listBody, api_keys: [], total: 0 }
+    const program = new Command()
+    program.exitOverride()
+    registerApiKeysCommands(program)
+    await program.parseAsync(['apikeys', 'list'], { from: 'user' })
+
+    const output = printed.join('\n')
+    expect(output).toContain('No API keys found')
+    expect(output).toContain('temps apikeys create')
   })
 })

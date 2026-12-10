@@ -91,15 +91,21 @@ export function groupPermissionsByCategory<T extends { category?: string | null 
   return categories
 }
 
+function parsePositiveId(value?: string): number | null {
+  if (!value || !/^\d+$/.test(value)) return null
+  const id = Number(value)
+  return id > 0 && id <= 2147483647 ? id : null
+}
+
 export function parseApiKeyScope(project?: string, environment?: string): { project_id: number | null, environment_id: number | null } | null {
-  const parse = (value: string) => /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value) > 0 && Number(value) <= 2147483647 ? Number(value) : null
-  const projectId = project === undefined ? null : parse(project)
-  const environmentId = environment === undefined ? null : parse(environment)
+  const projectId = parsePositiveId(project)
+  const environmentId = parsePositiveId(environment)
   if ((project !== undefined && projectId === null) || (environment !== undefined && (environmentId === null || projectId === null))) return null
   return {project_id: projectId, environment_id: environmentId}
 }
 
 interface CreateOptions {
+  ownerUserId?: string
   projectId?: string
   environmentId?: string
   name?: string
@@ -145,6 +151,7 @@ export function registerApiKeysCommands(program: Command): void {
     .option('-r, --role <role>', 'Role type (admin, platform_admin, user, reader, api_reader, custom, metrics_ingest)')
     .option('-e, --expires-in <days>', 'Expires in N days (7, 30, 90, 365)')
     .option('-p, --permissions <permissions>', 'Comma-separated list of the key\'s exact permissions (the key uses the custom role)')
+    .option('--owner-user-id <id>', 'Issue for another active user (instance admin and explicit permissions required)')
     .option('--project-id <id>', 'Confine to one project’s deployment and environment APIs')
     .option('--environment-id <id>', 'Confine to one environment (requires --project-id)')
     .option('-y, --yes', 'Skip confirmation prompts (for automation)')
@@ -201,6 +208,7 @@ async function listApiKeysAction(options: { json?: boolean }): Promise<void> {
   })
 
   const keys = keysData?.api_keys ?? []
+  const total = keysData?.total ?? keys.length
 
   if (options.json) {
     json(keys)
@@ -208,7 +216,23 @@ async function listApiKeysAction(options: { json?: boolean }): Promise<void> {
   }
 
   newline()
-  header(`${icons.info} API Keys (${keys.length})`)
+  header(
+    total > keys.length
+      ? `${icons.info} API Keys (${keys.length} of ${total}; use --page for more)`
+      : `${icons.info} API Keys (${total})`
+  )
+
+  if (keys.length === 0 && total > 0) {
+    // The account has keys; the requested page is past the last one. Use the
+    // page size the server applied (default 20, clamped to 1..100) so the
+    // suggested page really has rows.
+    const pageSize = Math.min(100, Math.max(1, query?.page_size ?? 20))
+    const lastPage = Math.max(1, Math.ceil(total / pageSize))
+    info(`Page ${query?.page ?? 1} is empty: ${total} keys fit on ${lastPage} page${lastPage === 1 ? '' : 's'} of ${pageSize}`)
+    info(`Run: temps apikeys list --page ${lastPage}${query?.page_size !== undefined ? ` --page-size ${pageSize}` : ''}`)
+    newline()
+    return
+  }
 
   if (keys.length === 0) {
     info('No API keys found')
@@ -222,7 +246,8 @@ async function listApiKeysAction(options: { json?: boolean }): Promise<void> {
     { header: 'Name', key: 'name', color: (v) => colors.bold(v) },
     { header: 'Prefix', key: 'key_prefix' },
     { header: 'Role', key: 'role_type' },
-    { header: 'Status', accessor: (k) => k.is_active ? 'active' : 'inactive', color: (v) => statusBadge(v === 'active' ? 'active' : 'inactive') },
+    // The server's status: an enabled key past its expiry is `expired`.
+    { header: 'Status', key: 'status', color: (v) => statusBadge(v) },
     { header: 'Last Used', accessor: (k) => k.last_used_at ? new Date(k.last_used_at).toLocaleDateString() : 'Never' },
     { header: 'Expires', accessor: (k) => k.expires_at ? new Date(k.expires_at).toLocaleDateString() : 'Never' },
   ]
@@ -235,6 +260,12 @@ async function createApiKeyAction(options: CreateOptions): Promise<void> {
   const scope = parseApiKeyScope(options.projectId, options.environmentId)
   if (!scope) {
     warning('Use positive project/environment IDs; --environment-id requires --project-id')
+    process.exitCode = 1
+    return
+  }
+  const ownerUserId = parsePositiveId(options.ownerUserId)
+  if (options.ownerUserId !== undefined && ownerUserId === null) {
+    warning('--owner-user-id must be a positive user ID')
     process.exitCode = 1
     return
   }
@@ -361,6 +392,7 @@ async function createApiKeyAction(options: CreateOptions): Promise<void> {
       client,
       body: {
         ...scope,
+        ...(ownerUserId === null ? {} : { owner_user_id: ownerUserId }),
         name,
         role_type: roleType,
         expires_at: expiresAt,
@@ -384,6 +416,7 @@ async function createApiKeyAction(options: CreateOptions): Promise<void> {
     newline()
     keyValue('ID', result.id)
     keyValue('Name', result.name)
+    if (ownerUserId !== null) keyValue('Owner User ID', ownerUserId)
     keyValue('Role', result.role_type)
     keyValue('Scope', result.project_id ? `Project #${result.project_id}${result.environment_id ? ` / Environment #${result.environment_id}` : ''}` : 'Account-wide')
     keyValue('Prefix', result.key_prefix)
@@ -424,8 +457,9 @@ async function showApiKey(options: ShowOptions): Promise<void> {
   header(`${icons.info} ${key.name}`)
   keyValue('ID', key.id)
   keyValue('Prefix', key.key_prefix)
+  if (key.created_by_user_id != null) keyValue('Created by User ID', key.created_by_user_id)
   keyValue('Role', key.role_type)
-  keyValue('Status', key.is_active ? colors.success('Active') : colors.muted('Inactive'))
+  keyValue('Status', statusBadge(key.status))
   if (key.permissions && key.permissions.length > 0) {
     keyValue('Permissions', key.permissions.join(', '))
   }

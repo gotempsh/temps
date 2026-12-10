@@ -3,7 +3,7 @@
 
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{header, StatusCode},
     response::{IntoResponse, Json},
     Extension,
 };
@@ -20,8 +20,8 @@ use crate::ai_harness::{
     AiHarnessCredential, AiHarnessCredentialKind, AiHarnessState, AiHarnessStatusResponse,
 };
 use crate::apikey_handler_types::{
-    ApiKeyListResponse, ApiKeyResponse, CreateApiKeyRequest, CreateApiKeyResponse,
-    UpdateApiKeyRequest,
+    ApiKeyListResponse, ApiKeyResponse, ApiKeyStatus, ApiKeySummary, CreateApiKeyRequest,
+    CreateApiKeyResponse, UpdateApiKeyRequest,
 };
 use crate::audit::{
     ApiKeyCreatedAudit, ApiKeyDeletedAudit, ApiKeyRotatedAudit, ApiKeyUpdatedAudit,
@@ -135,9 +135,10 @@ fn permission_ceiling_exceeded(perm_str: &str) -> Problem {
     request_body = CreateApiKeyRequest,
     responses(
         (status = 201, description = "API key created successfully", body = CreateApiKeyResponse),
-        (status = 400, description = "Bad request: a blank name, an expiry in the past, permissions with a role other than custom, or an invalid scope"),
+        (status = 400, description = "Bad request: a blank name, an expiry in the past, invalid permissions or scope, or an inactive owner"),
         (status = 401, description = "Unauthorized"),
-        (status = 403, description = "Forbidden"),
+        (status = 403, description = "Forbidden: only instance admins can issue a key for another user, and the permissions must be held by the caller and owner"),
+        (status = 404, description = "API key owner does not exist"),
         (status = 428, description = "Recent MFA verification required"),
         (status = 409, description = "Conflict - API key name already exists"),
         (status = 500, description = "Internal server error")
@@ -155,6 +156,19 @@ pub async fn create_api_key(
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, ApiKeysCreate);
 
+    let actor_user_id = auth.user_id();
+    let owner_user_id = request.owner_user_id.unwrap_or(actor_user_id);
+    let issuing_for_another_user = owner_user_id != actor_user_id;
+    if issuing_for_another_user && !auth.is_instance_admin() {
+        return Err(
+            temps_core::error_builder::ErrorBuilder::new(StatusCode::FORBIDDEN)
+                .type_("https://temps.sh/probs/instance-admin-required")
+                .title("Instance Admin Required")
+                .detail("Only an instance admin can create an API key for another user")
+                .build(),
+        );
+    }
+
     enforce_permission_ceiling(&auth, &request)?;
 
     crate::require_sensitive_action(
@@ -168,11 +182,18 @@ pub async fn create_api_key(
     let role_type = request.role_type.clone();
     let permissions = request.permissions.clone();
 
-    let api_key = state
-        .api_key_service
-        .create_api_key(auth.user_id(), request.into())
-        .await
-        .map_err(|e| e.to_problem())?;
+    let api_key = if issuing_for_another_user {
+        state
+            .api_key_service
+            .create_api_key_for_user(owner_user_id, actor_user_id, request.into())
+            .await
+    } else {
+        state
+            .api_key_service
+            .create_api_key(actor_user_id, request.into())
+            .await
+    }
+    .map_err(|e| e.to_problem())?;
 
     let audit = ApiKeyCreatedAudit {
         context: AuditContext {
@@ -181,6 +202,7 @@ pub async fn create_api_key(
             user_agent: metadata.user_agent.clone(),
         },
         api_key_id: api_key.id,
+        owner_user_id,
         api_key_name: api_key.name.clone(),
         project_id: api_key.project_id,
         environment_id: api_key.environment_id,
@@ -198,7 +220,11 @@ pub async fn create_api_key(
         temps_core::TelemetryEventKind::ApiKeyCreated,
     ));
 
-    Ok((StatusCode::CREATED, Json(api_key)))
+    Ok((
+        StatusCode::CREATED,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(api_key),
+    ))
 }
 
 #[utoipa::path(
@@ -618,6 +644,8 @@ pub async fn get_ai_harness_status(
             ApiKeyResponse,
             CreateApiKeyResponse,
             ApiKeyListResponse,
+            ApiKeyStatus,
+            ApiKeySummary,
             ListApiKeysQuery,
             AvailablePermissions,
             AiHarnessStatusResponse,
@@ -778,6 +806,7 @@ mod tests {
 
     fn custom_request(permissions: Vec<&str>) -> CreateApiKeyRequest {
         CreateApiKeyRequest {
+            owner_user_id: None,
             project_id: None,
             environment_id: None,
             name: "test-key".to_string(),
@@ -818,6 +847,7 @@ mod tests {
 
     fn predefined_request(role_type: &str) -> CreateApiKeyRequest {
         CreateApiKeyRequest {
+            owner_user_id: None,
             project_id: None,
             environment_id: None,
             name: "test-key".to_string(),
@@ -962,6 +992,193 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn issuing_for_another_user_requires_an_instance_admin() {
+        let scoped_admin = api_key_auth(Role::Admin)
+            .with_api_key_scope(temps_authz::ApiKeyScope::from_ids(Some(7), None).unwrap());
+        for actor in [user_auth(Role::User), scoped_admin] {
+            let error = create_api_key(
+                RequireAuth(actor),
+                State(guarded_state()),
+                Extension(request_metadata()),
+                Json(CreateApiKeyRequest {
+                    owner_user_id: Some(43),
+                    ..custom_request(vec!["projects:read"])
+                }),
+            )
+            .await
+            .err()
+            .expect("cross-user request must be refused before step-up or database access");
+            assert_eq!(error.status_code, StatusCode::FORBIDDEN);
+            assert_eq!(error.body["title"], "Instance Admin Required");
+        }
+    }
+
+    #[tokio::test]
+    async fn cross_user_api_key_lifecycle_uses_the_owners_identity_and_key_inventory() {
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+            routing::{delete, get, post},
+            Router,
+        };
+        use sea_orm::{ActiveModelTrait, Set};
+        use tower::ServiceExt;
+
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping cross-user API key lifecycle: database unavailable");
+            return;
+        }
+        let db = temps_test_utils::TestDatabase::with_migrations()
+            .await
+            .unwrap();
+        let create_user = |name: &'static str| users::ActiveModel {
+            name: Set(name.into()),
+            email: Set(format!("{name}@example.com")),
+            ..Default::default()
+        };
+        let admin = create_user("issuer").insert(db.db.as_ref()).await.unwrap();
+        let owner = create_user("automation")
+            .insert(db.db.as_ref())
+            .await
+            .unwrap();
+        let inactive = users::ActiveModel {
+            deleted_at: Set(Some(Utc::now())),
+            ..create_user("inactive")
+        }
+        .insert(db.db.as_ref())
+        .await
+        .unwrap();
+        let audit = Arc::new(RecordingAuditLogger::default());
+        let service = Arc::new(ApiKeyService::new(db.db.clone()));
+        let router = Router::new()
+            .route("/api-keys", get(list_api_keys).post(create_api_key))
+            .route("/api-keys/{id}", delete(delete_api_key))
+            .route("/api-keys/{id}/deactivate", post(deactivate_api_key))
+            .layer(Extension(request_metadata()))
+            .with_state(Arc::new(ApiKeyState {
+                api_key_service: service.clone(),
+                telemetry: Arc::new(temps_core::telemetry::NoopTelemetryReporter),
+                audit_service: audit.clone(),
+                sensitive_action_authorizer: Arc::new(
+                    crate::sensitive_action::DefaultSensitiveActionAuthorizer::new(db.db.clone()),
+                ),
+            }));
+        let send = |method: &'static str, path: String, actor: Option<AuthContext>, body: Body| {
+            let mut request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body)
+                .unwrap();
+            if let Some(actor) = actor {
+                request.extensions_mut().insert(actor);
+            }
+            router.clone().oneshot(request)
+        };
+        let admin_auth = AuthContext::new_persisted_session(admin.clone(), Role::Admin, 1);
+        let owner_auth = AuthContext::new_persisted_session(owner.clone(), Role::User, 2);
+        let create = |actor, owner_id, permission| {
+            let request = CreateApiKeyRequest {
+                owner_user_id: Some(owner_id),
+                ..custom_request(vec![permission])
+            };
+            send(
+                "POST",
+                "/api-keys".into(),
+                actor,
+                Body::from(serde_json::to_vec(&request).unwrap()),
+            )
+        };
+
+        assert_eq!(
+            create(None, owner.id, "projects:read")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        for (id, permission, status) in [
+            (i32::MAX, "projects:read", StatusCode::NOT_FOUND),
+            (inactive.id, "projects:read", StatusCode::BAD_REQUEST),
+            (owner.id, "system:admin", StatusCode::FORBIDDEN),
+        ] {
+            let response = create(Some(admin_auth.clone()), id, permission)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                "application/problem+json"
+            );
+        }
+        assert!(audit.entries.lock().unwrap().is_empty());
+
+        let created = create(Some(admin_auth.clone()), owner.id, "projects:read")
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        assert_eq!(created.headers()[header::CACHE_CONTROL], "no-store");
+        let key: CreateApiKeyResponse =
+            serde_json::from_slice(&to_bytes(created.into_body(), 1 << 20).await.unwrap()).unwrap();
+        assert_eq!(key.created_by_user_id, Some(admin.id));
+
+        let auth = service
+            .validate_api_key_with_scope(&key.api_key)
+            .await
+            .unwrap()
+            .into_auth_context();
+        assert_eq!(auth.user_id(), owner.id);
+        assert!(auth.has_permission(&crate::permissions::Permission::ProjectsRead));
+        assert!(!auth.has_permission(&crate::permissions::Permission::SystemAdmin));
+        {
+            let entries = audit.entries.lock().unwrap();
+            assert_eq!(entries.len(), 1);
+            let (operation, payload) = &entries[0];
+            assert_eq!(operation, "API_KEY_CREATED");
+            let audit_payload: serde_json::Value = serde_json::from_str(payload).unwrap();
+            assert_eq!(audit_payload["context"]["user_id"], admin.id);
+            assert_eq!(audit_payload["owner_user_id"], owner.id);
+            assert!(!payload.contains(&key.api_key));
+        }
+
+        for (actor, total) in [(admin_auth.clone(), 0), (owner_auth.clone(), 1)] {
+            let listed = send("GET", "/api-keys".into(), Some(actor), Body::empty())
+                .await
+                .unwrap();
+            assert_eq!(listed.status(), StatusCode::OK);
+            let body = to_bytes(listed.into_body(), 1 << 20).await.unwrap();
+            assert!(!String::from_utf8_lossy(&body).contains(&key.api_key));
+            let list: ApiKeyListResponse = serde_json::from_slice(&body).unwrap();
+            assert_eq!(list.total, total);
+            if total == 1 {
+                assert_eq!(list.api_keys[0].id, key.id);
+                assert_eq!(list.api_keys[0].created_by_user_id, Some(admin.id));
+            }
+        }
+
+        let path = format!("/api-keys/{}", key.id);
+        let delete = send("DELETE", path.clone(), Some(admin_auth), Body::empty())
+            .await
+            .unwrap();
+        assert_eq!(delete.status(), StatusCode::NOT_FOUND);
+        let revoked = send(
+            "POST",
+            format!("{path}/deactivate"),
+            Some(owner_auth),
+            Body::empty(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(revoked.status(), StatusCode::OK);
+        assert!(service
+            .validate_api_key_with_scope(&key.api_key)
+            .await
+            .is_err());
+    }
+
     fn update_request(permissions: Option<Vec<&str>>) -> UpdateApiKeyRequest {
         UpdateApiKeyRequest {
             name: None,
@@ -1010,6 +1227,7 @@ mod tests {
             key_hash: "stored-hash-never-returned".to_string(),
             key_prefix: "tk_abc12".to_string(),
             user_id: 42,
+            created_by_user_id: None,
             role_type: "admin".to_string(),
             permissions: None,
             is_active: true,
