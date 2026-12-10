@@ -1156,6 +1156,7 @@ mod tests {
             key_hash: "hash".to_string(),
             key_prefix: "tk_abcde".to_string(),
             user_id: 7,
+            created_by_user_id: None,
             role_type: "admin".to_string(),
             permissions: None,
             is_active: true,

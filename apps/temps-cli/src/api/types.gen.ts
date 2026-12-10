@@ -2610,6 +2610,10 @@ export type ApiKeyListResponse = {
 
 export type ApiKeyResponse = {
     created_at: string;
+    /**
+     * ID of the instance admin who issued this key for its owner, when applicable.
+     */
+    created_by_user_id?: number | null;
     environment_id?: number | null;
     expires_at?: string | null;
     id: number;
@@ -9379,10 +9383,17 @@ export type CreateApiKeyRequest = {
      */
     expires_at?: string | null;
     /**
-     * Up to 255 characters, unique among the caller's keys. Surrounding
+     * Up to 255 characters, unique among the owner's keys. Surrounding
      * whitespace is trimmed; a blank name is refused.
      */
     name: string;
+    /**
+     * Optional user ID to own the key. Defaults to the caller. Only instance
+     * admins can choose another active user, with `role_type: custom` and an
+     * explicit list within that user's permissions. The owner's project
+     * access rules still apply, including access to unrestricted projects.
+     */
+    owner_user_id?: number | null;
     /**
      * The key's permissions, required with `role_type: custom`. Any other
      * role carries its own: a non-empty list with it is refused, while an
@@ -9404,6 +9415,10 @@ export type CreateApiKeyRequest = {
 export type CreateApiKeyResponse = {
     api_key: string;
     created_at: string;
+    /**
+     * ID of the instance admin who issued this key for its owner, when applicable.
+     */
+    created_by_user_id?: number | null;
     environment_id?: number | null;
     expires_at?: string | null;
     id: number;
@@ -58952,7 +58967,7 @@ export type CreateApiKeyData = {
 
 export type CreateApiKeyErrors = {
     /**
-     * Bad request: a blank name, an expiry in the past, permissions with a role other than custom, or an invalid scope
+     * Bad request: a blank name, an expiry in the past, invalid permissions or scope, or an inactive owner
      */
     400: unknown;
     /**
@@ -58960,9 +58975,13 @@ export type CreateApiKeyErrors = {
      */
     401: unknown;
     /**
-     * Forbidden
+     * Forbidden: only instance admins can issue a key for another user, and the permissions must be held by the caller and owner
      */
     403: unknown;
+    /**
+     * API key owner does not exist
+     */
+    404: unknown;
     /**
      * Conflict - API key name already exists
      */

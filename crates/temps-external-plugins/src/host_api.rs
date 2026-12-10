@@ -675,6 +675,7 @@ mod tests {
             key_hash: "hash".to_string(),
             key_prefix: "tk_test".to_string(),
             user_id: 42,
+            created_by_user_id: None,
             role_type: "custom".to_string(),
             permissions: Some(r#"["projects:read"]"#.to_string()),
             is_active: true,
