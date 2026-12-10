@@ -831,6 +831,17 @@ impl WorkflowExecutionService {
                 // update_deployment_status_with_reason is NOT reached on this
                 // path (finalization bypasses it), so success must be emitted
                 // here to pair with the deploy_attempted event above.
+                // Measured from the stored start to the stored finish, so work
+                // the workflow does after marking the deployment complete
+                // (a delayed screenshot) is not counted as deploy time.
+                let elapsed = deployments::Entity::find_by_id(deployment_id)
+                    .one(self.db.as_ref())
+                    .await
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    .and_then(deploy_elapsed)
+                    .unwrap_or_else(|| workflow_started.elapsed());
                 let telemetry = self.telemetry();
                 telemetry.report(with_template_telemetry(
                     temps_core::telemetry::TelemetryEvent::new(
@@ -843,7 +854,7 @@ impl WorkflowExecutionService {
                     )
                     .with("is_preview", environment.is_preview)
                     .with("trigger", trigger.as_str())
-                    .with_duration(workflow_started.elapsed()),
+                    .with_duration(elapsed),
                     project.template_slug.as_deref(),
                 ));
                 // Once-per-instance: "this instance shipped its first deploy".

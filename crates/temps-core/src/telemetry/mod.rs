@@ -377,7 +377,7 @@ impl TelemetryEventKind {
             Self::SandboxDestroyed => "Sandbox removed",
             Self::SandboxFirstPreviewUrl => "First sandbox preview link",
             Self::DnsProviderAdded => "DNS provider added",
-            Self::DnsProviderValidationFailed => "DNS provider credentials rejected",
+            Self::DnsProviderValidationFailed => "DNS provider validation failed",
             Self::DnsManagedDomainAdded => "DNS zone put under management",
             Self::ErrorSummary => "Internal error summary",
         }
