@@ -13279,6 +13279,7 @@ dependencies = [
  "temps-projects",
  "temps-providers",
  "temps-proxy",
+ "temps-public-reach",
  "temps-queue",
  "temps-revenue",
  "temps-routes",
@@ -15785,6 +15786,34 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "temps-public-reach"
+version = "0.1.0-beta.67"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "futures-util",
+ "hyper",
+ "hyper-util",
+ "rcgen",
+ "reqwest 0.12.28",
+ "rustls",
+ "serde",
+ "serde_json",
+ "temps-authz",
+ "temps-config",
+ "temps-core",
+ "temps-entities",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tower",
+ "tracing",
+ "url",
+ "utoipa",
 ]
 
 [[package]]
