@@ -14,10 +14,11 @@
 //! so recovery never merges a committed chunk with its uncommitted tail.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use tokio::fs::{self, File, OpenOptions};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
 use tracing::{info, warn};
 
 use crate::error::LogAggregatorError;
@@ -624,19 +625,7 @@ impl WalDir {
     /// Open (creating if necessary) the append-only WAL file for
     /// `container_id`.
     pub async fn stream(&self, container_id: &str) -> Result<StreamWal, LogAggregatorError> {
-        let path = self.root.join(wal_file_name(container_id));
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .await?;
-        let bytes_written = file.metadata().await?.len();
-        Ok(StreamWal {
-            path,
-            writer: Some(BufWriter::new(file)),
-            frozen: None,
-            bytes_written,
-        })
+        StreamWal::open(self.root.join(wal_file_name(container_id))).await
     }
 
     /// Freeze active tails and return a cursor that decodes at most
@@ -765,19 +754,111 @@ impl WalDir {
     }
 }
 
+/// Bytes a stream buffers in memory before writing them to its file without
+/// waiting for the next sync. Matches the buffer the WAL used to keep per
+/// stream permanently; it is now held only while a stream has unsynced data.
+const PENDING_WRITE_BYTES: usize = 8 * 1024;
+
+/// What a blocking write does after the pending bytes reach the file.
+#[derive(Clone, Copy)]
+enum AfterWrite {
+    Nothing,
+    SyncData,
+    TruncateAndSync,
+}
+
+/// The result of one blocking write: the buffer it was given, how many of its
+/// bytes reached the file, and the outcome.
+type WriteOutcome = (Vec<u8>, usize, std::io::Result<()>);
+
 /// An open, append-only WAL file for one container's stream.
+///
+/// Records accumulate in `pending` and are written on the blocking pool once
+/// [`PENDING_WRITE_BYTES`] build up or on [`Self::sync`]. A successful write
+/// releases the buffer, so a stream with nothing unsynced owns no buffer at
+/// all: with one stream per container, a permanent per-stream buffer (and
+/// the second one `tokio::fs::File` keeps behind it) was memory that grew
+/// with the number of containers while most of them were quiet.
 pub struct StreamWal {
     path: PathBuf,
-    writer: Option<BufWriter<File>>,
+    file: Option<Arc<std::fs::File>>,
+    pending: Vec<u8>,
+    /// A write whose caller was cancelled while awaiting it. It is finished
+    /// before any other operation so writes never interleave and a failed
+    /// write's unwritten bytes go back in front of `pending`.
+    in_flight: Option<tokio::task::JoinHandle<WriteOutcome>>,
     frozen: Option<WalGeneration>,
     bytes_written: u64,
 }
 
 impl StreamWal {
-    fn writer(&mut self) -> Result<&mut BufWriter<File>, LogAggregatorError> {
-        self.writer.as_mut().ok_or_else(|| LogAggregatorError::Validation {
+    async fn open(path: PathBuf) -> Result<Self, LogAggregatorError> {
+        let file = Self::open_file(&path).await?;
+        let bytes_written = file.metadata()?.len();
+        Ok(StreamWal {
+            path,
+            file: Some(file),
+            pending: Vec::new(),
+            in_flight: None,
+            frozen: None,
+            bytes_written,
+        })
+    }
+
+    async fn open_file(path: &Path) -> Result<Arc<std::fs::File>, LogAggregatorError> {
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .await?;
+        Ok(Arc::new(file.into_std().await))
+    }
+
+    fn file(&self) -> Result<Arc<std::fs::File>, LogAggregatorError> {
+        self.file.clone().ok_or_else(|| LogAggregatorError::Validation {
             message: format!("WAL '{}' is frozen after an incomplete rotation; retry sealing before appending", self.path.display()),
         })
+    }
+
+    /// Write every pending byte, then run `after`, on the blocking pool.
+    async fn write_pending(&mut self, after: AfterWrite) -> Result<(), LogAggregatorError> {
+        if let Some(previous) = self.in_flight.take() {
+            self.settle(previous.await)?;
+        }
+        if self.pending.is_empty() && matches!(after, AfterWrite::Nothing) {
+            return Ok(());
+        }
+        let file = self.file()?;
+        let buf = std::mem::take(&mut self.pending);
+        let task = self.in_flight.insert(tokio::task::spawn_blocking(move || {
+            write_all_then(&file, buf, after)
+        }));
+        let outcome = task.await;
+        self.in_flight = None;
+        self.settle(outcome)
+    }
+
+    /// Account for a finished write: on failure, put the bytes that did not
+    /// reach the file back in front of anything appended since.
+    fn settle(
+        &mut self,
+        outcome: Result<WriteOutcome, tokio::task::JoinError>,
+    ) -> Result<(), LogAggregatorError> {
+        let (mut buf, written, result) = outcome.map_err(|error| {
+            std::io::Error::other(format!(
+                "write task for WAL '{}' did not finish: {error}",
+                self.path.display()
+            ))
+        })?;
+        if let Err(error) = result {
+            buf.drain(..written);
+            if !buf.is_empty() {
+                buf.append(&mut self.pending);
+                self.pending = buf;
+            }
+            return Err(error.into());
+        }
+        Ok(())
     }
 
     /// Freeze exactly the current head. On a reopen/fsync error the pending
@@ -791,7 +872,7 @@ impl StreamWal {
                 self.path
                     .with_extension(format!("{}.{}.sealed-wal", uuid::Uuid::new_v4(), suffix));
             fs::rename(&self.path, &path).await?;
-            self.writer = None;
+            self.file = None;
             self.frozen = Some(WalGeneration {
                 path,
                 with_bloom,
@@ -805,14 +886,10 @@ impl StreamWal {
     pub async fn rotate(&mut self, with_bloom: bool) -> Result<WalGeneration, LogAggregatorError> {
         self.freeze(with_bloom).await?;
         sync_parent(&self.path).await?;
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .await?;
+        let file = Self::open_file(&self.path).await?;
         // Persist the fresh active directory entry before ingest can append.
         sync_parent(&self.path).await?;
-        self.writer = Some(BufWriter::new(file));
+        self.file = Some(file);
         self.bytes_written = 0;
         self.frozen
             .take()
@@ -827,6 +904,8 @@ impl StreamWal {
     /// Append one record. Buffered — no fsync; call [`Self::sync`]
     /// periodically (the writer does this on a 1 s tick) for durability.
     pub async fn append(&mut self, line: &LogLine) -> Result<(), LogAggregatorError> {
+        // Fail closed while frozen, before buffering anything.
+        self.file()?;
         let payload = serde_json::to_vec(line)?;
         if payload.len() > MAX_RECORD_BYTES {
             return Err(LogAggregatorError::Validation {
@@ -845,21 +924,19 @@ impl StreamWal {
             ),
         })?;
 
-        let mut header = [0u8; RECORD_HEADER_LEN];
-        header[0..4].copy_from_slice(&len.to_le_bytes());
-        header[4..8].copy_from_slice(&crc.to_le_bytes());
-
-        self.writer()?.write_all(&header).await?;
-        self.writer()?.write_all(&payload).await?;
+        self.pending.extend_from_slice(&len.to_le_bytes());
+        self.pending.extend_from_slice(&crc.to_le_bytes());
+        self.pending.extend_from_slice(&payload);
         self.bytes_written += (RECORD_HEADER_LEN + payload.len()) as u64;
+        if self.pending.len() >= PENDING_WRITE_BYTES {
+            self.write_pending(AfterWrite::Nothing).await?;
+        }
         Ok(())
     }
 
-    /// Flush the buffered writer and fsync the underlying file.
+    /// Write the buffered records and fsync the underlying file.
     pub async fn sync(&mut self) -> Result<(), LogAggregatorError> {
-        self.writer()?.flush().await?;
-        self.writer()?.get_ref().sync_data().await?;
-        Ok(())
+        self.write_pending(AfterWrite::SyncData).await
     }
 
     /// Truncate the WAL back to empty. Callers must only do this after the
@@ -867,12 +944,9 @@ impl StreamWal {
     /// to object storage *and* had its manifest row committed — otherwise a
     /// crash between those two steps loses the lines this WAL was protecting.
     pub async fn truncate(&mut self) -> Result<(), LogAggregatorError> {
-        self.writer()?.flush().await?;
-        self.writer()?.get_ref().set_len(0).await?;
-        self.writer()?.get_ref().sync_data().await?;
-        // BufWriter has no seek-to-start primitive of its own beyond the
-        // inner file; since the file is append-mode, writes always land at
-        // the (now zero) end of file, so no explicit seek is needed.
+        // The file is append-mode, so writes after the truncation land at the
+        // (now zero) end of file without a seek.
+        self.write_pending(AfterWrite::TruncateAndSync).await?;
         self.bytes_written = 0;
         Ok(())
     }
@@ -887,6 +961,34 @@ impl StreamWal {
     fn path(&self) -> &Path {
         &self.path
     }
+}
+
+/// Write all of `buf` to `file`, then run `after`. Reports how much of `buf`
+/// reached the file so a failed write can be retried from where it stopped.
+fn write_all_then(file: &std::fs::File, buf: Vec<u8>, after: AfterWrite) -> WriteOutcome {
+    use std::io::Write;
+    let mut written = 0;
+    let mut writer = file;
+    while written < buf.len() {
+        match writer.write(&buf[written..]) {
+            Ok(0) => {
+                return (
+                    buf,
+                    written,
+                    Err(std::io::Error::from(std::io::ErrorKind::WriteZero)),
+                )
+            }
+            Ok(n) => written += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return (buf, written, Err(error)),
+        }
+    }
+    let result = match after {
+        AfterWrite::Nothing => Ok(()),
+        AfterWrite::SyncData => file.sync_data(),
+        AfterWrite::TruncateAndSync => file.set_len(0).and_then(|()| file.sync_data()),
+    };
+    (buf, written, result)
 }
 
 /// Sanitise a container id into a safe file name component: keep
@@ -970,6 +1072,7 @@ mod tests {
     use super::*;
     use crate::types::{LogLevel, LogStream};
     use chrono::Utc;
+    use tokio::io::AsyncWriteExt;
 
     fn sample_line(container_id: &str, msg: &str) -> LogLine {
         LogLine {
@@ -1112,6 +1215,113 @@ mod tests {
         assert_eq!(recovered[0].lines.len(), 2);
         assert_eq!(recovered[0].lines[0].msg, "line 1");
         assert_eq!(recovered[0].lines[1].msg, "line 2");
+    }
+
+    /// One stream stays open per container, most of them quiet: a stream
+    /// with nothing unsynced must not keep a write buffer.
+    #[tokio::test]
+    async fn a_synced_stream_holds_no_write_buffer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal_dir = WalDir::open(dir.path().to_path_buf()).await.expect("open");
+        let mut stream = wal_dir.stream("container-idle").await.expect("stream");
+        assert_eq!(
+            stream.pending.capacity(),
+            0,
+            "a new stream allocates nothing"
+        );
+
+        stream
+            .append(&sample_line("container-idle", "line 1"))
+            .await
+            .expect("append");
+        assert!(
+            !stream.pending.is_empty(),
+            "small records wait for the sync"
+        );
+        stream.sync().await.expect("sync");
+
+        assert_eq!(stream.pending.capacity(), 0, "the sync releases the buffer");
+        let on_disk = tokio::fs::metadata(stream.path())
+            .await
+            .expect("metadata")
+            .len();
+        assert_eq!(on_disk, stream.bytes_written());
+    }
+
+    #[tokio::test]
+    async fn records_past_the_pending_limit_reach_the_file_before_a_sync() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal_dir = WalDir::open(dir.path().to_path_buf()).await.expect("open");
+        let mut stream = wal_dir.stream("container-busy").await.expect("stream");
+
+        let long = "x".repeat(PENDING_WRITE_BYTES);
+        stream
+            .append(&sample_line("container-busy", &long))
+            .await
+            .expect("append");
+
+        assert_eq!(stream.pending.capacity(), 0);
+        let on_disk = tokio::fs::metadata(stream.path())
+            .await
+            .expect("metadata")
+            .len();
+        assert_eq!(on_disk, stream.bytes_written());
+        let recovered = wal_dir.recover().await.expect("recover");
+        assert_eq!(recovered[0].lines[0].msg, long);
+    }
+
+    /// A write whose caller was cancelled is finished before the next one,
+    /// and the bytes it could not write go back ahead of newer records, so
+    /// records are neither lost nor reordered.
+    #[tokio::test]
+    async fn a_failed_in_flight_write_returns_its_unwritten_bytes_in_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal_dir = WalDir::open(dir.path().to_path_buf()).await.expect("open");
+        let mut stream = wal_dir.stream("container-retry").await.expect("stream");
+
+        stream.in_flight = Some(tokio::task::spawn_blocking(|| {
+            (
+                b"abcdef".to_vec(),
+                2,
+                Err(std::io::Error::other("disk full")),
+            )
+        }));
+        stream.pending = b"XY".to_vec();
+
+        let error = stream
+            .sync()
+            .await
+            .expect_err("the failed write is reported");
+        assert!(error.to_string().contains("disk full"), "{error}");
+        assert_eq!(stream.pending, b"cdefXY");
+        assert!(stream.in_flight.is_none());
+
+        stream.sync().await.expect("the retry succeeds");
+        let on_disk = tokio::fs::read(stream.path()).await.expect("read");
+        assert_eq!(on_disk, b"cdefXY");
+    }
+
+    #[tokio::test]
+    async fn truncate_drops_buffered_records_and_releases_the_buffer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal_dir = WalDir::open(dir.path().to_path_buf()).await.expect("open");
+        let mut stream = wal_dir.stream("container-t").await.expect("stream");
+        stream
+            .append(&sample_line("container-t", "sealed"))
+            .await
+            .expect("append");
+        stream.truncate().await.expect("truncate");
+        assert_eq!(stream.bytes_written(), 0);
+        assert_eq!(stream.pending.capacity(), 0);
+
+        stream
+            .append(&sample_line("container-t", "after"))
+            .await
+            .expect("append");
+        stream.sync().await.expect("sync");
+        let recovered = wal_dir.recover().await.expect("recover");
+        assert_eq!(recovered[0].lines.len(), 1);
+        assert_eq!(recovered[0].lines[0].msg, "after");
     }
 
     #[tokio::test]
