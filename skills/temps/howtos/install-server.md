@@ -395,9 +395,12 @@ only: Temps keeps request logs, analytics and traces there instead of in
 PostgreSQL. With TimescaleDB only, skip this script; Temps keeps them in
 TimescaleDB. If a reused `/etc/temps/temps.env` already has `TEMPS_CLICKHOUSE_`
 lines, Temps would still use that ClickHouse: tell the user that the earlier
-attempt set it up and may have kept logs there, and only with their approval
-remove those lines (`sed -i '/^TEMPS_CLICKHOUSE_/d' /etc/temps/temps.env`),
-leaving the container and its volume. Its settings go
+attempt set it up and may have kept logs there, which stop showing once Temps
+uses TimescaleDB (they stay in the `temps-clickhouse-data` volume, not
+deleted). Only with their approval remove those lines and stop the container,
+keeping it and its volume:
+`sed -i '/^TEMPS_CLICKHOUSE_/d' /etc/temps/temps.env; docker stop temps-clickhouse 2>/dev/null || true`.
+Its settings go
 in the same `/etc/temps/temps.env`. The image is pinned: a newer one can change
 the wire compression Temps reads.
 
@@ -452,8 +455,9 @@ Expect `clickhouse=ready`. If an earlier piece is in the way, tell the user as
 in step 1. Otherwise show the user `docker logs --tail 40 temps-clickhouse` and
 stop: do not go on without ClickHouse unless they ask to. If they do, remove
 its four settings, which the script has already written, keeping the
-database's: `sed -i '/^TEMPS_CLICKHOUSE_/d' /etc/temps/temps.env`. Leave the
-container and its volume for them to remove.
+database's, and stop the container:
+`sed -i '/^TEMPS_CLICKHOUSE_/d' /etc/temps/temps.env; docker stop temps-clickhouse 2>/dev/null || true`.
+Leave the container and its volume for them to remove.
 
 ## 4. Binary
 
