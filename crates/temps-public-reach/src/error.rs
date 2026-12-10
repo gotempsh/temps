@@ -9,8 +9,8 @@ use temps_config::ConfigServiceError;
 #[derive(Debug, thiserror::Error)]
 pub enum PublicReachError {
     #[error(
-        "no reachability observer is configured; set its URL under Settings → Public reachability \
-         before measuring"
+        "no reachability observer is configured; set its URL with \
+         PUT /api/system/public-reach/observer before measuring"
     )]
     NotConfigured,
     #[error(
@@ -23,6 +23,8 @@ pub enum PublicReachError {
         #[source]
         source: temps_core::public_reach::ReachChallengeError,
     },
+    /// `url` never carries credentials: it is built with
+    /// `service::redacted_url`.
     #[error("invalid reachability observer URL '{url}': {reason}")]
     InvalidObserverUrl { url: String, reason: String },
     #[error("could not {operation} the instance settings: {source}")]

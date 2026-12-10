@@ -64,6 +64,9 @@ pub enum PortOutcome {
     /// The socket's peer was not the address dialled. Never expected; it is
     /// reported rather than trusted.
     PeerMismatch,
+    /// The observer could not attempt the connection itself (no socket, no
+    /// local address, out of memory). Says nothing about the port.
+    ObserverFailed,
 }
 
 /// The outcome for one port, without any address.

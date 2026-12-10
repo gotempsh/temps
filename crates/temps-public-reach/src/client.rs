@@ -116,10 +116,9 @@ impl ObserverClient {
         })
     }
 
-    /// Resolve the observer's host once, refuse it unless every address is
-    /// allowed, and build a client pinned to exactly those addresses, so a
-    /// second lookup at connect time cannot answer differently.
-    async fn pinned_client(&self, observer: &Url) -> Result<reqwest::Client, Unmeasured> {
+    /// Resolve the observer's host once and refuse it unless every address
+    /// is allowed.
+    async fn checked_addresses(&self, observer: &Url) -> Result<Vec<SocketAddr>, Unmeasured> {
         let port = observer
             .port_or_known_default()
             .ok_or_else(|| Unmeasured::Rejected("the observer URL has no port".to_string()))?;
@@ -155,13 +154,7 @@ impl ObserverClient {
                 Unmeasured::Rejected(format!("the observer's address is not public ({reason})"))
             })?;
         }
-        let builder = match observer.host() {
-            Some(url::Host::Domain(name)) => client_builder().resolve_to_addrs(name, &addresses),
-            _ => client_builder(),
-        };
-        builder
-            .build()
-            .map_err(|error| Unmeasured::Unavailable(format!("no HTTP client: {error}")))
+        Ok(addresses)
     }
 
     /// Ask the observer at `observer` to measure.
@@ -170,25 +163,53 @@ impl ObserverClient {
         observer: &Url,
         request: &MeasureRequest,
     ) -> Result<MeasureResponse, Unmeasured> {
-        let endpoint = observer
-            .join(MEASURE_PATH)
-            .map_err(|error| Unmeasured::Rejected(format!("invalid observer URL: {error}")))?;
-        let http = self.pinned_client(observer).await?;
-        let response = http
-            .post(endpoint)
-            .json(request)
-            .send()
-            .await
-            .map_err(|error| Unmeasured::Unavailable(describe_transport(&error)))?;
-        let status = response.status();
-        let retry_after_secs = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.trim().parse().ok());
-        let body = read_capped(response).await?;
-        interpret(status, retry_after_secs, &body)
+        let addresses = self.checked_addresses(observer).await?;
+        let http = pinned_client(observer, &addresses)?;
+        send(&http, observer, request).await
     }
+}
+
+/// A client that connects to the observer's host only at `addresses`, the
+/// ones already checked, so a second lookup at connect time cannot answer
+/// differently.
+fn pinned_client(observer: &Url, addresses: &[SocketAddr]) -> Result<reqwest::Client, Unmeasured> {
+    let builder = match observer.host() {
+        Some(url::Host::Domain(name)) => client_builder().resolve_to_addrs(name, addresses),
+        _ => client_builder(),
+    };
+    builder
+        .build()
+        .map_err(|error| Unmeasured::Unavailable(format!("no HTTP client: {error}")))
+}
+
+/// The measurement endpoint beneath the observer URL's own path, so an
+/// observer mounted under `/base/` is asked at `/base/v1/measure`.
+fn measure_endpoint(observer: &Url) -> Url {
+    let mut endpoint = observer.clone();
+    let base = observer.path().trim_end_matches('/');
+    endpoint.set_path(&format!("{base}{MEASURE_PATH}"));
+    endpoint
+}
+
+async fn send(
+    http: &reqwest::Client,
+    observer: &Url,
+    request: &MeasureRequest,
+) -> Result<MeasureResponse, Unmeasured> {
+    let response = http
+        .post(measure_endpoint(observer))
+        .json(request)
+        .send()
+        .await
+        .map_err(|error| Unmeasured::Unavailable(describe_transport(&error)))?;
+    let status = response.status();
+    let retry_after_secs = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse().ok());
+    let body = read_capped(response).await?;
+    interpret(status, retry_after_secs, &body)
 }
 
 fn describe_transport(error: &reqwest::Error) -> String {
@@ -228,8 +249,22 @@ pub fn interpret(
     body: &[u8],
 ) -> Result<MeasureResponse, Unmeasured> {
     if status == StatusCode::OK {
-        return serde_json::from_slice(body)
-            .map_err(|error| Unmeasured::Rejected(format!("unreadable answer: {error}")));
+        let response: MeasureResponse = serde_json::from_slice(body)
+            .map_err(|error| Unmeasured::Rejected(format!("unreadable answer: {error}")))?;
+        // Two results for one port contradict each other; trusting either
+        // would make the order of the answer decide.
+        for (index, result) in response.ports.iter().enumerate() {
+            if response.ports[..index]
+                .iter()
+                .any(|earlier| earlier.port == result.port)
+            {
+                return Err(Unmeasured::Rejected(format!(
+                    "it answered port {} more than once",
+                    result.port
+                )));
+            }
+        }
+        return Ok(response);
     }
     let refusal: Option<ObserverRefusal> = serde_json::from_slice(body).ok();
     match (status, refusal) {
@@ -378,45 +413,79 @@ mod tests {
 
     #[tokio::test]
     async fn a_hostname_connects_only_to_the_address_it_was_checked_at() {
-        // With loopback allowed for the test, `localhost` is resolved,
-        // checked and pinned; the request reaches the pinned listener.
+        // `.invalid` never resolves, so the request can reach the listener
+        // only through the pinned, already-checked address; without the
+        // pin the connector's own lookup fails.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut buffer = vec![0u8; 4096];
-            let _ = socket.read(&mut buffer).await.unwrap();
+            let read = socket.read(&mut buffer).await.unwrap();
+            let head = String::from_utf8_lossy(&buffer[..read]).to_string();
             let body = br#"{"ports":[]}"#;
-            let head = format!(
+            let answer = format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                 body.len()
             );
-            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(answer.as_bytes()).await.unwrap();
             socket.write_all(body).await.unwrap();
+            head
         });
-        let client = ObserverClient {
-            address_policy: |ip| {
-                if ip.is_loopback() && ip.is_ipv4() {
-                    Ok(())
-                } else {
-                    Err("only IPv4 loopback in this test".to_string())
-                }
-            },
-        };
-        let url = Url::parse(&format!("http://localhost:{port}/")).unwrap();
-        match client.measure(&url, &empty_request()).await {
-            Ok(response) => assert!(response.ports.is_empty()),
-            // Where `localhost` also resolves to ::1, the name is refused as
-            // a whole rather than connected to an unchecked address.
-            Err(Unmeasured::Rejected(reason)) => {
-                assert!(reason.contains("not public"), "{reason}");
-                server.abort();
-                return;
-            }
-            Err(other) => panic!("unexpected: {other:?}"),
+        let observer = Url::parse(&format!(
+            "http://observer.reach-test.invalid:{}/base/",
+            address.port()
+        ))
+        .unwrap();
+        let http = pinned_client(&observer, &[address]).unwrap();
+        let response = send(&http, &observer, &empty_request()).await.unwrap();
+        assert!(response.ports.is_empty());
+        let head = server.await.unwrap();
+        // Asked beneath the configured path, with the configured host name.
+        assert!(head.starts_with("POST /base/v1/measure HTTP/1.1"), "{head}");
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("host: observer.reach-test.invalid"),
+            "{head}"
+        );
+    }
+
+    #[test]
+    fn the_endpoint_keeps_the_observer_path() {
+        for (observer, endpoint) in [
+            (
+                "https://observer.example.com",
+                "https://observer.example.com/v1/measure",
+            ),
+            (
+                "https://observer.example.com/",
+                "https://observer.example.com/v1/measure",
+            ),
+            (
+                "https://observer.example.com/base/",
+                "https://observer.example.com/base/v1/measure",
+            ),
+            (
+                "https://observer.example.com/base",
+                "https://observer.example.com/base/v1/measure",
+            ),
+        ] {
+            assert_eq!(
+                measure_endpoint(&Url::parse(observer).unwrap()).as_str(),
+                endpoint
+            );
         }
-        server.await.unwrap();
+    }
+
+    #[test]
+    fn two_results_for_one_port_are_rejected() {
+        let body =
+            br#"{"ports":[{"port":80,"outcome":"reachable"},{"port":80,"outcome":"refused"}]}"#;
+        assert!(matches!(
+            interpret(StatusCode::OK, None, body),
+            Err(Unmeasured::Rejected(reason)) if reason.contains("port 80 more than once")
+        ));
     }
 
     #[test]

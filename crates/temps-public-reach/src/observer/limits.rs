@@ -73,7 +73,11 @@ impl Limits {
         Self {
             config,
             seen: Mutex::new(HashMap::new()),
-            in_flight: Arc::new(Semaphore::new(max_in_flight.max(1))),
+            // Tokio refuses more than MAX_PERMITS; a larger setting means
+            // "as many as possible", not a panic at startup.
+            in_flight: Arc::new(Semaphore::new(
+                max_in_flight.clamp(1, Semaphore::MAX_PERMITS),
+            )),
         }
     }
 
@@ -107,7 +111,9 @@ impl Limits {
         let times = seen.entry(key).or_default();
         times.retain(|at| now.duration_since(*at) < window);
         if times.len() >= self.config.per_origin {
-            let oldest = times.front().copied().unwrap_or(now);
+            // Concurrent admissions can append out of order, so the oldest
+            // entry (the first slot to free) is the minimum, not the front.
+            let oldest = times.iter().min().copied().unwrap_or(now);
             let retry_after = window.saturating_sub(now.duration_since(oldest));
             return Err(Limited::Origin {
                 retry_after: retry_after.max(Duration::from_secs(1)),
@@ -196,5 +202,33 @@ mod tests {
         ));
         drop(held);
         assert!(limits.admit_at(ip("11.0.0.2"), start).is_ok());
+    }
+
+    #[test]
+    fn an_oversized_concurrency_setting_does_not_panic() {
+        let limits = limits(10, 10, usize::MAX);
+        assert!(limits.admit_at(ip("11.0.0.1"), Instant::now()).is_ok());
+    }
+
+    #[test]
+    fn retry_after_names_the_first_slot_to_free_even_out_of_order() {
+        let limits = limits(2, 10, 10);
+        let start = Instant::now();
+        let origin = ip("11.0.0.1");
+        // Two concurrent admissions appended out of order: the later one
+        // first.
+        drop(
+            limits
+                .admit_at(origin, start + Duration::from_secs(20))
+                .unwrap(),
+        );
+        drop(limits.admit_at(origin, start).unwrap());
+        match limits.admit_at(origin, start + Duration::from_secs(30)) {
+            // The entry at `start` frees at 60 s: 30 s from now, not 50.
+            Err(Limited::Origin { retry_after }) => {
+                assert_eq!(retry_after, Duration::from_secs(30))
+            }
+            other => panic!("expected a rate limit, got {other:?}"),
+        }
     }
 }

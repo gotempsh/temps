@@ -107,6 +107,19 @@ impl Drop for IssuedChallenge {
     }
 }
 
+/// Length of a token as issued: `RANDOM_BYTES` in unpadded base64url.
+const TOKEN_LEN: usize = (RANDOM_BYTES * 4).div_ceil(3);
+
+/// Whether `token` could be one this store issued. Checked before taking
+/// the lock, so while a measurement is pending only paths shaped like a
+/// real token contend for it; everything else is rejected lock-free.
+fn token_shaped(token: &str) -> bool {
+    token.len() == TOKEN_LEN
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 fn random_value() -> String {
     let bytes: [u8; RANDOM_BYTES] = rand::rng().random();
     URL_SAFE_NO_PAD.encode(bytes)
@@ -169,7 +182,7 @@ impl ReachChallenges {
     fn answer_at(&self, path: &str, now: Instant) -> Option<String> {
         let token = path.strip_prefix(REACH_CHALLENGE_PREFIX)?;
         // The fast path every request takes while nothing is measured.
-        if self.pending.load(Ordering::Acquire) == 0 || token.is_empty() {
+        if self.pending.load(Ordering::Acquire) == 0 || !token_shaped(token) {
             return None;
         }
         let mut entries = self.lock();
@@ -283,5 +296,24 @@ mod tests {
         let printed = format!("{store:?} {issued:?}");
         assert!(!printed.contains(issued.token()));
         assert!(!printed.contains(issued.nonce()));
+    }
+
+    #[test]
+    fn issued_tokens_have_the_shape_the_fast_path_admits() {
+        let store = ReachChallenges::new();
+        let issued = store.issue().unwrap();
+        assert!(token_shaped(issued.token()), "{}", issued.token());
+        for other in [
+            "",
+            "x",
+            "../etc/passwd",
+            &"a".repeat(TOKEN_LEN + 1),
+            &"%".repeat(TOKEN_LEN),
+        ] {
+            assert!(!token_shaped(other), "{other}");
+        }
+        // A wrong-shaped path is not answered even while one is pending.
+        assert_eq!(store.answer(&format!("{REACH_CHALLENGE_PREFIX}x")), None);
+        assert_eq!(store.pending(), 1);
     }
 }

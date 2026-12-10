@@ -29,7 +29,7 @@ thiserror.workspace = true
 tracing.workspace = true
 chrono.workspace = true
 url.workspace = true
-utoipa.workspace = true
+utoipa = { workspace = true, features = ["chrono"] }
 
 [dev-dependencies]
 temps-entities = { path = "../temps-entities" }

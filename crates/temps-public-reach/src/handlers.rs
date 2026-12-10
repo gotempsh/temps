@@ -204,15 +204,16 @@ pub async fn set_public_reach_observer(
     Json(request): Json<SetObserverRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, SettingsWrite);
-    let old_observer_url = state.service.status().await?.observer_url;
-    let new_observer_url = state
+    // The previous URL comes from the same locked write, so overlapping
+    // changes are each audited against the value they actually replaced.
+    let change = state
         .service
         .set_observer_url(request.observer_url.as_deref())
         .await?;
     let audit = ObserverChangedAudit {
         context: audit_context(&auth, &metadata),
-        old_observer_url,
-        new_observer_url,
+        old_observer_url: change.previous,
+        new_observer_url: change.current,
     };
     if let Err(e) = state.audit.create_audit_log(&audit).await {
         error!(
@@ -272,9 +273,11 @@ mod tests {
         async fn external_url(&self) -> Result<Option<String>, PublicReachError> {
             Ok(Some("https://console.example.com".into()))
         }
-        async fn set_observer_url(&self, url: Option<String>) -> Result<(), PublicReachError> {
-            *self.0.lock().unwrap() = url;
-            Ok(())
+        async fn set_observer_url(
+            &self,
+            url: Option<String>,
+        ) -> Result<Option<String>, PublicReachError> {
+            Ok(std::mem::replace(&mut *self.0.lock().unwrap(), url))
         }
     }
 
@@ -522,7 +525,8 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["title"], "Invalid reachability observer URL");
-        assert_eq!(body["status"], 400);
+        let detail = body["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains("must use https"), "{detail}");
         assert!(audit.0.lock().unwrap().is_empty());
     }
 

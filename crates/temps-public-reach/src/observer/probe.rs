@@ -140,7 +140,12 @@ fn connect_failure(error: &std::io::Error) -> PortOutcome {
         | ErrorKind::ConnectionAborted => PortOutcome::Refused,
         // Unreachable networks and hosts, and filtered ports, look like
         // nothing answering: the same as a timeout to whoever is measured.
-        _ => PortOutcome::TimedOut,
+        ErrorKind::TimedOut | ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable => {
+            PortOutcome::TimedOut
+        }
+        // Anything else failed on the observer's side (no descriptor, no
+        // local address, no memory) and says nothing about the port.
+        _ => PortOutcome::ObserverFailed,
     }
 }
 
@@ -195,12 +200,9 @@ async fn read_answer<S: AsyncRead + Unpin>(stream: &mut S, cap: usize) -> Option
     let mut answer = Vec::with_capacity(512);
     let mut chunk = [0u8; 512];
     loop {
-        let read = match stream.read(&mut chunk).await {
-            Ok(read) => read,
-            // A TLS peer that closes without close_notify, or a reset after
-            // the answer: judge what arrived.
-            Err(_) => 0,
-        };
+        // An error (a TLS peer that closes without close_notify, or a reset
+        // after the answer) reads as the end: judge what arrived.
+        let read = stream.read(&mut chunk).await.unwrap_or_default();
         if read == 0 {
             return Some(answer);
         }
@@ -616,5 +618,27 @@ mod tests {
             ..plain(address)
         };
         assert_eq!(probe(&request, &limits()).await, PortOutcome::TlsFailed);
+    }
+
+    #[test]
+    fn only_failures_of_the_port_count_against_it() {
+        use std::io::{Error, ErrorKind};
+        for (kind, outcome) in [
+            (ErrorKind::ConnectionRefused, PortOutcome::Refused),
+            (ErrorKind::ConnectionReset, PortOutcome::Refused),
+            (ErrorKind::TimedOut, PortOutcome::TimedOut),
+            (ErrorKind::HostUnreachable, PortOutcome::TimedOut),
+            (ErrorKind::NetworkUnreachable, PortOutcome::TimedOut),
+            // The observer's own failures say nothing about the port.
+            (ErrorKind::AddrNotAvailable, PortOutcome::ObserverFailed),
+            (ErrorKind::OutOfMemory, PortOutcome::ObserverFailed),
+        ] {
+            assert_eq!(connect_failure(&Error::from(kind)), outcome, "{kind:?}");
+        }
+        // Out of descriptors (EMFILE).
+        assert_eq!(
+            connect_failure(&Error::from_raw_os_error(24)),
+            PortOutcome::ObserverFailed
+        );
     }
 }

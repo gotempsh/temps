@@ -730,13 +730,24 @@ Test from a machine outside the server's network. Some providers block connectio
 
 ### Check whether the internet reaches ports 80 and 443 {{ anchor: true, id: 'public-reachability' }}
 
-**Settings → Instance → Public reachability** asks a reachability observer to connect back to this server on ports 80 and 443 and shows one result per port. Set the observer's `https` URL there, then select **Measure now**.
+A reachability observer connects back to this server on ports 80 and 443 and reports one result per port. Configure it and measure through the API, with an API key that has the settings permissions (a console section for this is planned):
+
+```bash
+# Point Temps at your observer (SettingsWrite). Send null to remove it.
+curl -X PUT https://<console>/api/system/public-reach/observer \
+  -H "Authorization: Bearer $TEMPS_API_KEY" -H "Content-Type: application/json" \
+  -d '{"observer_url": "https://observer.example.com"}'
+
+# Measure now (SettingsWrite), then read the last result (SettingsRead).
+curl -X POST https://<console>/api/system/public-reach/measure -H "Authorization: Bearer $TEMPS_API_KEY"
+curl https://<console>/api/system/public-reach -H "Authorization: Bearer $TEMPS_API_KEY"
+```
 
 The observer connects to the address the measurement request came from, and only on ports 80 and 443. It sends a one-time token to the Temps proxy and checks that the answer carries the matching nonce, so another server on the same address cannot pass. It refuses to measure private, reserved, documentation and CDN addresses. If the server's outgoing address differs from the address DNS points to, the result describes the outgoing address.
 
 An observer that is down, rate limited or refusing the address leaves the result **unmeasured**. It never reports the port reachable or blocked. A certificate alone does not show that visitors can connect.
 
-The measurement needs the proxy in the same process as the console (`temps serve`). In split topology the card shows why it cannot measure.
+The measurement needs the proxy in the same process as the console (`temps serve`). In split topology the API answers `409` and says why it cannot measure.
 
 To run your own observer on a separate public machine, expose it directly, never behind a reverse proxy or CDN, because it measures the TCP peer address:
 

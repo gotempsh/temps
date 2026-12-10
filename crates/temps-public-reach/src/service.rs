@@ -101,7 +101,12 @@ impl Observe for ObserverClient {
 pub trait ReachSettings: Send + Sync {
     async fn observer_url(&self) -> Result<Option<String>, PublicReachError>;
     async fn external_url(&self) -> Result<Option<String>, PublicReachError>;
-    async fn set_observer_url(&self, url: Option<String>) -> Result<(), PublicReachError>;
+    /// Store `url` and return the URL it replaced, read under the same
+    /// lock as the write.
+    async fn set_observer_url(
+        &self,
+        url: Option<String>,
+    ) -> Result<Option<String>, PublicReachError>;
 }
 
 #[async_trait]
@@ -126,10 +131,12 @@ impl ReachSettings for ConfigService {
             })
     }
 
-    async fn set_observer_url(&self, url: Option<String>) -> Result<(), PublicReachError> {
+    async fn set_observer_url(
+        &self,
+        url: Option<String>,
+    ) -> Result<Option<String>, PublicReachError> {
         self.set_reach_observer_url(url)
             .await
-            .map(|_| ())
             .map_err(|source| PublicReachError::Settings {
                 operation: "save",
                 source,
@@ -154,13 +161,38 @@ struct Recorded {
     /// the old observer cannot reappear under the new configuration.
     generation: u64,
     last: Option<PublicReachMeasurement>,
+    /// The observer URL `last` was measured with.
+    observer: Option<String>,
+}
+
+/// What an observer change replaced, for the audit log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObserverChange {
+    pub previous: Option<String>,
+    pub current: Option<String>,
+}
+
+/// `raw` without any user name or password, for error messages: a URL
+/// refused for carrying credentials must not echo them back.
+pub fn redacted_url(raw: &str) -> String {
+    match Url::parse(raw.trim()) {
+        Ok(mut url) => {
+            if !url.username().is_empty() || url.password().is_some() {
+                // Both only fail for URLs that cannot have credentials.
+                let _ = url.set_username("");
+                let _ = url.set_password(None);
+            }
+            url.to_string()
+        }
+        Err(_) => "(not a URL)".to_string(),
+    }
 }
 
 /// Check an observer URL: `https`, no credentials, query or fragment, and a
 /// host that is a name or a public address. Returns it normalised.
 pub fn validate_observer_url(raw: &str) -> Result<String, PublicReachError> {
     let invalid = |reason: &str| PublicReachError::InvalidObserverUrl {
-        url: raw.to_string(),
+        url: redacted_url(raw),
         reason: reason.to_string(),
     };
     let trimmed = raw.trim();
@@ -230,6 +262,10 @@ fn port_detail(port: u16, outcome: PortOutcome) -> String {
             "The observer's connection to port {port} reached a different address than it \
              dialled, so the result is not trusted."
         ),
+        PortOutcome::ObserverFailed => format!(
+            "The observer could not attempt a connection to port {port} on its own side; \
+             measure again later."
+        ),
     }
 }
 
@@ -240,8 +276,9 @@ fn port_reach(port: u16, outcome: PortOutcome) -> PortReach {
         | PortOutcome::TimedOut
         | PortOutcome::WrongAnswer
         | PortOutcome::TlsFailed => PortReachState::NotReachable,
-        // An untrusted result is no result.
-        PortOutcome::PeerMismatch => PortReachState::Unmeasured,
+        // An untrusted result, or one the observer could not attempt, is
+        // no result.
+        PortOutcome::PeerMismatch | PortOutcome::ObserverFailed => PortReachState::Unmeasured,
     };
     PortReach {
         port,
@@ -289,12 +326,21 @@ impl PublicReachService {
             (Some(_), None) => (false, Some(PublicReachError::ProxyNotInProcess.to_string())),
             (Some(_), Some(_)) => (true, None),
         };
+        // Only a result measured with the observer shown, so a change racing
+        // this read never pairs one observer with another's result.
+        let last_measurement = {
+            let recorded = self.recorded.read().await;
+            recorded
+                .last
+                .clone()
+                .filter(|_| recorded.observer == observer_url)
+        };
         Ok(PublicReachStatus {
             configured,
             reason,
             setup_path: (!configured).then(|| PUBLIC_REACH_SETUP_PATH.to_string()),
             observer_url,
-            last_measurement: self.recorded.read().await.last.clone(),
+            last_measurement,
         })
     }
 
@@ -302,19 +348,23 @@ impl PublicReachService {
     pub async fn set_observer_url(
         &self,
         url: Option<&str>,
-    ) -> Result<Option<String>, PublicReachError> {
+    ) -> Result<ObserverChange, PublicReachError> {
         let normalised = match url.map(str::trim).filter(|url| !url.is_empty()) {
             Some(raw) => Some(validate_observer_url(raw)?),
             None => None,
         };
-        self.settings.set_observer_url(normalised.clone()).await?;
+        let previous = self.settings.set_observer_url(normalised.clone()).await?;
         // A result measured against another observer no longer describes
         // the configuration, and one still in flight must not be recorded.
         let mut recorded = self.recorded.write().await;
         recorded.generation = recorded.generation.wrapping_add(1);
         recorded.last = None;
+        recorded.observer = None;
         drop(recorded);
-        Ok(normalised)
+        Ok(ObserverChange {
+            previous,
+            current: normalised,
+        })
     }
 
     /// Measure now and record the result.
@@ -400,13 +450,14 @@ impl PublicReachService {
             }
         };
         drop(issued);
-        self.record(generation, measurement.clone()).await;
+        self.record(generation, &observer_url, measurement.clone())
+            .await;
         Ok(measurement)
     }
 
     /// Keep `measurement` unless a measurement started later is already
     /// recorded: measurements can finish out of order.
-    async fn record(&self, generation: u64, measurement: PublicReachMeasurement) {
+    async fn record(&self, generation: u64, observer: &str, measurement: PublicReachMeasurement) {
         let mut recorded = self.recorded.write().await;
         if recorded.generation != generation {
             info!("Discarded a reachability measurement started before the observer changed");
@@ -418,6 +469,7 @@ impl PublicReachService {
             .is_some_and(|current| current.measured_at > measurement.measured_at);
         if !newer_recorded {
             recorded.last = Some(measurement);
+            recorded.observer = Some(observer.to_string());
         }
     }
 }
@@ -443,9 +495,11 @@ mod tests {
         async fn external_url(&self) -> Result<Option<String>, PublicReachError> {
             Ok(self.external.clone())
         }
-        async fn set_observer_url(&self, url: Option<String>) -> Result<(), PublicReachError> {
-            *self.observer.lock().unwrap() = url;
-            Ok(())
+        async fn set_observer_url(
+            &self,
+            url: Option<String>,
+        ) -> Result<Option<String>, PublicReachError> {
+            Ok(std::mem::replace(&mut *self.observer.lock().unwrap(), url))
         }
     }
 
@@ -563,13 +617,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_missing_port_or_untrusted_result_is_unmeasured_not_blocked() {
-        let (service, _, _) = service(Some("https://observer.example.com"), || {
+        let (untrusted, _, _) = service(Some("https://observer.example.com"), || {
             Ok(vec![PortResult {
                 port: 80,
                 outcome: PortOutcome::PeerMismatch,
             }])
         });
-        let measurement = service.measure().await.unwrap();
+        let measurement = untrusted.measure().await.unwrap();
         assert_eq!(measurement.ports[0].state, PortReachState::Unmeasured);
         assert_eq!(measurement.ports[1].state, PortReachState::Unmeasured);
         // With no usable port the whole measurement is unmeasured, with a reason.
@@ -577,13 +631,10 @@ mod tests {
         assert!(measurement.reason.unwrap().contains("no usable result"));
 
         // One usable port is enough for a measurement.
-        let (service, _, _) = service(Some("https://observer.example.com"), || {
-            Ok(vec![PortResult {
-                port: 443,
-                outcome: PortOutcome::Refused,
-            }])
+        let (one_port, _, _) = service(Some("https://observer.example.com"), || {
+            Ok(both(PortOutcome::ObserverFailed, PortOutcome::Refused))
         });
-        let measurement = service.measure().await.unwrap();
+        let measurement = one_port.measure().await.unwrap();
         assert!(measurement.measured);
         assert_eq!(measurement.reason, None);
         assert_eq!(measurement.ports[0].state, PortReachState::Unmeasured);
@@ -694,7 +745,9 @@ mod tests {
         let mut older = newer.clone();
         older.measured_at = newer.measured_at - chrono::Duration::seconds(30);
         older.measured = false;
-        service.record(0, older).await;
+        service
+            .record(0, "https://observer.example.com", older)
+            .await;
         assert_eq!(
             service.status().await.unwrap().last_measurement,
             Some(newer)
@@ -713,13 +766,25 @@ mod tests {
                 .await,
             Err(PublicReachError::InvalidObserverUrl { .. })
         ));
-        let saved = service
+        let change = service
             .set_observer_url(Some(" https://other.example.com/base/ "))
             .await
             .unwrap();
-        assert_eq!(saved.as_deref(), Some("https://other.example.com/base/"));
+        assert_eq!(
+            change,
+            ObserverChange {
+                previous: Some("https://observer.example.com".to_string()),
+                current: Some("https://other.example.com/base/".to_string()),
+            }
+        );
         assert_eq!(service.status().await.unwrap().last_measurement, None);
-        assert_eq!(service.set_observer_url(None).await.unwrap(), None);
+        assert_eq!(
+            service.set_observer_url(None).await.unwrap(),
+            ObserverChange {
+                previous: Some("https://other.example.com/base/".to_string()),
+                current: None,
+            }
+        );
         assert!(!service.status().await.unwrap().configured);
     }
 
@@ -767,5 +832,37 @@ mod tests {
         assert!(text.contains(r#""state":"not_reachable""#));
         assert!(text.contains(r#""outcome":"refused""#));
         assert!(text.contains('Z'), "ISO 8601 with Z: {text}");
+    }
+
+    #[test]
+    fn a_refused_url_never_echoes_its_credentials() {
+        let error =
+            validate_observer_url("https://admin:hunter2@observer.example.com/").unwrap_err();
+        let text = error.to_string();
+        assert!(
+            !text.contains("hunter2") && !text.contains("admin"),
+            "{text}"
+        );
+        assert!(text.contains("https://observer.example.com/"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_result_is_shown_only_with_the_observer_it_was_measured_with() {
+        let (service, _, _) = service(Some("https://observer.example.com"), || {
+            Ok(both(PortOutcome::Reachable, PortOutcome::Reachable))
+        });
+        let measured = service.measure().await.unwrap();
+        assert_eq!(
+            service.status().await.unwrap().last_measurement,
+            Some(measured)
+        );
+        // The stored observer changes behind the service's back (as a
+        // racing change would look to a reader): the old result is hidden.
+        service
+            .settings
+            .set_observer_url(Some("https://other.example.com".into()))
+            .await
+            .unwrap();
+        assert_eq!(service.status().await.unwrap().last_measurement, None);
     }
 }

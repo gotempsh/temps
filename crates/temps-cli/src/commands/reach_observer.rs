@@ -7,7 +7,7 @@
 //! ports 80 and 443 by connecting back to the address each request came
 //! from. It must see that address as the TCP peer, so it is exposed
 //! directly, never behind a reverse proxy or CDN, and serves TLS itself.
-//! Instances point at it with Settings → Public reachability.
+//! Instances point at it with `PUT /api/system/public-reach/observer`.
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;

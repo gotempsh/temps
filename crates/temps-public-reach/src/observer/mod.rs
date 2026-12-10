@@ -138,16 +138,22 @@ impl From<OriginRefusal> for Refused {
     }
 }
 
+/// A wait in whole seconds, rounded up: a client told to wait 1 second
+/// when 1.8 remain would be refused again.
+fn whole_seconds(wait: Duration) -> u64 {
+    (wait.as_secs() + u64::from(wait.subsec_nanos() > 0)).max(1)
+}
+
 impl From<Limited> for Refused {
     fn from(limited: Limited) -> Self {
         let message = match limited {
             Limited::Origin { retry_after } => format!(
                 "too many measurements from this address; try again in {} seconds",
-                retry_after.as_secs()
+                whole_seconds(retry_after)
             ),
             Limited::Busy { retry_after } => format!(
                 "the observer is busy; try again in {} seconds",
-                retry_after.as_secs()
+                whole_seconds(retry_after)
             ),
         };
         Self {
@@ -165,7 +171,7 @@ impl IntoResponse for Refused {
     fn into_response(self) -> Response {
         let mut response = (self.status, Json(self.body)).into_response();
         if let Some(retry_after) = self.retry_after {
-            if let Ok(value) = HeaderValue::from_str(&retry_after.as_secs().max(1).to_string()) {
+            if let Ok(value) = HeaderValue::from_str(&whole_seconds(retry_after).to_string()) {
                 response.headers_mut().insert(header::RETRY_AFTER, value);
             }
         }
@@ -358,14 +364,28 @@ pub async fn serve(
     let handshake_timeout = observer.config.handshake_timeout;
     let connection_deadline = observer.config.connection_deadline;
     let app = router(observer);
+    let mut backoff = ACCEPT_BACKOFF_MIN;
     loop {
-        let (stream, peer) = listener
-            .accept()
-            .await
-            .map_err(|source| ServeError::Accept {
-                address: address.clone(),
-                source,
-            })?;
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => {
+                backoff = ACCEPT_BACKOFF_MIN;
+                accepted
+            }
+            // Running out of descriptors or memory, or a connection that
+            // went away before it was accepted, leaves the listener usable.
+            Err(error) if accept_error_is_recoverable(&error) => {
+                warn!(%error, "Observer could not accept a connection; retrying");
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(ACCEPT_BACKOFF_MAX);
+                continue;
+            }
+            Err(source) => {
+                return Err(ServeError::Accept {
+                    address: address.clone(),
+                    source,
+                })
+            }
+        };
         let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else {
             warn!("Observer connection limit reached; closing a new connection");
             continue;
@@ -403,6 +423,31 @@ pub async fn serve(
             }
         });
     }
+}
+
+const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(10);
+const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
+
+/// Whether an `accept()` failure leaves the listener usable: the
+/// connection was aborted or reset before it was accepted, the call was
+/// interrupted, or the process or system is out of descriptors, buffers
+/// or memory for the moment.
+fn accept_error_is_recoverable(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    if matches!(
+        error.kind(),
+        ErrorKind::ConnectionAborted
+            | ErrorKind::ConnectionReset
+            | ErrorKind::Interrupted
+            | ErrorKind::WouldBlock
+            | ErrorKind::OutOfMemory
+    ) {
+        return true;
+    }
+    // EMFILE (24), ENFILE (23) and ENOMEM (12) on Linux and macOS;
+    // ENOBUFS is 105 on Linux and 55 on macOS.
+    let enobufs = if cfg!(target_os = "linux") { 105 } else { 55 };
+    matches!(error.raw_os_error(), Some(code) if [24, 23, 12, enobufs].contains(&code))
 }
 
 async fn serve_connection<I>(io: I, app: Router, header_timeout: Duration)
@@ -604,15 +649,70 @@ mod tests {
 
     #[tokio::test]
     async fn an_oversized_body_is_refused() {
-        let body = format!(
-            r#"{{"challenges":[],"padding":"{}"}}"#,
-            "x".repeat(MAX_REQUEST_BYTES)
-        );
-        let (status, _) = post(router(observer()), connection(PUBLIC_PEER), body, &[]).await;
+        // A valid request from a loopback peer reaches origin judgement and
+        // is refused there; the same request padded past the cap must be
+        // refused before it is read. Neither opens a connection.
+        let loopback = || ObserverConnection {
+            peer: "127.0.0.1:50000".parse().unwrap(),
+            local: None,
+        };
+        let padded = |padding: usize| {
+            format!(
+                r#"{{"challenges":[{{"port":80,"token":"{TOKEN_80}","nonce":"{NONCE_80}"}}],"padding":"{}"}}"#,
+                "x".repeat(padding)
+            )
+        };
+        let (status, body) = post(router(observer()), loopback(), padded(16), &[]).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(body.contains("origin_refused"), "{body}");
+
+        let (status, body) = post(
+            router(observer()),
+            loopback(),
+            padded(MAX_REQUEST_BYTES),
+            &[],
+        )
+        .await;
         assert!(
             status == StatusCode::PAYLOAD_TOO_LARGE || status == StatusCode::BAD_REQUEST,
-            "{status}"
+            "{status}: {body}"
         );
+        assert!(
+            !body.contains("origin_refused"),
+            "refused before judging: {body}"
+        );
+    }
+
+    #[test]
+    fn waits_are_rounded_up_to_whole_seconds() {
+        assert_eq!(whole_seconds(Duration::from_millis(1800)), 2);
+        assert_eq!(whole_seconds(Duration::from_secs(30)), 30);
+        assert_eq!(whole_seconds(Duration::from_millis(1)), 1);
+        assert_eq!(whole_seconds(Duration::ZERO), 1);
+        let refused = Refused::from(Limited::Origin {
+            retry_after: Duration::from_millis(1800),
+        });
+        let response = refused.into_response();
+        assert_eq!(response.headers()[header::RETRY_AFTER], "2");
+    }
+
+    #[test]
+    fn running_out_of_descriptors_does_not_stop_the_observer() {
+        use std::io::{Error, ErrorKind};
+        for recoverable in [
+            Error::from_raw_os_error(24), // EMFILE
+            Error::from_raw_os_error(23), // ENFILE
+            Error::from(ErrorKind::ConnectionAborted),
+            Error::from(ErrorKind::Interrupted),
+        ] {
+            assert!(accept_error_is_recoverable(&recoverable), "{recoverable}");
+        }
+        assert!(!accept_error_is_recoverable(&Error::from(
+            ErrorKind::InvalidInput
+        )));
+        assert!(!accept_error_is_recoverable(&Error::from(
+            ErrorKind::PermissionDenied
+        )));
     }
 
     /// Answers the probe path on each of two loopback listeners as the

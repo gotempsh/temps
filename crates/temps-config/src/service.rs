@@ -2927,16 +2927,19 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
     }
 
     /// Set the reachability observer URL under the settings-row lock and
-    /// return it as saved. Generic settings saves restore this field from the
-    /// locked row, so this is its only write path; the caller validates it.
+    /// return the URL it replaced, read under the same lock. Generic settings
+    /// saves restore this field from the locked row, so this is its only
+    /// write path; the caller validates it.
     pub async fn set_reach_observer_url(
         &self,
         url: Option<String>,
     ) -> Result<Option<String>, ConfigServiceError> {
+        let mut previous = None;
         self.update_settings_section("reach_observer_url", |stored: &mut Option<String>| {
-            *stored = url
+            previous = std::mem::replace(stored, url);
         })
-        .await
+        .await?;
+        Ok(previous)
     }
 
     /// Set the sandbox placement allow-list (ADR-048) under the settings-row
@@ -5598,20 +5601,21 @@ mod tests {
         };
         let service = ConfigService::new(test_config(), database.db.clone());
         let observer = "https://observer-a.example.com/".to_string();
-        service
+        let replaced = service
             .set_reach_observer_url(Some(observer.clone()))
             .await
             .expect("save the observer");
+        assert_eq!(replaced, None, "nothing was configured before");
         let snapshot_with_observer = service.get_settings().await.expect("settings");
         assert_eq!(snapshot_with_observer.reach_observer_url, Some(observer));
 
         // The administrator removes the observer; a save built from the
         // earlier snapshot must not bring it back.
-        let cleared = service
+        let replaced = service
             .set_reach_observer_url(None)
             .await
             .expect("clear the observer");
-        assert_eq!(cleared, None);
+        assert_eq!(replaced, Some(observer), "the cleared URL is returned");
         service
             .update_settings(snapshot_with_observer)
             .await
