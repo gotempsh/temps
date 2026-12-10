@@ -175,12 +175,16 @@ function EventRow({ event }: { event: TelemetryEventInfo }) {
               <li
                 key={property.key}
                 className="text-xs [overflow-wrap:anywhere]"
-                title={property.description}
               >
                 <code className="font-mono">{property.key}</code>
                 <span className="text-muted-foreground">
                   : {describePropertyValues(property)}
                 </span>
+                {property.description ? (
+                  <span className="block text-muted-foreground">
+                    {property.description}
+                  </span>
+                ) : null}
               </li>
             ))}
           </ul>
@@ -245,7 +249,7 @@ function DisclosureSection({ status }: { status: TelemetryStatusResponse }) {
 
       <SettingsGroup
         title="Events"
-        description={`The ${status.events.length} event types this version of Temps can send. Any other property is removed before an event is sent.`}
+        description={`The ${status.events.length} event types this version of Temps can send. An event that lists its properties sends only those, with only the values shown; any other property is removed first. Older events whose properties are not listed yet only have identifying keys (such as email, hostname or URL) removed.`}
       >
         {groups.map((group) => (
           <div

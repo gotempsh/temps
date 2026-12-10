@@ -31,13 +31,17 @@ describe("GET /v1/stats/funnel", () => {
 });
 
 describe("GET /v1/stats/usage", () => {
-  it("keeps only declared event/property pairs and never returns instance ids", async () => {
+  it("returns only listed values and never instance ids", async () => {
     const query = mock((sql: string) => {
       if (sql.includes("DISTINCT ON")) {
         return {
           rows: [
             { property: "sandboxes_bucket", value: "0", instances: "4" },
             { property: "sandboxes_bucket", value: "2-5", instances: "1" },
+            // Posted by a client, not a band: dropped.
+            { property: "sandboxes_bucket", value: "tenant.example.test", instances: "1" },
+            // Not an inventory key: dropped.
+            { property: "hostname_bucket", value: "0", instances: "1" },
           ],
         };
       }
@@ -45,6 +49,8 @@ describe("GET /v1/stats/usage", () => {
         rows: [
           { event_type: "sandbox_created", property: "backend", value: "docker", events: "9", instances: "3" },
           { event_type: "sandbox_created", property: "backend", value: "firecracker", events: "2", instances: "1" },
+          // Free text under a known event and property: dropped.
+          { event_type: "sandbox_created", property: "backend", value: "private.example.test", events: "1", instances: "1" },
           // Declared for another event only: dropped.
           { event_type: "sandbox_created", property: "failure_code", value: "timeout", events: "1", instances: "1" },
         ],
@@ -63,10 +69,20 @@ describe("GET /v1/stats/usage", () => {
       { feature: "sandboxes", bucket: "0", instances: 4 },
       { feature: "sandboxes", bucket: "2-5", instances: 1 },
     ]);
-    expect(JSON.stringify(body)).not.toContain("inst_");
-    // The event and property allowlists are bound as parameters, never
-    // interpolated into the SQL.
-    const [, params] = query.mock.calls[0] as unknown as [string, unknown[]];
-    expect(params[0]).toContain("sandbox_created");
+    const serialized = JSON.stringify(body);
+    expect(serialized).not.toContain("inst_");
+    expect(serialized).not.toContain("example.test");
+
+    // The allowed values are bound as parameters, never interpolated, and
+    // the query only counts rows that match one of them.
+    const [sql, params] = query.mock.calls.find(([sql]) => !String(sql).includes("DISTINCT ON")) as unknown as [
+      string,
+      string[][],
+    ];
+    expect(sql).toContain("JOIN allowed");
+    const [events, properties, values] = params;
+    const index = events.findIndex((event, i) => event === "sandbox_created" && properties[i] === "backend" && values[i] === "docker");
+    expect(index).toBeGreaterThan(-1);
+    expect(values).not.toContain("private.example.test");
   });
 });

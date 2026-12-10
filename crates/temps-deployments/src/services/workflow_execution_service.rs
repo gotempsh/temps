@@ -31,6 +31,7 @@ use tracing::{debug, error, info, warn};
 use crate::jobs::{
     AgentSyncService, BuilderNodeResolver, CronConfigService, MetricAlertConfigService,
 };
+use crate::services::job_processor::MANUAL_TRIGGER_CONTEXT_KEY;
 use crate::services::DeploymentJobTracker;
 use temps_screenshots::ScreenshotService;
 
@@ -138,25 +139,42 @@ fn is_workflow_cancellation(error: &WorkflowError, _message: &str) -> bool {
 
 /// What started `deployment`, as a closed telemetry label. The commit, branch
 /// and repository that a push carries are never sent, only that it was one.
+///
+/// Manual git deployments (a redeploy, an API call) and failover recoveries
+/// ride the git-push pipeline and also store a `git_push_event`, so a push is
+/// only counted when the deployment's trigger context says the webhook
+/// started it.
 fn deploy_trigger(deployment: &deployments::Model) -> temps_core::telemetry::usage::DeployTrigger {
     use temps_core::telemetry::usage::DeployTrigger;
     let metadata = deployment.metadata.as_ref();
+    let context = deployment.context_vars.as_ref();
+    let manual = context
+        .and_then(|vars| vars.get(MANUAL_TRIGGER_CONTEXT_KEY))
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
+    // Deployments created before the trigger context existed have none;
+    // their stored push event is the only evidence left.
+    let webhook = context
+        .and_then(|vars| vars.get("trigger"))
+        .and_then(|value| value.as_str())
+        .is_none_or(|trigger| trigger == "git_push");
     if metadata.is_some_and(|m| m.is_rollback) {
         DeployTrigger::Rollback
     } else if deployment.promoted_from_deployment_id.is_some() {
         DeployTrigger::Promotion
-    } else if metadata.is_some_and(|m| m.git_push_event.is_some()) {
+    } else if !manual && webhook && metadata.is_some_and(|m| m.git_push_event.is_some()) {
         DeployTrigger::GitPush
     } else {
         DeployTrigger::Other
     }
 }
 
-/// How long `deployment` has run, from the moment it entered `running`.
+/// How long `deployment` ran, from the moment it entered `running` until it
+/// finished (or until now, while it is still running).
 fn deploy_elapsed(deployment: &deployments::Model) -> Option<std::time::Duration> {
-    deployment
-        .started_at
-        .and_then(|started| (chrono::Utc::now() - started).to_std().ok())
+    let started = deployment.started_at?;
+    let finished = deployment.finished_at.unwrap_or_else(chrono::Utc::now);
+    (finished - started).to_std().ok()
 }
 
 fn deploy_failed_telemetry_event(
@@ -3518,6 +3536,28 @@ mod tests {
             ..base
         };
         assert_eq!(deploy_trigger(&pushed), DeployTrigger::GitPush);
+
+        let webhook = deployments::Model {
+            context_vars: Some(serde_json::json!({"trigger": "git_push", "source": "webhook"})),
+            ..pushed.clone()
+        };
+        assert_eq!(deploy_trigger(&webhook), DeployTrigger::GitPush);
+
+        let manual = deployments::Model {
+            context_vars: Some(serde_json::json!({
+                "trigger": "git_push",
+                "source": "webhook",
+                MANUAL_TRIGGER_CONTEXT_KEY: true,
+            })),
+            ..pushed.clone()
+        };
+        assert_eq!(deploy_trigger(&manual), DeployTrigger::Other);
+
+        let recovery = deployments::Model {
+            context_vars: Some(serde_json::json!({"trigger": "failover_recovery"})),
+            ..pushed
+        };
+        assert_eq!(deploy_trigger(&recovery), DeployTrigger::Other);
     }
 
     #[test]
@@ -3534,6 +3574,17 @@ mod tests {
         };
         let label = temps_core::telemetry::duration_bucket(deploy_elapsed(&started).unwrap());
         assert_eq!(label, "1-5m");
+
+        // A finished deployment is measured to its finish time, not to when
+        // the failure event happens to be built.
+        let finished_at = chrono::Utc::now() - chrono::Duration::minutes(30);
+        let finished = deployments::Model {
+            started_at: Some(finished_at - chrono::Duration::seconds(9)),
+            finished_at: Some(finished_at),
+            ..test_deployment_model()
+        };
+        let label = temps_core::telemetry::duration_bucket(deploy_elapsed(&finished).unwrap());
+        assert_eq!(label, "<10s");
     }
 
     #[test]

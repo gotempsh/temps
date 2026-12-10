@@ -397,6 +397,89 @@ mod tests {
     use crate::telemetry::OperationFailureCode;
     use std::time::Duration;
 
+    /// The closed values of one property, or `None` for a count (which the
+    /// usage statistics never group by).
+    fn closed_values(spec: &TelemetryPropertySpec) -> Option<(&'static str, Vec<&'static str>)> {
+        match spec.kind {
+            TelemetryPropertyKind::Enum | TelemetryPropertyKind::Bucket => {
+                Some((spec.key, spec.values.to_vec()))
+            }
+            TelemetryPropertyKind::Boolean => Some((spec.key, vec!["false", "true"])),
+            TelemetryPropertyKind::Count => None,
+        }
+    }
+
+    /// The vocabularies the ingest service's `GET /v1/stats/usage` may
+    /// return, as `telemetry-api/src/usage-contract.json` must contain them:
+    /// every catalogued event's closed properties, the trigger and duration
+    /// band added to the deploy events, and the feature-inventory bands.
+    fn ingest_usage_contract() -> String {
+        use std::collections::BTreeMap;
+        let mut events: BTreeMap<&str, BTreeMap<&str, Vec<&str>>> = BTreeMap::new();
+        for kind in TelemetryEventKind::all() {
+            if matches!(
+                kind,
+                TelemetryEventKind::InstanceStarted | TelemetryEventKind::InstanceHeartbeat
+            ) {
+                continue;
+            }
+            let Some(specs) = kind.properties() else {
+                continue;
+            };
+            let properties: BTreeMap<_, _> = specs.iter().filter_map(closed_values).collect();
+            if !properties.is_empty() {
+                events.insert(kind.as_str(), properties);
+            }
+        }
+        let trigger = ("trigger", DeployTrigger::VALUES.to_vec());
+        let duration = (
+            "duration_bucket",
+            crate::telemetry::DURATION_BUCKETS.to_vec(),
+        );
+        events.insert(
+            TelemetryEventKind::DeployAttempted.as_str(),
+            BTreeMap::from([trigger.clone()]),
+        );
+        events.insert(
+            TelemetryEventKind::DeploySucceeded.as_str(),
+            BTreeMap::from([trigger.clone(), duration.clone()]),
+        );
+        events.insert(
+            TelemetryEventKind::DeployFailed.as_str(),
+            BTreeMap::from([trigger, duration]),
+        );
+        let inventory: BTreeMap<&str, Vec<&str>> = INSTANCE_SNAPSHOT
+            .iter()
+            .filter(|spec| spec.kind == TelemetryPropertyKind::Bucket)
+            .map(|spec| (spec.key, spec.values.to_vec()))
+            .collect();
+        let document = serde_json::json!({ "events": events, "inventory": inventory });
+        serde_json::to_string_pretty(&document).unwrap() + "\n"
+    }
+
+    /// The ingest service returns only values listed in this file, so it must
+    /// match the contract the binary enforces before sending.
+    #[test]
+    fn the_ingest_service_usage_contract_is_current() {
+        let expected = ingest_usage_contract();
+        let committed = include_str!("../../../../telemetry-api/src/usage-contract.json");
+        assert!(
+            committed == expected,
+            "telemetry-api/src/usage-contract.json is stale; replace its contents with:\n{expected}"
+        );
+    }
+
+    #[test]
+    fn every_duration_band_is_listed() {
+        for secs in [0, 9, 10, 59, 60, 299, 300, 1799, 1800, 7199, 7200, 86_400] {
+            let label = crate::telemetry::duration_bucket(Duration::from_secs(secs));
+            assert!(
+                crate::telemetry::DURATION_BUCKETS.contains(&label),
+                "{label}"
+            );
+        }
+    }
+
     /// One instance of every typed event, so each is checked against its
     /// declaration.
     fn typed_events() -> Vec<TelemetryEvent> {

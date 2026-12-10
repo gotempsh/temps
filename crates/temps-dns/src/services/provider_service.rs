@@ -53,9 +53,19 @@ pub struct DnsProviderService {
 }
 
 /// Fixed class of a DNS provider failure; only the class leaves the server.
-fn dns_failure_code(error: &DnsError) -> OperationFailureCode {
+///
+/// Providers use `InvalidCredentials` for every setup mistake, not only a
+/// rejected key: the wrong credential type, an unparsable API URL, a PowerDNS
+/// server ID that does not exist or a server that is not authoritative. Its
+/// message is therefore classified like any other (a 401 or "unauthorized" is
+/// still `authentication`), and what the classifier cannot place counts as a
+/// configuration error rather than a rejected credential.
+pub(super) fn dns_failure_code(error: &DnsError) -> OperationFailureCode {
     match error {
-        DnsError::InvalidCredentials(_) => OperationFailureCode::Authentication,
+        DnsError::InvalidCredentials(message) => match OperationFailureCode::classify(message) {
+            OperationFailureCode::Unknown => OperationFailureCode::InvalidConfiguration,
+            code => code,
+        },
         DnsError::Validation(_) => OperationFailureCode::InvalidConfiguration,
         other => OperationFailureCode::classify(&other.to_string()),
     }

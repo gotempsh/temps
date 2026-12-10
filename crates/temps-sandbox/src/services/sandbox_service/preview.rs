@@ -285,6 +285,7 @@ impl SandboxService {
             })),
         )
         .await;
+        self.report_first_preview_url();
         Ok((url, expires_at))
     }
 }

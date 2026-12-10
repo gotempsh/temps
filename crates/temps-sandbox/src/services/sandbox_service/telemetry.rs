@@ -77,11 +77,18 @@ impl CreateFacts {
 
     /// The event for a create that finished with `row`.
     pub(super) fn created(self, row: &sandboxes::Model) -> SandboxCreated {
+        // A project only seeds the work dir by cloning its repository, which
+        // records `source_repo_url`; a project without one (a manual or
+        // image project) leaves it empty and stays attributed only.
+        let seed = match self.seed {
+            SandboxSeed::Project if row.source_repo_url.is_none() => SandboxSeed::Empty,
+            seed => seed,
+        };
         SandboxCreated {
             backend: SandboxBackendLabel::from_raw(row.backend.as_deref()),
             lifecycle: self.lifecycle,
             origin: self.origin,
-            seed: self.seed,
+            seed,
             attached_to_project: self.attached_to_project,
             placement: PlacementLabel::from_node_id(row.node_id),
             egress: self.egress,
@@ -235,6 +242,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_project_without_a_repository_is_reported_as_an_empty_seed() {
+        let mut req = request();
+        req.project_id = Some(7);
+        let facts = CreateFacts::of(&req);
+        let mut row = super::super::tests::preview_row_for_telemetry();
+        row.project_id = Some(7);
+
+        row.source_repo_url = None;
+        let event: TelemetryEvent = facts.created(&row).into();
+        assert_eq!(event.properties["seed"], "none");
+        assert_eq!(event.properties["attached_to_project"], true);
+
+        row.source_repo_url = Some("https://git.example.test/team/app.git".into());
+        let event: TelemetryEvent = facts.created(&row).into();
+        assert_eq!(event.properties["seed"], "project");
+        assert!(!serde_json::to_string(&event)
+            .unwrap()
+            .contains("example.test"));
+    }
+
+    #[test]
     fn failures_carry_only_a_class() {
         let facts = CreateFacts::of(&request());
         let event: TelemetryEvent = facts
@@ -298,6 +326,29 @@ pub(crate) mod tests {
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].event_type, "sandbox_first_preview_url");
         assert!(events[0].properties.is_empty());
+    }
+
+    /// A share link is a preview URL handed out by the server too, so the
+    /// milestone counts an install whose users only share previews.
+    #[tokio::test]
+    async fn a_preview_share_link_counts_as_the_first_preview_url() {
+        let row = super::super::tests::protected_preview_row_for_telemetry(1);
+        let (service, _) = super::super::tests::preview_test_service_with_rows(vec![vec![row]]);
+        let reporter = Arc::new(RecordingReporter::default());
+        service.set_telemetry(reporter.clone());
+        service
+            .preview_share_link(
+                "sbx_deadbeef01234567",
+                1,
+                3000,
+                "/",
+                std::time::Duration::from_secs(60),
+            )
+            .await
+            .expect("share link");
+        let events = reporter.events.lock().unwrap();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].event_type, "sandbox_first_preview_url");
     }
 
     #[test]

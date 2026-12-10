@@ -75,6 +75,21 @@ impl SandboxService {
         }
     }
 
+    /// Mark sandbox `id` destroyed unless it already is, and say whether this
+    /// call changed it. Two destroys racing on the same row both succeed;
+    /// only one of them sees `true`.
+    pub(super) async fn mark_destroyed_if_live(&self, id: i32) -> Result<bool, SandboxError> {
+        use sea_orm::sea_query::Expr;
+        let changed = sandboxes::Entity::update_many()
+            .col_expr(sandboxes::Column::Status, Expr::value("destroyed"))
+            .col_expr(sandboxes::Column::LastActivityAt, Expr::value(Utc::now()))
+            .filter(sandboxes::Column::Id.eq(id))
+            .filter(sandboxes::Column::Status.ne("destroyed"))
+            .exec_with_returning(self.db.as_ref())
+            .await?;
+        Ok(!changed.is_empty())
+    }
+
     pub(super) async fn mark_destroyed(&self, id: i32) -> Result<(), SandboxError> {
         let now = Utc::now();
         let active = sandboxes::ActiveModel {

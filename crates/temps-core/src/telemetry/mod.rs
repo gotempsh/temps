@@ -758,6 +758,9 @@ fn has_http_status(message: &str, code: u16) -> bool {
     })
 }
 
+/// Wire labels of [`duration_bucket`], shortest first.
+pub const DURATION_BUCKETS: &[&str] = &["<10s", "10s-1m", "1-5m", "5-30m", "30m-2h", ">2h"];
+
 /// Coarse duration band for operation events. Exact durations would let a
 /// long-running series be correlated across events, so only the band is sent.
 pub fn duration_bucket(duration: std::time::Duration) -> &'static str {

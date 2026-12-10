@@ -141,8 +141,35 @@ async fn rejected_credentials_report_the_provider_type_and_a_failure_class() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].event_type, "dns_provider_validation_failed");
     assert_eq!(events[0].properties["provider"], "cloudflare");
-    assert_eq!(events[0].properties["failure_code"], "authentication");
+    // The wrong kind of credentials is a setup mistake, not a rejected key.
+    assert_eq!(
+        events[0].properties["failure_code"],
+        "invalid_configuration"
+    );
     assert_identifies_nothing(&events[0]);
+}
+
+#[test]
+fn only_a_rejected_credential_counts_as_an_authentication_failure() {
+    use super::provider_service::dns_failure_code;
+    use crate::errors::DnsError;
+    let code = |message: &str| dns_failure_code(&DnsError::InvalidCredentials(message.into()));
+    assert_eq!(
+        code("Cloudflare API returned HTTP 401: Unauthorized").as_str(),
+        "authentication"
+    );
+    assert_eq!(
+        code("PowerDNS API at https://dns.example.test has no server 'main' (HTTP 404)").as_str(),
+        "not_found"
+    );
+    assert_eq!(
+        code("PowerDNS API at https://dns.example.test is a 'recursor' server, not an Authoritative server").as_str(),
+        "invalid_configuration"
+    );
+    assert_eq!(
+        dns_failure_code(&DnsError::Validation("zone is outside the scope".into())).as_str(),
+        "invalid_configuration"
+    );
 }
 
 #[tokio::test]

@@ -1,0 +1,340 @@
+{
+  "events": {
+    "deploy_attempted": {
+      "trigger": [
+        "git_push",
+        "rollback",
+        "promotion",
+        "other"
+      ]
+    },
+    "deploy_failed": {
+      "duration_bucket": [
+        "<10s",
+        "10s-1m",
+        "1-5m",
+        "5-30m",
+        "30m-2h",
+        ">2h"
+      ],
+      "trigger": [
+        "git_push",
+        "rollback",
+        "promotion",
+        "other"
+      ]
+    },
+    "deploy_succeeded": {
+      "duration_bucket": [
+        "<10s",
+        "10s-1m",
+        "1-5m",
+        "5-30m",
+        "30m-2h",
+        ">2h"
+      ],
+      "trigger": [
+        "git_push",
+        "rollback",
+        "promotion",
+        "other"
+      ]
+    },
+    "dns_managed_domain_added": {
+      "auto_manage": [
+        "false",
+        "true"
+      ],
+      "hostname_mode": [
+        "standard",
+        "flat"
+      ],
+      "provider": [
+        "cloudflare",
+        "bunny",
+        "namecheap",
+        "route53",
+        "digitalocean",
+        "gcp",
+        "azure",
+        "powerdns",
+        "manual",
+        "other"
+      ],
+      "proxied_by_default": [
+        "false",
+        "true"
+      ],
+      "sync_generated_records": [
+        "false",
+        "true"
+      ]
+    },
+    "dns_provider_added": {
+      "provider": [
+        "cloudflare",
+        "bunny",
+        "namecheap",
+        "route53",
+        "digitalocean",
+        "gcp",
+        "azure",
+        "powerdns",
+        "manual",
+        "other"
+      ],
+      "record_scope": [
+        "whole_zone",
+        "scoped"
+      ]
+    },
+    "dns_provider_validation_failed": {
+      "failure_code": [
+        "timeout",
+        "dns_resolution",
+        "network_connection",
+        "tls",
+        "authentication",
+        "permission_denied",
+        "not_found",
+        "conflict",
+        "rate_limited",
+        "invalid_configuration",
+        "unsupported_version",
+        "disk_exhausted",
+        "out_of_memory",
+        "image_pull",
+        "container_start",
+        "no_eligible_node",
+        "storage",
+        "database",
+        "cancelled",
+        "challenge_validation",
+        "unknown"
+      ],
+      "provider": [
+        "cloudflare",
+        "bunny",
+        "namecheap",
+        "route53",
+        "digitalocean",
+        "gcp",
+        "azure",
+        "powerdns",
+        "manual",
+        "other"
+      ]
+    },
+    "sandbox_create_failed": {
+      "failure_code": [
+        "timeout",
+        "dns_resolution",
+        "network_connection",
+        "tls",
+        "authentication",
+        "permission_denied",
+        "not_found",
+        "conflict",
+        "rate_limited",
+        "invalid_configuration",
+        "unsupported_version",
+        "disk_exhausted",
+        "out_of_memory",
+        "image_pull",
+        "container_start",
+        "no_eligible_node",
+        "storage",
+        "database",
+        "cancelled",
+        "challenge_validation",
+        "unknown"
+      ],
+      "lifecycle": [
+        "ephemeral",
+        "workspace"
+      ],
+      "origin": [
+        "api",
+        "application_workspace",
+        "internal"
+      ],
+      "seed": [
+        "none",
+        "git",
+        "tarball",
+        "project",
+        "snapshot"
+      ]
+    },
+    "sandbox_created": {
+      "attached_to_project": [
+        "false",
+        "true"
+      ],
+      "backend": [
+        "docker",
+        "firecracker",
+        "microsandbox",
+        "other"
+      ],
+      "egress": [
+        "internet",
+        "restricted"
+      ],
+      "lifecycle": [
+        "ephemeral",
+        "workspace"
+      ],
+      "origin": [
+        "api",
+        "application_workspace",
+        "internal"
+      ],
+      "placement": [
+        "control_plane",
+        "worker_node"
+      ],
+      "seed": [
+        "none",
+        "git",
+        "tarball",
+        "project",
+        "snapshot"
+      ],
+      "timeout_bucket": [
+        "<=5m",
+        "5-30m",
+        "30m-2h",
+        "2-8h",
+        ">8h"
+      ]
+    },
+    "sandbox_destroyed": {
+      "age_bucket": [
+        "<1h",
+        "1-24h",
+        "1-7d",
+        ">7d"
+      ],
+      "lifecycle": [
+        "ephemeral",
+        "workspace"
+      ],
+      "placement": [
+        "control_plane",
+        "worker_node"
+      ],
+      "reason": [
+        "user",
+        "retention",
+        "node_eviction"
+      ]
+    }
+  },
+  "inventory": {
+    "ai_gateway_providers_bucket": [
+      "0",
+      "1",
+      "2-5",
+      "6-20",
+      "21-100",
+      ">100"
+    ],
+    "backup_schedules_bucket": [
+      "0",
+      "1",
+      "2-5",
+      "6-20",
+      "21-100",
+      ">100"
+    ],
+    "custom_domains_bucket": [
+      "0",
+      "1",
+      "2-5",
+      "6-20",
+      "21-100",
+      ">100"
+    ],
+    "dns_managed_domains_bucket": [
+      "0",
+      "1",
+      "2-5",
+      "6-20",
+      "21-100",
+      ">100"
+    ],
+    "dns_providers_bucket": [
+      "0",
+      "1",
+      "2-5",
+      "6-20",
+      "21-100",
+      ">100"
+    ],
+    "email_providers_bucket": [
+      "0",
+      "1",
+      "2-5",
+      "6-20",
+      "21-100",
+      ">100"
+    ],
+    "feature_flags_bucket": [
+      "0",
+      "1",
+      "2-5",
+      "6-20",
+      "21-100",
+      ">100"
+    ],
+    "git_providers_bucket": [
+      "0",
+      "1",
+      "2-5",
+      "6-20",
+      "21-100",
+      ">100"
+    ],
+    "monitors_bucket": [
+      "0",
+      "1",
+      "2-5",
+      "6-20",
+      "21-100",
+      ">100"
+    ],
+    "oidc_providers_bucket": [
+      "0",
+      "1",
+      "2-5",
+      "6-20",
+      "21-100",
+      ">100"
+    ],
+    "sandboxes_bucket": [
+      "0",
+      "1",
+      "2-5",
+      "6-20",
+      "21-100",
+      ">100"
+    ],
+    "status_pages_bucket": [
+      "0",
+      "1",
+      "2-5",
+      "6-20",
+      "21-100",
+      ">100"
+    ],
+    "tls_certificates_bucket": [
+      "0",
+      "1",
+      "2-5",
+      "6-20",
+      "21-100",
+      ">100"
+    ]
+  }
+}

@@ -2,49 +2,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import type { Pool } from "pg";
-
-// Properties the usage breakdown groups each event by. Every one is a closed
-// label in the Rust binary (`temps_core::telemetry::usage` and
-// `telemetry::contract`), so grouping by value stays low-cardinality. Only
-// these pairs are read: an unknown or free-form property never reaches a
-// dashboard through this endpoint.
-export const USAGE_BREAKDOWNS: Readonly<Record<string, readonly string[]>> = {
-  sandbox_created: ["backend", "lifecycle", "origin", "seed", "placement", "egress", "timeout_bucket", "attached_to_project"],
-  sandbox_create_failed: ["origin", "seed", "failure_code"],
-  sandbox_destroyed: ["reason", "lifecycle", "placement", "age_bucket"],
-  dns_provider_added: ["provider", "record_scope"],
-  dns_provider_validation_failed: ["provider", "failure_code"],
-  dns_managed_domain_added: ["provider", "hostname_mode", "auto_manage", "sync_generated_records"],
-  deploy_attempted: ["trigger", "source_type"],
-  deploy_succeeded: ["trigger", "duration_bucket"],
-  deploy_failed: ["trigger", "failure_stage", "failure_code", "duration_bucket"],
-  backup_succeeded: ["engine", "duration_bucket", "size_bucket"],
-  backup_failed: ["engine", "failure_code"],
-  restore_succeeded: ["mode", "duration_bucket"],
-  restore_failed: ["mode", "failure_code"],
-  ssl_certificate_issued: ["verification_method", "renewal", "automatic"],
-  ssl_certificate_failed: ["stage", "verification_method", "failure_code"],
-  worker_node_joined: ["role"],
-  worker_node_join_failed: ["failure_code"],
-};
-
-// Suffix of the feature inventory keys on instance_started and
-// instance_heartbeat (`FEATURE_INVENTORY_KEYS` in the Rust binary).
-export const INVENTORY_SUFFIX = "_bucket";
-
-interface BreakdownRow {
-  event_type: string;
-  property: string;
-  value: string;
-  events: string;
-  instances: string;
-}
-
-interface InventoryRow {
-  property: string;
-  value: string;
-  instances: string;
-}
+import { countLatestInventory, countUsageBreakdowns } from "../db/usage.js";
+import {
+  breakdownTriples,
+  INVENTORY_SUFFIX,
+  inventoryPairs,
+  isAllowedBreakdown,
+  isAllowedInventory,
+} from "../usage-contract.js";
 
 export function createStatsRoutes(pool: Pool) {
   return {
@@ -54,41 +19,15 @@ export function createStatsRoutes(pool: Pool) {
     // heartbeat, how many instances sit in each count band of each feature.
     // Counts only; never an anonymous_id.
     async getUsage(_req: Request): Promise<Response> {
-      const events = Object.keys(USAGE_BREAKDOWNS);
-      const properties = [...new Set(Object.values(USAGE_BREAKDOWNS).flat())];
       const [breakdown, inventory] = await Promise.all([
-        pool.query<BreakdownRow>(
-          `SELECT e.event_type, p.key AS property, p.value,
-                  COUNT(*)::text AS events,
-                  COUNT(DISTINCT e.anonymous_id)::text AS instances
-           FROM telemetry_events e,
-                LATERAL jsonb_each_text(e.properties) AS p(key, value)
-           WHERE e.event_type = ANY($1)
-             AND p.key = ANY($2)
-             AND e.occurred_at >= NOW() - INTERVAL '30 days'
-           GROUP BY 1, 2, 3`,
-          [events, properties],
-        ),
-        pool.query<InventoryRow>(
-          `SELECT p.key AS property, p.value,
-                  COUNT(*)::text AS instances
-           FROM (
-             SELECT DISTINCT ON (anonymous_id) properties
-             FROM telemetry_events
-             WHERE event_type IN ('instance_heartbeat', 'instance_started')
-               AND occurred_at >= NOW() - INTERVAL '30 days'
-             ORDER BY anonymous_id, occurred_at DESC
-           ) latest,
-           LATERAL jsonb_each_text(latest.properties) AS p(key, value)
-           WHERE p.key LIKE '%' || $1
-           GROUP BY 1, 2`,
-          [INVENTORY_SUFFIX],
-        ),
+        countUsageBreakdowns(pool, breakdownTriples()),
+        countLatestInventory(pool, inventoryPairs()),
       ]);
 
-      // The query cannot pair keys with events; keep only declared pairs.
-      const breakdowns = breakdown.rows
-        .filter((r) => USAGE_BREAKDOWNS[r.event_type]?.includes(r.property))
+      // The queries already match only listed values; check again here so
+      // the response never depends on the SQL alone.
+      const breakdowns = breakdown
+        .filter((r) => isAllowedBreakdown(r.event_type, r.property, r.value))
         .map((r) => ({
           event: r.event_type,
           property: r.property,
@@ -103,7 +42,8 @@ export function createStatsRoutes(pool: Pool) {
       return Response.json({
         window: "last_30_days",
         breakdowns,
-        inventory: inventory.rows
+        inventory: inventory
+          .filter((r) => isAllowedInventory(r.property, r.value))
           .map((r) => ({
             feature: r.property.slice(0, -INVENTORY_SUFFIX.length),
             bucket: r.value,

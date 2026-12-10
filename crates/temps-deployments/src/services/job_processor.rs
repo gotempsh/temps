@@ -2494,6 +2494,24 @@ fn git_deployment_duplicate_key(
     }
 }
 
+/// Context key recording that a person or an API call started a git
+/// deployment rather than the push webhook. Manual deployments share the
+/// git-push pipeline, so without it they cannot be told apart afterwards.
+pub(crate) const MANUAL_TRIGGER_CONTEXT_KEY: &str = "manual_trigger";
+
+/// Record in a deployment's trigger context that it was started manually.
+fn mark_manual_trigger(
+    context: &mut serde_json::Map<String, serde_json::Value>,
+    manual_trigger: bool,
+) {
+    if manual_trigger {
+        context.insert(
+            MANUAL_TRIGGER_CONTEXT_KEY.into(),
+            serde_json::Value::Bool(true),
+        );
+    }
+}
+
 fn should_skip_git_push_for_auto_deploy(auto_deploy_enabled: bool, manual_trigger: bool) -> bool {
     !auto_deploy_enabled && !manual_trigger
 }
@@ -2714,6 +2732,7 @@ async fn process_git_push_event(
 
         if let Some(context) = trigger_context.as_object_mut() {
             context.insert("durable_job_id".into(), serde_json::json!(durable_job_id));
+            mark_manual_trigger(context, job.manual_trigger);
         }
         let new_deployment = deployments::ActiveModel {
             id: sea_orm::NotSet,
@@ -6209,6 +6228,17 @@ mod tests {
             git_deployment_duplicate_key(&job, None),
             DeploymentDuplicateKey::Commit(_)
         ));
+    }
+
+    #[test]
+    fn manual_git_deployments_are_marked_in_their_trigger_context() {
+        let mut manual = serde_json::Map::new();
+        mark_manual_trigger(&mut manual, true);
+        assert_eq!(manual[MANUAL_TRIGGER_CONTEXT_KEY], serde_json::json!(true));
+
+        let mut webhook = serde_json::Map::new();
+        mark_manual_trigger(&mut webhook, false);
+        assert!(!webhook.contains_key(MANUAL_TRIGGER_CONTEXT_KEY));
     }
 
     #[test]

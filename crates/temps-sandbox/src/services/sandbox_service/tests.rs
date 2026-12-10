@@ -592,6 +592,11 @@ pub(crate) fn preview_test_service_with_rows(
     preview_test_service(query_results)
 }
 
+/// A password-protected sandbox owned by `user_id`, for the telemetry tests.
+pub(crate) fn protected_preview_row_for_telemetry(user_id: i32) -> sandboxes::Model {
+    protected_preview_row(user_id)
+}
+
 /// A running sandbox owned by user 1, for the telemetry tests.
 pub(crate) fn preview_row_for_telemetry() -> sandboxes::Model {
     agent_run_row(None)

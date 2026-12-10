@@ -2982,6 +2982,31 @@ async fn a_destroyed_sandbox_is_reported_once_with_its_reason() {
     let _ = std::fs::remove_dir_all(&data_root);
 }
 
+/// When two destroys of one sandbox race, the one whose update finds the row
+/// already destroyed still succeeds but reports nothing, so a single removal
+/// is never counted twice.
+#[tokio::test]
+async fn a_destroy_that_loses_the_race_is_not_reported_again() {
+    use super::telemetry::tests::RecordingReporter;
+    let data_root = unique_data_root("destroy-telemetry-race");
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![destroyed_event()]])
+        // The conditional update matched nothing: another call got there first.
+        .append_query_results([Vec::<sandboxes::Model>::new()])
+        .into_connection();
+    let (service, _) = build_service(db, FakeProvider::new(), data_root.clone());
+    let reporter = Arc::new(RecordingReporter::default());
+    service.set_telemetry(reporter.clone());
+    let gate = EvictionGate::new(std::time::Duration::from_secs(5));
+
+    service
+        .destroy_row(row(PUBLIC_ID, None), true, DestroyMode::Evict(&gate))
+        .await
+        .expect("a repeated destroy still succeeds");
+    assert!(reporter.events.lock().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&data_root);
+}
+
 /// A destroy that keeps the row (its worker did not answer) reports nothing.
 #[tokio::test]
 async fn a_kept_sandbox_is_not_reported_as_destroyed() {
