@@ -52,6 +52,35 @@ test('groups start collapsed, except those holding a selection', () => {
   expect(view.getByText('domain4:read0')).toBeTruthy()
 })
 
+test('a group the user opened stays open when its first permission is selected', () => {
+  const view = render(<Harness />)
+  const group = view.getByRole('button', { name: /^Domain 04/ })
+  fireEvent.click(group)
+  expect(group.getAttribute('aria-expanded')).toBe('true')
+  fireEvent.click(view.getByText('domain4:read0'))
+  expect(summary(view)).toContain('1 of 120 selected')
+  expect(
+    view
+      .getByRole('button', { name: /^Domain 04/ })
+      .getAttribute('aria-expanded')
+  ).toBe('true')
+})
+
+test('a search opens a matching group the user had closed', () => {
+  const view = render(<Harness initial={['domain3:read0']} />)
+  const group = view.getByRole('button', { name: /^Domain 03/ })
+  fireEvent.click(group)
+  expect(group.getAttribute('aria-expanded')).toBe('false')
+  fireEvent.change(view.getByLabelText('Search permissions'), {
+    target: { value: 'domain3:read' },
+  })
+  expect(
+    view
+      .getByRole('button', { name: /^Domain 03/ })
+      .getAttribute('aria-expanded')
+  ).toBe('true')
+})
+
 test('All and None select and clear one group only', () => {
   const view = render(<Harness />)
   fireEvent.click(view.getByLabelText('Select all Domain 05 permissions'))

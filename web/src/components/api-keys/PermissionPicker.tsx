@@ -56,7 +56,9 @@ export function PermissionPicker({
 }: PermissionPickerProps) {
   const searchId = useId()
   const [query, setQuery] = useState('')
-  const [toggled, setToggled] = useState<ReadonlySet<string>>(new Set())
+  // Groups the user opened or closed, by category. A new search clears them,
+  // so the groups it matches open.
+  const [chosen, setChosen] = useState<ReadonlyMap<string, boolean>>(new Map())
   const groups = useMemo(() => groupByCategory(permissions), [permissions])
   const needle = query.trim().toLowerCase()
   const visibleGroups = needle
@@ -77,18 +79,12 @@ export function PermissionPicker({
     onChange(next)
   }
 
-  const isOpen = (group: Group) => {
-    const defaultOpen =
-      needle !== '' || group.permissions.some((p) => selected.has(p.name))
-    return toggled.has(group.category) ? !defaultOpen : defaultOpen
-  }
+  const isOpen = (group: Group) =>
+    chosen.get(group.category) ??
+    (needle !== '' || group.permissions.some((p) => selected.has(p.name)))
 
-  const toggleOpen = (category: string) => {
-    const next = new Set(toggled)
-    if (next.has(category)) next.delete(category)
-    else next.add(category)
-    setToggled(next)
-  }
+  const toggleOpen = (group: Group) =>
+    setChosen(new Map(chosen).set(group.category, !isOpen(group)))
 
   return (
     <div className="space-y-3">
@@ -106,7 +102,10 @@ export function PermissionPicker({
             type="search"
             placeholder="Search permissions"
             value={query}
-            onChange={(event) => setQuery(event.target.value)}
+            onChange={(event) => {
+              setQuery(event.target.value)
+              setChosen(new Map())
+            }}
             className="pl-8"
           />
         </div>
@@ -136,7 +135,7 @@ export function PermissionPicker({
                   <button
                     type="button"
                     aria-expanded={open}
-                    onClick={() => toggleOpen(group.category)}
+                    onClick={() => toggleOpen(group)}
                     className="flex min-w-0 flex-1 items-center gap-2 rounded-sm text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     <ChevronRight
