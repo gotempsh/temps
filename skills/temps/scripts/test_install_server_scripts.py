@@ -7,7 +7,7 @@
 The agent copies these blocks verbatim onto a user's server, so the text in
 install-server.md is what is tested: the unit step 6 writes, what the port check
 before closing the public ports reports, and the order of the ufw rules the user
-is given.
+is given, and how step 3 sets up ClickHouse.
 """
 
 import json
@@ -368,6 +368,169 @@ class ClosePublicPortsUfwTests(unittest.TestCase):
                 "ufw prepend allow in from <private range>",
             ],
         )
+
+
+ENV_PATH = "/etc/temps/temps.env"
+
+# A stand-in for docker that keeps the one container it knows in files:
+# `state/container` (its id), `state/password` and `state/port`. `docker run`
+# records its arguments and the CLICKHOUSE_PASSWORD it was given in its
+# environment; READY=0 makes clickhouse-client fail.
+FAKE_DOCKER = r"""
+state="$STATE"
+case "$1" in
+  ps) [ -f "$state/container" ] && cat "$state/container"; exit 0 ;;
+  start) echo "$*" >> "$state/calls"; exit 0 ;;
+  volume) [ -f "$state/volume" ]; exit ;;
+  inspect)
+    case "$3" in
+      *Config.Env*) printf 'PATH=/usr/bin\nCLICKHOUSE_USER=temps\nCLICKHOUSE_PASSWORD=%s\n' "$(cat "$state/password")" ;;
+      *PortBindings*) cat "$state/port" ;;
+    esac
+    exit 0 ;;
+  run)
+    echo "$*" >> "$state/run"
+    printf '%s' "${CLICKHOUSE_PASSWORD:-}" > "$state/password"
+    for arg in "$@"; do
+      case "$arg" in 127.0.0.1:*:8123) echo "$arg" | cut -d: -f2 > "$state/port" ;; esac
+    done
+    echo c0ffee > "$state/container"; touch "$state/volume"; exit 0 ;;
+  exec) [ "${READY:-1}" = 1 ]; exit ;;
+esac
+exit 1
+"""
+
+
+class ClickHouseTests(unittest.TestCase):
+    """Step 3: the ClickHouse container every install gets."""
+
+    def setUp(self) -> None:
+        self.sandbox = Sandbox()
+        self.addCleanup(self.sandbox.close)
+        (body,) = [
+            block
+            for block in blocks(section("3. Database"), "sh")
+            if "temps-clickhouse" in block
+        ]
+        self.state = self.sandbox.root / "state"
+        self.state.mkdir()
+        self.env = self.sandbox.file("temps.env", 'TEMPS_DATABASE_URL="postgresql://x"\n')
+        self.script = body.replace(ENV_PATH, str(self.env))
+        write_stub(self.sandbox.bin, "docker", FAKE_DOCKER)
+        # `ss` lists a listener on every port named in BUSY.
+        write_stub(
+            self.sandbox.bin,
+            "ss",
+            'port=${2#sport = :}\nfor busy in ${BUSY:-}; do [ "$busy" = "$port" ] && echo "LISTEN 0 4096 0.0.0.0:$port"; done\nexit 0\n',
+        )
+        write_stub(self.sandbox.bin, "openssl", "echo 0123abcd\n")
+        write_stub(self.sandbox.bin, "sleep", "exit 0\n")
+
+    def run_step(self, **env: str) -> subprocess.CompletedProcess:
+        return self.sandbox.run(self.script, STATE=str(self.state), **env)
+
+    def settings(self) -> dict[str, str]:
+        lines = self.env.read_text().splitlines()
+        pairs = (line.split("=", 1) for line in lines if line.startswith("TEMPS_CLICKHOUSE_"))
+        return {key: value.strip('"') for key, value in pairs}
+
+    def test_a_fresh_server_gets_a_loopback_container_and_its_settings(self):
+        result = self.run_step()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("clickhouse=ready", result.stdout)
+        run = (self.state / "run").read_text()
+        self.assertIn("-p 127.0.0.1:8123:8123", run)
+        self.assertIn("-v temps-clickhouse-data:/var/lib/clickhouse", run)
+        self.assertIn("clickhouse/clickhouse-server:26.8.36.3-alpine", run)
+        # The password reaches docker through its environment, never its arguments.
+        self.assertEqual((self.state / "password").read_text(), "0123abcd")
+        self.assertNotIn("0123abcd", run)
+        self.assertEqual(
+            self.settings(),
+            {
+                "TEMPS_CLICKHOUSE_URL": "http://127.0.0.1:8123",
+                "TEMPS_CLICKHOUSE_DATABASE": "temps",
+                "TEMPS_CLICKHOUSE_USER": "temps",
+                "TEMPS_CLICKHOUSE_PASSWORD": "0123abcd",
+            },
+        )
+        # The database URL written before it is kept.
+        self.assertTrue(self.env.read_text().startswith('TEMPS_DATABASE_URL="postgresql://x"\n'))
+
+    def test_a_taken_port_moves_to_the_next_free_one(self):
+        result = self.run_step(BUSY="8123 8124")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("-p 127.0.0.1:8125:8123", (self.state / "run").read_text())
+        self.assertEqual(self.settings()["TEMPS_CLICKHOUSE_URL"], "http://127.0.0.1:8125")
+
+    def test_an_earlier_container_is_reused_with_its_own_password_and_port(self):
+        (self.state / "container").write_text("c0ffee\n")
+        (self.state / "password").write_text("from-the-container")
+        (self.state / "port").write_text("8130\n")
+        result = self.run_step()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((self.state / "run").exists())
+        self.assertIn("start temps-clickhouse", (self.state / "calls").read_text())
+        self.assertEqual(self.settings()["TEMPS_CLICKHOUSE_PASSWORD"], "from-the-container")
+        self.assertEqual(self.settings()["TEMPS_CLICKHOUSE_URL"], "http://127.0.0.1:8130")
+
+    def test_settings_already_written_are_not_written_twice(self):
+        self.assertEqual(self.run_step().returncode, 0)
+        written = self.env.read_text()
+        result = self.run_step()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.env.read_text(), written)
+
+    def test_a_volume_without_its_container_stops_the_install(self):
+        (self.state / "volume").touch()
+        before = self.env.read_text()
+        result = self.run_step()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("clickhouse=failed", result.stdout)
+        self.assertFalse((self.state / "run").exists())
+        self.assertEqual(self.env.read_text(), before)
+
+    def test_a_container_that_never_answers_fails(self):
+        result = self.run_step(READY="0")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("clickhouse=failed not ready after two minutes", result.stdout)
+
+
+class ClickHouseServiceCheckTests(unittest.TestCase):
+    """Step 6: whether the service uses the ClickHouse step 3 set up."""
+
+    def setUp(self) -> None:
+        self.sandbox = Sandbox()
+        self.addCleanup(self.sandbox.close)
+        body = blocks(section("6. Service"), "sh")[0]
+        start = body.index("if grep -q '^TEMPS_CLICKHOUSE_URL='")
+        end = body.index("\nfi\n", start) + len("\nfi\n")
+        self.env = self.sandbox.root / "temps.env"
+        self.script = body[start:end].replace(ENV_PATH, str(self.env))
+        write_stub(self.sandbox.bin, "journalctl", 'printf "%s\\n" "$LOG"\n')
+
+    def check(self, env_text: str, log: str) -> str:
+        self.env.write_text(env_text)
+        result = self.sandbox.run(self.script, LOG=log)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout
+
+    def test_the_backend_log_line_means_on(self):
+        out = self.check(
+            'TEMPS_CLICKHOUSE_URL="http://127.0.0.1:8123"\n',
+            "Proxy/request logs: ClickHouse backend enabled (TEMPS_CLICKHOUSE_* configured)",
+        )
+        self.assertEqual(out, "clickhouse=on\n")
+
+    def test_configured_but_not_in_use_is_off(self):
+        out = self.check(
+            'TEMPS_CLICKHOUSE_URL="http://127.0.0.1:8123"\n',
+            "Proxy/request logs: TimescaleDB backend (default)",
+        )
+        self.assertEqual(out, "clickhouse=off\n")
+
+    def test_without_clickhouse_nothing_is_said(self):
+        self.assertEqual(self.check('TEMPS_DATABASE_URL="x"\n', ""), "")
 
 
 if __name__ == "__main__":
