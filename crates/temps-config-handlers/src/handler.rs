@@ -2639,8 +2639,14 @@ async fn get_disk_status(
 /// version skew. The GET response never carries it, so without this an operator
 /// round-trip would either spoof it or silently wipe it (`#[serde(default)]` →
 /// `None`). Kept as a small pure helper so the invariant is unit-testable.
+///
+/// `reach_observer_url` is restored too: its only write path is
+/// `PUT /system/public-reach/observer`, which validates the URL. The generic
+/// save neither shows nor accepts it, so a crafted body cannot point the
+/// instance's reachability checks at an unvalidated address.
 fn preserve_self_recorded_fields(incoming: &mut AppSettings, current: &AppSettings) {
     incoming.console_version = current.console_version.clone();
+    incoming.reach_observer_url = current.reach_observer_url.clone();
 }
 
 /// Keep security-relevant settings the client did not mention.
@@ -7776,6 +7782,31 @@ mod tests {
             incoming.console_version.as_deref(),
             Some("v0.1.0"),
             "the API must not be able to overwrite the self-recorded console_version"
+        );
+    }
+
+    #[test]
+    fn the_generic_save_never_writes_the_reach_observer_url() {
+        let current = AppSettings {
+            reach_observer_url: Some("https://observer.example.com".into()),
+            ..Default::default()
+        };
+        let mut omitted = AppSettings::default();
+        preserve_self_recorded_fields(&mut omitted, &current);
+        assert_eq!(
+            omitted.reach_observer_url.as_deref(),
+            Some("https://observer.example.com"),
+            "a save that omits it keeps the stored URL"
+        );
+        let mut crafted = AppSettings {
+            reach_observer_url: Some("http://169.254.169.254/".into()),
+            ..Default::default()
+        };
+        preserve_self_recorded_fields(&mut crafted, &current);
+        assert_eq!(
+            crafted.reach_observer_url.as_deref(),
+            Some("https://observer.example.com"),
+            "only the dedicated, validated endpoint changes it"
         );
     }
 
