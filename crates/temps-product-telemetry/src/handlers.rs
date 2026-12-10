@@ -479,7 +479,7 @@ mod tests {
     #[tokio::test]
     async fn status_discloses_labels_and_property_contracts() {
         let (state, _) = state(Some(reporter(false)), Arc::new(MemoryStore::default()));
-        let Json(body) = get_telemetry_settings(auth(Role::Reader), State(state))
+        let Json(body) = get_telemetry_settings(auth(Role::Admin), State(state))
             .await
             .expect("status");
         for event in &body.events {

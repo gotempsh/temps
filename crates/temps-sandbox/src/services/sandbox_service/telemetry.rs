@@ -281,8 +281,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_first_preview_url_is_reported_once_per_instance() {
         let row = super::super::tests::preview_row_for_telemetry();
-        let (service, _) =
-            super::super::tests::preview_test_service_with_rows(vec![vec![row.clone()], vec![row]]);
+        // Each `domain()` call loads the row and then the platform settings
+        // through the same mock connection; queue enough answers for both
+        // calls (a sandbox row read as settings decodes to an error, which
+        // `preview_parts` turns into its defaults).
+        let (service, _) = super::super::tests::preview_test_service_with_rows(vec![vec![row]; 4]);
         let reporter = Arc::new(RecordingReporter::default());
         service.set_telemetry(reporter.clone());
         for _ in 0..2 {
