@@ -283,6 +283,10 @@ pub(super) struct LinkedServiceAddressPlan {
     /// container name, which resolves on its app network.
     pub(super) control_plane: std::collections::HashMap<String, String>,
     pub(super) blockers: Vec<CrossNodeServiceBlocker>,
+    /// The internal DNS names each map was rewritten to: a container
+    /// started with that map can only resolve them through its node's
+    /// cluster resolver.
+    pub(super) cluster_dns_hosts: super::workflow_planner::ClusterDnsHosts,
 }
 
 /// Decide, for every linked service a variable references, the host each
@@ -301,6 +305,7 @@ pub(super) fn plan_linked_service_addresses(
         worker: local_env_vars.clone(),
         control_plane: local_env_vars.clone(),
         blockers: Vec::new(),
+        cluster_dns_hosts: Default::default(),
     };
 
     for link in links {
@@ -326,11 +331,17 @@ pub(super) fn plan_linked_service_addresses(
             Ok(fqdn) => {
                 let rewritten_keys =
                     rewrite_service_host(&mut plan.worker, &link.container_name, &fqdn);
+                if !rewritten_keys.is_empty() {
+                    plan.cluster_dns_hosts.add_worker(&fqdn);
+                }
                 // A service on a worker is also out of reach of the control
                 // plane's app network by container name.
                 let on_worker = link.node_id.is_some();
-                if on_worker {
-                    rewrite_service_host(&mut plan.control_plane, &link.container_name, &fqdn);
+                if on_worker
+                    && !rewrite_service_host(&mut plan.control_plane, &link.container_name, &fqdn)
+                        .is_empty()
+                {
+                    plan.cluster_dns_hosts.add_control_plane(&fqdn);
                 }
                 // Connection strings carry credentials. Log the affected
                 // keys only — never any value.
@@ -740,6 +751,43 @@ pub(crate) mod tests {
             .find(|blocker| blocker.service_id == 8)
             .expect("the control-plane cache is blocked for workers");
         assert!(!cache.blocks_control_plane_replica());
+    }
+
+    /// Each placement records exactly the internal names its map was
+    /// rewritten to, so the host creating a replica can refuse it while its
+    /// cluster resolver is down: a worker replica names both services, a
+    /// control-plane replica only the one on a worker, and a blocked or
+    /// unreferenced service names nothing.
+    #[test]
+    fn each_placement_records_the_internal_names_it_was_rewritten_to() {
+        let local = env_with_db_and_cache();
+        let plan = plan_linked_service_addresses(
+            &local,
+            &[link(Some("orders-db.temps.local"), true), redis_link(None)],
+            true,
+        );
+        assert_eq!(
+            plan.cluster_dns_hosts.worker,
+            vec!["orders-db.temps.local", "cache.temps.local"]
+        );
+        assert_eq!(
+            plan.cluster_dns_hosts.control_plane,
+            vec!["orders-db.temps.local"]
+        );
+
+        let only_local = plan_linked_service_addresses(&local, &[redis_link(None)], true);
+        assert!(only_local.cluster_dns_hosts.control_plane.is_empty());
+
+        let blocked = plan_linked_service_addresses(
+            &local,
+            &[link(Some("orders-db.temps.local"), true), redis_link(None)],
+            false,
+        );
+        assert!(blocked.cluster_dns_hosts.is_empty());
+
+        let unreferenced =
+            plan_linked_service_addresses(&linked_env_vars(), &[redis_link(Some(4))], true);
+        assert!(unreferenced.cluster_dns_hosts.is_empty());
     }
 
     /// A linked service no variable references can't break a replica, so it

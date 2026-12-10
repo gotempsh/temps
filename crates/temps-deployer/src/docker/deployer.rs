@@ -623,6 +623,11 @@ impl ContainerDeployer for DockerRuntime {
             request.container_name, request.image_name
         );
 
+        // Before anything is touched: a container whose variables name
+        // internal hosts is useless without the cluster resolver, and its DNS
+        // settings cannot change after creation.
+        self.require_cluster_dns_for(&request)?;
+
         self.ensure_network_exists().await?;
 
         // A container already holding this name is removed and replaced only

@@ -50,6 +50,13 @@ pub enum WorkflowPlanningError {
         #[source]
         source: serde_json::Error,
     },
+
+    #[error("Failed to serialize {count} rewritten cluster DNS host name(s) into the deploy job config: {source}")]
+    SerializeClusterDnsHosts {
+        count: usize,
+        #[source]
+        source: serde_json::Error,
+    },
 }
 
 /// One linked external service that a replica scheduled onto another node
@@ -142,6 +149,81 @@ pub struct RemoteEnvironmentPlan {
     /// same-host container name rather than at a plausible-looking address
     /// that can never connect.
     pub blockers: Vec<CrossNodeServiceBlocker>,
+    /// The internal DNS names the variables above were rewritten to, per
+    /// placement.
+    pub cluster_dns_hosts: ClusterDnsHosts,
+}
+
+/// The `*.temps.local` names a linked service's host was rewritten to, for
+/// each place a replica can run.
+///
+/// A container started with those names resolves them only through its
+/// node's cluster DNS resolver, which Docker applies to a container only
+/// when it is answering at creation. The planner checks the resolver when it
+/// plans; it can stop answering before the container is created, so the
+/// deploy request carries the names and the host creating the container
+/// refuses it if its resolver is not answering then
+/// ([`temps_deployer::DeployRequest::cluster_dns_hosts`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ClusterDnsHosts {
+    /// Names in the variables of a replica on a worker.
+    #[serde(default)]
+    pub worker: Vec<String>,
+    /// Names in the variables of a replica on the control plane: only
+    /// services that run on a worker.
+    #[serde(default)]
+    pub control_plane: Vec<String>,
+}
+
+impl ClusterDnsHosts {
+    pub(crate) fn add_worker(&mut self, host: &str) {
+        if !self.worker.iter().any(|known| known == host) {
+            self.worker.push(host.to_string());
+        }
+    }
+
+    pub(crate) fn add_control_plane(&mut self, host: &str) {
+        if !self.control_plane.iter().any(|known| known == host) {
+            self.control_plane.push(host.to_string());
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.worker.is_empty() && self.control_plane.is_empty()
+    }
+}
+
+/// Job-config key holding the [`ClusterDnsHosts`]. Read back by
+/// `WorkflowExecutionService` when it builds the deploy job.
+pub const CLUSTER_DNS_HOSTS_KEY: &str = "cluster_dns_hosts";
+
+/// Write the rewritten names into a deploy job's config. Omitted when there
+/// are none, so job configs without a rewrite are byte-identical to before.
+fn insert_cluster_dns_hosts(
+    config: &mut serde_json::Map<String, serde_json::Value>,
+    hosts: &ClusterDnsHosts,
+) -> Result<(), WorkflowPlanningError> {
+    if hosts.is_empty() {
+        return Ok(());
+    }
+    let value = serde_json::to_value(hosts).map_err(|source| {
+        WorkflowPlanningError::SerializeClusterDnsHosts {
+            count: hosts.worker.len() + hosts.control_plane.len(),
+            source,
+        }
+    })?;
+    config.insert(CLUSTER_DNS_HOSTS_KEY.to_string(), value);
+    Ok(())
+}
+
+/// Read the rewritten names back out of a deploy job's config. A job planned
+/// before this key existed (or a malformed value) reads as none: such a job
+/// is created as it was before, without the creation-time check.
+pub fn read_cluster_dns_hosts(config: &serde_json::Value) -> ClusterDnsHosts {
+    config
+        .get(CLUSTER_DNS_HOSTS_KEY)
+        .and_then(|v| serde_json::from_value::<ClusterDnsHosts>(v.clone()).ok())
+        .unwrap_or_default()
 }
 
 /// Job-config key holding the [`CrossNodeServiceBlocker`] list. Read back by
@@ -1205,6 +1287,7 @@ impl WorkflowPlanner {
             worker: mut remote_vars,
             control_plane: control_plane_vars,
             blockers,
+            cluster_dns_hosts,
         } = plan_linked_service_addresses(local_env_vars, &links, cluster_dns_enabled);
 
         // The control-plane API listens on a real interface, so the private
@@ -1222,6 +1305,7 @@ impl WorkflowPlanner {
             variables: Some(remote_vars),
             control_plane_variables: Some(control_plane_vars),
             blockers,
+            cluster_dns_hosts,
         }
     }
 
@@ -2193,6 +2277,8 @@ impl WorkflowPlanner {
                 // raises it as a hard failure iff a replica really lands on
                 // a node that cannot reach these services.
                 insert_cross_node_blockers(obj, &remote_env_plan.blockers)?;
+                // Host names only, no credentials.
+                insert_cluster_dns_hosts(obj, &remote_env_plan.cluster_dns_hosts)?;
             }
 
             jobs.push(JobDefinition {
@@ -2873,6 +2959,7 @@ impl WorkflowPlanner {
             // See the git-deploy path: plaintext by design, enforced by the
             // deploy job only when the replica is actually scheduled remotely.
             insert_cross_node_blockers(obj, &remote_env_plan.blockers)?;
+            insert_cluster_dns_hosts(obj, &remote_env_plan.cluster_dns_hosts)?;
         }
 
         jobs.push(JobDefinition {
@@ -3246,6 +3333,7 @@ mod tests {
             variables: Some(addresses.worker),
             control_plane_variables: Some(addresses.control_plane),
             blockers: addresses.blockers,
+            cluster_dns_hosts: addresses.cluster_dns_hosts,
         };
         let mut env_vars = local;
         env_vars.insert("SENTRY_RELEASE".to_string(), "abc123".to_string());

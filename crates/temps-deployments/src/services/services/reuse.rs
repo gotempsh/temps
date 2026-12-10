@@ -448,7 +448,8 @@ impl DeploymentService {
             }
             builder = builder
                 .remote_environment_variables(remote_plan.variables)
-                .cross_node_service_blockers(remote_plan.blockers);
+                .cross_node_service_blockers(remote_plan.blockers)
+                .cluster_dns_hosts(remote_plan.cluster_dns_hosts);
         }
 
         if let Ok(settings) = self.config_service.get_settings().await {
