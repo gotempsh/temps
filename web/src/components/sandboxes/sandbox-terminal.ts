@@ -107,7 +107,8 @@ export function terminalUnavailableReason(sandbox: {
   if (sandbox.status === 'destroyed') {
     return 'This sandbox has been destroyed.'
   }
-  if (sandbox.status === 'removal_pending') {
+  // The sandbox API reports a removal in progress as `stopping`.
+  if (sandbox.status === 'stopping' || sandbox.status === 'removal_pending') {
     return 'This sandbox is being removed.'
   }
   if (sandbox.status === 'stopped' && sandbox.lifecycle !== 'workspace') {

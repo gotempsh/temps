@@ -15,7 +15,7 @@
 //! that node, and is cleared by evicting the node.
 
 use super::*;
-use sea_orm::{QueryOrder, QuerySelect};
+use sea_orm::{Condition, QueryOrder, QuerySelect};
 
 /// Most pending removals one pass retries, so a worker that is down cannot
 /// hold the loop for long. The rest wait for the next pass.
@@ -23,6 +23,11 @@ pub(crate) const PENDING_REMOVAL_BATCH: u64 = 25;
 
 /// How long retrying one removal on a worker may take.
 const PENDING_REMOVAL_WORKER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Where a pass over pending removals starts: after the
+/// `(last_activity_at, id)` of the last row the previous pass listed, or from
+/// the oldest when `None`.
+pub type PendingRemovalCursor = Option<(chrono::DateTime<Utc>, i32)>;
 
 /// What one pass over pending removals did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -32,23 +37,55 @@ pub struct PendingRemovalPass {
     /// Rows left `removal_pending` for a later pass: their node did not
     /// answer, the removal failed, or marking the row failed again.
     pub still_pending: usize,
+    /// Where the next pass starts. Set after a full batch, so rows that keep
+    /// failing (a worker that is down) cannot fill every batch and keep
+    /// newer ones from ever being retried; `None` once the end was reached,
+    /// so the next pass starts from the oldest again.
+    pub resume_after: PendingRemovalCursor,
+}
+
+/// Where the pass after one that listed `rows` starts.
+fn next_cursor(rows: &[sandboxes::Model]) -> PendingRemovalCursor {
+    if u64::try_from(rows.len()).unwrap_or(u64::MAX) < PENDING_REMOVAL_BATCH {
+        return None;
+    }
+    rows.last().map(|row| (row.last_activity_at, row.id))
 }
 
 impl SandboxService {
     /// Retry the removal of up to [`PENDING_REMOVAL_BATCH`] rows left
-    /// `removal_pending`, oldest first, and mark destroyed each one whose
-    /// container is confirmed gone. Agent-run sandboxes are left to their
-    /// run, which never uses this state.
-    pub async fn finish_pending_removals(&self) -> Result<PendingRemovalPass, SandboxError> {
-        let rows = sandboxes::Entity::find()
+    /// `removal_pending`, oldest first starting after `after`, and mark
+    /// destroyed each one whose container is confirmed gone. Agent-run
+    /// sandboxes are left to their run, which never uses this state.
+    pub async fn finish_pending_removals(
+        &self,
+        after: PendingRemovalCursor,
+    ) -> Result<PendingRemovalPass, SandboxError> {
+        let query = sandboxes::Entity::find()
             .filter(sandboxes::Column::Status.eq(row_status::REMOVAL_PENDING))
-            .filter(sandboxes::Column::AgentRunId.is_null())
+            .filter(sandboxes::Column::AgentRunId.is_null());
+        let query = match after {
+            Some((at, id)) => query.filter(
+                Condition::any()
+                    .add(sandboxes::Column::LastActivityAt.gt(at))
+                    .add(
+                        Condition::all()
+                            .add(sandboxes::Column::LastActivityAt.eq(at))
+                            .add(sandboxes::Column::Id.gt(id)),
+                    ),
+            ),
+            None => query,
+        };
+        let rows = query
             .order_by_asc(sandboxes::Column::LastActivityAt)
             .order_by_asc(sandboxes::Column::Id)
             .limit(PENDING_REMOVAL_BATCH)
             .all(self.db.as_ref())
             .await?;
-        let mut pass = PendingRemovalPass::default();
+        let mut pass = PendingRemovalPass {
+            resume_after: next_cursor(&rows),
+            ..PendingRemovalPass::default()
+        };
         for row in rows {
             if self.finish_pending_removal(row).await {
                 pass.finished += 1;
@@ -197,13 +234,19 @@ mod tests {
     /// Make marking sandbox `id` destroyed fail, as a database write that
     /// fails after the container was removed would.
     async fn refuse_marking_destroyed(db: &TestDatabase, id: i32) {
+        refuse_marking_destroyed_where(db, &format!("NEW.id = {id}")).await;
+    }
+
+    /// Make marking destroyed fail for every sandbox matching `condition`
+    /// (on `NEW`).
+    async fn refuse_marking_destroyed_where(db: &TestDatabase, condition: &str) {
         db.connection()
             .execute_unprepared(&format!(
                 "CREATE FUNCTION refuse_destroyed() RETURNS trigger AS $$ \
                  BEGIN RAISE EXCEPTION 'simulated failure marking sandbox destroyed'; END; \
                  $$ LANGUAGE plpgsql; \
                  CREATE TRIGGER refuse_destroyed BEFORE UPDATE ON sandboxes FOR EACH ROW \
-                 WHEN (NEW.id = {id} AND NEW.status = 'destroyed') \
+                 WHEN (({condition}) AND NEW.status = 'destroyed') \
                  EXECUTE FUNCTION refuse_destroyed();"
             ))
             .await
@@ -295,12 +338,13 @@ mod tests {
         );
 
         // Still failing: the row stays pending, nothing is lost.
-        let pass = service.finish_pending_removals().await.expect("pass");
+        let pass = service.finish_pending_removals(None).await.expect("pass");
         assert_eq!(
             pass,
             PendingRemovalPass {
                 finished: 0,
-                still_pending: 1
+                still_pending: 1,
+                resume_after: None,
             }
         );
         assert_eq!(
@@ -309,17 +353,18 @@ mod tests {
         );
 
         allow_marking_destroyed(&db).await;
-        let pass = service.finish_pending_removals().await.expect("pass");
+        let pass = service.finish_pending_removals(None).await.expect("pass");
         assert_eq!(
             pass,
             PendingRemovalPass {
                 finished: 1,
-                still_pending: 0
+                still_pending: 0,
+                resume_after: None,
             }
         );
         assert_eq!(status_of(&db, &public_id).await, row_status::DESTROYED);
         assert_eq!(
-            service.finish_pending_removals().await.expect("pass"),
+            service.finish_pending_removals(None).await.expect("pass"),
             PendingRemovalPass::default()
         );
     }
@@ -386,12 +431,13 @@ mod tests {
         // The worker answers again (its removal may have landed meanwhile;
         // removing again is a no-op): the next pass finishes the row.
         lookup.slow.store(false, Ordering::SeqCst);
-        let pass = service.finish_pending_removals().await.expect("pass");
+        let pass = service.finish_pending_removals(None).await.expect("pass");
         assert_eq!(
             pass,
             PendingRemovalPass {
                 finished: 1,
-                still_pending: 0
+                still_pending: 0,
+                resume_after: None,
             }
         );
         assert_eq!(status_of(&db, &public_id).await, row_status::DESTROYED);
@@ -474,14 +520,68 @@ mod tests {
         assert_eq!(status_of(&db, &marked).await, row_status::DESTROYED);
 
         allow_marking_destroyed(&db).await;
-        let pass = service.finish_pending_removals().await.expect("pass");
+        let pass = service.finish_pending_removals(None).await.expect("pass");
         assert_eq!(
             pass,
             PendingRemovalPass {
                 finished: 1,
-                still_pending: 0
+                still_pending: 0,
+                resume_after: None,
             }
         );
         assert_eq!(status_of(&db, &evicted).await, row_status::DESTROYED);
+    }
+
+    /// A full batch of removals that keep failing does not keep a newer one
+    /// from being retried: the pass after a full batch resumes past it, and
+    /// the pass after reaching the end starts from the oldest again.
+    #[tokio::test]
+    async fn removals_that_keep_failing_do_not_hold_back_newer_ones() {
+        let Some(db) = database().await else {
+            return;
+        };
+        let batch = i32::try_from(PENDING_REMOVAL_BATCH).expect("batch fits i32");
+        let mut failing = Vec::new();
+        for id in 10..10 + batch {
+            failing.push(insert(&db, id, row_status::REMOVAL_PENDING, 30).await);
+        }
+        let newer = insert(&db, 100, row_status::REMOVAL_PENDING, 1).await;
+        refuse_marking_destroyed_where(&db, &format!("NEW.id < {}", 10 + batch)).await;
+        let service = super::super::tests::preview_test_service_with_db(db.connection_arc());
+
+        let first = service.finish_pending_removals(None).await.expect("pass");
+        assert_eq!(first.finished, 0, "{first:?}");
+        assert_eq!(first.still_pending, failing.len(), "{first:?}");
+        let last = row_of(&db, failing.last().expect("rows")).await;
+        assert_eq!(
+            first.resume_after,
+            Some((last.last_activity_at, last.id)),
+            "a full batch must hand the next pass a cursor past it"
+        );
+        assert_eq!(status_of(&db, &newer).await, row_status::REMOVAL_PENDING);
+
+        let second = service
+            .finish_pending_removals(first.resume_after)
+            .await
+            .expect("pass");
+        assert_eq!(
+            second,
+            PendingRemovalPass {
+                finished: 1,
+                still_pending: 0,
+                resume_after: None,
+            }
+        );
+        assert_eq!(status_of(&db, &newer).await, row_status::DESTROYED);
+
+        // The end was reached: the next pass wraps to the oldest again.
+        let third = service
+            .finish_pending_removals(second.resume_after)
+            .await
+            .expect("pass");
+        assert_eq!(third.still_pending, failing.len(), "{third:?}");
+        for public_id in &failing {
+            assert_eq!(status_of(&db, public_id).await, row_status::REMOVAL_PENDING);
+        }
     }
 }

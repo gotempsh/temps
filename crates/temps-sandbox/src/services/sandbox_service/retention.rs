@@ -182,11 +182,16 @@ impl SandboxService {
             "Stopped-sandbox retention started"
         );
         let mut cursor: RetentionCursor = None;
+        let mut pending_cursor: super::pending_removal::PendingRemovalCursor = None;
         loop {
             tokio::time::sleep(RETENTION_INTERVAL).await;
-            if let Err(error) = self.finish_pending_removals().await {
-                tracing::error!(error = %error, "Pending sandbox removal pass failed");
-            }
+            pending_cursor = match self.finish_pending_removals(pending_cursor).await {
+                Ok(pass) => pass.resume_after,
+                Err(error) => {
+                    tracing::error!(error = %error, "Pending sandbox removal pass failed");
+                    None
+                }
+            };
             cursor = match self.destroy_expired_stopped_sandboxes(cursor).await {
                 Ok(pass) => pass.resume_after,
                 Err(error) => {
@@ -729,7 +734,7 @@ mod tests {
             .expect("third pass");
         assert_eq!(third, RetentionPass::default());
         let pending = service
-            .finish_pending_removals()
+            .finish_pending_removals(None)
             .await
             .expect("pending-removal pass");
         assert_eq!(pending.finished, 0, "{pending:?}");

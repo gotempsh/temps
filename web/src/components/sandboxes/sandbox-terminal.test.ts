@@ -135,6 +135,10 @@ describe('terminalUnavailableReason', () => {
     ).toContain('destroyed')
   })
   test('explains a sandbox whose removal is still in progress', () => {
+    // The sandbox API reports it as `stopping`.
+    expect(
+      terminalUnavailableReason({ ...base, status: 'stopping' })
+    ).toContain('being removed')
     expect(
       terminalUnavailableReason({ ...base, status: 'removal_pending' })
     ).toContain('being removed')

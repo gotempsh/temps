@@ -102,6 +102,7 @@ function statusVariant(
     case 'starting':
       return 'secondary'
     case 'failed':
+    case 'stopping':
     case 'removal_pending':
     case 'destroyed':
       return 'destructive'
@@ -956,9 +957,12 @@ function SandboxRow({
 
   const running = sandbox.status === 'running'
   const stopped = sandbox.status === 'stopped'
-  // A sandbox being removed is gone for the user: no countdown, no extend.
+  // A sandbox being removed (reported as `stopping`) is gone for the user:
+  // no countdown, no extend.
   const destroyed =
-    sandbox.status === 'destroyed' || sandbox.status === 'removal_pending'
+    sandbox.status === 'destroyed' ||
+    sandbox.status === 'stopping' ||
+    sandbox.status === 'removal_pending'
   const hasPreview = Boolean(sandbox.preview_url_template) && running
 
   const timeLeft = !destroyed ? formatCountdown(sandbox.expires_at, now) : '—'
