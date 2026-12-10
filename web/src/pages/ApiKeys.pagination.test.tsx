@@ -160,3 +160,38 @@ test('the table shows it is loading while the next page is fetched', async () =>
   expect(view.getByRole('table').getAttribute('aria-busy')).toBe('false')
   api.restore()
 })
+
+test('a page that fails to load keeps the pager so the user can go back', async () => {
+  const api = mockApi({
+    'GET /api-keys': (request) => {
+      const page = Number(new URL(request.url).searchParams.get('page') ?? 1)
+      if (page === 2) {
+        return jsonResponse(
+          { title: 'Service unavailable', status: 503, detail: 'try again' },
+          503
+        )
+      }
+      return jsonResponse({
+        api_keys: pageOfKeys(page, 20),
+        total: TOTAL,
+        summary,
+      } satisfies ApiKeyListResponse)
+    },
+  })
+  const view = renderPage()
+  expect(await view.findByText('ci-runner-120')).toBeTruthy()
+
+  await act(async () => {
+    fireEvent.click(view.getAllByRole('button', { name: /next/i })[0])
+  })
+  expect(await view.findByRole('button', { name: /retry/i })).toBeTruthy()
+  // The cards still show the last totals that loaded.
+  expect(statValue(view, 'Total keys').getByText('120')).toBeTruthy()
+
+  // The pager is still there, and Previous returns to the page that loaded.
+  await act(async () => {
+    fireEvent.click(view.getAllByRole('button', { name: /previous/i })[0])
+  })
+  expect(await view.findByText('ci-runner-120')).toBeTruthy()
+  api.restore()
+})

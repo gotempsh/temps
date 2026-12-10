@@ -117,8 +117,21 @@ export default function ApiKeys() {
   })
   const { data: apiKeysData, isLoading } = apiKeysQuery
 
+  // The last page that loaded. When a request for another page fails, react-
+  // query drops the placeholder, so the cards and pager keep this response
+  // instead and the user can page back to rows that did load.
+  const [lastLoaded, setLastLoaded] = useState<typeof apiKeysData>(undefined)
+  if (
+    apiKeysData &&
+    !apiKeysQuery.isPlaceholderData &&
+    apiKeysData !== lastLoaded
+  )
+    setLastLoaded(apiKeysData)
+  const listData =
+    apiKeysData ?? (apiKeysQuery.isError ? lastLoaded : undefined)
+
   const apiKeys = apiKeysData?.api_keys
-  const total = apiKeysData?.total ?? 0
+  const total = listData?.total ?? 0
   const totalPages = Math.max(1, Math.ceil(total / pageSize))
   // Deleting the last key on the last page leaves it past the end: move to
   // the last page that still has rows rather than showing an empty one.
@@ -196,15 +209,15 @@ export default function ApiKeys() {
       />
 
       {isLoading && <ApiKeyStatsSkeleton />}
-      {apiKeysData && total > 0 && <ApiKeyStats data={apiKeysData} />}
+      {listData && total > 0 && <ApiKeyStats data={listData} />}
 
       {/* API Keys Table */}
       <Card>
         <CardContent className="pt-6">
           <ApiKeyTable
             apiKeys={apiKeys}
-            total={apiKeysData?.total}
-            expiringSoonDays={apiKeysData?.summary.expiring_soon_days}
+            total={listData?.total}
+            expiringSoonDays={listData?.summary.expiring_soon_days}
             pagination={
               total > API_KEYS_PAGE_SIZE_OPTIONS[0]
                 ? {
