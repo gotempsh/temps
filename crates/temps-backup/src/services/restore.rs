@@ -1390,7 +1390,8 @@ impl RestoreService {
                     node_id: m.node_id,
                 })
                 .collect();
-            temps_providers::services::in_place_cluster_restore_refusal(&requests)
+            self.external_service_manager
+                .cluster_in_place_restore_refusal(&requests)
         } else {
             None
         };
@@ -8791,6 +8792,7 @@ mod tests {
                 temps_providers::externalsvc::restore_helper::RestoreFenceReport {
                     stopped: vec!["helper-1".to_string()],
                     removed: Vec::new(),
+                    removed_volumes: Vec::new(),
                 },
             )
         }

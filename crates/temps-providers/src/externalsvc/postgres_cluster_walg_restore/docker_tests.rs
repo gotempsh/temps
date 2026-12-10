@@ -84,13 +84,17 @@ async fn fixture() -> Option<Fixture> {
     }
     let prefix = format!("hr{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
     let network = format!("temps-test-{prefix}-net");
-    docker
+    // Docker answered and the images are here: from now on a failure is the
+    // test's, not a missing prerequisite to skip.
+    if let Err(error) = docker
         .create_network(NetworkCreateRequest {
             name: network.clone(),
             ..Default::default()
         })
         .await
-        .ok()?;
+    {
+        panic!("could not create the fixture network '{network}': {error}");
+    }
     Some(Fixture {
         docker,
         prefix,
@@ -177,8 +181,16 @@ impl Fixture {
             .map_err(|error| format!("start {name}: {error}"))
     }
 
+    /// Whether `volume` exists. Only Docker's 404 proves it is gone; any
+    /// other inspection error fails the test rather than passing as removed.
     async fn volume_exists(&self, volume: &str) -> bool {
-        self.docker.inspect_volume(volume).await.is_ok()
+        match self.docker.inspect_volume(volume).await {
+            Ok(_) => true,
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => false,
+            Err(error) => panic!("could not inspect volume '{volume}': {error}"),
+        }
     }
 }
 
@@ -574,6 +586,7 @@ async fn backed_up_cluster(
         ],
         fetch: StageFetch::Latest,
         labels: HashMap::new(),
+        volume_labels: HashMap::new(),
         network_mode: Some(fixture.network.clone()),
         deadline: Duration::from_secs(600),
     })
@@ -794,6 +807,7 @@ async fn a_backup_that_cannot_start_fails_staging_and_leaves_nothing() {
             walg_env,
             fetch: StageFetch::Latest,
             labels: HashMap::new(),
+            volume_labels: HashMap::new(),
             network_mode: Some(fixture.network.clone()),
             deadline: Duration::from_secs(300),
         };

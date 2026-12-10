@@ -21,12 +21,19 @@
 //! recognises the legacy names that embed the target container name
 //! (`<target>-restore-helper`, `<target>-restore-helper-<suffix>`,
 //! `<target>-walg-restore-<uuid>`).
+//!
+//! A restore may also stage the backup in a scratch Docker volume of its own
+//! (an HA PostgreSQL cluster restore recovers the backup there before it
+//! touches the cluster). Such a volume holds a full copy of the database and
+//! is removed when the restore returns; a restart in between would leave it
+//! on disk. It carries `sh.temps.kind=restore-scratch` and the same target
+//! label, and the fence removes it once the helpers that used it are gone.
 
 use std::collections::HashMap;
 
 use bollard::query_parameters::{
-    ListContainersOptionsBuilder, RemoveContainerOptions, RemoveContainerOptionsBuilder,
-    StopContainerOptions,
+    ListContainersOptionsBuilder, ListVolumesOptionsBuilder, RemoveContainerOptions,
+    RemoveContainerOptionsBuilder, RemoveVolumeOptions, StopContainerOptions,
 };
 use bollard::Docker;
 use tracing::{info, warn};
@@ -37,6 +44,8 @@ pub const KIND_LABEL: &str = "sh.temps.kind";
 pub const RESTORE_HELPER_KIND: &str = "restore-helper";
 /// Label key naming the service container a helper restores into.
 pub const RESTORE_TARGET_LABEL: &str = "sh.temps.restore.target";
+/// Value of [`KIND_LABEL`] for a scratch volume a restore stages data in.
+pub const RESTORE_SCRATCH_KIND: &str = "restore-scratch";
 
 /// Seconds Docker waits after SIGTERM before SIGKILL when fencing a helper.
 const FENCE_STOP_TIMEOUT_SECS: i32 = 30;
@@ -45,6 +54,20 @@ const FENCE_STOP_TIMEOUT_SECS: i32 = 30;
 pub fn restore_helper_labels(target_container: &str) -> HashMap<String, String> {
     HashMap::from([
         (KIND_LABEL.to_string(), RESTORE_HELPER_KIND.to_string()),
+        (
+            RESTORE_TARGET_LABEL.to_string(),
+            target_container.to_string(),
+        ),
+    ])
+}
+
+/// Labels to attach to a scratch volume a restore into `target_container`
+/// stages data in, so [`fence_restore_helpers`] can remove it after a
+/// restart. Only ever put on a volume the restore created for itself: the
+/// fence deletes whatever carries them.
+pub fn restore_scratch_volume_labels(target_container: &str) -> HashMap<String, String> {
+    HashMap::from([
+        (KIND_LABEL.to_string(), RESTORE_SCRATCH_KIND.to_string()),
         (
             RESTORE_TARGET_LABEL.to_string(),
             target_container.to_string(),
@@ -71,11 +94,13 @@ pub struct RestoreFenceReport {
     pub stopped: Vec<String>,
     /// Exited helper containers that were removed.
     pub removed: Vec<String>,
+    /// Scratch volumes an interrupted restore staged data in, now removed.
+    pub removed_volumes: Vec<String>,
 }
 
 impl RestoreFenceReport {
     pub fn is_empty(&self) -> bool {
-        self.stopped.is_empty() && self.removed.is_empty()
+        self.stopped.is_empty() && self.removed.is_empty() && self.removed_volumes.is_empty()
     }
 }
 
@@ -107,13 +132,16 @@ pub enum RestoreFenceError {
     },
 }
 
-/// Stop and remove every restore helper that targets `target_container`.
+/// Stop and remove every restore helper that targets `target_container`,
+/// then remove the scratch volumes restores into it staged data in.
 ///
 /// Running helpers are stopped first (the caller is reconciling a restore
 /// whose owning process is gone, so the helper's work can no longer be
 /// observed or verified). A helper that cannot be stopped is an error;
-/// failing to *remove* an already-stopped helper is only logged, because a
-/// stopped container can no longer touch the target's data.
+/// failing to *remove* an already-stopped helper, or a scratch volume, is
+/// only logged, because neither can touch the target's data any more. Only
+/// volumes labelled with [`restore_scratch_volume_labels`] for this target
+/// are removed; the target's own data volume never carries them.
 pub async fn fence_restore_helpers(
     docker: &Docker,
     target_container: &str,
@@ -224,7 +252,67 @@ pub async fn fence_restore_helpers(
             ),
         }
     }
+    report.removed_volumes = remove_scratch_volumes(docker, target_container).await;
     Ok(report)
+}
+
+/// Remove every scratch volume labelled for `target_container`. Returns the
+/// names removed; a volume that cannot be listed or removed is logged and
+/// left, since it holds a copy of a backup and no longer the service's data.
+async fn remove_scratch_volumes(docker: &Docker, target_container: &str) -> Vec<String> {
+    let filters = HashMap::from([(
+        "label".to_string(),
+        vec![
+            format!("{KIND_LABEL}={RESTORE_SCRATCH_KIND}"),
+            format!("{RESTORE_TARGET_LABEL}={target_container}"),
+        ],
+    )]);
+    let volumes = match docker
+        .list_volumes(Some(
+            ListVolumesOptionsBuilder::new().filters(&filters).build(),
+        ))
+        .await
+    {
+        Ok(list) => list.volumes.unwrap_or_default(),
+        Err(e) => {
+            warn!(
+                target_container,
+                "could not list restore scratch volumes to remove: {}", e
+            );
+            return Vec::new();
+        }
+    };
+    let mut removed = Vec::new();
+    for volume in volumes {
+        // The daemon applied both label filters; check again so a daemon
+        // that ignored one can never make this delete a foreign volume.
+        let labels = &volume.labels;
+        if labels.get(KIND_LABEL).map(String::as_str) != Some(RESTORE_SCRATCH_KIND)
+            || labels.get(RESTORE_TARGET_LABEL).map(String::as_str) != Some(target_container)
+        {
+            continue;
+        }
+        match docker
+            .remove_volume(&volume.name, Some(RemoveVolumeOptions { force: true }))
+            .await
+        {
+            Ok(()) => {
+                info!(
+                    target_container,
+                    volume = %volume.name,
+                    "removed scratch volume left by an interrupted restore"
+                );
+                removed.push(volume.name);
+            }
+            Err(e) => warn!(
+                target_container,
+                volume = %volume.name,
+                "could not remove scratch volume left by an interrupted restore: {}",
+                e
+            ),
+        }
+    }
+    removed
 }
 
 /// How to remove a one-shot helper container. `v` takes along the anonymous
@@ -490,5 +578,80 @@ mod tests {
         assert_eq!(report.stopped.len(), 2, "both helpers were running");
         assert_eq!(service_running, Some(true), "service must not be fenced");
         assert!(helpers_left.is_empty(), "helpers must be removed");
+    }
+
+    #[tokio::test]
+    async fn fence_removes_only_the_targets_scratch_volumes() {
+        let Ok(docker) = Docker::connect_with_local_defaults() else {
+            println!("Docker not available, skipping");
+            return;
+        };
+        if docker.ping().await.is_err() {
+            println!("Docker not available, skipping");
+            return;
+        }
+        let suffix = &uuid::Uuid::new_v4().simple().to_string()[..10];
+        let target = format!("temps-fence-scratch-target-{suffix}");
+        let neighbour = format!("temps-fence-scratch-neighbour-{suffix}");
+        let create = |name: String, labels: HashMap<String, String>| {
+            let docker = docker.clone();
+            async move {
+                docker
+                    .create_volume(bollard::models::VolumeCreateRequest {
+                        name: Some(name.clone()),
+                        labels: Some(labels),
+                        ..Default::default()
+                    })
+                    .await
+                    .map(|_| name)
+            }
+        };
+        // The interrupted restore's scratch copy: must go.
+        let scratch = create(
+            format!("temps-fence-scratch-{suffix}"),
+            restore_scratch_volume_labels(&target),
+        )
+        .await;
+        // Another service's scratch copy, whose restore may still run.
+        let neighbours_scratch = create(
+            format!("temps-fence-scratch-other-{suffix}"),
+            restore_scratch_volume_labels(&neighbour),
+        )
+        .await;
+        // The target's own data volume, which carries no scratch label.
+        let data = create(format!("{target}_data"), HashMap::new()).await;
+        // A volume labelled for the target but as a helper, not as scratch.
+        let helper_labelled = create(
+            format!("temps-fence-scratch-helper-{suffix}"),
+            restore_helper_labels(&target),
+        )
+        .await;
+        let (Ok(scratch), Ok(neighbours_scratch), Ok(data), Ok(helper_labelled)) =
+            (scratch, neighbours_scratch, data, helper_labelled)
+        else {
+            println!("Could not create fence test volumes, skipping");
+            return;
+        };
+
+        let report = fence_restore_helpers(&docker, &target).await;
+
+        let mut surviving = Vec::new();
+        for volume in [&scratch, &neighbours_scratch, &data, &helper_labelled] {
+            if docker.inspect_volume(volume).await.is_ok() {
+                surviving.push(volume.clone());
+            }
+            // Only what this test created, whatever the assertions decide.
+            let _ = docker
+                .remove_volume(volume, Some(RemoveVolumeOptions { force: true }))
+                .await;
+        }
+
+        let report = report.expect("fence should succeed against a reachable daemon");
+        assert_eq!(report.removed_volumes, vec![scratch.clone()]);
+        assert_eq!(
+            surviving,
+            vec![neighbours_scratch, data, helper_labelled],
+            "only the target's scratch volume is removed"
+        );
     }
 }

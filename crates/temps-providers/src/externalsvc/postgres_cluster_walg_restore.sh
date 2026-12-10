@@ -16,7 +16,7 @@
 #    as it is, with no recovery left to run.
 # 4. Drop the recovery settings and the source's managed-certificate paths
 #    (they point outside $PGDATA, at files a new volume does not have).
-# 5. Print `temps-restore-staged: <system identifier> <databases, comma-separated>`.
+# 5. Print `temps-restore-staged: <system identifier> <databases as a JSON array>`.
 #
 # Each step prints `temps-restore-step: <step>` first, so a failure names it.
 #
@@ -71,8 +71,10 @@ if ! gosu postgres "$BIN/pg_ctl" -D "$PGDATA" -l "$RUN/postgres.log" -w -t "${TE
   tail -n 30 "$RUN/postgres.log" >&2 || true
   fail "PostgreSQL did not start on the fetched backup (see its log above): the backup cannot be restored" 67
 fi
+# template1 exists in every cluster, while `postgres` may have been dropped
+# or renamed; none of these queries depends on the database it runs in.
 ask() {
-  gosu postgres "$BIN/psql" -X -At -h "$RUN" -p 5432 -U postgres -d postgres -c "$1"
+  gosu postgres "$BIN/psql" -X -At -h "$RUN" -p 5432 -U postgres -d template1 -c "$1"
 }
 waited=0
 until [ "$(ask 'SELECT pg_is_in_recovery()' 2>/dev/null)" = "f" ]; do
@@ -87,7 +89,8 @@ done
 
 step inspect
 sysid=$(ask 'SELECT system_identifier FROM pg_control_system()') || fail "could not read the restored system identifier" 69
-databases=$(ask "SELECT coalesce(string_agg(datname, ',' ORDER BY datname), '') FROM pg_database WHERE datallowconn AND NOT datistemplate") \
+# A JSON array, so a name holding a space or a comma reads back intact.
+databases=$(ask "SELECT coalesce(json_agg(datname::text ORDER BY datname), '[]'::json) FROM pg_database WHERE datallowconn AND NOT datistemplate") \
   || fail "could not list the restored databases" 69
 gosu postgres "$BIN/pg_ctl" -D "$PGDATA" -m fast -w -t 300 stop >/dev/null \
   || fail "PostgreSQL did not stop cleanly after promoting the restored backup" 70

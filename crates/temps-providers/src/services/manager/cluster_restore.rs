@@ -11,16 +11,19 @@
 //! | `validate` | single-host cluster, members on record, local Docker | the cluster, untouched |
 //! | `stage` | fetch the backup into a scratch volume, recover and promote it there (`postgres_cluster_walg_restore`) | the cluster, untouched; the scratch volume is removed |
 //! | `begin writes` | the restore run's last chance to cancel | the cluster, untouched |
-//! | `teardown` | remove every member's container, data volume, DNS records and row | (destructive) |
+//! | `teardown` | under the service's row lock, refuse if the members changed since `validate`, mark the service `creating`; then remove every member's container, data volume and DNS records | before any removal: the cluster, untouched; after: the service, marked `failed` |
 //! | `seed` | copy the staged data into the volume of the first data member | the service, marked `failed` |
 //! | `rebuild` / `elect restored primary` | monitor first, then the seeded member, which must be reported primary with the staged system identifier before any other data member is created | the service, marked `failed` |
-//! | `verify` | after every member joined: the primary is still the seeded member, with the staged system identifier | the service, marked `failed` |
+//! | `verify` | every other data member cloned the seeded primary and is reported a healthy `secondary`, and the primary is still the seeded member, with the staged system identifier | the service, marked `failed` |
 //!
-//! The scratch volume is removed once the restore ends, on every path. The
+//! The scratch volume is removed once the restore ends, on every path, and
+//! by startup reconciliation when a restart cut the restore off. The
 //! members' previous volumes are destroyed at `teardown`, after `stage`
 //! proved the replacement can be started on this host: the rebuilt members
 //! take the same container and volume names, so the old volumes cannot be
-//! kept beside them.
+//! kept beside them. The members' rows are kept until `rebuild` replaces
+//! them in one transaction, so a restore that fails after `teardown` can be
+//! run again in place from the same layout.
 
 use std::time::Duration;
 
@@ -51,6 +54,14 @@ const RESTORED_VERIFY_DEADLINE: Duration = Duration::from_secs(120);
 /// Pause between two reads of the monitor while waiting.
 const RESTORED_PRIMARY_POLL: Duration = Duration::from_secs(3);
 
+/// How long the other data members have to clone the restored primary and
+/// be reported healthy standbys. Each copies the whole restored database,
+/// as the seed copy did, so it gets the same bound.
+const RESTORED_STANDBYS_DEADLINE: Duration = SEED_COPY_DEADLINE;
+
+/// Pause between two reads of the monitor while the standbys clone.
+const RESTORED_STANDBYS_POLL: Duration = Duration::from_secs(10);
+
 /// The names of the restore's steps, as its errors report them.
 pub(crate) mod step {
     pub const VALIDATE: &str = "validate";
@@ -67,11 +78,29 @@ pub(crate) mod step {
 pub(crate) const OUTCOME_UNTOUCHED: &str =
     "Nothing was changed: the cluster keeps its members and its current data.";
 
-/// What the error says was left when the restore failed after `teardown`.
+/// What the error says was left when a standby did not join the restored
+/// primary.
+pub(crate) const OUTCOME_STANDBY_MISSING: &str =
+    "The cluster had been rebuilt on the restored backup and its primary serves it, but the \
+     standby did not join it, so the cluster could not fail over, and the restore is not \
+     reported complete. Read the standby's logs and, once the cause is fixed, run the restore \
+     again.";
+
+/// What the error says was left when the restore failed after `teardown`
+/// completed. [`ExternalServiceManager::failed_after_teardown`] adds what
+/// became of the service's status.
 pub(crate) const OUTCOME_REPLACED: &str =
-    "The cluster's previous members and their volumes had already been replaced, so the \
-     service is marked failed and does not serve the restored data. Run the restore again \
-     once the cause is fixed (Retry on the service would create an empty cluster).";
+    "The cluster's previous members and their volumes had already been removed, and the \
+     restored data is not served. Its member layout is kept: once the cause is fixed, run the \
+     in-place restore again, or restore the backup to a new service (Retry on the service \
+     would create an empty cluster).";
+
+/// What the error says was left when `teardown` stopped partway.
+pub(crate) const OUTCOME_TEARDOWN_PARTIAL: &str =
+    "The teardown stopped partway: some of the cluster's members, volumes or DNS records may \
+     already be removed while others remain, so no verified data is served. Its member layout \
+     is kept: once the cause is fixed, run the in-place restore again, or restore the backup to \
+     a new service (Retry on the service would create an empty cluster).";
 
 /// The member the rebuild registers first, holding the staged backup.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +158,80 @@ pub(super) fn restored_primary_verdict(
         Some(primary) => RestoredPrimary::Other(primary.to_string()),
         None => RestoredPrimary::Undecided(describe_monitor_states(health)),
     }
+}
+
+/// What the monitor says about the data members that must clone the
+/// restored primary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum RestoredStandbys {
+    /// Every one is a healthy, fresh `secondary`.
+    Joined,
+    /// This one is recorded down: waiting longer cannot bring it back.
+    Down(String),
+    /// Some are still cloning or registering; what the monitor reports.
+    Waiting(String),
+}
+
+/// Read `health` for `standbys`, the container (and node) names of every
+/// data member other than the seed.
+pub(super) fn restored_standbys_verdict(
+    health: &ClusterHealthReport,
+    standbys: &[String],
+) -> RestoredStandbys {
+    if let Some(down) = health
+        .down_members
+        .iter()
+        .find(|down| standbys.contains(&down.container_name))
+    {
+        return RestoredStandbys::Down(down.container_name.clone());
+    }
+    if let Some(error) = &health.monitor_error {
+        return RestoredStandbys::Waiting(format!("monitor unreadable: {error}"));
+    }
+    let pending: Vec<String> = standbys
+        .iter()
+        .filter_map(
+            |name| match health.members.iter().find(|m| &m.nodename == name) {
+                None => Some(format!("{name}: not registered with the monitor")),
+                Some(member)
+                    if member.reported_state == "secondary" && monitor_row_is_fresh(member) =>
+                {
+                    None
+                }
+                Some(member) => Some(format!(
+                    "{name}: {} (goal {}, health {}, {}s since report)",
+                    member.reported_state,
+                    member.goal_state,
+                    member.health,
+                    member.seconds_since_report
+                )),
+            },
+        )
+        .collect();
+    if pending.is_empty() {
+        RestoredStandbys::Joined
+    } else {
+        RestoredStandbys::Waiting(pending.join("; "))
+    }
+}
+
+/// The error for another member that became primary instead of the seed.
+fn usurped_primary(
+    service: &external_services::Model,
+    seed: &RestoreSeed,
+    step_name: &'static str,
+    primary: &str,
+) -> ExternalServiceError {
+    restore_failed(
+        service,
+        step_name,
+        format!(
+            "member '{primary}' became primary instead of '{}', which holds the restored \
+             backup; it does not serve the restored data",
+            seed.container_name
+        ),
+        OUTCOME_REPLACED,
+    )
 }
 
 /// Whether the primary's data directory is the staged backup's.
@@ -211,7 +314,13 @@ impl ExternalServiceManager {
             .filter(service_members::Column::ServiceId.eq(service.id))
             .order_by_asc(service_members::Column::Ordinal)
             .all(self.db.as_ref())
-            .await?;
+            .await
+            .map_err(|error| {
+                untouched(
+                    step::VALIDATE,
+                    format!("could not read the cluster's members: {error}"),
+                )
+            })?;
         let member_specs: Vec<ClusterMemberRequest> = members
             .iter()
             .map(|m| ClusterMemberRequest {
@@ -219,7 +328,7 @@ impl ExternalServiceManager {
                 node_id: m.node_id,
             })
             .collect();
-        if let Some(reason) = in_place_cluster_restore_refusal(&member_specs) {
+        if let Some(reason) = self.cluster_in_place_restore_refusal(&member_specs) {
             return Err(untouched(step::VALIDATE, reason));
         }
         // The rebuild gives members ordinals in this order (see
@@ -241,14 +350,6 @@ impl ExternalServiceManager {
             &service.name,
             seed_ordinal,
         );
-        if !self.local_workloads_enabled {
-            return Err(untouched(
-                step::VALIDATE,
-                "this Temps runs with local workloads disabled, so it cannot run the restore's \
-                 helper containers"
-                    .to_string(),
-            ));
-        }
         let docker = self
             .docker
             .require()
@@ -267,10 +368,10 @@ impl ExternalServiceManager {
                 format!("invalid WAL-G S3 configuration: {reason}"),
             )
         })?;
-        let labels = crate::externalsvc::restore_helper::restore_helper_labels(&format!(
-            "postgres-{}",
-            service.name
-        ));
+        // Both carry the target container, so the startup fence removes the
+        // helpers and then the scratch volume of a restore a restart cut off.
+        let fence_target = format!("postgres-{}", service.name);
+        let labels = crate::externalsvc::restore_helper::restore_helper_labels(&fence_target);
         let stage = ClusterRestoreStage {
             service_id: service.id,
             service: service.name.clone(),
@@ -283,6 +384,9 @@ impl ExternalServiceManager {
             walg_env,
             fetch: stage_fetch(&selector),
             labels: labels.clone(),
+            volume_labels: crate::externalsvc::restore_helper::restore_scratch_volume_labels(
+                &fence_target,
+            ),
             network_mode: None,
             deadline: CLUSTER_STAGE_DEADLINE,
         };
@@ -338,21 +442,25 @@ impl ExternalServiceManager {
         })?;
 
         // ---- teardown: the only destructive step ----
+        // Staging may have taken hours with the service `running`: claim it
+        // under its row lock first, so a member added meanwhile is noticed
+        // (and none can be added from here on), and the service shows
+        // `creating` before anything is removed.
+        let members = self
+            .claim_cluster_for_teardown(service, members)
+            .await
+            .map_err(|reason| restore_failed(service, step::TEARDOWN, reason, OUTCOME_UNTOUCHED))?;
         info!(
             service_id = service.id,
             "Restore: removing the cluster's members to rebuild it on the staged backup"
         );
         if let Err(error) = self
-            .tear_down_cluster_for_restore(service, docker, members)
+            .tear_down_cluster_for_restore(service, docker, &members)
             .await
         {
-            self.mark_cluster_restore_failed(service.id).await;
-            return Err(restore_failed(
-                service,
-                step::TEARDOWN,
-                error,
-                OUTCOME_REPLACED,
-            ));
+            return Err(self
+                .failed_after_teardown(service, step::TEARDOWN, error, OUTCOME_TEARDOWN_PARTIAL)
+                .await);
         }
 
         // ---- seed ----
@@ -369,8 +477,9 @@ impl ExternalServiceManager {
         )
         .await
         {
-            self.mark_cluster_restore_failed(service.id).await;
-            return Err(restore_failed(service, step::SEED, error, OUTCOME_REPLACED));
+            return Err(self
+                .failed_after_teardown(service, step::SEED, error, OUTCOME_REPLACED)
+                .await);
         }
 
         // ---- rebuild, elect and verify ----
@@ -388,10 +497,20 @@ impl ExternalServiceManager {
             )
             .await
         {
-            self.mark_cluster_restore_failed(service.id).await;
             return Err(match error {
-                already @ ExternalServiceError::ClusterRestoreFailed { .. } => already,
-                other => restore_failed(service, step::REBUILD, other, OUTCOME_REPLACED),
+                ExternalServiceError::ClusterRestoreFailed {
+                    step,
+                    reason,
+                    outcome,
+                    ..
+                } => {
+                    self.failed_after_teardown(service, step, reason, &outcome)
+                        .await
+                }
+                other => {
+                    self.failed_after_teardown(service, step::REBUILD, other, OUTCOME_REPLACED)
+                        .await
+                }
             });
         }
         info!(
@@ -403,8 +522,69 @@ impl ExternalServiceManager {
         Ok(())
     }
 
+    /// Claim `service` for the teardown: under its row lock, reload its
+    /// members, refuse when they differ from `staged` (the list `validate`
+    /// read before staging), and mark it `creating`, all in one
+    /// transaction. Add Member checks `running` under the same lock, so no
+    /// member can join from here on. Returns the reloaded members. `Err`
+    /// means nothing was changed.
+    async fn claim_cluster_for_teardown(
+        &self,
+        service: &external_services::Model,
+        staged: &[service_members::Model],
+    ) -> Result<Vec<service_members::Model>, String> {
+        use sea_orm::{QuerySelect, TransactionTrait};
+
+        let read_error = |error: sea_orm::DbErr| {
+            format!("could not claim the cluster for the teardown: {error}; nothing was removed")
+        };
+        let txn = self.db.begin().await.map_err(read_error)?;
+        let locked = external_services::Entity::find_by_id(service.id)
+            .lock_exclusive()
+            .one(&txn)
+            .await
+            .map_err(read_error)?
+            .ok_or_else(|| format!("service {} no longer exists", service.id))?;
+        let current = service_members::Entity::find()
+            .filter(service_members::Column::ServiceId.eq(service.id))
+            .order_by_asc(service_members::Column::Ordinal)
+            .all(&txn)
+            .await
+            .map_err(read_error)?;
+        if let Some(reason) = members_changed_since_staging(staged, &current) {
+            // Dropping `txn` rolls it back.
+            return Err(reason);
+        }
+        let mut update: external_services::ActiveModel = locked.into();
+        update.status = Set("creating".to_string());
+        update.updated_at = Set(Utc::now());
+        update.update(&txn).await.map_err(read_error)?;
+        txn.commit().await.map_err(read_error)?;
+        Ok(current)
+    }
+
+    /// The error of a restore that failed once the teardown began: marks
+    /// the service `failed`, and says in the outcome whether that worked.
+    pub(super) async fn failed_after_teardown(
+        &self,
+        service: &external_services::Model,
+        step_name: &'static str,
+        reason: impl std::fmt::Display,
+        outcome: &str,
+    ) -> ExternalServiceError {
+        let status = match self.mark_cluster_restore_failed(service.id).await {
+            Ok(()) => "The service is marked failed.".to_string(),
+            Err(error) => format!(
+                "Marking the service failed did not succeed either ({error}), so it may still \
+                 show 'creating'; it does not serve verified restored data."
+            ),
+        };
+        restore_failed(service, step_name, reason, &format!("{outcome} {status}"))
+    }
+
     /// Remove every member of `service` (DNS records, container, data
-    /// volume, row) and mark the service `creating`.
+    /// volume), keeping their rows: the rebuild replaces them in one
+    /// transaction, and until then they are the layout a rerun restores.
     async fn tear_down_cluster_for_restore(
         &self,
         service: &external_services::Model,
@@ -467,21 +647,29 @@ impl ExternalServiceManager {
         {
             warn!(service_id = service.id, error = %error, "Restore: could not drop the cluster's role DNS records");
         }
-        service_members::Entity::delete_many()
+        // The rows stay, marked as having no container any more.
+        service_members::Entity::update_many()
+            .col_expr(
+                service_members::Column::Status,
+                sea_orm::sea_query::Expr::value("failed"),
+            )
+            .col_expr(
+                service_members::Column::UpdatedAt,
+                sea_orm::sea_query::Expr::value(Utc::now()),
+            )
             .filter(service_members::Column::ServiceId.eq(service.id))
             .exec(self.db.as_ref())
             .await?;
-        let mut update: external_services::ActiveModel = service.clone().into();
-        update.status = Set("creating".to_string());
-        update.updated_at = Set(Utc::now());
-        update.update(self.db.as_ref()).await?;
         Ok(())
     }
 
     /// Mark cluster `service_id` `failed` after a restore that replaced its
     /// members did not end with the restored data served: it must not keep
     /// claiming `creating` or `running`.
-    pub(super) async fn mark_cluster_restore_failed(&self, service_id: i32) {
+    pub(super) async fn mark_cluster_restore_failed(
+        &self,
+        service_id: i32,
+    ) -> Result<(), sea_orm::DbErr> {
         let result = external_services::Entity::update_many()
             .col_expr(
                 external_services::Column::Status,
@@ -494,12 +682,16 @@ impl ExternalServiceManager {
             .filter(external_services::Column::Id.eq(service_id))
             .exec(self.db.as_ref())
             .await;
-        if let Err(error) = result {
-            error!(
-                service_id,
-                error = %error,
-                "A failed cluster restore could not mark the service failed"
-            );
+        match result {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                error!(
+                    service_id,
+                    error = %error,
+                    "A failed cluster restore could not mark the service failed"
+                );
+                Err(error)
+            }
         }
     }
 
@@ -519,16 +711,7 @@ impl ExternalServiceManager {
             match restored_primary_verdict(&health, &seed.container_name) {
                 RestoredPrimary::Seed => break,
                 RestoredPrimary::Other(primary) => {
-                    return Err(restore_failed(
-                        service,
-                        step_name,
-                        format!(
-                            "member '{primary}' became primary instead of '{}', which holds the \
-                             restored backup; it does not serve the restored data",
-                            seed.container_name
-                        ),
-                        OUTCOME_REPLACED,
-                    ))
+                    return Err(usurped_primary(service, seed, step_name, &primary))
                 }
                 RestoredPrimary::Undecided(states) if started.elapsed() >= deadline => {
                     return Err(restore_failed(
@@ -561,19 +744,171 @@ impl ExternalServiceManager {
         .await
         .map_err(|error| restore_failed(service, step_name, error, OUTCOME_REPLACED))?;
         check_restored_identity(seed, &observed)
-            .map_err(|reason| restore_failed(service, step_name, reason, OUTCOME_REPLACED))
+            .map_err(|reason| restore_failed(service, step_name, reason, OUTCOME_REPLACED))?;
+        // The identifier was read from the seed's disk, not from the
+        // writer: the seed must still be the sole healthy writer after it.
+        // This narrows, not closes, the window between the two reads.
+        let health = self.cluster_health(service).await;
+        match restored_primary_verdict(&health, &seed.container_name) {
+            RestoredPrimary::Seed => Ok(()),
+            RestoredPrimary::Other(primary) => {
+                Err(usurped_primary(service, seed, step_name, &primary))
+            }
+            RestoredPrimary::Undecided(states) => Err(restore_failed(
+                service,
+                step_name,
+                format!(
+                    "member '{}', which holds the restored backup, stopped being the sole \
+                     healthy primary right after its data was checked (monitor: {states})",
+                    seed.container_name
+                ),
+                OUTCOME_REPLACED,
+            )),
+        }
     }
 
-    /// The final check, once every member joined: the seed is still the
-    /// primary and serves the staged backup.
+    /// The final check, once every member was created: every one of
+    /// `standbys` (the other data members) cloned the seed and is a healthy
+    /// standby, and the seed is still the primary and serves the staged
+    /// backup.
     pub(super) async fn verify_restored_cluster(
         &self,
         service: &external_services::Model,
         seed: &RestoreSeed,
+        standbys: &[String],
     ) -> Result<(), ExternalServiceError> {
+        self.await_restored_standbys(service, seed, standbys, RESTORED_STANDBYS_DEADLINE)
+            .await?;
         self.await_restored_primary(service, seed, step::VERIFY, RESTORED_VERIFY_DEADLINE)
             .await
     }
+
+    /// Wait until every one of `standbys` is a healthy `secondary` of the
+    /// seed. Fails at once when another member becomes the writer or a
+    /// standby is recorded down, and at `deadline` otherwise.
+    async fn await_restored_standbys(
+        &self,
+        service: &external_services::Model,
+        seed: &RestoreSeed,
+        standbys: &[String],
+        deadline: Duration,
+    ) -> Result<(), ExternalServiceError> {
+        let started = std::time::Instant::now();
+        loop {
+            let health = self.cluster_health(service).await;
+            if let RestoredPrimary::Other(primary) =
+                restored_primary_verdict(&health, &seed.container_name)
+            {
+                return Err(usurped_primary(service, seed, step::VERIFY, &primary));
+            }
+            match restored_standbys_verdict(&health, standbys) {
+                RestoredStandbys::Joined => return Ok(()),
+                RestoredStandbys::Down(member) => {
+                    return Err(restore_failed(
+                        service,
+                        step::VERIFY,
+                        format!(
+                            "standby '{member}' stopped before it finished cloning the restored \
+                             primary '{}'",
+                            seed.container_name
+                        ),
+                        OUTCOME_STANDBY_MISSING,
+                    ))
+                }
+                RestoredStandbys::Waiting(states) if started.elapsed() >= deadline => {
+                    return Err(restore_failed(
+                        service,
+                        step::VERIFY,
+                        format!(
+                            "the standbys did not finish cloning the restored primary '{}' \
+                             within {}s ({states})",
+                            seed.container_name,
+                            deadline.as_secs()
+                        ),
+                        OUTCOME_STANDBY_MISSING,
+                    ))
+                }
+                RestoredStandbys::Waiting(states) => {
+                    debug!(
+                        service_id = service.id,
+                        seed = %seed.container_name,
+                        states = %states,
+                        "Restore: waiting for the standbys to clone the restored primary"
+                    );
+                    tokio::time::sleep(RESTORED_STANDBYS_POLL).await;
+                }
+            }
+        }
+    }
+}
+
+impl ExternalServiceManager {
+    /// Why an in-place restore of a cluster with `members` is refused on
+    /// this Temps: the layout ([`in_place_cluster_restore_refusal`]), then
+    /// whether this process can run the restore's helper containers. The
+    /// restore's admission and the restore capabilities both ask this, so
+    /// the console never offers a restore the run then refuses.
+    pub fn cluster_in_place_restore_refusal(
+        &self,
+        members: &[ClusterMemberRequest],
+    ) -> Option<String> {
+        in_place_cluster_restore_refusal(members).or_else(|| {
+            local_restore_refusal(self.local_workloads_enabled, self.docker.get().is_some())
+        })
+    }
+}
+
+/// Why this process cannot run an in-place cluster restore's helper
+/// containers, or `None` when it can.
+pub(super) fn local_restore_refusal(
+    local_workloads_enabled: bool,
+    has_docker: bool,
+) -> Option<String> {
+    if !local_workloads_enabled {
+        return Some(
+            "this Temps runs with local workloads disabled, so it cannot run the restore's \
+             helper containers. Restore the backup to a new service instead"
+                .to_string(),
+        );
+    }
+    if !has_docker {
+        return Some(
+            "this Temps has no Docker daemon, so it cannot run the restore's helper containers. \
+             Restore the backup to a new service instead"
+                .to_string(),
+        );
+    }
+    None
+}
+
+/// Why the teardown must not run when the members read before staging
+/// (`staged`) differ from the ones on record now (`current`), or `None`.
+pub(super) fn members_changed_since_staging(
+    staged: &[service_members::Model],
+    current: &[service_members::Model],
+) -> Option<String> {
+    let ids = |members: &[service_members::Model]| -> Vec<i32> {
+        let mut ids: Vec<i32> = members.iter().map(|m| m.id).collect();
+        ids.sort_unstable();
+        ids
+    };
+    let (before, now) = (ids(staged), ids(current));
+    if before == now {
+        return None;
+    }
+    let names = |members: &[service_members::Model]| -> String {
+        members
+            .iter()
+            .map(|m| m.container_name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    Some(format!(
+        "the cluster's members changed while the backup was being staged (before: [{}]; now: \
+         [{}]); nothing was removed. Run the restore again to restore onto the current members",
+        names(staged),
+        names(current)
+    ))
 }
 
 /// Why an in-place restore of a cluster with `members` is refused before
@@ -733,8 +1068,23 @@ mod tests {
                 .into_connection(),
         );
         let manager = mock_service_manager_with_db(db.clone());
-        manager.mark_cluster_restore_failed(42).await;
+        let error = manager
+            .failed_after_teardown(
+                &cluster_service(),
+                step::SEED,
+                "copy failed",
+                OUTCOME_REPLACED,
+            )
+            .await;
         drop(manager);
+        let ExternalServiceError::ClusterRestoreFailed { step, outcome, .. } = error else {
+            panic!("expected ClusterRestoreFailed, got {error:?}");
+        };
+        assert_eq!(step, step::SEED);
+        assert!(
+            outcome.ends_with("The service is marked failed."),
+            "{outcome}"
+        );
         let log = transaction_log(db);
         let statement = log
             .iter()
@@ -760,9 +1110,143 @@ mod tests {
                 .append_exec_errors([sea_orm::DbErr::Custom("down".to_string())])
                 .into_connection(),
         );
-        mock_service_manager_with_db(db)
-            .mark_cluster_restore_failed(42)
+        let error = mock_service_manager_with_db(db)
+            .failed_after_teardown(
+                &cluster_service(),
+                step::SEED,
+                "copy failed",
+                OUTCOME_REPLACED,
+            )
             .await;
+        let ExternalServiceError::ClusterRestoreFailed {
+            reason, outcome, ..
+        } = error
+        else {
+            panic!("expected ClusterRestoreFailed, got {error:?}");
+        };
+        // The restore's own error is kept; the outcome no longer claims the
+        // service is marked failed.
+        assert_eq!(reason, "copy failed");
+        assert!(
+            !outcome.contains("The service is marked failed."),
+            "{outcome}"
+        );
+        assert!(
+            outcome.contains("did not succeed either") && outcome.contains("down"),
+            "{outcome}"
+        );
+    }
+
+    fn staged_members() -> Vec<service_members::Model> {
+        vec![
+            cluster_member(0, "monitor", "running"),
+            cluster_member(1, "replica", "running"),
+            cluster_member(2, "replica", "running"),
+        ]
+    }
+
+    #[test]
+    fn a_member_added_during_staging_stops_the_teardown() {
+        let staged = staged_members();
+        assert_eq!(members_changed_since_staging(&staged, &staged), None);
+        // The same members read back in another order are the same members.
+        let mut reordered = staged.clone();
+        reordered.reverse();
+        assert_eq!(members_changed_since_staging(&staged, &reordered), None);
+
+        let mut grown = staged.clone();
+        grown.push(cluster_member(3, "replica", "running"));
+        let reason = members_changed_since_staging(&staged, &grown).expect("refused");
+        assert!(reason.contains("postgres-ha-3"), "{reason}");
+        assert!(reason.contains("nothing was removed"), "{reason}");
+
+        let shrunk = staged[..2].to_vec();
+        assert!(members_changed_since_staging(&staged, &shrunk).is_some());
+    }
+
+    /// The claim locks the service row before reading the members, and a
+    /// member list that changed since staging writes nothing.
+    #[tokio::test]
+    async fn the_teardown_claim_refuses_changed_members_without_writing() {
+        let mut grown = staged_members();
+        grown.push(cluster_member(3, "replica", "running"));
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![cluster_service()]])
+                .append_query_results([grown])
+                .into_connection(),
+        );
+        let manager = mock_service_manager_with_db(db.clone());
+        let refused = manager
+            .claim_cluster_for_teardown(&cluster_service(), &staged_members())
+            .await;
+        drop(manager);
+        let reason = refused.expect_err("a changed member list is refused");
+        assert!(reason.contains("postgres-ha-3"), "{reason}");
+        let sql = statements(&transaction_log(db));
+        let lock = sql
+            .iter()
+            .position(|s| s.contains("FOR UPDATE"))
+            .unwrap_or_else(|| panic!("the service row is locked: {sql:?}"));
+        let read = sql
+            .iter()
+            .position(|s| s.contains("FROM \"service_members\""))
+            .unwrap_or_else(|| panic!("the members are reloaded: {sql:?}"));
+        assert!(
+            lock < read,
+            "the lock is taken before the members are read: {sql:?}"
+        );
+        assert!(
+            !sql.iter().any(|s| s.starts_with("UPDATE")),
+            "nothing is written: {sql:?}"
+        );
+    }
+
+    /// An unchanged member list: the service is marked `creating` in the
+    /// transaction that holds the lock, before any member is removed.
+    #[tokio::test]
+    async fn the_teardown_claim_marks_the_service_creating_under_the_lock() {
+        let mut creating = cluster_service();
+        creating.status = "creating".to_string();
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![cluster_service()]])
+                .append_query_results([staged_members()])
+                .append_query_results([vec![creating]])
+                .into_connection(),
+        );
+        let manager = mock_service_manager_with_db(db.clone());
+        let claimed = manager
+            .claim_cluster_for_teardown(&cluster_service(), &staged_members())
+            .await
+            .expect("an unchanged cluster is claimed");
+        drop(manager);
+        assert_eq!(claimed.len(), 3);
+        let log = transaction_log(db);
+        assert_eq!(log.len(), 1, "lock, read and update are one transaction");
+        let sql: Vec<String> = log[0].statements().iter().map(|s| s.sql.clone()).collect();
+        let lock = sql
+            .iter()
+            .position(|s| s.contains("FOR UPDATE"))
+            .expect("locked");
+        let update = sql
+            .iter()
+            .position(|s| s.starts_with("UPDATE \"external_services\""))
+            .expect("status written");
+        assert!(lock < update, "{sql:?}");
+        assert!(
+            format!("{:?}", log[0].statements()[update].values).contains("\"creating\""),
+            "{sql:?}"
+        );
+    }
+
+    #[test]
+    fn an_in_place_restore_needs_local_workloads_and_docker() {
+        assert_eq!(local_restore_refusal(true, true), None);
+        assert!(local_restore_refusal(false, true)
+            .is_some_and(|reason| reason.contains("local workloads disabled")));
+        assert!(local_restore_refusal(true, false)
+            .is_some_and(|reason| reason.contains("no Docker daemon")));
     }
 
     fn seed() -> RestoreSeed {
@@ -840,6 +1324,85 @@ mod tests {
         assert!(matches!(
             restored_primary_verdict(&unreadable, seed),
             RestoredPrimary::Undecided(states) if states.contains("connection refused")
+        ));
+    }
+
+    #[test]
+    fn the_restore_waits_for_every_standby_to_be_a_healthy_secondary() {
+        let seed = "postgres-orders-1";
+        let standbys = vec![
+            "postgres-orders-2".to_string(),
+            "postgres-orders-3".to_string(),
+        ];
+        let joined = health_report(vec![
+            cluster_member_health(seed, "primary"),
+            cluster_member_health("postgres-orders-2", "secondary"),
+            cluster_member_health("postgres-orders-3", "secondary"),
+        ]);
+        assert_eq!(
+            restored_standbys_verdict(&joined, &standbys),
+            RestoredStandbys::Joined
+        );
+        // No standby configured: nothing to wait for.
+        assert_eq!(
+            restored_standbys_verdict(&joined, &[]),
+            RestoredStandbys::Joined
+        );
+
+        // One still cloning, one not registered yet.
+        let cloning = health_report(vec![
+            cluster_member_health(seed, "wait_primary"),
+            cluster_member_health("postgres-orders-2", "catchingup"),
+        ]);
+        assert!(matches!(
+            restored_standbys_verdict(&cloning, &standbys),
+            RestoredStandbys::Waiting(states)
+                if states.contains("postgres-orders-2: catchingup")
+                    && states.contains("postgres-orders-3: not registered")
+        ));
+
+        // `secondary` on a row the monitor no longer vouches for is not a
+        // working standby.
+        let mut stale = cluster_member_health("postgres-orders-2", "secondary");
+        stale.seconds_since_report = 600;
+        let mut unhealthy = cluster_member_health("postgres-orders-3", "secondary");
+        unhealthy.health = 0;
+        let silent = health_report(vec![
+            cluster_member_health(seed, "primary"),
+            stale,
+            unhealthy,
+        ]);
+        assert!(matches!(
+            restored_standbys_verdict(&silent, &standbys),
+            RestoredStandbys::Waiting(states)
+                if states.contains("postgres-orders-2") && states.contains("postgres-orders-3")
+        ));
+
+        let mut unreadable = health_report(vec![]);
+        unreadable.monitor_error = Some("connection refused".to_string());
+        assert!(matches!(
+            restored_standbys_verdict(&unreadable, &standbys),
+            RestoredStandbys::Waiting(states) if states.contains("connection refused")
+        ));
+
+        // A standby recorded down cannot join by waiting.
+        let mut down = health_report(vec![cluster_member_health(seed, "wait_primary")]);
+        down.down_members.push(DownDataMember {
+            container_name: "postgres-orders-3".to_string(),
+            provisioning_failed: false,
+            lost: false,
+            unregistered: false,
+            ordinal: 2,
+        });
+        assert_eq!(
+            restored_standbys_verdict(&down, &standbys),
+            RestoredStandbys::Down("postgres-orders-3".to_string())
+        );
+        // Another service member being down is not this restore's standby.
+        down.down_members[0].container_name = "postgres-other-2".to_string();
+        assert!(matches!(
+            restored_standbys_verdict(&down, &standbys),
+            RestoredStandbys::Waiting(_)
         ));
     }
 

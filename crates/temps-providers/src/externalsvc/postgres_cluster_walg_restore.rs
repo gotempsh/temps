@@ -73,6 +73,12 @@ const HELPER_LOG_TAIL_LINES: &str = "60";
 /// How often a running helper is checked for cancellation and its deadline.
 const HELPER_POLL: Duration = Duration::from_secs(1);
 
+/// How long stopping a helper, reading its exit code and log, and removing
+/// it may take once it ended or its deadline passed. Separate from the
+/// helper's own deadline, so a slow daemon cannot hold the restore past it
+/// by more than this.
+const HELPER_SETTLE_BUDGET: Duration = Duration::from_secs(120);
+
 /// Upper bound of reading a running member's system identifier.
 const MEMBER_IDENTITY_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -111,9 +117,14 @@ pub struct ClusterRestoreStage {
     /// WAL-G's settings as `NAME=value` (`WALG_S3_PREFIX`, `AWS_*`).
     pub walg_env: Vec<String>,
     pub fetch: StageFetch,
-    /// Labels for the helper container and the volume, so startup
-    /// reconciliation can fence an interrupted restore.
+    /// Labels for the helper container, so startup reconciliation can
+    /// fence an interrupted restore
+    /// ([`restore_helper_labels`](crate::externalsvc::restore_helper::restore_helper_labels)).
     pub labels: HashMap<String, String>,
+    /// Labels for the scratch volume, so startup reconciliation removes it
+    /// when a restart cut the restore off before it could
+    /// ([`restore_scratch_volume_labels`](crate::externalsvc::restore_helper::restore_scratch_volume_labels)).
+    pub volume_labels: HashMap<String, String>,
     /// The helper's network (`None`: Docker's default bridge).
     pub network_mode: Option<String>,
     /// How long the whole staging (fetch and recovery) may take.
@@ -166,6 +177,17 @@ pub enum ClusterRestoreNodeError {
         deadline_secs: u64,
     },
     #[error(
+        "the restore helper '{helper}' of cluster service {service_id} ('{service}') could not \
+         be confirmed stopped: {reason}. It may still be running; Temps' startup reconciliation \
+         stops and removes it by its restore labels"
+    )]
+    NotFenced {
+        service_id: i32,
+        service: String,
+        helper: String,
+        reason: String,
+    },
+    #[error(
         "the restore of cluster service {service_id} ('{service}') was cancelled at step \
          '{step}'; its helper was stopped"
     )]
@@ -216,26 +238,25 @@ pub fn last_step(output: &str) -> Option<&str> {
         .map(str::trim)
 }
 
-/// The system identifier and databases [`CLUSTER_STAGE_SCRIPT`] reported.
+/// The system identifier and databases [`CLUSTER_STAGE_SCRIPT`] reported:
+/// `<system identifier> <JSON array of database names>`. `None` when the
+/// identifier is not a number or the list is not a JSON array of strings.
 pub fn parse_staged(output: &str) -> Option<(String, Vec<String>)> {
     let line = output
         .lines()
         .rev()
-        .find_map(|line| line.trim().strip_prefix(STAGED_MARKER))?;
-    let mut fields = line.split_whitespace();
-    let sysid = fields.next()?;
+        .find_map(|line| line.trim().strip_prefix(STAGED_MARKER))?
+        .trim();
+    let (sysid, databases) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
     if sysid.is_empty() || !sysid.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let databases = fields
-        .next()
-        .map(|list| {
-            list.split(',')
-                .filter(|name| !name.is_empty())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
+    let databases = databases.trim();
+    let databases = if databases.is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str::<Vec<String>>(databases).ok()?
+    };
     Some((sysid.to_string(), databases))
 }
 
@@ -321,8 +342,11 @@ async fn remove_helper(docker: &Docker, name: &str) {
 }
 
 /// Run the helper container `name` built from `body` to its end, stopping
-/// it when `is_cancelled` says so or `deadline` passes. The container is
-/// removed on every path.
+/// it when `is_cancelled` says so or `deadline` passes. `deadline` covers
+/// creating and starting it too; stopping, reading and removing it then
+/// get [`HELPER_SETTLE_BUDGET`]. The container is removed on every path
+/// where Docker answers, and a helper that could not be confirmed stopped
+/// is a [`ClusterRestoreNodeError::NotFenced`], never assumed stopped.
 async fn run_helper(
     docker: &Docker,
     service_id: i32,
@@ -338,22 +362,57 @@ async fn run_helper(
         helper: name.to_string(),
         reason,
     };
-    docker
-        .create_container(
+    let not_fenced = |reason: String| ClusterRestoreNodeError::NotFenced {
+        service_id,
+        service: service.to_string(),
+        helper: name.to_string(),
+        reason,
+    };
+    let timed_out = |step: &str| ClusterRestoreNodeError::TimedOut {
+        service_id,
+        service: service.to_string(),
+        step: step.to_string(),
+        deadline_secs: deadline.as_secs(),
+    };
+    let started = Instant::now();
+    match tokio::time::timeout(
+        deadline,
+        docker.create_container(
             Some(CreateContainerOptionsBuilder::new().name(name).build()),
             body,
-        )
-        .await
-        .map_err(|error| helper_error(format!("create: {error}")))?;
-    if let Err(error) = docker
-        .start_container(name, None::<StartContainerOptions>)
-        .await
+        ),
+    )
+    .await
     {
-        remove_helper(docker, name).await;
-        return Err(helper_error(format!("start: {error}")));
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => return Err(helper_error(format!("create: {error}"))),
+        Err(_) => {
+            // The daemon may still create it: remove whatever it made.
+            return Err(settle_removal(docker, name)
+                .await
+                .map_or_else(not_fenced, |()| timed_out("create")));
+        }
+    }
+    let remaining = deadline.saturating_sub(started.elapsed());
+    match tokio::time::timeout(
+        remaining,
+        docker.start_container(name, None::<StartContainerOptions>),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            return Err(settle_removal(docker, name)
+                .await
+                .map_or_else(not_fenced, |()| helper_error(format!("start: {error}"))));
+        }
+        Err(_) => {
+            return Err(settle_removal(docker, name)
+                .await
+                .map_or_else(not_fenced, |()| timed_out("start")));
+        }
     }
 
-    let started = Instant::now();
     let end = {
         let mut waiter = docker.wait_container(name, None::<WaitContainerOptions>);
         let mut ticks = tokio::time::interval(HELPER_POLL);
@@ -373,44 +432,90 @@ async fn run_helper(
             }
         }
     };
-    if !matches!(end, HelperEnd::Exited) {
-        let _ = docker
-            .stop_container(
+    let settle = async {
+        if !matches!(end, HelperEnd::Exited) {
+            match docker
+                .stop_container(
+                    name,
+                    Some(bollard::query_parameters::StopContainerOptions {
+                        t: Some(10),
+                        ..Default::default()
+                    }),
+                )
+                .await
+            {
+                Ok(()) => {}
+                // Already stopped, or already gone.
+                Err(bollard::errors::Error::DockerResponseServerError {
+                    status_code: 304 | 404,
+                    ..
+                }) => {}
+                Err(error) => return Err(format!("stopping it failed: {error}")),
+            }
+        }
+        let exit_code = docker
+            .inspect_container(name, None::<InspectContainerOptions>)
+            .await
+            .ok()
+            .and_then(|inspected| inspected.state)
+            .and_then(|state| state.exit_code)
+            .unwrap_or(-1);
+        let logs = docker
+            .logs(
                 name,
-                Some(bollard::query_parameters::StopContainerOptions {
-                    t: Some(10),
+                Some(LogsOptions {
+                    stdout: true,
+                    stderr: true,
+                    tail: HELPER_LOG_TAIL_LINES.to_string(),
                     ..Default::default()
                 }),
             )
-            .await;
+            .map(|chunk| match chunk {
+                Ok(chunk) => chunk.to_string(),
+                Err(error) => format!("[log read error: {error}]\n"),
+            })
+            .collect::<Vec<_>>()
+            .await
+            .join("");
+        remove_helper(docker, name).await;
+        Ok(HelperRun { exit_code, logs })
+    };
+    match tokio::time::timeout(HELPER_SETTLE_BUDGET, settle).await {
+        Ok(Ok(run)) => Ok((end, run)),
+        Ok(Err(reason)) => Err(not_fenced(reason)),
+        Err(_) => Err(not_fenced(format!(
+            "Docker did not stop and remove it within {}s",
+            HELPER_SETTLE_BUDGET.as_secs()
+        ))),
     }
+}
 
-    let exit_code = docker
-        .inspect_container(name, None::<InspectContainerOptions>)
-        .await
-        .ok()
-        .and_then(|inspected| inspected.state)
-        .and_then(|state| state.exit_code)
-        .unwrap_or(-1);
-    let logs = docker
-        .logs(
+/// Remove helper `name` after a failed or timed-out create or start,
+/// within [`HELPER_SETTLE_BUDGET`]. `Err` says why it may still exist.
+async fn settle_removal(docker: &Docker, name: &str) -> Result<(), String> {
+    match tokio::time::timeout(
+        HELPER_SETTLE_BUDGET,
+        docker.remove_container(
             name,
-            Some(LogsOptions {
-                stdout: true,
-                stderr: true,
-                tail: HELPER_LOG_TAIL_LINES.to_string(),
+            Some(RemoveContainerOptions {
+                force: true,
+                v: false,
                 ..Default::default()
             }),
-        )
-        .map(|chunk| match chunk {
-            Ok(chunk) => chunk.to_string(),
-            Err(error) => format!("[log read error: {error}]\n"),
-        })
-        .collect::<Vec<_>>()
-        .await
-        .join("");
-    remove_helper(docker, name).await;
-    Ok((end, HelperRun { exit_code, logs }))
+        ),
+    )
+    .await
+    {
+        Ok(Ok(()))
+        | Ok(Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404, ..
+        })) => Ok(()),
+        Ok(Err(error)) => Err(format!("removing it failed: {error}")),
+        Err(_) => Err(format!(
+            "Docker did not remove it within {}s",
+            HELPER_SETTLE_BUDGET.as_secs()
+        )),
+    }
 }
 
 /// Map a helper's end to an error, or `Ok(logs)` for a clean exit.
@@ -471,7 +576,7 @@ pub async fn stage_cluster_backup(
     docker
         .create_volume(VolumeCreateRequest {
             name: Some(stage.volume.clone()),
-            labels: Some(stage.labels.clone()),
+            labels: Some(stage.volume_labels.clone()),
             ..Default::default()
         })
         .await
@@ -669,12 +774,26 @@ mod tests {
     #[test]
     fn the_staged_marker_gives_the_identity_and_databases() {
         let out = "temps-restore-step: fetch\nnoise\ntemps-restore-step: finish\n\
-                   temps-restore-staged: 7412345678901234567 appdb,postgres\n";
+                   temps-restore-staged: 7412345678901234567 [\"appdb\", \"postgres\"]\n";
         assert_eq!(
             parse_staged(out),
             Some((
                 "7412345678901234567".to_string(),
                 vec!["appdb".to_string(), "postgres".to_string()]
+            ))
+        );
+        // Names with spaces and commas read back whole.
+        assert_eq!(
+            parse_staged(
+                "temps-restore-staged: 7412345678901234567 [\"my db\", \"a,b\", \"postgres\"]\n"
+            ),
+            Some((
+                "7412345678901234567".to_string(),
+                vec![
+                    "my db".to_string(),
+                    "a,b".to_string(),
+                    "postgres".to_string()
+                ]
             ))
         );
         assert_eq!(last_step(out), Some("finish"));
@@ -686,7 +805,19 @@ mod tests {
             parse_staged("temps-restore-staged: 42 \n"),
             Some(("42".to_string(), vec![]))
         );
-        assert_eq!(parse_staged("temps-restore-staged: abc appdb\n"), None);
+        assert_eq!(
+            parse_staged("temps-restore-staged: 42 []\n"),
+            Some(("42".to_string(), vec![]))
+        );
+        assert_eq!(
+            parse_staged("temps-restore-staged: abc [\"appdb\"]\n"),
+            None
+        );
+        // The old comma-separated form is not a JSON array.
+        assert_eq!(
+            parse_staged("temps-restore-staged: 42 appdb,postgres\n"),
+            None
+        );
         assert_eq!(parse_staged("temps-restore-step: recover\n"), None);
     }
 
