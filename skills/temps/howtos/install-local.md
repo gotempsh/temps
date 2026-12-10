@@ -10,7 +10,10 @@ container (ClickHouse keeps request logs, analytics and traces), creates their
 Docker volumes and starts a background process. ClickHouse is optional: with
 TimescaleDB only, Temps keeps them in its PostgreSQL (TimescaleDB), one
 container less. Keep ClickHouse unless the user asks for TimescaleDB only; then
-add `--no-clickhouse` to step 3.
+add `--no-clickhouse` to step 3. When `bunx @temps-sdk/cli@beta start --help`
+does not list `--no-clickhouse`, that CLI predates ClickHouse in `start`: it
+runs none and keeps everything in TimescaleDB. Leave the flag out, and if the
+user wanted ClickHouse, tell them this CLI release does not run it yet.
 
 | # | Command | Expect | Otherwise |
 |---|---|---|---|
@@ -23,7 +26,11 @@ Always pass `--json` to `start`: the plain output prints the password. Never ope
 and `--no-clickhouse` apply to a fresh install only. Its JSON says where logs,
 analytics and traces are kept, `telemetry_store`: `clickhouse` or `timescaledb`.
 An install made before `start` ran ClickHouse keeps them in TimescaleDB, where
-its history is.
+its history is; so does one whose JSON has no `telemetry_store`. When the user
+asked for TimescaleDB only and it says `clickhouse`, this computer already had
+an install with ClickHouse, which keeps its logs there: tell them. Only
+`temps stop --delete-data`, which deletes that install's apps and data, gives a
+fresh install that honours `--no-clickhouse`; never run it for them.
 
 It signs the CLI in as the context `local` and installs the Temps skill. The
 console and the apps use `http://`. Its options are in

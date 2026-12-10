@@ -91,7 +91,7 @@ if [ "$blockers" = 0 ]; then echo "ok=true"; else echo "ok=false"; fi
 | `ok=true` | Go on. Tell the user each `warning`; install a missing `curl` or `openssl` at the start of step 2. |
 | `blocker=` | Tell the user which, and stop. Do not work around one. |
 | `temps_service=active` | Temps already runs. Never reinstall or change it: [sign in](install-temps.md#sign-in) and go on to [the project](first-project.md). If `console.<address-with-dashes>.sslip.io` is not its console, ask for the address. If `port_8081` is not on `127.0.0.1`, the console also answers there over plain HTTP: offer, as a change of its own, to set `--console-address=127.0.0.1:8081` in its unit and restart it. |
-| `earlier_install` is not `none`, service not active | Pieces of a failed attempt. Say what was found, propose to reuse them (every step below keeps the database and its volume), and go on once the user agrees. To start over instead, they run `undeploy.sh --purge-data` themselves on the server (downloaded to a file, never piped). Tell them first that it deletes the database and everything deployed there for good, and that only they can know whether any of it is worth a backup. Never run it for them. |
+| `earlier_install` is not `none`, service not active | Pieces of a failed attempt. Say what was found, propose to reuse them (every step below keeps the database and its volume), and go on once the user agrees. When `temps-timescaledb` was found without `temps-clickhouse`, say that request logs, analytics and traces an earlier Temps kept in that database stop showing once ClickHouse is added (they are kept, not deleted), and ask whether to keep TimescaleDB only; install ClickHouse only if they choose it. To start over instead, they run `undeploy.sh --purge-data` themselves on the server (downloaded to a file, never piped). Tell them first that it deletes the database and everything deployed there for good, and that only they can know whether any of it is worth a backup. Never run it for them. |
 | `address_kind=private` | If the SSH destination is, or resolves to, a public address, that is `<server ip>` (cloud NAT). Otherwise this is a private install: see the go-ahead. |
 | `address_kind=public` | `<server ip>` is `address`. |
 
@@ -393,7 +393,11 @@ step 1; never delete it yourself.
 Then ClickHouse, which every install gets unless the user asked for TimescaleDB
 only: Temps keeps request logs, analytics and traces there instead of in
 PostgreSQL. With TimescaleDB only, skip this script; Temps keeps them in
-TimescaleDB. Its settings go
+TimescaleDB. If a reused `/etc/temps/temps.env` already has `TEMPS_CLICKHOUSE_`
+lines, Temps would still use that ClickHouse: tell the user that the earlier
+attempt set it up and may have kept logs there, and only with their approval
+remove those lines (`sed -i '/^TEMPS_CLICKHOUSE_/d' /etc/temps/temps.env`),
+leaving the container and its volume. Its settings go
 in the same `/etc/temps/temps.env`. The image is pinned: a newer one can change
 the wire compression Temps reads.
 
