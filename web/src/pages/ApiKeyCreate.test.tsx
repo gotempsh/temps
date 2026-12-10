@@ -370,3 +370,53 @@ test('the result shows what the server created, not later form edits', async () 
     api.restore()
   }
 })
+
+test('verifying a sensitive action retries the create once, without a second submit', async () => {
+  let creates = 0
+  const api = mockApi({
+    'GET /api-keys/permissions': () => jsonResponse(CATALOGUE),
+    'POST /api-keys': async (request) => {
+      creates += 1
+      if (creates === 1) {
+        return jsonResponse(
+          {
+            title: 'Verification required',
+            status: 403,
+            detail: 'Verify this sensitive action',
+            error_code: 'STEP_UP_REQUIRED',
+          },
+          403
+        )
+      }
+      const body = (await request.json()) as Record<string, unknown>
+      return jsonResponse({
+        ...body,
+        id: 42,
+        api_key: 'tk_example_secret',
+        key_prefix: 'tk_example',
+        created_at: '2026-01-01T00:00:00Z',
+      })
+    },
+    'POST /auth/step-up': () => jsonResponse({ verified: true }),
+  })
+  const view = renderPage(
+    'admin',
+    '/settings/keys/new?name=ci-runner-1&access=reader&expires_in=7d'
+  )
+  await view.findByLabelText('Name')
+  await act(async () => {
+    fireEvent.click(createButton(view))
+  })
+  const code = await view.findByLabelText('TOTP or recovery code')
+  fireEvent.change(code, { target: { value: '123456' } })
+  await act(async () => {
+    fireEvent.click(view.getByRole('button', { name: 'Verify and continue' }))
+  })
+
+  expect(await view.findByLabelText('Your API key')).toBeTruthy()
+  await settle()
+  // The first attempt and the retry after verification; the dialog's submit
+  // does not reach the create form as a third.
+  expect(creates).toBe(2)
+  api.restore()
+})

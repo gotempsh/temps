@@ -376,248 +376,254 @@ function ApiKeyCreateForm({
   const shareLink = `${window.location.origin}${API_KEY_CREATE_PATH}?${linkQuery}`
 
   return (
-    <form
-      className="space-y-6"
-      onSubmit={(event) => {
-        event.preventDefault()
-        handleSubmit()
-      }}
-    >
+    <>
+      {/* Outside the form: the dialog's own form submits through the React
+          tree, portal or not, and would send another create request. */}
       {verificationDialog}
-      <LinkNotice ignored={prefill.ignored} />
+      <form
+        className="space-y-6"
+        onSubmit={(event) => {
+          event.preventDefault()
+          handleSubmit()
+        }}
+      >
+        <LinkNotice ignored={prefill.ignored} />
 
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base">Details</CardTitle>
-        </CardHeader>
-        <CardContent className="grid grid-cols-1 gap-4 md:grid-cols-2">
-          <div className="space-y-2 md:col-span-2">
-            <Label htmlFor="name">Name</Label>
-            <Input
-              id="name"
-              placeholder="ci-runner-1"
-              value={name}
-              maxLength={MAX_API_KEY_NAME_LENGTH}
-              onChange={(event) => setName(event.target.value)}
-              className="md:max-w-md"
-              autoFocus
-            />
-          </div>
-          <div className="space-y-2">
-            <Label htmlFor="expires-in">Expires in</Label>
-            <Select
-              value={expiry}
-              onValueChange={(value) =>
-                setExpiry(value as ApiKeyExpiryPreset | typeof CUSTOM_DATE)
-              }
-            >
-              <SelectTrigger id="expires-in" className="w-full sm:w-[240px]">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {API_KEY_EXPIRY_PRESETS.map((preset) => (
-                  <SelectItem key={preset} value={preset}>
-                    {API_KEY_EXPIRY_LABELS[preset]}
-                  </SelectItem>
-                ))}
-                <SelectItem value={CUSTOM_DATE}>Custom date</SelectItem>
-              </SelectContent>
-            </Select>
-            {expiry === CUSTOM_DATE && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">Details</CardTitle>
+          </CardHeader>
+          <CardContent className="grid grid-cols-1 gap-4 md:grid-cols-2">
+            <div className="space-y-2 md:col-span-2">
+              <Label htmlFor="name">Name</Label>
               <Input
-                aria-label="Expiration date"
-                type="date"
-                value={customDate}
-                min={earliestExpiryDate()}
-                onChange={(event) => setCustomDate(event.target.value)}
-                className="w-full sm:w-[240px]"
+                id="name"
+                placeholder="ci-runner-1"
+                value={name}
+                maxLength={MAX_API_KEY_NAME_LENGTH}
+                onChange={(event) => setName(event.target.value)}
+                className="md:max-w-md"
+                autoFocus
               />
-            )}
-          </div>
-          <div className="space-y-2">
-            <Label>Scope</Label>
-            <ProjectSelect
-              ariaLabel="API key project scope"
-              value={projectId}
-              allLabel="Account-wide access"
-              onValueChange={(id) => {
-                setProjectId(id)
-                setEnvironmentId(null)
-              }}
-              className="w-full sm:w-[240px]"
-            />
-            {projectId !== null && (
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="expires-in">Expires in</Label>
               <Select
-                value={environmentId === null ? 'all' : String(environmentId)}
+                value={expiry}
                 onValueChange={(value) =>
-                  setEnvironmentId(value === 'all' ? null : Number(value))
+                  setExpiry(value as ApiKeyExpiryPreset | typeof CUSTOM_DATE)
                 }
               >
-                <SelectTrigger
-                  aria-label="Environment scope"
-                  className="w-full sm:w-[240px]"
-                >
-                  <SelectValue placeholder="All environments" />
+                <SelectTrigger id="expires-in" className="w-full sm:w-[240px]">
+                  <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="all">All environments</SelectItem>
-                  {environments.data?.map((env) => (
-                    <SelectItem key={env.id} value={String(env.id)}>
-                      {env.name}
+                  {API_KEY_EXPIRY_PRESETS.map((preset) => (
+                    <SelectItem key={preset} value={preset}>
+                      {API_KEY_EXPIRY_LABELS[preset]}
                     </SelectItem>
                   ))}
+                  <SelectItem value={CUSTOM_DATE}>Custom date</SelectItem>
                 </SelectContent>
               </Select>
-            )}
-            {environments.isError && (
-              <p role="alert" className="text-sm text-destructive">
-                Could not load environments.{' '}
-                <Button
-                  type="button"
-                  variant="link"
-                  className="h-auto p-0"
-                  onClick={() => void environments.refetch()}
-                >
-                  Retry
-                </Button>
-              </p>
-            )}
-            <p className="text-xs text-muted-foreground">
-              Fixed once the key is created.
-            </p>
-          </div>
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base">Access level</CardTitle>
-        </CardHeader>
-        <CardContent className="space-y-6">
-          <div
-            role="radiogroup"
-            aria-label="Access level"
-            className="grid grid-cols-1 gap-2 md:grid-cols-2 lg:grid-cols-3"
-          >
-            {catalog.roles.map((role) => {
-              const allowed = canGrantRole(role, ceiling)
-              const checked =
-                access?.kind === 'role' && access.role === role.name
-              return (
-                <button
-                  key={role.name}
-                  type="button"
-                  role="radio"
-                  aria-checked={checked}
-                  aria-disabled={allowed ? undefined : true}
-                  title={
-                    allowed
-                      ? undefined
-                      : `Includes permissions your role${userRole ? ` (${userRole})` : ''} does not have`
-                  }
-                  onClick={() => chooseRole(role.name)}
-                  className={cn(
-                    'rounded-md border p-3 text-left text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                    checked
-                      ? 'border-primary bg-primary/5'
-                      : 'hover:border-primary/50',
-                    !allowed && 'cursor-not-allowed opacity-60'
-                  )}
-                >
-                  <span className="flex items-center justify-between gap-2 font-medium">
-                    {role.name}
-                    {checked && <Check aria-hidden="true" className="size-4" />}
-                  </span>
-                  <span className="block text-xs text-muted-foreground">
-                    {allowed
-                      ? `${role.description} · ${role.permissions.length} permissions`
-                      : 'Not available: above your own role'}
-                  </span>
-                </button>
-              )
-            })}
-            <button
-              type="button"
-              role="radio"
-              aria-checked={access?.kind === 'custom'}
-              onClick={chooseCustom}
-              className={cn(
-                'rounded-md border p-3 text-left text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                access?.kind === 'custom'
-                  ? 'border-primary bg-primary/5'
-                  : 'hover:border-primary/50'
+              {expiry === CUSTOM_DATE && (
+                <Input
+                  aria-label="Expiration date"
+                  type="date"
+                  value={customDate}
+                  min={earliestExpiryDate()}
+                  onChange={(event) => setCustomDate(event.target.value)}
+                  className="w-full sm:w-[240px]"
+                />
               )}
+            </div>
+            <div className="space-y-2">
+              <Label>Scope</Label>
+              <ProjectSelect
+                ariaLabel="API key project scope"
+                value={projectId}
+                allLabel="Account-wide access"
+                onValueChange={(id) => {
+                  setProjectId(id)
+                  setEnvironmentId(null)
+                }}
+                className="w-full sm:w-[240px]"
+              />
+              {projectId !== null && (
+                <Select
+                  value={environmentId === null ? 'all' : String(environmentId)}
+                  onValueChange={(value) =>
+                    setEnvironmentId(value === 'all' ? null : Number(value))
+                  }
+                >
+                  <SelectTrigger
+                    aria-label="Environment scope"
+                    className="w-full sm:w-[240px]"
+                  >
+                    <SelectValue placeholder="All environments" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">All environments</SelectItem>
+                    {environments.data?.map((env) => (
+                      <SelectItem key={env.id} value={String(env.id)}>
+                        {env.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              )}
+              {environments.isError && (
+                <p role="alert" className="text-sm text-destructive">
+                  Could not load environments.{' '}
+                  <Button
+                    type="button"
+                    variant="link"
+                    className="h-auto p-0"
+                    onClick={() => void environments.refetch()}
+                  >
+                    Retry
+                  </Button>
+                </p>
+              )}
+              <p className="text-xs text-muted-foreground">
+                Fixed once the key is created.
+              </p>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">Access level</CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-6">
+            <div
+              role="radiogroup"
+              aria-label="Access level"
+              className="grid grid-cols-1 gap-2 md:grid-cols-2 lg:grid-cols-3"
             >
-              <span className="flex items-center justify-between gap-2 font-medium">
-                custom
-                {access?.kind === 'custom' && (
-                  <Check aria-hidden="true" className="size-4" />
+              {catalog.roles.map((role) => {
+                const allowed = canGrantRole(role, ceiling)
+                const checked =
+                  access?.kind === 'role' && access.role === role.name
+                return (
+                  <button
+                    key={role.name}
+                    type="button"
+                    role="radio"
+                    aria-checked={checked}
+                    aria-disabled={allowed ? undefined : true}
+                    title={
+                      allowed
+                        ? undefined
+                        : `Includes permissions your role${userRole ? ` (${userRole})` : ''} does not have`
+                    }
+                    onClick={() => chooseRole(role.name)}
+                    className={cn(
+                      'rounded-md border p-3 text-left text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                      checked
+                        ? 'border-primary bg-primary/5'
+                        : 'hover:border-primary/50',
+                      !allowed && 'cursor-not-allowed opacity-60'
+                    )}
+                  >
+                    <span className="flex items-center justify-between gap-2 font-medium">
+                      {role.name}
+                      {checked && (
+                        <Check aria-hidden="true" className="size-4" />
+                      )}
+                    </span>
+                    <span className="block text-xs text-muted-foreground">
+                      {allowed
+                        ? `${role.description} · ${role.permissions.length} permissions`
+                        : 'Not available: above your own role'}
+                    </span>
+                  </button>
+                )
+              })}
+              <button
+                type="button"
+                role="radio"
+                aria-checked={access?.kind === 'custom'}
+                onClick={chooseCustom}
+                className={cn(
+                  'rounded-md border p-3 text-left text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                  access?.kind === 'custom'
+                    ? 'border-primary bg-primary/5'
+                    : 'hover:border-primary/50'
                 )}
-              </span>
-              <span className="block text-xs text-muted-foreground">
-                Only the permissions picked below
-              </span>
-            </button>
-          </div>
+              >
+                <span className="flex items-center justify-between gap-2 font-medium">
+                  custom
+                  {access?.kind === 'custom' && (
+                    <Check aria-hidden="true" className="size-4" />
+                  )}
+                </span>
+                <span className="block text-xs text-muted-foreground">
+                  Only the permissions picked below
+                </span>
+              </button>
+            </div>
 
-          <PermissionPicker
-            permissions={grantable}
-            selected={selected}
-            onChange={changePermissions}
-            hiddenCount={catalog.permissions.length - grantable.length}
+            <PermissionPicker
+              permissions={grantable}
+              selected={selected}
+              onChange={changePermissions}
+              hiddenCount={catalog.permissions.length - grantable.length}
+            />
+          </CardContent>
+        </Card>
+
+        {needsAcknowledgement && (
+          <HighRiskBanner
+            role={risk.role}
+            permissions={risk.permissions}
+            acknowledged={isAcknowledged}
+            onAcknowledge={(value) =>
+              setAcknowledged(value ? riskSignature : null)
+            }
           />
-        </CardContent>
-      </Card>
+        )}
 
-      {needsAcknowledgement && (
-        <HighRiskBanner
-          role={risk.role}
-          permissions={risk.permissions}
-          acknowledged={isAcknowledged}
-          onAcknowledge={(value) =>
-            setAcknowledged(value ? riskSignature : null)
-          }
-        />
-      )}
-
-      <div className="flex flex-col-reverse gap-2 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex items-center gap-1">
-          <CopyButton
-            type="button"
-            value={shareLink}
-            variant="ghost"
-            size="sm"
-            label="Copy link"
-            title="Copy a link that opens this form with the current configuration"
-          >
-            Copy link
-          </CopyButton>
-          <LinkHelp />
+        <div className="flex flex-col-reverse gap-2 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-center gap-1">
+            <CopyButton
+              type="button"
+              value={shareLink}
+              variant="ghost"
+              size="sm"
+              label="Copy link"
+              title="Copy a link that opens this form with the current configuration"
+            >
+              Copy link
+            </CopyButton>
+            <LinkHelp />
+          </div>
+          <div className="flex flex-col-reverse gap-2 sm:flex-row">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => navigate(returnTo)}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              aria-disabled={!canCreate}
+              title={blockedReason}
+              className={cn(!canCreate && 'opacity-50')}
+            >
+              {createMutation.isPending ? 'Creating…' : 'Create key'}
+            </Button>
+          </div>
         </div>
-        <div className="flex flex-col-reverse gap-2 sm:flex-row">
-          <Button
-            type="button"
-            variant="outline"
-            onClick={() => navigate(returnTo)}
-          >
-            Cancel
-          </Button>
-          <Button
-            type="submit"
-            aria-disabled={!canCreate}
-            title={blockedReason}
-            className={cn(!canCreate && 'opacity-50')}
-          >
-            {createMutation.isPending ? 'Creating…' : 'Create key'}
-          </Button>
-        </div>
-      </div>
-      {blockedReason && trimmedName && (
-        <p className="text-right text-xs text-muted-foreground">
-          {blockedReason}
-        </p>
-      )}
-    </form>
+        {blockedReason && trimmedName && (
+          <p className="text-right text-xs text-muted-foreground">
+            {blockedReason}
+          </p>
+        )}
+      </form>
+    </>
   )
 }
 
