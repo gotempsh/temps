@@ -931,6 +931,7 @@ mod command_tree_tests {
             "node show",
             "node undrain",
             "proxy",
+            "reach-observer",
             "reset-admin-password",
             "sandbox create",
             "sandbox exec",
