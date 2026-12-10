@@ -125,3 +125,38 @@ test('the table pages through every key, newest first', async () => {
   expect(view.queryByText('ci-runner-120')).toBeNull()
   api.restore()
 })
+
+test('the table shows it is loading while the next page is fetched', async () => {
+  let release: () => void = () => {}
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const api = mockApi({
+    'GET /api-keys': async (request) => {
+      const params = new URL(request.url).searchParams
+      const page = Number(params.get('page') ?? 1)
+      if (page === 2) await gate
+      return jsonResponse({
+        api_keys: pageOfKeys(page, 20),
+        total: TOTAL,
+        summary,
+      } satisfies ApiKeyListResponse)
+    },
+  })
+  const view = renderPage()
+  expect(await view.findByText('ci-runner-120')).toBeTruthy()
+
+  await act(async () => {
+    fireEvent.click(view.getAllByRole('button', { name: /next/i })[0])
+  })
+  // The previous page's rows are not shown as if they were page 2.
+  await waitFor(() => expect(view.queryByText('ci-runner-120')).toBeNull())
+  expect(view.getByRole('table').getAttribute('aria-busy')).toBe('true')
+  // The cards keep the totals while the page loads.
+  expect(statValue(view, 'Total keys').getByText('120')).toBeTruthy()
+
+  release()
+  expect(await view.findByText('ci-runner-100')).toBeTruthy()
+  expect(view.getByRole('table').getAttribute('aria-busy')).toBe('false')
+  api.restore()
+})

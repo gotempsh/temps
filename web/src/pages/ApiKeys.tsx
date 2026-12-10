@@ -222,7 +222,9 @@ export default function ApiKeys() {
                   }
                 : undefined
             }
-            isLoading={isLoading}
+            // A page change keeps the cards and pager (placeholder data) but
+            // the table shows it is loading instead of the previous page's rows.
+            isLoading={isLoading || apiKeysQuery.isPlaceholderData}
             error={apiKeysQuery.isError ? apiKeysQuery.error : undefined}
             onRetry={() => apiKeysQuery.refetch()}
             retrying={apiKeysQuery.isFetching}
