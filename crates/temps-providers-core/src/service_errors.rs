@@ -259,6 +259,10 @@ pub enum ExternalServiceError {
         step: &'static str,
         reason: String,
         outcome: String,
+        /// A restore helper could not be confirmed stopped: it may still
+        /// write into the scratch or seed volume, so the restore run must
+        /// keep holding the service until it is fenced.
+        helper_not_stopped: bool,
     },
 
     #[error("Failed to start service {id}: {reason}")]

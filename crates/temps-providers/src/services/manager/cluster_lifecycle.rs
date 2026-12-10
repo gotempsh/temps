@@ -299,7 +299,7 @@ impl ExternalServiceManager {
     /// makes under the cluster's row lock, in `lock`. Returns the leftover
     /// member rows and the member list to rebuild. The caller commits on
     /// success and rolls back on error.
-    async fn claim_cluster_retry(
+    pub(super) async fn claim_cluster_retry(
         &self,
         lock: &sea_orm::DatabaseTransaction,
         service_id: i32,
@@ -325,6 +325,24 @@ impl ExternalServiceManager {
                 reason: format!(
                     "Service must be in 'failed' or 'creating' status to retry, current status: '{}'",
                     service.status
+                ),
+            });
+        }
+
+        // An in-place restore marks the cluster `creating` before it tears
+        // it down, and keeps it so through the rebuild onto the backup. A
+        // Retry then would rebuild it without the restored member. Restore
+        // runs are created under this same row lock, so the check is
+        // race-free.
+        if let Some(run_id) =
+            super::cluster_restore::active_in_place_restore_run(lock, service_id).await?
+        {
+            return Err(ExternalServiceError::ParameterValidationFailed {
+                service_id,
+                reason: format!(
+                    "restore run {run_id} is restoring this cluster in place; Retry is refused \
+                     until it finishes. If it fails, the service is marked failed and the \
+                     restore can be run again"
                 ),
             });
         }

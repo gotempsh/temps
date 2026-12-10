@@ -1235,6 +1235,11 @@ impl ExternalServiceManager {
         // Update parent service status
         let mut service_update: external_services::ActiveModel = service.into();
         service_update.status = Set("running".to_string());
+        if restore_seed.is_some() {
+            // A rerun of a failed restore succeeded: its error is no longer
+            // the service's.
+            service_update.error_message = Set(None);
+        }
         service_update.updated_at = Set(Utc::now());
         service_update.update(self.db.as_ref()).await?;
 

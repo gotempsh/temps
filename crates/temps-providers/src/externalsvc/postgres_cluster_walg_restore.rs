@@ -224,9 +224,13 @@ struct HelperRun {
 }
 
 enum HelperEnd {
+    /// Docker reported that it exited (with any exit code).
     Exited,
     Cancelled,
     TimedOut,
+    /// Docker's wait ended without reporting an exit: the helper may still
+    /// be running, so it is stopped and the run fails.
+    Unobserved(String),
 }
 
 /// The step a helper's output last announced.
@@ -328,8 +332,9 @@ pub async fn remove_restore_volume(docker: &Docker, service_id: i32, volume: &st
     }
 }
 
-async fn remove_helper(docker: &Docker, name: &str) {
-    let _ = docker
+/// Remove helper `name`. Already gone counts as removed.
+async fn remove_helper(docker: &Docker, name: &str) -> Result<(), String> {
+    match docker
         .remove_container(
             name,
             Some(RemoveContainerOptions {
@@ -338,7 +343,22 @@ async fn remove_helper(docker: &Docker, name: &str) {
                 ..Default::default()
             }),
         )
-        .await;
+        .await
+    {
+        Ok(())
+        | Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404, ..
+        }) => Ok(()),
+        Err(error) => Err(format!("removing it failed: {error}")),
+    }
+}
+
+/// Why settling a helper did not finish.
+enum Unsettled {
+    /// It may still be running.
+    Running(String),
+    /// It is stopped, but its container is still there.
+    Unremoved(String),
 }
 
 /// Run the helper container `name` built from `body` to its end, stopping
@@ -418,9 +438,23 @@ async fn run_helper(
         let mut ticks = tokio::time::interval(HELPER_POLL);
         loop {
             tokio::select! {
-                // bollard reports a non-zero exit as an error; the exit code
-                // is read from the container below either way.
-                _ = waiter.next() => break HelperEnd::Exited,
+                // bollard reports a non-zero exit as a wait error; the exit
+                // code is read from the container below either way. Any other
+                // end of the wait says nothing about whether it stopped.
+                item = waiter.next() => match item {
+                    Some(Ok(_))
+                    | Some(Err(bollard::errors::Error::DockerContainerWaitError { .. })) => {
+                        break HelperEnd::Exited
+                    }
+                    Some(Err(error)) => {
+                        break HelperEnd::Unobserved(format!("waiting for it failed: {error}"))
+                    }
+                    None => {
+                        break HelperEnd::Unobserved(
+                            "Docker ended the wait without reporting an exit".to_string(),
+                        )
+                    }
+                },
                 _ = ticks.tick() => {
                     if is_cancelled() {
                         break HelperEnd::Cancelled;
@@ -450,16 +484,22 @@ async fn run_helper(
                     status_code: 304 | 404,
                     ..
                 }) => {}
-                Err(error) => return Err(format!("stopping it failed: {error}")),
+                Err(error) => {
+                    return Err(Unsettled::Running(format!("stopping it failed: {error}")))
+                }
             }
         }
-        let exit_code = docker
+        let state = docker
             .inspect_container(name, None::<InspectContainerOptions>)
             .await
             .ok()
-            .and_then(|inspected| inspected.state)
-            .and_then(|state| state.exit_code)
-            .unwrap_or(-1);
+            .and_then(|inspected| inspected.state);
+        if state.as_ref().and_then(|state| state.running) == Some(true) {
+            return Err(Unsettled::Running(
+                "Docker still reports it running".to_string(),
+            ));
+        }
+        let exit_code = state.and_then(|state| state.exit_code).unwrap_or(-1);
         let logs = docker
             .logs(
                 name,
@@ -477,12 +517,26 @@ async fn run_helper(
             .collect::<Vec<_>>()
             .await
             .join("");
-        remove_helper(docker, name).await;
+        remove_helper(docker, name)
+            .await
+            .map_err(Unsettled::Unremoved)?;
         Ok(HelperRun { exit_code, logs })
     };
     match tokio::time::timeout(HELPER_SETTLE_BUDGET, settle).await {
-        Ok(Ok(run)) => Ok((end, run)),
-        Ok(Err(reason)) => Err(not_fenced(reason)),
+        // Stopped and removed, but its exit was never reported: what it did
+        // is unknown, so the step fails rather than trusting its log.
+        Ok(Ok(run)) => match end {
+            HelperEnd::Unobserved(reason) => Err(helper_error(format!(
+                "{reason}; the helper was stopped and removed, but its result is unknown"
+            ))),
+            end => Ok((end, run)),
+        },
+        Ok(Err(Unsettled::Running(reason))) => Err(not_fenced(reason)),
+        // Stopped, so it can no longer write; its container is left over.
+        Ok(Err(Unsettled::Unremoved(reason))) => Err(helper_error(format!(
+            "the helper stopped but could not be removed ({reason}); remove the container \
+             '{name}' before running the restore again"
+        ))),
         Err(_) => Err(not_fenced(format!(
             "Docker did not stop and remove it within {}s",
             HELPER_SETTLE_BUDGET.as_secs()
@@ -493,24 +547,8 @@ async fn run_helper(
 /// Remove helper `name` after a failed or timed-out create or start,
 /// within [`HELPER_SETTLE_BUDGET`]. `Err` says why it may still exist.
 async fn settle_removal(docker: &Docker, name: &str) -> Result<(), String> {
-    match tokio::time::timeout(
-        HELPER_SETTLE_BUDGET,
-        docker.remove_container(
-            name,
-            Some(RemoveContainerOptions {
-                force: true,
-                v: false,
-                ..Default::default()
-            }),
-        ),
-    )
-    .await
-    {
-        Ok(Ok(()))
-        | Ok(Err(bollard::errors::Error::DockerResponseServerError {
-            status_code: 404, ..
-        })) => Ok(()),
-        Ok(Err(error)) => Err(format!("removing it failed: {error}")),
+    match tokio::time::timeout(HELPER_SETTLE_BUDGET, remove_helper(docker, name)).await {
+        Ok(result) => result,
         Err(_) => Err(format!(
             "Docker did not remove it within {}s",
             HELPER_SETTLE_BUDGET.as_secs()
@@ -538,6 +576,12 @@ fn helper_outcome(
             service: service.to_string(),
             step,
             deadline_secs: deadline.as_secs(),
+        }),
+        HelperEnd::Unobserved(reason) => Err(ClusterRestoreNodeError::Helper {
+            service_id,
+            service: service.to_string(),
+            helper: step.clone(),
+            reason,
         }),
         HelperEnd::Exited if run.exit_code == 0 => Ok(run.logs),
         HelperEnd::Exited => {
@@ -819,6 +863,31 @@ mod tests {
             None
         );
         assert_eq!(parse_staged("temps-restore-step: recover\n"), None);
+    }
+
+    /// A wait that ended without Docker reporting an exit is never read as
+    /// the helper's success, even when its log already holds the marker.
+    #[test]
+    fn an_unobserved_helper_end_is_a_failure_even_with_a_clean_log() {
+        let run = HelperRun {
+            exit_code: 0,
+            logs: "temps-restore-step: finish\ntemps-restore-staged: 42 []\n".to_string(),
+        };
+        let outcome = helper_outcome(
+            9,
+            "orders",
+            Duration::from_secs(5),
+            HelperEnd::Unobserved("waiting for it failed: connection reset".to_string()),
+            run,
+        );
+        assert!(
+            matches!(
+                &outcome,
+                Err(ClusterRestoreNodeError::Helper { reason, .. }) if reason.contains("connection reset")
+            ),
+            "{:?}",
+            outcome.as_ref().err().map(ToString::to_string)
+        );
     }
 
     #[test]

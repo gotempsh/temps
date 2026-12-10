@@ -175,6 +175,22 @@ pub enum RestoreError {
         failure: Box<RestoreError>,
     },
 
+    /// An in-place restore failed (or was cancelled), and a restore helper
+    /// writing into the target's scratch or seed volume could not be
+    /// confirmed stopped. The run stays active, holding the service, until
+    /// the helper is fenced.
+    #[error(
+        "Restore run {restore_run_id} into service '{service_name}' stopped ({failure}), and a \
+         restore helper could not be confirmed stopped. The run stays active so no other \
+         restore or Retry uses the service while the helper may still write; the next server \
+         start retries stopping it."
+    )]
+    InPlaceHelpersNotStopped {
+        restore_run_id: i32,
+        service_name: String,
+        failure: String,
+    },
+
     #[error("Restore run {restore_run_id} cannot be cancelled in phase '{phase}': {reason}")]
     RestoreNotCancellable {
         restore_run_id: i32,
@@ -3103,6 +3119,33 @@ async fn run_restore_worker(
                 }
             }
         }
+        // An in-place restore whose helper could not be confirmed stopped:
+        // retry the fence, and only settle the run once it holds. Until then
+        // the run keeps holding the service; the next start fences it again.
+        Ok(Err(unfenced @ RestoreError::InPlaceHelpersNotStopped { .. })) => {
+            match confirm_staged_restore_stopped(&db, run_id, &fence).await {
+                Ok(_) => {
+                    let RestoreError::InPlaceHelpersNotStopped { failure, .. } = unfenced else {
+                        return Err(unfenced);
+                    };
+                    Err(RestoreError::ExternalService {
+                        reason: format!(
+                            "cluster in-place restore failed: {failure} (its restore helper was \
+                             stopped afterwards)"
+                        ),
+                    })
+                }
+                Err(e) => {
+                    error!("{} Last fence attempt: {}", unfenced, e);
+                    telemetry.report(restore_outcome_event(
+                        mode_label,
+                        started.elapsed(),
+                        Err(unfenced.to_string()),
+                    ));
+                    return Err(unfenced);
+                }
+            }
+        }
         // A failed new-service restore whose helper could not be stopped:
         // the run keeps holding the service until the next start fences it.
         Ok(Err(kept @ RestoreError::NewServiceHelpersNotStopped { .. })) => {
@@ -3798,9 +3841,7 @@ async fn run_restore_inner(
                             &gate,
                         )
                         .await
-                        .map_err(|e| RestoreError::ExternalService {
-                            reason: format!("cluster in-place restore failed: {}", e),
-                        }),
+                        .map_err(|e| cluster_restore_error(run_id, &target_service.name, e)),
                     Err(e) => Err(e),
                 }
             } else {
@@ -4097,6 +4138,44 @@ fn engine_error(
     }
 }
 
+/// The run's error for a failed in-place cluster restore. A helper that
+/// could not be confirmed stopped makes it
+/// [`RestoreError::InPlaceHelpersNotStopped`], which keeps the run active.
+fn cluster_restore_error(
+    run_id: i32,
+    service_name: &str,
+    error: temps_providers::services::ExternalServiceError,
+) -> RestoreError {
+    let unfenced = matches!(
+        error,
+        temps_providers::services::ExternalServiceError::ClusterRestoreFailed {
+            helper_not_stopped: true,
+            ..
+        }
+    );
+    if unfenced {
+        RestoreError::InPlaceHelpersNotStopped {
+            restore_run_id: run_id,
+            service_name: service_name.to_string(),
+            failure: error.to_string(),
+        }
+    } else {
+        RestoreError::ExternalService {
+            reason: format!("cluster in-place restore failed: {}", error),
+        }
+    }
+}
+
+/// Whether `error` says something may still write into the target, so the
+/// run must not be settled (cancelled or failed) before it is fenced.
+fn keeps_run_until_fenced(error: &RestoreError) -> bool {
+    matches!(
+        error,
+        RestoreError::StagedRestoreStillRunning { .. }
+            | RestoreError::InPlaceHelpersNotStopped { .. }
+    )
+}
+
 /// Outcome of a destructive engine call that returned an error.
 ///
 /// If the run was cancelled and the engine never passed the gate, the error is
@@ -4108,10 +4187,7 @@ async fn settle_destructive_failure(
     gate: &super::restore_cancel::WorkerGate<'_, DatabaseConnection>,
     error: RestoreError,
 ) -> RestoreError {
-    if !gate.signalled()
-        || gate.writes_started()
-        || matches!(error, RestoreError::StagedRestoreStillRunning { .. })
-    {
+    if !gate.signalled() || gate.writes_started() || keeps_run_until_fenced(&error) {
         return error;
     }
     let phase = load_run_for_update(db, run_id)
@@ -7547,6 +7623,50 @@ mod tests {
             Some("x".to_string()),
         );
         assert!(standalone.restore_in_place);
+    }
+
+    fn cluster_restore_failed(
+        helper_not_stopped: bool,
+    ) -> temps_providers::services::ExternalServiceError {
+        temps_providers::services::ExternalServiceError::ClusterRestoreFailed {
+            service_id: 7,
+            service: "orders".to_string(),
+            step: "seed",
+            reason: "copy failed".to_string(),
+            outcome: "The service is marked failed.".to_string(),
+            helper_not_stopped,
+        }
+    }
+
+    /// A cluster restore whose helper could not be confirmed stopped keeps
+    /// its run active; any other failure settles it as a failure.
+    #[test]
+    fn an_unfenced_cluster_restore_helper_keeps_the_run_active() {
+        let kept = cluster_restore_error(42, "orders", cluster_restore_failed(true));
+        assert!(
+            matches!(
+                &kept,
+                RestoreError::InPlaceHelpersNotStopped { restore_run_id: 42, service_name, failure }
+                    if service_name == "orders" && failure.contains("copy failed")
+            ),
+            "{kept:?}"
+        );
+        assert!(keeps_run_until_fenced(&kept));
+
+        let failed = cluster_restore_error(42, "orders", cluster_restore_failed(false));
+        assert!(
+            matches!(&failed, RestoreError::ExternalService { reason } if reason.contains("copy failed")),
+            "{failed:?}"
+        );
+        assert!(!keeps_run_until_fenced(&failed));
+        // A cancelled download not confirmed stopped is held the same way.
+        assert!(keeps_run_until_fenced(
+            &RestoreError::StagedRestoreStillRunning {
+                restore_run_id: 42,
+                target: "postgres-orders".to_string(),
+                reason: "daemon unreachable".to_string(),
+            }
+        ));
     }
 
     #[test]

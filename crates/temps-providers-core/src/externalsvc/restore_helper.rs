@@ -252,14 +252,21 @@ pub async fn fence_restore_helpers(
             ),
         }
     }
-    report.removed_volumes = remove_scratch_volumes(docker, target_container).await;
+    report.removed_volumes = remove_restore_scratch_volumes(docker, target_container).await;
     Ok(report)
 }
 
 /// Remove every scratch volume labelled for `target_container`. Returns the
-/// names removed; a volume that cannot be listed or removed is logged and
-/// left, since it holds a copy of a backup and no longer the service's data.
-async fn remove_scratch_volumes(docker: &Docker, target_container: &str) -> Vec<String> {
+/// names removed. A volume that cannot be listed or removed is logged and
+/// left, since it holds a copy of a backup and no longer the service's data;
+/// it is retried by the next restore into the same target, which calls this
+/// before it stages (one destructive restore runs per target at a time, so
+/// no scratch volume of a live restore can be selected), and by the next
+/// startup that reconciles an interrupted restore of it.
+pub async fn remove_restore_scratch_volumes(
+    docker: &Docker,
+    target_container: &str,
+) -> Vec<String> {
     let filters = HashMap::from([(
         "label".to_string(),
         vec![
@@ -606,32 +613,43 @@ mod tests {
                     .map(|_| name)
             }
         };
-        // The interrupted restore's scratch copy: must go.
-        let scratch = create(
-            format!("temps-fence-scratch-{suffix}"),
-            restore_scratch_volume_labels(&target),
-        )
-        .await;
-        // Another service's scratch copy, whose restore may still run.
-        let neighbours_scratch = create(
-            format!("temps-fence-scratch-other-{suffix}"),
-            restore_scratch_volume_labels(&neighbour),
-        )
-        .await;
-        // The target's own data volume, which carries no scratch label.
-        let data = create(format!("{target}_data"), HashMap::new()).await;
-        // A volume labelled for the target but as a helper, not as scratch.
-        let helper_labelled = create(
-            format!("temps-fence-scratch-helper-{suffix}"),
-            restore_helper_labels(&target),
-        )
-        .await;
-        let (Ok(scratch), Ok(neighbours_scratch), Ok(data), Ok(helper_labelled)) =
-            (scratch, neighbours_scratch, data, helper_labelled)
-        else {
-            println!("Could not create fence test volumes, skipping");
-            return;
-        };
+        // Docker answered: from here on a failure is the test's. Every volume
+        // created so far is removed before a setup error fails it.
+        let specs = [
+            // The interrupted restore's scratch copy: must go.
+            (
+                format!("temps-fence-scratch-{suffix}"),
+                restore_scratch_volume_labels(&target),
+            ),
+            // Another service's scratch copy, whose restore may still run.
+            (
+                format!("temps-fence-scratch-other-{suffix}"),
+                restore_scratch_volume_labels(&neighbour),
+            ),
+            // The target's own data volume, which carries no scratch label.
+            (format!("{target}_data"), HashMap::new()),
+            // A volume labelled for the target but as a helper, not as scratch.
+            (
+                format!("temps-fence-scratch-helper-{suffix}"),
+                restore_helper_labels(&target),
+            ),
+        ];
+        let mut created: Vec<String> = Vec::new();
+        for (name, labels) in specs {
+            match create(name.clone(), labels).await {
+                Ok(name) => created.push(name),
+                Err(error) => {
+                    for volume in &created {
+                        let _ = docker
+                            .remove_volume(volume, Some(RemoveVolumeOptions { force: true }))
+                            .await;
+                    }
+                    panic!("could not create fence test volume '{name}': {error}");
+                }
+            }
+        }
+        let [scratch, neighbours_scratch, data, helper_labelled] =
+            <[String; 4]>::try_from(created).expect("four volumes were created");
 
         let report = fence_restore_helpers(&docker, &target).await;
 

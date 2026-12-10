@@ -271,7 +271,24 @@ fn restore_failed(
         step,
         reason: reason.to_string(),
         outcome: outcome.to_string(),
+        helper_not_stopped: false,
     }
+}
+
+/// Mark `error` as left by a restore helper that could not be confirmed
+/// stopped (see [`node::ClusterRestoreNodeError::NotFenced`]), so the run
+/// keeps holding the service until its helpers are fenced.
+fn with_unfenced_helper(
+    mut error: ExternalServiceError,
+    node_error: &node::ClusterRestoreNodeError,
+) -> ExternalServiceError {
+    if let ExternalServiceError::ClusterRestoreFailed {
+        helper_not_stopped, ..
+    } = &mut error
+    {
+        *helper_not_stopped = matches!(node_error, node::ClusterRestoreNodeError::NotFenced { .. });
+    }
+    error
 }
 
 impl ExternalServiceManager {
@@ -390,9 +407,26 @@ impl ExternalServiceManager {
             network_mode: None,
             deadline: CLUSTER_STAGE_DEADLINE,
         };
+        // A scratch volume an earlier, interrupted restore of this cluster
+        // could not remove. No other destructive restore of it is running
+        // (one per service at a time), so none of these is in use.
+        let leftovers = crate::externalsvc::restore_helper::remove_restore_scratch_volumes(
+            &docker,
+            &fence_target,
+        )
+        .await;
+        if !leftovers.is_empty() {
+            info!(
+                service_id = service.id,
+                volumes = ?leftovers,
+                "Restore: removed scratch volumes an earlier restore of this cluster left behind"
+            );
+        }
         let staged = node::stage_cluster_backup(&docker, &stage, &|| gate.is_cancelled())
             .await
-            .map_err(|error| untouched(step::STAGE, error.to_string()))?;
+            .map_err(|error| {
+                with_unfenced_helper(untouched(step::STAGE, error.to_string()), &error)
+            })?;
         info!(
             service_id = service.id,
             system_identifier = %staged.system_identifier,
@@ -477,9 +511,10 @@ impl ExternalServiceManager {
         )
         .await
         {
-            return Err(self
-                .failed_after_teardown(service, step::SEED, error, OUTCOME_REPLACED)
-                .await);
+            let failed = self
+                .failed_after_teardown(service, step::SEED, &error, OUTCOME_REPLACED)
+                .await;
+            return Err(with_unfenced_helper(failed, &error));
         }
 
         // ---- rebuild, elect and verify ----
@@ -572,7 +607,8 @@ impl ExternalServiceManager {
         reason: impl std::fmt::Display,
         outcome: &str,
     ) -> ExternalServiceError {
-        let status = match self.mark_cluster_restore_failed(service.id).await {
+        let reason = reason.to_string();
+        let status = match self.mark_cluster_restore_failed(service.id, &reason).await {
             Ok(()) => "The service is marked failed.".to_string(),
             Err(error) => format!(
                 "Marking the service failed did not succeed either ({error}), so it may still \
@@ -669,11 +705,18 @@ impl ExternalServiceManager {
     pub(super) async fn mark_cluster_restore_failed(
         &self,
         service_id: i32,
+        reason: &str,
     ) -> Result<(), sea_orm::DbErr> {
         let result = external_services::Entity::update_many()
             .col_expr(
                 external_services::Column::Status,
                 sea_orm::sea_query::Expr::value("failed"),
+            )
+            // What the service page shows: this restore's failure, not an
+            // older initialization error.
+            .col_expr(
+                external_services::Column::ErrorMessage,
+                sea_orm::sea_query::Expr::value(format!("In-place restore failed: {reason}")),
             )
             .col_expr(
                 external_services::Column::UpdatedAt,
@@ -780,7 +823,33 @@ impl ExternalServiceManager {
         self.await_restored_standbys(service, seed, standbys, RESTORED_STANDBYS_DEADLINE)
             .await?;
         self.await_restored_primary(service, seed, step::VERIFY, RESTORED_VERIFY_DEADLINE)
-            .await
+            .await?;
+        // The primary check can take a while: every standby must still be
+        // a healthy secondary after it. A short window remains between this
+        // read and the `running` write, as for the identifier check.
+        let health = self.cluster_health(service).await;
+        match restored_standbys_verdict(&health, standbys) {
+            RestoredStandbys::Joined => Ok(()),
+            RestoredStandbys::Down(member) => Err(restore_failed(
+                service,
+                step::VERIFY,
+                format!(
+                    "standby '{member}' stopped after it had joined the restored primary '{}'",
+                    seed.container_name
+                ),
+                OUTCOME_STANDBY_MISSING,
+            )),
+            RestoredStandbys::Waiting(states) => Err(restore_failed(
+                service,
+                step::VERIFY,
+                format!(
+                    "a standby of the restored primary '{}' stopped being a healthy secondary \
+                     during the final check ({states})",
+                    seed.container_name
+                ),
+                OUTCOME_STANDBY_MISSING,
+            )),
+        }
     }
 
     /// Wait until every one of `standbys` is a healthy `secondary` of the
@@ -840,6 +909,32 @@ impl ExternalServiceManager {
             }
         }
     }
+}
+
+/// The id of the in-place restore run (`in_place`, or `pitr` without a new
+/// service name, both still `pending` or `running`) that owns `service_id`,
+/// if any. The same selection the restore service uses to serialize
+/// destructive restores per service.
+pub(super) async fn active_in_place_restore_run<C: sea_orm::ConnectionTrait>(
+    conn: &C,
+    service_id: i32,
+) -> Result<Option<i32>, sea_orm::DbErr> {
+    use sea_orm::Condition;
+    use temps_entities::restore_runs::{Column, Entity};
+    Ok(Entity::find()
+        .filter(Column::SourceServiceId.eq(service_id))
+        .filter(Column::Status.is_in(["pending", "running"]))
+        .filter(
+            Condition::any().add(Column::Mode.eq("in_place")).add(
+                Condition::all()
+                    .add(Column::Mode.eq("pitr"))
+                    .add(Column::TargetServiceName.is_null()),
+            ),
+        )
+        .order_by_desc(Column::Id)
+        .one(conn)
+        .await?
+        .map(|run| run.id))
 }
 
 impl ExternalServiceManager {
@@ -1099,6 +1194,16 @@ mod tests {
         let values = format!("{:?}", statement.values);
         assert!(values.contains("\"failed\""), "{values}");
         assert!(values.contains("42"), "{values}");
+        // The service page shows this restore's failure.
+        assert!(
+            statement.sql.contains("\"error_message\""),
+            "{}",
+            statement.sql
+        );
+        assert!(
+            values.contains("In-place restore failed: copy failed"),
+            "{values}"
+        );
     }
 
     /// A database error while marking the service failed is logged, never
@@ -1237,6 +1342,112 @@ mod tests {
         assert!(
             format!("{:?}", log[0].statements()[update].values).contains("\"creating\""),
             "{sql:?}"
+        );
+    }
+
+    #[test]
+    fn a_helper_that_was_not_fenced_marks_the_restore_error() {
+        let unfenced = node::ClusterRestoreNodeError::NotFenced {
+            service_id: 42,
+            service: "orders".to_string(),
+            helper: "temps-restore-seed-x".to_string(),
+            reason: "stopping it failed".to_string(),
+        };
+        let error = with_unfenced_helper(
+            restore_failed(&cluster_service(), step::SEED, &unfenced, OUTCOME_REPLACED),
+            &unfenced,
+        );
+        assert!(matches!(
+            error,
+            ExternalServiceError::ClusterRestoreFailed {
+                helper_not_stopped: true,
+                ..
+            }
+        ));
+        let stopped = node::ClusterRestoreNodeError::TimedOut {
+            service_id: 42,
+            service: "orders".to_string(),
+            step: "fetch".to_string(),
+            deadline_secs: 5,
+        };
+        let error = with_unfenced_helper(
+            restore_failed(&cluster_service(), step::STAGE, &stopped, OUTCOME_UNTOUCHED),
+            &stopped,
+        );
+        assert!(matches!(
+            error,
+            ExternalServiceError::ClusterRestoreFailed {
+                helper_not_stopped: false,
+                ..
+            }
+        ));
+    }
+
+    fn restore_run(id: i32, mode: &str) -> temps_entities::restore_runs::Model {
+        temps_entities::restore_runs::Model {
+            id,
+            source_backup_id: Some(3),
+            source_service_id: 42,
+            target_service_id: Some(42),
+            target_service_name: None,
+            mode: mode.to_string(),
+            status: "running".to_string(),
+            phase: "restore".to_string(),
+            recovery_target: None,
+            parameter_overrides: serde_json::json!({}),
+            resume_token: None,
+            log_id: "restore-x".to_string(),
+            error_message: None,
+            attempt: 1,
+            started_at: None,
+            finished_at: None,
+            created_by: 1,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            cancel_requested_at: None,
+            cancel_requested_by: None,
+            restored_login_encrypted: None,
+            restored_inventory: None,
+        }
+    }
+
+    /// The restore marks the cluster `creating` before it tears it down; a
+    /// Retry while it runs would rebuild it without the restored member.
+    #[tokio::test]
+    async fn retry_is_refused_while_an_in_place_restore_owns_the_cluster() {
+        use sea_orm::TransactionTrait;
+        let mut creating = cluster_service();
+        creating.status = "creating".to_string();
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![creating]])
+                .append_query_results([vec![restore_run(77, "in_place")]])
+                .into_connection(),
+        );
+        let manager = mock_service_manager_with_db(db.clone());
+        let lock = db.begin().await.expect("begin");
+        let refused = manager.claim_cluster_retry(&lock, 42, &[]).await;
+        drop(lock);
+        drop(manager);
+        let error = refused.expect_err("an active in-place restore refuses Retry");
+        assert!(
+            matches!(
+                &error,
+                ExternalServiceError::ParameterValidationFailed { service_id: 42, reason }
+                    if reason.contains("restore run 77")
+            ),
+            "{error:?}"
+        );
+        let sql = statements(&transaction_log(db));
+        let run_query = sql
+            .iter()
+            .find(|s| s.contains("\"restore_runs\""))
+            .unwrap_or_else(|| panic!("restore runs are checked: {sql:?}"));
+        assert!(run_query.contains("\"source_service_id\""), "{run_query}");
+        assert!(run_query.contains("\"status\" IN"), "{run_query}");
+        assert!(
+            !sql.iter().any(|s| s.contains("FROM \"service_members\"")),
+            "nothing past the check is read: {sql:?}"
         );
     }
 

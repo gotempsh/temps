@@ -71,17 +71,33 @@ if ! gosu postgres "$BIN/pg_ctl" -D "$PGDATA" -l "$RUN/postgres.log" -w -t "${TE
   tail -n 30 "$RUN/postgres.log" >&2 || true
   fail "PostgreSQL did not start on the fetched backup (see its log above): the backup cannot be restored" 67
 fi
-# template1 exists in every cluster, while `postgres` may have been dropped
-# or renamed; none of these queries depends on the database it runs in.
+# None of these queries depends on the database it runs in, but a backup
+# may have dropped `postgres` or made template1 refuse connections: use the
+# first of the two that accepts one, and say so when neither ever does.
+DB=
 ask() {
-  gosu postgres "$BIN/psql" -X -At -h "$RUN" -p 5432 -U postgres -d template1 -c "$1"
+  gosu postgres "$BIN/psql" -X -At -h "$RUN" -p 5432 -U postgres -d "$DB" -c "$1"
 }
 waited=0
-until [ "$(ask 'SELECT pg_is_in_recovery()' 2>/dev/null)" = "f" ]; do
+recovering=
+while :; do
+  recovering=
+  for candidate in postgres template1; do
+    if recovering=$(gosu postgres "$BIN/psql" -X -At -h "$RUN" -p 5432 -U postgres -d "$candidate" \
+      -c 'SELECT pg_is_in_recovery()' 2>/dev/null); then
+      DB=$candidate
+      break
+    fi
+    recovering=
+  done
+  [ "$recovering" = "f" ] && break
   waited=$((waited + 1))
   if [ "$waited" -gt "${TEMPS_RECOVERY_WAIT_SECS:-1800}" ]; then
     tail -n 30 "$RUN/postgres.log" >&2 || true
     gosu postgres "$BIN/pg_ctl" -D "$PGDATA" -m immediate -w stop >/dev/null 2>&1 || true
+    if [ -z "$DB" ]; then
+      fail "PostgreSQL on the fetched backup accepted no connection to the postgres or template1 database within ${waited}s" 68
+    fi
     fail "PostgreSQL was still recovering the fetched backup after ${waited}s" 68
   fi
   sleep 1
