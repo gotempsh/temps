@@ -1,0 +1,52 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+import type { ApiKeyResponse } from '@/api/client'
+import type { StatusTone } from '@temps-sdk/ds'
+
+/**
+ * The badge for a key's status. The server computes `status` with the rule
+ * validation uses, so a key past its expiry reads "Expired" even while it is
+ * still enabled; the console never derives it from `is_active` itself.
+ */
+export function apiKeyStatusDisplay(key: Pick<ApiKeyResponse, 'status'>): {
+  tone: StatusTone
+  label: string
+} {
+  switch (key.status) {
+    case 'active':
+      return { tone: 'ok', label: 'Active' }
+    case 'expired':
+      return { tone: 'error', label: 'Expired' }
+    case 'inactive':
+      return { tone: 'idle', label: 'Inactive' }
+  }
+}
+
+/** How a key's expiry date is emphasised, from the server's flags. */
+export type ApiKeyExpiryTone = 'expired' | 'expiring-soon' | 'normal'
+
+export function apiKeyExpiryTone(
+  key: Pick<ApiKeyResponse, 'status' | 'expiring_soon'>
+): ApiKeyExpiryTone {
+  if (key.status === 'expired') return 'expired'
+  if (key.expiring_soon) return 'expiring-soon'
+  return 'normal'
+}
+
+export const API_KEY_EXPIRY_TONE_CLASS: Record<ApiKeyExpiryTone, string> = {
+  expired: 'text-destructive',
+  'expiring-soon': 'text-warning-strong',
+  normal: '',
+}
+
+/** `admin` → "Admin", `platform_admin` → "Platform admin", `custom` → "Custom". */
+export function apiKeyRoleLabel(roleType: string): string {
+  const words = roleType.replace(/_/g, ' ').trim()
+  if (words === '') return roleType
+  return words.charAt(0).toUpperCase() + words.slice(1)
+}
+
+export function permissionCountLabel(count: number): string {
+  return `${count} ${count === 1 ? 'permission' : 'permissions'}`
+}

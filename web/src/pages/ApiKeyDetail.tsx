@@ -22,6 +22,10 @@ import {
 } from '@/api/client/@tanstack/react-query.gen'
 import { deleteApiKey, activateApiKey, deactivateApiKey } from '@/api/client'
 import { useApiKeyPermissions } from '@/components/api-keys/useApiKeyPermissions'
+import {
+  apiKeyRoleLabel,
+  apiKeyStatusDisplay,
+} from '@/components/api-keys/api-key-display'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { isVerifiedNotFound } from '@/lib/read-failure'
 import { invalidateApiKeyQueries } from '@/lib/api-key-queries'
@@ -34,7 +38,6 @@ import {
   fmtDateTime,
   fmtRelativeTime,
   type DetailFact,
-  type StatusTone,
 } from '@temps-sdk/ds'
 import { ArrowLeft, Check, Key, Shield, Trash2, X } from 'lucide-react'
 import { toast } from 'sonner'
@@ -78,15 +81,6 @@ function PermissionsDisplay({ permissions }: PermissionsDisplayProps) {
   )
 }
 
-function apiKeyVerdict(apiKey: { is_active: boolean }): {
-  tone: StatusTone
-  label: string
-} {
-  return apiKey.is_active
-    ? { tone: 'ok', label: 'Active' }
-    : { tone: 'idle', label: 'Inactive' }
-}
-
 function apiKeyFacts(apiKey: {
   id: number
   role_type: string
@@ -98,8 +92,7 @@ function apiKeyFacts(apiKey: {
     { label: 'ID', value: <span className="font-mono">{apiKey.id}</span> },
     {
       label: 'Access level',
-      value:
-        apiKey.role_type === 'custom' ? 'Custom Permissions' : apiKey.role_type,
+      value: apiKeyRoleLabel(apiKey.role_type),
     },
     {
       label: 'Created',
@@ -273,7 +266,7 @@ export default function ApiKeyDetail() {
     )
   }
 
-  const verdict = apiKeyVerdict(apiKey)
+  const verdict = apiKeyStatusDisplay(apiKey)
 
   return (
     <Detail
