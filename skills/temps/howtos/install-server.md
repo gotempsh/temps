@@ -425,9 +425,14 @@ if ! grep -q '^TEMPS_CLICKHOUSE_URL=' "$env"; then
   printf 'TEMPS_CLICKHOUSE_URL="http://127.0.0.1:%s"\nTEMPS_CLICKHOUSE_DATABASE="temps"\nTEMPS_CLICKHOUSE_USER="temps"\nTEMPS_CLICKHOUSE_PASSWORD="%s"\n' \
     "$port" "$pw" >> "$env"
 fi
+url=$(sed -n 's/^TEMPS_CLICKHOUSE_URL="\(.*\)"$/\1/p' "$env")
+key=$(sed -n 's/^TEMPS_CLICKHOUSE_PASSWORD="\(.*\)"$/\1/p' "$env")
 for i in $(seq 1 60); do
-  # clickhouse-client reads the password from the container's environment.
-  if docker exec "$name" clickhouse-client --user temps --database temps --query 'SELECT 1' >/dev/null 2>&1; then
+  # Over HTTP on the published port, as Temps connects: a first start runs a
+  # temporary server inside the container that answers before this port does.
+  # The password reaches curl on stdin, never on its command line.
+  if printf 'X-ClickHouse-User: temps\nX-ClickHouse-Key: %s\n' "$key" |
+    curl -sf -m 3 -H @- "$url/?database=temps&query=SELECT%201" 2>/dev/null | grep -qx 1; then
     echo "clickhouse=ready"; exit 0
   fi
   sleep 2
@@ -437,7 +442,10 @@ echo "clickhouse=failed not ready after two minutes"; exit 1
 
 Expect `clickhouse=ready`. If an earlier piece is in the way, tell the user as
 in step 1. Otherwise show the user `docker logs --tail 40 temps-clickhouse` and
-stop: do not go on without ClickHouse unless they ask to.
+stop: do not go on without ClickHouse unless they ask to. If they do, remove
+its four settings, which the script has already written, keeping the
+database's: `sed -i '/^TEMPS_CLICKHOUSE_/d' /etc/temps/temps.env`. Leave the
+container and its volume for them to remove.
 
 ## 4. Binary
 
@@ -549,14 +557,16 @@ for i in $(seq 1 45); do
   sleep 2
 done
 echo "service=$([ -n "${ready:-}" ] && echo ready || echo failed)"
+# This run of the service, from its start: what it logged once at startup.
+journal() { journalctl -u temps --no-pager _SYSTEMD_INVOCATION_ID="$(systemctl show -p InvocationID --value temps)"; }
 if grep -q '^TEMPS_CLICKHOUSE_URL=' /etc/temps/temps.env; then
-  if journalctl -u temps -n 400 --no-pager | grep -q 'ClickHouse backend enabled'; then
+  if journal | grep -q 'ClickHouse backend enabled'; then
     echo "clickhouse=on"
   else
     echo "clickhouse=off"
   fi
 fi
-if journalctl -u temps -n 400 --no-pager | grep -q 'on-demand TLS enabled: certificate manager started'; then
+if journal | grep -q 'on-demand TLS enabled: certificate manager started'; then
   echo "certificates=on"
 else
   echo "certificates=off"
@@ -567,7 +577,7 @@ fi
 |---|---|
 | `service=ready` | Show the user `journalctl -u temps -n 40 --no-pager`. |
 | `certificates=on` (`off` on a private install or a private network) | On a public address, stop and show the same lines. |
-| `clickhouse=on` (absent when the user chose no ClickHouse) | Show the user the lines of `journalctl -u temps -n 400 --no-pager` that mention ClickHouse. |
+| `clickhouse=on` (absent when the user chose no ClickHouse) | Show the user the lines of this run's journal that mention ClickHouse: `journalctl -u temps --no-pager _SYSTEMD_INVOCATION_ID=$(systemctl show -p InvocationID --value temps) \| grep -i clickhouse`. |
 
 ## 7. Certificate (public address)
 

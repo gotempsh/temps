@@ -12,6 +12,7 @@ import { join } from 'node:path'
 import { StartError as StartErrorClass, localPaths, type LocalState } from './runtime.js'
 import {
   acquireLock,
+  clickhouseAnswers,
   deleteLocalData,
   destroySandboxes,
   ensureClickHouse,
@@ -34,6 +35,7 @@ import {
   verifyArchiveOrigin,
   withLock,
   writeState,
+  type ClickHouseProbe,
   type DockerRunner,
   type OriginDeps,
   type RunResult,
@@ -730,13 +732,16 @@ function fakeDocker(replies: Partial<Record<string, (args: readonly string[]) =>
 describe('ClickHouse for temps start', () => {
   const state: LocalState = { ...STATE, clickhousePort: 58124, clickhousePassword: 'ch-secret-77' }
   const quick = { timeoutMs: 50, pollMs: 1 }
+  const answers: ClickHouseProbe = async () => true
 
   test('a first start pulls the pinned image and runs it on loopback, the password only in the environment', async () => {
     const docker = fakeDocker({
       inspect: () => ({ code: 1, stderr: 'No such object' }),
       'image inspect': () => ({ code: 1 }),
     })
-    expect(await ensureClickHouse(state, docker.runner, quick)).toEqual({ created: true, pulled: true })
+    const asked: [number, string][] = []
+    const probe: ClickHouseProbe = async (port, password) => (asked.push([port, password]), true)
+    expect(await ensureClickHouse(state, docker.runner, quick, probe)).toEqual({ created: true, pulled: true })
     const run = docker.calls.find((call) => call.args[0] === 'run')
     expect(run?.args).toContain('127.0.0.1:58124:8123')
     expect(run?.args).toContain('temps-local-clickhouse-data:/var/lib/clickhouse')
@@ -745,31 +750,51 @@ describe('ClickHouse for temps start', () => {
     expect(run?.env).toEqual({ CLICKHOUSE_PASSWORD: 'ch-secret-77' })
     for (const call of docker.calls) expect(call.args.join(' ')).not.toContain('ch-secret-77')
     expect(docker.commands()).toContain('pull --quiet')
-    expect(docker.commands().at(-1)).toBe('exec temps-local-clickhouse')
+    // Readiness is asked of the published port, with the state's password.
+    expect(asked).toEqual([[58124, 'ch-secret-77']])
   })
 
   test('a stopped container is started, not recreated', async () => {
     const docker = fakeDocker({ inspect: () => ({ stdout: 'false\n' }) })
-    expect(await ensureClickHouse(state, docker.runner, quick)).toEqual({ created: false, pulled: false })
-    expect(docker.commands()).toEqual(['inspect --format', 'start temps-local-clickhouse', 'exec temps-local-clickhouse'])
+    expect(await ensureClickHouse(state, docker.runner, quick, answers)).toEqual({ created: false, pulled: false })
+    expect(docker.commands()).toEqual(['inspect --format', 'start temps-local-clickhouse'])
   })
 
   test('a container that never answers fails with its last log lines', async () => {
     const docker = fakeDocker({
       inspect: () => ({ stdout: 'true\n' }),
-      exec: () => ({ code: 210, stderr: 'Connection refused' }),
       logs: () => ({ stdout: 'Code: 210. DB::NetException' }),
     })
-    const error = await ensureClickHouse(state, docker.runner, quick).then(() => null, (e: unknown) => e)
+    const error = await ensureClickHouse(state, docker.runner, quick, async () => false).then(() => null, (e: unknown) => e)
     expect(error).toBeInstanceOf(StartErrorClass)
     expect((error as StartErrorClass).reason).toBe('not_ready')
     expect((error as Error).message).toContain('temps-local-clickhouse did not answer')
     expect((error as Error).message).toContain('DB::NetException')
   })
 
+  test('the probe asks the published port with the user and password in headers', async () => {
+    const seen: string[] = []
+    const server = createHttpServer((req, res) => {
+      seen.push(`${req.url} ${req.headers['x-clickhouse-user']} ${req.headers['x-clickhouse-key']}`)
+      const ok = req.headers['x-clickhouse-key'] === 'ch-secret-77'
+      res.writeHead(ok ? 200 : 516).end(ok ? '1\n' : 'Code: 516. Authentication failed')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const port = (server.address() as AddressInfo).port
+    try {
+      expect(await clickhouseAnswers(port, 'ch-secret-77')).toBe(true)
+      expect(await clickhouseAnswers(port, 'wrong')).toBe(false)
+      expect(seen[0]).toBe('/?database=temps&query=SELECT%201 temps ch-secret-77')
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
+    // Nothing listening yet, as while the image's temporary server runs.
+    expect(await clickhouseAnswers(port, 'ch-secret-77')).toBe(false)
+  })
+
   test('a state without ClickHouse settings is refused before docker is touched', async () => {
     const docker = fakeDocker({})
-    await expect(ensureClickHouse(STATE, docker.runner, quick)).rejects.toThrow(/no ClickHouse port or password/)
+    await expect(ensureClickHouse(STATE, docker.runner, quick, answers)).rejects.toThrow(/no ClickHouse port or password/)
     expect(docker.calls).toHaveLength(0)
   })
 

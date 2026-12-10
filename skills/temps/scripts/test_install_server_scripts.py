@@ -375,7 +375,7 @@ ENV_PATH = "/etc/temps/temps.env"
 # A stand-in for docker that keeps the one container it knows in files:
 # `state/container` (its id), `state/password` and `state/port`. `docker run`
 # records its arguments and the CLICKHOUSE_PASSWORD it was given in its
-# environment; READY=0 makes clickhouse-client fail.
+# environment.
 FAKE_DOCKER = r"""
 state="$STATE"
 case "$1" in
@@ -395,9 +395,25 @@ case "$1" in
       case "$arg" in 127.0.0.1:*:8123) echo "$arg" | cut -d: -f2 > "$state/port" ;; esac
     done
     echo c0ffee > "$state/container"; touch "$state/volume"; exit 0 ;;
-  exec) [ "${READY:-1}" = 1 ]; exit ;;
 esac
 exit 1
+"""
+
+# A stand-in for curl that answers ClickHouse's HTTP port the container
+# publishes: `1` for the user and password it was started with, read from the
+# headers on stdin, and nothing (exit 22) while READY=0 or for anything else.
+# It records its arguments in `state/curl`.
+FAKE_CURL = r"""
+state="$STATE"
+echo "$*" >> "$state/curl"
+headers=$(cat)
+[ "${READY:-1}" = 1 ] || exit 22
+url="http://127.0.0.1:$(cat "$state/port")/?database=temps&query=SELECT%201"
+for arg in "$@"; do last=$arg; done
+[ "$last" = "$url" ] || exit 22
+printf '%s\n' "$headers" | grep -qx 'X-ClickHouse-User: temps' || exit 22
+printf '%s\n' "$headers" | grep -qx "X-ClickHouse-Key: $(cat "$state/password")" || exit 22
+echo 1
 """
 
 
@@ -417,6 +433,7 @@ class ClickHouseTests(unittest.TestCase):
         self.env = self.sandbox.file("temps.env", 'TEMPS_DATABASE_URL="postgresql://x"\n')
         self.script = body.replace(ENV_PATH, str(self.env))
         write_stub(self.sandbox.bin, "docker", FAKE_DOCKER)
+        write_stub(self.sandbox.bin, "curl", FAKE_CURL)
         # `ss` lists a listener on every port named in BUSY.
         write_stub(
             self.sandbox.bin,
@@ -456,6 +473,9 @@ class ClickHouseTests(unittest.TestCase):
         )
         # The database URL written before it is kept.
         self.assertTrue(self.env.read_text().startswith('TEMPS_DATABASE_URL="postgresql://x"\n'))
+        # Readiness is asked of the published port with the password on
+        # stdin, never on curl's command line.
+        self.assertNotIn("0123abcd", (self.state / "curl").read_text())
 
     def test_a_taken_port_moves_to_the_next_free_one(self):
         result = self.run_step(BUSY="8123 8124")
@@ -473,6 +493,7 @@ class ClickHouseTests(unittest.TestCase):
         self.assertIn("start temps-clickhouse", (self.state / "calls").read_text())
         self.assertEqual(self.settings()["TEMPS_CLICKHOUSE_PASSWORD"], "from-the-container")
         self.assertEqual(self.settings()["TEMPS_CLICKHOUSE_URL"], "http://127.0.0.1:8130")
+        self.assertIn("clickhouse=ready", result.stdout)
 
     def test_settings_already_written_are_not_written_twice(self):
         self.assertEqual(self.run_step().returncode, 0)
@@ -503,15 +524,28 @@ class ClickHouseServiceCheckTests(unittest.TestCase):
         self.sandbox = Sandbox()
         self.addCleanup(self.sandbox.close)
         body = blocks(section("6. Service"), "sh")[0]
-        start = body.index("if grep -q '^TEMPS_CLICKHOUSE_URL='")
-        end = body.index("\nfi\n", start) + len("\nfi\n")
+        start = body.index("journal() {")
+        check = body.index("if grep -q '^TEMPS_CLICKHOUSE_URL='", start)
+        end = body.index("\nfi\n", check) + len("\nfi\n")
         self.env = self.sandbox.root / "temps.env"
         self.script = body[start:end].replace(ENV_PATH, str(self.env))
-        write_stub(self.sandbox.bin, "journalctl", 'printf "%s\\n" "$LOG"\n')
+        write_stub(
+            self.sandbox.bin,
+            "systemctl",
+            '[ "$*" = "show -p InvocationID --value temps" ] && echo 5eed; exit 0\n',
+        )
+        # Only this run of the service is searched, from its start: LOG for
+        # this invocation's id, OLD for anything else (an earlier run).
+        write_stub(
+            self.sandbox.bin,
+            "journalctl",
+            'case " $* " in *" -n "*) echo "journalctl: limited" >&2; exit 2 ;; esac\n'
+            'case " $* " in *" _SYSTEMD_INVOCATION_ID=5eed "*) printf "%s\\n" "$LOG" ;; *) printf "%s\\n" "${OLD:-}" ;; esac\n',
+        )
 
-    def check(self, env_text: str, log: str) -> str:
+    def check(self, env_text: str, log: str, old: str = "") -> str:
         self.env.write_text(env_text)
-        result = self.sandbox.run(self.script, LOG=log)
+        result = self.sandbox.run(self.script, LOG=log, OLD=old)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout
 
@@ -526,6 +560,14 @@ class ClickHouseServiceCheckTests(unittest.TestCase):
         out = self.check(
             'TEMPS_CLICKHOUSE_URL="http://127.0.0.1:8123"\n',
             "Proxy/request logs: TimescaleDB backend (default)",
+        )
+        self.assertEqual(out, "clickhouse=off\n")
+
+    def test_an_earlier_run_of_the_service_does_not_count(self):
+        out = self.check(
+            'TEMPS_CLICKHOUSE_URL="http://127.0.0.1:8123"\n',
+            "Proxy/request logs: TimescaleDB backend (default)",
+            old="Proxy/request logs: ClickHouse backend enabled (TEMPS_CLICKHOUSE_* configured)",
         )
         self.assertEqual(out, "clickhouse=off\n")
 

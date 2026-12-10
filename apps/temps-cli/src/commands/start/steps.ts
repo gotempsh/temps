@@ -735,16 +735,37 @@ export async function ensureDatabase(state: LocalState): Promise<{ created: bool
   )
 }
 
+/** Whether ClickHouse answers a query on `port` with `password`. Tests pass a stand-in. */
+export type ClickHouseProbe = (port: number, password: string) => Promise<boolean>
+
 /**
- * Start the local ClickHouse, creating it on first run, and wait until it
- * answers. Like the database, its password reaches `docker run` through the
- * environment only. `clickhouse-client` inside the container reads the
- * password from the container's own environment.
+ * Ask ClickHouse's HTTP port on the host for `SELECT 1`, as the server will
+ * connect. A probe inside the container is not enough: on a first start the
+ * image runs a temporary server there to create the user and database, which
+ * answers before the published port does. The password travels in a header.
+ */
+export const clickhouseAnswers: ClickHouseProbe = async (port, password) => {
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/?database=${CLICKHOUSE_DATABASE}&query=SELECT%201`, {
+      headers: { 'X-ClickHouse-User': CLICKHOUSE_USER, 'X-ClickHouse-Key': password },
+      signal: AbortSignal.timeout(3_000),
+    })
+    return response.ok && (await response.text()).trim() === '1'
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Start the local ClickHouse, creating it on first run, and wait until its
+ * published port answers a query. Like the database, its password reaches
+ * `docker run` through the environment only.
  */
 export async function ensureClickHouse(
   state: LocalState,
   dockerRun: DockerRunner = docker,
   wait: { timeoutMs: number; pollMs: number } = { timeoutMs: 90_000, pollMs: 250 },
+  probe: ClickHouseProbe = clickhouseAnswers,
 ): Promise<{ created: boolean; pulled: boolean }> {
   const clickhouse = clickhouseOf(state)
   if (!clickhouse) {
@@ -791,11 +812,7 @@ export async function ensureClickHouse(
 
   const deadline = Date.now() + wait.timeoutMs
   do {
-    const ready = await dockerRun(
-      ['exec', CLICKHOUSE_CONTAINER, 'clickhouse-client', '--user', CLICKHOUSE_USER, '--database', CLICKHOUSE_DATABASE, '--query', 'SELECT 1'],
-      { timeoutMs: 10_000 },
-    )
-    if (ready.code === 0) return { created, pulled }
+    if (await probe(clickhouse.port, clickhouse.password)) return { created, pulled }
     await new Promise((resolve) => setTimeout(resolve, wait.pollMs))
   } while (Date.now() < deadline)
   const logs = await dockerRun(['logs', '--tail', '20', CLICKHOUSE_CONTAINER])
