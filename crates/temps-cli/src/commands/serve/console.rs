@@ -2199,6 +2199,15 @@ pub struct ConsoleApiParams {
     /// The reachability observer's one-time challenges (#2003), shared with
     /// the proxy in this process. Registered before the plugins so the
     /// public-reach plugin finds it; `None` when the proxy runs elsewhere.
+    ///
+    /// **This is the category of object the shared-slot guardrail above says
+    /// requires review, not an exception to it.** The proxy answers
+    /// `/.well-known/temps-reach/<token>` from this store before routing, so
+    /// it changes what a request receives. Its bounds: at most eight
+    /// pending challenges, 60 s each, answered once by compare-and-swap,
+    /// random 256-bit tokens compared in constant time, nothing answered
+    /// while the store is empty. It is wired this way pending a security
+    /// review, and is not a precedent for sharing further objects without one.
     pub reach_challenges: Option<Arc<temps_core::public_reach::ReachChallenges>>,
 }
 
