@@ -1023,6 +1023,12 @@ mod tests {
         use sea_orm::{ActiveModelTrait, Set};
         use tower::ServiceExt;
 
+        if !temps_test_utils::external_database_configured()
+            && !temps_test_utils::docker_available().await
+        {
+            eprintln!("Skipping cross-user API key lifecycle: database unavailable");
+            return;
+        }
         let db = temps_test_utils::TestDatabase::with_migrations()
             .await
             .unwrap();
