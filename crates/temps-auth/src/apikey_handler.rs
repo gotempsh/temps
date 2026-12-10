@@ -20,8 +20,8 @@ use crate::ai_harness::{
     AiHarnessCredential, AiHarnessCredentialKind, AiHarnessState, AiHarnessStatusResponse,
 };
 use crate::apikey_handler_types::{
-    ApiKeyListResponse, ApiKeyResponse, CreateApiKeyRequest, CreateApiKeyResponse,
-    UpdateApiKeyRequest,
+    ApiKeyListResponse, ApiKeyResponse, ApiKeyStatus, ApiKeySummary, CreateApiKeyRequest,
+    CreateApiKeyResponse, UpdateApiKeyRequest,
 };
 use crate::audit::{
     ApiKeyCreatedAudit, ApiKeyDeletedAudit, ApiKeyRotatedAudit, ApiKeyUpdatedAudit,
@@ -644,6 +644,8 @@ pub async fn get_ai_harness_status(
             ApiKeyResponse,
             CreateApiKeyResponse,
             ApiKeyListResponse,
+            ApiKeyStatus,
+            ApiKeySummary,
             ListApiKeysQuery,
             AvailablePermissions,
             AiHarnessStatusResponse,
