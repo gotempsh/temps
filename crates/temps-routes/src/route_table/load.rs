@@ -100,6 +100,10 @@ struct AssembledRoutes {
     snapshot: Arc<RouteTableSnapshot>,
     sleeping_environments: Vec<SleepingEnvironmentEntry>,
     environments_cache: HashMap<i32, Arc<environments::Model>>,
+    /// Whether the path routes were read now. When their read fails the
+    /// previous snapshot's are kept, with the backends they pointed at then,
+    /// so the reload must not count as having applied a route change.
+    path_routes_reloaded: bool,
 }
 
 /// The pin for a custom route upstream, or `None` for an IP literal, which is
@@ -322,6 +326,7 @@ impl CachedPeerTable {
             snapshot: new_snapshot,
             sleeping_environments,
             environments_cache,
+            path_routes_reloaded,
         } = self.assemble_snapshot(state).await?;
         self.record_silent_nodes(silent_nodes);
 
@@ -369,7 +374,19 @@ impl CachedPeerTable {
 
         self.route_snapshot.store(new_snapshot);
         self.publish_private_view();
-        self.record_applied_route_change(route_change);
+        // Kept path routes may still select a retired replica: report the
+        // change applied only once every backend-bearing view was read now,
+        // so a separate proxy keeps reporting the previous change (and its
+        // next tick retries the reload) instead of approving the teardown.
+        if path_routes_reloaded {
+            self.record_applied_route_change(route_change);
+        } else if route_change.is_some() {
+            warn!(
+                route_change = ?route_change,
+                "Route table reloaded with the previous path routes; not reporting the route \
+                 change as applied until they load"
+            );
+        }
 
         if !sleeping_environments.is_empty() {
             info!(
@@ -2635,14 +2652,17 @@ impl CachedPeerTable {
         // log the error and carry forward the previous snapshot's path routes
         // (empty if none) rather than failing the whole reload. A subsequent
         // reload after the migration will pick them up.
-        let path_routes = match self.load_path_routes(&routes, &primary_route_hosts).await {
-            Ok(pr) => pr,
+        let (path_routes, path_routes_reloaded) = match self
+            .load_path_routes(&routes, &primary_route_hosts)
+            .await
+        {
+            Ok(pr) => (pr, true),
             Err(e) => {
                 tracing::warn!(
                     error = %e,
                     "failed to load path routes; keeping previous snapshot (will retry on next reload)"
                 );
-                self.route_snapshot.load().path_routes.clone()
+                (self.route_snapshot.load().path_routes.clone(), false)
             }
         };
 
@@ -2738,6 +2758,7 @@ impl CachedPeerTable {
             snapshot: new_snapshot,
             sleeping_environments,
             environments_cache,
+            path_routes_reloaded,
         })
     }
 }

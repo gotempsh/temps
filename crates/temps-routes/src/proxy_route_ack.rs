@@ -10,14 +10,19 @@
 //! be routing to it: a failed `NOTIFY` was only logged, and PostgreSQL does
 //! not replay one to a session that was reconnecting.
 //!
-//! Every [`ACK_INTERVAL`] this task:
+//! Two tasks run every [`ACK_INTERVAL`], independently of each other:
 //!
-//! 1. reads the latest route change (`route_change_seq`);
-//! 2. reloads the routes when the table has not applied it yet, so a missed
-//!    `NOTIFY` is recovered within seconds instead of at the listener's idle
-//!    reload;
-//! 3. writes the table's applied change and a heartbeat to its row in
-//!    `proxy_route_state`.
+//! - the heartbeat writes the change the table has published and a fresh
+//!   `heartbeat_at` to this process's row in `proxy_route_state`;
+//! - the catch-up reads the latest route change (`route_change_seq`) and
+//!   reloads the routes when the table has not applied it yet, so a missed
+//!   `NOTIFY` is recovered within seconds instead of at the listener's idle
+//!   reload.
+//!
+//! They are separate so a slow reload (custom-route upstreams that time out
+//! can hold one for tens of seconds) never stops the heartbeat: the row keeps
+//! reporting the previous change, and the waiter keeps waiting for this
+//! process instead of taking it for stopped.
 //!
 //! The process that retired a replica takes the next sequence value after
 //! its change committed and waits until every row with a recent heartbeat
@@ -134,8 +139,16 @@ struct AckState {
 
 impl AckState {
     /// Catch up with the latest route change if needed, then record what the
-    /// table has applied and refresh the heartbeat.
+    /// table has applied and refresh the heartbeat: one round of both tasks.
+    #[cfg(test)]
     async fn tick(&self) -> Result<(), AckError> {
+        self.catch_up().await?;
+        self.record().await
+    }
+
+    /// Reload the routes when the table has not applied the latest route
+    /// change.
+    async fn catch_up(&self) -> Result<(), AckError> {
         let process_id = self.process_id;
         let latest = bounded(process_id, "read latest change", async {
             read_route_change(self.db.as_ref())
@@ -165,7 +178,7 @@ impl AckState {
                     reason: error.to_string(),
                 })?;
         }
-        self.record().await
+        Ok(())
     }
 
     /// Delete the rows of processes that stopped long ago. Best effort: a
@@ -251,7 +264,7 @@ async fn bounded<T>(
 /// in-process proxy's reload directly and does not need it.
 pub struct ProxyRouteAck {
     state: Arc<AckState>,
-    task_handle: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    task_handles: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl ProxyRouteAck {
@@ -272,7 +285,7 @@ impl ProxyRouteAck {
                 peer_table,
                 db,
             }),
-            task_handle: std::sync::Mutex::new(None),
+            task_handles: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -281,64 +294,102 @@ impl ProxyRouteAck {
         self.state.process_id
     }
 
-    /// Spawn the acknowledgement loop. Keep `self` alive for the process's
-    /// lifetime: dropping it stops the loop.
+    /// Spawn the heartbeat and catch-up loops. Keep `self` alive for the
+    /// process's lifetime: dropping it stops both.
     pub fn start(&self) {
-        let state = self.state.clone();
-        let handle = tokio::spawn(async move {
-            info!(
-                process_id = %state.process_id,
-                hostname = %state.hostname,
-                pid = state.pid,
-                interval_secs = ACK_INTERVAL.as_secs(),
-                "Reporting applied route changes so retired replicas are stopped only after \
-                 this proxy stops routing to them"
-            );
-            state.prune_stale_rows().await;
-            let failures = FailureLatch::default();
-            let mut interval = tokio::time::interval(ACK_INTERVAL);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                interval.tick().await;
-                match state.tick().await {
-                    Ok(()) => {
-                        if let Some(previous) = failures.record_success() {
-                            info!(
-                                process_id = %state.process_id,
-                                previous_failures = previous,
-                                "Reporting applied route changes recovered"
-                            );
-                        }
-                    }
-                    Err(error) => match failures.record_failure() {
-                        FailureLog::Started => warn!(
-                            "{error}; drains and deploys may wait for this proxy until it \
-                             reports again"
-                        ),
-                        FailureLog::Reminder { consecutive } => error!(
-                            consecutive_failures = consecutive,
-                            "Still failing to report applied route changes: {error}"
-                        ),
-                        FailureLog::Suppressed { consecutive } => debug!(
-                            consecutive_failures = consecutive,
-                            "Failed to report applied route changes: {error}"
-                        ),
-                    },
-                }
-            }
-        });
-        if let Ok(mut guard) = self.task_handle.lock() {
-            *guard = Some(handle);
+        let heartbeat = {
+            let state = self.state.clone();
+            tokio::spawn(async move {
+                info!(
+                    process_id = %state.process_id,
+                    hostname = %state.hostname,
+                    pid = state.pid,
+                    interval_secs = ACK_INTERVAL.as_secs(),
+                    "Reporting applied route changes so retired replicas are stopped only after \
+                     this proxy stops routing to them"
+                );
+                state.prune_stale_rows().await;
+                run_every(&state, Loop::Heartbeat).await;
+            })
+        };
+        let catch_up = {
+            let state = self.state.clone();
+            tokio::spawn(async move {
+                run_every(&state, Loop::CatchUp).await;
+            })
+        };
+        if let Ok(mut handles) = self.task_handles.lock() {
+            handles.push(heartbeat);
+            handles.push(catch_up);
         }
     }
 
-    /// Stop the loop. Its row stops heartbeating and is ignored once older
+    /// Stop both loops. Its row stops heartbeating and is ignored once older
     /// than the liveness window.
     pub fn shutdown(&self) {
-        if let Ok(mut guard) = self.task_handle.lock() {
-            if let Some(handle) = guard.take() {
+        if let Ok(mut handles) = self.task_handles.lock() {
+            for handle in handles.drain(..) {
                 handle.abort();
             }
+        }
+    }
+}
+
+/// The two independent loops of a proxy process.
+#[derive(Debug, Clone, Copy)]
+enum Loop {
+    /// Write the published change and refresh the heartbeat.
+    Heartbeat,
+    /// Reload when the latest route change is not applied yet.
+    CatchUp,
+}
+
+impl Loop {
+    fn describe(self) -> &'static str {
+        match self {
+            Loop::Heartbeat => "report applied route changes",
+            Loop::CatchUp => "catch up with missed route changes",
+        }
+    }
+}
+
+/// Run one loop every [`ACK_INTERVAL`], forever, logging failures by their
+/// transitions (first failure, reminders, recovery) rather than every tick.
+async fn run_every(state: &AckState, which: Loop) {
+    let what = which.describe();
+    let failures = FailureLatch::default();
+    let mut interval = tokio::time::interval(ACK_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        let step = match which {
+            Loop::Heartbeat => state.record().await,
+            Loop::CatchUp => state.catch_up().await,
+        };
+        match step {
+            Ok(()) => {
+                if let Some(previous) = failures.record_success() {
+                    info!(
+                        process_id = %state.process_id,
+                        previous_failures = previous,
+                        "Proxy route acknowledgement recovered: {what}"
+                    );
+                }
+            }
+            Err(error) => match failures.record_failure() {
+                FailureLog::Started => warn!(
+                    "Could not {what}: {error}; drains and deploys may wait for this proxy \
+                     until it reports again"
+                ),
+                FailureLog::Reminder { consecutive } => error!(
+                    consecutive_failures = consecutive,
+                    "Still failing to {what}: {error}"
+                ),
+                FailureLog::Suppressed { consecutive } => debug!(
+                    consecutive_failures = consecutive,
+                    "Failed to {what}: {error}"
+                ),
+            },
         }
     }
 }
@@ -464,6 +515,86 @@ mod tests {
 
         ack.state.record().await.expect("record");
         assert_eq!(stored(&db, ack.process_id()).await, Some(change));
+    }
+
+    async fn heartbeat_age_secs(db: &DatabaseConnection, process_id: uuid::Uuid) -> f64 {
+        db.query_one(Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT EXTRACT(EPOCH FROM now() - heartbeat_at)::float8 AS age \
+             FROM proxy_route_state WHERE process_id = $1",
+            [process_id.into()],
+        ))
+        .await
+        .expect("read heartbeat")
+        .expect("a row")
+        .try_get::<f64>("", "age")
+        .expect("age column")
+    }
+
+    /// A reload that takes longer than the liveness window does not stop the
+    /// heartbeat: the row stays fresh and keeps reporting the previous
+    /// change, so a waiter keeps waiting for this process instead of taking
+    /// it for stopped and approving the teardown.
+    #[tokio::test]
+    async fn a_slow_catch_up_reload_does_not_stop_the_heartbeat() {
+        let Some(database) = database_or_skip().await else {
+            return;
+        };
+        let db = database.db.clone();
+        let table = Arc::new(CachedPeerTable::new(db.clone()));
+        table.set_route_generation_role(crate::RouteGenerationRole::Local);
+        let ack = ProxyRouteAck::new(table.clone(), db.clone(), "proxy-d".to_string());
+        table.load_routes().await.expect("first load");
+        ack.start();
+
+        // The catch-up reload for this change blocks on the reload lock.
+        let held = table.hold_reload_lock().await;
+        let change = next_change(&db).await;
+        tokio::time::sleep(ACK_INTERVAL * 4).await;
+
+        assert_eq!(stored(&db, ack.process_id()).await, Some(0));
+        let age = heartbeat_age_secs(&db, ack.process_id()).await;
+        assert!(
+            age < (ACK_INTERVAL * 2).as_secs_f64(),
+            "the heartbeat stalled behind the reload: {age}s old"
+        );
+
+        drop(held);
+        let deadline = tokio::time::Instant::now() + ACK_INTERVAL * 5;
+        while stored(&db, ack.process_id()).await != Some(change) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the change was not reported once the reload could run"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        ack.shutdown();
+    }
+
+    /// A reload that kept the previous path routes (their read failed) does
+    /// not count as applying the route change: those routes may still select
+    /// a retired replica.
+    #[tokio::test]
+    async fn a_reload_that_kept_stale_path_routes_does_not_apply_the_change() {
+        let Some(database) = database_or_skip().await else {
+            return;
+        };
+        let db = database.db.clone();
+        let table = Arc::new(CachedPeerTable::new(db.clone()));
+        table.set_route_generation_role(crate::RouteGenerationRole::Local);
+        let _ack = ProxyRouteAck::new(table.clone(), db.clone(), "proxy-e".to_string());
+        db.execute_unprepared("DROP TABLE project_group_routes CASCADE")
+            .await
+            .expect("make the path-route read fail");
+
+        let change = next_change(&db).await;
+        table
+            .load_routes()
+            .await
+            .expect("reload keeps the previous path routes");
+
+        assert_eq!(table.applied_route_change(), 0);
+        assert!(change > 0);
     }
 
     /// A starting process removes the rows of processes silent for a day,

@@ -1851,6 +1851,13 @@ impl CachedPeerTable {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// Hold the reload lock, so a reload started meanwhile waits as a slow
+    /// one would (tests of what must not depend on a reload finishing).
+    #[cfg(test)]
+    pub(crate) async fn hold_reload_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.route_reload_lock.lock().await
+    }
+
     /// The highest route change a reload of this table has applied; 0 until
     /// a tracked reload succeeds.
     pub fn applied_route_change(&self) -> i64 {

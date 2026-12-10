@@ -59,8 +59,10 @@ impl DeploymentService {
         timeout: Duration,
     ) -> bool {
         // Numbered before the reload request and the NOTIFY, so a reload
-        // either one triggers reads a value at or above it.
-        let change = number_route_change(self.db.as_ref()).await;
+        // either one triggers reads a value at or above it. Bounded by the
+        // local confirmation's budget, so a stalled database cannot hold the
+        // drain before any deadline starts.
+        let change = number_route_change(self.db.as_ref(), timeout).await;
         let local = reload_and_confirm(
             self.queue_service.as_ref(),
             self.db.as_ref(),
@@ -82,15 +84,25 @@ impl DeploymentService {
 }
 
 /// Number a route change that has committed: the next `route_change_seq`
-/// value. `None` when the sequence cannot be read; nothing can then be
-/// waited for, and the caller proceeds as it did before proxies reported.
-async fn number_route_change<C: ConnectionTrait>(db: &C) -> Option<i64> {
-    let row = db
-        .query_one(sea_orm::Statement::from_string(
+/// value. `None` when the sequence cannot be read within `limit`; nothing can
+/// then be waited for, and the caller proceeds as it did before proxies
+/// reported.
+async fn number_route_change<C: ConnectionTrait>(db: &C, limit: Duration) -> Option<i64> {
+    let row = tokio::time::timeout(
+        limit,
+        db.query_one(sea_orm::Statement::from_string(
             sea_orm::DatabaseBackend::Postgres,
             "SELECT nextval('route_change_seq') AS change".to_string(),
-        ))
-        .await;
+        )),
+    )
+    .await;
+    let Ok(row) = row else {
+        warn!(
+            timeout_secs = limit.as_secs(),
+            "Numbering the route change in route_change_seq timed out; not waiting for separate proxy processes"
+        );
+        return None;
+    };
     match row {
         Ok(Some(row)) => match row.try_get::<i64>("", "change") {
             Ok(change) => Some(change),
@@ -236,10 +248,15 @@ pub(crate) async fn wait_for_separate_proxies<C: ConnectionTrait>(
     db: &C,
     timeout: Duration,
 ) -> bool {
-    match number_route_change(db).await {
-        Some(change) => wait_for_proxy_processes(db, change, timeout)
-            .await
-            .is_applied(),
+    // One budget for numbering and waiting.
+    let deadline = tokio::time::Instant::now() + timeout;
+    match number_route_change(db, timeout).await {
+        Some(change) => {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            wait_for_proxy_processes(db, change, remaining)
+                .await
+                .is_applied()
+        }
         None => false,
     }
 }
@@ -505,8 +522,12 @@ mod tests {
         let started = tokio::time::Instant::now();
         assert!(wait_for_separate_proxies(db, Duration::from_secs(10)).await);
         assert!(started.elapsed() < Duration::from_secs(2));
-        let first = number_route_change(db).await.expect("numbered");
-        let second = number_route_change(db).await.expect("numbered");
+        let first = number_route_change(db, Duration::from_secs(5))
+            .await
+            .expect("numbered");
+        let second = number_route_change(db, Duration::from_secs(5))
+            .await
+            .expect("numbered");
         assert!(second > first);
     }
 
@@ -519,7 +540,9 @@ mod tests {
             return;
         };
         let db = database.db.clone();
-        let change = number_route_change(db.as_ref()).await.expect("numbered");
+        let change = number_route_change(db.as_ref(), Duration::from_secs(5))
+            .await
+            .expect("numbered");
         let caught_up = proxy_row(&db, "proxy-a", change - 1, 0).await;
 
         let waiting = {
@@ -539,7 +562,9 @@ mod tests {
             ProxyApplyOutcome::Applied { live: 1 }
         );
 
-        let next = number_route_change(db.as_ref()).await.expect("numbered");
+        let next = number_route_change(db.as_ref(), Duration::from_secs(5))
+            .await
+            .expect("numbered");
         let lagging = proxy_row(&db, "proxy-b", change, 0).await;
         set_applied(&db, caught_up, next).await;
         let outcome = wait_for_proxy_processes(db.as_ref(), next, Duration::from_secs(1)).await;
@@ -552,6 +577,18 @@ mod tests {
         assert_eq!(behind[0].applied_change, change);
     }
 
+    /// Numbering the change is bounded too: past its budget it gives up
+    /// (and nothing is waited for) instead of holding the drain.
+    #[tokio::test]
+    async fn numbering_the_change_gives_up_at_its_deadline() {
+        let Some(database) = database_or_skip().await else {
+            return;
+        };
+        let db = database.db.as_ref();
+        assert_eq!(number_route_change(db, Duration::ZERO).await, None);
+        assert!(!wait_for_separate_proxies(db, Duration::ZERO).await);
+    }
+
     /// A proxy process that stopped heartbeating is not waited for.
     #[tokio::test]
     async fn a_stopped_proxy_is_not_waited_for() {
@@ -559,7 +596,9 @@ mod tests {
             return;
         };
         let db = database.db.as_ref();
-        let change = number_route_change(db).await.expect("numbered");
+        let change = number_route_change(db, Duration::from_secs(5))
+            .await
+            .expect("numbered");
         proxy_row(db, "gone", 0, PROXY_LIVENESS_WINDOW_SECS * 4).await;
         assert_eq!(
             wait_for_proxy_processes(db, change, Duration::from_secs(5)).await,

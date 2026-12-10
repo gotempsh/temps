@@ -14460,7 +14460,7 @@ async fn test_proxy_route_state_migration_up_and_down() -> anyhow::Result<()> {
     assert_eq!(row.try_get::<i64>("", "applied_change")?, 0);
     assert!(row.try_get::<bool>("", "beat")?);
 
-    Migrator::down(&db, Some(1)).await?;
+    roll_back_through(&db, name).await?;
     let removed = objects().await?.expect("row");
     assert!(!removed.try_get::<bool>("", "state")?);
     assert!(!removed.try_get::<bool>("", "seq")?);

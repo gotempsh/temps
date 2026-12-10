@@ -255,16 +255,20 @@ impl DockerRuntime {
         Some(dns_with_fallback(primary))
     }
 
-    /// Refuse `request` when its variables name internal `*.temps.local`
+    /// The DNS servers to create `request`'s container with, read once.
+    /// Refuses `request` when its variables name internal `*.temps.local`
     /// hosts (`cluster_dns_hosts`) and no resolver would be applied to the
     /// container ([`Self::dns_for_container`] is `None`): it would start
-    /// unable to resolve them, for good.
-    pub(super) fn require_cluster_dns_for(
+    /// unable to resolve them, for good. The caller creates the container
+    /// with the returned value, never a second read: the resolver probe can
+    /// clear the slot in between.
+    pub(super) fn cluster_dns_for(
         &self,
         request: &crate::DeployRequest,
-    ) -> Result<(), crate::DeployerError> {
-        if request.cluster_dns_hosts.is_empty() || self.dns_for_container().is_some() {
-            return Ok(());
+    ) -> Result<Option<Vec<String>>, crate::DeployerError> {
+        let dns = self.dns_for_container();
+        if request.cluster_dns_hosts.is_empty() || dns.is_some() {
+            return Ok(dns);
         }
         warn!(
             container = %request.container_name,
@@ -747,6 +751,27 @@ mod tests {
             }
             other => panic!("expected ClusterDnsUnavailable, got {other:?}"),
         }
+    }
+
+    /// The guard hands back the resolver it checked, which is what the
+    /// container is created with: a probe clearing the slot afterwards does
+    /// not leave a container that names internal hosts without it.
+    #[test]
+    fn the_checked_resolver_is_the_one_the_container_gets() {
+        let slot = Arc::new(std::sync::RwLock::new(Some(
+            "172.18.0.1".parse::<std::net::IpAddr>().unwrap(),
+        )));
+        let runtime = disabled_runtime().with_overlay_dns_slot(slot.clone());
+        let dns = runtime
+            .cluster_dns_for(&request_naming(&["orders-db.temps.local"]))
+            .expect("resolver answering")
+            .expect("a resolver for the container");
+        *slot.write().unwrap() = None;
+        assert_eq!(dns.first().map(String::as_str), Some("172.18.0.1"));
+        assert!(runtime
+            .cluster_dns_for(&request_naming(&["orders-db.temps.local"]))
+            .is_err());
+        assert_eq!(runtime.cluster_dns_for(&request_naming(&[])).unwrap(), None);
     }
 
     /// With the resolver answering the request goes on to create the
