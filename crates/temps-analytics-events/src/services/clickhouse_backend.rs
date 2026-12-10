@@ -61,11 +61,14 @@ use crate::types::{
 /// and the matching client. Cheap to clone — wraps an `Arc<Client>`.
 pub struct ClickHouseEventsBackend {
     client: Arc<clickhouse::Client>,
+    /// Postgres, for the project's own hosts (not replicated to ClickHouse),
+    /// which the referrer breakdown needs to drop self-referrals.
+    db: Arc<sea_orm::DatabaseConnection>,
 }
 
 impl ClickHouseEventsBackend {
-    pub fn new(client: Arc<clickhouse::Client>) -> Self {
-        Self { client }
+    pub fn new(client: Arc<clickhouse::Client>, db: Arc<sea_orm::DatabaseConnection>) -> Self {
+        Self { client, db }
     }
 }
 
@@ -171,9 +174,9 @@ fn ch_err(query: &str, err: clickhouse::error::Error) -> EventsError {
 /// `ch_fanout::row_to_ch` — so we never need a JOIN at query time.
 ///
 /// Returns the SQL expression alongside the default sentinel string used
-/// when the column is empty. Matches the Postgres impl's `'Direct'` for
-/// referrer_hostname and `'Unknown'` for everything else, so dashboard
-/// labels stay identical across backends.
+/// when the column is empty. `'Unknown'` for everything else; the referrer
+/// column keeps the raw empty key so a real hostname cannot merge into the
+/// no-referrer bucket (the "Direct" label is applied to the response).
 fn property_column_expr(col: PropertyColumn) -> (&'static str, &'static str) {
     use PropertyColumn::*;
     match col {
@@ -188,7 +191,8 @@ fn property_column_expr(col: PropertyColumn) -> (&'static str, &'static str) {
         UtmCampaign => ("utm_campaign", "Unknown"),
         UtmTerm => ("utm_term", "Unknown"),
         UtmContent => ("utm_content", "Unknown"),
-        ReferrerHostname => ("referrer_hostname", "Direct"),
+        // Empty key; labelled "Direct" only when the response is built.
+        ReferrerHostname => ("referrer_hostname", ""),
         Language => ("language", "Unknown"),
         EventType => ("event_type", "Unknown"),
         EventName => ("event_name", "Unknown"),
@@ -402,7 +406,20 @@ fn event_type_breakdown_sql(level_expr: &str) -> String {
 /// Build the `query_property_breakdown` SQL. `col`/`sentinel` come from the
 /// allowlisted [`property_column_expr`] and `count_sql` from [`count_expr_str`]
 /// — all three are fixed strings, never raw user input.
-fn property_breakdown_sql(col: &str, sentinel: &str, count_sql: &str) -> String {
+fn property_breakdown_sql(
+    col: &str,
+    sentinel: &str,
+    count_sql: &str,
+    exclude_self_referrals: bool,
+) -> String {
+    let self_referral_clause = if exclude_self_referrals {
+        format!(
+            "AND {}",
+            crate::services::referrer_scope::CH_EXCLUDE_SELF_REFERRALS
+        )
+    } else {
+        String::new()
+    };
     format!(
         r#"
             WITH value_counts AS (
@@ -428,6 +445,7 @@ fn property_breakdown_sql(col: &str, sentinel: &str, count_sql: &str) -> String 
                   AND (? = 0
                        OR (? = 1 AND referrer_hostname = ?)
                        OR (? = 2 AND referrer_hostname = ''))
+                  {self_referral_clause}
                 GROUP BY value
                 HAVING count > 0
             ),
@@ -822,13 +840,19 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
             Some(other) => (1, other.to_string()),
         };
 
-        // NOTE on parity gap (documented divergence from PG):
-        // - The PG impl applies a self-referral filter against
-        //   `project_custom_domains` when grouping by referrer_hostname.
-        //   We don't have that table replicated to CH. Apps that drill
-        //   into referrer breakdowns will see their own domain in the
-        //   list. Acceptable v1; flagged in the runbook.
-        let sql = property_breakdown_sql(col, sentinel, count_sql);
+        // Self-referrals (the project's own hosts, subdomains and per-event
+        // hostname) are dropped for the referrer breakdown, with the same
+        // dot-boundary rule as channel classification. Skipped when drilling
+        // down from a channel, as in the Postgres path.
+        let is_referrer = matches!(q.group_by_column, PropertyColumn::ReferrerHostname);
+        let exclude_self_referrals = is_referrer && f.channel.is_none();
+        let site_hosts = if exclude_self_referrals {
+            crate::services::referrer_scope::load_site_hosts(self.db.as_ref(), q.scope.project_id)
+                .await?
+        } else {
+            Vec::new()
+        };
+        let sql = property_breakdown_sql(col, sentinel, count_sql, exclude_self_referrals);
 
         #[derive(Row, Deserialize)]
         struct BreakdownRow {
@@ -838,7 +862,7 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
             total_count: u64,
         }
 
-        let rows = self
+        let mut query = self
             .client
             .query(&sql)
             .bind(q.scope.project_id)
@@ -869,7 +893,11 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
             .bind(f_referrer_flag)
             .bind(f_referrer_flag)
             .bind(&f_referrer_value)
-            .bind(f_referrer_flag)
+            .bind(f_referrer_flag);
+        if exclude_self_referrals {
+            query = query.bind(&site_hosts);
+        }
+        let rows = query
             .bind(q.limit as u32)
             .fetch_all::<BreakdownRow>()
             .await
@@ -881,7 +909,11 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
             items: rows
                 .into_iter()
                 .map(|r| PropertyBreakdownItem {
-                    value: r.value,
+                    value: if is_referrer {
+                        crate::services::referrer_scope::label_referrer_value(r.value)
+                    } else {
+                        r.value
+                    },
                     count: r.count as i64,
                     percentage: r.percentage,
                 })
@@ -1855,6 +1887,12 @@ mod tests {
     use crate::services::traits::AnalyticsEvents;
     use crate::types::{AggregationLevel, PropertyColumn};
 
+    /// Postgres stand-in for the container tests: they never exercise the
+    /// project-host lookup, so an empty mock is enough.
+    fn test_db() -> Arc<sea_orm::DatabaseConnection> {
+        Arc::new(sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection())
+    }
+
     /// Bring up a ClickHouse container, run migrations, and return a
     /// connected backend ready to query against. Returns `None` if Docker
     /// isn't reachable so the test can skip without failing CI on
@@ -1945,7 +1983,7 @@ mod tests {
             .expect("apply_migrations failed against testcontainer ClickHouse");
 
         let client = Arc::new(client);
-        let backend = ClickHouseEventsBackend::new(Arc::clone(&client));
+        let backend = ClickHouseEventsBackend::new(Arc::clone(&client), test_db());
         Some((backend, client, Box::new(container)))
     }
 
@@ -2919,7 +2957,7 @@ mod tests {
 
     #[test]
     fn property_breakdown_sql_wraps_nullable_percentage_and_total() {
-        let sql = property_breakdown_sql("channel", "Unknown", "count()");
+        let sql = property_breakdown_sql("channel", "Unknown", "count()", false);
         assert_no_bare_nullable_output(&sql);
         // total_count is the raw scalar subquery — it MUST be wrapped, since a
         // bare `(SELECT t FROM total)` is `Nullable(UInt64)` and the
@@ -2942,11 +2980,30 @@ mod tests {
     /// guard the zero-count group still comes back in the top-N list.
     #[test]
     fn property_breakdown_sql_filters_zero_count_groups() {
-        let sql = property_breakdown_sql("referrer_hostname", "Direct", "uniq(visitor_id)");
+        let sql = property_breakdown_sql("referrer_hostname", "", "uniq(visitor_id)", true);
         assert!(
             sql.contains("HAVING count > 0"),
             "value_counts CTE must drop zero-count groups; SQL:\n{sql}"
         );
+    }
+
+    #[test]
+    fn property_breakdown_sql_self_referral_clause_is_opt_in_and_binds_in_order() {
+        let on = property_breakdown_sql("referrer_hostname", "", "count()", true);
+        let off = property_breakdown_sql("referrer_hostname", "", "count()", false);
+        assert!(on.contains("arrayExists"), "SQL:\n{on}");
+        assert!(!off.contains("arrayExists"), "SQL:\n{off}");
+        // The one extra placeholder sits after the referrer filter binds and
+        // before LIMIT's: `on` has exactly one more `?` than `off`.
+        assert_eq!(on.matches('?').count(), off.matches('?').count() + 1);
+        assert!(on.find("referrer_hostname = ''))").unwrap() < on.find("arrayExists").unwrap());
+        assert!(on.find("arrayExists").unwrap() < on.find("LIMIT ?").unwrap());
+    }
+
+    #[test]
+    fn referrer_breakdown_groups_on_empty_key_not_a_label() {
+        let (col, sentinel) = property_column_expr(PropertyColumn::ReferrerHostname);
+        assert_eq!((col, sentinel), ("referrer_hostname", ""));
     }
 
     /// Exhaustive guard across the allowlisted grouping columns: every
@@ -2972,7 +3029,7 @@ mod tests {
             let (expr, sentinel) = property_column_expr(col.clone());
             for level in ["events", "sessions", "visitors"] {
                 let count_sql = count_expr_str(level);
-                let sql = property_breakdown_sql(expr, sentinel, count_sql);
+                let sql = property_breakdown_sql(expr, sentinel, count_sql, true);
                 assert_no_bare_nullable_output(&sql);
                 assert!(
                     sql.contains("assumeNotNull((SELECT t FROM total)) AS total_count"),

@@ -7,6 +7,7 @@ pub mod clickhouse_backend;
 pub mod events_service;
 pub mod overview_summary;
 pub mod queries;
+pub mod referrer_scope;
 pub mod traits;
 pub mod user_agent;
 

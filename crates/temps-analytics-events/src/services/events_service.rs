@@ -683,7 +683,7 @@ impl AnalyticsEventsService {
             if is_referrer_column {
                 (
                     "events e LEFT JOIN ip_geolocations ig ON e.ip_geolocation_id = ig.id",
-                    format!("COALESCE(e.{}, 'Direct')", group_by_str),
+                    format!("COALESCE(NULLIF(e.{}, ''), '')", group_by_str),
                 )
             } else {
                 (
@@ -692,9 +692,12 @@ impl AnalyticsEventsService {
                 )
             }
         } else if is_referrer_column {
+            // Raw key: the no-referrer bucket is the empty string and is only
+            // given its display label when the response is built, so a real
+            // hostname can never merge into it.
             (
                 "events e",
-                format!("COALESCE(e.{}, 'Direct')", group_by_str),
+                format!("COALESCE(NULLIF(e.{}, ''), '')", group_by_str),
             )
         } else {
             (
@@ -725,17 +728,16 @@ impl AnalyticsEventsService {
             conditions.push(format!("e.{} IS NOT NULL", agg_field));
         }
 
-        // For referrer_hostname, filter out self-referrals (project's own domains)
-        // Skip this filter when drilling down from a channel (filter_channel is set)
-        // because the channel overview already counted these visitors
-        if is_referrer_column && filters.channel.is_none() {
-            conditions.push(
-                r#"(e.referrer_hostname IS NULL OR e.referrer_hostname NOT IN (
-                    SELECT domain FROM project_custom_domains WHERE project_id = $1
-                ))"#
-                .to_string(),
-            );
-        }
+        // For referrer_hostname, filter out self-referrals (the project's own
+        // hosts and subdomains, same rule as channel classification). Skip
+        // this filter when drilling down from a channel (filter_channel is
+        // set) because the channel overview already counted these visitors.
+        let exclude_self_referrals = is_referrer_column && filters.channel.is_none();
+        let site_hosts = if exclude_self_referrals {
+            crate::services::referrer_scope::load_site_hosts(self.db.as_ref(), project_id).await?
+        } else {
+            Vec::new()
+        };
 
         let mut param_idx = 4;
         if environment_id.is_some() {
@@ -782,11 +784,16 @@ impl AnalyticsEventsService {
         }
         if let Some(ref referrer) = filters.referrer {
             if referrer == "Direct" {
-                conditions.push("e.referrer_hostname IS NULL".to_string());
+                conditions.push("NULLIF(e.referrer_hostname, '') IS NULL".to_string());
             } else {
                 conditions.push(format!("e.referrer_hostname = ${}", param_idx));
-                let _ = param_idx;
+                param_idx += 1;
             }
+        }
+        if exclude_self_referrals {
+            conditions.push(crate::services::referrer_scope::pg_exclude_self_referrals(
+                param_idx,
+            ));
         }
 
         let sql_query = format!(
@@ -866,6 +873,9 @@ impl AnalyticsEventsService {
                 params.push(referrer.into());
             }
         }
+        if exclude_self_referrals {
+            params.push(site_hosts.into());
+        }
 
         let results = BreakdownResult::find_by_statement(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
@@ -882,7 +892,11 @@ impl AnalyticsEventsService {
             items: results
                 .into_iter()
                 .map(|r| PropertyBreakdownItem {
-                    value: r.value,
+                    value: if is_referrer_column {
+                        crate::services::referrer_scope::label_referrer_value(r.value)
+                    } else {
+                        r.value
+                    },
                     count: r.count,
                     percentage: r.percentage,
                 })
