@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2024-2026 Temps Contributors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowLeft, Check } from 'lucide-react'
@@ -260,6 +260,7 @@ function ApiKeyCreateForm({
   })
   const [acknowledged, setAcknowledged] = useState<string | null>(null)
   const isSubmittingRef = useRef(false)
+  const copyLinkNoteId = useId()
 
   const environments = useQuery({
     ...getEnvironmentsOptions({ path: { project_id: projectId ?? 0 } }),
@@ -363,6 +364,8 @@ function ApiKeyCreateForm({
     )
   }
 
+  // A link carries a preset (`expires_in`), never a fixed date that would go
+  // stale; with a custom date selected, Copy link is disabled and says why.
   const linkQuery = buildApiKeyLinkQuery({
     name,
     expiresIn: expiry === CUSTOM_DATE ? null : expiry,
@@ -594,10 +597,19 @@ function ApiKeyCreateForm({
               size="sm"
               label="Copy link"
               title="Copy a link that opens this form with the current configuration"
+              disabled={expiry === CUSTOM_DATE}
+              aria-describedby={
+                expiry === CUSTOM_DATE ? copyLinkNoteId : undefined
+              }
             >
               Copy link
             </CopyButton>
             <LinkHelp />
+            {expiry === CUSTOM_DATE && (
+              <p id={copyLinkNoteId} className="text-xs text-muted-foreground">
+                Links carry a preset expiry, not a date
+              </p>
+            )}
           </div>
           <div className="flex flex-col-reverse gap-2 sm:flex-row">
             <Button

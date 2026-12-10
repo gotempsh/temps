@@ -303,6 +303,29 @@ test('Copy link copies the current configuration, without the empty name', async
   api.restore()
 })
 
+test('Copy link is disabled with the reason while a custom date is chosen', async () => {
+  const api = mockCatalogue()
+  const view = renderPage('admin', '/settings/keys/new?access=reader')
+  await view.findByLabelText('Name')
+  const copy = view.getByRole('button', { name: 'Copy link' })
+  expect(copy.hasAttribute('disabled')).toBe(false)
+
+  await act(async () => {
+    fireEvent.keyDown(view.getByRole('combobox', { name: 'Expires in' }), {
+      key: 'ArrowDown',
+    })
+  })
+  await act(async () => {
+    fireEvent.click(await view.findByRole('option', { name: 'Custom date' }))
+  })
+  // A link cannot carry the date, so it is not copied as another expiry.
+  expect(
+    view.getByRole('button', { name: 'Copy link' }).hasAttribute('disabled')
+  ).toBe(true)
+  expect(view.getByText('Links carry a preset expiry, not a date')).toBeTruthy()
+  api.restore()
+})
+
 for (const environmentId of [null, 9]) {
   test(`creates a project key with environment ${environmentId} and returns to the setup that asked`, async () => {
     let submitted: Record<string, unknown> | undefined
