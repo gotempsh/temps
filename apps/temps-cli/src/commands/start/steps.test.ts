@@ -29,6 +29,7 @@ import {
   removeWorkloads,
   runSetup,
   serverEnv,
+  serverProcessEnv,
   stopClickHouse,
   stopServer,
   tailFile,
@@ -97,6 +98,22 @@ describe('a server command that fails after printing its secret', () => {
     expect(message).toContain('migration 12 failed')
     expect(message).not.toContain(STATE.adminPassword)
     expect(message).not.toContain(STATE.dbPassword)
+  })
+
+  test("setup runs without the shell's ClickHouse settings when the install has none", async () => {
+    const dir = tempDir()
+    const bin = join(dir, 'temps')
+    // Prints what it was given, then fails so the output comes back.
+    await writeFile(bin, `#!/bin/sh\necho "url=\${TEMPS_CLICKHOUSE_URL:-none} db=\${TEMPS_DATABASE_URL:+set}"\nexit 3\n`, { mode: 0o755 })
+    const saved = process.env.TEMPS_CLICKHOUSE_URL
+    process.env.TEMPS_CLICKHOUSE_URL = 'http://elsewhere:8123'
+    try {
+      const message = await failure(runSetup(bin, STATE, localPaths(dir)))
+      expect(message).toContain('url=none db=set')
+    } finally {
+      if (saved === undefined) delete process.env.TEMPS_CLICKHOUSE_URL
+      else process.env.TEMPS_CLICKHOUSE_URL = saved
+    }
   })
 
   test('api-key reports the failure without the key', async () => {
@@ -805,6 +822,31 @@ describe('ClickHouse for temps start', () => {
       TEMPS_CLICKHOUSE_PASSWORD: 'ch-secret-77',
     })
     expect(serverEnv(STATE, paths).TEMPS_CLICKHOUSE_URL).toBeUndefined()
+  })
+
+  test("the shell's ClickHouse settings never reach the server", () => {
+    const paths = localPaths(tempDir())
+    const shell = {
+      PATH: '/usr/bin',
+      TEMPS_CLICKHOUSE_URL: 'http://elsewhere:8123',
+      TEMPS_CLICKHOUSE_DATABASE: 'other',
+      TEMPS_CLICKHOUSE_USER: 'someone',
+      TEMPS_CLICKHOUSE_PASSWORD: 'shell-secret',
+    }
+    // Without ClickHouse in the state (--no-clickhouse, or an older install),
+    // none of them, so the server keeps everything in TimescaleDB.
+    const without = serverProcessEnv(STATE, paths, shell)
+    expect(Object.keys(without).filter((name) => name.startsWith('TEMPS_CLICKHOUSE_'))).toEqual([])
+    expect(without.PATH).toBe('/usr/bin')
+    expect(without.TEMPS_DATABASE_URL).toBe(serverEnv(STATE, paths).TEMPS_DATABASE_URL)
+    // With it, the state's own.
+    expect(serverProcessEnv(state, paths, shell)).toMatchObject({
+      PATH: '/usr/bin',
+      TEMPS_CLICKHOUSE_URL: 'http://127.0.0.1:58124',
+      TEMPS_CLICKHOUSE_DATABASE: 'temps',
+      TEMPS_CLICKHOUSE_USER: 'temps',
+      TEMPS_CLICKHOUSE_PASSWORD: 'ch-secret-77',
+    })
   })
 
   test('stop stops a running ClickHouse and leaves a stopped one alone', async () => {

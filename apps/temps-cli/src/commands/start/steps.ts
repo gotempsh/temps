@@ -75,16 +75,17 @@ function appendCapped(text: string, chunk: Buffer): string {
 
 /**
  * Run a command to completion. Secrets go in `env`, never in `args`. Keeps
- * at most the last `MAX_CAPTURED_OUTPUT` characters of each stream.
+ * at most the last `MAX_CAPTURED_OUTPUT` characters of each stream. `env` is
+ * added to this process's environment; `exactEnv` replaces it.
  */
 export function run(
   command: string,
   args: readonly string[],
-  options: { env?: NodeJS.ProcessEnv; timeoutMs?: number } = {},
+  options: { env?: NodeJS.ProcessEnv; exactEnv?: NodeJS.ProcessEnv; timeoutMs?: number } = {},
 ): Promise<RunResult> {
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
-      env: { ...process.env, ...options.env },
+      env: options.exactEnv ?? { ...process.env, ...options.env },
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     let stdout = ''
@@ -839,6 +840,22 @@ export function serverEnv(state: LocalState, paths: LocalPaths): NodeJS.ProcessE
 }
 
 /**
+ * The whole environment of a `temps` process run for this install: this
+ * process's, without any ClickHouse settings, then `serverEnv`. A shell that
+ * exports `TEMPS_CLICKHOUSE_*` would otherwise point an install without
+ * ClickHouse (`--no-clickhouse`, or one made before `start` ran it) at that
+ * ClickHouse, away from the history it keeps in TimescaleDB.
+ */
+export function serverProcessEnv(
+  state: LocalState,
+  paths: LocalPaths,
+  inherited: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const kept = Object.entries(inherited).filter(([name]) => !name.startsWith('TEMPS_CLICKHOUSE_'))
+  return { ...Object.fromEntries(kept), ...serverEnv(state, paths) }
+}
+
+/**
  * First run only: create the admin and point the platform at the local
  * wildcard domain. `temps setup --auto` also runs the database migrations.
  */
@@ -856,7 +873,7 @@ export async function runSetup(bin: string, state: LocalState, paths: LocalPaths
       '--output-format', 'json',
     ],
     {
-      env: { ...serverEnv(state, paths), TEMPS_ADMIN_PASSWORD: state.adminPassword },
+      exactEnv: { ...serverProcessEnv(state, paths), TEMPS_ADMIN_PASSWORD: state.adminPassword },
       timeoutMs: 5 * 60_000,
     },
   )
@@ -887,7 +904,7 @@ export async function mintApiKey(bin: string, state: LocalState, paths: LocalPat
     bin,
     // No --email: older releases lack it, and the local admin is the only user.
     ['api-key', '--name', name, '--role', 'admin', '--output-format', 'json'],
-    { env: serverEnv(state, paths), timeoutMs: 60_000 },
+    { exactEnv: serverProcessEnv(state, paths), timeoutMs: 60_000 },
   )
   if (result.code !== 0) {
     throw new StartError('api_key', 'mint_failed', `\`temps api-key\` exited with ${result.code}:\n${failureOutput(result, state)}`)
@@ -922,7 +939,7 @@ export async function startServer(bin: string, state: LocalState, paths: LocalPa
       {
         detached: true,
         stdio: ['ignore', log, log],
-        env: { ...process.env, ...serverEnv(state, paths) },
+        env: serverProcessEnv(state, paths),
       },
     )
     if (!child.pid) {
