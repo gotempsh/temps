@@ -5607,7 +5607,10 @@ mod tests {
             .expect("save the observer");
         assert_eq!(replaced, None, "nothing was configured before");
         let snapshot_with_observer = service.get_settings().await.expect("settings");
-        assert_eq!(snapshot_with_observer.reach_observer_url, Some(observer));
+        assert_eq!(
+            snapshot_with_observer.reach_observer_url,
+            Some(observer.clone())
+        );
 
         // The administrator removes the observer; a save built from the
         // earlier snapshot must not bring it back.
