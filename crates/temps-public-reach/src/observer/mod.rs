@@ -63,6 +63,11 @@ pub struct ObserverConfig {
     pub max_connections: usize,
     /// Time to read a request's headers, and to finish a TLS handshake.
     pub handshake_timeout: Duration,
+    /// Time for a whole connection: handshake, request body, measurement
+    /// and answer. A client that stalls anywhere, a body sent byte by byte
+    /// included, is cut off and its connection slot freed. Longer than the
+    /// probes' own total bound, so a real measurement always finishes.
+    pub connection_deadline: Duration,
 }
 
 impl Default for ObserverConfig {
@@ -74,6 +79,7 @@ impl Default for ObserverConfig {
             max_in_flight: 32,
             max_connections: 256,
             handshake_timeout: Duration::from_secs(10),
+            connection_deadline: Duration::from_secs(30),
         }
     }
 }
@@ -350,6 +356,7 @@ pub async fn serve(
         .unwrap_or_else(|_| "its listener".to_string());
     let connections = Arc::new(Semaphore::new(observer.config.max_connections.max(1)));
     let handshake_timeout = observer.config.handshake_timeout;
+    let connection_deadline = observer.config.connection_deadline;
     let app = router(observer);
     loop {
         let (stream, peer) = listener
@@ -371,15 +378,28 @@ pub async fn serve(
         let tls = tls.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            match tls {
-                Some(acceptor) => {
-                    match tokio::time::timeout(handshake_timeout, acceptor.accept(stream)).await {
-                        Ok(Ok(stream)) => serve_connection(stream, app, handshake_timeout).await,
-                        Ok(Err(error)) => debug!(%error, "Observer TLS handshake failed"),
-                        Err(_) => debug!("Observer TLS handshake timed out"),
+            let connection = async move {
+                match tls {
+                    Some(acceptor) => {
+                        match tokio::time::timeout(handshake_timeout, acceptor.accept(stream)).await
+                        {
+                            Ok(Ok(stream)) => {
+                                serve_connection(stream, app, handshake_timeout).await
+                            }
+                            Ok(Err(error)) => debug!(%error, "Observer TLS handshake failed"),
+                            Err(_) => debug!("Observer TLS handshake timed out"),
+                        }
                     }
+                    None => serve_connection(stream, app, handshake_timeout).await,
                 }
-                None => serve_connection(stream, app, handshake_timeout).await,
+            };
+            // Dropping the connection future closes the socket; the permit
+            // is released when this task ends.
+            if tokio::time::timeout(connection_deadline, connection)
+                .await
+                .is_err()
+            {
+                debug!("Observer connection exceeded its deadline; closed");
             }
         });
     }
@@ -739,5 +759,57 @@ mod tests {
         socket.read_to_string(&mut answer).await.unwrap();
         assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
         assert!(answer.contains("origin_refused"), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn a_stalled_body_is_cut_off_and_frees_its_slot() {
+        // One connection slot, a short deadline: a client that sends its
+        // headers and then stalls must not keep the observer busy.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let observer = Observer::new(ObserverConfig {
+            max_connections: 1,
+            connection_deadline: Duration::from_millis(300),
+            ..ObserverConfig::default()
+        });
+        tokio::spawn(serve(listener, observer, None));
+
+        let mut stalled = tokio::net::TcpStream::connect(address).await.unwrap();
+        stalled
+            .write_all(
+                format!(
+                    "POST {MEASURE_PATH} HTTP/1.1\r\nHost: observer\r\n\
+                     Content-Type: application/json\r\nContent-Length: 100\r\n\r\n{{\"chall"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        // The observer closes the stalled connection on its own.
+        // A close or a reset both count; only waiting forever fails.
+        let mut rest = Vec::new();
+        let _closed_or_reset =
+            tokio::time::timeout(Duration::from_secs(5), stalled.read_to_end(&mut rest))
+                .await
+                .expect("the stalled connection is closed by the deadline");
+
+        // Its slot is free again for the next client. The slot is released
+        // just after the socket closes, so allow a few quick attempts.
+        let mut answer = String::new();
+        for _ in 0..20 {
+            let mut next = tokio::net::TcpStream::connect(address).await.unwrap();
+            next.write_all(b"GET /healthz HTTP/1.1\r\nHost: observer\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            answer.clear();
+            let _ = tokio::time::timeout(Duration::from_secs(5), next.read_to_string(&mut answer))
+                .await
+                .expect("the next connection is answered or closed");
+            if answer.starts_with("HTTP/1.1 200") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
     }
 }

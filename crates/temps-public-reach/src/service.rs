@@ -127,8 +127,9 @@ impl ReachSettings for ConfigService {
     }
 
     async fn set_observer_url(&self, url: Option<String>) -> Result<(), PublicReachError> {
-        self.update_setting_field(|settings| settings.reach_observer_url = url)
+        self.set_reach_observer_url(url)
             .await
+            .map(|_| ())
             .map_err(|source| PublicReachError::Settings {
                 operation: "save",
                 source,
@@ -142,7 +143,17 @@ pub struct PublicReachService {
     /// `None` when the proxy runs in another process: nothing here can
     /// answer the observer.
     challenges: Option<Arc<ReachChallenges>>,
-    last: RwLock<Option<PublicReachMeasurement>>,
+    recorded: RwLock<Recorded>,
+}
+
+/// The last measurement and the observer configuration it belongs to.
+#[derive(Default)]
+struct Recorded {
+    /// Bumped whenever the observer changes. A measurement started under an
+    /// earlier generation is discarded when it finishes, so an answer from
+    /// the old observer cannot reappear under the new configuration.
+    generation: u64,
+    last: Option<PublicReachMeasurement>,
 }
 
 /// Check an observer URL: `https`, no credentials, query or fragment, and a
@@ -169,14 +180,10 @@ pub fn validate_observer_url(raw: &str) -> Result<String, PublicReachError> {
         .host_str()
         .ok_or_else(|| invalid("it has no host"))?
         .trim_matches(|c| c == '[' || c == ']');
+    // A hostname is checked again, against every address it resolves to,
+    // each time the instance contacts the observer (`ObserverClient`).
     if let Ok(ip) = host.parse::<IpAddr>() {
-        let public = match ip {
-            IpAddr::V4(v4) => temps_core::url_validation::validate_ipv4(&v4),
-            IpAddr::V6(v6) => temps_core::url_validation::validate_ipv6(&v6),
-        };
-        if let Err(error) = public {
-            return Err(invalid(&error.to_string()));
-        }
+        crate::client::public_address(ip).map_err(|reason| invalid(&reason))?;
     } else if host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost") {
         return Err(invalid(
             "it must be reachable on the internet, not this machine",
@@ -271,7 +278,7 @@ impl PublicReachService {
             settings,
             observer,
             challenges,
-            last: RwLock::new(None),
+            recorded: RwLock::new(Recorded::default()),
         }
     }
 
@@ -287,7 +294,7 @@ impl PublicReachService {
             reason,
             setup_path: (!configured).then(|| PUBLIC_REACH_SETUP_PATH.to_string()),
             observer_url,
-            last_measurement: self.last.read().await.clone(),
+            last_measurement: self.recorded.read().await.last.clone(),
         })
     }
 
@@ -302,14 +309,20 @@ impl PublicReachService {
         };
         self.settings.set_observer_url(normalised.clone()).await?;
         // A result measured against another observer no longer describes
-        // the configuration.
-        *self.last.write().await = None;
+        // the configuration, and one still in flight must not be recorded.
+        let mut recorded = self.recorded.write().await;
+        recorded.generation = recorded.generation.wrapping_add(1);
+        recorded.last = None;
+        drop(recorded);
         Ok(normalised)
     }
 
     /// Measure now and record the result.
     pub async fn measure(&self) -> Result<PublicReachMeasurement, PublicReachError> {
         let started_at = Utc::now();
+        // Read before the observer URL: if the observer changes after this,
+        // the generation moves on and this result is not recorded.
+        let generation = self.recorded.read().await.generation;
         let observer_url = self
             .settings
             .observer_url()
@@ -367,10 +380,16 @@ impl PublicReachService {
                     ports = ?ports.iter().map(|p| (p.port, p.state)).collect::<Vec<_>>(),
                     "Public reachability measured"
                 );
+                // Measured only if at least one port has a usable result.
+                let measured = ports
+                    .iter()
+                    .any(|port| port.state != PortReachState::Unmeasured);
                 PublicReachMeasurement {
                     measured_at: started_at,
-                    measured: true,
-                    reason: None,
+                    measured,
+                    reason: (!measured).then(|| {
+                        "The observer answered, but with no usable result for any port.".to_string()
+                    }),
                     ports,
                 }
             }
@@ -381,19 +400,24 @@ impl PublicReachService {
             }
         };
         drop(issued);
-        self.record(measurement.clone()).await;
+        self.record(generation, measurement.clone()).await;
         Ok(measurement)
     }
 
     /// Keep `measurement` unless a measurement started later is already
     /// recorded: measurements can finish out of order.
-    async fn record(&self, measurement: PublicReachMeasurement) {
-        let mut last = self.last.write().await;
-        let newer_recorded = last
+    async fn record(&self, generation: u64, measurement: PublicReachMeasurement) {
+        let mut recorded = self.recorded.write().await;
+        if recorded.generation != generation {
+            info!("Discarded a reachability measurement started before the observer changed");
+            return;
+        }
+        let newer_recorded = recorded
+            .last
             .as_ref()
             .is_some_and(|current| current.measured_at > measurement.measured_at);
         if !newer_recorded {
-            *last = Some(measurement);
+            recorded.last = Some(measurement);
         }
     }
 }
@@ -548,6 +572,78 @@ mod tests {
         let measurement = service.measure().await.unwrap();
         assert_eq!(measurement.ports[0].state, PortReachState::Unmeasured);
         assert_eq!(measurement.ports[1].state, PortReachState::Unmeasured);
+        // With no usable port the whole measurement is unmeasured, with a reason.
+        assert!(!measurement.measured);
+        assert!(measurement.reason.unwrap().contains("no usable result"));
+
+        // One usable port is enough for a measurement.
+        let (service, _, _) = service(Some("https://observer.example.com"), || {
+            Ok(vec![PortResult {
+                port: 443,
+                outcome: PortOutcome::Refused,
+            }])
+        });
+        let measurement = service.measure().await.unwrap();
+        assert!(measurement.measured);
+        assert_eq!(measurement.reason, None);
+        assert_eq!(measurement.ports[0].state, PortReachState::Unmeasured);
+    }
+
+    /// Answers only once released, so a test can change the observer while
+    /// a measurement is in flight.
+    struct GatedObserver {
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl Observe for GatedObserver {
+        async fn measure(
+            &self,
+            _observer: &Url,
+            _request: &MeasureRequest,
+        ) -> Result<MeasureResponse, Unmeasured> {
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(MeasureResponse {
+                ports: both(PortOutcome::Reachable, PortOutcome::Reachable),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_measurement_in_flight_when_the_observer_changes_is_not_recorded() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let settings = Arc::new(FakeSettings {
+            observer: Mutex::new(Some("https://observer-a.example.com".into())),
+            external: None,
+        });
+        let service = Arc::new(PublicReachService::new(
+            settings,
+            Arc::new(GatedObserver {
+                started: started.clone(),
+                release: release.clone(),
+            }),
+            Some(ReachChallenges::new()),
+        ));
+        let in_flight = tokio::spawn({
+            let service = service.clone();
+            async move { service.measure().await }
+        });
+        started.notified().await;
+        service
+            .set_observer_url(Some("https://observer-b.example.com"))
+            .await
+            .unwrap();
+        release.notify_one();
+        let answered = in_flight.await.unwrap().unwrap();
+        assert!(answered.measured, "the caller still sees its own answer");
+        assert_eq!(
+            service.status().await.unwrap().last_measurement,
+            None,
+            "observer A's answer is not recorded under observer B"
+        );
     }
 
     #[tokio::test]
@@ -598,7 +694,7 @@ mod tests {
         let mut older = newer.clone();
         older.measured_at = newer.measured_at - chrono::Duration::seconds(30);
         older.measured = false;
-        service.record(older).await;
+        service.record(0, older).await;
         assert_eq!(
             service.status().await.unwrap().last_measurement,
             Some(newer)
