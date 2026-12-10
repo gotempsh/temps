@@ -27,15 +27,17 @@ use utoipa::ToSchema;
 /// How many days before its expiry an active key counts as expiring soon.
 pub const API_KEY_EXPIRING_SOON_DAYS: i64 = 30;
 
-/// Whether a key authenticates right now, computed by the service so every
-/// client shows the same answer `validate_api_key` gives.
+/// A key's enabled and expiry state at the time of the response, computed by
+/// the service so every client classifies a key the same way. `active` does
+/// not by itself mean a request with the key is accepted: validation also
+/// checks the key's owner and scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ApiKeyStatus {
-    /// Enabled and not expired: requests with it are accepted.
+    /// Enabled by its owner and not expired.
     Active,
     /// Its expiry has passed. Takes precedence over `inactive`: activating
-    /// an expired key does not make it work again.
+    /// an expired key does not clear it.
     Expired,
     /// Deactivated by its owner and not yet expired.
     Inactive,
@@ -79,8 +81,8 @@ pub struct ApiKeyResponse {
     pub key_prefix: String,
     pub role_type: String,
     pub permissions: Option<Vec<String>>,
-    /// Whether the owner has enabled the key. Use `status` to tell whether
-    /// it works: an enabled key stops working once it expires.
+    /// Whether the owner has enabled the key. `status` combines this with
+    /// the expiry: an enabled key past its expiry is `expired`.
     pub is_active: bool,
     pub status: ApiKeyStatus,
     /// Active and expiring within `ApiKeySummary.expiring_soon_days` days.
@@ -158,6 +160,15 @@ pub struct ApiKeySummary {
     pub inactive: u64,
     pub expiring_soon: u64,
     pub expiring_soon_days: i64,
+}
+
+impl ApiKeySummary {
+    /// Every key counted, the sum of the three statuses.
+    pub fn total(&self) -> u64 {
+        self.active
+            .saturating_add(self.expired)
+            .saturating_add(self.inactive)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -692,7 +703,6 @@ impl ApiKeyService {
             .order_by_desc(temps_entities::api_keys::Column::CreatedAt)
             .paginate(self.db.as_ref(), page_size);
 
-        let total = paginator.num_items().await?;
         let api_keys_models = paginator
             .fetch_page(temps_core::config::page_index(page))
             .await?;
@@ -702,7 +712,10 @@ impl ApiKeyService {
             .map(|model| ApiKeyResponse::from_model_at(model, now))
             .collect();
 
+        // `total` comes from the same aggregate as the summary, so the counts
+        // always add up even when a key is created between the two queries.
         let summary = self.summarize_api_keys(user_id, now).await?;
+        let total = summary.total();
 
         Ok(ApiKeyListResponse {
             api_keys,

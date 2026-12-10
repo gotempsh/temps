@@ -467,6 +467,25 @@ async fn insert_api_key_with_state(
 }
 
 #[test]
+fn api_key_summary_total_is_the_sum_of_its_statuses() {
+    let summary = ApiKeySummary {
+        active: 4,
+        expired: 2,
+        inactive: 1,
+        expiring_soon: 3,
+        expiring_soon_days: API_KEY_EXPIRING_SOON_DAYS,
+    };
+    // `expiring_soon` is part of `active`, so it is not added again.
+    assert_eq!(summary.total(), 7);
+    let saturated = ApiKeySummary {
+        active: u64::MAX,
+        expired: 1,
+        ..ApiKeySummary::default()
+    };
+    assert_eq!(saturated.total(), u64::MAX);
+}
+
+#[test]
 fn api_key_status_follows_expiry_before_the_active_flag() {
     let now = Utc::now();
     let past = Some(now - Duration::days(1));
