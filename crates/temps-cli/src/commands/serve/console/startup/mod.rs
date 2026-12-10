@@ -77,6 +77,7 @@ pub async fn start_console_api(params: ConsoleApiParams) -> anyhow::Result<()> {
         startup_state,
         control_plane_tunnels,
         control_plane_private_ingress,
+        reach_challenges,
     } = params;
 
     // Count panics for the anonymous `error_summary` telemetry event. Only
@@ -116,6 +117,12 @@ pub async fn start_console_api(params: ConsoleApiParams) -> anyhow::Result<()> {
         plugin_manager
             .service_context()
             .register_service(private_ingress);
+    }
+    // #2003: the public-reach plugin issues challenges the proxy answers.
+    if let Some(reach_challenges) = reach_challenges {
+        plugin_manager
+            .service_context()
+            .register_service(reach_challenges);
     }
 
     let core_handles = register_core_services(

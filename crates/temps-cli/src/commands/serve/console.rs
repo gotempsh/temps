@@ -72,6 +72,7 @@ use temps_project_groups::ProjectGroupsPlugin;
 use temps_projects::ProjectsPlugin;
 use temps_providers::ProvidersPlugin;
 use temps_proxy::ProxyPlugin;
+use temps_public_reach::PublicReachPlugin;
 use temps_queue::QueuePlugin;
 use temps_revenue::RevenuePlugin;
 use temps_sandbox::plugin::SandboxPlugin;
@@ -2195,6 +2196,10 @@ pub struct ConsoleApiParams {
     /// change wakes it at once. `None` with `--role console`.
     pub control_plane_private_ingress:
         Option<Arc<temps_core::private_ingress::ControlPlanePrivateIngress>>,
+    /// The reachability observer's one-time challenges (#2003), shared with
+    /// the proxy in this process. Registered before the plugins so the
+    /// public-reach plugin finds it; `None` when the proxy runs elsewhere.
+    pub reach_challenges: Option<Arc<temps_core::public_reach::ReachChallenges>>,
 }
 
 /// The backlog `TcpListener::bind` uses, so a reserved port behaves the same.

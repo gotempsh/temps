@@ -42,6 +42,7 @@ temps-analytics-events = { path = "../temps-analytics-events" }
 temps-blob = { path = "../temps-blob" }
 temps-kv = { path = "../temps-kv" }
 temps-flags = { path = "../temps-flags" }
+temps-public-reach = { path = "../temps-public-reach" }
 temps-surveys = { path = "../temps-surveys" }
 temps-insights = { path = "../temps-insights" }
 temps-service-access = { path = "../temps-service-access" }
