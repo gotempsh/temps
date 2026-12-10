@@ -1719,6 +1719,7 @@ async fn authorization_revocation_stops_an_active_native_provider_stream() {
         key_hash: "hash".to_string(),
         key_prefix: "tk_test_".to_string(),
         user_id: user.id,
+        created_by_user_id: None,
         role_type: "admin".to_string(),
         permissions: None,
         is_active: true,
@@ -1801,6 +1802,7 @@ async fn project_revocation_stops_an_active_native_provider_stream() {
         key_hash: "hash".to_string(),
         key_prefix: "tk_test_".to_string(),
         user_id: user.id,
+        created_by_user_id: None,
         role_type: "custom".to_string(),
         permissions: Some(
             "[\"projects:read\",\"projects:write\",\"sandboxes:write\",\"ai_gateway:write\"]"
@@ -1898,6 +1900,7 @@ async fn runtime_permission_downgrade_stops_an_active_native_provider_stream() {
         key_hash: "hash".to_string(),
         key_prefix: "tk_test_".to_string(),
         user_id: user.id,
+        created_by_user_id: None,
         role_type: "custom".to_string(),
         permissions: Some(
             "[\"projects:read\",\"sandboxes:write\",\"ai_gateway:write\"]".to_string(),
@@ -1989,6 +1992,7 @@ async fn newly_linked_project_is_authorized_during_an_active_native_provider_str
         key_hash: "hash".to_string(),
         key_prefix: "tk_test_".to_string(),
         user_id: user.id,
+        created_by_user_id: None,
         role_type: "custom".to_string(),
         permissions: Some(
             "[\"projects:read\",\"projects:write\",\"sandboxes:write\",\"ai_gateway:write\"]"
@@ -2130,6 +2134,7 @@ async fn tool_authorization_uses_current_api_key_permissions() {
         key_hash: "hash".to_string(),
         key_prefix: "tk_test_".to_string(),
         user_id: user.id,
+        created_by_user_id: None,
         role_type: "custom".to_string(),
         permissions: Some("[\"projects:read\"]".to_string()),
         is_active: true,
@@ -2172,6 +2177,7 @@ async fn tool_authorization_caps_an_admin_key_whose_owner_was_demoted() {
         key_hash: "hash".to_string(),
         key_prefix: "tk_test_".to_string(),
         user_id: user.id,
+        created_by_user_id: None,
         role_type: "admin".to_string(),
         permissions: None,
         is_active: true,
@@ -2431,6 +2437,7 @@ fn service_with_current_tool_auth_and_session_clear(
         key_hash: "hash".to_string(),
         key_prefix: "tk_test_".to_string(),
         user_id: user.id,
+        created_by_user_id: None,
         role_type: "admin".to_string(),
         permissions: None,
         is_active: true,

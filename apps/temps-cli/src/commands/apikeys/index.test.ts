@@ -74,13 +74,16 @@ describe('parseApiKeyScope', () => {
   })
 })
 
-test('invalid scope fails before authentication', async () => {
-  const previous = process.exitCode
+test('invalid resource or owner IDs fail before authentication', async () => {
+  const previous = process.exitCode ?? 0
   try {
-    const program = new Command()
-    registerApiKeysCommands(program)
-    await program.parseAsync(['apikeys', 'create', '--environment-id', '9'], { from: 'user' })
-    expect(process.exitCode).toBe(1)
+    for (const flags of [['--environment-id', '9'], ['--owner-user-id', '2147483648']]) {
+      const program = new Command()
+      registerApiKeysCommands(program)
+      process.exitCode = 0
+      await program.parseAsync(['apikeys', 'create', ...flags], { from: 'user' })
+      expect(process.exitCode).toBe(1)
+    }
   } finally { process.exitCode = previous }
 })
 
@@ -147,8 +150,18 @@ describe('apikeys create --yes', () => {
     expect(printed.join('\n')).toContain('Using the custom role')
   })
 
+  test('passes the requested owner and exact permissions to the API', async () => {
+    await create('--name', 'ci', '--role', 'custom', '--owner-user-id', '42', '--permissions', 'projects:read')
+    expect(bodies).toHaveLength(1)
+    expect(bodies[0]).toMatchObject({
+      owner_user_id: 42,
+      role_type: 'custom',
+      permissions: ['projects:read'],
+    })
+  })
+
   test('a --permissions list with an empty entry creates nothing', async () => {
-    const previous = process.exitCode
+    const previous = process.exitCode ?? 0
     try {
       await create('--name', 'ci', '--role', 'user', '--permissions', 'projects:read,,')
       expect(bodies).toEqual([])
@@ -163,6 +176,7 @@ describe('apikeys create --yes', () => {
     await create('--name', 'ci', '--role', 'reader')
     expect(bodies).toHaveLength(1)
     expect(bodies[0]!.role_type).toBe('reader')
+    expect(bodies[0]).not.toHaveProperty('owner_user_id')
     expect(bodies[0]!.permissions ?? null).toBeNull()
     expect(printed.join('\n')).not.toContain('Using the custom role')
   })

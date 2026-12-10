@@ -91,15 +91,21 @@ export function groupPermissionsByCategory<T extends { category?: string | null 
   return categories
 }
 
+function parsePositiveId(value?: string): number | null {
+  if (!value || !/^\d+$/.test(value)) return null
+  const id = Number(value)
+  return id > 0 && id <= 2147483647 ? id : null
+}
+
 export function parseApiKeyScope(project?: string, environment?: string): { project_id: number | null, environment_id: number | null } | null {
-  const parse = (value: string) => /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value) > 0 && Number(value) <= 2147483647 ? Number(value) : null
-  const projectId = project === undefined ? null : parse(project)
-  const environmentId = environment === undefined ? null : parse(environment)
+  const projectId = parsePositiveId(project)
+  const environmentId = parsePositiveId(environment)
   if ((project !== undefined && projectId === null) || (environment !== undefined && (environmentId === null || projectId === null))) return null
   return {project_id: projectId, environment_id: environmentId}
 }
 
 interface CreateOptions {
+  ownerUserId?: string
   projectId?: string
   environmentId?: string
   name?: string
@@ -145,6 +151,7 @@ export function registerApiKeysCommands(program: Command): void {
     .option('-r, --role <role>', 'Role type (admin, platform_admin, user, reader, api_reader, custom, metrics_ingest)')
     .option('-e, --expires-in <days>', 'Expires in N days (7, 30, 90, 365)')
     .option('-p, --permissions <permissions>', 'Comma-separated list of the key\'s exact permissions (the key uses the custom role)')
+    .option('--owner-user-id <id>', 'Issue for another active user (instance admin and explicit permissions required)')
     .option('--project-id <id>', 'Confine to one project’s deployment and environment APIs')
     .option('--environment-id <id>', 'Confine to one environment (requires --project-id)')
     .option('-y, --yes', 'Skip confirmation prompts (for automation)')
@@ -235,6 +242,12 @@ async function createApiKeyAction(options: CreateOptions): Promise<void> {
   const scope = parseApiKeyScope(options.projectId, options.environmentId)
   if (!scope) {
     warning('Use positive project/environment IDs; --environment-id requires --project-id')
+    process.exitCode = 1
+    return
+  }
+  const ownerUserId = parsePositiveId(options.ownerUserId)
+  if (options.ownerUserId !== undefined && ownerUserId === null) {
+    warning('--owner-user-id must be a positive user ID')
     process.exitCode = 1
     return
   }
@@ -361,6 +374,7 @@ async function createApiKeyAction(options: CreateOptions): Promise<void> {
       client,
       body: {
         ...scope,
+        ...(ownerUserId === null ? {} : { owner_user_id: ownerUserId }),
         name,
         role_type: roleType,
         expires_at: expiresAt,
@@ -384,6 +398,7 @@ async function createApiKeyAction(options: CreateOptions): Promise<void> {
     newline()
     keyValue('ID', result.id)
     keyValue('Name', result.name)
+    if (ownerUserId !== null) keyValue('Owner User ID', ownerUserId)
     keyValue('Role', result.role_type)
     keyValue('Scope', result.project_id ? `Project #${result.project_id}${result.environment_id ? ` / Environment #${result.environment_id}` : ''}` : 'Account-wide')
     keyValue('Prefix', result.key_prefix)
@@ -424,6 +439,7 @@ async function showApiKey(options: ShowOptions): Promise<void> {
   header(`${icons.info} ${key.name}`)
   keyValue('ID', key.id)
   keyValue('Prefix', key.key_prefix)
+  if (key.created_by_user_id != null) keyValue('Created by User ID', key.created_by_user_id)
   keyValue('Role', key.role_type)
   keyValue('Status', key.is_active ? colors.success('Active') : colors.muted('Inactive'))
   if (key.permissions && key.permissions.length > 0) {

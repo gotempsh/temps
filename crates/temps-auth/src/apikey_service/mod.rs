@@ -28,6 +28,9 @@ use utoipa::ToSchema;
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct ApiKeyResponse {
     pub id: i32,
+    /// ID of the instance admin who issued this key for its owner, when applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_by_user_id: Option<i32>,
     pub name: String,
     pub key_prefix: String,
     pub role_type: String,
@@ -48,6 +51,7 @@ impl From<temps_entities::api_keys::Model> for ApiKeyResponse {
     fn from(model: temps_entities::api_keys::Model) -> Self {
         Self {
             id: model.id,
+            created_by_user_id: model.created_by_user_id,
             project_id: model.project_id,
             environment_id: model.environment_id,
             name: model.name,
@@ -67,6 +71,9 @@ impl From<temps_entities::api_keys::Model> for ApiKeyResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct CreateApiKeyResponse {
     pub id: i32,
+    /// ID of the instance admin who issued this key for its owner, when applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_by_user_id: Option<i32>,
     pub name: String,
     pub key_prefix: String,
     pub role_type: String,
@@ -213,6 +220,21 @@ pub enum ApiKeyServiceError {
          future expires_at to extend it"
     )]
     ExpiryRequired { api_key_id: i32 },
+
+    #[error("API key owner user {owner_user_id} does not exist")]
+    OwnerNotFound { owner_user_id: i32 },
+
+    #[error("API key owner user {owner_user_id} is inactive")]
+    OwnerInactive { owner_user_id: i32 },
+
+    #[error("A key for user {owner_user_id} must use role_type custom with explicit permissions")]
+    OwnerRequiresCustomRole { owner_user_id: i32 },
+
+    #[error("Cannot grant permission '{permission}': API key owner user {owner_user_id} does not hold it")]
+    OwnerPermissionExceeded {
+        owner_user_id: i32,
+        permission: Permission,
+    },
 }
 
 impl ApiKeyServiceError {
@@ -266,6 +288,31 @@ impl ApiKeyServiceError {
                     .title("Validation Error")
                     .detail(self.to_string())
                     .value("error_code", "VALIDATION_ERROR")
+                    .build()
+            }
+            ApiKeyServiceError::OwnerNotFound { .. } => ErrorBuilder::new(StatusCode::NOT_FOUND)
+                .type_("https://temps.sh/probs/api-key-owner-not-found")
+                .title("API Key Owner Not Found")
+                .detail(self.to_string())
+                .build(),
+            ApiKeyServiceError::OwnerInactive { .. } => ErrorBuilder::new(StatusCode::BAD_REQUEST)
+                .type_("https://temps.sh/probs/api-key-owner-inactive")
+                .title("API Key Owner Inactive")
+                .detail(self.to_string())
+                .build(),
+            ApiKeyServiceError::OwnerRequiresCustomRole { .. } => {
+                ErrorBuilder::new(StatusCode::BAD_REQUEST)
+                    .type_("https://temps.sh/probs/api-key-owner-requires-custom-role")
+                    .title("Custom Role Required")
+                    .detail(self.to_string())
+                    .build()
+            }
+            ApiKeyServiceError::OwnerPermissionExceeded { .. } => {
+                ErrorBuilder::new(StatusCode::FORBIDDEN)
+                    .type_("https://temps.sh/probs/permission-ceiling-exceeded")
+                    .title("Forbidden")
+                    .detail(self.to_string())
+                    .value("error_code", "PERMISSION_CEILING_EXCEEDED")
                     .build()
             }
             ApiKeyServiceError::PermissionsImmutable { .. } => {
@@ -373,6 +420,29 @@ impl ApiKeyService {
         user_id: i32,
         request: CreateApiKeyRequest,
     ) -> Result<CreateApiKeyResponse, ApiKeyServiceError> {
+        self.create_key(user_id, None, request).await
+    }
+
+    /// Issue a custom key for another user after the caller passes the instance admin guard.
+    pub(crate) async fn create_api_key_for_user(
+        &self,
+        owner_user_id: i32,
+        creator_user_id: i32,
+        request: CreateApiKeyRequest,
+    ) -> Result<CreateApiKeyResponse, ApiKeyServiceError> {
+        if request.role_type != "custom" {
+            return Err(ApiKeyServiceError::OwnerRequiresCustomRole { owner_user_id });
+        }
+        self.create_key(owner_user_id, Some(creator_user_id), request)
+            .await
+    }
+
+    async fn create_key(
+        &self,
+        user_id: i32,
+        created_by_user_id: Option<i32>,
+        request: CreateApiKeyRequest,
+    ) -> Result<CreateApiKeyResponse, ApiKeyServiceError> {
         let name = normalize_key_name(&request.name)?;
         let request = CreateApiKeyRequest { name, ..request };
         // Validate role type and permissions
@@ -430,6 +500,34 @@ impl ApiKeyService {
             },
         )?;
         let txn = self.db.begin().await?;
+        if created_by_user_id.is_some() {
+            let owner = users::Entity::find_by_id(user_id)
+                .lock_shared()
+                .one(&txn)
+                .await?
+                .ok_or(ApiKeyServiceError::OwnerNotFound {
+                    owner_user_id: user_id,
+                })?;
+            if owner.deleted_at.is_some() {
+                return Err(ApiKeyServiceError::OwnerInactive {
+                    owner_user_id: user_id,
+                });
+            }
+            let owner_role = current_owner_role(&txn, user_id).await?;
+            for permission in request
+                .permissions
+                .iter()
+                .flatten()
+                .filter_map(|name| Permission::from_str(name))
+            {
+                if !owner_role.has_permission(&permission) {
+                    return Err(ApiKeyServiceError::OwnerPermissionExceeded {
+                        owner_user_id: user_id,
+                        permission,
+                    });
+                }
+            }
+        }
         Self::validate_scope(
             &txn,
             &request.name,
@@ -469,6 +567,7 @@ impl ApiKeyService {
             key_hash: Set(key_hash),
             key_prefix: Set(key_prefix.clone()),
             user_id: Set(user_id),
+            created_by_user_id: Set(created_by_user_id),
             role_type: Set(request.role_type.clone()),
             permissions: Set(permissions_json),
             is_active: Set(true),
@@ -484,6 +583,7 @@ impl ApiKeyService {
 
         Ok(CreateApiKeyResponse {
             id: api_key_model.id,
+            created_by_user_id: api_key_model.created_by_user_id,
             project_id: api_key_model.project_id,
             environment_id: api_key_model.environment_id,
             name: api_key_model.name,
@@ -950,6 +1050,7 @@ impl ApiKeyService {
 
         Ok(CreateApiKeyResponse {
             id: updated.id,
+            created_by_user_id: updated.created_by_user_id,
             project_id: updated.project_id,
             environment_id: updated.environment_id,
             name: updated.name,
