@@ -24,6 +24,50 @@ use serde::{Deserialize, Serialize};
 
 use utoipa::ToSchema;
 
+/// How many days before its expiry an active key counts as expiring soon.
+pub const API_KEY_EXPIRING_SOON_DAYS: i64 = 30;
+
+/// Whether a key authenticates right now, computed by the service so every
+/// client shows the same answer `validate_api_key` gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiKeyStatus {
+    /// Enabled and not expired: requests with it are accepted.
+    Active,
+    /// Its expiry has passed. Takes precedence over `inactive`: activating
+    /// an expired key does not make it work again.
+    Expired,
+    /// Deactivated by its owner and not yet expired.
+    Inactive,
+}
+
+impl ApiKeyStatus {
+    /// The status a key has at `now`. A key expires at the instant of its
+    /// `expires_at`, matching the `expires_at > now` check in validation.
+    pub fn at(is_active: bool, expires_at: Option<UtcDateTime>, now: UtcDateTime) -> Self {
+        if expires_at.is_some_and(|expires_at| expires_at <= now) {
+            Self::Expired
+        } else if is_active {
+            Self::Active
+        } else {
+            Self::Inactive
+        }
+    }
+}
+
+/// An active key whose expiry falls within the next
+/// [`API_KEY_EXPIRING_SOON_DAYS`] days.
+pub fn api_key_expiring_soon(
+    status: ApiKeyStatus,
+    expires_at: Option<UtcDateTime>,
+    now: UtcDateTime,
+) -> bool {
+    status == ApiKeyStatus::Active
+        && expires_at.is_some_and(|expires_at| {
+            expires_at <= now + chrono::Duration::days(API_KEY_EXPIRING_SOON_DAYS)
+        })
+}
+
 // Response DTOs
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct ApiKeyResponse {
@@ -35,7 +79,12 @@ pub struct ApiKeyResponse {
     pub key_prefix: String,
     pub role_type: String,
     pub permissions: Option<Vec<String>>,
+    /// Whether the owner has enabled the key. Use `status` to tell whether
+    /// it works: an enabled key stops working once it expires.
     pub is_active: bool,
+    pub status: ApiKeyStatus,
+    /// Active and expiring within `ApiKeySummary.expiring_soon_days` days.
+    pub expiring_soon: bool,
     #[schema(value_type = Option<String>, format = "date-time", example = "2030-12-31T23:59:59Z")]
     pub expires_at: Option<UtcDateTime>,
     #[schema(value_type = Option<String>, format = "date-time", example = "2024-01-01T00:00:00Z")]
@@ -47,8 +96,10 @@ pub struct ApiKeyResponse {
     pub environment_id: Option<i32>,
 }
 
-impl From<temps_entities::api_keys::Model> for ApiKeyResponse {
-    fn from(model: temps_entities::api_keys::Model) -> Self {
+impl ApiKeyResponse {
+    /// Builds the response with the key's status as of `now`.
+    pub fn from_model_at(model: temps_entities::api_keys::Model, now: UtcDateTime) -> Self {
+        let status = ApiKeyStatus::at(model.is_active, model.expires_at, now);
         Self {
             id: model.id,
             created_by_user_id: model.created_by_user_id,
@@ -61,10 +112,18 @@ impl From<temps_entities::api_keys::Model> for ApiKeyResponse {
                 .permissions
                 .and_then(|p| serde_json::from_str(&p).ok()),
             is_active: model.is_active,
+            status,
+            expiring_soon: api_key_expiring_soon(status, model.expires_at, now),
             expires_at: model.expires_at,
             last_used_at: model.last_used_at,
             created_at: model.created_at,
         }
+    }
+}
+
+impl From<temps_entities::api_keys::Model> for ApiKeyResponse {
+    fn from(model: temps_entities::api_keys::Model) -> Self {
+        Self::from_model_at(model, Utc::now())
     }
 }
 
@@ -88,10 +147,33 @@ pub struct CreateApiKeyResponse {
     pub environment_id: Option<i32>,
 }
 
+/// Counts over all of the caller's keys, not just the returned page. Every key
+/// is exactly one of `active`, `expired` or `inactive`, so they add up to the
+/// list's `total`; `expiring_soon` is the part of `active` that expires within
+/// `expiring_soon_days` days.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ApiKeySummary {
+    pub active: u64,
+    pub expired: u64,
+    pub inactive: u64,
+    pub expiring_soon: u64,
+    pub expiring_soon_days: i64,
+}
+
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct ApiKeyListResponse {
     pub api_keys: Vec<ApiKeyResponse>,
+    /// Every key the caller owns, across all pages.
     pub total: u64,
+    pub summary: ApiKeySummary,
+}
+
+#[derive(Debug, sea_orm::FromQueryResult)]
+struct ApiKeySummaryRow {
+    active: i64,
+    expired: i64,
+    inactive: i64,
+    expiring_soon: i64,
 }
 
 // Request DTOs
@@ -604,6 +686,7 @@ impl ApiKeyService {
         page: u64,
         page_size: u64,
     ) -> Result<ApiKeyListResponse, ApiKeyServiceError> {
+        let now = Utc::now();
         let paginator = ApiKeyEntity::find()
             .filter(temps_entities::api_keys::Column::UserId.eq(user_id))
             .order_by_desc(temps_entities::api_keys::Column::CreatedAt)
@@ -616,10 +699,56 @@ impl ApiKeyService {
 
         let api_keys = api_keys_models
             .into_iter()
-            .map(ApiKeyResponse::from)
+            .map(|model| ApiKeyResponse::from_model_at(model, now))
             .collect();
 
-        Ok(ApiKeyListResponse { api_keys, total })
+        let summary = self.summarize_api_keys(user_id, now).await?;
+
+        Ok(ApiKeyListResponse {
+            api_keys,
+            total,
+            summary,
+        })
+    }
+
+    /// Counts the user's keys by status at `now` in one aggregate query, with
+    /// the same rules as [`ApiKeyStatus::at`] and [`api_key_expiring_soon`].
+    async fn summarize_api_keys(
+        &self,
+        user_id: i32,
+        now: UtcDateTime,
+    ) -> Result<ApiKeySummary, ApiKeyServiceError> {
+        use sea_orm::{FromQueryResult, Statement};
+
+        let soon = now + chrono::Duration::days(API_KEY_EXPIRING_SOON_DAYS);
+        let statement = Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            r#"SELECT
+                COUNT(*) FILTER (WHERE is_active AND (expires_at IS NULL OR expires_at > $2)) AS active,
+                COUNT(*) FILTER (WHERE expires_at IS NOT NULL AND expires_at <= $2) AS expired,
+                COUNT(*) FILTER (WHERE NOT is_active AND (expires_at IS NULL OR expires_at > $2)) AS inactive,
+                COUNT(*) FILTER (WHERE is_active AND expires_at > $2 AND expires_at <= $3) AS expiring_soon
+            FROM api_keys
+            WHERE user_id = $1"#,
+            [user_id.into(), now.into(), soon.into()],
+        );
+        let row = ApiKeySummaryRow::find_by_statement(statement)
+            .one(self.db.as_ref())
+            .await?;
+        let count = |n: i64| u64::try_from(n).unwrap_or(0);
+        Ok(row.map_or_else(
+            || ApiKeySummary {
+                expiring_soon_days: API_KEY_EXPIRING_SOON_DAYS,
+                ..ApiKeySummary::default()
+            },
+            |row| ApiKeySummary {
+                active: count(row.active),
+                expired: count(row.expired),
+                inactive: count(row.inactive),
+                expiring_soon: count(row.expiring_soon),
+                expiring_soon_days: API_KEY_EXPIRING_SOON_DAYS,
+            },
+        ))
     }
 
     pub async fn get_api_key(
