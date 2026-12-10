@@ -6,8 +6,10 @@ import {
   apiKeyExpiryTone,
   apiKeyRoleLabel,
   apiKeyStatusDisplay,
+  msUntilApiKeyExpiry,
   permissionCountLabel,
 } from './api-key-display'
+import type { ApiKeyStatus } from '@/api/client'
 
 test('the status badge follows the server status, not is_active', () => {
   expect(apiKeyStatusDisplay({ status: 'expired' })).toEqual({
@@ -22,6 +24,27 @@ test('the status badge follows the server status, not is_active', () => {
     tone: 'idle',
     label: 'Inactive',
   })
+})
+
+test('a response without a status (an older server) reads Unknown', () => {
+  expect(
+    apiKeyStatusDisplay({ status: undefined as unknown as ApiKeyStatus })
+  ).toEqual({ tone: 'idle', label: 'Unknown' })
+})
+
+test('the status is refetched at expiry only when time can change it', () => {
+  const now = Date.parse('2026-06-01T00:00:00Z')
+  const at = (iso: string | null, status: ApiKeyStatus = 'active') =>
+    msUntilApiKeyExpiry({ status, expires_at: iso }, now)
+  expect(at('2026-06-01T00:01:00Z')).toBe(60_000)
+  expect(at('2026-06-01T00:01:00Z', 'inactive')).toBe(60_000)
+  // Already past but still reported active: refetch right away.
+  expect(at('2026-05-31T00:00:00Z')).toBe(0)
+  expect(at('2026-05-31T00:00:00Z', 'expired')).toBeNull()
+  expect(at(null)).toBeNull()
+  expect(at('not a date')).toBeNull()
+  // Further than a timer can wait.
+  expect(at('2027-06-01T00:00:00Z')).toBeNull()
 })
 
 test('expired outranks expiring soon, and only flagged keys are highlighted', () => {

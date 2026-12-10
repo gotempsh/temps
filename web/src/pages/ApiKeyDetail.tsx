@@ -25,6 +25,7 @@ import { useApiKeyPermissions } from '@/components/api-keys/useApiKeyPermissions
 import {
   apiKeyRoleLabel,
   apiKeyStatusDisplay,
+  msUntilApiKeyExpiry,
 } from '@/components/api-keys/api-key-display'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import { isVerifiedNotFound } from '@/lib/read-failure'
@@ -41,6 +42,9 @@ import {
 } from '@temps-sdk/ds'
 import { ArrowLeft, Check, Key, Shield, Trash2, X } from 'lucide-react'
 import { toast } from 'sonner'
+
+/** Refetch a moment after the expiry so the server sees it as passed. */
+const EXPIRY_REFETCH_SLACK_MS = 1000
 
 // Helper component to display permissions with show more/less functionality
 interface PermissionsDisplayProps {
@@ -183,6 +187,19 @@ export default function ApiKeyDetail() {
       })
     }
   }, [apiKey, apiKeyError, refetchApiKey])
+
+  // The server computed `status` when it answered. Ask again once the key's
+  // expiry passes so the verdict does not keep saying Active on an open page.
+  useEffect(() => {
+    if (!apiKey) return
+    const remaining = msUntilApiKeyExpiry(apiKey, Date.now())
+    if (remaining == null) return
+    const timer = setTimeout(
+      () => void refetchApiKey(),
+      remaining + EXPIRY_REFETCH_SLACK_MS
+    )
+    return () => clearTimeout(timer)
+  }, [apiKey, refetchApiKey])
 
   const { data: permissionsData } = useApiKeyPermissions()
 
