@@ -222,6 +222,16 @@ async function listApiKeysAction(options: { json?: boolean }): Promise<void> {
       : `${icons.info} API Keys (${total})`
   )
 
+  if (keys.length === 0 && total > 0) {
+    // The account has keys; the requested page is past the last one.
+    const pageSize = query?.page_size ?? 20
+    const lastPage = Math.max(1, Math.ceil(total / Math.max(1, pageSize)))
+    info(`Page ${query?.page ?? 1} is empty: ${total} keys fit on ${lastPage} page${lastPage === 1 ? '' : 's'} of ${pageSize}`)
+    info(`Run: temps apikeys list --page ${lastPage}${query?.page_size ? ` --page-size ${pageSize}` : ''}`)
+    newline()
+    return
+  }
+
   if (keys.length === 0) {
     info('No API keys found')
     info('Run: temps apikeys create --name my-key --role user -y')

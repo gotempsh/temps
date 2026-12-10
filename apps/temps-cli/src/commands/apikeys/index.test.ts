@@ -187,6 +187,7 @@ describe('apikeys list', () => {
   const savedEnv = { token: process.env.TEMPS_TOKEN, url: process.env.TEMPS_API_URL }
   const spies: { mockRestore: () => void }[] = []
   let printed: string[] = []
+  let listBody: Record<string, unknown> = {}
 
   const key = (id: number, name: string, status: string) => ({
     id,
@@ -204,6 +205,11 @@ describe('apikeys list', () => {
 
   beforeEach(() => {
     printed = []
+    listBody = {
+      api_keys: [key(2, 'ci-runner-1', 'expired'), key(1, 'ci-runner-2', 'active')],
+      total: 45,
+      summary: { active: 30, expired: 10, inactive: 5, expiring_soon: 1, expiring_soon_days: 30 },
+    }
     process.env.TEMPS_TOKEN = 'tk_test'
     process.env.TEMPS_API_URL = 'http://temps.test'
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -211,14 +217,10 @@ describe('apikeys list', () => {
       if (request.method !== 'GET' || !new URL(request.url).pathname.endsWith('/api-keys')) {
         return new Response('no route', { status: 599 })
       }
-      return new Response(
-        JSON.stringify({
-          api_keys: [key(2, 'ci-runner-1', 'expired'), key(1, 'ci-runner-2', 'active')],
-          total: 45,
-          summary: { active: 30, expired: 10, inactive: 5, expiring_soon: 1, expiring_soon_days: 30 },
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } },
-      )
+      return new Response(JSON.stringify(listBody), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
     }) as typeof fetch
     const capture = (...args: unknown[]) => { printed.push(args.map(String).join(' ')) }
     spies.push(spyOn(console, 'log').mockImplementation(capture))
@@ -246,5 +248,31 @@ describe('apikeys list', () => {
     expect(expiredRow).toContain('expired')
     expect(expiredRow).not.toContain('active')
     expect(output).toContain('2 of 45')
+  })
+
+  test('a page past the last one says so instead of offering to create a key', async () => {
+    listBody = { ...listBody, api_keys: [] }
+    const program = new Command()
+    program.exitOverride()
+    registerApiKeysCommands(program)
+    await program.parseAsync(['apikeys', 'list', '--page', '4', '--page-size', '20'], { from: 'user' })
+
+    const output = printed.join('\n')
+    expect(output).toContain('Page 4 is empty')
+    expect(output).toContain('--page 3')
+    expect(output).not.toContain('No API keys found')
+    expect(output).not.toContain('temps apikeys create')
+  })
+
+  test('an account with no keys gets the create guidance', async () => {
+    listBody = { ...listBody, api_keys: [], total: 0 }
+    const program = new Command()
+    program.exitOverride()
+    registerApiKeysCommands(program)
+    await program.parseAsync(['apikeys', 'list'], { from: 'user' })
+
+    const output = printed.join('\n')
+    expect(output).toContain('No API keys found')
+    expect(output).toContain('temps apikeys create')
   })
 })
