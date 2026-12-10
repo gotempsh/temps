@@ -12,7 +12,9 @@ import { join } from 'node:path'
 import { StartError as StartErrorClass, localPaths, type LocalState } from './runtime.js'
 import {
   acquireLock,
+  deleteLocalData,
   destroySandboxes,
+  ensureClickHouse,
   fetchSigstoreBundle,
   findBundledSkill,
   installSkill,
@@ -25,11 +27,14 @@ import {
   readState,
   removeWorkloads,
   runSetup,
+  serverEnv,
+  stopClickHouse,
   stopServer,
   tailFile,
   verifyArchiveOrigin,
   withLock,
   writeState,
+  type DockerRunner,
   type OriginDeps,
   type RunResult,
 } from './steps.js'
@@ -69,6 +74,15 @@ describe('a server command that fails after printing its secret', () => {
     expect(error).toBeInstanceOf(StartErrorClass)
     return (error as Error).message
   }
+
+  test('setup reports the failure without the ClickHouse password', async () => {
+    const dir = tempDir()
+    const state = { ...STATE, clickhousePort: 58123, clickhousePassword: 'ch-secret-77' }
+    const bin = await failingBinary(dir, `clickhouse auth failed for temps:ch-secret-77 at 127.0.0.1:58123`)
+    const message = await failure(runSetup(bin, state, localPaths(dir)))
+    expect(message).toContain('clickhouse auth failed')
+    expect(message).not.toContain('ch-secret-77')
+  })
 
   test('setup reports the failure without the admin or database password', async () => {
     const dir = tempDir()
@@ -694,5 +708,98 @@ describe('verifyArchiveOrigin', () => {
       expect(origin).toEqual({ kind: 'unverified', identity })
       expect(calls.some((c) => c.args[0] === 'attestation')).toBe(false)
     }
+  })
+})
+
+/**
+ * A stand-in for `docker`: answers from `replies` by the first argument (or
+ * `exec`/`inspect` by name) and records every call with the environment it
+ * was given.
+ */
+function fakeDocker(replies: Partial<Record<string, (args: readonly string[]) => Partial<RunResult>>>) {
+  const calls: { args: string[]; env?: NodeJS.ProcessEnv }[] = []
+  const runner: DockerRunner = async (args, options) => {
+    calls.push({ args: [...args], env: options?.env })
+    const first = args[0] ?? ''
+    const reply = replies[first === 'image' || first === 'volume' ? `${first} ${args[1]}` : first]
+    return { code: 0, stdout: '', stderr: '', ...(reply ? reply(args) : {}) }
+  }
+  return { runner, calls, commands: () => calls.map((call) => call.args.slice(0, 2).join(' ')) }
+}
+
+describe('ClickHouse for temps start', () => {
+  const state: LocalState = { ...STATE, clickhousePort: 58124, clickhousePassword: 'ch-secret-77' }
+  const quick = { timeoutMs: 50, pollMs: 1 }
+
+  test('a first start pulls the pinned image and runs it on loopback, the password only in the environment', async () => {
+    const docker = fakeDocker({
+      inspect: () => ({ code: 1, stderr: 'No such object' }),
+      'image inspect': () => ({ code: 1 }),
+    })
+    expect(await ensureClickHouse(state, docker.runner, quick)).toEqual({ created: true, pulled: true })
+    const run = docker.calls.find((call) => call.args[0] === 'run')
+    expect(run?.args).toContain('127.0.0.1:58124:8123')
+    expect(run?.args).toContain('temps-local-clickhouse-data:/var/lib/clickhouse')
+    expect(run?.args).toContain('clickhouse/clickhouse-server:26.8.36.3-alpine')
+    expect(run?.args).toContain('CLICKHOUSE_PASSWORD')
+    expect(run?.env).toEqual({ CLICKHOUSE_PASSWORD: 'ch-secret-77' })
+    for (const call of docker.calls) expect(call.args.join(' ')).not.toContain('ch-secret-77')
+    expect(docker.commands()).toContain('pull --quiet')
+    expect(docker.commands().at(-1)).toBe('exec temps-local-clickhouse')
+  })
+
+  test('a stopped container is started, not recreated', async () => {
+    const docker = fakeDocker({ inspect: () => ({ stdout: 'false\n' }) })
+    expect(await ensureClickHouse(state, docker.runner, quick)).toEqual({ created: false, pulled: false })
+    expect(docker.commands()).toEqual(['inspect --format', 'start temps-local-clickhouse', 'exec temps-local-clickhouse'])
+  })
+
+  test('a container that never answers fails with its last log lines', async () => {
+    const docker = fakeDocker({
+      inspect: () => ({ stdout: 'true\n' }),
+      exec: () => ({ code: 210, stderr: 'Connection refused' }),
+      logs: () => ({ stdout: 'Code: 210. DB::NetException' }),
+    })
+    const error = await ensureClickHouse(state, docker.runner, quick).then(() => null, (e: unknown) => e)
+    expect(error).toBeInstanceOf(StartErrorClass)
+    expect((error as StartErrorClass).reason).toBe('not_ready')
+    expect((error as Error).message).toContain('temps-local-clickhouse did not answer')
+    expect((error as Error).message).toContain('DB::NetException')
+  })
+
+  test('a state without ClickHouse settings is refused before docker is touched', async () => {
+    const docker = fakeDocker({})
+    await expect(ensureClickHouse(STATE, docker.runner, quick)).rejects.toThrow(/no ClickHouse port or password/)
+    expect(docker.calls).toHaveLength(0)
+  })
+
+  test('the server is pointed at ClickHouse only when the state has it', () => {
+    const paths = localPaths(tempDir())
+    expect(serverEnv(state, paths)).toMatchObject({
+      TEMPS_CLICKHOUSE_URL: 'http://127.0.0.1:58124',
+      TEMPS_CLICKHOUSE_PASSWORD: 'ch-secret-77',
+    })
+    expect(serverEnv(STATE, paths).TEMPS_CLICKHOUSE_URL).toBeUndefined()
+  })
+
+  test('stop stops a running ClickHouse and leaves a stopped one alone', async () => {
+    const running = fakeDocker({ inspect: () => ({ stdout: 'true\n' }) })
+    expect(await stopClickHouse(running.runner)).toBe(true)
+    expect(running.commands()).toContain('stop temps-local-clickhouse')
+    const stopped = fakeDocker({ inspect: () => ({ stdout: 'false\n' }) })
+    expect(await stopClickHouse(stopped.runner)).toBe(false)
+    expect(stopped.commands()).not.toContain('stop temps-local-clickhouse')
+  })
+
+  test('--delete-data removes the ClickHouse container and volume with the database ones', async () => {
+    const paths = localPaths(tempDir())
+    const docker = fakeDocker({ 'volume rm': () => ({ code: 1, stderr: 'Error: No such volume' }) })
+    await deleteLocalData(paths, docker.runner)
+    expect(docker.calls.map((call) => call.args.join(' '))).toEqual([
+      'rm -f temps-local-db',
+      'volume rm temps-local-db-data',
+      'rm -f temps-local-clickhouse',
+      'volume rm temps-local-clickhouse-data',
+    ])
   })
 })

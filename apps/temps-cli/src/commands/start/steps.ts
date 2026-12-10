@@ -18,6 +18,11 @@ import { pipeline } from 'node:stream/promises'
 import { fileURLToPath } from 'node:url'
 import {
   BUNDLED_SKILL,
+  CLICKHOUSE_CONTAINER,
+  CLICKHOUSE_DATABASE,
+  CLICKHOUSE_IMAGE,
+  CLICKHOUSE_USER,
+  CLICKHOUSE_VOLUME,
   DB_CONTAINER,
   DB_IMAGE,
   DB_NAME,
@@ -28,6 +33,8 @@ import {
   RELEASE_REPO,
   StartError,
   binaryPath,
+  clickhouseEnv,
+  clickhouseOf,
   cosignVerifyArgs,
   databaseUrl,
   attestationBuiltFromTag,
@@ -109,7 +116,7 @@ function lastLines(text: string, count = 8): string {
  */
 function failureOutput(result: RunResult, state: LocalState): string {
   let text = result.stderr.trim() ? result.stderr : result.stdout
-  for (const secret of [state.adminPassword, state.dbPassword]) {
+  for (const secret of [state.adminPassword, state.dbPassword, state.clickhousePassword]) {
     if (secret) text = text.replaceAll(secret, '***').replaceAll(encodeURIComponent(secret), '***')
   }
   return lastLines(text.replace(/\b(tk|dt)_[A-Za-z0-9_-]+/g, '$1_***'))
@@ -656,12 +663,16 @@ export async function ensureBinary(
 
 // ── Database ─────────────────────────────────────────────────────────────
 
-async function docker(args: readonly string[], options: { env?: NodeJS.ProcessEnv; timeoutMs?: number } = {}): Promise<RunResult> {
-  return run('docker', args, { timeoutMs: 60_000, ...options })
-}
+/** Runs one `docker` command. Tests pass a stand-in. */
+export type DockerRunner = (
+  args: readonly string[],
+  options?: { env?: NodeJS.ProcessEnv; timeoutMs?: number },
+) => Promise<RunResult>
 
-export async function containerState(name: string): Promise<'missing' | 'running' | 'stopped'> {
-  const result = await docker(['inspect', '--format', '{{.State.Running}}', name], { timeoutMs: 15_000 })
+const docker: DockerRunner = (args, options = {}) => run('docker', args, { timeoutMs: 60_000, ...options })
+
+export async function containerState(name: string, dockerRun: DockerRunner = docker): Promise<'missing' | 'running' | 'stopped'> {
+  const result = await dockerRun(['inspect', '--format', '{{.State.Running}}', name], { timeoutMs: 15_000 })
   if (result.code !== 0) return 'missing'
   return result.stdout.trim() === 'true' ? 'running' : 'stopped'
 }
@@ -724,17 +735,89 @@ export async function ensureDatabase(state: LocalState): Promise<{ created: bool
   )
 }
 
+/**
+ * Start the local ClickHouse, creating it on first run, and wait until it
+ * answers. Like the database, its password reaches `docker run` through the
+ * environment only. `clickhouse-client` inside the container reads the
+ * password from the container's own environment.
+ */
+export async function ensureClickHouse(
+  state: LocalState,
+  dockerRun: DockerRunner = docker,
+  wait: { timeoutMs: number; pollMs: number } = { timeoutMs: 90_000, pollMs: 250 },
+): Promise<{ created: boolean; pulled: boolean }> {
+  const clickhouse = clickhouseOf(state)
+  if (!clickhouse) {
+    throw new StartError('clickhouse', 'no_settings', 'The state file has no ClickHouse port or password.')
+  }
+  const current = await containerState(CLICKHOUSE_CONTAINER, dockerRun)
+  let created = false
+  let pulled = false
+  if (current === 'stopped') {
+    const started = await dockerRun(['start', CLICKHOUSE_CONTAINER])
+    if (started.code !== 0) {
+      throw new StartError('clickhouse', 'start_failed', `Could not start ${CLICKHOUSE_CONTAINER}: ${lastLines(started.stderr, 3)}`)
+    }
+  } else if (current === 'missing') {
+    const image = await dockerRun(['image', 'inspect', CLICKHOUSE_IMAGE], { timeoutMs: 15_000 })
+    if (image.code !== 0) {
+      const pull = await dockerRun(['pull', '--quiet', CLICKHOUSE_IMAGE], { timeoutMs: 20 * 60_000 })
+      if (pull.code !== 0) {
+        throw new StartError('clickhouse', 'pull_failed', `Could not pull ${CLICKHOUSE_IMAGE}: ${lastLines(pull.stderr, 3)}`)
+      }
+      pulled = true
+    }
+    const result = await dockerRun(
+      [
+        'run', '-d',
+        '--name', CLICKHOUSE_CONTAINER,
+        '--label', 'sh.temps.local=clickhouse',
+        '--restart', 'unless-stopped',
+        '--ulimit', 'nofile=262144:262144',
+        '-e', `CLICKHOUSE_USER=${CLICKHOUSE_USER}`,
+        '-e', `CLICKHOUSE_DB=${CLICKHOUSE_DATABASE}`,
+        '-e', 'CLICKHOUSE_PASSWORD',
+        '-v', `${CLICKHOUSE_VOLUME}:/var/lib/clickhouse`,
+        '-p', `127.0.0.1:${clickhouse.port}:8123`,
+        CLICKHOUSE_IMAGE,
+      ],
+      { env: { CLICKHOUSE_PASSWORD: clickhouse.password } },
+    )
+    if (result.code !== 0) {
+      throw new StartError('clickhouse', 'run_failed', `Could not create ${CLICKHOUSE_CONTAINER}: ${lastLines(result.stderr, 3)}`)
+    }
+    created = true
+  }
+
+  const deadline = Date.now() + wait.timeoutMs
+  do {
+    const ready = await dockerRun(
+      ['exec', CLICKHOUSE_CONTAINER, 'clickhouse-client', '--user', CLICKHOUSE_USER, '--database', CLICKHOUSE_DATABASE, '--query', 'SELECT 1'],
+      { timeoutMs: 10_000 },
+    )
+    if (ready.code === 0) return { created, pulled }
+    await new Promise((resolve) => setTimeout(resolve, wait.pollMs))
+  } while (Date.now() < deadline)
+  const logs = await dockerRun(['logs', '--tail', '20', CLICKHOUSE_CONTAINER])
+  throw new StartError(
+    'clickhouse',
+    'not_ready',
+    `${CLICKHOUSE_CONTAINER} did not answer within ${Math.round(wait.timeoutMs / 1000)}s. Last log lines:\n${lastLines(logs.stdout + logs.stderr)}`,
+  )
+}
+
 // ── Platform setup and API key ───────────────────────────────────────────
 
 /**
  * Environment for every invocation of the server binary. The network name
  * scopes this install's containers (see `DOCKER_NETWORK`).
  */
-function serverEnv(state: LocalState, paths: LocalPaths): NodeJS.ProcessEnv {
+export function serverEnv(state: LocalState, paths: LocalPaths): NodeJS.ProcessEnv {
   return {
     TEMPS_DATABASE_URL: databaseUrl(state),
     TEMPS_DATA_DIR: paths.data,
     TEMPS_NETWORK_NAME: DOCKER_NETWORK,
+    ...clickhouseEnv(state),
   }
 }
 
@@ -952,6 +1035,15 @@ export async function stopDatabase(): Promise<boolean> {
   return true
 }
 
+export async function stopClickHouse(dockerRun: DockerRunner = docker): Promise<boolean> {
+  if ((await containerState(CLICKHOUSE_CONTAINER, dockerRun)) !== 'running') return false
+  const result = await dockerRun(['stop', CLICKHOUSE_CONTAINER])
+  if (result.code !== 0) {
+    throw new StartError('clickhouse', 'stop_failed', `Could not stop ${CLICKHOUSE_CONTAINER}: ${lastLines(result.stderr, 3)}`)
+  }
+  return true
+}
+
 export interface RemovedWorkloads {
   containers: string[]
   volumes: string[]
@@ -1094,15 +1186,20 @@ export async function sandboxContainers(): Promise<string[]> {
 }
 
 /**
- * Remove the database container, its volume and everything in
- * `~/.temps/local` except the downloaded binaries (so starting fresh does
+ * Remove the database and ClickHouse containers, their volumes and everything
+ * in `~/.temps/local` except the downloaded binaries (so starting fresh does
  * not download Temps again) and the lock the caller holds.
  */
-export async function deleteLocalData(paths: LocalPaths): Promise<void> {
-  await docker(['rm', '-f', DB_CONTAINER])
-  const volume = await docker(['volume', 'rm', DB_VOLUME])
-  if (volume.code !== 0 && !/no such volume/i.test(volume.stderr)) {
-    throw new StartError('database', 'volume_rm_failed', `Could not remove volume ${DB_VOLUME}: ${lastLines(volume.stderr, 3)}`)
+export async function deleteLocalData(paths: LocalPaths, dockerRun: DockerRunner = docker): Promise<void> {
+  for (const [container, volumeName] of [
+    [DB_CONTAINER, DB_VOLUME],
+    [CLICKHOUSE_CONTAINER, CLICKHOUSE_VOLUME],
+  ] as const) {
+    await dockerRun(['rm', '-f', container])
+    const volume = await dockerRun(['volume', 'rm', volumeName])
+    if (volume.code !== 0 && !/no such volume/i.test(volume.stderr)) {
+      throw new StartError('database', 'volume_rm_failed', `Could not remove volume ${volumeName}: ${lastLines(volume.stderr, 3)}`)
+    }
   }
   if (!existsSync(paths.root)) return
   for (const entry of await readdir(paths.root)) {

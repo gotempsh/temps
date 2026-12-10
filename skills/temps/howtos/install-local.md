@@ -5,8 +5,9 @@ install on a server, read [install-server.md](install-server.md) instead.
 
 Needs macOS or Linux on x86-64 or ARM64, Docker running (Docker Desktop, OrbStack
 or Colima), and Bun or Node.js. The user choosing this computer is the go-ahead.
-First tell them it pulls container images, creates a Docker volume and starts a
-background process.
+First tell them it pulls container images, runs a PostgreSQL and a ClickHouse
+container (ClickHouse keeps request logs, analytics and traces), creates their
+Docker volumes and starts a background process.
 
 | # | Command | Expect | Otherwise |
 |---|---|---|---|

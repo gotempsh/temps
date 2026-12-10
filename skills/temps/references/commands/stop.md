@@ -6,7 +6,7 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 
 ## `stop`
 
-Stop the Temps server and database started by `temps start`
+Stop the Temps server, database and ClickHouse started by `temps start`
 
 **With `--delete-data`, run by the person, not the agent.** It then removes or overwrites what is there. Follow the rules for destructive operations, and never add a flag that skips a confirmation.
 

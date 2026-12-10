@@ -140,7 +140,7 @@ Use this index or search for a top-level command heading to load only the releva
 - [`plugin`](#plugin) - Add a plugin from its image, approve its updates and manage its permissions; create a plugin project
 - [`setup`](#setup) - PoC: install Temps on an existing Linux VPS over SSH and save a client context
 - [`start`](#start) - Run Temps on this computer, sign in the CLI and add the Temps skill for your coding agent
-- [`stop`](#stop) - Stop the Temps server and database started by `temps start`
+- [`stop`](#stop) - Stop the Temps server, database and ClickHouse started by `temps start`
 - [`agents`](#agents) - Project agents, their MCP servers, skills and AI providers
 - [`shield`](#shield) - Shield: bot and abuse protection rules, entries and proposals
 - [`vault`](#vault) - Access vaults, the services they hold and their sessions
@@ -26651,7 +26651,7 @@ Run Temps on this computer, sign in the CLI and add the Temps skill for your cod
 
 ## `stop`
 
-Stop the Temps server and database started by `temps start`
+Stop the Temps server, database and ClickHouse started by `temps start`
 
 **With `--delete-data`, run by the person, not the agent.** It then removes or overwrites what is there. Follow the rules for destructive operations, and never add a flag that skips a confirmation.
 
