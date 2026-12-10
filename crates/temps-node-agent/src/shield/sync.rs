@@ -9,6 +9,8 @@
 //! that revision differs from the loaded one, decodes it off the request
 //! threads, swaps it in, and keeps the response in the data dir so a
 //! restart without the control plane starts with the same lists and keys.
+//! A 403 or 404 is a control plane or worker without Shield: nothing is fetched
+//! again until the route snapshot names a revision.
 //! A 404 is a control plane without Shield on workers, and a 403 a node
 //! that takes no public traffic, so the control plane gives it no Shield:
 //! either way nothing is fetched again until the route snapshot names a
@@ -252,6 +254,7 @@ pub async fn fetch_once(
             }
             return Ok(Fetched::Unchanged);
         }
+        StatusCode::NOT_FOUND | StatusCode::FORBIDDEN => return Ok(Fetched::Unsupported),
         StatusCode::NOT_FOUND => return Ok(Fetched::Unsupported),
         // Asked before the route snapshot said this node serves no public
         // traffic: not an error to retry every minute.
@@ -575,6 +578,11 @@ mod tests {
         let shield = routed_shield(&dir);
 
         *plane.answer.lock().unwrap() = Answer::NotFound;
+        assert_eq!(
+            fetch_once(&config, &shield, None).await.unwrap(),
+            Fetched::Unsupported
+        );
+        *plane.answer.lock().unwrap() = Answer::Forbidden;
         assert_eq!(
             fetch_once(&config, &shield, None).await.unwrap(),
             Fetched::Unsupported
