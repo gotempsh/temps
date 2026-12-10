@@ -245,6 +245,22 @@ pub enum ExternalServiceError {
         reason: String,
     },
 
+    /// An in-place restore of a PostgreSQL HA cluster that did not end with
+    /// the restored data served. `step` names where it stopped; `outcome`
+    /// says whether the cluster was left untouched or had already been
+    /// replaced (and is then marked failed).
+    #[error(
+        "In-place restore of PostgreSQL HA cluster service {service_id} ('{service}') failed \
+         at step '{step}': {reason}. {outcome}"
+    )]
+    ClusterRestoreFailed {
+        service_id: i32,
+        service: String,
+        step: &'static str,
+        reason: String,
+        outcome: String,
+    },
+
     #[error("Failed to start service {id}: {reason}")]
     StartFailed { id: i32, reason: String },
 
@@ -732,6 +748,7 @@ pub fn worker_node_required(error: &ExternalServiceError) -> Option<Problem> {
         | E::DataSafetyRefusal { .. }
         | E::ClusterDnsUnavailable { .. }
         | E::StartFailed { .. }
+        | E::ClusterRestoreFailed { .. }
         | E::UpgradeInProgress { .. }
         | E::StopFailed { .. }
         | E::DeletionFailed { .. }

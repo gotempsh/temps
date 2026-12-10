@@ -134,6 +134,7 @@ fn healthcheck_specific_problem(error: &ExternalServiceError) -> Option<Problem>
         | E::DataSafetyRefusal { .. }
         | E::ClusterDnsUnavailable { .. }
         | E::StartFailed { .. }
+        | E::ClusterRestoreFailed { .. }
         | E::UpgradeInProgress { .. }
         | E::StopFailed { .. }
         | E::ClusterMemberProvisioning { .. }

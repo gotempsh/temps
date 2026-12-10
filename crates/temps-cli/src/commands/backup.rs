@@ -2018,6 +2018,7 @@ impl BackupCommand {
                     &backup_model.s3_location,
                     s3_credentials,
                     target_user_data.as_deref(),
+                    &temps_providers::externalsvc::NoopRestoreGate,
                 )
                 .await
                 .map_err(|error| anyhow::anyhow!("Failed to restore cluster: {}", error))?;

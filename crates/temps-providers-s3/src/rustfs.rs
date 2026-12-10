@@ -3264,6 +3264,7 @@ impl ExternalService for RustfsService {
     ) -> Result<super::RestoreCapabilities> {
         Ok(super::RestoreCapabilities {
             restore_in_place: true,
+            restore_in_place_unavailable_reason: None,
             restore_to_new_service: true,
             // PITR for object stores would require versioned buckets + per-version
             // pointers; not yet wired up.

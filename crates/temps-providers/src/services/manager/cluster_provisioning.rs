@@ -454,17 +454,31 @@ impl ExternalServiceManager {
         service_id: i32,
         member_requests: &[ClusterMemberRequest],
     ) -> Result<(), ExternalServiceError> {
-        self.initialize_cluster_with_gate(service_id, member_requests, SuperuserGate::Required)
-            .await
+        self.initialize_cluster_with_gate(
+            service_id,
+            member_requests,
+            SuperuserGate::Required,
+            None,
+        )
+        .await
     }
 
     /// [`Self::initialize_cluster`] with an explicit superuser gate: the
     /// rebuild after a restore passes [`SuperuserGate::BestEffort`].
+    ///
+    /// With a `restore_seed` (an in-place restore), the member at its
+    /// ordinal already holds the restored data: it is created right after
+    /// the monitor, and no other data member is created until the monitor
+    /// reports it as the primary with the restored system identifier, so an
+    /// empty member can never register first and initialise a new database.
+    /// The cluster is marked running only once that still holds with every
+    /// member joined.
     pub(super) async fn initialize_cluster_with_gate(
         &self,
         service_id: i32,
         member_requests: &[ClusterMemberRequest],
         superuser_gate: SuperuserGate,
+        restore_seed: Option<&super::cluster_restore::RestoreSeed>,
     ) -> Result<(), ExternalServiceError> {
         info!("Initializing cluster for service {}", service_id);
         let service = self.get_service(service_id).await?;
@@ -695,7 +709,17 @@ impl ExternalServiceManager {
 
         // Create each member container (in order: monitor first, then data nodes)
         let create_result: Result<(), ExternalServiceError> = async {
-            for (result, spec) in member_results.iter().zip(member_specs.iter()) {
+            let roles: Vec<&str> = member_specs.iter().map(|m| m.role.as_str()).collect();
+            let seed_index = restore_seed.and_then(|seed| usize::try_from(seed.ordinal).ok());
+            for index in super::cluster_restore::member_creation_order(&roles, seed_index) {
+                let (Some(result), Some(spec)) = (member_results.get(index), member_specs.get(index))
+                else {
+                    return Err(ExternalServiceError::InternalError {
+                        reason: format!(
+                            "cluster init of service {service_id} returned no member for index {index}"
+                        ),
+                    });
+                };
                 info!(
                     "Creating cluster member: {} (role: {}, ordinal: {}, node: {:?})",
                     result.container_name, result.role, result.ordinal, spec.node_id
@@ -1009,6 +1033,15 @@ impl ExternalServiceManager {
                 member_update.update(self.db.as_ref()).await?;
                 self.claim_provisioning_step(member_id, member_provisioning_step::DONE)
                     .await?;
+                if let Some(seed) = restore_seed.filter(|seed| seed.ordinal == spec.ordinal) {
+                    self.await_restored_primary(
+                        &service,
+                        seed,
+                        super::cluster_restore::step::ELECT,
+                        super::cluster_restore::RESTORED_PRIMARY_DEADLINE,
+                    )
+                    .await?;
+                }
             }
             Ok(())
         }
@@ -1178,6 +1211,9 @@ impl ExternalServiceManager {
             .gate_cluster_on_superuser_login(service_id, &service_name)
             .await;
         superuser_gate.verdict(service_id, gate)?;
+        if let Some(seed) = restore_seed {
+            self.verify_restored_cluster(&service, seed).await?;
+        }
 
         // Update parent service status
         let mut service_update: external_services::ActiveModel = service.into();

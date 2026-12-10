@@ -1375,7 +1375,29 @@ impl RestoreService {
             .restore_capabilities(service_config)
             .await
             .map_err(|e| unavailable(format!("its engine could not answer: {e}")))?;
-        Ok((cluster_capabilities(&service, capabilities), identity))
+        // An HA cluster restored in place must have every member on this
+        // host: say so here, so the console never offers a restore the run
+        // then refuses.
+        let in_place_refusal = if service.topology == "cluster" {
+            let members = temps_entities::service_members::Entity::find()
+                .filter(temps_entities::service_members::Column::ServiceId.eq(service.id))
+                .all(self.db.as_ref())
+                .await?;
+            let requests: Vec<temps_providers::services::ClusterMemberRequest> = members
+                .into_iter()
+                .map(|m| temps_providers::services::ClusterMemberRequest {
+                    role: m.role,
+                    node_id: m.node_id,
+                })
+                .collect();
+            temps_providers::services::in_place_cluster_restore_refusal(&requests)
+        } else {
+            None
+        };
+        Ok((
+            cluster_capabilities(&service, capabilities, in_place_refusal),
+            identity,
+        ))
     }
 
     /// Check a PITR `recovery_target` against the backup's start: the start
@@ -2107,15 +2129,22 @@ fn is_cluster_backup(metadata: &str) -> bool {
 /// A PostgreSQL HA cluster keeps no continuous WAL archive (pg_auto_failover
 /// runs its members with `archive_mode` off): its backups carry the WAL to
 /// restore to the moment they ended, and no point-in-time recovery is
-/// offered for the cluster.
+/// offered for the cluster. `in_place_refusal` is why the cluster cannot be
+/// restored in place as it is set up now (see
+/// `in_place_cluster_restore_refusal`).
 fn cluster_capabilities(
     service: &temps_entities::external_services::Model,
     mut capabilities: temps_providers::externalsvc::RestoreCapabilities,
+    in_place_refusal: Option<String>,
 ) -> temps_providers::externalsvc::RestoreCapabilities {
     if service.topology == "cluster" {
         capabilities.pitr = false;
         capabilities.earliest_pitr_time = None;
         capabilities.latest_pitr_time = None;
+        if let Some(reason) = in_place_refusal {
+            capabilities.restore_in_place = false;
+            capabilities.restore_in_place_unavailable_reason = Some(reason);
+        }
     }
     capabilities
 }
@@ -3650,8 +3679,13 @@ async fn run_restore_inner(
     );
     let is_postgres_cluster =
         target_service.topology == "cluster" && target_service.service_type == "postgres";
+    // An in-place cluster restore stages and starts the backup in a scratch
+    // volume first, and passes the gate before it removes any member.
+    let cluster_in_place = is_postgres_cluster && matches!(mode, RestoreRequestMode::InPlace);
     if destructive {
-        if !is_postgres_cluster && instance.defers_target_writes(&backup_model.s3_location) {
+        if cluster_in_place
+            || (!is_postgres_cluster && instance.defers_target_writes(&backup_model.s3_location))
+        {
             // The engine stages the backup first and passes the gate before
             // its first write, so the download stays cancellable.
             super::restore_cancel::enter_phase_unless_cancelled(db.as_ref(), run_id, "download")
@@ -3745,12 +3779,13 @@ async fn run_restore_inner(
 
     let new_service_parameters = match mode {
         RestoreRequestMode::InPlace => {
-            // Cluster topology routes through the manager: in-place
-            // restore tears down every member, pre-seeds the primary's
-            // pgdata from the WAL-G prefix, then rebuilds the cluster
-            // around it. The trait-level restore_from_s3 doesn't have
-            // access to service_members or the agent protocol so it
-            // can't handle clusters — same carve-out as backup.
+            // Cluster topology routes through the manager: it starts the
+            // backup in a scratch volume, passes the gate, replaces every
+            // member, rebuilds the cluster with the restored member as its
+            // primary and verifies it serves the restored data before
+            // reporting success. The trait-level restore doesn't have
+            // access to service_members, so it can't handle clusters —
+            // same carve-out as backup.
             let result = if is_postgres_cluster {
                 match selected_walg_target_user_data(&backup_model) {
                     Ok(target_user_data) => mgr
@@ -3759,6 +3794,7 @@ async fn run_restore_inner(
                             &backup_model.s3_location,
                             &s3_credentials,
                             target_user_data.as_deref(),
+                            &gate,
                         )
                         .await
                         .map_err(|e| RestoreError::ExternalService {
@@ -4791,6 +4827,7 @@ fn job_restore_supported(
 fn worker_restore_capabilities() -> temps_providers::externalsvc::RestoreCapabilities {
     temps_providers::externalsvc::RestoreCapabilities {
         restore_in_place: true,
+        restore_in_place_unavailable_reason: None,
         restore_to_new_service: false,
         pitr: false,
         earliest_pitr_time: None,
@@ -7455,19 +7492,60 @@ mod tests {
         let mut service = crashed_run_service();
         let engine = temps_providers::externalsvc::RestoreCapabilities {
             restore_in_place: true,
+            restore_in_place_unavailable_reason: None,
             restore_to_new_service: true,
             pitr: true,
             earliest_pitr_time: Some(Utc::now()),
             latest_pitr_time: Some(Utc::now()),
         };
         service.topology = "standalone".to_string();
-        assert!(cluster_capabilities(&service, engine.clone()).pitr);
+        assert!(cluster_capabilities(&service, engine.clone(), None).pitr);
         service.topology = "cluster".to_string();
-        let capabilities = cluster_capabilities(&service, engine);
+        let capabilities = cluster_capabilities(&service, engine.clone(), None);
         assert!(!capabilities.pitr);
         assert_eq!(capabilities.earliest_pitr_time, None);
         assert_eq!(capabilities.latest_pitr_time, None);
         assert!(capabilities.restore_in_place && capabilities.restore_to_new_service);
+        assert_eq!(capabilities.restore_in_place_unavailable_reason, None);
+    }
+
+    /// The reported failure: a cluster with members on worker nodes was
+    /// offered an in-place restore that the run then refused. It is now
+    /// offered no in-place restore, with the reason; a new service still is.
+    #[test]
+    fn a_cluster_on_worker_nodes_is_not_offered_an_in_place_restore() {
+        let mut service = crashed_run_service();
+        service.topology = "cluster".to_string();
+        let engine = temps_providers::externalsvc::RestoreCapabilities {
+            restore_to_new_service: true,
+            ..Default::default()
+        };
+        let members = [
+            temps_providers::services::ClusterMemberRequest {
+                role: "monitor".to_string(),
+                node_id: Some(3),
+            },
+            temps_providers::services::ClusterMemberRequest {
+                role: "replica".to_string(),
+                node_id: Some(1),
+            },
+        ];
+        let refusal = temps_providers::services::in_place_cluster_restore_refusal(&members);
+        let capabilities = cluster_capabilities(&service, engine, refusal);
+        assert!(!capabilities.restore_in_place);
+        assert!(capabilities.restore_to_new_service);
+        let reason = capabilities
+            .restore_in_place_unavailable_reason
+            .unwrap_or_default();
+        assert!(reason.contains("worker nodes"), "{reason}");
+        // A standalone service never gets a cluster's refusal.
+        service.topology = "standalone".to_string();
+        let standalone = cluster_capabilities(
+            &service,
+            temps_providers::externalsvc::RestoreCapabilities::default(),
+            Some("x".to_string()),
+        );
+        assert!(standalone.restore_in_place);
     }
 
     #[test]
