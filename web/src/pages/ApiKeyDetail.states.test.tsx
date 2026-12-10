@@ -128,6 +128,8 @@ test('a failed refresh over a cached API key keeps it and says it is stale', () 
     role_type: 'custom',
     permissions: [],
     is_active: true,
+    status: 'active',
+    expiring_soon: false,
     key_prefix: 'tk_abc',
     created_at: '2026-01-01T00:00:00Z',
   })
@@ -141,5 +143,26 @@ test('a failed refresh over a cached API key keeps it and says it is stale', () 
   expect(html).toContain('API key unavailable')
   expect(html).toContain('Showing last-known data')
   expect(html).toContain('api key store unavailable')
+  client.clear()
+})
+
+test('an enabled key past its expiry has the Expired verdict', () => {
+  const client = createClient()
+  client.setQueryData(apiKeyKey, {
+    id: 1,
+    name: 'ci-runner-1',
+    role_type: 'platform_admin',
+    permissions: [],
+    is_active: true,
+    status: 'expired',
+    expiring_soon: false,
+    key_prefix: 'tk_example',
+    expires_at: '2026-12-08T00:00:00Z',
+    created_at: '2026-01-01T00:00:00Z',
+  })
+  const html = render(client)
+  expect(html).toContain('Expired')
+  expect(html).not.toContain('>Active<')
+  expect(html).toContain('Platform admin')
   client.clear()
 })

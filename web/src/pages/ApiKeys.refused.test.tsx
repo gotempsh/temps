@@ -30,6 +30,8 @@ const KEY = {
   role_type: 'admin',
   permissions: null,
   is_active: true,
+  status: 'active',
+  expiring_soon: false,
   created_at: '2026-01-01T00:00:00Z',
   updated_at: '2026-01-01T00:00:00Z',
   expires_at: null,
@@ -64,7 +66,18 @@ async function openRowMenu(view: ReturnType<typeof render>) {
 }
 
 const listRoute = {
-  'GET /api-keys': () => jsonResponse({ api_keys: [KEY], total: 1 }),
+  'GET /api-keys': () =>
+    jsonResponse({
+      api_keys: [KEY],
+      total: 1,
+      summary: {
+        active: 1,
+        expired: 0,
+        inactive: 0,
+        expiring_soon: 0,
+        expiring_soon_days: 30,
+      },
+    }),
 }
 
 test('a refused delete is reported, not announced as deleted', async () => {

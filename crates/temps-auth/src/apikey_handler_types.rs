@@ -5,7 +5,11 @@ use serde::{Deserialize, Serialize};
 use temps_core::UtcDateTime;
 use utoipa::ToSchema;
 
-pub use crate::apikey_service::{ApiKeyListResponse, ApiKeyResponse, CreateApiKeyResponse};
+// Response DTOs are the service's own types, so the documented schema is
+// exactly what the handlers serialize.
+pub use crate::apikey_service::{
+    ApiKeyListResponse, ApiKeyResponse, ApiKeyStatus, ApiKeySummary, CreateApiKeyResponse,
+};
 
 // Request DTOs
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

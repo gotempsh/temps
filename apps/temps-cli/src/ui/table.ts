@@ -220,6 +220,7 @@ export function statusBadge(status: string): string {
     inactive: chalk.gray,
     paused: chalk.gray,
     failed: chalk.red,
+    expired: chalk.red,
     error: chalk.red,
     unhealthy: chalk.red,
     cancelled: chalk.red,
