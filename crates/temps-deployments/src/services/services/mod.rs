@@ -99,7 +99,8 @@ pub use failover_recovery::RecoveryPlacement;
 pub use failover_return::{CapacityRestore, ReturnedReplica};
 pub use queries::RepoReference;
 pub use redeploy::{RedeploySource, MAX_REDEPLOY_PLAN_BATCH};
-pub use route_confirm::ROUTE_REMOVAL_CONFIRM_TIMEOUT;
+pub(crate) use route_confirm::wait_for_separate_proxies;
+pub use route_confirm::{PROXY_ROUTE_APPLY_TIMEOUT, ROUTE_REMOVAL_CONFIRM_TIMEOUT};
 
 /// Lock the environment row that orders deployment generations. All code paths
 /// that insert a deployment must take this lock before assigning `created_at`

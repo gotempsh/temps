@@ -195,6 +195,10 @@ impl CachedPeerTable {
     pub async fn load_routes(&self) -> Result<Vec<SleepingEnvironmentEntry>, RouteLoadError> {
         let _reload_guard = self.route_reload_lock.lock().await;
 
+        // Before reading any route: a change numbered at or below this
+        // committed before the read, so this reload includes it.
+        let route_change = self.route_change_before_reload().await;
+
         // Read under the reload lock: the liveness watch compares what it
         // reads against what the last reload used.
         let silent_nodes = self.silent_node_ids().await?;
@@ -365,6 +369,7 @@ impl CachedPeerTable {
 
         self.route_snapshot.store(new_snapshot);
         self.publish_private_view();
+        self.record_applied_route_change(route_change);
 
         if !sleeping_environments.is_empty() {
             info!(

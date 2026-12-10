@@ -16,6 +16,7 @@ pub mod ingress;
 pub mod internal_access_grants;
 pub mod prewarm_manifest;
 pub mod project_change_listener;
+pub mod proxy_route_ack;
 pub mod public_ingress_store;
 pub mod public_ingress_sync;
 pub mod replica_policy;

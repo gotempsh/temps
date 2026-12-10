@@ -490,6 +490,16 @@ impl MarkDeploymentCompleteJob {
         // graceful stop per container) and doesn't need serialization —
         // the route table already points to the new deployment.
         if result.is_ok() {
+            // This process's proxy confirmed the switch, but a separate
+            // `temps proxy` process may not have reloaded yet: wait for it
+            // before stopping the previous deployment's replicas it may still
+            // route to. A timeout is logged (naming the lagging process) and
+            // the teardown goes ahead with each container's grace period.
+            crate::services::wait_for_separate_proxies(
+                self.db.as_ref(),
+                crate::services::PROXY_ROUTE_APPLY_TIMEOUT,
+            )
+            .await;
             self.cancel_previous_deployments(environment_id, deployment.created_at)
                 .await;
         }
