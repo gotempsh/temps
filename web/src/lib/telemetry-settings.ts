@@ -4,6 +4,7 @@
 import type {
   TelemetryEventCategory,
   TelemetryEventInfo,
+  TelemetryPropertyInfo,
   TelemetryStatusResponse,
 } from '@/api/client/types.gen'
 import type { StatusTone } from '@temps-sdk/ds'
@@ -27,8 +28,9 @@ export const TELEMETRY_CATEGORY_LABELS: Record<TelemetryEventCategory, string> =
     deployments: 'Deployments',
     projects: 'Projects & environments',
     git: 'Git providers',
-    domains: 'Domains & certificates',
+    domains: 'Domains, certificates & DNS',
     services: 'Managed services & backups',
+    sandboxes: 'Sandboxes',
     feature_activation: 'First use of a feature',
     ai: 'AI features',
     configuration: 'Configuration',
@@ -42,18 +44,18 @@ const CATEGORY_ORDER = Object.keys(
 export interface TelemetryEventGroup {
   category: TelemetryEventCategory
   label: string
-  events: string[]
+  events: TelemetryEventInfo[]
 }
 
 /** Group the server's event catalog by category, in a stable order. */
 export function groupTelemetryEvents(
   events: TelemetryEventInfo[]
 ): TelemetryEventGroup[] {
-  const byCategory = new Map<TelemetryEventCategory, string[]>()
+  const byCategory = new Map<TelemetryEventCategory, TelemetryEventInfo[]>()
   for (const event of events) {
-    const names = byCategory.get(event.category) ?? []
-    names.push(event.name)
-    byCategory.set(event.category, names)
+    const list = byCategory.get(event.category) ?? []
+    list.push(event)
+    byCategory.set(event.category, list)
   }
   return CATEGORY_ORDER.filter((category) => byCategory.has(category)).map(
     (category) => ({
@@ -148,4 +150,35 @@ export function telemetryToggleState(
     disabled: isSaving,
     disabledReason: null,
   }
+}
+
+/**
+ * What a property can hold, in one line: the allowed labels of an enum or
+ * band, or the kind of value otherwise.
+ */
+export function describePropertyValues(
+  property: TelemetryPropertyInfo
+): string {
+  switch (property.kind) {
+    case 'enum':
+    case 'bucket':
+      return property.values.join(', ')
+    case 'boolean':
+      return 'true or false'
+    case 'count':
+      return 'a number'
+  }
+}
+
+/**
+ * The properties line of an event: what it carries, that it carries nothing,
+ * or that its properties are not listed yet (older events, which only have
+ * the forbidden fields removed).
+ */
+export function summarizeEventProperties(event: TelemetryEventInfo): string {
+  if (event.properties === null || event.properties === undefined) {
+    return 'Properties not listed yet'
+  }
+  if (event.properties.length === 0) return 'No properties'
+  return event.properties.map((property) => property.key).join(', ')
 }

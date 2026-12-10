@@ -580,6 +580,23 @@ fn preview_test_service(
     (service, db)
 }
 
+/// A service with no queued query results, for the telemetry tests.
+pub(crate) fn preview_test_service_for_telemetry() -> (SandboxService, Arc<DatabaseConnection>) {
+    preview_test_service(Vec::new())
+}
+
+/// A service answering `query_results` in order, for the telemetry tests.
+pub(crate) fn preview_test_service_with_rows(
+    query_results: Vec<Vec<sandboxes::Model>>,
+) -> (SandboxService, Arc<DatabaseConnection>) {
+    preview_test_service(query_results)
+}
+
+/// A running sandbox owned by user 1, for the telemetry tests.
+pub(crate) fn preview_row_for_telemetry() -> sandboxes::Model {
+    agent_run_row(None)
+}
+
 /// Start tracking a create on `service`, as `create_sandbox` does, for
 /// handler tests of the progress routes.
 pub(crate) fn track_creation(

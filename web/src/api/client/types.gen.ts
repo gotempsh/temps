@@ -43744,7 +43744,7 @@ export type TelegramConfig = {
  * Area an event belongs to, for operator-facing disclosure (see
  * [`TelemetryEventKind::category`]). Serialized as snake_case.
  */
-export type TelemetryEventCategory = 'instance' | 'deployments' | 'projects' | 'git' | 'domains' | 'services' | 'feature_activation' | 'ai' | 'configuration' | 'health';
+export type TelemetryEventCategory = 'instance' | 'deployments' | 'projects' | 'git' | 'domains' | 'services' | 'feature_activation' | 'ai' | 'configuration' | 'health' | 'sandboxes';
 
 /**
  * One event this binary can send.
@@ -43752,9 +43752,19 @@ export type TelemetryEventCategory = 'instance' | 'deployments' | 'projects' | '
 export type TelemetryEventInfo = {
     category: TelemetryEventCategory;
     /**
+     * Short human-readable name, e.g. `Deploy succeeded`.
+     */
+    label: string;
+    /**
      * Wire name, e.g. `deploy_succeeded`.
      */
     name: string;
+    /**
+     * Every property the event may carry; anything else is removed before
+     * it is sent. `null` for an event whose properties are not catalogued
+     * yet (the forbidden keys are still removed from it).
+     */
+    properties?: Array<TelemetryPropertyInfo> | null;
 };
 
 /**
@@ -43773,6 +43783,30 @@ export type TelemetryGapWindowResponse = {
     reason: TelemetryWriteIntervalReason;
     started_at: string;
 };
+
+/**
+ * One property an event may carry.
+ */
+export type TelemetryPropertyInfo = {
+    /**
+     * What the property says.
+     */
+    description: string;
+    /**
+     * Property key, e.g. `backend`.
+     */
+    key: string;
+    kind: TelemetryPropertyKind;
+    /**
+     * Every value an `enum` or `bucket` property may take; empty otherwise.
+     */
+    values: Array<string>;
+};
+
+/**
+ * What kind of value a property holds.
+ */
+export type TelemetryPropertyKind = 'enum' | 'boolean' | 'bucket' | 'count';
 
 export type TelemetryRelease = {
     check_ins: number;

@@ -136,6 +136,29 @@ fn is_workflow_cancellation(error: &WorkflowError, _message: &str) -> bool {
     )
 }
 
+/// What started `deployment`, as a closed telemetry label. The commit, branch
+/// and repository that a push carries are never sent, only that it was one.
+fn deploy_trigger(deployment: &deployments::Model) -> temps_core::telemetry::usage::DeployTrigger {
+    use temps_core::telemetry::usage::DeployTrigger;
+    let metadata = deployment.metadata.as_ref();
+    if metadata.is_some_and(|m| m.is_rollback) {
+        DeployTrigger::Rollback
+    } else if deployment.promoted_from_deployment_id.is_some() {
+        DeployTrigger::Promotion
+    } else if metadata.is_some_and(|m| m.git_push_event.is_some()) {
+        DeployTrigger::GitPush
+    } else {
+        DeployTrigger::Other
+    }
+}
+
+/// How long `deployment` has run, from the moment it entered `running`.
+fn deploy_elapsed(deployment: &deployments::Model) -> Option<std::time::Duration> {
+    deployment
+        .started_at
+        .and_then(|started| (chrono::Utc::now() - started).to_std().ok())
+}
+
 fn deploy_failed_telemetry_event(
     reason: Option<&str>,
     source_type: Option<String>,
@@ -664,10 +687,13 @@ impl WorkflowExecutionService {
         let deployment = self.get_deployment(deployment_id).await?;
         let project = self.get_project(deployment.project_id).await?;
         let environment = self.get_environment(deployment.environment_id).await?;
+        let trigger = deploy_trigger(&deployment);
+        let workflow_started = std::time::Instant::now();
 
         // Anonymous telemetry: a deploy is now being attempted. This runs once
         // per deployment workflow. Properties are non-identifying enum labels
-        // (source type, build preset) plus whether this is a preview env.
+        // (source type, build preset, trigger) plus whether this is a preview
+        // env.
         self.telemetry().report(with_template_telemetry(
             temps_core::telemetry::TelemetryEvent::new(
                 temps_core::telemetry::TelemetryEventKind::DeployAttempted,
@@ -677,7 +703,8 @@ impl WorkflowExecutionService {
                 "preset",
                 temps_presets::runtime_slug(project.preset, project.preset_config.as_ref()),
             )
-            .with("is_preview", environment.is_preview),
+            .with("is_preview", environment.is_preview)
+            .with("trigger", trigger.as_str()),
             project.template_slug.as_deref(),
         ));
 
@@ -796,7 +823,9 @@ impl WorkflowExecutionService {
                         "preset",
                         temps_presets::runtime_slug(project.preset, project.preset_config.as_ref()),
                     )
-                    .with("is_preview", environment.is_preview),
+                    .with("is_preview", environment.is_preview)
+                    .with("trigger", trigger.as_str())
+                    .with_duration(workflow_started.elapsed()),
                     project.template_slug.as_deref(),
                 ));
                 // Once-per-instance: "this instance shipped its first deploy".
@@ -1862,12 +1891,17 @@ impl WorkflowExecutionService {
                 // names, so it is NEVER sent — only fixed allowlisted stage,
                 // code, and legacy category labels. preset/source_type are
                 // included so we can compare failure rates by build type.
-                self.telemetry().report(deploy_failed_telemetry_event(
+                let mut failed_event = deploy_failed_telemetry_event(
                     cancelled_reason.as_deref(),
                     telemetry_source_type.clone(),
                     telemetry_preset.clone(),
                     telemetry_template_slug.clone(),
-                ));
+                )
+                .with("trigger", deploy_trigger(&updated_deployment).as_str());
+                if let Some(elapsed) = deploy_elapsed(&updated_deployment) {
+                    failed_event = failed_event.with_duration(elapsed);
+                }
+                self.telemetry().report(failed_event);
             }
             temps_entities::types::PipelineStatus::Cancelled => {
                 let event = Job::DeploymentCancelled(temps_core::DeploymentCancelledJob {
@@ -3402,6 +3436,104 @@ mod tests {
             assert_eq!(classification.stage, expected_stage, "message: {message}");
             assert_eq!(classification.code, expected_code, "message: {message}");
         }
+    }
+
+    fn test_deployment_model() -> deployments::Model {
+        deployments::Model {
+            id: 42,
+            project_id: 7,
+            environment_id: 8,
+            slug: "telemetry-deployment".to_string(),
+            state: "running".to_string(),
+            metadata: None,
+            deploying_at: None,
+            ready_at: None,
+            started_at: None,
+            finished_at: None,
+            context_vars: None,
+            branch_ref: None,
+            tag_ref: None,
+            commit_sha: None,
+            commit_message: None,
+            commit_author: None,
+            commit_json: None,
+            cancelled_reason: None,
+            static_dir_location: None,
+            screenshot_location: None,
+            image_name: None,
+            deployment_config: None,
+            promoted_from_deployment_id: None,
+            upload_request_id: None,
+            docker_socket_mounted: false,
+            runs_as_root: false,
+            image_user: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }
+    }
+
+    #[test]
+    fn deploy_trigger_labels_rollbacks_promotions_and_pushes() {
+        use temps_core::telemetry::usage::DeployTrigger;
+        use temps_entities::deployments::DeploymentMetadata;
+        let base = deployments::Model {
+            metadata: None,
+            promoted_from_deployment_id: None,
+            ..test_deployment_model()
+        };
+        assert_eq!(deploy_trigger(&base), DeployTrigger::Other);
+
+        let promoted = deployments::Model {
+            promoted_from_deployment_id: Some(4),
+            ..base.clone()
+        };
+        assert_eq!(deploy_trigger(&promoted), DeployTrigger::Promotion);
+
+        let rollback = deployments::Model {
+            metadata: Some(DeploymentMetadata {
+                is_rollback: true,
+                ..DeploymentMetadata::default()
+            }),
+            promoted_from_deployment_id: Some(4),
+            ..base.clone()
+        };
+        assert_eq!(deploy_trigger(&rollback), DeployTrigger::Rollback);
+
+        let no_push = deployments::Model {
+            metadata: Some(DeploymentMetadata::default()),
+            ..base.clone()
+        };
+        assert_eq!(deploy_trigger(&no_push), DeployTrigger::Other);
+
+        let pushed = deployments::Model {
+            metadata: Some(DeploymentMetadata {
+                git_push_event: Some(temps_entities::deployments::GitPushEvent {
+                    repo: "app".to_string(),
+                    owner: "team".to_string(),
+                    branch: "main".to_string(),
+                    commit: "0000000".to_string(),
+                }),
+                ..DeploymentMetadata::default()
+            }),
+            ..base
+        };
+        assert_eq!(deploy_trigger(&pushed), DeployTrigger::GitPush);
+    }
+
+    #[test]
+    fn deploy_elapsed_needs_a_start_time() {
+        let base = test_deployment_model();
+        let unstarted = deployments::Model {
+            started_at: None,
+            ..base.clone()
+        };
+        assert!(deploy_elapsed(&unstarted).is_none());
+        let started = deployments::Model {
+            started_at: Some(chrono::Utc::now() - chrono::Duration::seconds(90)),
+            ..base
+        };
+        let label = temps_core::telemetry::duration_bucket(deploy_elapsed(&started).unwrap());
+        assert_eq!(label, "1-5m");
     }
 
     #[test]

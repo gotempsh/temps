@@ -18,7 +18,9 @@ use serde::{Deserialize, Serialize};
 use temps_authz::{permission_guard, Permission, RequireAuth};
 use temps_core::audit::{AuditContext, AuditOperation};
 use temps_core::problemdetails::{self, Problem};
-use temps_core::telemetry::{TelemetryEventCategory, TelemetryEventKind};
+use temps_core::telemetry::{
+    TelemetryEventCategory, TelemetryEventKind, TelemetryPropertyKind, TelemetryPropertySpec,
+};
 use temps_core::{AuditLogger, RequestMetadata};
 use tracing::error;
 use utoipa::{OpenApi, ToSchema};
@@ -42,13 +44,44 @@ pub struct TelemetryAppState {
     pub audit_service: Arc<dyn AuditLogger>,
 }
 
+/// One property an event may carry.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TelemetryPropertyInfo {
+    /// Property key, e.g. `backend`.
+    #[schema(example = "backend")]
+    pub key: String,
+    pub kind: TelemetryPropertyKind,
+    /// Every value an `enum` or `bucket` property may take; empty otherwise.
+    pub values: Vec<String>,
+    /// What the property says.
+    pub description: String,
+}
+
+impl From<&TelemetryPropertySpec> for TelemetryPropertyInfo {
+    fn from(spec: &TelemetryPropertySpec) -> Self {
+        Self {
+            key: spec.key.to_string(),
+            kind: spec.kind,
+            values: spec.values.iter().map(|v| v.to_string()).collect(),
+            description: spec.description.to_string(),
+        }
+    }
+}
+
 /// One event this binary can send.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct TelemetryEventInfo {
     /// Wire name, e.g. `deploy_succeeded`.
     #[schema(example = "deploy_succeeded")]
     pub name: String,
+    /// Short human-readable name, e.g. `Deploy succeeded`.
+    #[schema(example = "Deploy succeeded")]
+    pub label: String,
     pub category: TelemetryEventCategory,
+    /// Every property the event may carry; anything else is removed before
+    /// it is sent. `null` for an event whose properties are not catalogued
+    /// yet (the forbidden keys are still removed from it).
+    pub properties: Option<Vec<TelemetryPropertyInfo>>,
 }
 
 /// Current anonymous telemetry state and disclosure.
@@ -153,7 +186,11 @@ fn event_catalog() -> Vec<TelemetryEventInfo> {
         .iter()
         .map(|kind| TelemetryEventInfo {
             name: kind.as_str().to_string(),
+            label: kind.label().to_string(),
             category: kind.category(),
+            properties: kind
+                .properties()
+                .map(|specs| specs.iter().map(TelemetryPropertyInfo::from).collect()),
         })
         .collect()
 }
@@ -294,6 +331,8 @@ pub fn configure_routes() -> Router<TelemetryAppState> {
         TelemetryStatusSource,
         TelemetryEventInfo,
         TelemetryEventCategory,
+        TelemetryPropertyInfo,
+        TelemetryPropertyKind,
         UpdateTelemetrySettingsRequest,
         temps_core::ProblemDetails,
     )),
@@ -435,6 +474,50 @@ mod tests {
             .iter()
             .any(|event| event.name == "instance_heartbeat"));
         assert_eq!(body.privacy_doc_url, TELEMETRY_PRIVACY_DOC_URL);
+    }
+
+    #[tokio::test]
+    async fn status_discloses_labels_and_property_contracts() {
+        let (state, _) = state(Some(reporter(false)), Arc::new(MemoryStore::default()));
+        let Json(body) = get_telemetry_settings(auth(Role::Reader), State(state))
+            .await
+            .expect("status");
+        for event in &body.events {
+            assert!(!event.label.is_empty(), "{} has no label", event.name);
+            assert_ne!(
+                event.label, event.name,
+                "{} label is its wire name",
+                event.name
+            );
+        }
+        let sandbox = body
+            .events
+            .iter()
+            .find(|event| event.name == "sandbox_created")
+            .expect("sandbox_created is disclosed");
+        assert_eq!(sandbox.label, "Sandbox created");
+        assert_eq!(sandbox.category, TelemetryEventCategory::Sandboxes);
+        let properties = sandbox.properties.as_ref().expect("catalogued");
+        let backend = properties
+            .iter()
+            .find(|property| property.key == "backend")
+            .expect("backend property");
+        assert_eq!(backend.kind, TelemetryPropertyKind::Enum);
+        assert!(backend.values.iter().any(|value| value == "firecracker"));
+        // Legacy events are listed, with their contract marked as not
+        // catalogued rather than claimed to be empty.
+        let deploy = body
+            .events
+            .iter()
+            .find(|event| event.name == "deploy_failed")
+            .expect("deploy_failed");
+        assert!(deploy.properties.is_none());
+        let milestone = body
+            .events
+            .iter()
+            .find(|event| event.name == "sandbox_first_preview_url")
+            .expect("milestone");
+        assert_eq!(milestone.properties.as_deref().map(<[_]>::len), Some(0));
     }
 
     #[tokio::test]

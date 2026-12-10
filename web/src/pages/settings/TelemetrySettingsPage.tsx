@@ -6,7 +6,10 @@ import {
   getTelemetrySettingsQueryKey,
   updateTelemetrySettingsMutation,
 } from '@/api/client/@tanstack/react-query.gen'
-import type { TelemetryStatusResponse } from '@/api/client/types.gen'
+import type {
+  TelemetryEventInfo,
+  TelemetryStatusResponse,
+} from '@/api/client/types.gen'
 import { Button } from '@/components/ui/button'
 import { CopyButton } from '@/components/ui/copy-button'
 import { Label } from '@/components/ui/label'
@@ -24,7 +27,9 @@ import { useBreadcrumbs } from '@/contexts/BreadcrumbContext'
 import { usePageTitle } from '@/hooks/usePageTitle'
 import {
   cacheSavedTelemetryPreference,
+  describePropertyValues,
   groupTelemetryEvents,
+  summarizeEventProperties,
   summarizeTelemetryState,
   telemetryToggleState,
 } from '@/lib/telemetry-settings'
@@ -52,7 +57,7 @@ const PAYLOAD_FIELDS: { field: string; description: string }[] = [
   {
     field: 'properties',
     description:
-      'Counts (projects, environments, services, nodes), enum labels (build preset, source type, engine), coarse bands (RAM tier, duration, size) and fixed failure codes. Never free-form text.',
+      'Counts (projects, environments, services, nodes), enum labels (build preset, source type, engine, sandbox backend, DNS provider type), coarse bands (RAM tier, duration, size, how many of each feature are configured) and fixed failure codes. Never free-form text.',
   },
 ]
 
@@ -153,6 +158,42 @@ function StatusSection({
   )
 }
 
+function EventRow({ event }: { event: TelemetryEventInfo }) {
+  const properties = event.properties ?? []
+  return (
+    <TableRow>
+      <TableCell className="w-2/5 align-top whitespace-normal">
+        <div className="text-sm font-medium">{event.label}</div>
+        <code className="font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">
+          {event.name}
+        </code>
+      </TableCell>
+      <TableCell className="align-top whitespace-normal">
+        {properties.length > 0 ? (
+          <ul className="space-y-1">
+            {properties.map((property) => (
+              <li
+                key={property.key}
+                className="text-xs [overflow-wrap:anywhere]"
+                title={property.description}
+              >
+                <code className="font-mono">{property.key}</code>
+                <span className="text-muted-foreground">
+                  : {describePropertyValues(property)}
+                </span>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <span className="text-xs text-muted-foreground">
+            {summarizeEventProperties(event)}
+          </span>
+        )}
+      </TableCell>
+    </TableRow>
+  )
+}
+
 function DisclosureSection({ status }: { status: TelemetryStatusResponse }) {
   const groups = groupTelemetryEvents(status.events)
   return (
@@ -204,36 +245,28 @@ function DisclosureSection({ status }: { status: TelemetryStatusResponse }) {
 
       <SettingsGroup
         title="Events"
-        description={`The ${status.events.length} event types this version of Temps can send.`}
+        description={`The ${status.events.length} event types this version of Temps can send. Any other property is removed before an event is sent.`}
       >
-        <div className="rounded-lg border bg-card text-card-foreground">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead className="w-48">Area</TableHead>
-                <TableHead>Events</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {groups.map((group) => (
-                <TableRow key={group.category}>
-                  <TableCell className="align-top text-sm font-medium">
-                    {group.label}
-                  </TableCell>
-                  <TableCell className="whitespace-normal">
-                    <ul className="flex flex-wrap gap-x-3 gap-y-1">
-                      {group.events.map((name) => (
-                        <li key={name} className="font-mono text-xs">
-                          {name}
-                        </li>
-                      ))}
-                    </ul>
-                  </TableCell>
+        {groups.map((group) => (
+          <div
+            key={group.category}
+            className="rounded-lg border bg-card text-card-foreground"
+          >
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead className="w-2/5">{group.label}</TableHead>
+                  <TableHead>Properties</TableHead>
                 </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-        </div>
+              </TableHeader>
+              <TableBody>
+                {group.events.map((event) => (
+                  <EventRow key={event.name} event={event} />
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        ))}
         <a
           href={status.privacy_doc_url}
           target="_blank"

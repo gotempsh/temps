@@ -181,7 +181,26 @@ impl SandboxService {
     /// unreachable worker means (see [`DestroyMode`]). Otherwise the row is
     /// marked destroyed even when the container destroy fails, and the
     /// outcome says whether the container is confirmed gone.
+    ///
+    /// A row this call marks destroyed is reported as `sandbox_destroyed`
+    /// (agent-run sandboxes, released through their run, are not).
     pub(super) async fn destroy_row(
+        &self,
+        row: sandboxes::Model,
+        force: bool,
+        mode: DestroyMode<'_>,
+    ) -> Result<ContainerOutcome, SandboxError> {
+        let event = row.agent_run_id.is_none().then(|| {
+            super::telemetry::destroyed(&row, super::telemetry::destroy_reason(&mode), Utc::now())
+        });
+        let result = self.destroy_row_unreported(row, force, mode).await;
+        if let (Ok(_), Some(event)) = (&result, event) {
+            self.report(event);
+        }
+        result
+    }
+
+    async fn destroy_row_unreported(
         &self,
         row: sandboxes::Model,
         force: bool,

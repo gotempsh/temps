@@ -1,0 +1,215 @@
+// SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Product telemetry of [`DnsProviderService`]: each event fires once with
+//! its closed labels, never when telemetry is off, and never carries a name,
+//! zone or credential.
+
+use std::sync::{Arc, Mutex};
+
+use sea_orm::{DatabaseBackend, MockDatabase};
+use temps_core::telemetry::{TelemetryEvent, TelemetryReporter};
+use temps_core::EncryptionService;
+use temps_entities::{dns_managed_domains, dns_providers};
+
+use super::provider_service::{AddManagedDomainRequest, CreateProviderRequest, DnsProviderService};
+use crate::providers::{BunnyCredentials, DnsProviderType, ProviderCredentials};
+
+#[derive(Default)]
+struct RecordingReporter {
+    events: Mutex<Vec<TelemetryEvent>>,
+    disabled: bool,
+}
+
+impl TelemetryReporter for RecordingReporter {
+    fn report(&self, event: TelemetryEvent) {
+        if !self.disabled {
+            self.events.lock().unwrap().push(event);
+        }
+    }
+    fn is_enabled(&self) -> bool {
+        !self.disabled
+    }
+}
+
+fn provider_row(provider_type: &str, record_scope: Option<Vec<String>>) -> dns_providers::Model {
+    let now = chrono::Utc::now();
+    dns_providers::Model {
+        id: 5,
+        name: "Team zone (private)".to_string(),
+        provider_type: provider_type.to_string(),
+        credentials: "encrypted".to_string(),
+        is_active: true,
+        description: None,
+        last_used_at: None,
+        last_error: None,
+        record_scope,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+fn zone_row(domain: &str) -> dns_managed_domains::Model {
+    let now = chrono::Utc::now();
+    dns_managed_domains::Model {
+        id: 9,
+        provider_id: 5,
+        domain: domain.to_string(),
+        zone_id: None,
+        auto_manage: true,
+        proxied_by_default: false,
+        verified: false,
+        verified_at: None,
+        verification_error: None,
+        generated_hostname_mode: "flat".to_string(),
+        sync_generated_records: true,
+        zone_access_ok: None,
+        zone_access_error: None,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+fn service(db: MockDatabase, reporter: Arc<RecordingReporter>) -> DnsProviderService {
+    DnsProviderService::new(
+        Arc::new(db.into_connection()),
+        Arc::new(EncryptionService::new_from_password("test")),
+    )
+    .with_telemetry(reporter)
+}
+
+fn credentials() -> ProviderCredentials {
+    ProviderCredentials::Bunny(BunnyCredentials {
+        api_key: "secret-api-key-value".to_string(),
+    })
+}
+
+fn assert_identifies_nothing(event: &TelemetryEvent) {
+    let serialized = serde_json::to_string(event).unwrap();
+    for leak in ["Team zone", "example.test", "secret-api-key", "apps."] {
+        assert!(!serialized.contains(leak), "{leak} leaked: {serialized}");
+    }
+}
+
+#[tokio::test]
+async fn creating_a_provider_reports_its_type_and_scope_once() {
+    for disabled in [false, true] {
+        let reporter = Arc::new(RecordingReporter {
+            disabled,
+            ..RecordingReporter::default()
+        });
+        let db = MockDatabase::new(DatabaseBackend::Postgres).append_query_results([vec![
+            provider_row("manual", Some(vec!["apps.example.test".to_string()])),
+        ]]);
+        let service = service(db, reporter.clone());
+        service
+            .create(CreateProviderRequest {
+                name: "Team zone (private)".to_string(),
+                provider_type: DnsProviderType::Manual,
+                credentials: credentials(),
+                description: None,
+                record_scope: vec!["apps.example.test".to_string()],
+            })
+            .await
+            .expect("provider created");
+        let events = reporter.events.lock().unwrap();
+        if disabled {
+            assert!(events.is_empty());
+            continue;
+        }
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type, "dns_provider_added");
+        assert_eq!(events[0].properties["provider"], "manual");
+        assert_eq!(events[0].properties["record_scope"], "scoped");
+        assert_eq!(events[0].properties.len(), 2);
+        assert_identifies_nothing(&events[0]);
+    }
+}
+
+#[tokio::test]
+async fn rejected_credentials_report_the_provider_type_and_a_failure_class() {
+    let reporter = Arc::new(RecordingReporter::default());
+    let service = service(
+        MockDatabase::new(DatabaseBackend::Postgres),
+        reporter.clone(),
+    );
+    service
+        .test_credentials(&DnsProviderType::Cloudflare, &credentials())
+        .await
+        .expect_err("Bunny credentials are not Cloudflare credentials");
+    let events = reporter.events.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event_type, "dns_provider_validation_failed");
+    assert_eq!(events[0].properties["provider"], "cloudflare");
+    assert_eq!(events[0].properties["failure_code"], "authentication");
+    assert_identifies_nothing(&events[0]);
+}
+
+#[tokio::test]
+async fn passing_credentials_report_nothing() {
+    let reporter = Arc::new(RecordingReporter::default());
+    let service = service(
+        MockDatabase::new(DatabaseBackend::Postgres),
+        reporter.clone(),
+    );
+    service
+        .test_credentials(&DnsProviderType::Manual, &credentials())
+        .await
+        .expect("manual providers need no connection test");
+    assert!(reporter.events.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn adding_a_managed_zone_reports_its_settings_once() {
+    let reporter = Arc::new(RecordingReporter::default());
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![provider_row("route53", None)]])
+        .append_query_results([Vec::<dns_managed_domains::Model>::new()])
+        .append_query_results([vec![zone_row("shop.example.test")]]);
+    let service = service(db, reporter.clone());
+    service
+        .add_managed_domain(
+            5,
+            AddManagedDomainRequest {
+                domain: "shop.example.test".to_string(),
+                auto_manage: true,
+                proxied_by_default: false,
+                generated_hostname_mode: Some("flat".to_string()),
+                sync_generated_records: true,
+            },
+        )
+        .await
+        .expect("zone added");
+    let events = reporter.events.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    let event = &events[0];
+    assert_eq!(event.event_type, "dns_managed_domain_added");
+    assert_eq!(event.properties["provider"], "route53");
+    assert_eq!(event.properties["auto_manage"], true);
+    assert_eq!(event.properties["proxied_by_default"], false);
+    assert_eq!(event.properties["sync_generated_records"], true);
+    assert_eq!(event.properties["hostname_mode"], "flat");
+    assert_identifies_nothing(event);
+}
+
+#[tokio::test]
+async fn a_refused_zone_reports_nothing() {
+    let reporter = Arc::new(RecordingReporter::default());
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![provider_row("route53", None)]]);
+    let service = service(db, reporter.clone());
+    service
+        .add_managed_domain(
+            5,
+            AddManagedDomainRequest {
+                domain: "  ".to_string(),
+                auto_manage: true,
+                proxied_by_default: false,
+                generated_hostname_mode: None,
+                sync_generated_records: false,
+            },
+        )
+        .await
+        .expect_err("an empty zone is refused");
+    assert!(reporter.events.lock().unwrap().is_empty());
+}
