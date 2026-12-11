@@ -46,3 +46,26 @@ export function observerBody(form: ObserverUrlForm): {
   const trimmed = form.observer_url.trim()
   return { observer_url: trimmed === '' ? null : trimmed }
 }
+
+/**
+ * What one measurement says overall. A port the observer could not measure
+ * is neither reachable nor unreachable, so a result with one is incomplete
+ * unless another port was definitely not reachable.
+ */
+export type MeasurementVerdict =
+  'unmeasured' | 'reachable' | 'not_reachable' | 'incomplete'
+
+export function measurementVerdict(measurement: {
+  measured: boolean
+  ports: ReadonlyArray<{ state: PortState }>
+}): MeasurementVerdict {
+  if (!measurement.measured) return 'unmeasured'
+  if (measurement.ports.some((port) => port.state === 'not_reachable'))
+    return 'not_reachable'
+  if (
+    measurement.ports.length === 0 ||
+    measurement.ports.some((port) => port.state === 'unmeasured')
+  )
+    return 'incomplete'
+  return 'reachable'
+}

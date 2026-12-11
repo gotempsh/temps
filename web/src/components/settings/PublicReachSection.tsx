@@ -24,6 +24,7 @@ import { httpStatusOf } from '@/lib/http-error-status'
 import { isForbiddenRead } from '@/lib/read-failure'
 import { ROUTE_FAILURE_IGNORE } from '@/lib/route-query-failures'
 import {
+  measurementVerdict,
   observerBody,
   observerUrlSchema,
   portHeadline,
@@ -96,11 +97,23 @@ function ObserverForm({ status }: { status: PublicReachStatus }) {
   const form = useForm<ObserverUrlForm>({
     resolver: zodResolver(observerUrlSchema),
     values: { observer_url: status.observer_url ?? '' },
+    // Follows the saved observer without overwriting an unsaved edit.
+    resetOptions: { keepDirtyValues: true },
   })
   const save = useMutation({
     ...setPublicReachObserverMutation(),
-    onSuccess: (next) => {
-      queryClient.setQueryData(getPublicReachQueryKey(), next)
+    onSuccess: async (next, variables) => {
+      const queryKey = getPublicReachQueryKey()
+      // A status read that started before the save would otherwise land
+      // after it and put the previous observer back.
+      await queryClient.cancelQueries({ queryKey })
+      queryClient.setQueryData(queryKey, next)
+      // What was typed while the save ran is newer than what was sent: keep it.
+      const sent = variables.body.observer_url ?? ''
+      if (form.getValues('observer_url').trim() === sent) {
+        form.reset({ observer_url: next.observer_url ?? '' })
+      }
+      void queryClient.invalidateQueries({ queryKey })
       toast.success(
         next.observer_url
           ? 'Reachability observer saved'
@@ -115,33 +128,48 @@ function ObserverForm({ status }: { status: PublicReachStatus }) {
       onSubmit={form.handleSubmit((values) =>
         save.mutate({ body: observerBody(values) })
       )}
-      className="flex flex-col gap-2 sm:flex-row sm:items-start"
+      className="space-y-2"
     >
-      <div className="min-w-0 flex-1">
-        <Field
-          label="Observer URL"
-          optional
-          error={form.formState.errors.observer_url?.message}
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-start">
+        <div className="min-w-0 flex-1">
+          <Field
+            label="Observer URL"
+            optional
+            error={form.formState.errors.observer_url?.message}
+          >
+            {(fieldProps) => (
+              <Input
+                {...fieldProps}
+                type="url"
+                placeholder="https://observer.example.com"
+                {...form.register('observer_url', {
+                  // A save error describes what was sent, not the edit.
+                  onChange: () => {
+                    if (save.isError) save.reset()
+                  },
+                })}
+              />
+            )}
+          </Field>
+        </div>
+        <Button
+          type="submit"
+          variant="outline"
+          className="sm:mt-6"
+          disabled={save.isPending || !form.formState.isDirty}
         >
-          {(fieldProps) => (
-            <Input
-              {...fieldProps}
-              type="url"
-              placeholder="https://observer.example.com"
-              {...form.register('observer_url')}
-            />
-          )}
-        </Field>
+          {save.isPending && <Loader2 className="size-4 animate-spin" />}
+          Save
+        </Button>
       </div>
-      <Button
-        type="submit"
-        variant="outline"
-        className="sm:mt-6"
-        disabled={save.isPending || !form.formState.isDirty}
-      >
-        {save.isPending && <Loader2 className="size-4 animate-spin" />}
-        Save
-      </Button>
+      {save.isError && (
+        <p
+          role="alert"
+          className="text-sm text-destructive [overflow-wrap:anywhere]"
+        >
+          {problemDetail(save.error, 'Could not save the observer')}
+        </p>
+      )}
     </form>
   )
 }
@@ -168,14 +196,23 @@ export function PublicReachSection() {
     ...measurePublicReachMutation(),
     onSuccess: (measurement) => {
       void queryClient.invalidateQueries({ queryKey: getPublicReachQueryKey() })
-      if (!measurement.measured) {
-        toast.warning('Reachability could not be measured', {
-          description: measurement.reason ?? undefined,
-        })
-      } else if (measurement.ports.every((p) => p.state === 'reachable')) {
-        toast.success('The internet reaches ports 80 and 443')
-      } else {
-        toast.warning('Not every port is reachable')
+      switch (measurementVerdict(measurement)) {
+        case 'unmeasured':
+          toast.warning('Reachability could not be measured', {
+            description: measurement.reason ?? undefined,
+          })
+          break
+        case 'reachable':
+          toast.success('The internet reaches ports 80 and 443')
+          break
+        case 'not_reachable':
+          toast.warning('Not every port is reachable')
+          break
+        case 'incomplete':
+          toast.warning('The measurement is incomplete', {
+            description: 'At least one port could not be measured.',
+          })
+          break
       }
     },
     onError: (failure) =>
@@ -241,6 +278,42 @@ function PublicReachBody({
   onRetry: () => void
 }) {
   if (isPending) return <Skeleton className="h-16 w-full" />
+  if (status && error) {
+    // A refresh failed: keep the last result and the form, and say so.
+    return (
+      <>
+        <ReadFailure
+          resource="Public reachability"
+          error={error}
+          cached
+          onRetry={isForbiddenRead(error) ? undefined : onRetry}
+          retrying={retrying}
+        />
+        <StatusNotice status={status} />
+      </>
+    )
+  }
+  return (
+    <StatusNotice
+      status={status}
+      error={error}
+      onRetry={onRetry}
+      retrying={retrying}
+    />
+  )
+}
+
+function StatusNotice({
+  status,
+  error,
+  onRetry,
+  retrying = false,
+}: {
+  status: PublicReachStatus | undefined
+  error?: unknown
+  onRetry?: () => void
+  retrying?: boolean
+}) {
   if (!status) {
     // An older server has no such route.
     if (!error || httpStatusOf(error) === 404) return null

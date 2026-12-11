@@ -143,3 +143,41 @@ test('an older server without the route shows nothing broken', () => {
   expect(html).not.toContain('unavailable')
   expect(html).not.toContain('Measure now')
 })
+
+test('a failed refresh keeps the last result and says it is stale', () => {
+  const client = newClient()
+  const cached: PublicReachStatus = {
+    configured: true,
+    reason: null,
+    setup_path: null,
+    observer_url: 'https://observer.example.com/',
+    last_measurement: {
+      measured_at: '2026-12-10T10:00:00Z',
+      measured: true,
+      reason: null,
+      ports: [
+        { port: 80, state: 'reachable', outcome: 'reachable', detail: 'ok' },
+        { port: 443, state: 'reachable', outcome: 'reachable', detail: 'ok' },
+      ],
+    },
+  }
+  client
+    .getQueryCache()
+    .build(client, { queryKey: getPublicReachQueryKey() })
+    .setState({
+      status: 'error',
+      data: cached,
+      dataUpdatedAt: Date.now(),
+      error: {
+        title: 'Internal Server Error',
+        status: 500,
+      } as unknown as Error,
+      fetchStatus: 'idle',
+    })
+  const html = renderWith(client)
+  expect(html).toContain('Public reachability unavailable')
+  expect(html).toContain('Showing last-known data')
+  expect(html).toContain('Retry')
+  expect(html).toContain('Port 80 reachable')
+  expect(html).toContain('Observer URL')
+})
