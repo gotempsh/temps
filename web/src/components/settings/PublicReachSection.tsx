@@ -4,6 +4,7 @@
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, CheckCircle2, CircleHelp, Loader2 } from 'lucide-react'
+import { useRef } from 'react'
 import { useForm } from 'react-hook-form'
 import { toast } from 'sonner'
 import { Button, Field } from '@temps-sdk/ds'
@@ -100,18 +101,32 @@ function ObserverForm({ status }: { status: PublicReachStatus }) {
     // Follows the saved observer without overwriting an unsaved edit.
     resetOptions: { keepDirtyValues: true },
   })
+  // `keepDirtyValues` keeps only the fields it sees as dirty, and sees them
+  // only through this subscription. Save follows `isDirty`, which compares
+  // with the saved value (a `values` reset leaves `dirtyFields` as it was).
+  const { dirtyFields, isDirty } = form.formState
+  void dirtyFields
+  // Set by any edit made after Save was pressed. Tracked apart from the dirty
+  // state: changing the field back to the old observer while saving another
+  // is an edit, yet it matches the old value and is not dirty.
+  const editedDuringSave = useRef(false)
+  // From the press of Save until the save settles; validation runs first, so
+  // `save.isPending` starts later than the user can type.
+  const saving = useRef(false)
   const save = useMutation({
     ...setPublicReachObserverMutation(),
-    onSuccess: async (next, variables) => {
+    onSuccess: async (next) => {
       const queryKey = getPublicReachQueryKey()
       // A status read that started before the save would otherwise land
       // after it and put the previous observer back.
       await queryClient.cancelQueries({ queryKey })
       queryClient.setQueryData(queryKey, next)
-      // What was typed while the save ran is newer than what was sent: keep it.
-      const sent = variables.body.observer_url ?? ''
-      if (form.getValues('observer_url').trim() === sent) {
-        form.reset({ observer_url: next.observer_url ?? '' })
+      // What was typed while the save ran is newer than what was sent: keep
+      // it, as an edit of the saved observer.
+      const typed = form.getValues('observer_url')
+      form.reset({ observer_url: next.observer_url ?? '' })
+      if (editedDuringSave.current) {
+        form.setValue('observer_url', typed, { shouldDirty: true })
       }
       void queryClient.invalidateQueries({ queryKey })
       toast.success(
@@ -122,12 +137,22 @@ function ObserverForm({ status }: { status: PublicReachStatus }) {
     },
     onError: (error) =>
       toast.error(problemDetail(error, 'Could not save the observer')),
+    onSettled: () => {
+      saving.current = false
+    },
   })
   return (
     <form
-      onSubmit={form.handleSubmit((values) =>
-        save.mutate({ body: observerBody(values) })
-      )}
+      onSubmit={(event) => {
+        saving.current = true
+        editedDuringSave.current = false
+        return form.handleSubmit(
+          (values) => save.mutate({ body: observerBody(values) }),
+          () => {
+            saving.current = false
+          }
+        )(event)
+      }}
       className="space-y-2"
     >
       <div className="flex flex-col gap-2 sm:flex-row sm:items-start">
@@ -145,6 +170,7 @@ function ObserverForm({ status }: { status: PublicReachStatus }) {
                 {...form.register('observer_url', {
                   // A save error describes what was sent, not the edit.
                   onChange: () => {
+                    if (saving.current) editedDuringSave.current = true
                     if (save.isError) save.reset()
                   },
                 })}
@@ -156,7 +182,7 @@ function ObserverForm({ status }: { status: PublicReachStatus }) {
           type="submit"
           variant="outline"
           className="sm:mt-6"
-          disabled={save.isPending || !form.formState.isDirty}
+          disabled={save.isPending || !isDirty}
         >
           {save.isPending && <Loader2 className="size-4 animate-spin" />}
           Save

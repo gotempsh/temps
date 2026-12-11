@@ -138,3 +138,46 @@ test('a status read that started before a save cannot put the old observer back'
   ).toBe(OBSERVER_B)
   expect(observerInput().value).toBe(OBSERVER_B)
 })
+
+test('changing the field back to the old observer while saving another keeps it as an edit', async () => {
+  const put = deferred<Response>()
+  mockApi({
+    'PUT /system/public-reach/observer': () => put.promise,
+    'GET /system/public-reach': () => jsonResponse(status(OBSERVER_B)),
+  })
+  renderSection(newClient(status(OBSERVER_A)))
+  fireEvent.change(observerInput(), { target: { value: OBSERVER_B } })
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  fireEvent.change(observerInput(), { target: { value: OBSERVER_A } })
+  put.resolve(jsonResponse(status(OBSERVER_B)))
+  // The save finished (B is stored); A is now an unsaved edit of B.
+  await waitFor(() =>
+    expect(
+      (screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement)
+        .disabled
+    ).toBe(false)
+  )
+  await new Promise((r) => setTimeout(r, 50))
+  expect(observerInput().value).toBe(OBSERVER_A)
+  expect(
+    (screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled
+  ).toBe(false)
+})
+
+test('a save with no edit while it ran leaves the saved observer and nothing to save', async () => {
+  mockApi({
+    'PUT /system/public-reach/observer': () => jsonResponse(status(OBSERVER_B)),
+    'GET /system/public-reach': () => jsonResponse(status(OBSERVER_B)),
+  })
+  renderSection(newClient(status(OBSERVER_A)))
+  fireEvent.change(observerInput(), { target: { value: OBSERVER_B } })
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  await waitFor(() =>
+    expect(
+      (screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement)
+        .disabled
+    ).toBe(true)
+  )
+  await new Promise((r) => setTimeout(r, 50))
+  expect(observerInput().value).toBe(OBSERVER_B)
+})
