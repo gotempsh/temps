@@ -15,10 +15,10 @@ use super::{
     reconcile::VM_RECONCILE_REPORTED_IDS,
     source_import::{
         authorize_seed_connection, clean_git_environment, clone_url_names_repository,
-        connection_clone_credentials, project_clone_url, sandbox_image_is_trusted_for_credentials,
-        sanitize_privileged_import_environment, tarball_extract_command,
-        validate_connection_clone_origin, ProjectCloneUrl, ProjectRepositoryGrant,
-        SeedConnectionAuthority, SourceNetworkPin,
+        connection_clone_credentials, git_source_network_options, project_clone_url,
+        sandbox_image_is_trusted_for_credentials, sanitize_privileged_import_environment,
+        tarball_extract_command, validate_connection_clone_origin, ProjectCloneUrl,
+        ProjectRepositoryGrant, SeedConnectionAuthority, SourceNetworkPin,
     },
 };
 use async_trait::async_trait;
@@ -2261,6 +2261,25 @@ fn source_network_pin_formats_curl_resolve_values() {
         address: "2001:db8::8".parse().expect("IPv6 fixture"),
     };
     assert_eq!(ipv6.curl_resolve_value(), "git.example:443:[2001:db8::8]");
+}
+
+#[test]
+fn git_seed_uses_the_docker_egress_proxy_or_pins_the_direct_connection() {
+    use temps_sandbox_providers::SandboxBackend;
+
+    let pin = SourceNetworkPin {
+        host: "git.example".into(),
+        port: 443,
+        address: "203.0.113.8".parse().expect("IPv4 fixture"),
+    };
+
+    let docker = git_source_network_options(SandboxBackend::Docker, Some(&pin));
+    assert!(docker.contains("http.proxy=http://temps-sandbox-egress-proxy:3128"));
+    assert!(!docker.contains("curloptResolve"));
+
+    let direct = git_source_network_options(SandboxBackend::Local, Some(&pin));
+    assert!(direct.contains("http.curloptResolve=git.example:443:203.0.113.8"));
+    assert!(!direct.contains("http.proxy"));
 }
 
 #[test]
