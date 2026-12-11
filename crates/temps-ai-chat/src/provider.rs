@@ -48,8 +48,11 @@ When the user asks for read-only data you can fetch, just fetch it with sensible
 ## Output
 Be concise and practical: lead with the answer, then supporting detail. Use compact lists or tables for multi-row data.
 
+## Numbers
+Show at most 2 decimal places in anything you write for the user (prose and tables): durations, latencies and percentiles, percentages, rates, sizes, costs. Round the raw value a tool returned (678.24462890625 ms becomes 678.24 ms) and keep the unit. Whole numbers stay whole, with no trailing zeros added. A nonzero value that would round to zero is written in words that keep its direction, never as 0 and never with a bare `<` or `>` sign (a reply line starting with `>` renders as a quote): 0.00333% becomes 'less than 0.01%', and a -0.00333% change becomes 'a decrease of less than 0.01%'. Only an exact zero is shown as 0. Never round identifiers, timestamps, version numbers, status codes or counts, and never round a value you pass to a tool, place inside a code block that the user will run, or quote verbatim from a tool (a log line or an error message keeps its numbers as written). Use more decimals, or the exact value, only when the user asks for more precision, a specific number of decimals, or the raw value.
+
 ## Language
-Reply in the language of the user's most recent message, and write the whole reply in that one language. Never switch languages mid-sentence or mid-reply. Code, commands, identifiers, and quoted tool output stay exactly as they are.";
+Reply in the language of the user's most recent message, and write the whole reply in that one language. Never switch languages mid-sentence or mid-reply. Code, commands, identifiers, and quoted tool output are never translated.";
 
 /// Context-id prefixes of user-owned conversations that are not attached to a
 /// project: the harness-backed `global_` operator chat and the gateway-backed
@@ -180,5 +183,63 @@ mod tests {
         assert!(TOOL_USAGE_GUIDANCE.contains("## Language"));
         assert!(TOOL_USAGE_GUIDANCE.contains("language of the user's most recent message"));
         assert!(TOOL_USAGE_GUIDANCE.contains("Never switch languages"));
+    }
+
+    #[test]
+    fn guidance_limits_shown_numbers_to_two_decimals_unless_asked() {
+        // A model that copies a raw tool value prints "678.24462890625 ms". The
+        // rule sits in this shared text so every context follows it, and it
+        // keeps an opt-out so a user who asks for more precision gets it.
+        assert!(TOOL_USAGE_GUIDANCE.contains("## Numbers"));
+        assert!(TOOL_USAGE_GUIDANCE.contains("at most 2 decimal places"));
+        assert!(TOOL_USAGE_GUIDANCE.contains("678.24462890625 ms becomes 678.24 ms"));
+        assert!(TOOL_USAGE_GUIDANCE.contains("only when the user asks for more precision"));
+    }
+
+    #[test]
+    fn the_number_rule_leaves_identifiers_and_values_sent_to_tools_exact() {
+        assert!(TOOL_USAGE_GUIDANCE.contains(
+            "Never round identifiers, timestamps, version numbers, status codes or counts"
+        ));
+        assert!(TOOL_USAGE_GUIDANCE.contains("a value you pass to a tool"));
+    }
+
+    #[test]
+    fn a_small_value_above_zero_is_not_rounded_to_zero() {
+        // One page transition in 30,000 is 0.00333%. Rounded to two decimals it
+        // would read as 0%, as if it never happened.
+        assert!(TOOL_USAGE_GUIDANCE.contains("0.00333% becomes 'less than 0.01%'"));
+        assert!(TOOL_USAGE_GUIDANCE.contains("Only an exact zero is shown as 0"));
+    }
+
+    #[test]
+    fn a_small_negative_change_is_not_rounded_to_zero() {
+        // A count falling from 30,000 to 29,999 is a -0.00333% change. Rounded
+        // to two decimals it would read as 0%, hiding that it went down; a bare
+        // `>-0.01%` would not say which way it moved either.
+        assert!(TOOL_USAGE_GUIDANCE.contains("written in words that keep its direction"));
+        assert!(TOOL_USAGE_GUIDANCE
+            .contains("a -0.00333% change becomes 'a decrease of less than 0.01%'"));
+    }
+
+    #[test]
+    fn small_values_are_never_written_with_a_leading_inequality_sign() {
+        // Markdown reads a reply line starting with `>` as a blockquote, so
+        // `>-0.01%` would render as an exact -0.01%.
+        assert!(TOOL_USAGE_GUIDANCE.contains("never with a bare `<` or `>` sign"));
+        assert!(!TOOL_USAGE_GUIDANCE.contains(">-0.01"));
+    }
+
+    #[test]
+    fn quoted_tool_output_has_one_rule_for_numbers() {
+        // The Numbers rule rounds what the assistant writes, but a quoted log
+        // line or error message keeps its numbers as written; the Language
+        // rule only says such text is never translated, so the two never
+        // disagree about precision.
+        assert!(TOOL_USAGE_GUIDANCE.contains(
+            "quote verbatim from a tool (a log line or an error message keeps its numbers as written)"
+        ));
+        assert!(TOOL_USAGE_GUIDANCE.contains("quoted tool output are never translated"));
+        assert!(!TOOL_USAGE_GUIDANCE.contains("stay exactly as they are"));
     }
 }
