@@ -162,7 +162,7 @@ export const SERVER_SET_SETTINGS: Record<string, readonly string[]> = {
  * where to make it instead.
  */
 export const SEPARATELY_WRITTEN_SETTINGS: Record<string, string> = {
-  reach_observer_url: 'Settings → Public reachability in the console, or PUT /api/system/public-reach/observer',
+  reach_observer_url: 'temps settings reachability set-observer, or Settings → Public reachability in the console',
 }
 
 function separatelyWritten(field: string): ValidationError {

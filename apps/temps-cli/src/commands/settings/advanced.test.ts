@@ -94,7 +94,7 @@ describe('settings apply helpers', () => {
     const withObserver = { ...current, reach_observer_url: 'https://observer.example.com/' }
     for (const assignment of ['reach_observer_url=https://other.example.com', 'reach_observer_url=null']) {
       expect(() => mergeSettings(withObserver, undefined, settingsAssignments([assignment], undefined))).toThrow(
-        'Settings → Public reachability',
+        'temps settings reachability set-observer',
       )
     }
     expect(() => mergeSettings(withObserver, { reach_observer_url: 'https://other.example.com' }, [])).toThrow(
