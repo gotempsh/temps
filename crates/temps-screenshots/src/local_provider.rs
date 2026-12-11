@@ -6,14 +6,14 @@
 use async_trait::async_trait;
 use headless_chrome::{Browser, LaunchOptions};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use temps_core::log_transitions::{FailureLatch, FailureLog, DEFAULT_REMINDER_INTERVAL};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, error, info, warn};
 
-use crate::chromium_installer::chromium_executable;
+use crate::chromium_installer::{chromium_executable, CHROMIUM_REVISION};
 use crate::error::{ScreenshotError, ScreenshotResult};
 use crate::pinning_proxy::{system_lookup, Lookup, PinningProxy};
 use crate::provider::ScreenshotProvider;
@@ -548,12 +548,20 @@ impl ScreenshotProvider for LocalScreenshotProvider {
     }
 
     async fn check_availability(&self) -> ScreenshotResult<()> {
+        // Installing is its own step with its own wait: a first-use download
+        // takes longer than a launch, and the launch timeout below would
+        // otherwise blame missing shared libraries for it.
+        let chrome_path = wait_for_install(
+            chromium_executable,
+            &CHROME_UNAVAILABLE,
+            CHROME_INSTALL_WAIT,
+        )
+        .await?;
         probe_chrome_launch(
             CHROME_LAUNCH_LOCK.clone(),
             &CHROME_UNAVAILABLE,
             CHROME_PROBE_TIMEOUT,
-            || {
-                let chrome_path = chromium_executable().map_err(|e| e.to_string())?;
+            move || {
                 launch_chrome(chrome_path, Duration::from_secs(5), None, None, &[])
                     .map(|_| ())
                     .map_err(|error| format!("Failed to launch Chrome browser: {error}"))
@@ -566,6 +574,88 @@ impl ScreenshotProvider for LocalScreenshotProvider {
 /// How long an availability probe waits for its own Chrome launch to report,
 /// and, separately, for a launch or capture already holding the launch lock.
 const CHROME_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long an availability check waits for Chromium to be installed before
+/// answering that it is still downloading. The download carries on in the
+/// background, bounded by the installer's own timeouts.
+const CHROME_INSTALL_WAIT: Duration = Duration::from_secs(60);
+
+/// Run `install` on a blocking thread and wait up to `wait` for it.
+///
+/// An install that takes longer keeps running (a blocking thread cannot be
+/// cancelled), and the caller is told it is still downloading, which is what
+/// it is doing, not that Chrome is broken. An install that fails is
+/// recorded in `status` as Chrome being unavailable, like a failed launch.
+async fn wait_for_install<F>(
+    install: F,
+    status: &'static ChromeStatus,
+    wait: Duration,
+) -> ScreenshotResult<Option<PathBuf>>
+where
+    F: FnOnce() -> ScreenshotResult<Option<PathBuf>> + Send + 'static,
+{
+    match tokio::time::timeout(wait, tokio::task::spawn_blocking(install)).await {
+        Ok(Ok(Ok(path))) => Ok(path),
+        Ok(Ok(Err(error))) => {
+            report_chrome_unavailable(status, &error.to_string());
+            Err(error)
+        }
+        Ok(Err(join_error)) => Err(ScreenshotError::ChromeError(format!(
+            "Chromium {CHROMIUM_REVISION} install task failed: {join_error}"
+        ))),
+        Err(_) => Err(ScreenshotError::ChromeError(still_downloading_message(
+            wait,
+        ))),
+    }
+}
+
+/// The answer while the first-use Chromium download is still running.
+fn still_downloading_message(waited: Duration) -> String {
+    format!(
+        "Chromium {CHROMIUM_REVISION} for local screenshots is still downloading after {}s \
+         (about 150 MB, fetched once per server). The download continues in the background; \
+         screenshots work once it finishes.",
+        waited.as_secs()
+    )
+}
+
+/// Whether a background install from [`start_chromium_install`] is running.
+static BACKGROUND_INSTALL_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Clears [`BACKGROUND_INSTALL_RUNNING`] however the install ends.
+struct BackgroundInstallRunning;
+
+impl Drop for BackgroundInstallRunning {
+    fn drop(&mut self) {
+        BACKGROUND_INSTALL_RUNNING.store(false, Ordering::Release);
+    }
+}
+
+/// Download Chromium in the background, so the first screenshot after local
+/// screenshots are switched on does not wait for it. Does nothing while an
+/// earlier background install is still running, or once Chromium is
+/// installed (the install then only checks that the executable exists).
+/// Must be called from within a Tokio runtime.
+pub(crate) fn start_chromium_install() {
+    if BACKGROUND_INSTALL_RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    tokio::task::spawn_blocking(|| {
+        let _running = BackgroundInstallRunning;
+        match chromium_executable() {
+            Ok(Some(path)) => info!(
+                path = %path.display(),
+                "Chromium for local screenshots is installed"
+            ),
+            Ok(None) => debug!(
+                "No Chromium snapshot for this platform; local screenshots use an installed Chrome"
+            ),
+            Err(error) => {
+                report_chrome_unavailable(&CHROME_UNAVAILABLE, &error.to_string());
+            }
+        }
+    });
+}
 
 /// Check that `launch` can start Chrome, holding `lock` while it runs.
 ///
@@ -678,6 +768,68 @@ fn still_running_message(reason: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_download_still_running_is_reported_as_downloading_not_as_broken_chrome() {
+        static STATUS: ChromeStatus = ChromeStatus::new();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let error = wait_for_install(
+            move || {
+                // Stands in for a download that outlasts the wait.
+                let _ = finished.recv();
+                Ok(Some(PathBuf::from("/chromium")))
+            },
+            &STATUS,
+            Duration::from_millis(20),
+        )
+        .await
+        .expect_err("the install has not finished");
+        finish.send(()).expect("install thread waiting");
+
+        let message = error.to_string();
+        assert!(message.contains("still downloading"), "{message}");
+        assert!(!message.contains("shared libraries"), "{message}");
+        assert_eq!(
+            STATUS.failure_reason(),
+            None,
+            "a download in progress is not Chrome failing"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_install_that_finishes_in_time_hands_over_its_path() {
+        static STATUS: ChromeStatus = ChromeStatus::new();
+        let path = wait_for_install(
+            || Ok(Some(PathBuf::from("/chromium"))),
+            &STATUS,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("installed");
+        assert_eq!(path, Some(PathBuf::from("/chromium")));
+    }
+
+    #[tokio::test]
+    async fn a_failed_install_is_returned_and_recorded_as_chrome_unavailable() {
+        static STATUS: ChromeStatus = ChromeStatus::new();
+        let error = wait_for_install(
+            || {
+                Err(ScreenshotError::ChromeInstall {
+                    revision: CHROMIUM_REVISION.to_string(),
+                    path: "/data/headless-chrome".to_string(),
+                    reason: "disk full".to_string(),
+                })
+            },
+            &STATUS,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("the install failed");
+        assert!(error.to_string().contains("disk full"), "{error}");
+        assert!(STATUS
+            .failure_reason()
+            .is_some_and(|reason| reason.contains("disk full")));
+    }
 
     #[test]
     fn a_free_loopback_port_can_be_bound_straight_away() {

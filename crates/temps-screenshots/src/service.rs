@@ -18,7 +18,7 @@ use temps_file_store::s3_config::StaticStorageBackend;
 use temps_file_store::{s3_store::S3FileStore, FileStore};
 
 use crate::error::{ScreenshotError, ScreenshotResult};
-use crate::local_provider::LocalScreenshotProvider;
+use crate::local_provider::{start_chromium_install, LocalScreenshotProvider};
 use crate::noop_provider::NoopScreenshotProvider;
 use crate::provider::ScreenshotProvider;
 use crate::remote_provider::RemoteScreenshotProvider;
@@ -96,13 +96,17 @@ fn plan_screenshot_provider_env_migration(
 
 impl ProviderSource {
     fn from_settings(settings: &temps_config::AppSettings) -> Self {
-        let provider = settings.screenshots.provider.to_ascii_lowercase();
+        Self::from_screenshots(&settings.screenshots)
+    }
+
+    fn from_screenshots(screenshots: &temps_config::ScreenshotSettings) -> Self {
+        let provider = screenshots.provider.to_ascii_lowercase();
         if DISABLED_PROVIDER_VALUES.contains(&provider.as_str()) {
             return Self::Disabled;
         }
-        if !settings.screenshots.url.is_empty() && settings.screenshots.provider == "remote" {
+        if !screenshots.url.is_empty() && screenshots.provider == "remote" {
             Self::Remote {
-                url: settings.screenshots.url.clone(),
+                url: screenshots.url.clone(),
             }
         } else {
             Self::Local
@@ -201,6 +205,8 @@ impl ScreenshotService {
             });
         }
 
+        Self::install_chromium_when_switched_on(config_service.subscribe_screenshots());
+
         let instance_id = config_service
             .stateless_instance_id()
             .await
@@ -241,6 +247,43 @@ impl ScreenshotService {
     /// the local provider's check downloads and launches Chromium.
     fn should_probe_at_startup(screenshots: &temps_config::ScreenshotSettings) -> bool {
         screenshots.enabled
+    }
+
+    /// Start the Chromium download as soon as local screenshots are switched
+    /// on, in this process or another one, so the first capture after that
+    /// does not wait for it. Startup already covers screenshots that were on
+    /// before the server started (see [`Self::should_probe_at_startup`]).
+    ///
+    /// The task ends when the config service, and with it the sender, is
+    /// dropped.
+    fn install_chromium_when_switched_on(
+        mut screenshots: tokio::sync::watch::Receiver<Option<temps_config::ScreenshotSettings>>,
+    ) {
+        let mut before = screenshots.borrow_and_update().clone();
+        tokio::spawn(async move {
+            while screenshots.changed().await.is_ok() {
+                let after = screenshots.borrow_and_update().clone();
+                if Self::switches_local_screenshots_on(before.as_ref(), after.as_ref()) {
+                    info!("Local screenshots were switched on; downloading Chromium now");
+                    start_chromium_install();
+                }
+                before = after;
+            }
+        });
+    }
+
+    /// Whether a settings change turns on screenshots taken with the local
+    /// provider, which needs Chromium installed.
+    fn switches_local_screenshots_on(
+        before: Option<&temps_config::ScreenshotSettings>,
+        after: Option<&temps_config::ScreenshotSettings>,
+    ) -> bool {
+        let uses_local_chromium = |screenshots: Option<&temps_config::ScreenshotSettings>| {
+            screenshots.is_some_and(|s| {
+                s.enabled && ProviderSource::from_screenshots(s) == ProviderSource::Local
+            })
+        };
+        uses_local_chromium(after) && !uses_local_chromium(before)
     }
 
     /// One-release shim for `TEMPS_SCREENSHOT_PROVIDER`: persist it into
@@ -1046,6 +1089,44 @@ mod provider_selection_tests {
 #[cfg(test)]
 mod startup_probe_tests {
     use super::*;
+
+    #[test]
+    fn chromium_is_installed_when_local_screenshots_are_switched_on() {
+        let settings =
+            |enabled: bool, provider: &str, url: &str| temps_config::ScreenshotSettings {
+                enabled,
+                provider: provider.to_string(),
+                url: url.to_string(),
+            };
+        let switches_on =
+            |before: Option<temps_config::ScreenshotSettings>,
+             after: Option<temps_config::ScreenshotSettings>| {
+                ScreenshotService::switches_local_screenshots_on(before.as_ref(), after.as_ref())
+            };
+        let off = settings(false, "local", "");
+        let local = settings(true, "local", "");
+        let remote = settings(true, "remote", "https://shots.example.com");
+
+        assert!(switches_on(Some(off.clone()), Some(local.clone())));
+        assert!(
+            switches_on(Some(remote.clone()), Some(local.clone())),
+            "moving from the remote provider to the local one needs Chromium"
+        );
+        assert!(
+            switches_on(None, Some(local.clone())),
+            "settings read for the first time after startup"
+        );
+        assert!(
+            !switches_on(Some(local.clone()), Some(local.clone())),
+            "already on: startup or an earlier switch started the install"
+        );
+        assert!(!switches_on(Some(off.clone()), Some(remote)));
+        assert!(!switches_on(
+            Some(off.clone()),
+            Some(settings(true, "noop", ""))
+        ));
+        assert!(!switches_on(Some(local), Some(off)));
+    }
 
     #[test]
     fn startup_probes_the_provider_only_when_screenshots_are_enabled() {
