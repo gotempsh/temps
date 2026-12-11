@@ -27,8 +27,161 @@ permissions:
   contents: read
 
 jobs:
+  # The coding-agent CLI releases are resolved once, so both architectures
+  # bundle the same versions and the images the smoke tests run are the ones
+  # published.
+  resolve:
+    name: Resolve daemon image inputs
+    runs-on: ubuntu-latest
+    outputs:
+      cli_build_args: ${{ steps.cli.outputs.cli_build_args }}
+      cli_labels: ${{ steps.cli.outputs.cli_labels }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Validate build inputs
+        run: python3 tools/sandbox-runtime/test_build_inputs.py
+
+      # Published images bundle the latest stable coding-agent CLI releases,
+      # never older than the Dockerfile pins (which PR checks keep using).
+      - name: Resolve coding-agent CLI releases
+        id: cli
+        run: python3 tools/sandbox-runtime/cli_versions.py >> "$GITHUB_OUTPUT"
+
+  # Each architecture builds and runs its smoke test on a runner of that
+  # architecture. Building arm64 under QEMU on an amd64 runner crashed Node
+  # (`qemu: uncaught target signal 4 (Illegal instruction)`) during the CLI
+  # install often enough to fail releases, and emulated Rust builds are slow.
+  # A separate runner per architecture is the reason these are 6 jobs.
+  build:
+    name: Daemon image (${{ matrix.flavor }}, ${{ matrix.arch }})
+    needs: resolve
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        flavor: [nodejs, python, all]
+        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Validate publication policy
+        id: metadata
+        env:
+          CHANNEL: ${{ inputs.channel || 'beta' }}
+          DRY_RUN: ${{ github.event_name == 'pull_request' || inputs.dry_run }}
+          FLAVOR: ${{ matrix.flavor }}
+          REVISION_ONLY: ${{ inputs.revision_only || false }}
+        run: python3 tools/sandbox-runtime/image_metadata.py >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4
+        with:
+          cache-binary: false
+
+      - name: Log in to GHCR
+        if: steps.metadata.outputs.publish == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Load image for lifecycle verification
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7
+        with:
+          context: tools/sandbox-runtime
+          target: ${{ matrix.flavor }}
+          build-args: ${{ needs.resolve.outputs.cli_build_args }}
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          push: false
+          tags: temps-daemon-release:check
+          cache-from: type=registry,ref=ghcr.io/gotempsh/temps-sandbox-${{ matrix.flavor }}:daemon-buildcache-${{ matrix.arch }}
+
+      - name: Install Rust for the typed SDK smoke client
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable branch; version pinned below
+        with:
+          # Keep in sync with rust-toolchain.toml.
+          toolchain: 1.99.1
+
+      - name: Verify daemon lifecycle without provider credentials
+        env:
+          DOCKER_DEFAULT_PLATFORM: linux/${{ matrix.arch }}
+        run: |
+          # Local smoke tests may skip without Docker; releases must fail closed.
+          # Nothing is pushed for this architecture unless it passes, and the
+          # publish job tags nothing unless both architectures pushed.
+          docker info >/dev/null
+          bash tools/sandbox-runtime/smoke.sh temps-daemon-release:check
+
+      # Pushed by digest only: no tag points at it until the publish job
+      # combines both verified architectures. The same builder reuses the
+      # layers the verified image was built from.
+      - name: Push verified architecture by digest
+        id: image
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7
+        with:
+          sbom: true
+          provenance: mode=max
+          context: tools/sandbox-runtime
+          target: ${{ matrix.flavor }}
+          build-args: ${{ needs.resolve.outputs.cli_build_args }}
+          platforms: linux/${{ matrix.arch }}
+          push: false
+          # An explicit OCI exporter gives dry-runs a real digest too.
+          outputs: ${{ steps.metadata.outputs.publish == 'true' && format('type=image,name=ghcr.io/gotempsh/temps-sandbox-{0},push-by-digest=true,name-canonical=true,push=true', matrix.flavor) || 'type=oci,dest=/tmp/daemon-image.oci.tar' }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.metadata.outputs.version }}
+            ${{ needs.resolve.outputs.cli_labels }}
+          # Share intermediate layers across main and release tags without
+          # consuming the GitHub Actions cache budget. One cache per
+          # architecture, so the two jobs never overwrite each other's.
+          cache-from: type=registry,ref=ghcr.io/gotempsh/temps-sandbox-${{ matrix.flavor }}:daemon-buildcache-${{ matrix.arch }}
+          # Populate only after this architecture passed, using the same
+          # trusted publication gate as the image. PRs/dry-runs never write. A
+          # cache export outage must not fail an otherwise valid publication.
+          cache-to: ${{ steps.metadata.outputs.publish == 'true' && format('type=registry,ref=ghcr.io/gotempsh/temps-sandbox-{0}:daemon-buildcache-{1},mode=max,ignore-error=true', matrix.flavor, matrix.arch) || '' }}
+
+      - name: Record architecture digest
+        env:
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "Invalid $ARCH image digest: '$IMAGE_DIGEST'" >&2; exit 1; }
+          mkdir -p arch-digest
+          printf '%s\n' "$IMAGE_DIGEST" > "arch-digest/$ARCH"
+
+      - name: Upload architecture digest
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: daemon-arch-digest-${{ matrix.flavor }}-${{ matrix.arch }}
+          path: arch-digest/${{ matrix.arch }}
+          # Long enough to re-run a failed publish job days later without
+          # rebuilding the images.
+          retention-days: 14
+
   images:
     name: Daemon image (${{ matrix.flavor }})
+    needs: build
+    # One flavor's failed build must not stop the others from publishing.
+    # Each publish job still requires both architectures of its own flavor:
+    # a digest is uploaded only after that architecture passed, and the
+    # index script refuses to publish without both.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -43,27 +196,21 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Validate build inputs and publication policy
+      - name: Validate publication policy
         id: metadata
         env:
           CHANNEL: ${{ inputs.channel || 'beta' }}
           DRY_RUN: ${{ github.event_name == 'pull_request' || inputs.dry_run }}
           FLAVOR: ${{ matrix.flavor }}
           REVISION_ONLY: ${{ inputs.revision_only || false }}
-        run: |
-          python3 tools/sandbox-runtime/test_build_inputs.py
-          python3 tools/sandbox-runtime/image_metadata.py >> "$GITHUB_OUTPUT"
+        run: python3 tools/sandbox-runtime/image_metadata.py >> "$GITHUB_OUTPUT"
 
-      # Published images bundle the latest stable coding-agent CLI releases,
-      # never older than the Dockerfile pins (which PR checks keep using).
-      # Resolved once, so the image the smoke tests run is the one published.
-      - name: Resolve coding-agent CLI releases
-        id: cli
-        run: python3 tools/sandbox-runtime/cli_versions.py >> "$GITHUB_OUTPUT"
-
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+      - name: Download verified architecture digests
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
-          cache-image: false
+          pattern: daemon-arch-digest-${{ matrix.flavor }}-*
+          path: arch-digest
+          merge-multiple: true
 
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4
         with:
@@ -77,80 +224,13 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Load amd64 image for lifecycle verification
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7
-        with:
-          context: tools/sandbox-runtime
-          target: ${{ matrix.flavor }}
-          build-args: ${{ steps.cli.outputs.cli_build_args }}
-          platforms: linux/amd64
-          load: true
-          push: false
-          tags: temps-daemon-release:check
-          cache-from: type=registry,ref=ghcr.io/gotempsh/temps-sandbox-${{ matrix.flavor }}:daemon-buildcache
-
-      - name: Install Rust for the typed SDK smoke client
-        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable branch; version pinned below
-        with:
-          # Keep in sync with rust-toolchain.toml.
-          toolchain: 1.99.1
-
-      - name: Verify amd64 daemon lifecycle without provider credentials
-        env:
-          DOCKER_DEFAULT_PLATFORM: linux/amd64
-        run: |
-          # Local smoke tests may skip without Docker; releases must fail closed.
-          docker info >/dev/null
-          bash tools/sandbox-runtime/smoke.sh temps-daemon-release:check
-
-      - name: Load arm64 image for lifecycle verification
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7
-        with:
-          context: tools/sandbox-runtime
-          target: ${{ matrix.flavor }}
-          build-args: ${{ steps.cli.outputs.cli_build_args }}
-          platforms: linux/arm64
-          load: true
-          push: false
-          tags: temps-daemon-release:check
-          cache-from: type=registry,ref=ghcr.io/gotempsh/temps-sandbox-${{ matrix.flavor }}:daemon-buildcache
-
-      - name: Verify arm64 daemon lifecycle without provider credentials
-        env:
-          DOCKER_DEFAULT_PLATFORM: linux/arm64
-        run: |
-          # QEMU executes the arm64 image on this amd64 runner. Do not publish
-          # either architecture if its lifecycle or bundled harnesses fail.
-          docker info >/dev/null
-          bash tools/sandbox-runtime/smoke.sh temps-daemon-release:check
-
       - name: Build and publish daemon image
         id: image
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7
-        with:
-          sbom: true
-          provenance: mode=max
-          context: tools/sandbox-runtime
-          target: ${{ matrix.flavor }}
-          build-args: ${{ steps.cli.outputs.cli_build_args }}
-          platforms: linux/amd64,linux/arm64
-          push: ${{ steps.metadata.outputs.publish == 'true' }}
-          # An explicit OCI exporter gives dry-runs a real digest too.
-          outputs: ${{ steps.metadata.outputs.publish != 'true' && 'type=oci,dest=/tmp/daemon-image.oci.tar' || '' }}
-          tags: ${{ steps.metadata.outputs.tags }}
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.version=${{ steps.metadata.outputs.version }}
-            ${{ steps.cli.outputs.cli_labels }}
-          # Share intermediate layers across main and release tags without
-          # consuming the GitHub Actions cache budget. The daemon-only tag
-          # cannot collide with the standalone Python image in this package.
-          cache-from: type=registry,ref=ghcr.io/gotempsh/temps-sandbox-${{ matrix.flavor }}:daemon-buildcache
-          # Populate only after both architectures pass, using the same trusted
-          # publication gate as the image. PRs/dry-runs never write. A cache
-          # export outage must not fail an otherwise valid image publication.
-          cache-to: ${{ steps.metadata.outputs.publish == 'true' && format('type=registry,ref=ghcr.io/gotempsh/temps-sandbox-{0}:daemon-buildcache,mode=max,ignore-error=true', matrix.flavor) || '' }}
+        env:
+          PUBLISH: ${{ steps.metadata.outputs.publish }}
+          TAGS: ${{ steps.metadata.outputs.tags }}
+          IMAGE_REPOSITORY: ghcr.io/gotempsh/temps-sandbox-${{ matrix.flavor }}
+        run: bash .github/scripts/daemon-image-index.sh arch-digest
 
       - name: Record runtime image digest
         if: inputs.revision_only

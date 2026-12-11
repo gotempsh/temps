@@ -53,6 +53,7 @@ on:
       - 'tools/sandbox-runtime/**'
       - 'crates/temps-sandbox/src/services/sandbox_service/application_workspace.rs'
       - '.github/workflows/daemon-images.yml'
+      - '.github/scripts/daemon-image-index.sh'
       - '.github/workflows/sandbox-images-beta.yml'
   # Manual fire for testing the workflow itself or rebuilding without a
   # code change. Same dry-run knob as release.yml.
