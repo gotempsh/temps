@@ -101,3 +101,26 @@ ci-build-cache/
 
 # claude plugin eval output (transcripts, reports)
 evals/results/
+
+# ai-sdlc:runtime-gitignore
+.ai-sdlc/state.db
+.ai-sdlc/state/
+.ai-sdlc/audit.jsonl
+.ai-sdlc/artifacts/
+.ai-sdlc/subagent-sessions/
+.ai-sdlc/dispatch/
+.ai-sdlc/transcripts/
+.ai-sdlc/verdicts/
+.ai-sdlc/review-state/
+.ai-sdlc/context-index.db
+.ai-sdlc/context-index.db-wal
+.ai-sdlc/context-index.db-shm
+.ai-sdlc/context/sessions/
+.ai-sdlc/.last-build-sha
+.ai-sdlc/captures-drafts/
+.ai-sdlc/sweep-landed-cache.json
+.ai-sdlc/knowledge-protected/
+.active-task
+.worktrees/
+artifacts/_dor/
+artifacts/_capabilities/

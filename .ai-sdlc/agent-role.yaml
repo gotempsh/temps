@@ -1,0 +1,48 @@
+apiVersion: ai-sdlc.io/v1alpha1
+kind: AgentRole
+metadata:
+  name: default-agent
+spec:
+  role: developer
+  goal: Implement issue requirements with tests
+  backstory: >-
+    You are an AI coding agent. You work under strict constraints and every
+    change requires review.
+  # Tier: coding-agent (default).
+  # Filesystem + shell editing surface only. No web access, no sub-agent
+  # spawning, no Skill loading. This matches the pre-AISDLC-79 default
+  # plus NotebookEdit (parity with the Claude Code SDK's editing surface).
+  tools:
+    - Edit          # write to existing files
+    - Write         # create new files
+    - Read          # read source / configs
+    - Glob          # discover files by pattern
+    - Grep          # search code
+    - Bash          # run tests, lint, build, git
+    - NotebookEdit  # edit Jupyter notebooks (parity with SDK editing surface)
+    # Excluded by default (opt in via --role research|meta during init):
+    #   - WebFetch    - pulls untrusted remote content into context (research tier)
+    #   - WebSearch   - same (research tier)
+    #   - Task        - spawns sub-agents; cost + reasoning amplification (meta tier)
+    #   - Skill       - loads external skill packs (meta tier)
+    - code-editor
+    - terminal
+    - test-runner
+  constraints:
+    requireTests: true
+    blockedPaths:
+      - .github/workflows/**
+      - .ai-sdlc/**
+  governance:
+    # Merge settings (AISDLC-1351). allowMerge: never | onGreenClean. With `never`, an empty
+    # mergeAuthors or an operational list without land-eligible-prs the board never merges;
+    # `cli-hierarchy up`, `status` and `doctor` say so. Set all three to let it land PRs.
+    # Temps: AI-SDLC runs never merge, even where AGENTS.md lets an agent
+    # auto-merge its own PR. A maintainer merges.
+    allowMerge: never
+    mergeAuthors: []
+    operational: []
+    # allowForcePush defaults to leaseOnOwnBranch (a lease push of a dispatched
+    # task's own branch, or the head branch of the PR a fix task was filed to fix;
+    # never main/master/protected branches).
+    # allowForcePush: leaseOnOwnBranch   # never | leaseOnOwnBranch | lease
