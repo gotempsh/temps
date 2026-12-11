@@ -127,6 +127,17 @@ dependencies = [
 
 [[package]]
 name = "ahash"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae442e79f0396cdfccee3e4380cc8d4a9fabbd23dc4a25e1bcc7f960693104ed"
+dependencies = [
+ "getrandom 0.2.17",
+ "once_cell",
+ "version_check",
+]
+
+[[package]]
+name = "ahash"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5a15f179cd60c4584b8a8c596927aadc462e27f2ca70c04e0071964a73ba7a75"
@@ -336,7 +347,7 @@ version = "60.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0f3d22a41d3df78b71df0b685af219ae3a94188ab98d6fb29c958eb55c3247f4"
 dependencies = [
- "ahash",
+ "ahash 0.8.12",
  "arrow-buffer",
  "arrow-data",
  "arrow-schema",
@@ -444,7 +455,7 @@ version = "60.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a5af3f6656c5f2c6944f93d9a357a7f204c93d5f349385a44cf46c4a26fbcf30"
 dependencies = [
- "ahash",
+ "ahash 0.8.12",
  "arrow-array",
  "arrow-buffer",
  "arrow-cmp",
@@ -1789,7 +1800,7 @@ version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7969a9ba84b0ff843813e7249eed1678d9b6607ce5a3b8f0a47af3fcf7978e6e"
 dependencies = [
- "ahash",
+ "ahash 0.8.12",
  "base64 0.22.1",
  "bitvec",
  "getrandom 0.2.17",
@@ -1812,7 +1823,7 @@ version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b3f109694c4f45353972af96bf97d8a057f82e2d6e496457f4d135b9867a518c"
 dependencies = [
- "ahash",
+ "ahash 0.8.12",
  "base64 0.22.1",
  "bitvec",
  "getrandom 0.3.4",
@@ -2369,7 +2380,7 @@ version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "faf9468729b8cbcea668e36183cb69d317348c2e08e994829fb56ebfdfbaac34"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3407,7 +3418,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3521,13 +3532,13 @@ dependencies = [
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der 0.8.2",
  "digest 0.11.3",
- "elliptic-curve 0.14.1",
+ "elliptic-curve 0.14.3",
  "rfc6979 0.6.0",
  "signature 3.0.0",
  "spki 0.8.1",
@@ -3609,9 +3620,9 @@ dependencies = [
 
 [[package]]
 name = "elliptic-curve"
-version = "0.14.1"
+version = "0.14.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d65aa39b3a5c1c9c1b745c9a019234bb7a21b77abcb4f4d266d706e2d577d65"
+checksum = "900f37e7e18d74a2347389af6cd69e3a30d5cc9e697f40004865679aa75e9c7c"
 dependencies = [
  "base16ct 1.0.0",
  "crypto-bigint 0.7.11",
@@ -3631,9 +3642,9 @@ dependencies = [
 
 [[package]]
 name = "email-encoding"
-version = "0.4.3"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f690ae2169f2ceb3f45b28b6fcd8fa16839f2f5c8818546774b9425f5f71004"
+checksum = "3a39e1f97267413d1585683852a5abb1dd99046e53ad175512f193565a1edc2b"
 dependencies = [
  "base64 0.23.1",
  "memchr",
@@ -3775,7 +3786,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4066,7 +4077,7 @@ version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf5efcf77a4da27927d3ab0509dec5b0954bb3bc59da5a1de9e52642ebd4cdf9"
 dependencies = [
- "ahash",
+ "ahash 0.8.12",
  "num_cpus",
  "parking_lot 0.12.5",
  "seize",
@@ -4451,6 +4462,9 @@ name = "hashbrown"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a9ee70c43aaf417c914396645a0fa852624801b24ebb7ae78fe8272889ac888"
+dependencies = [
+ "ahash 0.7.9",
+]
 
 [[package]]
 name = "hashbrown"
@@ -5476,7 +5490,7 @@ dependencies = [
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5617,7 +5631,7 @@ version = "0.61.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e37f27df77c7887edbc5f5a59ecd8e5ec4a669319266ec1b61068667a603183"
 dependencies = [
- "ahash",
+ "ahash 0.8.12",
  "bytecount",
  "data-encoding",
  "email_address",
@@ -5654,7 +5668,7 @@ version = "0.61.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1515b9a91134ef67d7bac95c2d76fbc7e383c4c55ee544204ceec8088f881fef"
 dependencies = [
- "ahash",
+ "ahash 0.8.12",
  "bytecount",
  "fraction",
  "getrandom 0.3.4",
@@ -5801,9 +5815,9 @@ checksum = "09edd9e8b54e49e587e4f6295a7d29c3ea94d469cb40ab8ca70b288248a81db2"
 
 [[package]]
 name = "lettre"
-version = "0.11.25"
+version = "0.11.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "15000d8223b52e56d577590183331413c0ef732ebdd9c9b6aebce15824aba899"
+checksum = "35263186e88019728d6587ceb8f70b0ce8fd1b9eb53de5b0707fbf9aecff237e"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -7351,7 +7365,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7495,7 +7509,7 @@ version = "5.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "51e219e79014df21a225b1860a479e2dcd7cbd9130f4defd4bd0e191ea31d67d"
 dependencies = [
- "base64 0.21.7",
+ "base64 0.22.1",
  "chrono",
  "getrandom 0.2.17",
  "http 1.6.0",
@@ -7970,8 +7984,8 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2c9239b2dbc807adbbe147e8cf72ea7450c3a0aabe62cb8e75ff4ec22e1f72a"
 dependencies = [
- "ecdsa 0.17.0",
- "elliptic-curve 0.14.1",
+ "ecdsa 0.17.1",
+ "elliptic-curve 0.14.3",
  "primefield",
  "primeorder 0.14.0",
  "sha2 0.11.3",
@@ -7983,8 +7997,8 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d17b851e6b3e378ab4ecb07fa2ed23f4d15f075735f8fec9fa1e7bdce5f8301f"
 dependencies = [
- "ecdsa 0.17.0",
- "elliptic-curve 0.14.1",
+ "ecdsa 0.17.1",
+ "elliptic-curve 0.14.3",
  "fiat-crypto 0.3.0",
  "primefield",
  "primeorder 0.14.0",
@@ -7993,13 +8007,13 @@ dependencies = [
 
 [[package]]
 name = "p521"
-version = "0.14.0"
+version = "0.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ad64cc32c2dc466317c12ee5853e61f159f9eab1fe7efade0395dc2e7b43449"
+checksum = "8e6634cd83c1e13e476d1ffefb06c9c070ec60c3f556cd6f5191fe495759dc08"
 dependencies = [
  "base16ct 1.0.0",
- "ecdsa 0.17.0",
- "elliptic-curve 0.14.1",
+ "ecdsa 0.17.1",
+ "elliptic-curve 0.14.3",
  "primefield",
  "primeorder 0.14.0",
  "sha2 0.11.3",
@@ -8527,7 +8541,7 @@ version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b1d28a5c622b0a2fba57117f0b313c62eb1e0b8c73ea5ebe75d4cc0fc83c9c08"
 dependencies = [
- "ahash",
+ "ahash 0.8.12",
  "arrayvec",
  "async-trait",
  "blake2 0.10.6",
@@ -8563,7 +8577,7 @@ version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a535f47f65fdcb003f9e1df04cd18e614c128dfe9388acce3f211ae38ac14d68"
 dependencies = [
- "ahash",
+ "ahash 0.8.12",
  "async-trait",
  "brotli",
  "bstr",
@@ -8679,11 +8693,11 @@ version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0f20e42e8c8822a2518ccbd6e2dce90a27132d87a29815ca601ce9eafd9f7425"
 dependencies = [
- "ahash",
+ "ahash 0.8.12",
  "arrayvec",
  "async-channel",
  "flurry",
- "hashbrown 0.17.1",
+ "hashbrown 0.12.3",
  "log",
  "parking_lot 0.13.0",
  "rand 0.8.7",
@@ -9104,7 +9118,7 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c9f42978c78a00e3d68f69fc03e57a234debae69da4020a4fb588fcdcd07b06"
 dependencies = [
- "elliptic-curve 0.14.1",
+ "elliptic-curve 0.14.3",
  "once_cell",
  "primefield",
  "serdect",
@@ -9352,7 +9366,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9615,7 +9629,7 @@ version = "0.61.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a028057ef852c58a42d75e09da87b5e733f4030f4c7411728955e4f87203a577"
 dependencies = [
- "ahash",
+ "ahash 0.8.12",
  "fluent-uri",
  "getrandom 0.3.4",
  "hashbrown 0.17.1",
@@ -10026,9 +10040,9 @@ dependencies = [
  "delegate",
  "der 0.8.2",
  "digest 0.11.3",
- "ecdsa 0.17.0",
+ "ecdsa 0.17.1",
  "ed25519-dalek",
- "elliptic-curve 0.14.1",
+ "elliptic-curve 0.14.3",
  "enum_dispatch",
  "flate2",
  "futures",
@@ -10216,7 +10230,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -10294,7 +10308,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -12478,15 +12492,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.2",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "temps-agent-core"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "http 1.6.0",
  "sea-orm 1.1.20",
@@ -12513,7 +12527,7 @@ dependencies = [
 
 [[package]]
 name = "temps-agents-mcp-proxy"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "serde",
  "serde_json",
@@ -12521,7 +12535,7 @@ dependencies = [
 
 [[package]]
 name = "temps-ai"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "futures",
@@ -12535,7 +12549,7 @@ dependencies = [
 
 [[package]]
 name = "temps-ai-agent-cli"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "axum",
@@ -12564,7 +12578,7 @@ dependencies = [
 
 [[package]]
 name = "temps-ai-agents"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -12614,7 +12628,7 @@ dependencies = [
 
 [[package]]
 name = "temps-ai-api-tools"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -12640,7 +12654,7 @@ dependencies = [
 
 [[package]]
 name = "temps-ai-chat"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -12696,7 +12710,7 @@ dependencies = [
 
 [[package]]
 name = "temps-ai-cli"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -12718,7 +12732,7 @@ dependencies = [
 
 [[package]]
 name = "temps-ai-gateway"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "arc-swap",
  "async-stream",
@@ -12763,7 +12777,7 @@ dependencies = [
 
 [[package]]
 name = "temps-alarms"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "axum",
@@ -12784,7 +12798,7 @@ dependencies = [
 
 [[package]]
 name = "temps-analytics"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -12827,7 +12841,7 @@ dependencies = [
 
 [[package]]
 name = "temps-analytics-backend"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "bollard",
@@ -12847,7 +12861,7 @@ dependencies = [
 
 [[package]]
 name = "temps-analytics-events"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -12882,7 +12896,7 @@ dependencies = [
 
 [[package]]
 name = "temps-analytics-funnels"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "axum",
  "chrono",
@@ -12902,7 +12916,7 @@ dependencies = [
 
 [[package]]
 name = "temps-analytics-performance"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -12929,7 +12943,7 @@ dependencies = [
 
 [[package]]
 name = "temps-analytics-session-replay"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -12957,7 +12971,7 @@ dependencies = [
 
 [[package]]
 name = "temps-audit"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "anyhow",
  "axum",
@@ -12980,7 +12994,7 @@ dependencies = [
 
 [[package]]
 name = "temps-auth"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "argon2 0.6.0",
  "async-trait",
@@ -13019,7 +13033,7 @@ dependencies = [
 
 [[package]]
 name = "temps-authz"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "axum",
@@ -13036,7 +13050,7 @@ dependencies = [
 
 [[package]]
 name = "temps-backup"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -13097,7 +13111,7 @@ dependencies = [
 
 [[package]]
 name = "temps-blob"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "aws-sdk-s3",
@@ -13137,7 +13151,7 @@ dependencies = [
 
 [[package]]
 name = "temps-ci-tokens"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "axum",
@@ -13173,7 +13187,7 @@ dependencies = [
 
 [[package]]
 name = "temps-cli"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "anyhow",
  "argon2 0.6.0",
@@ -13320,7 +13334,7 @@ dependencies = [
 
 [[package]]
 name = "temps-clickhouse"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "chrono",
  "clickhouse",
@@ -13336,7 +13350,7 @@ dependencies = [
 
 [[package]]
 name = "temps-cloud"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "aws-sdk-s3",
@@ -13365,7 +13379,7 @@ dependencies = [
 
 [[package]]
 name = "temps-cloud-client"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "axum",
@@ -13400,7 +13414,7 @@ dependencies = [
 
 [[package]]
 name = "temps-cloud-protocol"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "bytes",
  "chrono",
@@ -13412,7 +13426,7 @@ dependencies = [
 
 [[package]]
 name = "temps-config"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -13447,7 +13461,7 @@ dependencies = [
 
 [[package]]
 name = "temps-config-handlers"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "axum",
@@ -13473,11 +13487,11 @@ dependencies = [
 
 [[package]]
 name = "temps-connector-pins"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 
 [[package]]
 name = "temps-core"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "aes-gcm 0.11.1",
  "anyhow",
@@ -13527,7 +13541,7 @@ dependencies = [
 
 [[package]]
 name = "temps-credential-checks"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -13549,7 +13563,7 @@ dependencies = [
 
 [[package]]
 name = "temps-database"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "anyhow",
  "chrono",
@@ -13570,7 +13584,7 @@ dependencies = [
 
 [[package]]
 name = "temps-deployer"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -13630,7 +13644,7 @@ dependencies = [
 
 [[package]]
 name = "temps-deployment-logs"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -13653,7 +13667,7 @@ dependencies = [
 
 [[package]]
 name = "temps-deployments"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -13739,7 +13753,7 @@ dependencies = [
 
 [[package]]
 name = "temps-dns"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "axum",
@@ -13787,7 +13801,7 @@ dependencies = [
 
 [[package]]
 name = "temps-docker-capture"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "axum",
  "bollard",
@@ -13797,7 +13811,7 @@ dependencies = [
 
 [[package]]
 name = "temps-docker-housekeeping"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "axum",
@@ -13831,7 +13845,7 @@ dependencies = [
 
 [[package]]
 name = "temps-docker-util"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "bollard",
  "bytes",
@@ -13852,7 +13866,7 @@ dependencies = [
 
 [[package]]
 name = "temps-domains"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -13906,7 +13920,7 @@ dependencies = [
 
 [[package]]
 name = "temps-edge"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -13946,7 +13960,7 @@ dependencies = [
 
 [[package]]
 name = "temps-edge-rules"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "percent-encoding",
  "regex",
@@ -13958,7 +13972,7 @@ dependencies = [
 
 [[package]]
 name = "temps-email"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -13997,7 +14011,7 @@ dependencies = [
 
 [[package]]
 name = "temps-email-tracking"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -14030,7 +14044,7 @@ dependencies = [
 
 [[package]]
 name = "temps-entities"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "chrono",
  "sea-orm 1.1.20",
@@ -14045,7 +14059,7 @@ dependencies = [
 
 [[package]]
 name = "temps-environments"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "argon2 0.6.0",
  "axum",
@@ -14075,7 +14089,7 @@ dependencies = [
 
 [[package]]
 name = "temps-error-tracking"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -14151,7 +14165,7 @@ dependencies = [
 
 [[package]]
 name = "temps-external-plugins"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "axum",
@@ -14193,7 +14207,7 @@ dependencies = [
 
 [[package]]
 name = "temps-file-store"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "aws-sdk-s3",
@@ -14211,7 +14225,7 @@ dependencies = [
 
 [[package]]
 name = "temps-flags"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -14238,7 +14252,7 @@ dependencies = [
 
 [[package]]
 name = "temps-geo"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -14267,7 +14281,7 @@ dependencies = [
 
 [[package]]
 name = "temps-git"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "axum",
@@ -14318,7 +14332,7 @@ dependencies = [
 
 [[package]]
 name = "temps-git-credential"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "nix 0.32.0",
  "reqwest 0.12.28",
@@ -14358,7 +14372,7 @@ dependencies = [
 
 [[package]]
 name = "temps-import"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "axum",
  "bollard",
@@ -14402,7 +14416,7 @@ dependencies = [
 
 [[package]]
 name = "temps-import-caprover"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "chrono",
@@ -14423,7 +14437,7 @@ dependencies = [
 
 [[package]]
 name = "temps-import-coolify"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "chrono",
@@ -14444,7 +14458,7 @@ dependencies = [
 
 [[package]]
 name = "temps-import-docker"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "bollard",
@@ -14464,7 +14478,7 @@ dependencies = [
 
 [[package]]
 name = "temps-import-dokploy"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "chrono",
@@ -14486,7 +14500,7 @@ dependencies = [
 
 [[package]]
 name = "temps-import-kamal"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "chrono",
@@ -14505,7 +14519,7 @@ dependencies = [
 
 [[package]]
 name = "temps-import-kubernetes"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -14528,7 +14542,7 @@ dependencies = [
 
 [[package]]
 name = "temps-import-portainer"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "chrono",
@@ -14549,7 +14563,7 @@ dependencies = [
 
 [[package]]
 name = "temps-import-types"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "chrono",
@@ -14584,7 +14598,7 @@ dependencies = [
 
 [[package]]
 name = "temps-infra"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -14612,7 +14626,7 @@ dependencies = [
 
 [[package]]
 name = "temps-ingress"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "axum",
@@ -14648,7 +14662,7 @@ dependencies = [
 
 [[package]]
 name = "temps-insights"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -14681,7 +14695,7 @@ dependencies = [
 
 [[package]]
 name = "temps-kv"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "axum",
@@ -14728,7 +14742,7 @@ dependencies = [
 
 [[package]]
 name = "temps-log-aggregator"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -14777,7 +14791,7 @@ dependencies = [
 
 [[package]]
 name = "temps-mcp-server"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "axum",
@@ -14798,7 +14812,7 @@ dependencies = [
 
 [[package]]
 name = "temps-memory"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "thiserror 2.0.21",
@@ -14807,7 +14821,7 @@ dependencies = [
 
 [[package]]
 name = "temps-metrics"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -14842,7 +14856,7 @@ dependencies = [
 
 [[package]]
 name = "temps-migrations"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "anyhow",
  "bollard",
@@ -14859,7 +14873,7 @@ dependencies = [
 
 [[package]]
 name = "temps-monitoring"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -14902,7 +14916,7 @@ dependencies = [
 
 [[package]]
 name = "temps-netpol-probe"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -14923,7 +14937,7 @@ dependencies = [
 
 [[package]]
 name = "temps-network"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -14956,7 +14970,7 @@ dependencies = [
 
 [[package]]
 name = "temps-network-policy"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -14982,7 +14996,7 @@ dependencies = [
 
 [[package]]
 name = "temps-node-agent"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -15054,7 +15068,7 @@ dependencies = [
 
 [[package]]
 name = "temps-node-dns"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -15080,7 +15094,7 @@ dependencies = [
 
 [[package]]
 name = "temps-nodes"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "axum",
@@ -15134,7 +15148,7 @@ dependencies = [
 
 [[package]]
 name = "temps-notifications"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "axum",
@@ -15165,7 +15179,7 @@ dependencies = [
 
 [[package]]
 name = "temps-observability"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -15193,7 +15207,7 @@ dependencies = [
 
 [[package]]
 name = "temps-otel"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -15243,7 +15257,7 @@ dependencies = [
 
 [[package]]
 name = "temps-plugin-protocol"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -15255,7 +15269,7 @@ dependencies = [
 
 [[package]]
 name = "temps-plugin-sdk"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "axum",
  "chrono",
@@ -15278,7 +15292,7 @@ dependencies = [
 
 [[package]]
 name = "temps-presets"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -15307,7 +15321,7 @@ dependencies = [
 
 [[package]]
 name = "temps-preview-gateway"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "anyhow",
  "tokio",
@@ -15317,7 +15331,7 @@ dependencies = [
 
 [[package]]
 name = "temps-product-telemetry"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "axum",
@@ -15340,7 +15354,7 @@ dependencies = [
 
 [[package]]
 name = "temps-project-groups"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "axum",
@@ -15369,7 +15383,7 @@ dependencies = [
 
 [[package]]
 name = "temps-projects"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -15407,7 +15421,7 @@ dependencies = [
 
 [[package]]
 name = "temps-providers"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -15472,7 +15486,7 @@ dependencies = [
 
 [[package]]
 name = "temps-providers-core"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -15519,7 +15533,7 @@ dependencies = [
 
 [[package]]
 name = "temps-providers-mariadb"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -15553,7 +15567,7 @@ dependencies = [
 
 [[package]]
 name = "temps-providers-mongodb"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -15585,7 +15599,7 @@ dependencies = [
 
 [[package]]
 name = "temps-providers-postgres"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -15633,7 +15647,7 @@ dependencies = [
 
 [[package]]
 name = "temps-providers-redis"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -15666,7 +15680,7 @@ dependencies = [
 
 [[package]]
 name = "temps-providers-s3"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -15699,7 +15713,7 @@ dependencies = [
 
 [[package]]
 name = "temps-proxy"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -15770,7 +15784,7 @@ dependencies = [
 
 [[package]]
 name = "temps-pty-agent"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "bytes",
  "clap",
@@ -15789,7 +15803,7 @@ dependencies = [
 
 [[package]]
 name = "temps-queue"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "sea-orm 1.1.20",
  "serde_json",
@@ -15804,7 +15818,7 @@ dependencies = [
 
 [[package]]
 name = "temps-revenue"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "axum",
@@ -15834,7 +15848,7 @@ dependencies = [
 
 [[package]]
 name = "temps-routes"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -15869,7 +15883,7 @@ dependencies = [
 
 [[package]]
 name = "temps-runtime-health"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "bollard",
@@ -15889,7 +15903,7 @@ dependencies = [
 
 [[package]]
 name = "temps-sandbox"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "argon2 0.6.0",
  "async-stream",
@@ -15940,7 +15954,7 @@ dependencies = [
 
 [[package]]
 name = "temps-sandbox-providers"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -15988,7 +16002,7 @@ dependencies = [
 
 [[package]]
 name = "temps-schema"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "anyhow",
  "sea-orm 1.1.20",
@@ -16007,7 +16021,7 @@ dependencies = [
 
 [[package]]
 name = "temps-screenshots"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -16041,7 +16055,7 @@ dependencies = [
 
 [[package]]
 name = "temps-service-access"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "axum",
@@ -16076,7 +16090,7 @@ dependencies = [
 
 [[package]]
 name = "temps-service-access-runtime"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -16104,7 +16118,7 @@ dependencies = [
 
 [[package]]
 name = "temps-service-protocol"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "bollard",
@@ -16120,7 +16134,7 @@ dependencies = [
 
 [[package]]
 name = "temps-shield"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -16146,11 +16160,11 @@ dependencies = [
 
 [[package]]
 name = "temps-signatures"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 
 [[package]]
 name = "temps-status-page"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "arc-swap",
  "argon2 0.6.0",
@@ -16190,7 +16204,7 @@ dependencies = [
 
 [[package]]
 name = "temps-surveys"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -16213,7 +16227,7 @@ dependencies = [
 
 [[package]]
 name = "temps-teams"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "axum",
@@ -16235,7 +16249,7 @@ dependencies = [
 
 [[package]]
 name = "temps-test-containers"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "bollard",
  "libc",
@@ -16245,7 +16259,7 @@ dependencies = [
 
 [[package]]
 name = "temps-test-utils"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "anyhow",
  "bollard",
@@ -16262,7 +16276,7 @@ dependencies = [
 
 [[package]]
 name = "temps-traefik-discovery"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "axum",
@@ -16293,7 +16307,7 @@ dependencies = [
 
 [[package]]
 name = "temps-uptime-probe"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "hickory-resolver",
@@ -16313,7 +16327,7 @@ dependencies = [
 
 [[package]]
 name = "temps-vm-agent"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "hex",
  "libc",
@@ -16324,7 +16338,7 @@ dependencies = [
 
 [[package]]
 name = "temps-vulnerability-scanner"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "axum",
@@ -16352,7 +16366,7 @@ dependencies = [
 
 [[package]]
 name = "temps-webhooks"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "axum",
  "chrono",
@@ -16377,7 +16391,7 @@ dependencies = [
 
 [[package]]
 name = "temps-wireguard"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "base64 0.23.1",
  "defguard_wireguard_rs",
@@ -16396,7 +16410,7 @@ dependencies = [
 
 [[package]]
 name = "temps-workflows"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "axum",
@@ -16434,7 +16448,7 @@ dependencies = [
 
 [[package]]
 name = "temps-workflows-sdk"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "axum",
@@ -16454,7 +16468,7 @@ dependencies = [
 
 [[package]]
 name = "temps-workload"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "bytes",
@@ -16469,7 +16483,7 @@ dependencies = [
 
 [[package]]
 name = "temps-workload-activator"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -16480,7 +16494,7 @@ dependencies = [
 
 [[package]]
 name = "temps-workload-docker"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "bollard",
@@ -16499,7 +16513,7 @@ dependencies = [
 
 [[package]]
 name = "temps-workload-egress"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -16526,7 +16540,7 @@ dependencies = [
 
 [[package]]
 name = "temps-workload-env"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "temps-workload",
@@ -16536,7 +16550,7 @@ dependencies = [
 
 [[package]]
 name = "temps-workload-ingress"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "base64 0.23.1",
  "hmac 0.13.0",
@@ -16548,7 +16562,7 @@ dependencies = [
 
 [[package]]
 name = "temps-workload-netpol"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -16572,7 +16586,7 @@ dependencies = [
 
 [[package]]
 name = "temps-workload-node"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "chrono",
@@ -16589,7 +16603,7 @@ dependencies = [
 
 [[package]]
 name = "temps-workload-plane"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "bollard",
@@ -16615,7 +16629,7 @@ dependencies = [
 
 [[package]]
 name = "temps-workload-volumes"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "serde",
@@ -17472,7 +17486,7 @@ version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 dependencies = [
- "rand 0.9.4",
+ "rand 0.10.4",
 ]
 
 [[package]]
@@ -18202,7 +18216,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -18514,7 +18528,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
 dependencies = [
  "cfg-if",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

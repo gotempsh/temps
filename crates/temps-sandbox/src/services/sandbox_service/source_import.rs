@@ -135,6 +135,30 @@ pub(super) fn clean_git_environment(auth_dir: &str, askpass_path: Option<&str>) 
     environment
 }
 
+pub(super) fn git_source_network_options(
+    backend: temps_sandbox_providers::SandboxBackend,
+    pin: Option<&SourceNetworkPin>,
+) -> String {
+    if backend == temps_sandbox_providers::SandboxBackend::Docker {
+        // Standalone Docker sandboxes have no direct internet route. Their
+        // managed proxy enforces the egress policy, validates every DNS answer
+        // and dials a validated IP. Do not source its address from the image or
+        // the request environment. Git still verifies TLS for the source host.
+        return format!(
+            " -c http.proxy={}",
+            shell_escape_service(&temps_sandbox_providers::docker::sandbox_egress_proxy_url())
+        );
+    }
+
+    pin.map(|pin| {
+        format!(
+            " -c http.curloptResolve={}",
+            shell_escape_service(&pin.curl_resolve_value())
+        )
+    })
+    .unwrap_or_default()
+}
+
 pub(super) async fn validate_resolved_source(
     source: &SandboxSource,
 ) -> Result<Option<SourceNetworkPin>, SandboxError> {
@@ -687,10 +711,9 @@ impl SandboxService {
         source: &SandboxSource,
         project_repository: Option<&ProjectRepositoryGrant>,
     ) -> Result<(), SandboxError> {
-        // Resolve once immediately before the network operation and force the
-        // client to dial that validated address. Validation performed earlier
-        // in request handling is useful for fast failure, but cannot prevent a
-        // DNS answer from changing before this command actually connects.
+        // Revalidate the source immediately before seeding. A direct client
+        // pins this IP. The managed egress proxy validates and pins its own
+        // resolution immediately before it connects.
         let network_pin = validate_resolved_source(source).await?;
         let handle = self
             .registry
@@ -1010,14 +1033,7 @@ impl SandboxService {
         // Redirects are disabled for anonymous and authenticated clones. The
         // source host was DNS-validated before this point; following a new
         // location would otherwise bypass that decision.
-        let git_network_config = network_pin
-            .map(|pin| {
-                format!(
-                    " -c http.curloptResolve={}",
-                    shell_escape_service(&pin.curl_resolve_value())
-                )
-            })
-            .unwrap_or_default();
+        let git_network_config = git_source_network_options(handle.backend, network_pin);
         let git_environment =
             clean_git_environment(&auth_dir, creds.is_some().then_some(askpass_path.as_str()));
         let mut clone_cmd = format!(

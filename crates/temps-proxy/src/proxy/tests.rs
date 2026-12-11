@@ -4,6 +4,32 @@
 use super::timeouts::CONSOLE_IO_TIMEOUT_SECS;
 use super::*;
 
+#[test]
+fn preview_login_cleans_up_legacy_cookies_before_installing_the_replacement() {
+    let mut response = ResponseHeader::build(StatusCode::SEE_OTHER, None).expect("response");
+    let replacement =
+        "temps_preview_sbx_0123456789abcdef=new; Path=/; Secure; SameSite=None; Partitioned";
+    append_preview_login_cookies(
+        &mut response,
+        "0123456789abcdef",
+        "preview.example",
+        true,
+        replacement,
+    )
+    .expect("append cookies");
+
+    let cookies: Vec<_> = response
+        .headers
+        .get_all("set-cookie")
+        .iter()
+        .map(|value| value.to_str().expect("cookie header"))
+        .collect();
+    assert_eq!(cookies.len(), 3);
+    assert!(cookies[0].contains("Max-Age=0"));
+    assert!(cookies[1].contains("Max-Age=0"));
+    assert_eq!(cookies[2], replacement);
+}
+
 #[cfg(test)]
 mod domain_redirect_location_tests {
     use super::domain_redirect_location;

@@ -690,6 +690,7 @@ pub fn enable_failure_problem(kind: ManagedServiceKind, error: &ExternalServiceE
         | ExternalServiceError::DataSafetyRefusal { .. }
         | ExternalServiceError::ClusterDnsUnavailable { .. }
         | ExternalServiceError::StartFailed { .. }
+        | ExternalServiceError::ClusterRestoreFailed { .. }
         | ExternalServiceError::UpgradeInProgress { .. }
         | ExternalServiceError::StopFailed { .. }
         | ExternalServiceError::ClusterMemberProvisioning { .. }

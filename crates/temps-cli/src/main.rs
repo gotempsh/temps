@@ -34,8 +34,11 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 /// shares a small one (2 GB) with its database and the user's workloads.
 /// Measured on an instance serving three projects, these settings hold about
 /// 20 MB less when idle and 40 MB less after traffic:
-/// - `narenas:4`: one arena per four CPUs by default, each keeping its own free
-///   pages; Temps' allocations come from a handful of threads.
+/// - `narenas:1`: jemalloc defaults to four arenas per CPU, each keeping its
+///   own free pages; Temps' allocations come from a handful of threads. With
+///   100 projects and saturating proxy load, one arena held 10 MB less than
+///   four on 2 CPUs and 11 MB less on 8, at the same requests per second and
+///   CPU per request (within run-to-run noise on both).
 /// - `background_thread`, `dirty_decay_ms:1000`, `muzzy_decay_ms:0`: return
 ///   freed pages to the OS within a second, from a background thread, instead
 ///   of waiting for a later allocation to trigger it.
@@ -56,13 +59,13 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[export_name = "malloc_conf"]
 pub static MALLOC_CONF: &[u8; 87] =
-    b"narenas:4,background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0,tcache_max:32768\0";
+    b"narenas:1,background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0,tcache_max:32768\0";
 
 /// The settings above where jemalloc serves Rust code only.
 #[cfg(all(target_os = "linux", not(target_env = "gnu")))]
 #[export_name = "_rjem_malloc_conf"]
 pub static MALLOC_CONF: &[u8; 86] =
-    b"narenas:4,background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0,tcache_max:4096\0";
+    b"narenas:1,background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0,tcache_max:4096\0";
 
 fn main() -> anyhow::Result<()> {
     temps_cli::run(Vec::new())
@@ -144,7 +147,7 @@ mod tests {
             return;
         }
         assert_eq!(super::MALLOC_CONF.last(), Some(&0));
-        assert_eq!(option::<u32>(c"opt.narenas"), 4);
+        assert_eq!(option::<u32>(c"opt.narenas"), 1);
         assert!(option::<bool>(c"opt.background_thread"));
         assert_eq!(option::<isize>(c"opt.dirty_decay_ms"), 1000);
         assert_eq!(option::<isize>(c"opt.muzzy_decay_ms"), 0);

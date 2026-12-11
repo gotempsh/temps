@@ -788,6 +788,27 @@ async fn write_preview_redirect(
     Ok(true)
 }
 
+fn append_preview_login_cookies(
+    response: &mut ResponseHeader,
+    hex: &str,
+    preview_domain: &str,
+    secure: bool,
+    replacement: &str,
+) -> Result<()> {
+    if secure {
+        let unpartitioned = build_logout_cookie_sandbox_unpartitioned(hex);
+        response.append_header("Set-Cookie", &unpartitioned)?;
+        let legacy = build_logout_cookie_sandbox(hex, preview_domain, false);
+        response.append_header("Set-Cookie", &legacy)?;
+    }
+
+    // Browsers that don't distinguish partitioned cookies treat the cleanup
+    // and replacement as operations on the same host-only cookie. Send the
+    // live cookie last so the cleanup doesn't erase it in those browsers.
+    response.append_header("Set-Cookie", replacement)?;
+    Ok(())
+}
+
 /// The `next` query parameter of a preview request, sanitised to a path on
 /// this host.
 fn preview_next_from_query(query: Option<&str>) -> String {
@@ -3411,17 +3432,13 @@ impl LoadBalancer {
         let mut response = ResponseHeader::build(303, None)?;
         response.insert_header("Location", &next)?;
         if let Some(set_cookie) = &set_cookie {
-            response.append_header("Set-Cookie", set_cookie)?;
-        }
-        // Expire both scopes used by older gateway versions. Chrome can keep
-        // an unpartitioned host-only cookie and a parent-domain cookie
-        // alongside the fresh CHIPS cookie, sometimes emitting them in
-        // separate Cookie header fields.
-        if should_refresh_cookie && self.is_https_request(session) {
-            let unpartitioned_cookie = build_logout_cookie_sandbox_unpartitioned(hex);
-            response.append_header("Set-Cookie", &unpartitioned_cookie)?;
-            let legacy_cookie = build_logout_cookie_sandbox(hex, &settings.preview_domain, false);
-            response.append_header("Set-Cookie", &legacy_cookie)?;
+            append_preview_login_cookies(
+                &mut response,
+                hex,
+                &settings.preview_domain,
+                self.is_https_request(session),
+                set_cookie,
+            )?;
         }
         response.insert_header("Cache-Control", "no-store")?;
         response.insert_header("Referrer-Policy", "no-referrer")?;

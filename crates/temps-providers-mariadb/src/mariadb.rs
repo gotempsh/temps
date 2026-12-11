@@ -4699,6 +4699,7 @@ impl ExternalService for MariaDbService {
     ) -> Result<super::RestoreCapabilities> {
         Ok(super::RestoreCapabilities {
             restore_in_place: true,
+            restore_in_place_unavailable_reason: None,
             restore_to_new_service: true,
             pitr: true,
             earliest_pitr_time: None,

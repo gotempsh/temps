@@ -83,14 +83,19 @@ const MAC: Platform = Platform {
 };
 
 fn host_platform() -> Option<Platform> {
-    if cfg!(target_os = "linux") {
-        Some(LINUX)
-    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        Some(MAC_ARM)
-    } else if cfg!(target_os = "macos") {
-        Some(MAC)
-    } else {
-        None
+    platform_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// The Chromium snapshot for an OS and CPU architecture. Snapshots exist for
+/// x86-64 Linux and for macOS only: an arm64 Linux host gets `None`, so it
+/// looks for an installed Chrome instead of downloading an x86-64 build it
+/// cannot run.
+fn platform_for(os: &str, arch: &str) -> Option<Platform> {
+    match (os, arch) {
+        ("linux", "x86_64") => Some(LINUX),
+        ("macos", "aarch64") => Some(MAC_ARM),
+        ("macos", _) => Some(MAC),
+        _ => None,
     }
 }
 
@@ -567,6 +572,16 @@ mod tests {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn only_hosts_with_a_snapshot_download_chromium() {
+        assert_eq!(platform_for("linux", "x86_64"), Some(LINUX));
+        assert_eq!(platform_for("macos", "aarch64"), Some(MAC_ARM));
+        assert_eq!(platform_for("macos", "x86_64"), Some(MAC));
+        // There is no arm64 Linux snapshot; the x86-64 one cannot run there.
+        assert_eq!(platform_for("linux", "aarch64"), None);
+        assert_eq!(platform_for("windows", "x86_64"), None);
     }
 
     #[test]

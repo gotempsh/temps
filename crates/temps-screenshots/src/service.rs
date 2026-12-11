@@ -183,7 +183,12 @@ impl ScreenshotService {
         // stalls `initialize_plugins()` (and therefore the proxy's ready signal)
         // when the check is slow (e.g. headless Chrome is absent and the 10 s
         // launch timeout fires).
-        {
+        //
+        // Only when screenshots are enabled: for the local provider the check
+        // downloads and unpacks Chromium (about 170 MB fetched, 450 MB on disk)
+        // and launches it, and a server that never takes a screenshot should
+        // not pay for that, in disk or in page cache charged to its memory.
+        if Self::should_probe_at_startup(&settings.screenshots) {
             let provider_check = Arc::clone(&provider);
             tokio::spawn(async move {
                 if let Err(e) = provider_check.check_availability().await {
@@ -230,6 +235,12 @@ impl ScreenshotService {
             durable_store,
             capture_permits: CAPTURE_PERMITS.clone(),
         })
+    }
+
+    /// Whether startup checks the provider. A disabled feature is not probed:
+    /// the local provider's check downloads and launches Chromium.
+    fn should_probe_at_startup(screenshots: &temps_config::ScreenshotSettings) -> bool {
+        screenshots.enabled
     }
 
     /// One-release shim for `TEMPS_SCREENSHOT_PROVIDER`: persist it into
@@ -1029,5 +1040,23 @@ mod provider_selection_tests {
         let provider = service.current_provider().await.expect("pinned provider");
 
         assert_eq!(provider.provider_name(), "noop");
+    }
+}
+
+#[cfg(test)]
+mod startup_probe_tests {
+    use super::*;
+
+    #[test]
+    fn startup_probes_the_provider_only_when_screenshots_are_enabled() {
+        let mut screenshots = temps_config::ScreenshotSettings::default();
+        assert!(
+            !screenshots.enabled,
+            "screenshots are off on a new server, so startup downloads nothing"
+        );
+        assert!(!ScreenshotService::should_probe_at_startup(&screenshots));
+
+        screenshots.enabled = true;
+        assert!(ScreenshotService::should_probe_at_startup(&screenshots));
     }
 }
