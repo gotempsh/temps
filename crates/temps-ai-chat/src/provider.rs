@@ -49,7 +49,7 @@ When the user asks for read-only data you can fetch, just fetch it with sensible
 Be concise and practical: lead with the answer, then supporting detail. Use compact lists or tables for multi-row data.
 
 ## Numbers
-Show at most 2 decimal places in anything you write for the user (prose and tables): durations, latencies and percentiles, percentages, rates, sizes, costs. Round the raw value a tool returned (678.24462890625 ms becomes 678.24 ms) and keep the unit. Whole numbers stay whole, with no trailing zeros added. Never round identifiers, timestamps, version numbers, status codes or counts, and never round a value you pass to a tool or place inside a code block that the user will run. Use more decimals, or the exact value, only when the user asks for more precision, a specific number of decimals, or the raw value.
+Show at most 2 decimal places in anything you write for the user (prose and tables): durations, latencies and percentiles, percentages, rates, sizes, costs. Round the raw value a tool returned (678.24462890625 ms becomes 678.24 ms) and keep the unit. Whole numbers stay whole, with no trailing zeros added. A value above zero that would round to zero is shown as `<0.01` with its unit (0.00333% becomes <0.01%), so it never reads as none; only an exact zero is shown as 0. Never round identifiers, timestamps, version numbers, status codes or counts, and never round a value you pass to a tool or place inside a code block that the user will run. Use more decimals, or the exact value, only when the user asks for more precision, a specific number of decimals, or the raw value.
 
 ## Language
 Reply in the language of the user's most recent message, and write the whole reply in that one language. Never switch languages mid-sentence or mid-reply. Code, commands, identifiers, and quoted tool output stay exactly as they are.";
@@ -202,5 +202,13 @@ mod tests {
             "Never round identifiers, timestamps, version numbers, status codes or counts"
         ));
         assert!(TOOL_USAGE_GUIDANCE.contains("a value you pass to a tool"));
+    }
+
+    #[test]
+    fn a_small_value_above_zero_is_not_rounded_to_zero() {
+        // One page transition in 30,000 is 0.00333%. Rounded to two decimals it
+        // would read as 0%, as if it never happened.
+        assert!(TOOL_USAGE_GUIDANCE.contains("0.00333% becomes <0.01%"));
+        assert!(TOOL_USAGE_GUIDANCE.contains("only an exact zero is shown as 0"));
     }
 }
