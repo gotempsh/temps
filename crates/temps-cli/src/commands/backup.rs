@@ -2012,6 +2012,13 @@ impl BackupCommand {
                 .map(serde_json::to_string)
                 .transpose()
                 .map_err(|error| anyhow::anyhow!("Invalid WAL-G snapshot selector: {}", error))?;
+            // This restore takes no restore run: refuse while one is
+            // restoring the cluster in place, whose members and scratch copy
+            // this one would remove.
+            manager
+                .refuse_restore_during_in_place_run(service_model.id)
+                .await
+                .map_err(|error| anyhow::anyhow!("Cannot restore the cluster now: {}", error))?;
             manager
                 .restore_postgres_cluster(
                     service_model,

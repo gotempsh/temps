@@ -54,6 +54,7 @@ mod wal_health;
 
 pub use archive_target::{ArchiveTargetTestError, ArchiveTargetTestOutcome};
 pub use cluster_dns_readiness::{ClusterDnsAction, ClusterDnsReadiness, ServiceClusterDnsStatus};
+pub(crate) use cluster_lifecycle::ClusterRetries;
 pub use cluster_restore::in_place_cluster_restore_refusal;
 pub(crate) use health::unregistered_members_note;
 pub use healthcheck::{

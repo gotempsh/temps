@@ -3110,6 +3110,12 @@ async fn run_restore_worker(
                 }),
                 Err(e) => {
                     error!("{} Last confirmation attempt: {}", still_running, e);
+                    record_held_run_reason(
+                        &db,
+                        run_id,
+                        &format!("{still_running} Last attempt to confirm it: {e}"),
+                    )
+                    .await;
                     telemetry.report(restore_outcome_event(
                         mode_label,
                         started.elapsed(),
@@ -3137,6 +3143,12 @@ async fn run_restore_worker(
                 }
                 Err(e) => {
                     error!("{} Last fence attempt: {}", unfenced, e);
+                    record_held_run_reason(
+                        &db,
+                        run_id,
+                        &format!("{unfenced} Last attempt to stop it: {e}"),
+                    )
+                    .await;
                     telemetry.report(restore_outcome_event(
                         mode_label,
                         started.elapsed(),
@@ -3150,6 +3162,7 @@ async fn run_restore_worker(
         // the run keeps holding the service until the next start fences it.
         Ok(Err(kept @ RestoreError::NewServiceHelpersNotStopped { .. })) => {
             error!("{}", kept);
+            record_held_run_reason(&db, run_id, &kept.to_string()).await;
             telemetry.report(restore_outcome_event(
                 mode_label,
                 started.elapsed(),
@@ -4780,6 +4793,30 @@ async fn persist_terminal_state(
             }
             Err(e) => return Err(e.into()),
         }
+    }
+}
+
+/// Record why run `run_id` stays active after its worker gave up (a helper
+/// that could not be confirmed stopped), without settling it: the run keeps
+/// its status and phase, and so keeps holding its service, while its
+/// `error_message` says why. The run's eventual outcome replaces it. Best
+/// effort: a failed write is logged and the run is held all the same.
+async fn record_held_run_reason(db: &DatabaseConnection, run_id: i32, reason: &str) {
+    use sea_orm::sea_query::Expr;
+    use temps_entities::restore_runs::{Column, Entity};
+    let written = Entity::update_many()
+        .col_expr(Column::ErrorMessage, Expr::value(Some(reason.to_string())))
+        .col_expr(Column::UpdatedAt, Expr::value(Utc::now()))
+        .filter(Column::Id.eq(run_id))
+        .filter(Column::Status.is_in(ACTIVE_RESTORE_STATUSES))
+        .exec(db)
+        .await;
+    if let Err(error) = written {
+        warn!(
+            run_id,
+            %error,
+            "Could not record why restore run {} stays active", run_id
+        );
     }
 }
 
@@ -7667,6 +7704,35 @@ mod tests {
                 reason: "daemon unreachable".to_string(),
             }
         ));
+    }
+
+    /// A run held because its helper could not be stopped says why, and
+    /// stays as it was otherwise: only its message (and `updated_at`) is
+    /// written, and only while it is still active.
+    #[tokio::test]
+    async fn a_held_run_records_why_without_settling() {
+        use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult};
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_exec_results([MockExecResult {
+                last_insert_id: 0,
+                rows_affected: 1,
+            }])
+            .into_connection();
+        let reason = cluster_restore_error(42, "orders", cluster_restore_failed(true)).to_string();
+        record_held_run_reason(&db, 42, &reason).await;
+        let log = db.into_transaction_log();
+        assert_eq!(log.len(), 1, "{log:?}");
+        let statement = &log[0].statements()[0];
+        let sql = &statement.sql;
+        assert!(sql.starts_with("UPDATE \"restore_runs\""), "{sql}");
+        assert!(sql.contains("\"error_message\" ="), "{sql}");
+        assert!(
+            !sql.contains("\"status\" =") && !sql.contains("\"phase\" ="),
+            "status and phase are left as they are: {sql}"
+        );
+        assert!(sql.contains("\"status\" IN"), "only an active run: {sql}");
+        let values = format!("{:?}", statement.values);
+        assert!(values.contains("stays active"), "{values}");
     }
 
     #[test]

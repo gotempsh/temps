@@ -44,6 +44,8 @@ const APP_DB: &str = "appdb";
 const MONITOR_PORT: u16 = 6100;
 const MONITOR_PGDATA: &str = "/var/lib/postgresql/monitor";
 const ROWS: i64 = 1000;
+/// How long one read of the monitor may take before the test gives up on it.
+const MONITOR_READ_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Everything one test created, removed by [`Fixture::remove`].
 struct Fixture {
@@ -388,15 +390,29 @@ impl Cluster {
     /// `(node name, reported state, assigned state)` per data node, from
     /// the monitor.
     async fn states(&self, fixture: &Fixture) -> Vec<(String, String, String)> {
-        let output = run_walg_exec(
-            &fixture.docker,
-            &self.container(0),
-            &format!("gosu postgres pg_autoctl show state --pgdata {MONITOR_PGDATA}"),
-            &[],
-            &CancellationToken::new(),
+        self.states_within(fixture, MONITOR_READ_TIMEOUT).await
+    }
+
+    /// [`Self::states`], given up after `timeout` (an exec stream Docker
+    /// keeps open would otherwise hold the test past its deadline): no
+    /// states, as for an unreadable monitor.
+    async fn states_within(
+        &self,
+        fixture: &Fixture,
+        timeout: Duration,
+    ) -> Vec<(String, String, String)> {
+        let output = tokio::time::timeout(
+            timeout,
+            run_walg_exec(
+                &fixture.docker,
+                &self.container(0),
+                &format!("gosu postgres pg_autoctl show state --pgdata {MONITOR_PGDATA}"),
+                &[],
+                &CancellationToken::new(),
+            ),
         )
         .await;
-        let Ok(output) = output else {
+        let Ok(Ok(output)) = output else {
             return Vec::new();
         };
         output
@@ -449,16 +465,24 @@ impl Cluster {
 
     /// The monitor's event log, for failure messages.
     async fn events(&self, fixture: &Fixture) -> String {
-        run_walg_exec(
-            &fixture.docker,
-            &self.container(0),
-            &format!("gosu postgres pg_autoctl show events --count 20 --pgdata {MONITOR_PGDATA}"),
-            &[],
-            &CancellationToken::new(),
+        match tokio::time::timeout(
+            MONITOR_READ_TIMEOUT,
+            run_walg_exec(
+                &fixture.docker,
+                &self.container(0),
+                &format!(
+                    "gosu postgres pg_autoctl show events --count 20 --pgdata {MONITOR_PGDATA}"
+                ),
+                &[],
+                &CancellationToken::new(),
+            ),
         )
         .await
-        .map(|output| output.stdout)
-        .unwrap_or_else(|error| format!("events unreadable: {error}"))
+        {
+            Ok(Ok(output)) => output.stdout,
+            Ok(Err(error)) => format!("events unreadable: {error}"),
+            Err(_) => format!("events unreadable: no answer within {MONITOR_READ_TIMEOUT:?}"),
+        }
     }
 
     /// Wait until `seed` reports, and is assigned, `primary`: the state of a
@@ -483,7 +507,11 @@ impl Cluster {
         let deadline = Instant::now() + timeout;
         let mut unsettled = Vec::new();
         loop {
-            let states = self.states(fixture).await;
+            // Each read is bounded by what is left of `timeout`.
+            let left = deadline
+                .saturating_duration_since(Instant::now())
+                .clamp(Duration::from_secs(1), MONITOR_READ_TIMEOUT);
+            let states = self.states_within(fixture, left).await;
             // An unreadable monitor says nothing about the data nodes.
             if !states.is_empty() {
                 let writers: Vec<&str> = states

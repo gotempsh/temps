@@ -12,6 +12,54 @@ use sea_orm::{
 use temps_entities::{external_services, service_members};
 use tracing::{debug, error, info, warn};
 
+/// The clusters a Retry is rebuilding in this process, from its claim until
+/// its rebuild ends. An in-place restore's teardown claim refuses them under
+/// the same row lock (`claim_cluster_for_teardown`), so a restore cannot
+/// replace the members a Retry is recreating; a Retry refuses a cluster an
+/// active in-place restore run holds. Kept in memory: only the server process
+/// runs Retry, and a restart, which ends every rebuild, releases them all.
+#[derive(Debug, Default)]
+pub(crate) struct ClusterRetries(std::sync::Mutex<std::collections::HashSet<i32>>);
+
+impl ClusterRetries {
+    fn ids(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<i32>> {
+        // The set stays consistent whatever panicked while holding it.
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether a Retry of `service_id` is running in this process.
+    pub(super) fn is_retrying(&self, service_id: i32) -> bool {
+        self.ids().contains(&service_id)
+    }
+}
+
+/// One Retry's entry in [`ClusterRetries`], removed when it is dropped: when
+/// the claim's transaction fails to commit, or the rebuild ends or panics.
+pub(super) struct ClusterRetryClaim {
+    retries: std::sync::Arc<ClusterRetries>,
+    service_id: i32,
+}
+
+impl ClusterRetryClaim {
+    /// Record a Retry of `service_id`. Taken while the Retry holds the
+    /// service's row lock.
+    pub(super) fn new(retries: &std::sync::Arc<ClusterRetries>, service_id: i32) -> Self {
+        retries.ids().insert(service_id);
+        Self {
+            retries: retries.clone(),
+            service_id,
+        }
+    }
+}
+
+impl Drop for ClusterRetryClaim {
+    fn drop(&mut self) {
+        self.retries.ids().remove(&self.service_id);
+    }
+}
+
 /// Why a cluster Stop could not stop one member
 /// (see `ExternalServiceManager::stop_member_recorded_first`). Its text
 /// goes into the Stop's report, after the member's name.
@@ -424,6 +472,10 @@ impl ExternalServiceManager {
             Ok(claimed) => claimed,
             Err(error) => return Err(rollback_before_error(lock, error).await),
         };
+        // Recorded before the row lock is released, so an in-place
+        // restore's teardown claim, which takes the same lock, sees it.
+        // Held until the rebuild below ends.
+        let retry_claim = ClusterRetryClaim::new(&self.cluster_retries, service_id);
         lock.commit().await?;
 
         for member in &leftover_members {
@@ -487,6 +539,7 @@ impl ExternalServiceManager {
         let members = effective_members;
 
         tokio::spawn(async move {
+            let _retry_claim = retry_claim;
             let result = manager.initialize_cluster(service_id, &members).await;
 
             match result {

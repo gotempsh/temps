@@ -78,14 +78,17 @@ DB=
 ask() {
   gosu postgres "$BIN/psql" -X -At -h "$RUN" -p 5432 -U postgres -d "$DB" -c "$1"
 }
+# >>> recovery probe (the unit tests run this block on its own)
 waited=0
-recovering=
 while :; do
+  # `answered` is this round's probe; `DB` the last database that answered.
   recovering=
+  answered=
   for candidate in postgres template1; do
     if recovering=$(gosu postgres "$BIN/psql" -X -At -h "$RUN" -p 5432 -U postgres -d "$candidate" \
       -c 'SELECT pg_is_in_recovery()' 2>/dev/null); then
       DB=$candidate
+      answered=1
       break
     fi
     recovering=
@@ -98,10 +101,14 @@ while :; do
     if [ -z "$DB" ]; then
       fail "PostgreSQL on the fetched backup accepted no connection to the postgres or template1 database within ${waited}s" 68
     fi
+    if [ -z "$answered" ]; then
+      fail "PostgreSQL on the fetched backup stopped accepting connections while it recovered (it last answered through the $DB database); gave up after ${waited}s" 68
+    fi
     fail "PostgreSQL was still recovering the fetched backup after ${waited}s" 68
   fi
   sleep 1
 done
+# <<< recovery probe
 
 step inspect
 sysid=$(ask 'SELECT system_identifier FROM pg_control_system()') || fail "could not read the restored system identifier" 69

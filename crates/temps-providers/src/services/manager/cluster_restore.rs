@@ -215,6 +215,49 @@ pub(super) fn restored_standbys_verdict(
     }
 }
 
+/// Why the last report before the restore is marked `running` does not
+/// confirm it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum FinalRestoreCheck {
+    /// Another member is the writer.
+    Usurped(String),
+    /// No sole healthy writer, or the monitor could not be read: what it
+    /// reports.
+    WriterUnconfirmed(String),
+    /// This standby is recorded down.
+    StandbyDown(String),
+    /// Some standby is no longer a healthy secondary: what the monitor
+    /// reports.
+    StandbyWaiting(String),
+}
+
+/// The final check, on one report: the seed is the sole healthy writer
+/// (`wait_primary` included) and every one of `standbys` a healthy
+/// secondary. The writer comes first, so an unreadable monitor is reported
+/// as an unconfirmed writer, and a cluster with no standby is not checked
+/// for one.
+pub(super) fn final_restore_verdict(
+    health: &ClusterHealthReport,
+    seed: &str,
+    standbys: &[String],
+) -> Result<(), FinalRestoreCheck> {
+    match restored_primary_verdict(health, seed) {
+        RestoredPrimary::Seed => {}
+        RestoredPrimary::Other(primary) => return Err(FinalRestoreCheck::Usurped(primary)),
+        RestoredPrimary::Undecided(states) => {
+            return Err(FinalRestoreCheck::WriterUnconfirmed(states))
+        }
+    }
+    if standbys.is_empty() {
+        return Ok(());
+    }
+    match restored_standbys_verdict(health, standbys) {
+        RestoredStandbys::Joined => Ok(()),
+        RestoredStandbys::Down(member) => Err(FinalRestoreCheck::StandbyDown(member)),
+        RestoredStandbys::Waiting(states) => Err(FinalRestoreCheck::StandbyWaiting(states)),
+    }
+}
+
 /// The error for another member that became primary instead of the seed.
 fn usurped_primary(
     service: &external_services::Model,
@@ -407,19 +450,32 @@ impl ExternalServiceManager {
             network_mode: None,
             deadline: CLUSTER_STAGE_DEADLINE,
         };
-        // A scratch volume an earlier, interrupted restore of this cluster
-        // could not remove. No other destructive restore of it is running
-        // (one per service at a time), so none of these is in use.
-        let leftovers = crate::externalsvc::restore_helper::remove_restore_scratch_volumes(
-            &docker,
-            &fence_target,
-        )
-        .await;
+        // Helpers and scratch volumes an earlier, interrupted restore of this
+        // cluster left behind: the helpers first, since a stopped helper
+        // Docker could not remove still holds its volume. No other
+        // destructive restore of it is running (one per service at a time;
+        // the CLI checks the same runs), so none of these is in use. A
+        // helper that cannot be stopped may still write: refuse, touching
+        // nothing.
+        let leftovers =
+            crate::externalsvc::restore_helper::fence_restore_helpers(&docker, &fence_target)
+                .await
+                .map_err(|error| {
+                    untouched(
+                        step::STAGE,
+                        format!(
+                            "a helper an earlier restore of this cluster left behind could not be \
+                     stopped: {error}"
+                        ),
+                    )
+                })?;
         if !leftovers.is_empty() {
             info!(
                 service_id = service.id,
-                volumes = ?leftovers,
-                "Restore: removed scratch volumes an earlier restore of this cluster left behind"
+                stopped = ?leftovers.stopped,
+                helpers = ?leftovers.removed,
+                volumes = ?leftovers.removed_volumes,
+                "Restore: removed what an earlier restore of this cluster left behind"
             );
         }
         let staged = node::stage_cluster_backup(&docker, &stage, &|| gate.is_cancelled())
@@ -580,6 +636,17 @@ impl ExternalServiceManager {
             .await
             .map_err(read_error)?
             .ok_or_else(|| format!("service {} no longer exists", service.id))?;
+        // A Retry records itself before it releases this lock, and keeps the
+        // record until its rebuild ends: a restore admitted while it runs
+        // must not replace the members it is recreating. Dropping `txn`
+        // rolls it back.
+        if self.cluster_retries.is_retrying(service.id) {
+            return Err(format!(
+                "a Retry is rebuilding cluster '{}'; nothing was removed. Run the restore again \
+                 once the Retry has finished",
+                service.name
+            ));
+        }
         let current = service_members::Entity::find()
             .filter(service_members::Column::ServiceId.eq(service.id))
             .order_by_asc(service_members::Column::Ordinal)
@@ -824,13 +891,27 @@ impl ExternalServiceManager {
             .await?;
         self.await_restored_primary(service, seed, step::VERIFY, RESTORED_VERIFY_DEADLINE)
             .await?;
-        // The primary check can take a while: every standby must still be
-        // a healthy secondary after it. A short window remains between this
-        // read and the `running` write, as for the identifier check.
+        // The primary check can take a while: one last report must still
+        // show the seed as the sole healthy writer and every standby as a
+        // healthy secondary. A short window remains between this read and
+        // the `running` write, as for the identifier check.
         let health = self.cluster_health(service).await;
-        match restored_standbys_verdict(&health, standbys) {
-            RestoredStandbys::Joined => Ok(()),
-            RestoredStandbys::Down(member) => Err(restore_failed(
+        match final_restore_verdict(&health, &seed.container_name, standbys) {
+            Ok(()) => Ok(()),
+            Err(FinalRestoreCheck::Usurped(primary)) => {
+                Err(usurped_primary(service, seed, step::VERIFY, &primary))
+            }
+            Err(FinalRestoreCheck::WriterUnconfirmed(states)) => Err(restore_failed(
+                service,
+                step::VERIFY,
+                format!(
+                    "member '{}', which holds the restored backup, was not confirmed as the \
+                     sole healthy primary in the final check (monitor: {states})",
+                    seed.container_name
+                ),
+                OUTCOME_REPLACED,
+            )),
+            Err(FinalRestoreCheck::StandbyDown(member)) => Err(restore_failed(
                 service,
                 step::VERIFY,
                 format!(
@@ -839,7 +920,7 @@ impl ExternalServiceManager {
                 ),
                 OUTCOME_STANDBY_MISSING,
             )),
-            RestoredStandbys::Waiting(states) => Err(restore_failed(
+            Err(FinalRestoreCheck::StandbyWaiting(states)) => Err(restore_failed(
                 service,
                 step::VERIFY,
                 format!(
@@ -862,6 +943,11 @@ impl ExternalServiceManager {
         standbys: &[String],
         deadline: Duration,
     ) -> Result<(), ExternalServiceError> {
+        // A monitor and one data member: no standby to wait for, and an
+        // unreadable monitor must not hold the restore for the clone deadline.
+        if standbys.is_empty() {
+            return Ok(());
+        }
         let started = std::time::Instant::now();
         loop {
             let health = self.cluster_health(service).await;
@@ -938,6 +1024,27 @@ pub(super) async fn active_in_place_restore_run<C: sea_orm::ConnectionTrait>(
 }
 
 impl ExternalServiceManager {
+    /// Refuse an in-place restore of cluster `service_id` started outside a
+    /// restore run (the CLI) while a restore run restores it in place: its
+    /// teardown would remove the members that run is replacing, and its
+    /// cleanup the scratch copy that run is about to seed from. Call before
+    /// [`Self::restore_postgres_cluster`].
+    pub async fn refuse_restore_during_in_place_run(
+        &self,
+        service_id: i32,
+    ) -> Result<(), ExternalServiceError> {
+        match active_in_place_restore_run(self.db.as_ref(), service_id).await? {
+            Some(run_id) => Err(ExternalServiceError::ParameterValidationFailed {
+                service_id,
+                reason: format!(
+                    "restore run {run_id} is restoring this cluster in place; nothing was \
+                     changed. Run this restore again once that run has finished, or cancel it"
+                ),
+            }),
+            None => Ok(()),
+        }
+    }
+
     /// Why an in-place restore of a cluster with `members` is refused on
     /// this Temps: the layout ([`in_place_cluster_restore_refusal`]), then
     /// whether this process can run the restore's helper containers. The
@@ -1307,6 +1414,54 @@ mod tests {
         );
     }
 
+    /// The reverse of `retry_is_refused_while_an_in_place_restore_owns_the_cluster`:
+    /// a Retry already rebuilding the cluster refuses the restore's
+    /// teardown, under the row lock and before anything is written. Once
+    /// the Retry's record is dropped, the cluster can be claimed again.
+    #[tokio::test]
+    async fn the_teardown_claim_refuses_a_cluster_a_retry_is_rebuilding() {
+        let mut creating = cluster_service();
+        creating.status = "creating".to_string();
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![cluster_service()]])
+                .append_query_results([vec![cluster_service()]])
+                .append_query_results([staged_members()])
+                .append_query_results([vec![creating]])
+                .into_connection(),
+        );
+        let manager = mock_service_manager_with_db(db.clone());
+        let retry = super::super::cluster_lifecycle::ClusterRetryClaim::new(
+            &manager.cluster_retries,
+            cluster_service().id,
+        );
+        let refused = manager
+            .claim_cluster_for_teardown(&cluster_service(), &staged_members())
+            .await;
+        let reason = refused.expect_err("a cluster a Retry is rebuilding is refused");
+        assert!(reason.contains("a Retry is rebuilding"), "{reason}");
+        assert!(reason.contains("nothing was removed"), "{reason}");
+
+        drop(retry);
+        assert!(!manager.cluster_retries.is_retrying(cluster_service().id));
+        manager
+            .claim_cluster_for_teardown(&cluster_service(), &staged_members())
+            .await
+            .expect("claimed once the Retry has finished");
+        drop(manager);
+
+        let log = transaction_log(db);
+        let refused_sql: Vec<String> = log[0].statements().iter().map(|s| s.sql.clone()).collect();
+        assert!(
+            refused_sql.iter().any(|s| s.contains("FOR UPDATE")),
+            "the refusal is decided under the row lock: {refused_sql:?}"
+        );
+        assert!(
+            !refused_sql.iter().any(|s| s.starts_with("UPDATE")),
+            "nothing is written: {refused_sql:?}"
+        );
+    }
+
     /// An unchanged member list: the service is marked `creating` in the
     /// transaction that holds the lock, before any member is removed.
     #[tokio::test]
@@ -1451,6 +1606,37 @@ mod tests {
         );
     }
 
+    /// The CLI's cluster restore runs outside a restore run: it is refused
+    /// while one restores the cluster in place, and allowed otherwise.
+    #[tokio::test]
+    async fn a_restore_outside_a_run_is_refused_while_a_run_restores_in_place() {
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![restore_run(77, "in_place")]])
+                .append_query_results([Vec::<temps_entities::restore_runs::Model>::new()])
+                .into_connection(),
+        );
+        let manager = mock_service_manager_with_db(db.clone());
+        let refused = manager.refuse_restore_during_in_place_run(42).await;
+        let allowed = manager.refuse_restore_during_in_place_run(42).await;
+        drop(manager);
+        assert!(
+            matches!(
+                &refused,
+                Err(ExternalServiceError::ParameterValidationFailed { service_id: 42, reason })
+                    if reason.contains("restore run 77") && reason.contains("nothing was changed")
+            ),
+            "{refused:?}"
+        );
+        assert!(allowed.is_ok(), "{allowed:?}");
+        let sql = statements(&transaction_log(db));
+        assert!(
+            sql.iter()
+                .all(|s| s.contains("\"restore_runs\"") && s.contains("\"source_service_id\"")),
+            "only the service's restore runs are read: {sql:?}"
+        );
+    }
+
     #[test]
     fn an_in_place_restore_needs_local_workloads_and_docker() {
         assert_eq!(local_restore_refusal(true, true), None);
@@ -1560,6 +1746,65 @@ mod tests {
             restored_standbys_verdict(&health, &["postgres-orders-2".to_string()]),
             RestoredStandbys::Joined
         );
+    }
+
+    /// The last report before `running` is written must confirm the writer
+    /// as well as the standbys, and a cluster without standbys is judged on
+    /// its writer alone.
+    #[test]
+    fn the_final_check_confirms_the_writer_and_the_standbys_on_one_report() {
+        let seed = "postgres-orders-1";
+        let standbys = vec!["postgres-orders-2".to_string()];
+        let mut promoting = cluster_member_health(seed, "wait_primary");
+        promoting.goal_state = "primary".to_string();
+        let healthy = health_report(vec![
+            promoting,
+            cluster_member_health("postgres-orders-2", "secondary"),
+        ]);
+        assert_eq!(final_restore_verdict(&healthy, seed, &standbys), Ok(()));
+
+        // The seed failed its health check after the identity check: the
+        // standby is still a fresh secondary, but nothing confirms a writer.
+        let mut failing = cluster_member_health(seed, "primary");
+        failing.health = 0;
+        let unhealthy_seed = health_report(vec![
+            failing,
+            cluster_member_health("postgres-orders-2", "secondary"),
+        ]);
+        assert!(matches!(
+            final_restore_verdict(&unhealthy_seed, seed, &standbys),
+            Err(FinalRestoreCheck::WriterUnconfirmed(_))
+        ));
+
+        let usurped = health_report(vec![
+            cluster_member_health(seed, "secondary"),
+            cluster_member_health("postgres-orders-2", "primary"),
+        ]);
+        assert_eq!(
+            final_restore_verdict(&usurped, seed, &standbys),
+            Err(FinalRestoreCheck::Usurped("postgres-orders-2".to_string()))
+        );
+
+        let lagging = health_report(vec![
+            cluster_member_health(seed, "primary"),
+            cluster_member_health("postgres-orders-2", "catchingup"),
+        ]);
+        assert!(matches!(
+            final_restore_verdict(&lagging, seed, &standbys),
+            Err(FinalRestoreCheck::StandbyWaiting(states)) if states.contains("catchingup")
+        ));
+
+        // No standby configured: a monitor that cannot be read leaves the
+        // writer unconfirmed; it is not reported as a missing standby.
+        let mut unreadable = health_report(vec![]);
+        unreadable.monitor_error = Some("connection refused".to_string());
+        assert!(matches!(
+            final_restore_verdict(&unreadable, seed, &[]),
+            Err(FinalRestoreCheck::WriterUnconfirmed(states))
+                if states.contains("connection refused")
+        ));
+        let alone = health_report(vec![cluster_member_health(seed, "single")]);
+        assert_eq!(final_restore_verdict(&alone, seed, &[]), Ok(()));
     }
 
     #[test]

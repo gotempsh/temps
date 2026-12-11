@@ -672,4 +672,101 @@ mod tests {
             "only the target's scratch volume is removed"
         );
     }
+
+    /// What a restore runs before it stages (`restore_postgres_cluster`): a
+    /// helper an earlier restore stopped but could not remove still mounts
+    /// its scratch volume, which Docker then refuses to remove. The fence
+    /// removes the helper first, so the volume goes too.
+    #[tokio::test]
+    async fn fence_removes_a_stopped_helper_before_the_scratch_volume_it_holds() {
+        let Ok(docker) = Docker::connect_with_local_defaults() else {
+            println!("Docker not available, skipping");
+            return;
+        };
+        if docker.ping().await.is_err() {
+            println!("Docker not available, skipping");
+            return;
+        }
+        let image = "busybox:latest";
+        if crate::utils::pull_image_with_retry(&docker, image, None)
+            .await
+            .is_err()
+        {
+            println!("Could not pull {image}, skipping");
+            return;
+        }
+        let suffix = &uuid::Uuid::new_v4().simple().to_string()[..10];
+        let target = format!("temps-fence-held-target-{suffix}");
+        let scratch = format!("temps-fence-held-scratch-{suffix}");
+        let helper = format!("temps-fence-held-helper-{suffix}");
+        let remove_all = || async {
+            let _ = docker
+                .remove_container(
+                    &helper,
+                    Some(RemoveContainerOptions {
+                        force: true,
+                        ..Default::default()
+                    }),
+                )
+                .await;
+            let _ = docker
+                .remove_volume(&scratch, Some(RemoveVolumeOptions { force: true }))
+                .await;
+        };
+        // Docker answered: from here on a failure is the test's, after
+        // removing what was created.
+        let setup = async {
+            docker
+                .create_volume(bollard::models::VolumeCreateRequest {
+                    name: Some(scratch.clone()),
+                    labels: Some(restore_scratch_volume_labels(&target)),
+                    ..Default::default()
+                })
+                .await?;
+            // Created and never started: a stopped container mounting it.
+            docker
+                .create_container(
+                    Some(
+                        bollard::query_parameters::CreateContainerOptionsBuilder::new()
+                            .name(&helper)
+                            .build(),
+                    ),
+                    bollard::models::ContainerCreateBody {
+                        image: Some(image.to_string()),
+                        cmd: Some(vec!["true".into()]),
+                        labels: Some(restore_helper_labels(&target)),
+                        host_config: Some(bollard::models::HostConfig {
+                            binds: Some(vec![format!("{scratch}:/scratch")]),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            Ok::<(), bollard::errors::Error>(())
+        };
+        if let Err(error) = setup.await {
+            remove_all().await;
+            panic!("could not set up the held scratch volume: {error}");
+        }
+        let held = docker
+            .remove_volume(&scratch, None::<RemoveVolumeOptions>)
+            .await;
+        let report = fence_restore_helpers(&docker, &target).await;
+        let helper_left = docker
+            .inspect_container(
+                &helper,
+                None::<bollard::query_parameters::InspectContainerOptions>,
+            )
+            .await
+            .is_ok();
+        let volume_left = docker.inspect_volume(&scratch).await.is_ok();
+        remove_all().await;
+
+        assert!(held.is_err(), "Docker keeps a volume a container mounts");
+        let report = report.expect("fence should succeed against a reachable daemon");
+        assert_eq!(report.removed_volumes, vec![scratch.clone()], "{report:?}");
+        assert!(!helper_left, "the stopped helper is removed");
+        assert!(!volume_left, "then its scratch volume");
+    }
 }

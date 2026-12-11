@@ -865,6 +865,94 @@ mod tests {
         assert_eq!(parse_staged("temps-restore-step: recover\n"), None);
     }
 
+    /// Run [`CLUSTER_STAGE_SCRIPT`]'s recovery probe with the real `sh`,
+    /// against a `psql` that gives `answers` in turn, one per connection
+    /// (`t` or `f`, or `x` to refuse it; the last one repeats). Recovery may
+    /// take two rounds.
+    fn run_recovery_probe(answers: &[&str]) -> std::process::Output {
+        use std::os::unix::fs::PermissionsExt;
+        let block = CLUSTER_STAGE_SCRIPT
+            .split_once("# >>> recovery probe")
+            .and_then(|(_, rest)| rest.split_once("# <<< recovery probe"))
+            .and_then(|(block, _)| block.split_once('\n'))
+            .map(|(_, block)| block)
+            .expect("the script marks its recovery probe");
+        let dir = tempfile::tempdir().expect("dir");
+        let (stubs, bin) = (dir.path().join("stubs"), dir.path().join("bin"));
+        std::fs::create_dir_all(&stubs).expect("stubs dir");
+        std::fs::create_dir_all(&bin).expect("bin dir");
+        std::fs::write(dir.path().join("answers"), answers.join("\n") + "\n").expect("answers");
+        let executable = |path: std::path::PathBuf, body: &str| {
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write stub");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("executable");
+        };
+        executable(stubs.join("gosu"), "shift\nexec \"$@\"");
+        executable(stubs.join("sleep"), "exit 0");
+        executable(bin.join("pg_ctl"), "exit 0");
+        executable(
+            bin.join("psql"),
+            r#"n=$(cat "$STATE/n" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "$STATE/n"
+answer=$(sed -n "${n}p" "$STATE/answers")
+[ -n "$answer" ] || answer=$(tail -n 1 "$STATE/answers")
+[ "$answer" = x ] && exit 2
+echo "$answer""#,
+        );
+        let script = format!(
+            "set -eu\nfail() {{ echo \"temps-restore-error: $1\" >&2; exit \"$2\"; }}\nDB=\n\
+             {block}\necho \"probed through $DB\"\n"
+        );
+        std::process::Command::new("sh")
+            .args(["-c", &script])
+            .env("PATH", format!("{}:/usr/bin:/bin", stubs.display()))
+            .env("BIN", &bin)
+            .env("RUN", dir.path().join("run"))
+            .env("PGDATA", dir.path().join("pgdata"))
+            .env("STATE", dir.path())
+            .env("TEMPS_RECOVERY_WAIT_SECS", "2")
+            .output()
+            .expect("run sh")
+    }
+
+    #[test]
+    fn the_recovery_probe_falls_back_to_template1_and_says_why_it_gave_up() {
+        // `postgres` was dropped by the backup: template1 answers.
+        let fallback = run_recovery_probe(&["x", "f"]);
+        assert!(fallback.status.success(), "{fallback:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&fallback.stdout).trim(),
+            "probed through template1"
+        );
+
+        let still = run_recovery_probe(&["t"]);
+        assert_eq!(still.status.code(), Some(68), "{still:?}");
+        assert!(
+            String::from_utf8_lossy(&still.stderr).contains("still recovering"),
+            "{still:?}"
+        );
+
+        // Answered once, then refused every connection: not "still
+        // recovering", which it could no longer tell.
+        let lost = run_recovery_probe(&["t", "x"]);
+        assert_eq!(lost.status.code(), Some(68), "{lost:?}");
+        let stderr = String::from_utf8_lossy(&lost.stderr);
+        assert!(
+            stderr.contains("stopped accepting connections")
+                && stderr.contains("through the postgres database"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("still recovering"), "{stderr}");
+
+        let never = run_recovery_probe(&["x"]);
+        assert_eq!(never.status.code(), Some(68), "{never:?}");
+        assert!(
+            String::from_utf8_lossy(&never.stderr).contains("accepted no connection"),
+            "{never:?}"
+        );
+    }
+
     /// A wait that ended without Docker reporting an exit is never read as
     /// the helper's success, even when its log already holds the marker.
     #[test]

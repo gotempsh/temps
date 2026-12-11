@@ -214,6 +214,9 @@ pub struct ExternalServiceManager {
     /// Each cluster's last switchover and the members Temps fenced (F-ha-21),
     /// for the cluster health report. Shared by every clone.
     switchovers: Arc<SwitchoverRegistry>,
+    /// The clusters a Retry is rebuilding in this process, which an
+    /// in-place restore refuses to tear down. Shared by every clone.
+    cluster_retries: Arc<manager::ClusterRetries>,
 }
 
 impl ExternalServiceManager {
@@ -255,6 +258,7 @@ impl ExternalServiceManager {
             cpu_limits_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             primary_endpoints: Arc::default(),
             switchovers: Arc::default(),
+            cluster_retries: Arc::default(),
         }
     }
 
@@ -285,6 +289,7 @@ impl ExternalServiceManager {
             cpu_limits_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             primary_endpoints: Arc::default(),
             switchovers: Arc::default(),
+            cluster_retries: Arc::default(),
         }
     }
 
