@@ -63,12 +63,14 @@ arguments=()
 for tag in "${tags[@]}"; do
   arguments+=(--tag "$tag")
 done
-docker buildx imagetools create "${arguments[@]}" "${sources[@]}"
-
-# The first tag is this commit's revision tag, which nothing else writes.
-digest="$(docker buildx imagetools inspect "${tags[0]}" --format '{{.Manifest.Digest}}')"
+# The digest comes from this run's own create result, never from reading a
+# tag back: another run publishing the same commit could move the tag.
+metadata="$(mktemp)"
+trap 'rm -f "$metadata"' EXIT
+docker buildx imagetools create --metadata-file "$metadata" "${arguments[@]}" "${sources[@]}"
+digest="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["containerimage.descriptor"]["digest"])' "$metadata" 2>/dev/null || true)"
 if [[ ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
-  echo "::error::Cannot resolve the published index digest of ${tags[0]} (got '$digest')" >&2
+  echo "::error::Cannot read the digest of the index just published for ${tags[0]} (got '$digest')" >&2
   exit 1
 fi
 echo "Published ${tags[*]} -> $digest"

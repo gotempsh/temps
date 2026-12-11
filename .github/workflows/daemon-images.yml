@@ -170,11 +170,18 @@ jobs:
         with:
           name: daemon-arch-digest-${{ matrix.flavor }}-${{ matrix.arch }}
           path: arch-digest/${{ matrix.arch }}
-          retention-days: 1
+          # Long enough to re-run a failed publish job days later without
+          # rebuilding the images.
+          retention-days: 14
 
   images:
     name: Daemon image (${{ matrix.flavor }})
     needs: build
+    # One flavor's failed build must not stop the others from publishing.
+    # Each publish job still requires both architectures of its own flavor:
+    # a digest is uploaded only after that architecture passed, and the
+    # index script refuses to publish without both.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

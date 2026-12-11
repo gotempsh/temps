@@ -26,10 +26,13 @@ class DaemonImageIndexTests(unittest.TestCase):
                 (root / "digests" / arch).write_text(digest + "\n")
             calls = root / "calls"
             docker = root / "docker"
-            # Records every call; `imagetools inspect` answers with $INSPECT.
+            # Records every call; `imagetools create` writes $INSPECT as the
+            # created index's digest to its --metadata-file, as buildx does.
             docker.write_text(
                 '#!/bin/sh\nprintf "%s\\n" "$*" >> "$CALLS"\n'
-                'if [ "$3" = "inspect" ]; then printf "%s\\n" "$INSPECT"; fi\n'
+                'if [ "$3" = "create" ] && [ "$4" = "--metadata-file" ]; then\n'
+                '  printf \'{"containerimage.descriptor": {"digest": "%s"}}\' "$INSPECT" > "$5"\n'
+                'fi\n'
             )
             docker.chmod(0o700)
             output = root / "output"
@@ -42,6 +45,8 @@ class DaemonImageIndexTests(unittest.TestCase):
                 PUBLISH=publish,
                 GITHUB_OUTPUT=str(output),
             )
+            # Never inherit TAGS from the developer's environment.
+            env.pop("TAGS", None)
             if tags is not None:
                 env["TAGS"] = tags
             result = subprocess.run(["bash", str(SCRIPT), str(root / "digests")], env=env, capture_output=True, text=True)
@@ -54,11 +59,13 @@ class DaemonImageIndexTests(unittest.TestCase):
     def test_publishes_one_index_of_both_architectures_under_every_tag(self):
         result, calls, output = self.run_script({"amd64": AMD64, "arm64": ARM64})
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls, [
-            f"buildx imagetools create --tag {REPOSITORY}:daemon-rev --tag {REPOSITORY}:0.3.2-beta "
-            f"{REPOSITORY}@{AMD64} {REPOSITORY}@{ARM64}",
-            f"buildx imagetools inspect {REPOSITORY}:daemon-rev --format {{{{.Manifest.Digest}}}}",
-        ])
+        self.assertEqual(len(calls), 1)
+        self.assertRegex(calls[0], r"^buildx imagetools create --metadata-file \S+ ")
+        self.assertTrue(calls[0].endswith(
+            f" --tag {REPOSITORY}:daemon-rev --tag {REPOSITORY}:0.3.2-beta "
+            f"{REPOSITORY}@{AMD64} {REPOSITORY}@{ARM64}"
+        ))
+        self.assertNotIn("inspect", "\n".join(calls))
         self.assertEqual(output, f"digest={INDEX}\n")
 
     def test_a_missing_architecture_tags_nothing(self):
@@ -90,7 +97,7 @@ class DaemonImageIndexTests(unittest.TestCase):
     def test_an_unresolvable_index_digest_fails(self):
         result, _, output = self.run_script({"amd64": AMD64, "arm64": ARM64}, inspect="not-a-digest")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Cannot resolve the published index digest", result.stderr)
+        self.assertIn("Cannot read the digest of the index just published", result.stderr)
         self.assertEqual(output, "")
 
     def test_a_dry_run_touches_no_registry_and_records_a_stable_digest(self):

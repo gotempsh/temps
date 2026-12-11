@@ -506,7 +506,9 @@ abort "only validated publishing runs may export the daemon cache after lifecycl
 images = daemon_jobs.fetch("images")
 abort "all required daemon flavors must be verified" unless
   images.dig("strategy", "matrix", "flavor") == ["nodejs", "python", "all"] &&
-  images["needs"] == "build" && !images.key?("continue-on-error")
+  images["needs"] == "build" && !images.key?("continue-on-error") &&
+  # A failed flavor must not block the others; each still needs both its digests.
+  images["if"] == "${{ !cancelled() }}"
 steps = images.fetch("steps")
 publish_index = steps.index { |step| step["name"] == "Build and publish daemon image" }
 abort "daemon publication step is missing or bypasses failed checks" unless
