@@ -13,6 +13,12 @@
 
 Temps is one self-hosted binary that deploys your apps and runs everything around them: databases, analytics, error tracking, traces, logs, uptime, email, AI sandboxes and an AI gateway. Open source, on your own server.
 
+Paste this into your coding agent (Claude Code, Codex, Cursor, OpenCode…) to install Temps on this computer, your server or a new one:
+
+```text
+Fetch https://temps.sh/agent/guide with curl, read it in full and follow it to install Temps for me.
+```
+
 ## Install on a VPS
 
 ```bash

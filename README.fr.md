@@ -16,6 +16,12 @@
 
 Temps est un binaire unique et auto-hébergé qui déploie vos applications et fait tourner tout ce qui les entoure : bases de données, analytics, suivi d'erreurs, traces, logs, uptime, email, sandboxes IA et une passerelle IA. Open source, sur votre propre serveur.
 
+Collez ceci dans votre agent de code (Claude Code, Codex, Cursor, OpenCode…) pour installer Temps sur cet ordinateur, votre serveur ou un nouveau :
+
+```text
+Fetch https://temps.sh/agent/guide with curl, read it in full and follow it to install Temps for me.
+```
+
 ## Installation sur un VPS
 
 ```bash
