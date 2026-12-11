@@ -29,6 +29,7 @@ import {
   icons,
   colors,
   box,
+  failure,
 } from '../../ui/output.js'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { existsSync, createWriteStream, writeFileSync, mkdirSync, createReadStream } from 'node:fs'
@@ -39,6 +40,7 @@ import { resolve, basename, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import type { GenerateDockerfileRequest } from '../../api/types.gen.js'
+import { environmentNotFound } from './environment-not-found.js'
 
 interface DeployLocalImageOptions {
   image?: string
@@ -250,7 +252,7 @@ async function resolveUploadedDeployment(
     const errorText = await response.text()
     failSpinner(`Upload failed: ${response.status}`)
     info(`URL: ${finalUrl}`)
-    warning(`Response: ${errorText}`)
+    failure(`Response: ${errorText}`)
     return undefined
   }
 
@@ -260,7 +262,7 @@ async function resolveUploadedDeployment(
   } catch {
     failSpinner('Failed to parse deployment response')
     info(`URL: ${finalUrl}`)
-    warning(`Response: ${responseText}`)
+    failure(`Response: ${responseText}`)
     return undefined
   }
 }
@@ -400,7 +402,7 @@ export async function uploadLocalImage(
 
       const MAX_SIZE = 1024 * 1024 * 1024
       if (exportedSize > MAX_SIZE) {
-        warning(`Image size (${formatFileSize(exportedSize)}) exceeds maximum allowed (1 GB)`)
+        failure(`Image size (${formatFileSize(exportedSize)}) exceeds maximum allowed (1 GB)`)
         return undefined
       }
 
@@ -508,7 +510,7 @@ export async function deployLocalImage(options: DeployLocalImageOptions): Promis
   try {
     timeoutSecondsValue = resolveTimeoutSeconds(options.timeout)
   } catch (err) {
-    warning(err instanceof Error ? err.message : String(err))
+    failure(err instanceof Error ? err.message : String(err))
     return
   }
 
@@ -516,7 +518,7 @@ export async function deployLocalImage(options: DeployLocalImageOptions): Promis
   const resolved = await resolveProjectSlug(options.project)
 
   if (!resolved) {
-    warning('No project specified')
+    failure('No project specified')
     info('Use: bunx @temps-sdk/cli deploy:local-image --project <slug>')
     info('Or link this directory: bunx @temps-sdk/cli link <slug>')
     return
@@ -644,8 +646,13 @@ export async function deployLocalImage(options: DeployLocalImageOptions): Promis
       }
     }
   } else if (!options.environmentId) {
-    warning('No environments found for this project')
+    failure('No environments found for this project')
     info('Create an environment first or specify --environment-id directly')
+    return
+  }
+
+  if (options.environment && !options.environmentId && environments.length > 0 && environmentId === undefined) {
+    failure(environmentNotFound(options.environment, projectName, environments))
     return
   }
 
@@ -673,7 +680,7 @@ export async function deployLocalImage(options: DeployLocalImageOptions): Promis
         generatedBuildArgs = generated.buildArgs
         success(`Dockerfile generated from ${colors.bold(generated.preset)} preset`)
       } else {
-        warning(`Dockerfile not found: ${resolvedDockerfile}`)
+        failure(`Dockerfile not found: ${resolvedDockerfile}`)
         info('Options:')
         info('  1. Create a Dockerfile in the current directory')
         info('  2. Specify a Dockerfile path: --dockerfile <path>')
@@ -747,7 +754,7 @@ export async function deployLocalImage(options: DeployLocalImageOptions): Promis
 
     succeedSpinner(`Found local image: ${imageName}`)
   } else {
-    warning('No image specified and build is disabled')
+    failure('No image specified and build is disabled')
     info('Use: temps deploy:local-image --image <image-name>')
     info('Or remove --no-build to build from Dockerfile')
     return

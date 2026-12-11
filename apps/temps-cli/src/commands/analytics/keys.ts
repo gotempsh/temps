@@ -34,6 +34,8 @@ import {
   info,
   warning,
   keyValue,
+  failure,
+  cancelled,
 } from '../../ui/output.js'
 
 interface ListOptions extends PageFlags {
@@ -270,7 +272,7 @@ async function createIngestKeyAction(options: CreateOptions): Promise<void> {
   if (options.environmentId !== undefined) {
     environmentId = parseInt(options.environmentId, 10)
     if (isNaN(environmentId)) {
-      warning('Invalid environment ID')
+      failure('Invalid environment ID')
       return
     }
   }
@@ -279,7 +281,7 @@ async function createIngestKeyAction(options: CreateOptions): Promise<void> {
   if (options.rateLimit !== undefined) {
     rateLimit = parseInt(options.rateLimit, 10)
     if (isNaN(rateLimit)) {
-      warning('Invalid --rate-limit: expected an integer')
+      failure('Invalid --rate-limit: expected an integer')
       return
     }
   }
@@ -288,7 +290,7 @@ async function createIngestKeyAction(options: CreateOptions): Promise<void> {
   if (options.allowedOrigins !== undefined) {
     origins = parseOrigins(options.allowedOrigins)
     if (origins.length === 0) {
-      warning('--allowed-origins was empty; omit it to allow any origin')
+      failure('--allowed-origins was empty; omit it to allow any origin')
       return
     }
   }
@@ -344,13 +346,13 @@ async function updateIngestKeyAction(options: UpdateOptions): Promise<void> {
 
   const keyId = parseInt(options.keyId, 10)
   if (isNaN(keyId)) {
-    warning('Invalid ingest key ID')
+    failure('Invalid ingest key ID')
     return
   }
 
   const built = buildIngestKeyUpdateBody(options)
   if (!built.ok) {
-    warning(built.error)
+    failure(built.error)
     return
   }
 
@@ -387,7 +389,7 @@ async function rotateIngestKeyAction(options: RotateOptions): Promise<void> {
 
   const keyId = parseInt(options.keyId, 10)
   if (isNaN(keyId)) {
-    warning('Invalid ingest key ID')
+    failure('Invalid ingest key ID')
     return
   }
 
@@ -401,7 +403,7 @@ async function rotateIngestKeyAction(options: RotateOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -439,7 +441,7 @@ async function revokeIngestKeyAction(options: RevokeOptions): Promise<void> {
 
   const keyId = parseInt(options.keyId, 10)
   if (isNaN(keyId)) {
-    warning('Invalid ingest key ID')
+    failure('Invalid ingest key ID')
     return
   }
 
@@ -455,7 +457,7 @@ async function revokeIngestKeyAction(options: RevokeOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

@@ -27,7 +27,7 @@ import type {
 } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { promptConfirm } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, warning, keyValue } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, warning, keyValue, cancelled } from '../../ui/output.js'
 import { ValidationError } from '../../utils/errors.js'
 
 interface JsonOptions {
@@ -159,7 +159,7 @@ async function confirmDisruption(lines: string[], question: string, options: Con
   if (lines.length === 0 || options.yes) return true
   for (const line of lines) warning(line)
   const confirmed = await promptConfirm({ message: question, default: false })
-  if (!confirmed) info('Cancelled; nothing was changed.')
+  if (!confirmed) cancelled('Cancelled; nothing was changed.')
   return confirmed
 }
 

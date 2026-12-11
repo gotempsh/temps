@@ -18,7 +18,7 @@ import { registerProjectIpAccessCommands } from './project.js'
 import { saveWithConfirmations } from './confirmations.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 import { promptText, promptConfirm } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, warning, keyValue, formatRelativeTime } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, keyValue, formatRelativeTime, failure, cancelled } from '../../ui/output.js'
 
 interface ListOptions {
   json?: boolean
@@ -195,7 +195,7 @@ async function createIpAccessAction(options: CreateOptions): Promise<void> {
 
     const resolved = resolveIpAccessAction(action)
     if (resolved === undefined) {
-      warning(`Invalid action: ${action}. Available: allow, deny`)
+      failure(`Invalid action: ${action}. Available: allow, deny`)
       return
     }
     action = resolved
@@ -212,7 +212,7 @@ async function createIpAccessAction(options: CreateOptions): Promise<void> {
 
     const resolved = resolveIpAccessAction(action)
     if (resolved === undefined) {
-      warning(`Invalid action: ${action}. Available: allow, deny`)
+      failure(`Invalid action: ${action}. Available: allow, deny`)
       return
     }
     action = resolved
@@ -241,7 +241,7 @@ async function createIpAccessAction(options: CreateOptions): Promise<void> {
     }
   )
   if (result === undefined) {
-    info('Cancelled')
+    cancelled()
     return
   }
   const rule = result.saved
@@ -256,7 +256,7 @@ async function showIpAccessAction(options: ShowOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid rule ID')
+    failure('Invalid rule ID')
     return
   }
 
@@ -293,7 +293,7 @@ async function updateIpAccessAction(options: UpdateOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid rule ID')
+    failure('Invalid rule ID')
     return
   }
 
@@ -306,7 +306,7 @@ async function updateIpAccessAction(options: UpdateOptions): Promise<void> {
   if (options.action) {
     const resolved = resolveIpAccessAction(options.action)
     if (resolved === undefined) {
-      warning(`Invalid action: ${options.action}. Available: allow, deny`)
+      failure(`Invalid action: ${options.action}. Available: allow, deny`)
       return
     }
     body.action = resolved
@@ -317,7 +317,7 @@ async function updateIpAccessAction(options: UpdateOptions): Promise<void> {
   }
 
   if (Object.keys(body).length === 0) {
-    warning('No fields to update. Provide at least one of --ip, --action, or --description')
+    failure('No fields to update. Provide at least one of --ip, --action, or --description')
     return
   }
 
@@ -336,7 +336,7 @@ async function updateIpAccessAction(options: UpdateOptions): Promise<void> {
     }
   )
   if (result === undefined) {
-    info('Cancelled')
+    cancelled()
     return
   }
 
@@ -359,7 +359,7 @@ async function removeIpAccessAction(options: RemoveOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid rule ID')
+    failure('Invalid rule ID')
     return
   }
 
@@ -370,7 +370,7 @@ async function removeIpAccessAction(options: RemoveOptions): Promise<void> {
   })
 
   if (getError || !rule) {
-    warning(`Rule ${options.id} not found`)
+    failure(`Rule ${options.id} not found`)
     return
   }
 
@@ -382,7 +382,7 @@ async function removeIpAccessAction(options: RemoveOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

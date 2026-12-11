@@ -12,7 +12,7 @@ import { requireAuth } from '../config/store.js'
 import { setupClient, getErrorMessage } from './api-client.js'
 import { isQuietMode, withSpinner } from '../ui/spinner.js'
 import { promptConfirm } from '../ui/prompts.js'
-import { newline, header, icons, json, success, info, warning, keyValue } from '../ui/output.js'
+import { newline, header, icons, json, success, info, warning, keyValue, cancelled } from '../ui/output.js'
 
 export interface JsonOption {
   json?: boolean
@@ -126,7 +126,7 @@ export async function confirmRisk(lines: string[], question: string, yes: boolea
   if (lines.length === 0 || yes) return true
   for (const line of lines) warning(line)
   const confirmed = await promptConfirm({ message: question, default: false })
-  if (!confirmed) info('Cancelled; nothing was changed.')
+  if (!confirmed) cancelled('Cancelled; nothing was changed.')
   return confirmed
 }
 

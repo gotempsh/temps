@@ -16,7 +16,7 @@ import type {
   MonitorResponse,
 } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
-import { json, success, warning, keyValue, newline, header, icons, info } from '../../ui/output.js'
+import { json, success, keyValue, newline, header, icons, info, failure } from '../../ui/output.js'
 
 export const TARGET_KINDS = ['http', 'tcp', 'tls', 'dns'] as const
 export type TargetKind = (typeof TARGET_KINDS)[number]
@@ -255,18 +255,18 @@ export function registerTargetMonitorCommands(monitors: Command): void {
     await setupClient()
     const check = checkSpecFromOptions(options.kind, options)
     if (typeof check === 'string') {
-      warning(check)
+      failure(check)
       return
     }
     const interval = positive(options.interval, '--interval')
     if (typeof interval === 'string') {
-      warning(interval)
+      failure(interval)
       return
     }
     const projectId = parseId(options.projectId, '--project-id')
     const request = await requestFromFiles(options.headerFile, options.bodyFile)
     if (request && check.kind !== 'http') {
-      warning('--header-file and --body-file only apply to --kind http')
+      failure('--header-file and --body-file only apply to --kind http')
       return
     }
     const monitor = await withSpinner('Creating monitor...', async () => {
@@ -312,23 +312,23 @@ export function registerTargetMonitorCommands(monitors: Command): void {
     await requireAuth()
     await setupClient()
     if (options.pause && options.resume) {
-      warning('Pass either --pause or --resume, not both')
+      failure('Pass either --pause or --resume, not both')
       return
     }
     const checkFlags = options.method || options.expectStatus || options.keyword || options.keywordAbsent
       || options.degradedAfterMs || options.warnDays || options.record || options.expect
     if (checkFlags && !options.kind) {
-      warning('Pass --kind with the check flags: they replace the whole check')
+      failure('Pass --kind with the check flags: they replace the whole check')
       return
     }
     const check = options.kind ? checkSpecFromOptions(options.kind, options) : null
     if (typeof check === 'string') {
-      warning(check)
+      failure(check)
       return
     }
     const interval = positive(options.interval, '--interval')
     if (typeof interval === 'string') {
-      warning(interval)
+      failure(interval)
       return
     }
     const monitor = await withSpinner('Saving monitor...', async () => {

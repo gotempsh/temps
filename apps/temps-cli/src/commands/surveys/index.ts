@@ -27,7 +27,7 @@ import type {
 import { withSpinner } from '../../ui/spinner.js'
 import { promptConfirm } from '../../ui/prompts.js'
 import { printTable, type TableColumn } from '../../ui/table.js'
-import { newline, header, icons, json, colors, success, info, keyValue } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, keyValue, cancelled } from '../../ui/output.js'
 import { readJsonArgument } from '../flags/index.js'
 
 const STATUSES: readonly SurveyStatus[] = ['draft', 'active', 'paused', 'completed']
@@ -502,7 +502,7 @@ async function deleteSurveyCmd(
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

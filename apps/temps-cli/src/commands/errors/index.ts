@@ -25,7 +25,7 @@ import {
 import type { ErrorGroupResponse, ErrorEventResponse, ErrorTimeSeriesDataResponse } from '../../api/types.gen.js'
 import { withSpinner, startSpinner, succeedSpinner, failSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
-import { newline, header, icons, json, colors, success, info, warning, keyValue, formatRelativeTime } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, warning, keyValue, formatRelativeTime, failure } from '../../ui/output.js'
 import { readFile, readdir } from 'node:fs/promises'
 import { existsSync, statSync } from 'node:fs'
 import { resolve, basename, join } from 'node:path'
@@ -867,7 +867,7 @@ async function listErrorGroupsAction(flags: ListOptions): Promise<void> {
 
   const projectId = parseInt(flags.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
   let options = flags
@@ -875,13 +875,13 @@ async function listErrorGroupsAction(flags: ListOptions): Promise<void> {
     try {
       options = applySavedSearch(flags, await loadSavedSearch(projectId, flags.savedSearch))
     } catch (e) {
-      warning(e instanceof Error ? e.message : String(e))
+      failure(e instanceof Error ? e.message : String(e))
       return
     }
   }
 
   if (options.status && !ERROR_STATUSES.includes(options.status)) {
-    warning(`Invalid status: ${options.status}. Available: ${ERROR_STATUSES.join(', ')}`)
+    failure(`Invalid status: ${options.status}. Available: ${ERROR_STATUSES.join(', ')}`)
     return
   }
 
@@ -892,7 +892,7 @@ async function listErrorGroupsAction(flags: ListOptions): Promise<void> {
     issueType = options.type ? checkIssueType(options.type) : undefined
     assignee = options.assignee ? checkAssigneeFilter(options.assignee) : undefined
   } catch (e) {
-    warning(e instanceof Error ? e.message : String(e))
+    failure(e instanceof Error ? e.message : String(e))
     return
   }
 
@@ -963,7 +963,7 @@ async function assignErrorGroupAction(options: AssignOptions): Promise<void> {
   const projectId = parseInt(options.projectId, 10)
   const groupId = parseInt(options.groupId, 10)
   if (isNaN(projectId) || isNaN(groupId)) {
-    warning('Invalid project or group ID')
+    failure('Invalid project or group ID')
     return
   }
   let body: { user_id?: number; team_id?: number }
@@ -971,7 +971,7 @@ async function assignErrorGroupAction(options: AssignOptions): Promise<void> {
     const me = options.me ? await currentUserId() : undefined
     body = buildAssigneeBody(options, me)
   } catch (e) {
-    warning(e instanceof Error ? e.message : String(e))
+    failure(e instanceof Error ? e.message : String(e))
     return
   }
 
@@ -1014,7 +1014,7 @@ async function showErrorGroup(options: ShowOptions): Promise<void> {
   const projectId = parseInt(options.projectId, 10)
   const groupId = parseInt(options.groupId, 10)
   if (isNaN(projectId) || isNaN(groupId)) {
-    warning('Invalid project or group ID')
+    failure('Invalid project or group ID')
     return
   }
 
@@ -1075,30 +1075,30 @@ async function updateErrorGroupAction(options: UpdateOptions): Promise<void> {
   const projectId = parseInt(options.projectId, 10)
   const groupId = parseInt(options.groupId, 10)
   if (isNaN(projectId) || isNaN(groupId)) {
-    warning('Invalid project or group ID')
+    failure('Invalid project or group ID')
     return
   }
 
   if (!ERROR_STATUSES.includes(options.status)) {
-    warning(`Invalid status: ${options.status}. Available: ${ERROR_STATUSES.join(', ')}`)
+    failure(`Invalid status: ${options.status}. Available: ${ERROR_STATUSES.join(', ')}`)
     return
   }
   let ignore: IgnoreConditionsBody | undefined
   try {
     ignore = buildIgnoreConditions(options)
   } catch (e) {
-    warning(e instanceof Error ? e.message : String(e))
+    failure(e instanceof Error ? e.message : String(e))
     return
   }
   if (ignore && options.status !== 'ignored') {
-    warning('The --ignore-* flags go with --status ignored')
+    failure('The --ignore-* flags go with --status ignored')
     return
   }
   let release: ReturnType<typeof releaseResolution>
   try {
     release = releaseResolution(options, options.status === 'resolved')
   } catch (e) {
-    warning(e instanceof Error ? e.message : String(e))
+    failure(e instanceof Error ? e.message : String(e))
     return
   }
 
@@ -1131,11 +1131,11 @@ async function bulkUpdateErrorGroupsAction(options: BulkOptions): Promise<void> 
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
   if (!BULK_ERROR_ACTIONS.includes(options.action as (typeof BULK_ERROR_ACTIONS)[number])) {
-    warning(`Invalid action: ${options.action}. Available: ${BULK_ERROR_ACTIONS.join(', ')}`)
+    failure(`Invalid action: ${options.action}. Available: ${BULK_ERROR_ACTIONS.join(', ')}`)
     return
   }
   const hasFilter =
@@ -1145,15 +1145,15 @@ async function bulkUpdateErrorGroupsAction(options: BulkOptions): Promise<void> 
     options.endDate !== undefined ||
     options.search !== undefined
   if (options.groupIds && hasFilter) {
-    warning('Use either --group-ids or the filter options, not both')
+    failure('Use either --group-ids or the filter options, not both')
     return
   }
   if (!options.groupIds && !hasFilter) {
-    warning('Select groups with --group-ids, or with --status/--search/--environment-id/--start-date/--end-date')
+    failure('Select groups with --group-ids, or with --status/--search/--environment-id/--start-date/--end-date')
     return
   }
   if (options.status && !ERROR_STATUSES.includes(options.status)) {
-    warning(`Invalid status: ${options.status}. Available: ${ERROR_STATUSES.join(', ')}`)
+    failure(`Invalid status: ${options.status}. Available: ${ERROR_STATUSES.join(', ')}`)
     return
   }
 
@@ -1161,18 +1161,18 @@ async function bulkUpdateErrorGroupsAction(options: BulkOptions): Promise<void> 
   try {
     ignore = buildIgnoreConditions(options)
   } catch (e) {
-    warning(e instanceof Error ? e.message : String(e))
+    failure(e instanceof Error ? e.message : String(e))
     return
   }
   if (ignore && options.action !== 'ignore') {
-    warning('The --ignore-* flags go with --action ignore')
+    failure('The --ignore-* flags go with --action ignore')
     return
   }
   let release: ReturnType<typeof releaseResolution>
   try {
     release = releaseResolution(options, options.action === 'resolve')
   } catch (e) {
-    warning(e instanceof Error ? e.message : String(e))
+    failure(e instanceof Error ? e.message : String(e))
     return
   }
 
@@ -1181,7 +1181,7 @@ async function bulkUpdateErrorGroupsAction(options: BulkOptions): Promise<void> 
     try {
       groupIds = parseGroupIds(options.groupIds)
     } catch (e) {
-      warning(e instanceof Error ? e.message : String(e))
+      failure(e instanceof Error ? e.message : String(e))
       return
     }
   }
@@ -1239,18 +1239,18 @@ async function mergeErrorGroupsAction(options: MergeOptions): Promise<void> {
   const projectId = parseInt(options.projectId, 10)
   const groupId = parseInt(options.groupId, 10)
   if (isNaN(projectId) || isNaN(groupId)) {
-    warning('Invalid project or group ID')
+    failure('Invalid project or group ID')
     return
   }
   let sourceGroupIds: number[]
   try {
     sourceGroupIds = parseGroupIds(options.sourceGroupIds)
   } catch (e) {
-    warning(e instanceof Error ? e.message : String(e))
+    failure(e instanceof Error ? e.message : String(e))
     return
   }
   if (sourceGroupIds.includes(groupId)) {
-    warning(`Group ${groupId} survives the merge; do not list it in --source-group-ids`)
+    failure(`Group ${groupId} survives the merge; do not list it in --source-group-ids`)
     return
   }
 
@@ -1282,7 +1282,7 @@ async function unmergeErrorGroupAction(options: UnmergeOptions): Promise<void> {
   const projectId = parseInt(options.projectId, 10)
   const groupId = parseInt(options.groupId, 10)
   if (isNaN(projectId) || isNaN(groupId)) {
-    warning('Invalid project or group ID')
+    failure('Invalid project or group ID')
     return
   }
 
@@ -1312,7 +1312,7 @@ async function splitErrorGroupAction(options: SplitOptions): Promise<void> {
   const projectId = parseInt(options.projectId, 10)
   const groupId = parseInt(options.groupId, 10)
   if (isNaN(projectId) || isNaN(groupId)) {
-    warning('Invalid project or group ID')
+    failure('Invalid project or group ID')
     return
   }
   const fingerprints = options.fingerprints
@@ -1320,7 +1320,7 @@ async function splitErrorGroupAction(options: SplitOptions): Promise<void> {
     .map((part) => part.trim())
     .filter((part) => part.length > 0)
   if (fingerprints.length === 0) {
-    warning('--fingerprints needs at least one fingerprint hash')
+    failure('--fingerprints needs at least one fingerprint hash')
     return
   }
 
@@ -1351,7 +1351,7 @@ async function listErrorGroupFingerprintsAction(options: FingerprintsOptions): P
   const projectId = parseInt(options.projectId, 10)
   const groupId = parseInt(options.groupId, 10)
   if (isNaN(projectId) || isNaN(groupId)) {
-    warning('Invalid project or group ID')
+    failure('Invalid project or group ID')
     return
   }
 
@@ -1400,7 +1400,7 @@ async function listErrorEventsAction(options: EventsListOptions): Promise<void> 
   const projectId = parseInt(options.projectId, 10)
   const groupId = parseInt(options.groupId, 10)
   if (isNaN(projectId) || isNaN(groupId)) {
-    warning('Invalid project or group ID')
+    failure('Invalid project or group ID')
     return
   }
 
@@ -1458,14 +1458,14 @@ async function showErrorEvent(options: EventShowOptions): Promise<void> {
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
   let lookup: EventLookup
   try {
     lookup = parseEventLookup(options.eventId, options.groupId)
   } catch (e) {
-    warning(e instanceof Error ? e.message : String(e))
+    failure(e instanceof Error ? e.message : String(e))
     return
   }
 
@@ -1524,7 +1524,7 @@ async function getErrorStatsAction(options: StatsOptions): Promise<void> {
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
@@ -1559,7 +1559,7 @@ async function getErrorTimelineAction(options: TimelineOptions): Promise<void> {
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
@@ -1616,13 +1616,13 @@ async function uploadSourceMap(options: SourceMapUploadOptions): Promise<void> {
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
   const resolvedPath = resolve(options.file)
   if (!existsSync(resolvedPath)) {
-    warning(`File does not exist: ${resolvedPath}`)
+    failure(`File does not exist: ${resolvedPath}`)
     return
   }
 
@@ -1657,7 +1657,7 @@ async function uploadSourceMap(options: SourceMapUploadOptions): Promise<void> {
     if (!response.ok) {
       const errorText = await response.text()
       failSpinner(`Upload failed: ${response.status}`)
-      warning(errorText)
+      failure(errorText)
       return
     }
 
@@ -1712,22 +1712,22 @@ async function uploadSourceFileAction(options: SourceFileUploadOptions): Promise
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
   if (!options.file && !options.dir) {
-    warning('Provide --file <path> for a single file, or --dir <root> to upload a tree')
+    failure('Provide --file <path> for a single file, or --dir <root> to upload a tree')
     return
   }
   if (options.file && options.dir) {
-    warning('Use either --file or --dir, not both')
+    failure('Use either --file or --dir, not both')
     return
   }
 
   const apiUrl = normalizeApiUrl(config.get('apiUrl'))
   const apiKey = await credentials.getApiKey()
   if (!apiKey) {
-    warning('Not authenticated — run `temps auth login` first')
+    failure('Not authenticated — run `temps auth login` first')
     return
   }
 
@@ -1735,7 +1735,7 @@ async function uploadSourceFileAction(options: SourceFileUploadOptions): Promise
   if (options.file) {
     const resolvedPath = resolve(options.file)
     if (!existsSync(resolvedPath)) {
-      warning(`File does not exist: ${resolvedPath}`)
+      failure(`File does not exist: ${resolvedPath}`)
       return
     }
     const filePath = options.filePath ?? basename(resolvedPath)
@@ -1752,7 +1752,7 @@ async function uploadSourceFileAction(options: SourceFileUploadOptions): Promise
       )
       if (!res.ok) {
         failSpinner(`Upload failed: ${res.status}`)
-        warning(res.text)
+        failure(res.text)
         return
       }
       succeedSpinner(`Source file uploaded (id=${res.result.id})`)
@@ -1773,7 +1773,7 @@ async function uploadSourceFileAction(options: SourceFileUploadOptions): Promise
   // SDKs) report frame filenames.
   const root = resolve(options.dir as string)
   if (!existsSync(root) || !statSync(root).isDirectory()) {
-    warning(`Directory does not exist: ${root}`)
+    failure(`Directory does not exist: ${root}`)
     return
   }
   const exts = parseSourceFileExtensions(options.ext)
@@ -1790,7 +1790,7 @@ async function uploadSourceFileAction(options: SourceFileUploadOptions): Promise
   })
 
   if (relPaths.length === 0) {
-    warning(`No matching source files under ${root} (extensions: ${[...exts].join(', ')})`)
+    failure(`No matching source files under ${root} (extensions: ${[...exts].join(', ')})`)
     return
   }
 
@@ -1830,7 +1830,7 @@ async function listSourceFilesAction(options: SourceFileListOptions): Promise<vo
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
@@ -1880,7 +1880,7 @@ async function deleteSourceFilesAction(options: SourceFileDeleteOptions): Promis
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
@@ -1911,7 +1911,7 @@ async function listSourceMaps(options: SourceMapListOptions): Promise<void> {
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
@@ -1962,7 +1962,7 @@ async function listSourceMapReleases(options: SourceMapReleasesOptions): Promise
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
@@ -2008,7 +2008,7 @@ async function deleteReleaseSourceMaps(options: SourceMapDeleteReleaseOptions): 
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
@@ -2038,7 +2038,7 @@ async function deleteSourceMap(options: SourceMapDeleteOneOptions): Promise<void
   const projectId = parseInt(options.projectId, 10)
   const sourceMapId = parseInt(options.sourceMapId, 10)
   if (isNaN(projectId) || isNaN(sourceMapId)) {
-    warning('Invalid project ID or source map ID')
+    failure('Invalid project ID or source map ID')
     return
   }
 
@@ -2088,7 +2088,7 @@ async function getErrorDashboardAction(options: DashboardOptions): Promise<void>
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
