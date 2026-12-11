@@ -545,7 +545,8 @@ pub fn address_reachability(
                 None,
                 format!(
                     "{address} is internal: it resolves only to {}, in {networks}, so only \
-                     clients on that network can open it. Temps can't check it from here.",
+                     clients that can route there, on that network or over a VPN, can open \
+                     it. Temps can't check it from here.",
                     ip_list(ips)
                 ),
                 Some(ReachAction::new(
@@ -1581,8 +1582,8 @@ mod tests {
         assert_eq!(
             internal.reason,
             "app.internal.example.com is internal: it resolves only to 10.0.0.5, in the \
-             private network 10.0.0.0/8, so only clients on that network can open it. Temps \
-             can't check it from here."
+             private network 10.0.0.0/8, so only clients that can route there, on that \
+             network or over a VPN, can open it. Temps can't check it from here."
         );
         // Making it public is offered, not presented as the fix.
         let action = internal.action.clone().expect("an action");
@@ -1591,8 +1592,9 @@ mod tests {
         assert_eq!(
             summary(&[internal], true, "production", &["control plane".into()]),
             "Deployed on control plane; app.internal.example.com is internal: it resolves \
-             only to 10.0.0.5, in the private network 10.0.0.0/8, so only clients on that \
-             network can open it. Temps can't check it from here."
+             only to 10.0.0.5, in the private network 10.0.0.0/8, so only clients that can \
+             route there, on that network or over a VPN, can open it. Temps can't check it \
+             from here."
         );
     }
 

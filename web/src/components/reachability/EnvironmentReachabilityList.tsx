@@ -224,11 +224,10 @@ function EnvironmentAddresses({
   )
   const settled =
     !reachability.isError && isEnvironmentSettled(addresses, newestRun?.state)
-  // An internal address reaches its network: the environment has an
-  // address, so making one reachable is not its next step.
-  const reachable =
-    reachability.data?.state === 'reachable' ||
-    addresses.some(isInternalAddress)
+  const reachable = reachability.data?.state === 'reachable'
+  // An internal address is not verified reachable, but it is an address the
+  // environment already has: its next step is a public one, not a fix.
+  const internalOnly = !reachable && addresses.some(isInternalAddress)
   const shown = new Set(
     addresses.flatMap((address) => domainOf(address, byId)?.id ?? [])
   )
@@ -254,11 +253,21 @@ function EnvironmentAddresses({
         </h3>
         <Button
           size="sm"
-          variant={settled ? 'ghost' : reachable ? 'outline' : 'default'}
+          variant={
+            settled
+              ? 'ghost'
+              : reachable || internalOnly
+                ? 'outline'
+                : 'default'
+          }
           asChild
         >
           <Link to={href}>
-            {reachable ? 'Make another address reachable' : 'Make it reachable'}
+            {reachable
+              ? 'Make another address reachable'
+              : internalOnly
+                ? 'Add public address'
+                : 'Make it reachable'}
           </Link>
         </Button>
       </div>

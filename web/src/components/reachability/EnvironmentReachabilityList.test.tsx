@@ -152,7 +152,7 @@ test('an address that needs attention shows its reason', async () => {
 /** A domain whose DNS answers only a private address, on purpose. */
 const internal = (host: string) => ({
   ...address(host, 'unknown', null),
-  reason: `${host} is internal: it resolves only to 10.0.0.5, in the private network 10.0.0.0/8, so only clients on that network can open it. Temps can't check it from here.`,
+  reason: `${host} is internal: it resolves only to 10.0.0.5, in the private network 10.0.0.0/8, so only clients that can route there, on that network or over a VPN, can open it. Temps can't check it from here.`,
   action: { kind: 'make_reachable', label: 'Make it public' } as never,
   private_dns: { ranges: ['10.0.0.0/8'] },
 })
@@ -170,20 +170,20 @@ test('a domain that resolves only privately reads as internal, not "Unknown · A
   expect(view.queryByText('Unknown')).toBeNull()
   expect(view.getByText('Private: 10.0.0.0/8 only')).toBeTruthy()
   expect(view.queryByText(/Anyone/)).toBeNull()
-  expect(
-    view.getByText(/only clients on that network can open it/)
-  ).toBeTruthy()
+  expect(view.getByText(/only clients that can route there/)).toBeTruthy()
   // Making it public is offered, quietly, to someone who wanted that.
   const makePublic = view.getByRole('link', { name: 'Make it public' })
   expect(makePublic.getAttribute('href')).toContain('audience=public')
   expect(makePublic.getAttribute('href')).toContain(
     'address=app.internal.example.com'
   )
-  // The environment has an address: "Make it reachable" is not its fix.
+  // The environment has an address: "Make it reachable" is not its fix, and
+  // nothing claims an address is verified reachable.
   expect(view.queryByRole('link', { name: 'Make it reachable' })).toBeNull()
   expect(
-    view.getByRole('link', { name: 'Make another address reachable' })
-  ).toBeTruthy()
+    view.queryByRole('link', { name: 'Make another address reachable' })
+  ).toBeNull()
+  expect(view.getByRole('link', { name: 'Add public address' })).toBeTruthy()
 })
 
 test('an unknown address without private DNS still reads as unknown', async () => {

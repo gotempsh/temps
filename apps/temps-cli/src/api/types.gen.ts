@@ -31617,8 +31617,8 @@ export type PrimaryUpstreamResponse = {
 export type PrincipalKind = 'login' | 'tag';
 
 /**
- * What an address's DNS answers say when they are all private: the
- * private ranges they fall in, so the console can say who reaches it.
+ * The private ranges an address's DNS answers fall in, when every answer
+ * is private: what the console names the address by.
  */
 export type PrivateDns = {
     /**

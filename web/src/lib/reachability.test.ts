@@ -156,7 +156,7 @@ describe('an address whose DNS answers only private addresses', () => {
     network: null,
     private_dns: { ranges: ['10.0.0.0/8'] },
     reason:
-      "app.internal.example.com is internal: it resolves only to 10.0.0.5, in the private network 10.0.0.0/8, so only clients on that network can open it. Temps can't check it from here.",
+      "app.internal.example.com is internal: it resolves only to 10.0.0.5, in the private network 10.0.0.0/8, so only clients that can route there, on that network or over a VPN, can open it. Temps can't check it from here.",
     action: { kind: 'make_reachable', label: 'Make it public' },
   })
 
