@@ -2824,6 +2824,8 @@ async fn destroy_sandbox_removes_the_work_dir() {
     let db = MockDatabase::new(DatabaseBackend::Postgres)
         // find_by_public_id
         .append_query_results([vec![row(PUBLIC_ID, None)]])
+        // mark_removal_pending update (RETURNING)
+        .append_query_results([vec![row(PUBLIC_ID, None)]])
         // record_event insert (RETURNING)
         .append_query_results([vec![sandbox_events::Model {
             id: 1,
@@ -2861,6 +2863,8 @@ async fn destroy_sandbox_removes_the_work_dir_even_when_provider_destroy_fails()
     let dir = seed_work_dir(&data_root, PUBLIC_ID);
 
     let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![row(PUBLIC_ID, None)]])
+        // mark_removal_pending update (RETURNING)
         .append_query_results([vec![row(PUBLIC_ID, None)]])
         .append_query_results([vec![sandbox_events::Model {
             id: 1,
@@ -2907,7 +2911,9 @@ async fn eviction_gives_up_on_a_node_that_never_answers() {
         created_at: Utc::now(),
     };
     let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![row(PUBLIC_ID, None)]])
         .append_query_results([vec![event(1)]])
+        .append_query_results([vec![row(PUBLIC_ID, None)]])
         .append_query_results([vec![row(PUBLIC_ID, None)]])
         .append_query_results([vec![event(2)]])
         .append_query_results([vec![row(PUBLIC_ID, None)]])
@@ -3013,9 +3019,11 @@ fn single(deadline_ms: u64) -> DestroyMode<'static> {
 async fn destroying_a_sandbox_on_an_unreachable_worker_keeps_it() {
     let data_root = unique_data_root("destroy-unreachable");
     let dir = seed_work_dir(&data_root, PUBLIC_ID);
-    // Only the node-name lookup may run; a mark_destroyed would find
-    // no queued result and fail the test with a database error.
+    // Only the removal_pending mark and the node-name lookup may run; a
+    // mark_destroyed would find no queued result and fail the test with a
+    // database error.
     let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![worker_row(3)]])
         .append_query_results([Vec::<temps_entities::nodes::Model>::new()])
         .into_connection();
     let mut provider = FakeProvider::new();
@@ -3052,9 +3060,11 @@ async fn destroying_a_sandbox_on_an_unreachable_worker_keeps_it() {
 async fn retention_keeps_a_sandbox_whose_container_could_not_be_removed() {
     let data_root = unique_data_root("retention-destroy-fails");
     let dir = seed_work_dir(&data_root, PUBLIC_ID);
-    // No query result is queued: marking the row destroyed would fail the
-    // test with a database error instead of the provider's.
-    let db = MockDatabase::new(DatabaseBackend::Postgres).into_connection();
+    // Only the removal_pending mark is queued: marking the row destroyed
+    // would fail the test with a database error instead of the provider's.
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![row(PUBLIC_ID, None)]])
+        .into_connection();
     let mut provider = FakeProvider::new();
     provider.fail_destroy = true;
     let (service, _) = build_service(db, provider, data_root.clone());
@@ -3085,6 +3095,7 @@ async fn retention_keeps_a_sandbox_whose_container_could_not_be_removed() {
 async fn destroying_a_sandbox_on_a_frozen_worker_gives_up_and_keeps_it() {
     let data_root = unique_data_root("destroy-frozen");
     let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![worker_row(3)]])
         .append_query_results([Vec::<temps_entities::nodes::Model>::new()])
         .into_connection();
     let attempts = Arc::new(AtomicUsize::new(0));
@@ -3112,6 +3123,7 @@ async fn destroying_a_sandbox_on_a_frozen_worker_gives_up_and_keeps_it() {
 async fn destroying_a_sandbox_on_a_reachable_worker_marks_it_destroyed() {
     let data_root = unique_data_root("destroy-worker-ok");
     let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![worker_row(3)]])
         .append_query_results([vec![destroyed_event()]])
         .append_query_results([vec![worker_row(3)]])
         .into_connection();
@@ -4628,8 +4640,10 @@ async fn destroy_sandbox_nullify_failure_does_not_fail_destroy() {
     let data_root = unique_data_root("nullify-fail");
     let dir = seed_work_dir(&data_root, PUBLIC_ID);
 
-    // SandboxService DB: three queries for destroy path
+    // SandboxService DB: four queries for destroy path
     let sandbox_db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![row(PUBLIC_ID, None)]])
+        // mark_removal_pending update (RETURNING)
         .append_query_results([vec![row(PUBLIC_ID, None)]])
         .append_query_results([vec![sandbox_events::Model {
             id: 1,

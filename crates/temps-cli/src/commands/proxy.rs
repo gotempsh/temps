@@ -493,6 +493,17 @@ impl ProxyCommand {
         // ACK. This process reloads the same routes but its reload count is
         // unrelated to the one workers see, so it must never write that row.
         route_table.set_route_generation_role(temps_routes::RouteGenerationRole::Local);
+        // Report which route changes this process has applied, so a drain or
+        // deploy in the console process stops a retired replica only once
+        // this proxy no longer routes to it, and a missed route NOTIFY is
+        // recovered within seconds. Built before the first route load so
+        // that load is counted; started below. Kept alive on the stack: its
+        // Drop stops the loop.
+        let route_ack = temps_routes::proxy_route_ack::ProxyRouteAck::new(
+            route_table.clone(),
+            db.clone(),
+            gethostname::gethostname().to_string_lossy().into_owned(),
+        );
 
         // Split topology (ADR-017): this process never runs the Traefik label
         // discovery watcher — `temps serve` owns the single writer per Docker
@@ -683,6 +694,8 @@ impl ProxyCommand {
             temps_routes::RouteReloadSubscriber::new(route_table.clone(), queue.clone());
         // start() calls tokio::spawn, so it must run inside the runtime context.
         rt.block_on(async { route_reload_subscriber.start() });
+        // start() calls tokio::spawn, so it must run inside the runtime context.
+        rt.block_on(async { route_ack.start() });
 
         // Wire the admin gate from boot-time config (env vars take precedence,
         // else the `settings` DB row). This 404s requests to admin/management

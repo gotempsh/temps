@@ -443,6 +443,174 @@ async fn test_list_api_keys_empty() {
 
     assert_eq!(response.total, 0);
     assert_eq!(response.api_keys.len(), 0);
+    assert_eq!(
+        response.summary,
+        ApiKeySummary {
+            expiring_soon_days: API_KEY_EXPIRING_SOON_DAYS,
+            ..ApiKeySummary::default()
+        }
+    );
+}
+
+async fn insert_api_key_with_state(
+    db: &Arc<DbConnection>,
+    user_id: i32,
+    name: &str,
+    is_active: bool,
+    expires_at: Option<UtcDateTime>,
+) -> api_keys::Model {
+    let key = create_test_api_key(db, user_id, name, "reader").await;
+    let mut active: api_keys::ActiveModel = key.into();
+    active.is_active = Set(is_active);
+    active.expires_at = Set(expires_at);
+    active.update(db.as_ref()).await.unwrap()
+}
+
+#[test]
+fn api_key_summary_total_is_the_sum_of_its_statuses() {
+    let summary = ApiKeySummary {
+        active: 4,
+        expired: 2,
+        inactive: 1,
+        expiring_soon: 3,
+        expiring_soon_days: API_KEY_EXPIRING_SOON_DAYS,
+    };
+    // `expiring_soon` is part of `active`, so it is not added again.
+    assert_eq!(summary.total(), 7);
+    let saturated = ApiKeySummary {
+        active: u64::MAX,
+        expired: 1,
+        ..ApiKeySummary::default()
+    };
+    assert_eq!(saturated.total(), u64::MAX);
+}
+
+#[test]
+fn api_key_status_follows_expiry_before_the_active_flag() {
+    let now = Utc::now();
+    let past = Some(now - Duration::days(1));
+    let soon = Some(now + Duration::days(2));
+    let later = Some(now + Duration::days(API_KEY_EXPIRING_SOON_DAYS + 1));
+
+    assert_eq!(ApiKeyStatus::at(true, past, now), ApiKeyStatus::Expired);
+    assert_eq!(ApiKeyStatus::at(false, past, now), ApiKeyStatus::Expired);
+    // Validation accepts only `expires_at > now`, so the instant itself is expired.
+    assert_eq!(
+        ApiKeyStatus::at(true, Some(now), now),
+        ApiKeyStatus::Expired
+    );
+    assert_eq!(ApiKeyStatus::at(true, soon, now), ApiKeyStatus::Active);
+    assert_eq!(ApiKeyStatus::at(true, None, now), ApiKeyStatus::Active);
+    assert_eq!(ApiKeyStatus::at(false, later, now), ApiKeyStatus::Inactive);
+
+    assert!(api_key_expiring_soon(ApiKeyStatus::Active, soon, now));
+    assert!(!api_key_expiring_soon(ApiKeyStatus::Active, later, now));
+    assert!(!api_key_expiring_soon(ApiKeyStatus::Active, None, now));
+    // Expired and deactivated keys are not "expiring soon".
+    assert!(!api_key_expiring_soon(ApiKeyStatus::Expired, past, now));
+    assert!(!api_key_expiring_soon(ApiKeyStatus::Inactive, soon, now));
+}
+
+#[tokio::test]
+async fn test_list_api_keys_reports_status_and_summary_across_all_pages() {
+    let (db, api_key_service, user) = setup_test_env().await;
+    let now = Utc::now();
+
+    // Oldest first, so the newest-first page 1 holds the last two.
+    insert_api_key_with_state(
+        &db.db,
+        user.id,
+        "expired-1",
+        true,
+        Some(now - Duration::days(2)),
+    )
+    .await;
+    insert_api_key_with_state(
+        &db.db,
+        user.id,
+        "expired-2",
+        true,
+        Some(now - Duration::days(1)),
+    )
+    .await;
+    insert_api_key_with_state(
+        &db.db,
+        user.id,
+        "inactive-1",
+        false,
+        Some(now + Duration::days(200)),
+    )
+    .await;
+    insert_api_key_with_state(
+        &db.db,
+        user.id,
+        "active-1",
+        true,
+        Some(now + Duration::days(200)),
+    )
+    .await;
+    insert_api_key_with_state(
+        &db.db,
+        user.id,
+        "soon-1",
+        true,
+        Some(now + Duration::days(2)),
+    )
+    .await;
+
+    // Another user's keys never reach the counts.
+    let other = users::ActiveModel {
+        email: Set(format!("other_{}@example.com", uuid::Uuid::new_v4())),
+        name: Set("Other User".to_string()),
+        email_verified: Set(true),
+        created_at: Set(now),
+        updated_at: Set(now),
+        mfa_enabled: Set(false),
+        ..Default::default()
+    }
+    .insert(db.db.as_ref())
+    .await
+    .unwrap();
+    insert_api_key_with_state(
+        &db.db,
+        other.id,
+        "other-expired",
+        true,
+        Some(now - Duration::days(1)),
+    )
+    .await;
+
+    let page1 = api_key_service.list_api_keys(user.id, 1, 2).await.unwrap();
+    assert_eq!(page1.total, 5);
+    assert_eq!(page1.api_keys.len(), 2);
+    assert_eq!(
+        page1.summary,
+        ApiKeySummary {
+            active: 2,
+            expired: 2,
+            inactive: 1,
+            expiring_soon: 1,
+            expiring_soon_days: API_KEY_EXPIRING_SOON_DAYS,
+        },
+        "the summary counts every key, not the returned page"
+    );
+    assert_eq!(page1.api_keys[0].name, "soon-1");
+    assert_eq!(page1.api_keys[0].status, ApiKeyStatus::Active);
+    assert!(page1.api_keys[0].expiring_soon);
+    assert_eq!(page1.api_keys[1].name, "active-1");
+    assert!(!page1.api_keys[1].expiring_soon);
+
+    let page3 = api_key_service.list_api_keys(user.id, 3, 2).await.unwrap();
+    assert_eq!(page3.api_keys.len(), 1);
+    assert_eq!(page3.api_keys[0].name, "expired-1");
+    assert_eq!(page3.api_keys[0].status, ApiKeyStatus::Expired);
+    assert!(page3.api_keys[0].is_active, "still enabled, but expired");
+    assert!(!page3.api_keys[0].expiring_soon);
+    assert_eq!(page3.summary, page1.summary);
+
+    let page2 = api_key_service.list_api_keys(user.id, 2, 2).await.unwrap();
+    assert_eq!(page2.api_keys[0].name, "inactive-1");
+    assert_eq!(page2.api_keys[0].status, ApiKeyStatus::Inactive);
 }
 
 // API Key Retrieval Tests

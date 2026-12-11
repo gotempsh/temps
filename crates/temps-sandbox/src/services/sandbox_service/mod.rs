@@ -62,6 +62,7 @@ mod egress;
 mod lifecycle;
 mod links;
 mod node_placement;
+mod pending_removal;
 mod preview;
 mod reconcile;
 mod records;
