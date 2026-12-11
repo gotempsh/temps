@@ -9,8 +9,8 @@ use temps_config::ConfigServiceError;
 #[derive(Debug, thiserror::Error)]
 pub enum PublicReachError {
     #[error(
-        "no reachability observer is configured; set its URL with \
-         PUT /api/system/public-reach/observer before measuring"
+        "no reachability observer is configured; set its URL under Settings → Public \
+         reachability (or with PUT /api/system/public-reach/observer) before measuring"
     )]
     NotConfigured,
     #[error(
