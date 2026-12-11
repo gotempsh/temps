@@ -548,6 +548,13 @@ impl ScreenshotProvider for LocalScreenshotProvider {
     }
 
     async fn check_availability(&self) -> ScreenshotResult<()> {
+        // A launch already known to be failing still holds the lock: answer
+        // with its reason now, before any install wait, as the probe would.
+        if let Some(reason) =
+            known_failure_behind_held_lock(&CHROME_LAUNCH_LOCK, &CHROME_UNAVAILABLE)
+        {
+            return Err(ScreenshotError::ChromeError(still_running_message(&reason)));
+        }
         // Installing is its own step with its own wait: a first-use download
         // takes longer than a launch, and the launch timeout below would
         // otherwise blame missing shared libraries for it.
@@ -753,6 +760,16 @@ where
     );
     report_chrome_unavailable(status, &message);
     Err(ScreenshotError::ChromeError(message))
+}
+
+/// The recorded failure when a launch or capture holds `lock` and Chrome is
+/// already known to be failing; `None` when the lock is free or nothing has
+/// failed. See [`probe_chrome_launch`] for why that holder is not waited for.
+fn known_failure_behind_held_lock(lock: &AsyncMutex<()>, status: &ChromeStatus) -> Option<String> {
+    if lock.try_lock().is_ok() {
+        return None;
+    }
+    status.failure_reason()
 }
 
 /// The answer given while an earlier launch that already failed its check
