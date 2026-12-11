@@ -403,6 +403,23 @@ fn event_type_breakdown_sql(level_expr: &str) -> String {
     )
 }
 
+/// One `query_property_timeline` item. The referrer column groups on the raw
+/// empty key ([`property_column_expr`]); the "Direct" label is applied here,
+/// as in the breakdown, so both responses name the no-referrer bucket alike.
+fn timeline_item(
+    bucket_ms: i64,
+    value: String,
+    count: u64,
+    is_referrer: bool,
+) -> PropertyTimelineItem {
+    PropertyTimelineItem {
+        // Match Timescale impl: ISO-8601 with timezone (`to_rfc3339`).
+        timestamp: from_unix_milli(bucket_ms).to_rfc3339(),
+        value: crate::services::referrer_scope::label_if_referrer(is_referrer, value),
+        count: count as i64,
+    }
+}
+
 /// Build the `query_property_breakdown` SQL. `col`/`sentinel` come from the
 /// allowlisted [`property_column_expr`] and `count_sql` from [`count_expr_str`]
 /// — all three are fixed strings, never raw user input.
@@ -897,6 +914,11 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
         if exclude_self_referrals {
             query = query.bind(&site_hosts);
         }
+        if let Some(size) =
+            crate::services::referrer_scope::ch_max_query_size_for(&sql, &site_hosts)
+        {
+            query = query.with_setting("max_query_size", size.to_string());
+        }
         let rows = query
             .bind(q.limit as u32)
             .fetch_all::<BreakdownRow>()
@@ -925,6 +947,7 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
         let (col, sentinel) = property_column_expr(q.group_by_column.clone());
         let count_sql = count_expr_str(&q.aggregation_level);
         let group_by_str = q.group_by_column.as_str().to_string();
+        let is_referrer = matches!(q.group_by_column, PropertyColumn::ReferrerHostname);
 
         // Bucket auto-detection mirrors the Postgres impl so dashboards
         // pick the same granularity at the same range widths.
@@ -1002,12 +1025,7 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
             bucket_size: bucket_label,
             items: rows
                 .into_iter()
-                .map(|r| PropertyTimelineItem {
-                    // Match Timescale impl: ISO-8601 with timezone (`to_rfc3339`).
-                    timestamp: from_unix_milli(r.bucket_ms).to_rfc3339(),
-                    value: r.value,
-                    count: r.count as i64,
-                })
+                .map(|r| timeline_item(r.bucket_ms, r.value, r.count, is_referrer))
                 .collect(),
         })
     }
@@ -2996,6 +3014,19 @@ mod tests {
         assert!(on.find("arrayExists").unwrap() < on.find("LIMIT ?").unwrap());
     }
 
+    /// The referrer timeline groups on the raw empty key like the breakdown,
+    /// so it must label that bucket "Direct" too; other columns pass through.
+    #[test]
+    fn timeline_item_labels_only_the_empty_referrer_key() {
+        assert_eq!(timeline_item(0, String::new(), 3, true).value, "Direct");
+        assert_eq!(
+            timeline_item(0, "google.com".into(), 3, true).value,
+            "google.com"
+        );
+        assert_eq!(timeline_item(0, String::new(), 3, false).value, "");
+        assert_eq!(timeline_item(0, "Unknown".into(), 3, false).count, 3);
+    }
+
     #[test]
     fn referrer_breakdown_groups_on_empty_key_not_a_label() {
         let (col, sentinel) = property_column_expr(PropertyColumn::ReferrerHostname);
@@ -3311,6 +3342,129 @@ mod tests {
             .await
             .expect("breakdown");
         assert_custom_events_only(&breakdown);
+    }
+
+    /// Postgres stand-in answering the two project-host lookups of one
+    /// referrer breakdown per `(custom, environment)` pair.
+    fn site_hosts_db(rounds: Vec<(Vec<String>, Vec<String>)>) -> Arc<sea_orm::DatabaseConnection> {
+        let rows = |domains: Vec<String>| {
+            domains
+                .into_iter()
+                .map(|d| {
+                    std::collections::BTreeMap::from([(
+                        "domain".to_string(),
+                        sea_orm::Value::from(d),
+                    )])
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres);
+        for (custom, env) in rounds {
+            db = db.append_query_results([rows(custom), rows(env)]);
+        }
+        Arc::new(db.into_connection())
+    }
+
+    /// Referrer breakdown against a real ClickHouse: a sibling host under a
+    /// wildcard custom domain is a self-referral, an outside host is kept, the
+    /// empty key comes back as "Direct" (breakdown and timeline), and a
+    /// project with 20,000 domains still runs: nothing is dropped and the
+    /// inlined host array does not exceed the server's query-size limit.
+    #[tokio::test]
+    async fn ch_referrer_breakdown_drops_same_site_referrers() {
+        let Some((_, client, _container)) = setup_clickhouse().await else {
+            println!("SKIPPED: ClickHouse container unavailable — this test asserted NOTHING");
+            return;
+        };
+        let at = (Utc::now() - Duration::minutes(10)).timestamp_millis();
+        let rows: Vec<SeedRow> = [
+            "blog.example.test",
+            "search.example.invalid",
+            "",
+            "app.example.test",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(n, referrer)| {
+            let mut row = make_row(
+                n as i64 + 1,
+                78,
+                &format!("s-{n}"),
+                Some(n as i32 + 1),
+                "page_view",
+                "page_view",
+                at,
+            );
+            row.hostname = "app.example.test".into();
+            row.referrer_hostname = (*referrer).into();
+            row
+        })
+        .collect();
+        insert_rows(&client, &rows).await;
+
+        let wildcard = vec!["*.example.test".to_string()];
+        let mut many: Vec<String> = (0..20_000)
+            .map(|i| format!("site-{i:05}.example.invalid"))
+            .collect();
+        many.extend(wildcard.clone());
+        let backend = ClickHouseEventsBackend::new(
+            Arc::clone(&client),
+            site_hosts_db(vec![(wildcard, Vec::new()), (Vec::new(), many)]),
+        );
+        let spec = || {
+            PropertyBreakdownSpec::new(
+                full_range(),
+                project_scope(78),
+                None,
+                PropertyColumn::ReferrerHostname,
+                "events",
+                Some(20),
+                None,
+            )
+        };
+        for case in ["wildcard", "20k hosts"] {
+            let breakdown = backend
+                .query_property_breakdown(spec())
+                .await
+                .unwrap_or_else(|e| panic!("{case}: breakdown failed: {e}"));
+            let mut values: Vec<(String, i64)> = breakdown
+                .items
+                .iter()
+                .map(|i| (i.value.clone(), i.count))
+                .collect();
+            values.sort();
+            assert_eq!(
+                values,
+                vec![
+                    ("Direct".to_string(), 1),
+                    ("search.example.invalid".to_string(), 1)
+                ],
+                "{case}"
+            );
+        }
+
+        let timeline = backend
+            .query_property_timeline(PropertyTimelineSpec {
+                range: full_range(),
+                scope: project_scope(78),
+                event_name: None,
+                group_by_column: PropertyColumn::ReferrerHostname,
+                aggregation_level: "events".to_string(),
+                bucket_size: Some("1 hour".to_string()),
+                include_crawlers: false,
+            })
+            .await
+            .expect("timeline");
+        assert!(
+            timeline.items.iter().any(|i| i.value == "Direct"),
+            "{:?}",
+            timeline.items
+        );
+        assert!(
+            timeline.items.iter().all(|i| !i.value.is_empty()),
+            "{:?}",
+            timeline.items
+        );
     }
 
     /// Same seed and expectation as

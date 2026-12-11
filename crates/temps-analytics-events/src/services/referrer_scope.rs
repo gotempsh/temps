@@ -25,29 +25,58 @@ use super::events_service::EventsError;
 /// real hostname can never merge into it.
 pub const NO_REFERRER_LABEL: &str = "Direct";
 
-/// Upper bound on hosts bound into one query.
-const MAX_SITE_HOSTS: usize = 500;
-
-/// Lowercase and strip trailing dots, matching `is_same_site`'s normalisation.
+/// Lowercase, strip trailing dots and a leading wildcard label, matching
+/// `is_same_site`'s normalisation. A custom domain may be a wildcard
+/// (`*.example.test`); its site is the base host, since every host it serves
+/// is a subdomain of it.
 fn normalize(host: &str) -> String {
-    host.trim().trim_end_matches('.').to_ascii_lowercase()
+    let host = host.trim().trim_end_matches('.');
+    let host = host.strip_prefix("*.").unwrap_or(host);
+    host.to_ascii_lowercase()
 }
 
-/// Normalise, drop empties, de-duplicate and cap a list of site hosts.
+/// Normalise, drop empties and de-duplicate a list of site hosts, then drop
+/// every host that is a subdomain of another listed host.
+///
+/// Dropping those is exact, not a cap: a referrer that is the same site as
+/// `app.example.test` is the same site as `example.test` (equal, a subdomain,
+/// or a parent of it), so `example.test` alone excludes it. No host is ever
+/// discarded for size; the list covers every configured domain.
 pub fn normalize_site_hosts<I, S>(hosts: I) -> Vec<String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let mut out: Vec<String> = hosts
+    let mut all: Vec<String> = hosts
         .into_iter()
         .map(|h| normalize(h.as_ref()))
         .filter(|h| !h.is_empty())
         .collect();
-    out.sort();
-    out.dedup();
-    out.truncate(MAX_SITE_HOSTS);
-    out
+    all.sort();
+    all.dedup();
+    let set: std::collections::HashSet<&str> = all.iter().map(String::as_str).collect();
+    // A host is redundant when a suffix after one of its dots (a parent
+    // domain) is itself listed: O(labels) per host, linear overall.
+    let redundant = |host: &str| {
+        host.match_indices('.')
+            .any(|(i, _)| set.contains(&host[i + 1..]))
+    };
+    all.iter().filter(|h| !redundant(h)).cloned().collect()
+}
+
+/// ClickHouse's default `max_query_size` (bytes of query text it will parse).
+const CH_DEFAULT_MAX_QUERY_SIZE: usize = 262_144;
+
+/// The `max_query_size` a ClickHouse query needs once `hosts` are inlined
+/// into `sql` as an `Array(String)` literal, or `None` when the default is
+/// enough. The client inlines binds into the query text, so a project with
+/// thousands of domains would otherwise fail to parse instead of being
+/// filtered. Upper bound: every byte escaped, plus quotes and a comma each.
+pub fn ch_max_query_size_for(sql: &str, hosts: &[String]) -> Option<usize> {
+    let hosts_bytes: usize = hosts.iter().map(|h| 2 * h.len() + 3).sum();
+    // `[` `]` plus headroom for the query's other small, fixed-width binds.
+    let needed = sql.len() + hosts_bytes + 2 + 4096;
+    (needed > CH_DEFAULT_MAX_QUERY_SIZE).then_some(needed)
 }
 
 /// True when `referrer` is the same site as any of `site_hosts`.
@@ -177,15 +206,88 @@ mod tests {
     }
 
     #[test]
-    fn normalize_dedups_lowercases_and_caps() {
+    fn normalize_dedups_and_lowercases() {
         assert_eq!(
             hosts(&["Example.Test.", "example.test", ""]),
             vec!["example.test".to_string()]
         );
-        let many: Vec<String> = (0..MAX_SITE_HOSTS + 50)
-            .map(|i| format!("h{i}.test"))
+    }
+
+    /// No host is dropped for size: with 550 sibling domains configured, a
+    /// referral from the last one to the first is still excluded.
+    #[test]
+    fn every_configured_host_is_kept_past_any_count() {
+        let many: Vec<String> = (0..550).map(|i| format!("h{i:03}.test")).collect();
+        let h = normalize_site_hosts(&many);
+        assert_eq!(h.len(), 550);
+        assert!(is_self_referral("h549.test", &h));
+        assert!(is_self_referral("www.h549.test", &h));
+    }
+
+    /// A wildcard custom domain is the site of every host under it.
+    #[test]
+    fn wildcard_domain_covers_its_subdomains() {
+        let h = hosts(&["*.example.test"]);
+        assert_eq!(h, vec!["example.test".to_string()]);
+        // Event on app.example.test, referred by blog.example.test: the
+        // per-event hostname alone does not match a sibling, the wildcard does.
+        assert!(!temps_analytics::is_same_site(
+            "blog.example.test",
+            "app.example.test"
+        ));
+        assert!(is_self_referral("blog.example.test", &h));
+        assert!(!is_self_referral("example.test.evil.invalid", &h));
+        assert!(!is_self_referral("notexample.test", &h));
+    }
+
+    /// Dropping subdomains of a listed host is exact: for every referrer, the
+    /// reduced list decides the same as the full one.
+    #[test]
+    fn folding_subdomains_into_a_listed_parent_is_exact() {
+        let raw = [
+            "example.test",
+            "app.example.test",
+            "a.b.example.test",
+            "*.other.test",
+            "x.other.test",
+            "solo.invalid",
+            "deep.solo.invalid",
+        ];
+        let reduced = hosts(&raw);
+        assert_eq!(reduced, vec!["example.test", "other.test", "solo.invalid"]);
+        let full: Vec<String> = raw.iter().map(|h| normalize(h)).collect();
+        for referrer in [
+            "example.test",
+            "b.example.test",
+            "z.a.b.example.test",
+            "test",
+            "other.test",
+            "y.other.test",
+            "invalid",
+            "deep.solo.invalid",
+            "solo.invalid",
+            "notexample.test",
+            "google.com",
+            "",
+        ] {
+            assert_eq!(
+                is_self_referral(referrer, &reduced),
+                is_self_referral(referrer, &full),
+                "referrer {referrer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ch_query_size_is_raised_only_when_the_hosts_need_it() {
+        let sql = "SELECT 1 WHERE NOT has(?, x)";
+        assert_eq!(ch_max_query_size_for(sql, &hosts(&["example.test"])), None);
+        let many: Vec<String> = (0..20_000)
+            .map(|i| format!("host-{i}.example.invalid"))
             .collect();
-        assert_eq!(normalize_site_hosts(many).len(), MAX_SITE_HOSTS);
+        let needed = ch_max_query_size_for(sql, &many).expect("20k hosts exceed the default");
+        let literal: usize = many.iter().map(|h| h.len() + 3).sum();
+        assert!(needed > sql.len() + literal);
     }
 
     #[test]
