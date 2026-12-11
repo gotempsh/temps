@@ -269,7 +269,15 @@ function EnvironmentAddresses({
           }
           asChild
         >
-          <Link to={href}>
+          <Link
+            to={
+              internalOnly
+                ? reachabilityPath(projectSlug, environment.id, {
+                    audience: 'public',
+                  })
+                : href
+            }
+          >
             {reachable
               ? 'Make another address reachable'
               : internalOnly

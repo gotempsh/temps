@@ -183,7 +183,10 @@ test('a domain that resolves only privately reads as internal, not "Unknown · A
   expect(
     view.queryByRole('link', { name: 'Make another address reachable' })
   ).toBeNull()
-  expect(view.getByRole('link', { name: 'Add public address' })).toBeTruthy()
+  // It asks for a public address, not the internal one again.
+  expect(
+    view.getByRole('link', { name: 'Add public address' }).getAttribute('href')
+  ).toContain('audience=public')
 })
 
 test('an internal domain beside a local-only address still offers a public one', async () => {
