@@ -924,14 +924,36 @@ impl StreamWal {
             ),
         })?;
 
+        let record_len = RECORD_HEADER_LEN + payload.len();
         self.pending.extend_from_slice(&len.to_le_bytes());
         self.pending.extend_from_slice(&crc.to_le_bytes());
         self.pending.extend_from_slice(&payload);
-        self.bytes_written += (RECORD_HEADER_LEN + payload.len()) as u64;
+        self.bytes_written += record_len as u64;
         if self.pending.len() >= PENDING_WRITE_BYTES {
-            self.write_pending(AfterWrite::Nothing).await?;
+            if let Err(error) = self.write_pending(AfterWrite::Nothing).await {
+                self.retract_rejected_record(record_len);
+                return Err(error);
+            }
         }
         Ok(())
+    }
+
+    /// Undo the record a failed [`Self::append`] just buffered: the caller is
+    /// told the line was rejected and does not keep it, so the WAL must not
+    /// keep it either. Otherwise every append during a disk-full spell would
+    /// grow `pending` by one record without bound, and the rejected lines
+    /// would reach the file once space returned.
+    ///
+    /// The record is always the last bytes in `pending`. When the failed
+    /// write already put part of it in the file, the rest stays queued: taking
+    /// it back would leave half a record in the middle of the WAL, which
+    /// recovery could not frame past. That leftover is smaller than one
+    /// record, so `pending` stays bounded either way.
+    fn retract_rejected_record(&mut self, record_len: usize) {
+        if let Some(keep) = self.pending.len().checked_sub(record_len) {
+            self.pending.truncate(keep);
+            self.bytes_written = self.bytes_written.saturating_sub(record_len as u64);
+        }
     }
 
     /// Write the buffered records and fsync the underlying file.
@@ -1299,6 +1321,88 @@ mod tests {
         stream.sync().await.expect("the retry succeeds");
         let on_disk = tokio::fs::read(stream.path()).await.expect("read");
         assert_eq!(on_disk, b"cdefXY");
+    }
+
+    /// The caller drops a line whose append failed, so the WAL must not keep
+    /// it: nothing added to `pending`, nothing counted in `bytes_written`.
+    #[tokio::test]
+    async fn a_failed_append_keeps_no_trace_of_the_rejected_record() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal_dir = WalDir::open(dir.path().to_path_buf()).await.expect("open");
+        let mut stream = wal_dir.stream("container-full").await.expect("stream");
+
+        // An earlier write whose caller was cancelled failed with nothing
+        // written; the append finishes it first and gets its error.
+        stream.in_flight = Some(tokio::task::spawn_blocking(|| {
+            (
+                b"earlier".to_vec(),
+                0,
+                Err(std::io::Error::other("no space left on device")),
+            )
+        }));
+        // Accepted records just under the limit, so the next append writes.
+        stream.pending = vec![b'a'; PENDING_WRITE_BYTES - 1];
+        let before_bytes = stream.bytes_written();
+
+        let error = stream
+            .append(&sample_line("container-full", "rejected"))
+            .await
+            .expect_err("the failed write is reported");
+        assert!(error.to_string().contains("no space left"), "{error}");
+        let mut expected = b"earlier".to_vec();
+        expected.extend(vec![b'a'; PENDING_WRITE_BYTES - 1]);
+        assert_eq!(
+            stream.pending, expected,
+            "only bytes accepted before the rejected record remain queued, in order"
+        );
+        assert_eq!(stream.bytes_written(), before_bytes);
+    }
+
+    /// When part of the rejected record already reached the file, its rest
+    /// stays queued so the file never holds half a record mid-stream.
+    #[tokio::test]
+    async fn a_partly_written_rejected_record_is_completed_not_torn() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal_dir = WalDir::open(dir.path().to_path_buf()).await.expect("open");
+        let mut stream = wal_dir.stream("container-torn").await.expect("stream");
+        // A 10-byte record whose first 7 bytes were written.
+        stream.pending = b"xyz".to_vec();
+        stream.bytes_written = 10;
+
+        stream.retract_rejected_record(10);
+
+        assert_eq!(stream.pending, b"xyz");
+        assert_eq!(stream.bytes_written(), 10);
+    }
+
+    /// While the disk stays full every append fails, and `pending` must not
+    /// grow with the ingest rate.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn appends_during_a_disk_full_spell_do_not_grow_the_buffer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal_dir = WalDir::open(dir.path().to_path_buf()).await.expect("open");
+        let mut stream = wal_dir.stream("container-full").await.expect("stream");
+        stream
+            .append(&sample_line("container-full", "accepted"))
+            .await
+            .expect("a small record is buffered without a write");
+        let accepted = stream.pending.clone();
+        let accepted_bytes = stream.bytes_written();
+
+        // Every write to /dev/full fails with ENOSPC.
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .expect("open /dev/full");
+        stream.file = Some(Arc::new(full));
+        let line = sample_line("container-full", &"x".repeat(PENDING_WRITE_BYTES));
+        for _ in 0..100 {
+            stream.append(&line).await.expect_err("the disk is full");
+        }
+
+        assert_eq!(stream.pending, accepted);
+        assert_eq!(stream.bytes_written(), accepted_bytes);
     }
 
     #[tokio::test]
