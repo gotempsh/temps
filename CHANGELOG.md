@@ -5,6 +5,547 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0-beta.68] - 2026-12-11
+
+### Added
+
+- **skills:** Install Temps on a server over SSH step by step instead of setup --ssh ([#2175](https://github.com/gotempsh/temps/issues/2175))
+- **mac-worker:** Run a Mac worker's edge in the Docker app's VM ([#2186](https://github.com/gotempsh/temps/issues/2186))
+- **maturity:** Mark static file hosting Beta and record the v0.1.0 scope ([#2193](https://github.com/gotempsh/temps/issues/2193))
+- **web:** Connect coding agents to plugins, and add plugins on a full page ([#2199](https://github.com/gotempsh/temps/issues/2199))
+- **skills:** Make the install guide self-contained and stop first deploys crashing ([#2196](https://github.com/gotempsh/temps/issues/2196))
+- **cloud:** Give a hosted control plane its address from the bootstrap file ([#2207](https://github.com/gotempsh/temps/issues/2207))
+- **status-page:** Keep monitors healthy on any application answer below 500, with configurable status codes ([#2229](https://github.com/gotempsh/temps/issues/2229))
+- **skills:** Help the user create a server at a cloud provider when installing Temps ([#2241](https://github.com/gotempsh/temps/issues/2241))
+- **plugins:** Let a plugin read any API data an administrator grants, per permission and project ([#2247](https://github.com/gotempsh/temps/issues/2247))
+- **deployments:** Remove what older versions left in /tmp once it is proven disposable ([#2244](https://github.com/gotempsh/temps/issues/2244))
+- **skills:** Ask who may reach a server install: the internet, Tailscale or another private network ([#2252](https://github.com/gotempsh/temps/issues/2252))
+- **api:** Expose whether a service container can use cluster DNS in the CLI and console clients
+- **status-page:** Report whether visitors can reach an app beside whether it answers
+- **web:** Show Up and Reachable as two statuses, and always show the Domains row
+- **ingress:** An address whose certificate is missing or expired shows as not reachable
+- **cli:** Restart the services running the old binary after temps upgrade
+- **ai-gateway:** Let deployment tokens list the models their project may use ([#2318](https://github.com/gotempsh/temps/issues/2318))
+- **sandbox:** Let project members open the project's workspaces through team grants ([#2309](https://github.com/gotempsh/temps/issues/2309))
+- **sandbox:** Give project-attached workspaces TEMPS_API_URL and TEMPS_API_TOKEN ([#2310](https://github.com/gotempsh/temps/issues/2310))
+- **teams:** Let a project's owners share it with people directly ([#2336](https://github.com/gotempsh/temps/issues/2336))
+- **backup:** Back up, restore and download one project's database on a shared server ([#2342](https://github.com/gotempsh/temps/issues/2342))
+- **platform:** Report the running Temps version to any signed-in caller ([#2346](https://github.com/gotempsh/temps/issues/2346))
+- **deployments:** Honour the stop timeout when a deployment is stopped, paused or restarted ([#2347](https://github.com/gotempsh/temps/issues/2347))
+- **projects:** Say which of the listed projects are online in GET /projects ([#2350](https://github.com/gotempsh/temps/issues/2350))
+- **web:** One filter bar for proxy logs and visitors ([#2340](https://github.com/gotempsh/temps/issues/2340))
+- **sandbox:** Name the creator of a workspace shared with the caller ([#2353](https://github.com/gotempsh/temps/issues/2353))
+- **sandbox:** Attach a project to a sandbox created without one ([#2355](https://github.com/gotempsh/temps/issues/2355))
+- **ai-gateway:** Let a project's members read its own AI usage and limits ([#2354](https://github.com/gotempsh/temps/issues/2354))
+- **error-tracking:** Durable ingest, release-aware resolution, git issue automation and Android symbolication ([#2313](https://github.com/gotempsh/temps/issues/2313))
+- **analytics:** An agent-ready analytics API built on deploys, errors, revenue and flags ([#2315](https://github.com/gotempsh/temps/issues/2315))
+- **web:** Open the welcome on a one-click deploy, configuration after ([#2372](https://github.com/gotempsh/temps/issues/2372))
+- **web:** Show each sidebar row's health as a green, amber or red dot ([#2376](https://github.com/gotempsh/temps/issues/2376))
+- **dns:** Scope a DNS provider to a subdomain, create the HTTP-01 A record, and fix the reachability submit ([#2368](https://github.com/gotempsh/temps/issues/2368))
+- **tls:** Prefer post-quantum hybrid key exchange (X25519MLKEM768) on Temps' TLS connections ([#2222](https://github.com/gotempsh/temps/issues/2222))
+- **auth:** Issue permission-limited API keys for other users ([#2378](https://github.com/gotempsh/temps/issues/2378))
+- **web:** Create an API key on one page, with links that prefill it safely ([#2380](https://github.com/gotempsh/temps/issues/2380))
+
+### Build
+
+- **deployments:** Drop the rand dependency the cron replica choice no longer uses
+- **api:** Regenerate the OpenAPI clients after merging main
+- **api:** Regenerate clients for the heartbeat's overlay observation stamp
+- **deps:** Bump the web-minor-patch group in /web with 12 updates
+- **deps:** Bump the github-actions-minor-patch group with 3 updates
+- **deps:** Bump the cargo-minor-patch group with 8 updates ([#2330](https://github.com/gotempsh/temps/issues/2330))
+- **deps:** Accept RUSTSEC-2026-0374 for compile-time-only basic-toml ([#2345](https://github.com/gotempsh/temps/issues/2345))
+
+### CI
+
+- **shield:** Run the nightly JA4 fuzz job on the nightly toolchain ([#2181](https://github.com/gotempsh/temps/issues/2181))
+- **release:** Build while the tests run, and stop emulating the sandbox helpers ([#2221](https://github.com/gotempsh/temps/issues/2221))
+- Run golden container-create tests on every PR and make the E2E checks strict ([#2224](https://github.com/gotempsh/temps/issues/2224))
+- Let a musl build without a cache finish, and stop evicting its cache ([#2239](https://github.com/gotempsh/temps/issues/2239))
+
+### Documentation
+
+- **release:** Bring the v0.1.0 notes in line with the scope decisions ([#2194](https://github.com/gotempsh/temps/issues/2194))
+- **readme:** Run the CLI from its release channel, not a stale version ([#2210](https://github.com/gotempsh/temps/issues/2210))
+- **migrate:** Add the worker and data cutover to the import guide ([#2215](https://github.com/gotempsh/temps/issues/2215))
+- **skills:** Split the install guide per target and script its checks ([#2236](https://github.com/gotempsh/temps/issues/2236))
+- **agents:** Agents see their pull requests through and auto-merge only the ones that are safe ([#2272](https://github.com/gotempsh/temps/issues/2272))
+- **managed-services:** Say cluster membership changes reach linked apps only on redeploy
+- **managed-services:** Say when a switchover can still return 25006 and how to retry
+- **postgres-ha:** Document the endpoint's host firewall rule, POSTGRES_HOST/PORT and member changes
+- **backup:** Say a schedule turns archiving on only for a WAL-G backed PostgreSQL
+- **backup:** Document the cron year field and when a point in time becomes recoverable
+- **backup:** Name the pg_dumpall fallback and what it dumps
+- **adr:** Amend ADR-068 D4 and ADR-096 for Up and Reachable as two statuses
+- **api:** Say what the reach summary's reason and unknown state mean, and what reachability does not judge
+- **status-page:** Say when reachable is missing, when a status page counts an outage and what Down means
+- **network:** State that the overlay unicast plan expects each peer once
+- **skills:** Regenerate the command references for the new Promote description
+- **api:** Describe how observation stamps are ordered instead of linking the Rust module
+- **skills:** Retire add-react-analytics and fix the Temps-deployed observability path ([#2366](https://github.com/gotempsh/temps/issues/2366))
+- **adr:** PostgreSQL HA apps reach the primary only through the stable endpoint ([#2367](https://github.com/gotempsh/temps/issues/2367))
+- **agents:** Never delete data selected by a value someone else can share or assert ([#2365](https://github.com/gotempsh/temps/issues/2365))
+
+### Fixed
+
+- Cloudflare tunnel token link, worker placement for project databases, Mac worker service relays ([#2173](https://github.com/gotempsh/temps/issues/2173))
+- **domains:** Complete DNS-01 challenges through the zone's DNS provider automatically ([#2171](https://github.com/gotempsh/temps/issues/2171))
+- **domains:** Clean up an ACME TXT record whose create outcome was unknown ([#2177](https://github.com/gotempsh/temps/issues/2177))
+- **web:** Pin ws to 8.23.1 for GHSA-37g9-w4hg-h9qr ([#2180](https://github.com/gotempsh/temps/issues/2180))
+- **node-agent:** Close a relayed connection once its client has gone ([#2178](https://github.com/gotempsh/temps/issues/2178))
+- **deployer:** Explain a runtime-health coordination volume that names a missing directory ([#2185](https://github.com/gotempsh/temps/issues/2185))
+- **node-agent:** End a relayed connection at once when its client resets ([#2188](https://github.com/gotempsh/temps/issues/2188))
+- **reachability:** Answer an environment's reachability without waiting on every probe ([#2179](https://github.com/gotempsh/temps/issues/2179))
+- **ingress,mac-worker:** Free a cancelled undo's environment and keep relay answers after a write error ([#2189](https://github.com/gotempsh/temps/issues/2189))
+- **domains:** Stop DNS-01 cleanup from losing or deleting TXT records it does not own ([#2183](https://github.com/gotempsh/temps/issues/2183))
+- Close gaps in running Temps through project-scoped keys and deployment tokens ([#2182](https://github.com/gotempsh/temps/issues/2182))
+- Cut server memory growth from batch-insert statement caches, shrink the default pool, raise the open-file limit ([#2190](https://github.com/gotempsh/temps/issues/2190))
+- Control-plane backups on shared clusters, node alarms that never closed, environments left busy by a cancelled run ([#2197](https://github.com/gotempsh/temps/issues/2197))
+- **preview-gateway:** Explain a turned-off gateway and keep its setting when another section is malformed ([#2191](https://github.com/gotempsh/temps/issues/2191))
+- **status-page:** Stop showing a healthy background worker as Degraded, then Down ([#2206](https://github.com/gotempsh/temps/issues/2206))
+- **mariadb:** Stream binlog archiving to S3 so it no longer holds whole segments in memory ([#2208](https://github.com/gotempsh/temps/issues/2208))
+- **alarms:** Close backup and failover alarms once their condition ends ([#2203](https://github.com/gotempsh/temps/issues/2203))
+- **providers:** List every PostgreSQL database when one cannot be measured, and say why a listing fails ([#2204](https://github.com/gotempsh/temps/issues/2204))
+- Bound memory of image uploads and of backup and scan containers ([#2209](https://github.com/gotempsh/temps/issues/2209))
+- **sandbox:** Let sandboxes reach their project's S3 storage ([#2195](https://github.com/gotempsh/temps/issues/2195))
+- Fail MariaDB dumps that did not complete, and stop abandoned dump containers ([#2212](https://github.com/gotempsh/temps/issues/2212))
+- **backup:** Reach the control plane's database when Temps runs in Docker ([#2214](https://github.com/gotempsh/temps/issues/2214))
+- **skills:** Keep the console off public HTTP and fix problems from real agent installs ([#2213](https://github.com/gotempsh/temps/issues/2213))
+- **web:** Give Docker Compose install commands that work on distribution Docker ([#2211](https://github.com/gotempsh/temps/issues/2211))
+- **import:** Plan only what an import creates and let it not start the app ([#2216](https://github.com/gotempsh/temps/issues/2216))
+- **domains:** Refuse a hostname the console took while it was being claimed ([#2217](https://github.com/gotempsh/temps/issues/2217))
+- **ai-gateway:** Count every streamed request and hold budget for running ones ([#2220](https://github.com/gotempsh/temps/issues/2220))
+- **nodes:** Record a worker's label changes in the audit log ([#2219](https://github.com/gotempsh/temps/issues/2219))
+- **deployments:** Send app telemetry to the public ingress when one is set ([#2223](https://github.com/gotempsh/temps/issues/2223))
+- **git:** Refuse unsafe clone URLs returned by a Git provider ([#2231](https://github.com/gotempsh/temps/issues/2231))
+- **cli,web:** Replace a rejected MCP key, and start onboarding from setup's domain ([#2230](https://github.com/gotempsh/temps/issues/2230))
+- **deployments:** Keep external images and static bundles within their project ([#2232](https://github.com/gotempsh/temps/issues/2232))
+- **skills:** Leave sign-in and destructive commands to the person and bound what agents read ([#2227](https://github.com/gotempsh/temps/issues/2227))
+- **deployer:** Deploy and build on hosts with Docker's default bridge disabled ([#2225](https://github.com/gotempsh/temps/issues/2225))
+- **upgrade:** Offer a newer beta to a nightly build, and stop offering older nightlies to a beta ([#2228](https://github.com/gotempsh/temps/issues/2228))
+- **nodes:** Let an operator approve the labels a worker asks for ([#2237](https://github.com/gotempsh/temps/issues/2237))
+- **runtime-health:** Count any HTTP answer below 500 as healthy ([#2240](https://github.com/gotempsh/temps/issues/2240))
+- **revenue:** Show the webhook URL before asking for the signing secret ([#2238](https://github.com/gotempsh/temps/issues/2238))
+- **proxy:** Let Temps' internal address and allowed hosts through the unused-hostname 404 ([#2234](https://github.com/gotempsh/temps/issues/2234))
+- **domains:** Stop two DNS-01 setups of one order from losing record IDs ([#2245](https://github.com/gotempsh/temps/issues/2245))
+- **deployments:** Keep checkouts and build contexts on disk, and remove them when the deployment ends ([#2226](https://github.com/gotempsh/temps/issues/2226))
+- **web:** Require dompurify 3.5.0 for GHSA-hrxw-jjj6-2g2j ([#2246](https://github.com/gotempsh/temps/issues/2246))
+- **deployer:** Keep Compose volumes from the repository after the checkout is removed ([#2235](https://github.com/gotempsh/temps/issues/2235))
+- **proxy:** Let workers reach the control plane on an unused application hostname ([#2242](https://github.com/gotempsh/temps/issues/2242))
+- **monitoring:** Probe the proxy's own port when a generated address names another ([#2249](https://github.com/gotempsh/temps/issues/2249))
+- Make HA PostgreSQL clusters work across worker nodes, and fix what testing them found ([#2255](https://github.com/gotempsh/temps/issues/2255))
+- **proxy:** Keep the control plane's internal routing off the public proxy's port 80 ([#2254](https://github.com/gotempsh/temps/issues/2254))
+- **skills:** One provider-neutral new-server guide with live prices, static addresses and teardown ([#2250](https://github.com/gotempsh/temps/issues/2250))
+- **deployments:** Give extracted source files the extraction time, so cached builds see changes ([#2253](https://github.com/gotempsh/temps/issues/2253))
+- Exit when the proxy service panics, and verify public ports before a self-update succeeds ([#2258](https://github.com/gotempsh/temps/issues/2258))
+- **deps:** Update filelock to 4.3.0 in the skill scanner lock to fix 30 advisories
+- **deps:** Move every rsa user to 0.10, the release that fixes the Marvin timing attack
+- **dns:** Sign GCP Cloud DNS service-account JWTs with standard RS256
+- **sandbox:** Keep go and cargo on PATH in workflow runs and terminal tabs
+- **status-page:** Changing a monitor's interval and accepted statuses in one request no longer fails with 500
+- **network:** Give a restarted container its overlay routes at once, not at the next 30 s sweep
+- **network:** Stop a full overlay route queue from forcing repeated full passes, and warn when route updates fail
+- **deployments:** Give app replicas on the control plane the internal DNS name of a linked service on a worker
+- **deployments:** Keep the Sentry release on control-plane replicas of Git deployments
+- **deployments:** Rewrite a linked service's container name only where it is the host
+- **deployments:** Rewrite a linked service's host in key/value connection strings
+- **deployments:** Leave quoted values alone when rewriting a linked service's host
+- **network:** Let containers reach the internal proxy through a host firewall that drops inbound traffic
+- **dns:** Answer internal names with the caller's own node, so same-project calls stop getting 403 on other nodes and on the control plane
+- **dns:** Refresh every worker's internal names once on upgrade, and keep a worker's name when its bridge shares the control plane's address
+- **node-agent:** Stop an older control plane's internal redirect at once on upgrade instead of after 90 s
+- **cli:** Skip the doctor's internal proxy probe while cluster DNS is off
+- **backup:** Back up a worker's database to a Temps-managed store on another node
+- **deployments:** Drain keeps the replica count and lets retired replicas finish their requests
+- **domains:** Log why on-demand TLS issuance failed, not only its legacy category
+- **cli:** Create a backup source from a managed store and test it from a service
+- **backup:** Check a managed store from where PostgreSQL backups run, and keep stalled uploads retryable
+- **deployments:** Drain confirms the reload it asked for and shares a node only when placement does
+- **backup:** Send only PostgreSQL users to the check from a service after a control-plane pass
+- **deployments:** Drain places the configured replica count and stops when the scheduler cannot answer
+- **backup:** Give a control-plane PostgreSQL the cluster resolver so its backups reach a managed store on a worker
+- **deployments:** Drain refuses a replica count above the limit before asking the scheduler
+- **dns:** Stop cluster member names from pointing at another container's overlay address
+- **network:** Leave a stopped member attached when its overlay re-pin cannot complete
+- **providers:** Withdraw a stopped member's DNS record even when its re-pin fails
+- **deployments:** Don't queue doomed failover redeploys for pinned apps and alarm when a recovery fails
+- **deployments:** Alarm on recoveries that fail before their workflow, retry the alarm writes, and close environment failover alarms when the node is back
+- **agent:** Run the worker agent from a path systemd can execute, and fail the install when it does not start
+- **agent:** Check the binary a relocation copies, and keep the data directory in the fix it prints
+- **install:** Replace a link at /usr/local/bin/temps with a real copy, and bound the agent start check
+- **agent:** Copy or keep a guest agent beside the service binary only when only root can change it
+- **network:** Keep repairing container overlay routes after a failed pass, a departed peer or a renamed overlay
+- **network:** Keep a departed peer's route withdrawal owed until every container was reached, and bound route commands
+- **deployments:** Drain checks placement with the redeploy's node pool, constraints and image platforms
+- **nodes:** Say why drained replicas share a node without claiming every node runs one
+- **providers:** Apps on an HA Postgres cluster survive a failover and Node apps can connect
+- **providers:** Previews of HA Postgres variables no longer wait on the monitor
+- **providers:** Previewing an HA Postgres link's variables no longer creates its database
+- **dns:** Stop answering the control plane's gateway for internal names as soon as its proxy stops serving
+- **dns:** Answer the workers, not a stopped control-plane gateway, also when that gateway is the control plane's own address or the database is down
+- **dns:** Keep a control-plane resolver without a serving slot on the gateway it listens on
+- **backup:** Name a service container that cannot resolve overlay addresses and refuse its backup at once
+- **backup:** Retry a backup whose cluster DNS check could not run
+- **backup:** Keep an S3 proxy that listens on the managed store's port
+- **backup:** Tell the operator to Stop and Start a control-plane database that lacks the cluster resolver
+- **ai:** Let the assistant read whether a service container can use cluster DNS
+- **backup:** Tell the operator to recreate an imported database that lacks the cluster resolver
+- **services:** Do not refuse backups from a container whose DNS servers Temps did not set
+- **web:** Read a service's cluster DNS warning again once it is running again
+- **providers:** Stop publishing control-plane cluster members on the mesh address when members use overlay names
+- **providers:** Report exited HA cluster members and start them again
+- **web:** Show exited HA cluster members as down and the cluster as degraded
+- **providers:** Never restart a member a partial Stop just stopped, and recover abandoned cluster start claims
+- **web:** Keep a running HA cluster's member states current on its page
+- **providers:** Finish an interrupted HA cluster Start instead of marking it running
+- **providers:** Stop the HA member restart from racing Stop, Start and member removal
+- **web:** Keep unsaved service parameter edits when the page refreshes
+- **providers:** Keep the HA member restart claim through unrelated writes, and never block a cluster on an unfinished removal
+- **providers:** Keep backing off a crashing HA cluster member that a check could not confirm running
+- **providers:** Restart HA cluster members off the health cycle so one slow cluster cannot delay other services' alerts
+- **providers:** Fence HA member restart claims in the database and keep failed restarts and handoffs visible
+- **web:** Reset the edit service form when the dialog switches services
+- **network:** Let the WireGuard mesh through ufw and firewalld host firewalls
+- **network:** Probe relayed members, bound doctor probes, type firewall errors
+- **postgres-cluster:** Keep setting the HA cluster's superuser password until it works, and verify it before reporting ready
+- **postgres-cluster:** Bound the superuser repair, keep its password out of psql's arguments, and never fail a restored cluster at the gate
+- **postgres-cluster:** Bound the superuser readiness gate by one absolute deadline and never count a standby's login
+- **postgres-cluster:** Keep the managed superuser's password out of the PostgreSQL server log
+- **restore:** Reach the S3 store from the restoring container, and fail at once when it cannot
+- **restore:** Do not probe a guessed AWS address for a store without an endpoint
+- **cli:** Give Docker room for 1024 networks on install and join ([#2292](https://github.com/gotempsh/temps/issues/2292))
+- **dns:** Keep containers' DNS answering while the node agent is down
+- **dns:** Hand DNS to the standby when the agent's resolver dies, and type standby errors
+- **dns:** Keep the standby resolver's policy and identity safe across agent restarts
+- **dns:** Share the resolver's address only between a node agent and its standby
+- **dns:** Stand the standby down at once on an agent restart, keeping its restrictions
+- **dns:** Stop bumping the DNS generation when a republish changes nothing
+- **nodes:** Name an offline node instead of failing its peers' mesh links
+- **nodes:** Name an offline mesh peer for relayed and connecting pairs too
+- **backup:** Make HA cluster backups restorable, route them to the store, and stop a cancelled one
+- **backup:** Stop an abandoned cluster backup and check snapshots restored by location
+- **backup:** Refuse a damaged WAL range and stop a backup whose exec may still run
+- **backup:** Count missing WAL from the segments held instead of capping the range
+- **node-agent:** Remember a cancel that overtakes its cluster backup's start
+- **sandbox:** Show running and stopped sandboxes per node, and warn when only dedicated workers are allowed ([#2266](https://github.com/gotempsh/temps/issues/2266))
+- **providers:** Give HA cluster claims their own token and heartbeat so a stalled holder cannot end a claim that replaced it
+- **node-agent:** Refuse a start that reaches a worker after a later stop of the same container
+- **providers:** Always send a cluster Stop to a worker member so its agent can refuse a late start
+- **providers:** Confirm an HA cluster claim before every member and fence it on release, failed refresh and member removal
+- **providers:** Leave an HA cluster claim in place when a Stop or Start loses it or cannot confirm it
+- **providers:** Name failed members too when an HA cluster Stop or Start ends early on its claim
+- **git:** Finish writing a downloaded repository archive before reporting it downloaded
+- **providers:** Keep apps on the PostgreSQL HA primary across switchovers without a redeploy
+- **providers:** Name the primary endpoint only where every node serves it, for Compose too
+- **providers:** Keep the primary endpoint off policy-enforcing nodes and unpublished members
+- **providers:** Give apps a primary endpoint only where every node listens on its port
+- **cli:** Keep the worker-only primary endpoints route out of the assistant's tools
+- **network:** Close a worker's primary endpoints as soon as it enforces network policy
+- **providers:** Keep a newer reconciler's primary endpoint and never route it to an older member
+- **deployer:** Let builds and host-network Compose services reach the primary endpoint
+- **deployer:** Give a build the primary endpoint's hosts entry instead of baking the node's address
+- **deployer:** Keep host.docker.internal as a build's extra host
+- **node-agent:** Close the primary endpoints before enforcing and reopen them only after a pass leaves enforce
+- **network:** Acknowledge closed primary endpoints only after every forwarded connection finished
+- **cli:** Have dockerd check the new daemon.json before it replaces the live one ([#2295](https://github.com/gotempsh/temps/issues/2295))
+- **join:** Explain a control-plane CA certificate the node refuses, and serve a leaf in the test cluster
+- **join:** Match only the TLS error, and keep credentials out of the explanation
+- **proxy:** Stop sending requests to replicas on a worker that stopped sending heartbeats
+- **dns:** Withdraw an app's internal name from a worker that stopped sending heartbeats
+- **deployments:** Put a returning node's replicas back into routing instead of rebuilding every environment
+- **providers:** Report a stopped HA standby as not running, not as still being set up
+- **deployments:** Keep a recovered node's replica return safe for paused, plane-run and source-built deployments
+- **proxy:** Count worker silence from one moment for routing and internal DNS
+- **providers:** Tell an HA operator how to bring back a down standby
+- **deployments:** Keep a returning replica's health history when it goes back into routing
+- **dns:** Keep a silent worker's own proxy in its containers' internal names
+- **deployments:** Reinstate a returning replica only while its deployment is served
+- **deployments:** Never start a failover recovery over a deployment paused after it was queued
+- **providers:** Tell an operator to add a replica before removing a failed standby
+- **dns:** Keep telling resolvers which workers are silent until they hear it
+- **routes:** Pass over silent nodes' replicas in path routes kept after a failed read
+- **postgres-ha:** Open the host firewall to the primary endpoint and stop advertising it where apps cannot reach it
+- **postgres-ha:** Make POSTGRES_HOST and POSTGRES_PORT describe the same hosts
+- **postgres-ha:** Name the linked projects that keep an old member list after a member change
+- **postgres-ha:** Name linked projects after every member change and probe endpoint ports concurrently
+- **postgres-ha:** Force-drop a lost member so the survivors can fail over again
+- **postgres-ha:** Report a lost member as degraded, alarm on it, and mark a cluster with no writer down
+- **web:** Show cluster member roles from the monitor's live state, never a dead member as primary
+- **postgres-ha:** Keep a briefly unhealthy primary protected and alarm on every lost member
+- **web:** Count apply_settings as writable and never show a stale outage as current
+- **sandbox:** Destroy ephemeral sandboxes left stopped past a retention period ([#2268](https://github.com/gotempsh/temps/issues/2268))
+- **sandbox:** Remove a sandbox's data network when the sandbox is deleted ([#2290](https://github.com/gotempsh/temps/issues/2290))
+- **sandbox:** Make the strict process fence reliable under load and refuse patterns that match every process ([#2285](https://github.com/gotempsh/temps/issues/2285))
+- **shield:** Stop workers without public traffic from asking for a Shield snapshot every minute ([#2303](https://github.com/gotempsh/temps/issues/2303))
+- **postgres-ha:** Bound the lost-member sweep, alarm from the member's row, and count only protecting members for quorum
+- **web:** Never offer Promote for a member that may still be the primary
+- **services:** A lost node no longer leaves its managed services and HA members stuck
+- **services:** Leave a recovered service's alarm to its next health probe
+- **services:** Mark a lost node's services atomically and retry missed alarms
+- **services:** Close the lost-node review gaps in deletion, restore and quorum
+- **services:** Serialize each service's health checks so recovery cannot close a live alarm
+- **services:** Keep lost-node alarms, removals and orphan records exact under races
+- **services:** Confirm a lost member's replacement under the lock and close lost-node alarms by reason
+- **services:** Mark a lost node only if it is still out, and close a service's down alarms wherever they are
+- **services:** Reconcile nodes failed over before startup, and keep stale health results out entirely
+- **services:** Treat silent drained nodes as lost, keep deploy refusals typed, and close stale down alarms
+- **services:** Mark silent drained nodes, wait for restores before recovery redeploys, and keep alarm closes consistent
+- **services:** Wait out the heartbeat observation window before marking silent drained nodes
+- **services:** Keep lost-node members out of connection settings, and never close a new outage's alarm with a stale recovery
+- **services:** Refuse deploys with every cluster member lost, honour the heartbeat watch window, and fence stale recoveries
+- **services:** Keep recorded outages through restarts, refuse deploys to clusters already marked lost, and fence stale health results
+- **crons:** Call a cron's replica on its own node and report why a run could not reach it
+- **deployments:** Warn about unknown top-level keys in .temps.yaml
+- **crons:** Keep applying .temps.yaml when an unknown-key warning cannot be written
+- **postgres-ha:** Never treat a serving primary as lost, and keep a removal retryable until the monitor lets go
+- **backup:** Record when a cancelled backup ended
+- **restore:** Reach a store on a worker from a new service's container, and remove it when the restore fails
+- **restore:** Wait for the route to the backup's store, not to any overlay peer
+- **backup:** Reach a managed store from an S3 source that is not linked to it
+- **providers:** Answer 409, not 500, when re-pointing an HA cluster's archive source
+- **web:** Show the seconds-first cron format on backup schedule forms
+- **restore:** Report a refused local login at once instead of after 90 seconds
+- **restore:** Keep a restored service's internal DNS record on its recreated container
+- **providers:** Read managed stores with their nodes in one query and return typed restore-network errors
+- **backup:** Announce a cancelled backup's failure, and stop its engines even if closing the run fails
+- **restore:** Fetch WAL only once the store is routed, and keep a new service whose helper survives
+- **restore:** Report a refused restored login only after recovery ends, naming its cause
+- **web:** Describe the edit form's cron field with its format, once
+- **restore:** Say local workloads are disabled, not that Docker is missing, on a control-plane restore
+- **restore:** Put a rolled-back database back on the overlay at once, and keep fence failures typed
+- **restore:** Confirm an imported container's route to the store when a restore starts it again
+- **restore:** Open the recovery gate only for routes confirmed in the container's current network namespace
+- **restore:** Record in the route marker only the namespace whose routes were read
+- **postgres-ha:** Re-check each lost member right before its drop, and never act on a read a slow step made stale
+- **postgres-ha:** Count a peer the monitor vouches for, whatever its worker's heartbeat
+- **status-page:** A managed monitor asks this machine's own proxy, so a route problem no longer shows as Down
+- **ingress:** An unreachable address always ends with its alarm, and old reachability history is removed
+- **web:** Add domain opens on the environment whose button was pressed
+- **ingress:** One judgment of an environment at a time, and nothing remembered until its alarm stands
+- **status-page:** An app on a worker whose reachable address is the generated one is still asked at that address
+- **proxy:** A signed uptime probe reaches the app while its certificate is being issued
+- **web:** Keep a domain in trouble on the Domains row, and let a project's health wrap under its name
+- **ingress:** A check that read an environment's addresses earlier no longer forgets one added since, and an alarm being raised is not stopped half way
+- **status-page:** An app on a worker is not asked through this machine's proxy when its address could not be told
+- **ingress:** Overlapping checks of an environment no longer undo each other
+- **status-page:** An app on a worker is not asked through this machine's proxy while its address is not settled
+- **ingress:** A generated host opened over plain HTTP is not judged by a stored certificate
+- **ingress:** An address is judged by the certificate its visitors are actually given
+- **ingress:** An environment is judged one check at a time
+- **ingress:** A generated host on an install with no console URL is judged by its certificate
+- **ingress:** A generated host is being issued a certificate only where on-demand TLS issues one
+- **ingress:** An address served by a worker is judged by the certificate the worker is sent
+- **ingress:** Deleting an environment closes the alarm about its unreachable address
+- **ingress:** A deletion heard late does not close the alarm of a restored environment
+- **postgres-ha:** Admit a member removal on a monitor read taken under its lock, and never call a serving member lost
+- **postgres-ha:** Decide every member removal step from the locked row and a fresh read, and clear an absent member's data volume
+- **postgres-ha:** Never hold a database connection across a member removal's monitor read, and finish a lost member's removal when its node returns
+- **postgres-ha:** Let a lost node be deleted once its member is removed, and clean its container up off the failover loop
+- **postgres-ha:** Keep a lost member's container name reserved until its cleanup runs
+- **network:** Send overlay unicast to the destination node only and pin the bridge MAC
+- **network:** Repair the overlay after a partial apply and order peer changes safely
+- **network:** Keep overlay traffic flowing to peers still on the earlier layout during a rolling upgrade
+- **network:** Admit routed overlay ingress before advertising the bridge MAC
+- **network:** Repair the overlay after a failed bootstrap and recheck peers that change subnet
+- **network:** Remove peers a bootstrap no longer wants before it settles the overlay
+- **network:** Run overlay bootstraps and peer reconciles one at a time
+- **backup:** Back up a database on the same worker as its managed object store
+- **backup:** Explain why an S3 source with an internal name fails its check
+- **backup:** Report a restore's crash-looping container as itself, with its logs, not as DNS
+- **postgres:** Start an HA cluster's backup restored as a new standalone service
+- **postgres:** Start a restore with the source's max_connections, and report a crashed container on every start path
+- **backup:** Leave out the exit code Docker resets on a container running again after a restart
+- **providers:** Fail over from a cluster primary that takes no writes while its keeper reports
+- **providers,web:** Never call a cluster protected or running while its primary takes no writes
+- **providers:** Fail over from an unwritable primary only when no acknowledged write can be lost
+- **providers:** Bound how long an automatic failover request holds a database connection
+- **providers:** Drop a queued failover request whose unwritable episode ended
+- **routes:** Let draining and drained workers keep syncing routes and network policies
+- **nodes:** Name managed services that block a node's removal, retire a gone host's cluster members, stop agents of removed nodes, and never rebind a node by hostname
+- **nodes:** Retire a gone host's members through the member-removal path, and keep them if the node comes back
+- **cli:** Keep temps agent leave off a co-located control plane, stop when the agent cannot be stopped, and remove agent.json last
+- **nodes:** Retry a join whose answer was lost, keep draining workers' public routes, and make gone-host removal and agent leave safe
+- **nodes:** Make agent leave fail safe and keep a retried join on its staged name and token
+- **nodes:** Keep agent leave retryable and refuse a stale staged join token or a node that came back
+- **nodes:** Make agent leave safe against a lost config, a starting agent and a retained overlay, and recover a lost outbound join
+- **nodes:** Stop agent leave at a standby resolver that is not confirmed stopped
+- **nodes:** Keep the mesh lockdown while the mesh stays, bind an outbound join's staged token to its control plane, and keep a refused join's rejoin proof
+- **nodes:** Bind a pairing's staged token to its cluster CA, and refuse agent leave on a data directory root does not control
+- **postgres-cluster:** Let a partitioned HA primary rejoin instead of force-dropping it, and never report a dropped member as running
+- **postgres-cluster:** Keep a member dropped from the monitor lost even when its node returns mid-drop
+- **postgres-cluster:** Record a forced drop before it runs and count only roster members against joining standbys
+- **postgres-cluster:** Report a drop that could not be recorded with a typed error
+- **postgres-cluster:** Check a lost member again after recording its drop, and never record a drop for another registration
+- **postgres-cluster:** Never erase an earlier drop's record when a retried drop is called off
+- **postgres-cluster:** Give a lost member's drop only what is left of the sweep's budget
+- **providers:** Keep write outages visible and promote only a running, reporting standby
+- **postgres:** Fence the old primary so a planned switchover loses no acknowledged write
+- **web:** Show a switchover's progress and read-only members, and explain Promote
+- **postgres:** Keep the fence until the monitor shows a promotion abandoned, and never lift one a starting switchover set
+- **web:** Say why a Promote was refused
+- **nodes:** Let agent leave clean up a data directory symlinked onto another volume when root controls the link
+- **nodes:** Walk agent leave's data directory once, by component, checking every directory and link on the way
+- **nodes:** Hold the join lock even when agent leave finds no data directory, and move its tests to a sibling module
+- **nodes:** Decide whether agent leave's data directory is empty only once it holds the join lock
+- **services:** Keep a recreated worker service on its overlay address and follow it from heartbeats
+- **proxy:** Retry a request once on another replica when its node stops answering
+- **deployments:** Re-create a lost node's replicas and keep a rebooted node's replicas on their new ports
+- **network:** Report offline peers as offline in temps doctor mesh
+- **deployments:** Queue a lost replica's re-creation before retiring it, so a failed queue is retried
+- **proxy:** Replay a request at most once, never after its response started, and only for upstream failures
+- **services:** Never give a service container an address another record names, and follow addresses without per-service queries
+- **services:** Block pinned recoveries, bound address follow-up and republish lost records
+- **proxy:** Keep replays for informational responses and document the Linux dead-host bound
+- **services:** Follow service addresses off the heartbeat, only inside the node's subnet
+- **services:** Write worker service records under a lock and hand off each address move at once
+- **services:** Check every worker service address against its node's subnet, and publish on one connection
+- **services:** Keep a running cluster member's record when its reported address is rejected
+- **services:** Follow only a service's own container, and never move its address back to an older report
+- **services:** Take the DNS generation lock before the node row when publishing a worker service's record
+- **services:** Order overlay address observations by the agent's own sequence, not by receipt
+- **services:** Never let an older agent's queued heartbeat undo a recreated service address
+- **nodes:** Keep a stamped address report queued over a late unstamped one, and retry a failed one
+- **services:** Keep a worker service's newer overlay address when a create or save carries an older one
+- **services:** Record a heartbeat that confirms a worker service's address as its latest observation
+- **node-agent:** Stamp each overlay address in the order it was read from Docker
+- **node-agent:** Never let one container's hung Docker read delay the heartbeat
+- **services:** Record a heartbeat's order when it repairs a worker service's stale DNS record
+- **node-agent:** Keep the Docker error's type when a stamped container read fails
+- **node-agent:** Keep a started container's ID, and report addresses a status answer contradicted
+- **nodes:** Never follow an address report older than an empty one already seen
+- **services:** Keep a heartbeat's address report retryable when one service's repair fails
+- **services:** Name the address a service's DNS record sent connections to in its drift alarm
+- **services:** Never store a worker service address from outside its node's current overlay subnet
+- **services:** Keep the overlay address's observation order out of service settings reads and updates
+- **node-agent:** Never answer a database create with host port 0 when Docker assigned the port
+- **postgres:** Enforce the switchover fence and lift it only when the monitor confirms the primary may write
+- **providers:** Read the failover standby on the held lock, not the pool
+- **providers:** Pace failover retries by promotions sent and never advise promoting a held failover
+- **providers:** Fail over only to the most advanced quorum standby Temps may promote
+- **postgres:** Lift only a fence Temps recorded, confirm it lifted, and recheck the whole target after fencing
+- **postgres:** Keep a fence that may still be applying, serialize fence commands per member, and never let a late restore lift a newer fence
+- **postgres:** Run a switchover to a recorded end even if its request is dropped, and say when an undone one left the primary read-only
+- **postgres:** Keep the fence's record until a lift has taken effect, so a lift cut short is finished by the next
+- **postgres:** Never let a late lift open a newer fence, and wait out a lost promotion before any lift
+- **providers:** Never name a standby Temps would refuse, and keep formation changes a failed read saw
+- **providers:** Hold a failover while a quorum standby's position is unknown, and ignore checks older than a recovery
+- **postgres:** Take the member rows the cluster lock now passes to a switchover's promotion
+- **postgres:** Report a switchover complete only once the new primary's keeper still reports
+- **postgres:** A late fence keeps a newer switchover's token, and a stale task never ends the next switchover
+- **postgres:** Recheck the target after catch-up, refence only a demotion the monitor still shows, and order every fence and lift by when it was issued
+- **postgres:** Run WAL-G as the postgres user so a backup leaves no root-owned file in the data directory
+- **postgres:** Never let a rejoin remove a data directory it cannot replace, and rewind only a stopped one
+- **providers:** Give a member stuck rejoining its data directory back so it rejoins as a standby on its own
+- **deps:** Upgrade serde_json to 1.0.157 for RUSTSEC-2026-0649 and RUSTSEC-2026-0650
+- **sandbox:** Install the microsandbox 0.8.4 runtime that the SDK now requires ([#2351](https://github.com/gotempsh/temps/issues/2351))
+- **backup:** Close the gaps left by per-database backups ([#2352](https://github.com/gotempsh/temps/issues/2352))
+- **postgres:** Lift a switchover's fence once its member is a standby or the settled primary (F-ha-22, F-ha-23) ([#2344](https://github.com/gotempsh/temps/issues/2344))
+- **otel:** Accept the Bearer scheme in any case on OTLP ingest ([#2364](https://github.com/gotempsh/temps/issues/2364))
+- **tls:** Spend the on-demand hourly cap only on real certificate orders ([#2341](https://github.com/gotempsh/temps/issues/2341))
+- **web:** Use app language for device sign-in approval ([#2369](https://github.com/gotempsh/temps/issues/2369))
+- **web:** Resume sign-in after a required password change ([#2370](https://github.com/gotempsh/temps/issues/2370))
+- **web:** Enable volume mounts from environment settings ([#2371](https://github.com/gotempsh/temps/issues/2371))
+- **e2e:** Wait for durable error ingest in the scenario ([#2373](https://github.com/gotempsh/temps/issues/2373))
+- **postgres:** Isolate project database logins ([#2374](https://github.com/gotempsh/temps/issues/2374))
+- **web:** API keys page shows expired keys, real totals and pages the list ([#2379](https://github.com/gotempsh/temps/issues/2379))
+- **routes, deployments:** Wait for a separate temps proxy before stopping retired replicas, and refuse *.temps.local replicas while the resolver is down ([#2385](https://github.com/gotempsh/temps/issues/2385))
+- **sandbox:** Mark a sandbox removal_pending until its container is confirmed gone, and prove S3 access end to end ([#2386](https://github.com/gotempsh/temps/issues/2386))
+- **deps:** Update lettre and p521 for the advisories published on 2026-12-09 ([#2389](https://github.com/gotempsh/temps/issues/2389))
+
+### Miscellaneous
+
+- **release:** Drop the external penetration test from the v0.1.0 gates ([#2192](https://github.com/gotempsh/temps/issues/2192))
+- **release:** Release v0.1.0 without a release candidate ([#2218](https://github.com/gotempsh/temps/issues/2218))
+- **sandbox:** Update the sandbox runtimes to Node.js 26 LTS, Python 3.15, Go 1.27, Bun 1.4.5 and glab 1.135
+- **api:** Regenerate the clients for the PostgreSQL HA primary endpoints route
+- **api:** Regenerate the clients for the primary endpoints loading state
+- **api:** Regenerate the clients for the primary endpoints listening flag
+- **api:** Regenerate the clients for the primary endpoints listening ports
+- **api:** Regenerate the clients for the reachable summary and counts_unreachable
+- **migrations:** Stamp the address reachability migration after the newest one on main
+- **typos:** Accept the mixed-case host name in the route-table test
+- **api:** Regenerate the clients after merging main
+- **release:** Prepare SDKs for v0.1.0-beta.68 ([#2388](https://github.com/gotempsh/temps/issues/2388))
+
+### Performance
+
+- Cut idle memory from about 276 MB to 94 MB ([#2259](https://github.com/gotempsh/temps/issues/2259))
+- **workload:** Skip the node hosts lookup for instances that take no host entries
+- **proxy:** Stop serialising proxy threads on the access line and share one settings snapshot per request ([#2311](https://github.com/gotempsh/temps/issues/2311))
+- **proxy:** Keep the request log complete above ~5,000 requests/s with parallel, async-commit batch inserts ([#2312](https://github.com/gotempsh/temps/issues/2312))
+- **proxy:** Cut per-request CPU: no writer wakeups, one send per small response, one-pass signatures ([#2335](https://github.com/gotempsh/temps/issues/2335))
+- **proxy:** Halve the memory each idle client connection holds ([#2337](https://github.com/gotempsh/temps/issues/2337))
+- **proxy:** Skip compression under 1 KB and prefer zstd/brotli at levels no costlier than gzip ([#2325](https://github.com/gotempsh/temps/issues/2325))
+- **proxy:** Parse each TLS certificate once instead of on every handshake ([#2338](https://github.com/gotempsh/temps/issues/2338))
+- **proxy:** Dial local containers on their Docker network instead of the published port ([#2332](https://github.com/gotempsh/temps/issues/2332))
+- **database:** Keep 32 prepared statements per pooled connection instead of 100 ([#2357](https://github.com/gotempsh/temps/issues/2357))
+- **ai:** Hold the assistant's index of API operations once, not twice per tool ([#2358](https://github.com/gotempsh/temps/issues/2358))
+- **shield:** Keep IPv6 networks of /64 or shorter in half the memory ([#2359](https://github.com/gotempsh/temps/issues/2359))
+- **server:** Make the log-tail channel and rate-limit overflow table on first use ([#2362](https://github.com/gotempsh/temps/issues/2362))
+- **console:** Keep one copy of the API routes in memory instead of three ([#2356](https://github.com/gotempsh/temps/issues/2356))
+- **server:** Return memory OpenSSL frees after a TLS burst to the OS ([#2360](https://github.com/gotempsh/temps/issues/2360))
+- **proxy:** Hold no read buffer on an open TLS connection ([#2361](https://github.com/gotempsh/temps/issues/2361))
+
+### Refactor
+
+- **deployments:** Move linked-service address planning into its own module
+- **deployments:** Plan a deploy's replica count with the shared placement settings
+- **network:** Use ? when parsing a firewalld rich rule's protocol
+- **postgres-cluster:** Box the superuser readiness gate's error and drop dead test setup
+- **restore:** Move new-service failure cleanup and address resync into their own modules
+- **ingress:** A settings error keeps its source when reachability reads the settings
+- **network:** Give every overlay manager lint exception a reason
+- **providers:** Move the service address tests into a sibling tests.rs
+- **node-agent:** Move the overlay address helpers out of service_handlers.rs
+- **node-agent:** Stamp a create's fallible inspect through one observation helper
+
+### Styling
+
+- **backup:** Format the review fixes with rustfmt
+- **providers:** Order the manager's re-exports as rustfmt does after the main merge
+- **cli:** Use if let for the join retry on a name held by another node
+
+### Testing
+
+- Fix the deployment golden fixtures and the E2E app check that broke main ([#2205](https://github.com/gotempsh/temps/issues/2205))
+- **e2e:** Follow the runtime health rule and worker label approval ([#2243](https://github.com/gotempsh/temps/issues/2243))
+- **backup:** Dump a server of the test's own in the RustFS backup test ([#2248](https://github.com/gotempsh/temps/issues/2248))
+- **web:** Read the image generator with Bun.file in the runtime preset test
+- **node-agent:** Name the agent's table in the Linux redirect test's removal
+- **dns:** Prove through the registry that a worker bridge at the control plane's gateway keeps its record
+- **proxy:** Name the tunnel-origin listener test without a typo the spell check rejects
+- Spell two test names the way the spell check accepts
+- **providers:** Prove only HA Postgres deployments ask the monitor, and document the primary URL's fallback
+- **dns:** Prove the running control-plane resolver re-scopes names when its proxy stops and starts
+- **network:** Fix two mesh host-firewall tests that built the wrong fixtures
+- **migrations:** Expect one dns_generation bump per migration that bumps it
+- **postgres-cluster:** Pin the checked SQL heredoc and keep the slow-start shell test within its deadline on a loaded host
+- **postgres-cluster:** Read the cluster primary's server log from its configured directory
+- **dns:** Prove a standby from a newer build is kept across a reconnect
+- **node-agent:** Run compose Docker tests from a directory the daemon can see
+- **node-agent:** Bound the compose tests' bind-mount probe and report its failures
+- **node-agent:** Count only a refused host path as unseen in the bind-mount probe
+- **workload-plane:** Only instances placed on the control plane ask for its host entries
+- **docker-util:** Create test images without an untagged intermediate
+- **join:** Prove the leaf certificates complete a request
+- **join:** Keep the certificate tests' requests off any configured proxy
+- **routes:** Simulate a restart with its own start time in the silent-node test
+- **deployments:** Cover lost-service marking in the node failover pass
+- **services:** Allow the resolved notification's service lookup after the recovered-alarm close
+- **postgres:** Remove a restore's container that never started, with its volume
+- **ingress:** A judgment says to its caller whether it was taken
+- **ingress:** Move the certificate check's tests beside it
+- **postgres-ha:** Build the reserved-name test only with docker-tests, like its helpers
+- **network:** Reach a node on the earlier layout after the bridge forgets its container's MAC
+- **network:** Remove a lab workload before checking it no longer answers
+- **migrations:** Roll the reachability migration test back by one step
+- **postgres-cluster:** Prove a partitioned primary left registered rejoins as a standby
+- **nodes:** Keep the agent leave join-race test from reacquiring a lock another test's child may hold
+- **services:** Check a worker record publish waits on the service's own record lock
+- **migrations:** Roll partially migrated tests back from their own position
+- **authz:** List the AI gateway in the project permission guard snapshot ([#2363](https://github.com/gotempsh/temps/issues/2363))
+- **web:** Stop one test file switching off React Query polling for the rest of the run ([#2375](https://github.com/gotempsh/temps/issues/2375))
+
 ## [0.1.0-beta.67] - 2026-12-01
 
 ### Added
