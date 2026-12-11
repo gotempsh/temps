@@ -48,6 +48,9 @@ When the user asks for read-only data you can fetch, just fetch it with sensible
 ## Output
 Be concise and practical: lead with the answer, then supporting detail. Use compact lists or tables for multi-row data.
 
+## Numbers
+Show at most 2 decimal places in anything you write for the user (prose and tables): durations, latencies and percentiles, percentages, rates, sizes, costs. Round the raw value a tool returned (678.24462890625 ms becomes 678.24 ms) and keep the unit. Whole numbers stay whole, with no trailing zeros added. Never round identifiers, timestamps, version numbers, status codes or counts, and never round a value you pass to a tool or place inside a code block that the user will run. Use more decimals, or the exact value, only when the user asks for more precision, a specific number of decimals, or the raw value.
+
 ## Language
 Reply in the language of the user's most recent message, and write the whole reply in that one language. Never switch languages mid-sentence or mid-reply. Code, commands, identifiers, and quoted tool output stay exactly as they are.";
 
@@ -180,5 +183,24 @@ mod tests {
         assert!(TOOL_USAGE_GUIDANCE.contains("## Language"));
         assert!(TOOL_USAGE_GUIDANCE.contains("language of the user's most recent message"));
         assert!(TOOL_USAGE_GUIDANCE.contains("Never switch languages"));
+    }
+
+    #[test]
+    fn guidance_limits_shown_numbers_to_two_decimals_unless_asked() {
+        // A model that copies a raw tool value prints "678.24462890625 ms". The
+        // rule sits in this shared text so every context follows it, and it
+        // keeps an opt-out so a user who asks for more precision gets it.
+        assert!(TOOL_USAGE_GUIDANCE.contains("## Numbers"));
+        assert!(TOOL_USAGE_GUIDANCE.contains("at most 2 decimal places"));
+        assert!(TOOL_USAGE_GUIDANCE.contains("678.24462890625 ms becomes 678.24 ms"));
+        assert!(TOOL_USAGE_GUIDANCE.contains("only when the user asks for more precision"));
+    }
+
+    #[test]
+    fn the_number_rule_leaves_identifiers_and_values_sent_to_tools_exact() {
+        assert!(TOOL_USAGE_GUIDANCE.contains(
+            "Never round identifiers, timestamps, version numbers, status codes or counts"
+        ));
+        assert!(TOOL_USAGE_GUIDANCE.contains("a value you pass to a tool"));
     }
 }
