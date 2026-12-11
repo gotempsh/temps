@@ -199,6 +199,7 @@ fn data_safety_problem(error: &crate::services::ExternalServiceError) -> Option<
         | E::ParameterValidationFailed { .. }
         | E::ClusterDnsUnavailable { .. }
         | E::StartFailed { .. }
+        | E::ClusterRestoreFailed { .. }
         | E::UpgradeInProgress { .. }
         | E::StopFailed { .. }
         | E::DeletionFailed { .. }
@@ -275,6 +276,7 @@ fn service_name_problem(error: &crate::services::ExternalServiceError) -> Option
         | E::DataSafetyRefusal { .. }
         | E::ClusterDnsUnavailable { .. }
         | E::StartFailed { .. }
+        | E::ClusterRestoreFailed { .. }
         | E::UpgradeInProgress { .. }
         | E::StopFailed { .. }
         | E::DeletionFailed { .. }
@@ -397,6 +399,7 @@ fn cluster_placement_problem(error: &crate::services::ExternalServiceError) -> O
         | E::ParameterValidationFailed { .. }
         | E::DataSafetyRefusal { .. }
         | E::StartFailed { .. }
+        | E::ClusterRestoreFailed { .. }
         | E::UpgradeInProgress { .. }
         | E::StopFailed { .. }
         | E::DeletionFailed { .. }
