@@ -193,4 +193,4 @@ export function eventsSectionDescription(eventCount: number): string {
 
 /** How an event's properties are filtered before it is sent. */
 export const EVENT_PROPERTY_FILTERING =
-  'An event that lists its properties sends only those, with only the values shown; any other property is removed first. Older events whose properties are not listed yet only have identifying keys (such as email, hostname or URL) removed.'
+  'An event that lists its properties sends only those, with only the values shown; any other property is removed first. Older events whose properties are not listed yet have every key on a fixed blocklist removed, such as email, hostname, URL, name, error and message.'

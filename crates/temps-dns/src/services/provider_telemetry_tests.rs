@@ -240,3 +240,43 @@ async fn a_refused_zone_reports_nothing() {
         .expect_err("an empty zone is refused");
     assert!(reporter.events.lock().unwrap().is_empty());
 }
+
+/// A saved provider whose token is rejected keeps the failure on its row:
+/// the typed error is returned and `last_error` is written, so the provider
+/// does not look healthy afterwards.
+#[tokio::test]
+async fn a_rejected_token_on_a_saved_provider_is_recorded_as_its_last_error() {
+    let mut failed = provider_row("cloudflare", None);
+    failed.last_error = Some("stored".to_string());
+    let db = MockDatabase::new(DatabaseBackend::Postgres).append_query_results([vec![failed]]);
+    let connection = Arc::new(db.into_connection());
+    let service = DnsProviderService::new(
+        connection.clone(),
+        Arc::new(EncryptionService::new_from_password("test")),
+    );
+
+    let error = service
+        .record_connection_test(
+            provider_row("cloudflare", None),
+            Err(crate::errors::DnsError::InvalidCredentials(
+                "Cloudflare API permission denied (HTTP 401)".to_string(),
+            )),
+        )
+        .await
+        .expect_err("the rejected token is returned");
+    assert!(matches!(
+        error,
+        crate::errors::DnsError::InvalidCredentials(ref message) if message.contains("HTTP 401")
+    ));
+
+    drop(service);
+    let log = Arc::try_unwrap(connection)
+        .expect("the service released the connection")
+        .into_transaction_log();
+    let statements = format!("{log:?}");
+    assert!(statements.contains("UPDATE"), "{statements}");
+    assert!(
+        statements.contains("Connection test failed: ") && statements.contains("HTTP 401"),
+        "{statements}"
+    );
+}

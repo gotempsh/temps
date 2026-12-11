@@ -248,5 +248,9 @@ describe('eventsSectionDescription', () => {
     expect(EVENT_PROPERTY_FILTERING).toContain(
       'any other property is removed first'
     )
+    // Older events lose every blocklisted key, not only identifying ones.
+    expect(EVENT_PROPERTY_FILTERING).toContain('fixed blocklist')
+    expect(EVENT_PROPERTY_FILTERING).toContain('error and message')
+    expect(EVENT_PROPERTY_FILTERING).not.toContain('only have identifying keys')
   })
 })

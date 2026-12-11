@@ -25,7 +25,7 @@ use temps_entities::{
     dns_managed_domains, dns_managed_record_states, dns_providers, dns_reconciliation_runs,
     domain_delivery_bindings,
 };
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 use crate::errors::DnsError;
 use crate::providers::{
@@ -865,19 +865,45 @@ impl DnsProviderService {
         let provider = self.get(id).await?;
         let instance = self.create_provider_instance(&provider)?;
 
-        let result = instance.test_connection().await?;
+        let outcome = instance.test_connection().await;
+        self.record_connection_test(provider, outcome).await
+    }
 
-        // Update last_used_at on success, or last_error on failure
+    /// Store a connection test's outcome on the provider row and return it:
+    /// `last_used_at` on success, `last_error` on a failed test or an error
+    /// (a rejected token included), so the provider never looks healthy
+    /// after a failed test. The test's own error wins over a failed write.
+    pub(super) async fn record_connection_test(
+        &self,
+        provider: dns_providers::Model,
+        outcome: Result<bool, DnsError>,
+    ) -> Result<bool, DnsError> {
+        let provider_id = provider.id;
         let mut active_model: dns_providers::ActiveModel = provider.into();
-        if result {
-            active_model.last_used_at = Set(Some(chrono::Utc::now()));
-            active_model.last_error = Set(None);
-        } else {
-            active_model.last_error = Set(Some("Connection test failed".to_string()));
+        match &outcome {
+            Ok(true) => {
+                active_model.last_used_at = Set(Some(chrono::Utc::now()));
+                active_model.last_error = Set(None);
+            }
+            Ok(false) => {
+                active_model.last_error = Set(Some("Connection test failed".to_string()));
+            }
+            Err(error) => {
+                active_model.last_error = Set(Some(format!("Connection test failed: {error}")));
+            }
         }
-        active_model.update(self.db.as_ref()).await?;
-
-        Ok(result)
+        match (active_model.update(self.db.as_ref()).await, outcome) {
+            (Ok(_), outcome) => outcome,
+            (Err(db_error), Ok(_)) => Err(db_error.into()),
+            (Err(db_error), Err(error)) => {
+                warn!(
+                    provider_id,
+                    error = %db_error,
+                    "Failed to record a failed DNS provider connection test"
+                );
+                Err(error)
+            }
+        }
     }
 
     /// Get masked credentials for display
