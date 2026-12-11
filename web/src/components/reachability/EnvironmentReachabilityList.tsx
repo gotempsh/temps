@@ -34,7 +34,7 @@ import { CopyButton } from '@/components/ui/copy-button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { problemDetail } from '@/lib/api-problem'
 import { isLocalOnlyAddress } from '@/lib/reach-summary'
-import { addressAccessLabel } from '@/lib/reachability'
+import { addressAccessLabel, isInternalAddress } from '@/lib/reachability'
 import {
   isEnvironmentSettled,
   isUnfinishedRun,
@@ -66,6 +66,16 @@ const STATE_BADGES: Record<
  */
 const LOCAL_ONLY_BADGE = {
   label: 'This computer only',
+  variant: 'neutral-subtle',
+} as const
+
+/**
+ * An address whose DNS answers only private addresses is internal, usually
+ * on purpose: it is for clients on that network or VPN, and Temps cannot
+ * check it from where it is. That is not "Unknown".
+ */
+const INTERNAL_BADGE = {
+  label: 'Private network',
   variant: 'neutral-subtle',
 } as const
 
@@ -215,6 +225,16 @@ function EnvironmentAddresses({
   const settled =
     !reachability.isError && isEnvironmentSettled(addresses, newestRun?.state)
   const reachable = reachability.data?.state === 'reachable'
+  // An internal address is not verified reachable, but it is an address the
+  // environment already has: when nothing else needs fixing (every other
+  // address opens on this computer only), its next step is a public one. A
+  // public address that needs attention keeps "Make it reachable".
+  const internalOnly =
+    !reachable &&
+    addresses.some(isInternalAddress) &&
+    addresses.every(
+      (address) => isInternalAddress(address) || isLocalOnly(address)
+    )
   const shown = new Set(
     addresses.flatMap((address) => domainOf(address, byId)?.id ?? [])
   )
@@ -240,11 +260,29 @@ function EnvironmentAddresses({
         </h3>
         <Button
           size="sm"
-          variant={settled ? 'ghost' : reachable ? 'outline' : 'default'}
+          variant={
+            settled
+              ? 'ghost'
+              : reachable || internalOnly
+                ? 'outline'
+                : 'default'
+          }
           asChild
         >
-          <Link to={href}>
-            {reachable ? 'Make another address reachable' : 'Make it reachable'}
+          <Link
+            to={
+              internalOnly
+                ? reachabilityPath(projectSlug, environment.id, {
+                    audience: 'public',
+                  })
+                : href
+            }
+          >
+            {reachable
+              ? 'Make another address reachable'
+              : internalOnly
+                ? 'Add public address'
+                : 'Make it reachable'}
           </Link>
         </Button>
       </div>
@@ -395,9 +433,12 @@ function AddressRow({
   domainMenu?: DomainMenu
   makeReachableHref: string
 }) {
+  const internal = isInternalAddress(address)
   const badge = isLocalOnly(address)
     ? LOCAL_ONLY_BADGE
-    : STATE_BADGES[address.state]
+    : internal
+      ? INTERNAL_BADGE
+      : STATE_BADGES[address.state]
   return (
     <li className="flex items-start gap-3 px-3 py-2.5 text-sm">
       <div className="min-w-0 flex-1 space-y-1">
@@ -415,6 +456,7 @@ function AddressRow({
           <AddressAction
             action={address.action}
             makeReachableHref={makeReachableHref}
+            secondary={internal}
           />
         )}
         {address.state === 'reachable' &&
@@ -439,10 +481,26 @@ function AddressRow({
 function AddressAction({
   action,
   makeReachableHref,
+  secondary = false,
 }: {
   action: ReachAction
   makeReachableHref: string
+  /**
+   * For an address that works as it is (an internal one): making it public
+   * is an option offered quietly, not the fix.
+   */
+  secondary?: boolean
 }) {
+  if (action.kind === 'make_reachable' && secondary)
+    return (
+      <Link
+        className="text-xs text-muted-foreground underline underline-offset-4 hover:text-foreground"
+        to={makeReachableHref}
+        title="Give it a public address or tunnel so anyone on the internet can open it"
+      >
+        {action.label}
+      </Link>
+    )
   if (action.kind === 'make_reachable')
     return (
       <Button size="sm" variant="link" className="h-auto p-0" asChild>
