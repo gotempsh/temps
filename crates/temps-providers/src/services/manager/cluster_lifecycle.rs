@@ -43,14 +43,17 @@ pub(super) struct ClusterRetryClaim {
 }
 
 impl ClusterRetryClaim {
-    /// Record a Retry of `service_id`. Taken while the Retry holds the
-    /// service's row lock.
-    pub(super) fn new(retries: &std::sync::Arc<ClusterRetries>, service_id: i32) -> Self {
-        retries.ids().insert(service_id);
-        Self {
+    /// Record a Retry of `service_id`, or `None` when another Retry of it
+    /// already runs: that one keeps its record, which only its own claim
+    /// removes. Taken while the Retry holds the service's row lock.
+    pub(super) fn try_new(
+        retries: &std::sync::Arc<ClusterRetries>,
+        service_id: i32,
+    ) -> Option<Self> {
+        retries.ids().insert(service_id).then(|| Self {
             retries: retries.clone(),
             service_id,
-        }
+        })
     }
 }
 
@@ -474,8 +477,20 @@ impl ExternalServiceManager {
         };
         // Recorded before the row lock is released, so an in-place
         // restore's teardown claim, which takes the same lock, sees it.
-        // Held until the rebuild below ends.
-        let retry_claim = ClusterRetryClaim::new(&self.cluster_retries, service_id);
+        // Held until the rebuild below ends. `creating` passes the status
+        // check, so a second Retry of the same cluster gets here too: it is
+        // refused, its claim rolled back, and the running one keeps its
+        // record.
+        let Some(retry_claim) = ClusterRetryClaim::try_new(&self.cluster_retries, service_id)
+        else {
+            let refused = ExternalServiceError::ParameterValidationFailed {
+                service_id,
+                reason: "a Retry is already rebuilding this cluster; run Retry again once it \
+                         has finished"
+                    .to_string(),
+            };
+            return Err(rollback_before_error(lock, refused).await);
+        };
         lock.commit().await?;
 
         for member in &leftover_members {
@@ -1513,6 +1528,32 @@ mod tests {
             }),
             AfterFailedStop::KeepStopped
         );
+    }
+
+    /// A second Retry of a cluster gets no record while the first runs, so
+    /// it cannot remove the first one's when it ends. Every clone of the
+    /// manager sees the same record, and the cluster can be retried again
+    /// once the first Retry's claim is dropped.
+    #[test]
+    fn only_the_retry_that_recorded_a_cluster_releases_it() {
+        let manager = mock_service_manager(vec![]);
+        let first = ClusterRetryClaim::try_new(&manager.cluster_retries, 42)
+            .expect("the first Retry is recorded");
+        assert!(
+            ClusterRetryClaim::try_new(&manager.clone().cluster_retries, 42).is_none(),
+            "a second Retry of the same cluster is refused"
+        );
+        assert!(
+            manager.cluster_retries.is_retrying(42),
+            "the refused Retry left the first one's record in place"
+        );
+        let other = ClusterRetryClaim::try_new(&manager.cluster_retries, 43)
+            .expect("another cluster is independent");
+        drop(first);
+        assert!(!manager.cluster_retries.is_retrying(42));
+        assert!(manager.cluster_retries.is_retrying(43));
+        drop(other);
+        assert!(ClusterRetryClaim::try_new(&manager.cluster_retries, 42).is_some());
     }
 
     /// Regression for the `ExternalServiceManager::Clone` fix: background

@@ -1431,10 +1431,11 @@ mod tests {
                 .into_connection(),
         );
         let manager = mock_service_manager_with_db(db.clone());
-        let retry = super::super::cluster_lifecycle::ClusterRetryClaim::new(
+        let retry = super::super::cluster_lifecycle::ClusterRetryClaim::try_new(
             &manager.cluster_retries,
             cluster_service().id,
-        );
+        )
+        .expect("no Retry is recorded yet");
         let refused = manager
             .claim_cluster_for_teardown(&cluster_service(), &staged_members())
             .await;
