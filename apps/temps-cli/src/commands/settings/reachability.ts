@@ -24,6 +24,37 @@ export function portLine(port: PortReach, measured: boolean): string {
   return measured ? `Port ${port.port} ${state}: ${port.detail}` : `Port ${port.port} ${state}`
 }
 
+/**
+ * What one measurement says overall. A port the observer could not measure is
+ * neither reachable nor unreachable, so a result with one is incomplete
+ * unless another port was definitely not reachable.
+ */
+export function measurementVerdict(
+  measurement: Pick<PublicReachMeasurement, 'measured' | 'ports'>,
+): 'unmeasured' | 'reachable' | 'not_reachable' | 'incomplete' {
+  if (!measurement.measured) return 'unmeasured'
+  if (measurement.ports.some((port) => port.state === 'not_reachable')) return 'not_reachable'
+  if (measurement.ports.length === 0 || measurement.ports.some((port) => port.state === 'unmeasured')) return 'incomplete'
+  return 'reachable'
+}
+
+/** The headline after `settings reachability measure`, and whether it is good news. */
+export function measurementHeadline(measurement: Pick<PublicReachMeasurement, 'measured' | 'ports'>): {
+  ok: boolean
+  text: string
+} {
+  switch (measurementVerdict(measurement)) {
+    case 'unmeasured':
+      return { ok: false, text: 'Reachability could not be measured' }
+    case 'reachable':
+      return { ok: true, text: 'The internet reaches ports 80 and 443' }
+    case 'not_reachable':
+      return { ok: false, text: 'Not every port is reachable' }
+    case 'incomplete':
+      return { ok: false, text: 'The measurement is incomplete: at least one port could not be measured' }
+  }
+}
+
 /** What `settings reachability` prints, without colour, one entry per line. */
 export function statusLines(status: PublicReachStatus): string[] {
   const lines = [`Observer: ${status.observer_url ?? 'not configured'}`]
@@ -82,9 +113,9 @@ async function measureReachability(_options: unknown, command: Command): Promise
     return
   }
   newline()
-  if (!measurement.measured) warning('Reachability could not be measured')
-  else if (measurement.ports.every((port) => port.state === 'reachable')) success('The internet reaches ports 80 and 443')
-  else warning('Not every port is reachable')
+  const headline = measurementHeadline(measurement)
+  if (headline.ok) success(headline.text)
+  else warning(headline.text)
   for (const line of measurementLines(measurement)) info(line)
   newline()
 }

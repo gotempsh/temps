@@ -4,7 +4,7 @@
 import { describe, expect, test } from 'bun:test'
 import type { PublicReachMeasurement, PublicReachStatus } from '../../api/types.gen.js'
 import { registerSettingsCommands } from './index.js'
-import { measurementLines, statusLines } from './reachability.js'
+import { measurementHeadline, measurementLines, statusLines } from './reachability.js'
 import { runWithApi } from '../../lib/mock-api.js'
 
 const measurement: PublicReachMeasurement = {
@@ -74,6 +74,43 @@ describe('settings reachability output', () => {
     expect(lines).toContain('Port 80 not measured')
     expect(lines.join('\n')).not.toContain('reachable:')
     expect(measurementLines(null)[0]).toContain('Not measured since this server started')
+  })
+})
+
+describe('settings reachability measure headline', () => {
+  const port = (state: 'reachable' | 'not_reachable' | 'unmeasured') => ({ port: 443, state, detail: 'x' })
+
+  test('a port the observer could not measure makes it incomplete, never unreachable', () => {
+    expect(measurementHeadline({ measured: true, ports: [port('reachable'), port('unmeasured')] })).toEqual({
+      ok: false,
+      text: 'The measurement is incomplete: at least one port could not be measured',
+    })
+    expect(measurementHeadline({ measured: true, ports: [] }).text).toContain('incomplete')
+  })
+
+  test('a definite negative, a full success and an unmeasured result each get their own headline', () => {
+    expect(measurementHeadline({ measured: true, ports: [port('not_reachable'), port('unmeasured')] }).text).toBe(
+      'Not every port is reachable',
+    )
+    expect(measurementHeadline({ measured: true, ports: [port('reachable'), port('reachable')] })).toEqual({
+      ok: true,
+      text: 'The internet reaches ports 80 and 443',
+    })
+    expect(measurementHeadline({ measured: false, ports: [port('unmeasured')] }).text).toBe(
+      'Reachability could not be measured',
+    )
+  })
+
+  test('measure prints the incomplete headline, not "Not every port is reachable"', async () => {
+    const run = await runWithApi(registerSettingsCommands, ['settings', 'reachability', 'measure'], {
+      'POST /system/public-reach/measure': {
+        ...measurement,
+        ports: [measurement.ports[0], { port: 443, state: 'unmeasured', outcome: null, detail: 'x' }],
+      },
+    })
+    expect(run.error).toBeUndefined()
+    expect(run.stdout + run.stderr).toContain('The measurement is incomplete')
+    expect(run.stdout + run.stderr).not.toContain('Not every port is reachable')
   })
 })
 
