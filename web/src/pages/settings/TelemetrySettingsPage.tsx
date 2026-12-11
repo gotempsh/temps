@@ -28,6 +28,8 @@ import { usePageTitle } from '@/hooks/usePageTitle'
 import {
   cacheSavedTelemetryPreference,
   describePropertyValues,
+  EVENT_PROPERTY_FILTERING,
+  eventsSectionDescription,
   groupTelemetryEvents,
   summarizeEventProperties,
   summarizeTelemetryState,
@@ -249,8 +251,11 @@ function DisclosureSection({ status }: { status: TelemetryStatusResponse }) {
 
       <SettingsGroup
         title="Events"
-        description={`The ${status.events.length} event types this version of Temps can send. An event that lists its properties sends only those, with only the values shown; any other property is removed first. Older events whose properties are not listed yet only have identifying keys (such as email, hostname or URL) removed.`}
+        description={eventsSectionDescription(status.events.length)}
       >
+        <p className="text-sm text-muted-foreground">
+          {EVENT_PROPERTY_FILTERING}
+        </p>
         {groups.map((group) => (
           <div
             key={group.category}

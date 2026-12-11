@@ -932,26 +932,18 @@ mod tests {
         let recorded = bodies.clone();
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
-                let mut buf = vec![0u8; 16384];
-                let mut read = 0;
-                // Read until the JSON body (after the blank line) is complete.
-                loop {
-                    match socket.read(&mut buf[read..]).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => read += n,
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                // Read until the body declared by Content-Length has arrived.
+                let body = loop {
+                    if let Some(body) = complete_request_body(&buf) {
+                        break body;
                     }
-                    let text = String::from_utf8_lossy(&buf[..read]);
-                    if let Some((_, body)) = text.split_once("\r\n\r\n") {
-                        if body.ends_with('}') {
-                            break;
-                        }
+                    match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break String::new(),
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
                     }
-                }
-                let text = String::from_utf8_lossy(&buf[..read]).to_string();
-                let body = text
-                    .split_once("\r\n\r\n")
-                    .map(|(_, b)| b.to_string())
-                    .unwrap_or_default();
+                };
                 recorded.lock().unwrap().push(body);
                 let _ = socket
                     .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -959,6 +951,33 @@ mod tests {
             }
         });
         (format!("http://{addr}/v1/events"), bodies)
+    }
+
+    /// The body of a buffered HTTP request once all `Content-Length` bytes
+    /// of it have arrived; `None` while headers or body are still partial.
+    fn complete_request_body(buf: &[u8]) -> Option<String> {
+        let header_end = buf.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+        let headers = std::str::from_utf8(&buf[..header_end]).ok()?;
+        let length = headers
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, value)| value.trim().parse::<usize>().ok())?;
+        let body = buf.get(header_end..header_end + length)?;
+        Some(String::from_utf8_lossy(body).into_owned())
+    }
+
+    #[test]
+    fn the_sink_waits_for_the_declared_body_length() {
+        let partial = b"POST /v1/events HTTP/1.1\r\ncontent-length: 19\r\n\r\n{\"a\":{\"b\":1}";
+        assert_eq!(complete_request_body(partial), None);
+        let mut full = partial.to_vec();
+        full.extend_from_slice(b",\"c\":2}");
+        assert_eq!(
+            complete_request_body(&full).as_deref(),
+            Some("{\"a\":{\"b\":1},\"c\":2}")
+        );
+        assert_eq!(complete_request_body(b"POST / HTTP/1.1\r\nHost: x"), None);
     }
 
     async fn wait_for_bodies(bodies: &Arc<Mutex<Vec<String>>>, count: usize) {

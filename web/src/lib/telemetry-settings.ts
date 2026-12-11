@@ -182,3 +182,15 @@ export function summarizeEventProperties(event: TelemetryEventInfo): string {
   if (event.properties.length === 0) return 'No properties'
   return event.properties.map((property) => property.key).join(', ')
 }
+
+/**
+ * The Events section's description: one short line with the count. How
+ * properties are filtered is explained in the section body, not here.
+ */
+export function eventsSectionDescription(eventCount: number): string {
+  return `The ${eventCount} event types this version of Temps can send.`
+}
+
+/** How an event's properties are filtered before it is sent. */
+export const EVENT_PROPERTY_FILTERING =
+  'An event that lists its properties sends only those, with only the values shown; any other property is removed first. Older events whose properties are not listed yet only have identifying keys (such as email, hostname or URL) removed.'

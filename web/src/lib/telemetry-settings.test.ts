@@ -12,6 +12,8 @@ import type {
 import {
   cacheSavedTelemetryPreference,
   describePropertyValues,
+  EVENT_PROPERTY_FILTERING,
+  eventsSectionDescription,
   groupTelemetryEvents,
   summarizeEventProperties,
   summarizeTelemetryState,
@@ -233,4 +235,18 @@ it('an older status request cannot overwrite an acknowledged saved opt-out', asy
     queryClient.getQueryData<TelemetryStatusResponse>([...queryKey])
   ).toEqual(saved)
   queryClient.clear()
+})
+
+describe('eventsSectionDescription', () => {
+  it('is one short line with the event count, leaving filtering to the body', () => {
+    const description = eventsSectionDescription(42)
+    expect(description).toBe(
+      'The 42 event types this version of Temps can send.'
+    )
+    expect(description.split('. ').length).toBe(1)
+    expect(description).not.toContain('removed')
+    expect(EVENT_PROPERTY_FILTERING).toContain(
+      'any other property is removed first'
+    )
+  })
 })
