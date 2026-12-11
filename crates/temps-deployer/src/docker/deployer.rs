@@ -623,6 +623,12 @@ impl ContainerDeployer for DockerRuntime {
             request.container_name, request.image_name
         );
 
+        // Before anything is touched: a container whose variables name
+        // internal hosts is useless without the cluster resolver, and its DNS
+        // settings cannot change after creation.
+        // Read once: the container is created with exactly what was checked.
+        let dns_for_container = self.cluster_dns_for(&request)?;
+
         self.ensure_network_exists().await?;
 
         // A container already holding this name is removed and replaced only
@@ -722,8 +728,6 @@ impl ContainerDeployer for DockerRuntime {
             // Docker bind-mount syntax: "<host_path>:<container_path>:<options>"
             Some(format!("{}:/run/secrets:ro", host_dir.display()))
         };
-
-        let dns_for_container = self.dns_for_container();
 
         // ADR 045: this host's own grant decides, not the caller. The control
         // plane only says "this is project X"; the answer comes from the

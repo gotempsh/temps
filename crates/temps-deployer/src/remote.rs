@@ -4162,6 +4162,7 @@ mod tests {
             project_slug: None,
             control_plane_grants_socket: false,
             allowed_capabilities: Vec::new(),
+            cluster_dns_hosts: Vec::new(),
         };
 
         let result = deployer
@@ -4692,6 +4693,7 @@ mod tests {
             project_slug: None,
             control_plane_grants_socket: false,
             allowed_capabilities: Vec::new(),
+            cluster_dns_hosts: Vec::new(),
         }
     }
 
@@ -4773,6 +4775,7 @@ mod tests {
             project_slug: None,
             control_plane_grants_socket: false,
             allowed_capabilities: Vec::new(),
+            cluster_dns_hosts: Vec::new(),
         };
 
         let result = deployer.deploy_container(request).await;

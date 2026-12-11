@@ -14378,3 +14378,92 @@ async fn provider_record_scope(
         .expect("the provider row");
     row.try_get::<Option<Vec<String>>>("", "record_scope")
 }
+
+/// The route-change sequence and the per-proxy-process table are added on an
+/// existing database without touching anything else, numbering starts above
+/// 0, and down removes both.
+#[tokio::test]
+async fn test_proxy_route_state_migration_up_and_down() -> anyhow::Result<()> {
+    if external_db_configured() {
+        println!("Skipping proxy route state migration test: external database configured");
+        return Ok(());
+    }
+    let container = match GenericImage::new("timescale/timescaledb-ha", "pg18")
+        .with_wait_for(postgres_ready_wait_for())
+        .with_exposed_port(ContainerPort::Tcp(5432))
+        .with_env_var("POSTGRES_DB", "postgres")
+        .with_env_var("POSTGRES_USER", "postgres")
+        .with_env_var("POSTGRES_PASSWORD", "postgres")
+        .with_env_var("POSTGRES_HOST_AUTH_METHOD", "trust")
+        .with_cmd(vec![
+            "postgres",
+            "-c",
+            "timescaledb.max_background_workers=0",
+        ])
+        .with_startup_timeout(CONTAINER_STARTUP_TIMEOUT)
+        .with_test_labels()
+        .start()
+        .await
+    {
+        Ok(container) => container,
+        Err(error) => {
+            eprintln!("Skipping proxy route state migration test: Docker unavailable: {error}");
+            return Ok(());
+        }
+    };
+    let port = container.get_host_port_ipv4(5432).await?;
+    let db = connect_with_retries(&format!(
+        "postgresql://postgres:postgres@localhost:{port}/postgres"
+    ))
+    .await?;
+    let name = "m20261210_000002_proxy_route_state";
+    let before = Migrator::migrations().len() as u32 - steps_back_to(name);
+    Migrator::up(&db, Some(before)).await?;
+    let objects = || {
+        db.query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT to_regclass('proxy_route_state') IS NOT NULL AS state, \
+                    to_regclass('route_change_seq') IS NOT NULL AS seq"
+                .to_string(),
+        ))
+    };
+    let absent = objects().await?.expect("row");
+    assert!(!absent.try_get::<bool>("", "state")?);
+    assert!(!absent.try_get::<bool>("", "seq")?);
+
+    Migrator::up(&db, Some(1)).await?;
+    let present = objects().await?.expect("row");
+    assert!(present.try_get::<bool>("", "state")?);
+    assert!(present.try_get::<bool>("", "seq")?);
+    let first = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT nextval('route_change_seq') AS change".to_string(),
+        ))
+        .await?
+        .expect("row")
+        .try_get::<i64>("", "change")?;
+    assert_eq!(first, 1);
+    db.execute_unprepared(
+        "INSERT INTO proxy_route_state (process_id, hostname, pid) \
+         VALUES ('00000000-0000-4000-8000-000000000001', 'proxy-host', 42)",
+    )
+    .await?;
+    let row = db
+        .query_one(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT applied_change, heartbeat_at IS NOT NULL AS beat FROM proxy_route_state"
+                .to_string(),
+        ))
+        .await?
+        .expect("row");
+    assert_eq!(row.try_get::<i64>("", "applied_change")?, 0);
+    assert!(row.try_get::<bool>("", "beat")?);
+
+    roll_back_through(&db, name).await?;
+    let removed = objects().await?.expect("row");
+    assert!(!removed.try_get::<bool>("", "state")?);
+    assert!(!removed.try_get::<bool>("", "seq")?);
+    Migrator::up(&db, None).await?;
+    Ok(())
+}
