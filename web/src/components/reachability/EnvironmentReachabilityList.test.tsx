@@ -186,6 +186,37 @@ test('a domain that resolves only privately reads as internal, not "Unknown · A
   expect(view.getByRole('link', { name: 'Add public address' })).toBeTruthy()
 })
 
+test('an internal domain beside a local-only address still offers a public one', async () => {
+  const view = renderList(
+    [internal('app.internal.example.com'), localAddress('app.localho.st')],
+    [],
+    undefined,
+    false,
+    'unknown'
+  )
+
+  await view.findByText('Private network')
+  expect(view.getByRole('link', { name: 'Add public address' })).toBeTruthy()
+})
+
+test('a public address that needs fixing keeps "Make it reachable" beside an internal one', async () => {
+  const view = renderList(
+    [
+      internal('app.internal.example.com'),
+      address('app.example.test', 'not_reachable', null),
+    ],
+    [],
+    undefined,
+    false,
+    'unknown'
+  )
+
+  await view.findByText('Private network')
+  expect(view.getByText('Not reachable')).toBeTruthy()
+  expect(view.getByRole('link', { name: 'Make it reachable' })).toBeTruthy()
+  expect(view.queryByRole('link', { name: 'Add public address' })).toBeNull()
+})
+
 test('an unknown address without private DNS still reads as unknown', async () => {
   const view = renderList(
     [address('app.example.test', 'unknown', null)],

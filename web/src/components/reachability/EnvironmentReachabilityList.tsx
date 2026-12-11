@@ -226,8 +226,15 @@ function EnvironmentAddresses({
     !reachability.isError && isEnvironmentSettled(addresses, newestRun?.state)
   const reachable = reachability.data?.state === 'reachable'
   // An internal address is not verified reachable, but it is an address the
-  // environment already has: its next step is a public one, not a fix.
-  const internalOnly = !reachable && addresses.some(isInternalAddress)
+  // environment already has: when nothing else needs fixing (every other
+  // address opens on this computer only), its next step is a public one. A
+  // public address that needs attention keeps "Make it reachable".
+  const internalOnly =
+    !reachable &&
+    addresses.some(isInternalAddress) &&
+    addresses.every(
+      (address) => isInternalAddress(address) || isLocalOnly(address)
+    )
   const shown = new Set(
     addresses.flatMap((address) => domainOf(address, byId)?.id ?? [])
   )
