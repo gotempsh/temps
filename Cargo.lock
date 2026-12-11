@@ -15804,7 +15804,7 @@ dependencies = [
 
 [[package]]
 name = "temps-public-reach"
-version = "0.1.0-beta.67"
+version = "0.1.0-beta.68"
 dependencies = [
  "async-trait",
  "axum",
