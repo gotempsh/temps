@@ -142,6 +142,9 @@ telemetry_labels! {
         Retention => "retention",
         /// Its worker node was evicted.
         NodeEviction => "node_eviction",
+        /// A removal an earlier destroy left pending (its node did not
+        /// answer in time), finished by a later pass.
+        PendingRemoval => "pending_removal",
     }
 }
 

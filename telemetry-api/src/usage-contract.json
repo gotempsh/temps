@@ -227,7 +227,8 @@
       "reason": [
         "user",
         "retention",
-        "node_eviction"
+        "node_eviction",
+        "pending_removal"
       ]
     }
   },

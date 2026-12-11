@@ -123,6 +123,9 @@ pub(super) fn destroy_reason(mode: &DestroyMode<'_>) -> SandboxDestroyReason {
         DestroyMode::Single { .. } => SandboxDestroyReason::User,
         DestroyMode::Evict(_) => SandboxDestroyReason::NodeEviction,
         DestroyMode::Retention { .. } => SandboxDestroyReason::Retention,
+        // The destroy that started it could not finish (its node did not
+        // answer, or the row could not be written) and reported nothing.
+        DestroyMode::FinishRemoval { .. } => SandboxDestroyReason::PendingRemoval,
     }
 }
 
@@ -364,6 +367,12 @@ pub(crate) mod tests {
                 worker_deadline: std::time::Duration::from_secs(1)
             }),
             SandboxDestroyReason::Retention
+        );
+        assert_eq!(
+            destroy_reason(&DestroyMode::FinishRemoval {
+                worker_deadline: std::time::Duration::from_secs(1)
+            }),
+            SandboxDestroyReason::PendingRemoval
         );
     }
 }

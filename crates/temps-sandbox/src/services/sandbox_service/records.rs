@@ -54,8 +54,8 @@ impl SandboxService {
     }
 
     /// [`Self::update_row_if`] for a row whose compute was just (re)created.
-    /// If the row was destroyed meanwhile, the new compute is removed too,
-    /// so no container outlives its row.
+    /// If the row was destroyed meanwhile, or its removal started, the new
+    /// compute is removed too, so no container outlives its row.
     pub(super) async fn update_new_compute_row(
         &self,
         row: &sandboxes::Model,
@@ -71,23 +71,66 @@ impl SandboxService {
                     .await;
                 Err(gone)
             }
+            Err(SandboxError::InvalidState {
+                sandbox_id,
+                state,
+                operation: refused,
+            }) if state == row_status::REMOVAL_PENDING => {
+                self.remove_failed_create(
+                    row,
+                    &format!("its removal started during a {operation}"),
+                )
+                .await;
+                Err(SandboxError::InvalidState {
+                    sandbox_id,
+                    state,
+                    operation: refused,
+                })
+            }
             other => other,
         }
     }
 
     /// Mark sandbox `id` destroyed unless it already is, and say whether this
-    /// call changed it. Two destroys racing on the same row both succeed;
-    /// only one of them sees `true`.
+    /// call changed it: a live or `removal_pending` row moves to destroyed
+    /// once. Two destroys racing on the same row both succeed; only one of
+    /// them sees `true`, so `sandbox_destroyed` is reported once.
     pub(super) async fn mark_destroyed_if_live(&self, id: i32) -> Result<bool, SandboxError> {
-        use sea_orm::sea_query::Expr;
-        let changed = sandboxes::Entity::update_many()
-            .col_expr(sandboxes::Column::Status, Expr::value("destroyed"))
-            .col_expr(sandboxes::Column::LastActivityAt, Expr::value(Utc::now()))
-            .filter(sandboxes::Column::Id.eq(id))
-            .filter(sandboxes::Column::Status.ne("destroyed"))
-            .exec_with_returning(self.db.as_ref())
-            .await?;
-        Ok(!changed.is_empty())
+        let changes = sandboxes::ActiveModel {
+            id: Set(id),
+            status: Set(row_status::DESTROYED.to_string()),
+            last_activity_at: Set(Utc::now()),
+            ..Default::default()
+        };
+        Ok(
+            row_status::update_when(self.db.as_ref(), changes, Expect::NotDestroyed)
+                .await?
+                .is_some(),
+        )
+    }
+
+    /// Move `row` to [`row_status::REMOVAL_PENDING`] before its container is
+    /// removed, so a failure between the removal and
+    /// [`Self::mark_destroyed`] (a worker that does not answer in time, a
+    /// database write that fails) leaves a row nothing can extend, resume
+    /// or wake, which [`Self::finish_pending_removals`] finishes later. A
+    /// row already being removed is accepted (the removal is retried).
+    /// Returns `NotFound` when the row was destroyed meanwhile.
+    pub(super) async fn mark_removal_pending(
+        &self,
+        row: &sandboxes::Model,
+    ) -> Result<(), SandboxError> {
+        let changes = sandboxes::ActiveModel {
+            id: Set(row.id),
+            status: Set(row_status::REMOVAL_PENDING.to_string()),
+            ..Default::default()
+        };
+        match row_status::update_when(self.db.as_ref(), changes, Expect::NotDestroyed).await? {
+            Some(_) => Ok(()),
+            None => Err(SandboxError::NotFound {
+                sandbox_id: row.public_id.clone(),
+            }),
+        }
     }
 
     pub(super) async fn mark_destroyed(&self, id: i32) -> Result<(), SandboxError> {

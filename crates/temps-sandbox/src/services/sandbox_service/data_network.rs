@@ -1060,3 +1060,6 @@ fn is_proxy_exempt_host(host: &str) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod docker_tests;

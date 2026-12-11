@@ -611,6 +611,12 @@ pub struct DeploymentJobConfig {
     /// worker; one on the control plane still reaches a service there by
     /// container name over the shared bridge network.
     pub cross_node_service_blockers: Vec<crate::services::CrossNodeServiceBlocker>,
+    /// The `*.temps.local` names the planner rewrote linked services' hosts
+    /// to, per placement. A replica whose variables name any of them is
+    /// created only while the cluster DNS resolver of the host creating it
+    /// answers; otherwise that host refuses it with the reason, instead of
+    /// starting an app that can never resolve its database.
+    pub cluster_dns_hosts: crate::services::workflow_planner::ClusterDnsHosts,
     /// How this deployment's replicas on this host are sent through the
     /// egress recorder, from the environment's `egress_recording`. Replicas
     /// on a worker are never given this host's recorder.
@@ -689,6 +695,7 @@ impl Default for DeploymentJobConfig {
             allowed_capabilities: Vec::new(),
             remote_environment_variables: None,
             cross_node_service_blockers: Vec::new(),
+            cluster_dns_hosts: Default::default(),
             recorded_egress: Default::default(),
             anti_affinity: true,
             exclude_node_ids: Vec::new(),
@@ -5234,6 +5241,17 @@ impl DeployImageJobBuilder {
         blockers: Vec<crate::services::CrossNodeServiceBlocker>,
     ) -> Self {
         self.config.cross_node_service_blockers = blockers;
+        self
+    }
+
+    /// Set the internal DNS names the planner rewrote linked services to,
+    /// so the host creating a replica can refuse it while its cluster
+    /// resolver is not answering.
+    pub fn cluster_dns_hosts(
+        mut self,
+        hosts: crate::services::workflow_planner::ClusterDnsHosts,
+    ) -> Self {
+        self.config.cluster_dns_hosts = hosts;
         self
     }
 

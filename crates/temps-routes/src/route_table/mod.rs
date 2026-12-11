@@ -1694,6 +1694,17 @@ pub struct CachedPeerTable {
     /// Where local containers' Docker network addresses are kept; unset
     /// until the bootstrap starts the watcher that fills it.
     direct_dial: std::sync::OnceLock<Arc<DirectDialRegistry>>,
+
+    /// Whether each reload reads `route_change_seq` first and records it in
+    /// `applied_route_change` once its routes are live. Off by default; the
+    /// split-mode `temps proxy` turns it on (see
+    /// [`crate::proxy_route_ack::ProxyRouteAck`]). One small query per
+    /// reload, never on the request path.
+    route_change_tracking: std::sync::atomic::AtomicBool,
+    /// Highest `route_change_seq` value read before a reload whose routes
+    /// then went live: every route change numbered at or below it is in this
+    /// table. 0 until the first tracked reload.
+    applied_route_change: std::sync::atomic::AtomicI64,
 }
 
 impl CachedPeerTable {
@@ -1827,6 +1838,64 @@ impl CachedPeerTable {
             traefik_discovery_network: RwLock::new(None),
             private_view: std::sync::OnceLock::new(),
             direct_dial: std::sync::OnceLock::new(),
+            route_change_tracking: std::sync::atomic::AtomicBool::new(false),
+            applied_route_change: std::sync::atomic::AtomicI64::new(0),
+        }
+    }
+
+    /// Record, for every reload from now on, which route changes it applied
+    /// (see [`crate::proxy_route_ack`]). Call it before the first
+    /// `load_routes()` so the first reload is counted.
+    pub fn enable_route_change_tracking(&self) {
+        self.route_change_tracking
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Hold the reload lock, so a reload started meanwhile waits as a slow
+    /// one would (tests of what must not depend on a reload finishing).
+    #[cfg(test)]
+    pub(crate) async fn hold_reload_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.route_reload_lock.lock().await
+    }
+
+    /// The highest route change a reload of this table has applied; 0 until
+    /// a tracked reload succeeds.
+    pub fn applied_route_change(&self) -> i64 {
+        self.applied_route_change
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The route change a reload starting now is guaranteed to include, when
+    /// tracking is on and the sequence can be read. Read before the routes
+    /// are: a change numbered at or below it committed before this read, so
+    /// the reload sees it. A failed read only means this reload is not
+    /// counted; the next one is.
+    pub(crate) async fn route_change_before_reload(&self) -> Option<i64> {
+        if !self
+            .route_change_tracking
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return None;
+        }
+        match crate::proxy_route_ack::read_route_change(self.db.as_ref()).await {
+            Ok(change) => Some(change),
+            Err(error) => {
+                debug!(
+                    %error,
+                    "Could not read route_change_seq before reloading routes; this reload is \
+                     not counted as applying any route change"
+                );
+                None
+            }
+        }
+    }
+
+    /// Record that the reload which read `change` before it started has
+    /// made its routes live.
+    pub(crate) fn record_applied_route_change(&self, change: Option<i64>) {
+        if let Some(change) = change {
+            self.applied_route_change
+                .fetch_max(change, std::sync::atomic::Ordering::AcqRel);
         }
     }
 

@@ -474,6 +474,7 @@ mod tests {
             project_slug: None,
             control_plane_grants_socket: false,
             allowed_capabilities: Vec::new(),
+            cluster_dns_hosts: Vec::new(),
         };
         record_creation(&docker, root_a.path(), container.id(), &request).await?;
         record_creation(&docker, root_b.path(), container.id(), &request).await?;

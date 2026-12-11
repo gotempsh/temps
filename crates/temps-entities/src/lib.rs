@@ -180,6 +180,7 @@ pub mod project_services;
 pub mod project_telemetry_write_intervals;
 pub mod projects;
 pub mod proxy_logs;
+pub mod proxy_route_state;
 pub mod reachability_plans;
 pub mod reachability_runs;
 pub mod reachability_transitions;

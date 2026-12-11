@@ -322,6 +322,20 @@ pub enum DeployerError {
     #[error("Cannot remove images on {location}: {reason}")]
     ImageRemoval { location: String, reason: String },
 
+    /// The container's variables name internal `*.temps.local` hosts, and
+    /// this host's cluster DNS resolver is not answering, so the container
+    /// would start unable to resolve them. Nothing was created.
+    #[error(
+        "Refusing to create container {container_name}: its environment points at {hosts}, \
+         which only this node's cluster DNS resolver can resolve, and that resolver is not \
+         answering right now. Check that cluster DNS is enabled and healthy under Settings > \
+         Nodes, then deploy again"
+    )]
+    ClusterDnsUnavailable {
+        container_name: String,
+        hosts: String,
+    },
+
     /// The Docker daemon at `location` failed to `operation`, with its
     /// error kept whole. Nothing is removed when this is returned.
     #[error("Cannot {operation} on {location}: {source}")]
@@ -679,6 +693,21 @@ pub struct DeployRequest {
     /// the same way) rather than running with anything extra.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_capabilities: Vec<temps_workload::ContainerCapability>,
+    /// Internal `*.temps.local` names the control plane wrote into this
+    /// container's variables in place of a linked service's container name.
+    ///
+    /// They resolve only through the host's cluster DNS resolver, which is
+    /// applied to a container only while it answers. When this list is not
+    /// empty and the resolver is not answering at creation, the host refuses
+    /// the container with [`DeployerError::ClusterDnsUnavailable`] instead
+    /// of starting an app that can never resolve them (its DNS settings are
+    /// fixed at creation).
+    ///
+    /// `#[serde(default)]`: a request from a control plane built before this
+    /// field carries none and is created as before; an agent built before it
+    /// ignores the field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cluster_dns_hosts: Vec<String>,
 }
 
 /// Docker container log rotation configuration
@@ -1917,6 +1946,7 @@ mod tests {
             project_slug: None,
             control_plane_grants_socket: false,
             allowed_capabilities: Vec::new(),
+            cluster_dns_hosts: Vec::new(),
         };
 
         assert_eq!(request.image_name, "test-image:latest");
@@ -2251,6 +2281,7 @@ CMD ["echo", "Hello from container"]
             project_slug: None,
             control_plane_grants_socket: false,
             allowed_capabilities: Vec::new(),
+            cluster_dns_hosts: Vec::new(),
         };
 
         assert_eq!(request.environment_vars.len(), 3);

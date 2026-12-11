@@ -891,6 +891,9 @@ fn map_status(s: &str) -> &'static str {
     match s {
         "running" => "running",
         "stopped" => "stopped",
+        // The container is being removed; the row becomes `destroyed`
+        // (`aborted`) once the removal is confirmed.
+        "removal_pending" => "stopping",
         "destroyed" => "aborted",
         "failed" => "failed",
         _ => "pending",

@@ -598,6 +598,14 @@ impl SandboxService {
                     .to_string(),
             });
         }
+        if row.status == row_status::REMOVAL_PENDING {
+            return Err(SandboxError::InvalidState {
+                sandbox_id: public_id_value.to_string(),
+                state: row.status.clone(),
+                operation: "run exec or filesystem operations while it is being removed"
+                    .to_string(),
+            });
+        }
         let lifecycle = SandboxLifecycle::from_row(&row);
         if row.status == "stopped" {
             // Workspaces (ADR-036) are places a human comes back to, so a
