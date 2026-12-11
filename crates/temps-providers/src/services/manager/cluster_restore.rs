@@ -1538,6 +1538,30 @@ mod tests {
         ));
     }
 
+    /// The moment a standby finishes catching up: it reports `secondary`
+    /// first, and only then does the monitor assign the seed `primary`,
+    /// which the seed reports on its next keeper pass. Meanwhile the seed
+    /// reports `wait_primary`, which takes writes, so the restore sees its
+    /// writer and its standby, not a gap.
+    #[test]
+    fn a_seed_reporting_wait_primary_on_its_way_to_primary_is_the_writer() {
+        let seed = "postgres-orders-1";
+        let mut promoting = cluster_member_health(seed, "wait_primary");
+        promoting.goal_state = "primary".to_string();
+        let health = health_report(vec![
+            promoting,
+            cluster_member_health("postgres-orders-2", "secondary"),
+        ]);
+        assert_eq!(
+            restored_primary_verdict(&health, seed),
+            RestoredPrimary::Seed
+        );
+        assert_eq!(
+            restored_standbys_verdict(&health, &["postgres-orders-2".to_string()]),
+            RestoredStandbys::Joined
+        );
+    }
+
     #[test]
     fn the_restore_waits_for_every_standby_to_be_a_healthy_secondary() {
         let seed = "postgres-orders-1";

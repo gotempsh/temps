@@ -447,6 +447,74 @@ impl Cluster {
         }
     }
 
+    /// The monitor's event log, for failure messages.
+    async fn events(&self, fixture: &Fixture) -> String {
+        run_walg_exec(
+            &fixture.docker,
+            &self.container(0),
+            &format!("gosu postgres pg_autoctl show events --count 20 --pgdata {MONITOR_PGDATA}"),
+            &[],
+            &CancellationToken::new(),
+        )
+        .await
+        .map(|output| output.stdout)
+        .unwrap_or_else(|error| format!("events unreadable: {error}"))
+    }
+
+    /// Wait until `seed` reports, and is assigned, `primary`: the state of a
+    /// primary with a standby in its quorum. Fail on any read on the way
+    /// where `seed` is not the sole node reporting a writable state: the
+    /// cluster must never be without its restored writer.
+    ///
+    /// The steps the monitor's event log shows once a standby catches up:
+    /// it assigns the standby `secondary`; the standby reports it; only
+    /// then does the monitor assign the seed `primary`, and the seed
+    /// reports it on its next keeper pass. Until that report the seed
+    /// reports `wait_primary`, first with goal `wait_primary`, then with
+    /// goal `primary`. Either way it is the writer, not a gap. Returns the
+    /// reads that were not settled yet.
+    async fn wait_for_settled_primary(
+        &self,
+        fixture: &Fixture,
+        seed: &str,
+        timeout: Duration,
+    ) -> Result<Vec<Vec<(String, String, String)>>, String> {
+        let writable = ["single", "wait_primary", "primary"];
+        let deadline = Instant::now() + timeout;
+        let mut unsettled = Vec::new();
+        loop {
+            let states = self.states(fixture).await;
+            // An unreadable monitor says nothing about the data nodes.
+            if !states.is_empty() {
+                let writers: Vec<&str> = states
+                    .iter()
+                    .filter(|(_, reported, _)| writable.contains(&reported.as_str()))
+                    .map(|(name, _, _)| name.as_str())
+                    .collect();
+                if writers != [seed] {
+                    return Err(format!(
+                        "'{seed}' is not the sole node reporting a writable state: \
+                         {states:?}\n{}",
+                        self.events(fixture).await
+                    ));
+                }
+                if states.iter().any(|(name, reported, assigned)| {
+                    name == seed && reported == "primary" && assigned == "primary"
+                }) {
+                    return Ok(unsettled);
+                }
+                unsettled.push(states);
+            }
+            if Instant::now() > deadline {
+                return Err(format!(
+                    "'{seed}' did not settle as primary within {timeout:?}: {unsettled:?}\n{}",
+                    self.events(fixture).await
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
     async fn wait_for_state(
         &self,
         fixture: &Fixture,
@@ -709,9 +777,18 @@ async fn the_seeded_member_registered_first_serves_the_restored_backup() {
                 Duration::from_secs(240),
             )
             .await?;
-        assert_eq!(
-            cluster.primary(&fixture).await.as_deref(),
-            Some(seed.as_str())
+        // Not a single read: member 1 reports `secondary` before the seed
+        // is even assigned `primary` (see `wait_for_settled_primary`), and
+        // a read in between, with the seed at `wait_primary` and goal
+        // `primary`, saw no settled primary (a flaky failure in CI). Every
+        // read must still show the seed as the sole writer.
+        let unsettled = cluster
+            .wait_for_settled_primary(&fixture, &seed, Duration::from_secs(60))
+            .await?;
+        eprintln!(
+            "seed settled as primary after {} unsettled reads: {unsettled:?}\n{}",
+            unsettled.len(),
+            cluster.events(&fixture).await
         );
         assert_eq!(
             cluster
