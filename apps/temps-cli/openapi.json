@@ -2315,6 +2315,17 @@
               "null"
             ]
           },
+          "private_dns": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PrivateDns",
+                "description": "Set when DNS answers only private (RFC 1918, IPv6 unique-local) or\ncarrier-grade NAT addresses for an address that is not served on a\nprivate way in: an internal address, reachable only from that\nnetwork, which the control plane cannot check from where it is.\n`None` when any answer is public, and for every other verdict."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "reason": {
             "example": "No DNS record for myapp.example.com exists yet.",
             "type": "string"
@@ -66992,6 +67003,25 @@
           "tag"
         ],
         "type": "string"
+      },
+      "PrivateDns": {
+        "description": "What an address's DNS answers say when they are all private: the\nprivate ranges they fall in, so the console can say who reaches it.",
+        "properties": {
+          "ranges": {
+            "description": "Each range the answers fall in, once, in the order first seen.",
+            "example": [
+              "10.0.0.0/8"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "ranges"
+        ],
+        "type": "object"
       },
       "PrivateIngressConsent": {
         "description": "The stored consent.",

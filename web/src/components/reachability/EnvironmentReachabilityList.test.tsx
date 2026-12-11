@@ -34,6 +34,7 @@ const address = (host: string, state: string, wayIn: string | null) => ({
   network: null,
   nothing_set_up: false,
   findings: [],
+  private_dns: null as { ranges: string[] } | null,
 })
 
 const domain = (id: number, host: string, environmentId: number | null) => ({
@@ -59,7 +60,8 @@ function renderList(
   addresses: ReturnType<typeof address>[],
   runs: { id: number; state: string; address: string }[] = [],
   domains?: ReturnType<typeof domain>[],
-  environmentsDown = false
+  environmentsDown = false,
+  environmentState = 'reachable'
 ) {
   mockApi({
     'GET /projects/7/environments': () =>
@@ -71,7 +73,7 @@ function renderList(
         : jsonResponse([{ id: 3, name: 'production', slug: 'production' }]),
     'GET /projects/7/environments/3/reachability': () =>
       jsonResponse({
-        state: 'reachable',
+        state: environmentState,
         summary: 'Public at app.example.test',
         addresses,
       }),
@@ -145,6 +147,58 @@ test('an address that needs attention shows its reason', async () => {
   // Nothing on record is not the same as no way in.
   expect(view.queryByText(/No way in yet/)).toBeNull()
   expect(view.getByText('Anyone · This server')).toBeTruthy()
+})
+
+/** A domain whose DNS answers only a private address, on purpose. */
+const internal = (host: string) => ({
+  ...address(host, 'unknown', null),
+  reason: `${host} is internal: it resolves only to 10.0.0.5, in the private network 10.0.0.0/8, so only clients on that network can open it. Temps can't check it from here.`,
+  action: { kind: 'make_reachable', label: 'Make it public' } as never,
+  private_dns: { ranges: ['10.0.0.0/8'] },
+})
+
+test('a domain that resolves only privately reads as internal, not "Unknown · Anyone"', async () => {
+  const view = renderList(
+    [internal('app.internal.example.com')],
+    [],
+    undefined,
+    false,
+    'unknown'
+  )
+
+  await view.findByText('Private network')
+  expect(view.queryByText('Unknown')).toBeNull()
+  expect(view.getByText('Private: 10.0.0.0/8 only')).toBeTruthy()
+  expect(view.queryByText(/Anyone/)).toBeNull()
+  expect(
+    view.getByText(/only clients on that network can open it/)
+  ).toBeTruthy()
+  // Making it public is offered, quietly, to someone who wanted that.
+  const makePublic = view.getByRole('link', { name: 'Make it public' })
+  expect(makePublic.getAttribute('href')).toContain('audience=public')
+  expect(makePublic.getAttribute('href')).toContain(
+    'address=app.internal.example.com'
+  )
+  // The environment has an address: "Make it reachable" is not its fix.
+  expect(view.queryByRole('link', { name: 'Make it reachable' })).toBeNull()
+  expect(
+    view.getByRole('link', { name: 'Make another address reachable' })
+  ).toBeTruthy()
+})
+
+test('an unknown address without private DNS still reads as unknown', async () => {
+  const view = renderList(
+    [address('app.example.test', 'unknown', null)],
+    [],
+    undefined,
+    false,
+    'unknown'
+  )
+
+  await view.findByText('Unknown')
+  expect(view.queryByText('Private network')).toBeNull()
+  expect(view.getByText('Anyone')).toBeTruthy()
+  expect(view.getByRole('link', { name: 'Make it reachable' })).toBeTruthy()
 })
 
 test('a certificate that broke an address shows why, and where to fix it', async () => {

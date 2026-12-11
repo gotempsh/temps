@@ -222,6 +222,22 @@ pub struct AddressReachability {
     /// `reason`; an `info` note is not.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub findings: Vec<ReachFinding>,
+    /// Set when DNS answers only private (RFC 1918, IPv6 unique-local) or
+    /// carrier-grade NAT addresses for an address that is not served on a
+    /// private way in: an internal address, reachable only from that
+    /// network, which the control plane cannot check from where it is.
+    /// `None` when any answer is public, and for every other verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_dns: Option<PrivateDns>,
+}
+
+/// What an address's DNS answers say when they are all private: the
+/// private ranges they fall in, so the console can say who reaches it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PrivateDns {
+    /// Each range the answers fall in, once, in the order first seen.
+    #[schema(example = json!(["10.0.0.0/8"]))]
+    pub ranges: Vec<String>,
 }
 
 /// Everything about one environment's addresses.

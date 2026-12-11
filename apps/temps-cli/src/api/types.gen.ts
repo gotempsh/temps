@@ -860,6 +860,7 @@ export type AddressReachability = {
      * or the range (ADR 064 D7).
      */
     network?: string | null;
+    private_dns?: PrivateDns | null;
     reason: string;
     source: AddressSource;
     state: ReachState;
@@ -31614,6 +31615,17 @@ export type PrimaryUpstreamResponse = {
  * What a `tailnet_users` entry names (ADR 065 D6).
  */
 export type PrincipalKind = 'login' | 'tag';
+
+/**
+ * What an address's DNS answers say when they are all private: the
+ * private ranges they fall in, so the console can say who reaches it.
+ */
+export type PrivateDns = {
+    /**
+     * Each range the answers fall in, once, in the order first seen.
+     */
+    ranges: Array<string>;
+};
 
 /**
  * The stored consent.

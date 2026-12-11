@@ -3692,6 +3692,7 @@ mod tests {
                 action: None,
                 network: None,
                 nothing_set_up: false,
+                private_dns: None,
                 findings: Vec::new(),
             }
         }

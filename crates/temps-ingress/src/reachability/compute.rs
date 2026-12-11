@@ -15,7 +15,7 @@ use temps_core::tailnet::{TailscaleState, TAILSCALE_SERVE_COMMAND};
 use temps_core::worker_ingress::{address_scope, AddressScope, PrivateCheckOutcome};
 
 use super::model::{
-    ActionKind, AddressReachability, AddressSource, Audience, ReachAction, ReachState,
+    ActionKind, AddressReachability, AddressSource, Audience, PrivateDns, ReachAction, ReachState,
 };
 use super::run::unrecorded_message;
 
@@ -300,6 +300,48 @@ fn ip_list(ips: &[IpAddr]) -> String {
         .join(", ")
 }
 
+/// The private range an address falls in: RFC 1918, carrier-grade NAT
+/// (RFC 6598) or IPv6 unique-local. `None` for any other address.
+fn private_range(ip: IpAddr) -> Option<&'static str> {
+    match ip {
+        IpAddr::V4(v4) => match v4.octets() {
+            [10, ..] => Some("10.0.0.0/8"),
+            [172, b, ..] if (16..32).contains(&b) => Some("172.16.0.0/12"),
+            [192, 168, ..] => Some("192.168.0.0/16"),
+            [100, b, ..] if (64..128).contains(&b) => Some("100.64.0.0/10"),
+            _ => None,
+        },
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => private_range(IpAddr::V4(v4)),
+            None if v6.segments()[0] & 0xfe00 == 0xfc00 => Some("fc00::/7"),
+            None => None,
+        },
+    }
+}
+
+/// The private ranges DNS answered in, when every answer is private or
+/// carrier-grade NAT; `None` when there is none or any answer is not.
+fn private_dns(ips: &[IpAddr]) -> Option<PrivateDns> {
+    if ips.is_empty()
+        || !ips.iter().all(|ip| {
+            matches!(
+                address_scope(*ip),
+                AddressScope::Private | AddressScope::Cgnat
+            )
+        })
+    {
+        return None;
+    }
+    let mut ranges: Vec<String> = Vec::new();
+    for ip in ips {
+        let range = private_range(*ip)?;
+        if !ranges.iter().any(|r| r == range) {
+            ranges.push(range.to_string());
+        }
+    }
+    Some(PrivateDns { ranges })
+}
+
 fn make_reachable() -> ReachAction {
     ReachAction::new(ActionKind::MakeReachable, "Make it reachable")
 }
@@ -338,6 +380,7 @@ pub fn address_reachability(
         action,
         network: None,
         nothing_set_up: false,
+        private_dns: None,
         findings: Vec::new(),
     };
     // ADR 068 D4: only these verdicts may read as "no address"; every other
@@ -485,20 +528,32 @@ pub fn address_reachability(
         }
     };
 
-    // A private DNS answer can work for a LAN or VPN client. A DNS
-    // lookup here cannot verify that client's route or the listener.
-    if ips.iter().all(|ip| {
-        matches!(
-            address_scope(*ip),
-            AddressScope::Private | AddressScope::Cgnat
-        )
-    }) {
-        return verdict(
-            ReachState::Unknown,
-            None,
-            format!("{address} resolves to {}. Clients on the private network may be able to connect. Public access needs a public address or tunnel.", ip_list(ips)),
-            Some(make_reachable()),
-        );
+    // An address whose DNS answers only private addresses is internal,
+    // usually on purpose: it works for clients on that LAN or VPN. A DNS
+    // lookup here cannot verify their route or the listener, so the state
+    // stays unknown; `private_dns` says why, and making it public is the
+    // offer, not the fix.
+    if let Some(private_dns) = private_dns(ips) {
+        let networks = match private_dns.ranges.as_slice() {
+            [one] => format!("the private network {one}"),
+            many => format!("the private networks {}", many.join(", ")),
+        };
+        return AddressReachability {
+            private_dns: Some(private_dns),
+            ..verdict(
+                ReachState::Unknown,
+                None,
+                format!(
+                    "{address} is internal: it resolves only to {}, in {networks}, so only \
+                     clients on that network can open it. Temps can't check it from here.",
+                    ip_list(ips)
+                ),
+                Some(ReachAction::new(
+                    ActionKind::MakeReachable,
+                    "Make it public",
+                )),
+            )
+        };
     }
 
     if let Some(direct) = direct_for(directs, ips) {
@@ -678,6 +733,7 @@ fn private_reachability(facts: &AddressFacts, environment_name: &str) -> Address
         action,
         network,
         nothing_set_up: false,
+        private_dns: None,
         findings: Vec::new(),
     };
     let listener = binding
@@ -953,6 +1009,7 @@ fn tailnet_reachability(facts: &AddressFacts, environment_name: &str) -> Address
         // A tailnet name exists once a run made it: set up, so never
         // `no_address` (ADR 068 D4), like a private listener.
         nothing_set_up: false,
+        private_dns: None,
         findings: Vec::new(),
     };
     let (Some(private), Some(tailnet)) = (
@@ -1226,6 +1283,11 @@ pub fn summary(
         many => format!(" on {}", many.join(", ")),
     };
     if let Some(address) = best(ReachState::Unknown) {
+        // An internal address is not a doubt about the address: its reason
+        // says who reaches it.
+        if address.private_dns.is_some() {
+            return format!("Deployed{place}; {}", address.reason);
+        }
         return format!(
             "Deployed{place}; Temps cannot tell whether {} is reachable: {}",
             address.address, address.reason
@@ -1497,6 +1559,118 @@ mod tests {
     }
 
     #[test]
+    fn an_address_resolving_only_privately_is_internal_not_unknown_and_public() {
+        let internal = address_reachability(
+            &facts(
+                "app.internal.example.com",
+                Resolution::Ips(vec![ip("10.0.0.5")]),
+            ),
+            &[control_plane()],
+            true,
+            "production",
+        );
+        // Temps still cannot verify it from here, but says why: the address
+        // is internal, and names the network that reaches it.
+        assert_eq!(internal.state, ReachState::Unknown);
+        assert_eq!(
+            internal.private_dns,
+            Some(PrivateDns {
+                ranges: vec!["10.0.0.0/8".into()]
+            })
+        );
+        assert_eq!(
+            internal.reason,
+            "app.internal.example.com is internal: it resolves only to 10.0.0.5, in the \
+             private network 10.0.0.0/8, so only clients on that network can open it. Temps \
+             can't check it from here."
+        );
+        // Making it public is offered, not presented as the fix.
+        let action = internal.action.clone().expect("an action");
+        assert_eq!(action.kind, ActionKind::MakeReachable);
+        assert_eq!(action.label, "Make it public");
+        assert_eq!(
+            summary(&[internal], true, "production", &["control plane".into()]),
+            "Deployed on control plane; app.internal.example.com is internal: it resolves \
+             only to 10.0.0.5, in the private network 10.0.0.0/8, so only clients on that \
+             network can open it. Temps can't check it from here."
+        );
+    }
+
+    #[test]
+    fn an_internal_address_names_each_private_range_once() {
+        let internal = address_reachability(
+            &facts(
+                "app.internal.example.com",
+                Resolution::Ips(vec![
+                    ip("192.168.1.20"),
+                    ip("100.64.3.4"),
+                    ip("192.168.7.1"),
+                    ip("fd00::1"),
+                    ip("::ffff:172.20.0.1"),
+                ]),
+            ),
+            &[control_plane()],
+            true,
+            "production",
+        );
+        assert_eq!(
+            internal.private_dns.expect("private DNS").ranges,
+            vec![
+                "192.168.0.0/16",
+                "100.64.0.0/10",
+                "fc00::/7",
+                "172.16.0.0/12"
+            ]
+        );
+        assert!(
+            internal.reason.contains(
+                "in the private networks 192.168.0.0/16, 100.64.0.0/10, fc00::/7, 172.16.0.0/12"
+            ),
+            "{}",
+            internal.reason
+        );
+    }
+
+    #[test]
+    fn a_mixed_or_public_answer_is_not_internal() {
+        // One public answer means the internet may reach it: today's
+        // verdict stands, with no private DNS on it.
+        let mixed = address_reachability(
+            &facts(
+                "app.example.com",
+                Resolution::Ips(vec![ip("10.0.0.5"), ip("93.184.215.14")]),
+            ),
+            &[control_plane()],
+            true,
+            "production",
+        );
+        assert_eq!(mixed.state, ReachState::Unknown);
+        assert_eq!(mixed.private_dns, None);
+        assert!(!mixed.reason.contains("internal"), "{}", mixed.reason);
+
+        // A loopback answer is not a private network anyone else is on.
+        let local = address_reachability(
+            &facts(
+                "app.example.com",
+                Resolution::Ips(vec![ip("10.0.0.5"), ip("127.0.0.1")]),
+            ),
+            &[control_plane()],
+            true,
+            "production",
+        );
+        assert_eq!(local.private_dns, None);
+
+        let failed = address_reachability(
+            &facts("app.example.com", Resolution::Failed("SERVFAIL".into())),
+            &[control_plane()],
+            true,
+            "production",
+        );
+        assert_eq!(failed.state, ReachState::Unknown);
+        assert_eq!(failed.private_dns, None);
+    }
+
+    #[test]
     fn dns_answers_without_a_known_ingress() {
         let private = address_reachability(
             &facts("app.example.com", Resolution::Ips(vec![ip("192.168.1.20")])),
@@ -1556,6 +1730,7 @@ mod tests {
             action: None,
             network: None,
             nothing_set_up: false,
+            private_dns: None,
             findings: Vec::new(),
         };
         let both = vec![
