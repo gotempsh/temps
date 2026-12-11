@@ -42,6 +42,7 @@ pub use cluster_state::*;
 pub(crate) use cluster_topology::*;
 use engine_selection::{EngineKind, EngineSelection};
 pub use healthcheck_defaults::*;
+pub use manager::in_place_cluster_restore_refusal;
 pub use manager::link_env_aliases::{
     apply_env_aliases, stored_env_aliases, validate_env_aliases, MAX_LINK_ENV_ALIASES,
 };
@@ -213,6 +214,9 @@ pub struct ExternalServiceManager {
     /// Each cluster's last switchover and the members Temps fenced (F-ha-21),
     /// for the cluster health report. Shared by every clone.
     switchovers: Arc<SwitchoverRegistry>,
+    /// The clusters a Retry is rebuilding in this process, which an
+    /// in-place restore refuses to tear down. Shared by every clone.
+    cluster_retries: Arc<manager::ClusterRetries>,
 }
 
 impl ExternalServiceManager {
@@ -254,6 +258,7 @@ impl ExternalServiceManager {
             cpu_limits_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             primary_endpoints: Arc::default(),
             switchovers: Arc::default(),
+            cluster_retries: Arc::default(),
         }
     }
 
@@ -284,6 +289,7 @@ impl ExternalServiceManager {
             cpu_limits_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             primary_endpoints: Arc::default(),
             switchovers: Arc::default(),
+            cluster_retries: Arc::default(),
         }
     }
 

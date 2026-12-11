@@ -20,8 +20,7 @@ import { ValidationError } from '../../utils/errors.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 import { promptText, promptSelect } from '../../ui/prompts.js'
 import {
-  newline, header, icons, json, colors, success, info, warning,
-  keyValue, formatDate,
+  newline, header, icons, json, colors, success, info, keyValue, formatDate, failure,
 } from '../../ui/output.js'
 
 const SEVERITY_LEVELS = [
@@ -282,7 +281,7 @@ async function listIncidentsAction(options: ListOptions): Promise<void> {
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
@@ -342,7 +341,7 @@ async function createIncidentAction(options: CreateOptions): Promise<void> {
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
@@ -359,7 +358,7 @@ async function createIncidentAction(options: CreateOptions): Promise<void> {
 
     if (!isValidSeverity(severity)) {
       const validSeverities = SEVERITY_LEVELS.map(s => s.value)
-      warning(`Invalid severity: ${severity}. Available: ${validSeverities.join(', ')}`)
+      failure(`Invalid severity: ${severity}. Available: ${validSeverities.join(', ')}`)
       return
     }
   } else {
@@ -420,7 +419,7 @@ async function showIncidentAction(options: ShowOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid incident ID')
+    failure('Invalid incident ID')
     return
   }
 
@@ -475,7 +474,7 @@ export async function updateStatusAction(options: UpdateStatusOptions): Promise<
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid incident ID')
+    failure('Invalid incident ID')
     return
   }
 
@@ -500,7 +499,7 @@ export async function updateStatusAction(options: UpdateStatusOptions): Promise<
 
   if (!isValidIncidentStatus(status)) {
     const validStatuses = INCIDENT_STATUSES.map(s => s.value)
-    warning(`Invalid status: ${status}. Available: ${validStatuses.join(', ')}`)
+    failure(`Invalid status: ${status}. Available: ${validStatuses.join(', ')}`)
     return
   }
   requirePublicMessage(options.public, message)
@@ -543,12 +542,12 @@ async function setVisibilityAction(options: VisibilityOptions): Promise<void> {
   const id = parseInt(options.id, 10)
   const updateId = parseInt(options.updateId, 10)
   if (isNaN(id) || isNaN(updateId)) {
-    warning('Invalid incident or update ID')
+    failure('Invalid incident or update ID')
     return
   }
   const visibility = resolveVisibility(options)
   if (typeof visibility === 'string') {
-    warning(visibility)
+    failure(visibility)
     return
   }
 
@@ -579,7 +578,7 @@ async function listUpdatesAction(options: UpdatesOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid incident ID')
+    failure('Invalid incident ID')
     return
   }
 
@@ -632,7 +631,7 @@ async function bucketedAction(options: BucketedOptions): Promise<void> {
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 

@@ -12,6 +12,57 @@ use sea_orm::{
 use temps_entities::{external_services, service_members};
 use tracing::{debug, error, info, warn};
 
+/// The clusters a Retry is rebuilding in this process, from its claim until
+/// its rebuild ends. An in-place restore's teardown claim refuses them under
+/// the same row lock (`claim_cluster_for_teardown`), so a restore cannot
+/// replace the members a Retry is recreating; a Retry refuses a cluster an
+/// active in-place restore run holds. Kept in memory: only the server process
+/// runs Retry, and a restart, which ends every rebuild, releases them all.
+#[derive(Debug, Default)]
+pub(crate) struct ClusterRetries(std::sync::Mutex<std::collections::HashSet<i32>>);
+
+impl ClusterRetries {
+    fn ids(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<i32>> {
+        // The set stays consistent whatever panicked while holding it.
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether a Retry of `service_id` is running in this process.
+    pub(super) fn is_retrying(&self, service_id: i32) -> bool {
+        self.ids().contains(&service_id)
+    }
+}
+
+/// One Retry's entry in [`ClusterRetries`], removed when it is dropped: when
+/// the claim's transaction fails to commit, or the rebuild ends or panics.
+pub(super) struct ClusterRetryClaim {
+    retries: std::sync::Arc<ClusterRetries>,
+    service_id: i32,
+}
+
+impl ClusterRetryClaim {
+    /// Record a Retry of `service_id`, or `None` when another Retry of it
+    /// already runs: that one keeps its record, which only its own claim
+    /// removes. Taken while the Retry holds the service's row lock.
+    pub(super) fn try_new(
+        retries: &std::sync::Arc<ClusterRetries>,
+        service_id: i32,
+    ) -> Option<Self> {
+        retries.ids().insert(service_id).then(|| Self {
+            retries: retries.clone(),
+            service_id,
+        })
+    }
+}
+
+impl Drop for ClusterRetryClaim {
+    fn drop(&mut self) {
+        self.retries.ids().remove(&self.service_id);
+    }
+}
+
 /// Why a cluster Stop could not stop one member
 /// (see `ExternalServiceManager::stop_member_recorded_first`). Its text
 /// goes into the Stop's report, after the member's name.
@@ -299,7 +350,7 @@ impl ExternalServiceManager {
     /// makes under the cluster's row lock, in `lock`. Returns the leftover
     /// member rows and the member list to rebuild. The caller commits on
     /// success and rolls back on error.
-    async fn claim_cluster_retry(
+    pub(super) async fn claim_cluster_retry(
         &self,
         lock: &sea_orm::DatabaseTransaction,
         service_id: i32,
@@ -325,6 +376,24 @@ impl ExternalServiceManager {
                 reason: format!(
                     "Service must be in 'failed' or 'creating' status to retry, current status: '{}'",
                     service.status
+                ),
+            });
+        }
+
+        // An in-place restore marks the cluster `creating` before it tears
+        // it down, and keeps it so through the rebuild onto the backup. A
+        // Retry then would rebuild it without the restored member. Restore
+        // runs are created under this same row lock, so the check is
+        // race-free.
+        if let Some(run_id) =
+            super::cluster_restore::active_in_place_restore_run(lock, service_id).await?
+        {
+            return Err(ExternalServiceError::ParameterValidationFailed {
+                service_id,
+                reason: format!(
+                    "restore run {run_id} is restoring this cluster in place; Retry is refused \
+                     until it finishes. If it fails, the service is marked failed and the \
+                     restore can be run again"
                 ),
             });
         }
@@ -406,6 +475,22 @@ impl ExternalServiceManager {
             Ok(claimed) => claimed,
             Err(error) => return Err(rollback_before_error(lock, error).await),
         };
+        // Recorded before the row lock is released, so an in-place
+        // restore's teardown claim, which takes the same lock, sees it.
+        // Held until the rebuild below ends. `creating` passes the status
+        // check, so a second Retry of the same cluster gets here too: it is
+        // refused, its claim rolled back, and the running one keeps its
+        // record.
+        let Some(retry_claim) = ClusterRetryClaim::try_new(&self.cluster_retries, service_id)
+        else {
+            let refused = ExternalServiceError::ParameterValidationFailed {
+                service_id,
+                reason: "a Retry is already rebuilding this cluster; run Retry again once it \
+                         has finished"
+                    .to_string(),
+            };
+            return Err(rollback_before_error(lock, refused).await);
+        };
         lock.commit().await?;
 
         for member in &leftover_members {
@@ -469,6 +554,7 @@ impl ExternalServiceManager {
         let members = effective_members;
 
         tokio::spawn(async move {
+            let _retry_claim = retry_claim;
             let result = manager.initialize_cluster(service_id, &members).await;
 
             match result {
@@ -1442,6 +1528,32 @@ mod tests {
             }),
             AfterFailedStop::KeepStopped
         );
+    }
+
+    /// A second Retry of a cluster gets no record while the first runs, so
+    /// it cannot remove the first one's when it ends. Every clone of the
+    /// manager sees the same record, and the cluster can be retried again
+    /// once the first Retry's claim is dropped.
+    #[test]
+    fn only_the_retry_that_recorded_a_cluster_releases_it() {
+        let manager = mock_service_manager(vec![]);
+        let first = ClusterRetryClaim::try_new(&manager.cluster_retries, 42)
+            .expect("the first Retry is recorded");
+        assert!(
+            ClusterRetryClaim::try_new(&manager.clone().cluster_retries, 42).is_none(),
+            "a second Retry of the same cluster is refused"
+        );
+        assert!(
+            manager.cluster_retries.is_retrying(42),
+            "the refused Retry left the first one's record in place"
+        );
+        let other = ClusterRetryClaim::try_new(&manager.cluster_retries, 43)
+            .expect("another cluster is independent");
+        drop(first);
+        assert!(!manager.cluster_retries.is_retrying(42));
+        assert!(manager.cluster_retries.is_retrying(43));
+        drop(other);
+        assert!(ClusterRetryClaim::try_new(&manager.cluster_retries, 42).is_some());
     }
 
     /// Regression for the `ExternalServiceManager::Clone` fix: background

@@ -12,7 +12,7 @@ import {
 import type { DeploymentResponse } from '../../api/types.gen.js'
 import { promptConfirm, promptSelect } from '../../ui/prompts.js'
 import { withSpinner } from '../../ui/spinner.js'
-import { warning, newline, colors, info, icons, header, keyValue } from '../../ui/output.js'
+import { warning, newline, colors, info, icons, header, keyValue, failure, cancelled } from '../../ui/output.js'
 
 interface RollbackOptions {
   project?: string
@@ -120,7 +120,7 @@ export async function rollback(options: RollbackOptions): Promise<void> {
     })
 
     if (deployments.length === 0) {
-      warning('No deployments available to roll back to in this environment')
+      failure('No deployments available to roll back to in this environment')
       return
     }
 
@@ -140,7 +140,7 @@ export async function rollback(options: RollbackOptions): Promise<void> {
     })
 
     if (!confirmed) {
-      info('Rollback cancelled')
+      cancelled('Rollback cancelled')
       return
     }
   }

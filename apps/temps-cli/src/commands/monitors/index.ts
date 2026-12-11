@@ -18,7 +18,7 @@ import { getProjectBySlug } from '../../api/sdk.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 import { promptText, promptSelect, promptConfirm } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, warning, keyValue } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, keyValue, failure, cancelled } from '../../ui/output.js'
 import { printLocations, registerTargetMonitorCommands } from './targets.js'
 
 const MONITOR_TYPES = ['http', 'tcp', 'ping']
@@ -238,7 +238,7 @@ async function listMonitorsAction(options: ListOptions): Promise<void> {
 
   const id = parseInt(options.projectId, 10)
   if (isNaN(id)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
@@ -287,7 +287,7 @@ async function createMonitorAction(options: CreateOptions): Promise<void> {
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
@@ -307,14 +307,14 @@ async function createMonitorAction(options: CreateOptions): Promise<void> {
 
     // Validate monitor type
     if (!isValidMonitorType(monitorType)) {
-      warning(`Invalid monitor type: ${monitorType}. Available: ${MONITOR_TYPES.join(', ')}`)
+      failure(`Invalid monitor type: ${monitorType}. Available: ${MONITOR_TYPES.join(', ')}`)
       return
     }
 
     // Validate check interval
     if (!isValidCheckInterval(checkInterval)) {
       const validIntervals = CHECK_INTERVALS.map(c => c.value)
-      warning(`Invalid interval: ${checkInterval}. Available: ${validIntervals.join(', ')}`)
+      failure(`Invalid interval: ${checkInterval}. Available: ${validIntervals.join(', ')}`)
       return
     }
   } else {
@@ -375,7 +375,7 @@ async function showMonitor(options: ShowOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid monitor ID')
+    failure('Invalid monitor ID')
     return
   }
 
@@ -422,7 +422,7 @@ async function removeMonitor(options: RemoveOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid monitor ID')
+    failure('Invalid monitor ID')
     return
   }
 
@@ -433,7 +433,7 @@ async function removeMonitor(options: RemoveOptions): Promise<void> {
   })
 
   if (getError || !monitor) {
-    warning(`Monitor ${options.id} not found`)
+    failure(`Monitor ${options.id} not found`)
     return
   }
 
@@ -445,7 +445,7 @@ async function removeMonitor(options: RemoveOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -487,7 +487,7 @@ async function getMonitorStatusAction(options: StatusOptions & { project?: strin
   if (options.id) {
     const id = parseInt(options.id, 10)
     if (isNaN(id)) {
-      warning('Invalid monitor ID')
+      failure('Invalid monitor ID')
       return
     }
 
@@ -604,7 +604,7 @@ async function getMonitorHistory(options: HistoryOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid monitor ID')
+    failure('Invalid monitor ID')
     return
   }
 

@@ -3398,6 +3398,7 @@ impl ExternalService for MongodbService {
     ) -> Result<super::RestoreCapabilities> {
         Ok(super::RestoreCapabilities {
             restore_in_place: true,
+            restore_in_place_unavailable_reason: None,
             restore_to_new_service: true,
             pitr: false,
             earliest_pitr_time: None,
@@ -4531,6 +4532,7 @@ mod tests {
         // care about by constructing it directly.
         let caps = super::super::RestoreCapabilities {
             restore_in_place: true,
+            restore_in_place_unavailable_reason: None,
             restore_to_new_service: true,
             pitr: false,
             earliest_pitr_time: None,

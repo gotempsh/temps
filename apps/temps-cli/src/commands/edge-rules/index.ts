@@ -22,7 +22,7 @@ import type { EdgeRuleListResponse, EdgeRuleResponse } from '../../api/types.gen
 import { withSpinner } from '../../ui/spinner.js'
 import { promptConfirm } from '../../ui/prompts.js'
 import { createTable } from '../../ui/table.js'
-import { colors, header, icons, info, json, keyValue, newline, success, warning } from '../../ui/output.js'
+import { colors, header, icons, info, json, keyValue, newline, success, warning, cancelled } from '../../ui/output.js'
 import {
   describeDecision,
   modeOf,
@@ -400,7 +400,7 @@ async function deleteAction(ruleId: string, options: ProjectOptions & { yes?: bo
   if (!options.yes) {
     const confirmed = await promptConfirm({ message: `Delete edge rule ${id} from project ${projectId}?`, default: false })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -586,7 +586,7 @@ async function applyAction(options: ApplyOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

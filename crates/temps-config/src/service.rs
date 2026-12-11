@@ -1078,6 +1078,10 @@ pub struct ConfigService {
     /// [`ConfigService::subscribe_managed_service_healthchecks`].
     managed_service_healthchecks:
         tokio::sync::watch::Sender<Option<crate::ManagedServiceHealthcheckSettings>>,
+    /// The screenshot settings of the newest settings snapshot that reached
+    /// the cache, fed like `build_limits`. See
+    /// [`ConfigService::subscribe_screenshots`].
+    screenshots: tokio::sync::watch::Sender<Option<crate::ScreenshotSettings>>,
     /// The ClickHouse wire-compression mode this process builds its clients
     /// with. Resolved once at startup from the stored
     /// `clickhouse.compression` setting (see
@@ -1146,6 +1150,7 @@ impl ConfigService {
             listener_handle: std::sync::Mutex::new(None),
             build_limits: tokio::sync::watch::channel(None).0,
             managed_service_healthchecks: tokio::sync::watch::channel(None).0,
+            screenshots: tokio::sync::watch::channel(None).0,
             clickhouse_compression: ClickHouseCompression::default(),
         }
     }
@@ -1176,12 +1181,33 @@ impl ConfigService {
         self.managed_service_healthchecks.subscribe()
     }
 
+    /// Follow the screenshot settings (`AppSettings.screenshots`).
+    ///
+    /// Like [`Self::subscribe_build_limits`]: the receiver holds the latest
+    /// value (`None` until settings have been read once) and is notified
+    /// only when the settings change, whichever process saved them. The
+    /// screenshot service uses this to prepare its provider (download
+    /// Chromium) as soon as screenshots are switched on, not on the first
+    /// capture.
+    pub fn subscribe_screenshots(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<crate::ScreenshotSettings>> {
+        self.screenshots.subscribe()
+    }
+
     /// Hand the settings that have subscribers, from a snapshot that is
     /// becoming the cached one, to them. Called under the settings-cache
     /// generation guard, like [`publish_process_wide_settings`], so a stale
     /// read cannot publish.
     fn publish_subscribed_settings(&self, settings: &AppSettings) {
         self.publish_build_limits(settings);
+        self.screenshots.send_if_modified(|current| {
+            if current.as_ref() == Some(&settings.screenshots) {
+                return false;
+            }
+            *current = Some(settings.screenshots.clone());
+            true
+        });
         let healthchecks = settings.managed_service_healthchecks;
         self.managed_service_healthchecks
             .send_if_modified(|current| {
@@ -7278,6 +7304,53 @@ mod tests {
         assert!(
             !defaults.has_changed().expect("sender alive"),
             "a save that leaves the healthcheck defaults alone must not wake subscribers"
+        );
+    }
+
+    #[tokio::test]
+    async fn screenshot_subscribers_see_loaded_and_changed_settings_only() {
+        let row = |enabled: bool, preview_domain: &str| {
+            let mut s = AppSettings::default();
+            s.screenshots.enabled = enabled;
+            let mut data = s.to_json();
+            data["preview_domain"] = serde_json::json!(preview_domain);
+            settings::Model {
+                id: 1,
+                data,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            }
+        };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![
+                vec![row(false, "one.example.com")],
+                vec![row(true, "one.example.com")],
+                vec![row(true, "two.example.com")],
+            ])
+            .into_connection();
+        let svc = ConfigService::new(test_config(), Arc::new(db));
+        let mut screenshots = svc.subscribe_screenshots();
+        assert_eq!(*screenshots.borrow_and_update(), None, "nothing loaded yet");
+
+        svc.invalidate_settings_cache().await;
+        assert!(screenshots.has_changed().expect("sender alive"));
+        assert_eq!(
+            screenshots.borrow_and_update().as_ref().map(|s| s.enabled),
+            Some(false)
+        );
+
+        // Another process switched screenshots on.
+        svc.invalidate_settings_cache().await;
+        assert!(screenshots.has_changed().expect("sender alive"));
+        assert_eq!(
+            screenshots.borrow_and_update().as_ref().map(|s| s.enabled),
+            Some(true)
+        );
+
+        svc.invalidate_settings_cache().await;
+        assert!(
+            !screenshots.has_changed().expect("sender alive"),
+            "a save that leaves the screenshot settings alone must not wake subscribers"
         );
     }
 

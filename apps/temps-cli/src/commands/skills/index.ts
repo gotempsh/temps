@@ -23,8 +23,9 @@ import {
   colors,
   success,
   info,
-  warning,
   truncate,
+  failure,
+  cancelled,
 } from '../../ui/output.js'
 
 // --- Types ---
@@ -665,7 +666,7 @@ async function createAction(options: CreateOptions): Promise<void> {
 
   // Simple content-based skill (JSON)
   if (!options.content) {
-    warning('Provide --content with skill markdown text, @file, @directory, or @archive.tar.gz')
+    failure('Provide --content with skill markdown text, @file, @directory, or @archive.tar.gz')
     return
   }
 
@@ -720,7 +721,7 @@ async function updateAction(
   if (content) body.content = content
 
   if (Object.keys(body).length === 0) {
-    warning(
+    failure(
       'No fields to update. Provide at least one of --name, --content, or --description',
     )
     return
@@ -765,7 +766,7 @@ async function deleteAction(
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

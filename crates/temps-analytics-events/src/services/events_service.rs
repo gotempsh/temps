@@ -1948,7 +1948,7 @@ WHERE project_id = $1
                         .await
                     {
                         Ok(id) => {
-                            tracing::info!(
+                            tracing::debug!(
                                 visitor_id = %visitor_id,
                                 project_id,
                                 visitor_row_id = id,
@@ -2053,7 +2053,7 @@ WHERE project_id = $1
                         .await
                     {
                         Ok(()) => {
-                            tracing::info!(
+                            tracing::debug!(
                                 session_id = %session_id_str,
                                 project_id,
                                 visitor_id = ?visitor_id_i32,

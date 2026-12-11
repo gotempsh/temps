@@ -11,13 +11,15 @@
 //! replaces, the downloaded build is always used; an installed system Chrome
 //! is not looked up.
 //!
-//! Everything here blocks. It is called from the launch closure, on a
-//! blocking thread and under `CHROME_LAUNCH_LOCK`, which is exactly where
-//! headless_chrome used to download.
+//! Everything here blocks and runs on a blocking thread: from the launch
+//! closure, where headless_chrome used to download, from the availability
+//! check, and from the background install started when screenshots are
+//! switched on. [`INSTALL_LOCK`] lets one install run at a time.
 
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use tracing::info;
@@ -83,26 +85,39 @@ const MAC: Platform = Platform {
 };
 
 fn host_platform() -> Option<Platform> {
-    if cfg!(target_os = "linux") {
-        Some(LINUX)
-    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        Some(MAC_ARM)
-    } else if cfg!(target_os = "macos") {
-        Some(MAC)
-    } else {
-        None
+    platform_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// The Chromium snapshot for an OS and CPU architecture. Snapshots exist for
+/// x86-64 Linux and for macOS only: an arm64 Linux host gets `None`, so it
+/// looks for an installed Chrome instead of downloading an x86-64 build it
+/// cannot run.
+fn platform_for(os: &str, arch: &str) -> Option<Platform> {
+    match (os, arch) {
+        ("linux", "x86_64") => Some(LINUX),
+        ("macos", "aarch64") => Some(MAC_ARM),
+        ("macos", _) => Some(MAC),
+        _ => None,
     }
 }
+
+/// One install at a time in this process. Staging files are named by process
+/// ID, so two installs in the same process would write the same files; the
+/// one that waits finds the executable in place once the other finishes.
+static INSTALL_LOCK: Mutex<()> = Mutex::new(());
 
 /// The Chromium executable to launch, downloading it on first use.
 ///
 /// `None` on a platform with no Chromium snapshot: headless_chrome then looks
 /// for an installed Chrome itself.
 pub(crate) fn chromium_executable() -> ScreenshotResult<Option<PathBuf>> {
-    match ChromiumInstaller::for_this_host()? {
-        Some(installer) => installer.ensure_installed().map(Some),
-        None => Ok(None),
-    }
+    let Some(installer) = ChromiumInstaller::for_this_host()? else {
+        return Ok(None);
+    };
+    // A panic while installing leaves nothing the next install relies on:
+    // it replaces any partial download.
+    let _one_install = INSTALL_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    installer.ensure_installed().map(Some)
 }
 
 /// Installs one Chromium revision for one platform under `install_root`.
@@ -567,6 +582,16 @@ mod tests {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn only_hosts_with_a_snapshot_download_chromium() {
+        assert_eq!(platform_for("linux", "x86_64"), Some(LINUX));
+        assert_eq!(platform_for("macos", "aarch64"), Some(MAC_ARM));
+        assert_eq!(platform_for("macos", "x86_64"), Some(MAC));
+        // There is no arm64 Linux snapshot; the x86-64 one cannot run there.
+        assert_eq!(platform_for("linux", "aarch64"), None);
+        assert_eq!(platform_for("windows", "x86_64"), None);
     }
 
     #[test]

@@ -459,6 +459,7 @@ impl AgentApiDriver {
                 }
                 SecurityProfile::Data | SecurityProfile::Untrusted => Vec::new(),
             },
+            cluster_dns_hosts: Vec::new(),
         })
     }
 }

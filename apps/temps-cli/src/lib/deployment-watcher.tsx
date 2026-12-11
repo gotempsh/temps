@@ -96,9 +96,12 @@ interface JobState {
   lastLogLine: number
 }
 
-const TERMINAL_STATUSES = ['success', 'completed', 'deployed', 'failed', 'error', 'cancelled']
+// `stopped` is where the server leaves a deployment that was superseded
+// mid-flight (a rollback or a newer deploy stopped it): it never went live,
+// so watching it ends as a failure instead of waiting out the timeout.
+const FAILURE_STATUSES = ['failed', 'error', 'cancelled', 'stopped']
 const SUCCESS_STATUSES = ['success', 'completed', 'deployed']
-const FAILURE_STATUSES = ['failed', 'error', 'cancelled']
+const TERMINAL_STATUSES = [...SUCCESS_STATUSES, ...FAILURE_STATUSES]
 const FAILED_JOB_STATUSES = ['failure', 'cancelled']
 const RETRYABLE_CLIENT_STATUSES = new Set([408, 425, 429])
 
@@ -152,6 +155,7 @@ function StatusIcon({ status }: { status: string }) {
     case 'error':
       return <Text color="red">✗</Text>
     case 'cancelled':
+    case 'stopped':
       return <Text color="gray">⊘</Text>
     default:
       return <Text color="gray">○</Text>
@@ -420,7 +424,7 @@ export function DeploymentWatcher({
               setResult({
                 success: false,
                 deployment: dep,
-                error: dep.cancelled_reason || Array.from(latestJobStates.values()).find(({ job }) => FAILED_JOB_STATUSES.includes(job.status) && job.error_message)?.job.error_message || 'Deployment failed',
+                error: dep.cancelled_reason || (dep.status === 'stopped' ? 'Deployment was stopped before it finished (superseded by another deployment or a rollback)' : undefined) || Array.from(latestJobStates.values()).find(({ job }) => FAILED_JOB_STATUSES.includes(job.status) && job.error_message)?.job.error_message || 'Deployment failed',
               })
               return
             }

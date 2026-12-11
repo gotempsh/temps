@@ -9,7 +9,7 @@ import { getActiveContext, getContext, listContexts } from '../../config/context
 import { credentials, getApiUrl, requireAuth } from '../../config/store.js'
 import { client, getErrorMessage, getWebUrl, setupClient } from '../../lib/api-client.js'
 import { settingsWriteBody, settingsWriteError } from '../../lib/settings-revision.js'
-import { header, icons, info, keyValue, newline, success, warning } from '../../ui/output.js'
+import { header, icons, info, keyValue, newline, success, warning, failure, cancelled } from '../../ui/output.js'
 import { promptConfirm, promptSearch, promptSelect, promptText } from '../../ui/prompts.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, type TableColumn } from '../../ui/table.js'
@@ -417,7 +417,7 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
 
   const adapter = plugin === undefined ? getClientAdapter(clientId) : pluginAdapter(clientId, plugin)
   if (!adapter) {
-    if (plugin === undefined) warning(`Unknown client "${clientId}". Available: ${listClientIds().join(', ')}`)
+    if (plugin === undefined) failure(`Unknown client "${clientId}". Available: ${listClientIds().join(', ')}`)
     return
   }
 
@@ -452,7 +452,7 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
       ? { supported: true }
       : await withSpinner('Checking for Temps MCP support...', () => probeMcpEndpoint(mcpBaseUrl))
   if (!probe.supported) {
-    warning(`This Temps instance does not expose an MCP endpoint (${probe.reason}).`)
+    failure(`This Temps instance does not expose an MCP endpoint (${probe.reason}).`)
     info('Run `bunx @temps-sdk/cli mcp enable` as an admin to turn it on (or this instance may predate MCP support).')
     return
   }
@@ -470,7 +470,7 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
       .filter(Boolean)
     const invalid = groups.filter((g) => !isValidGroupKey(g))
     if (invalid.length > 0) {
-      warning(`Unknown tool group(s): ${invalid.join(', ')}. Available: ${TOOL_GROUPS.map((g) => g.key).join(', ')}`)
+      failure(`Unknown tool group(s): ${invalid.join(', ')}. Available: ${TOOL_GROUPS.map((g) => g.key).join(', ')}`)
       process.exitCode = 1
       return
     }
@@ -484,14 +484,14 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
   try {
     deployFolders = (options.deployFolder ?? []).map(resolveFolder)
   } catch (error) {
-    warning(error instanceof Error ? error.message : String(error))
+    failure(error instanceof Error ? error.message : String(error))
     process.exitCode = 1
     return
   }
   if (deployFolders.length > 0 && groups.length > 0) {
     // The bridge connects with write access and no group filter; installing
     // it would silently drop the groups asked for.
-    warning(
+    failure(
       '--groups cannot be combined with --deploy-folder: the local bridge serves every tool group. Run it again without --groups.',
     )
     process.exitCode = 1
@@ -499,7 +499,7 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
   }
   for (const folder of deployFolders) {
     if (!fs.existsSync(folder) || !fs.statSync(folder).isDirectory()) {
-      warning(
+      failure(
         `${folder} is not a folder on this computer. Pass the folder that holds your projects to --deploy-folder.`,
       )
       // Nothing was installed: a script must not carry on as if it were.
@@ -513,7 +513,7 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
     try {
       checkBridgeAddress(mcpBaseUrl)
     } catch (error) {
-      warning(error instanceof Error ? error.message : String(error))
+      failure(error instanceof Error ? error.message : String(error))
       process.exitCode = 1
       return
     }
@@ -632,7 +632,7 @@ async function addAction(clientArg: string | undefined, options: AddOptions): Pr
       })
       if (!proceed) {
         if (mintedKeyId !== undefined) await deleteMintedKey(mintedKeyId)
-        info('Cancelled -- no changes made.')
+        cancelled('Cancelled -- no changes made.')
         return undefined
       }
     }
@@ -969,7 +969,7 @@ export async function retireRecordedKey(recorded: MintedKey, installed: string |
     // is what tells it is still the same key.
     const prefixDiffers = installed !== undefined && (!data?.key_prefix || !installed.startsWith(data.key_prefix))
     if (!data || data.name !== recorded.name || prefixDiffers) {
-      warning(
+      failure(
         `The API key with ID ${recorded.id} is not the ${recorded.name} this computer recorded, so it was kept. Delete ${recorded.name} under Settings > API keys if it still exists.`,
       )
       return
@@ -1012,7 +1012,7 @@ async function removeAction(clientArg: string | undefined, options: { plugin?: s
 
   const adapter = plugin === undefined ? getClientAdapter(clientId) : pluginAdapter(clientId, plugin)
   if (!adapter) {
-    if (plugin === undefined) warning(`Unknown client "${clientId}". Available: ${listClientIds().join(', ')}`)
+    if (plugin === undefined) failure(`Unknown client "${clientId}". Available: ${listClientIds().join(', ')}`)
     return
   }
   const what = plugin === undefined ? 'Temps MCP server' : `MCP server of ${plugin}`
@@ -1033,7 +1033,7 @@ async function removeAction(clientArg: string | undefined, options: { plugin?: s
 
   const result = await adapter.removeServer()
   if (!result.success) {
-    warning(`Failed to remove from ${adapter.label}: ${result.reason}`)
+    failure(`Failed to remove from ${adapter.label}: ${result.reason}`)
     process.exitCode = 1
     return
   }

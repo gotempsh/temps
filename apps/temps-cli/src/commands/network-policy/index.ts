@@ -32,6 +32,7 @@ import {
   warning,
   keyValue,
   formatRelativeTime,
+  cancelled,
 } from '../../ui/output.js'
 
 /** Workload kinds a rule or profile can be attached to. */
@@ -375,7 +376,7 @@ async function removeRuleAction(
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

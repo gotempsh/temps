@@ -39,6 +39,7 @@ import {
   colors,
   info,
   success,
+  cancelled,
 } from "../../ui/output.js";
 import { promptConfirm } from "../../ui/prompts.js";
 import { parsePositive } from "./persons.js";
@@ -354,7 +355,7 @@ async function stop(
       default: false,
     });
     if (!confirmed) {
-      info("Cancelled");
+      cancelled();
       return;
     }
   }
@@ -395,7 +396,7 @@ async function remove(
       default: false,
     });
     if (!confirmed) {
-      info("Cancelled");
+      cancelled();
       return;
     }
   }

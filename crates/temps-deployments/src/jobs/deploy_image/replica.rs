@@ -364,6 +364,14 @@ impl DeployImageJob {
             // was built. The executing host applies it in the one hardened
             // host-config function every project container goes through.
             allowed_capabilities: self.config.allowed_capabilities.clone(),
+            // The names this placement's variables were rewritten to. The
+            // host creating the container refuses it if its cluster resolver
+            // is not answering at that moment (it may have stopped since
+            // planning), rather than starting an app that cannot resolve them.
+            cluster_dns_hosts: replica_cluster_dns_hosts(
+                &self.config.cluster_dns_hosts,
+                assignment,
+            ),
         };
 
         Ok(PreparedReplica {
@@ -1455,6 +1463,19 @@ enum ImageRoutingUnknown {
     NotReported,
 }
 
+/// The rewritten internal DNS names a replica's variables carry where it
+/// lands: the control-plane list on the control plane, the worker list on a
+/// worker.
+fn replica_cluster_dns_hosts(
+    hosts: &crate::services::workflow_planner::ClusterDnsHosts,
+    assignment: &NodeAssignment,
+) -> Vec<String> {
+    match assignment {
+        NodeAssignment::Local => hosts.control_plane.clone(),
+        NodeAssignment::Remote { .. } => hosts.worker.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2148,6 +2169,42 @@ mod tests {
         assert_eq!(
             requests[0].environment_vars["DATABASE_URL"],
             "postgres://app:pw@db.temps.local:5432/app"
+        );
+    }
+
+    /// A replica on the control plane carries the control-plane names the
+    /// planner rewrote to, so this host refuses to create it if its cluster
+    /// resolver stopped answering after planning; a worker replica carries
+    /// the worker names, checked by that worker.
+    #[tokio::test]
+    async fn a_replica_carries_the_internal_names_of_its_placement() {
+        let hosts = crate::services::workflow_planner::ClusterDnsHosts {
+            worker: vec![
+                "db.temps.local".to_string(),
+                "cache.temps.local".to_string(),
+            ],
+            control_plane: vec!["db.temps.local".to_string()],
+        };
+        let deployer = Arc::new(ScriptedDeployer::default());
+        let job = builder()
+            .environment_variables(HashMap::from([(
+                "DATABASE_URL".to_string(),
+                "postgres://app:pw@db.temps.local:5432/app".to_string(),
+            )]))
+            .cluster_dns_hosts(hosts.clone())
+            .build(deployer.clone())
+            .unwrap();
+        let context = context_writing_to(&Arc::default());
+
+        deploy(&job, &context, &deployer, &NodeAssignment::Local, false)
+            .await
+            .expect("the replica starts");
+
+        let requests = deployer.requests.lock().unwrap();
+        assert_eq!(requests[0].cluster_dns_hosts, vec!["db.temps.local"]);
+        assert_eq!(
+            replica_cluster_dns_hosts(&hosts, &remote_on("10.0.0.9")),
+            vec!["db.temps.local", "cache.temps.local"]
         );
     }
 

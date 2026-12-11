@@ -15,6 +15,7 @@ import {
   colors,
   box,
   info,
+  cancelled,
 } from '../../ui/output.js'
 import { promptSelect, promptConfirm } from '../../ui/prompts.js'
 
@@ -302,7 +303,7 @@ async function vpsDestroy(id: string): Promise<void> {
   })
 
   if (!confirmed) {
-    info('Cancelled.')
+    cancelled('Cancelled.')
     return
   }
 

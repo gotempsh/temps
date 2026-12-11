@@ -4,8 +4,8 @@
 import { expect, expectAppMounted, test, uniqueSlug } from '../fixtures'
 
 /**
- * Creates an API key through the 3-step console wizard (Basic info ->
- * Permissions -> Review), entirely through the UI.
+ * Creates an API key on the single "Create API key" page (name, expiry,
+ * scope, access level and permissions together), entirely through the UI.
  *
  * This is the security-auth subsystem's first end-to-end coverage: until now
  * nothing exercised the RBAC role-assignment path or proved a key minted
@@ -25,38 +25,26 @@ test.describe('API key creation', () => {
       page.getByRole('heading', { name: 'Create API key', exact: true })
     ).toBeVisible()
 
-    // Step 1: Basic info
-    await page.getByLabel('API key name *').fill(name)
-    await page.getByRole('button', { name: 'Next: Permissions' }).click()
+    await page.getByLabel('Name', { exact: true }).fill(name)
 
-    // Step 2: Permissions -- pick whichever predefined role renders first
-    // rather than hardcoding a role name, since the role catalog is backend
-    // data, not something this spec should need to know in advance.
-    // shadcn's CardTitle renders a <div>, not a heading element, so this is
-    // getByText rather than getByRole('heading').
-    await expect(
-      page.getByText('Choose access level', { exact: true })
-    ).toBeVisible()
-    const firstRoleCard = page
-      .locator('div.cursor-pointer', { has: page.locator('.font-medium') })
+    // Pick whichever predefined role renders first and is available, rather
+    // than hardcoding a role name: the role catalog is backend data.
+    const firstRole = page
+      .getByRole('radiogroup', { name: 'Access level' })
+      .locator('[role="radio"]:not([aria-disabled="true"])')
       .first()
     const roleName = (
-      await firstRoleCard.locator('.font-medium').first().textContent()
+      await firstRole.locator('.font-medium').first().textContent()
     )?.trim()
     expect(
       roleName,
       'expected at least one predefined role to be offered'
     ).toBeTruthy()
-    await firstRoleCard.click()
-    await page.getByRole('button', { name: 'Next: Review' }).click()
-
-    // Step 3: Review -- the chosen role must actually be reflected back.
-    await expect(
-      page.getByText(roleName!, { exact: false }).first()
-    ).toBeVisible()
+    await firstRole.click()
+    await expect(firstRole).toHaveAttribute('aria-checked', 'true')
 
     let apiKeyId: number | null = null
-    await page.getByRole('button', { name: 'Create API key' }).click()
+    await page.getByRole('button', { name: 'Create key' }).click()
 
     // A fresh, non-MFA-enrolled dev admin is not expected to hit step-up
     // verification, but if the backend ever changes that policy this should
@@ -66,13 +54,7 @@ test.describe('API key creation', () => {
     ).toBeVisible({ timeout: 15_000 })
 
     try {
-      // The "Your API key" label isn't programmatically associated with the
-      // input (no htmlFor/id), so getByLabel can't resolve it -- it's the
-      // one readonly input on this success screen instead.
-      const apiKeySecret = await page
-        .locator('input[readonly]')
-        .first()
-        .inputValue()
+      const apiKeySecret = await page.getByLabel('Your API key').inputValue()
       expect(
         apiKeySecret.length,
         'the created key secret should be non-empty'

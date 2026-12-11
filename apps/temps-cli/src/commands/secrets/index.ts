@@ -15,7 +15,8 @@ import {
   colors,
   success,
   info,
-  warning,
+  failure,
+  cancelled,
 } from '../../ui/output.js'
 import {
   addValueSourceOptions,
@@ -371,7 +372,7 @@ async function updateAction(options: UpdateOptions & { name: string }): Promise<
     options.mountPath === undefined &&
     options.description === undefined
   ) {
-    warning(
+    failure(
       'No fields to update. Provide at least one of --value-file, --value-stdin, --value, --type, --mount-path, or --description',
     )
     return
@@ -446,7 +447,7 @@ async function deleteAction(
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

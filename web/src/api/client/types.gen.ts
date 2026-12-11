@@ -937,6 +937,7 @@ export type AddressReachability = {
      * or the range (ADR 064 D7).
      */
     network?: string | null;
+    private_dns?: PrivateDns | null;
     reason: string;
     source: AddressSource;
     state: ReachState;
@@ -2682,6 +2683,10 @@ export type ApiCallersResponse = {
 
 export type ApiKeyListResponse = {
     api_keys: Array<ApiKeyResponse>;
+    summary: ApiKeySummary;
+    /**
+     * Every key the caller owns, across all pages.
+     */
     total: number;
 };
 
@@ -2693,7 +2698,15 @@ export type ApiKeyResponse = {
     created_by_user_id?: number | null;
     environment_id?: number | null;
     expires_at?: string | null;
+    /**
+     * Active and expiring within `ApiKeySummary.expiring_soon_days` days.
+     */
+    expiring_soon: boolean;
     id: number;
+    /**
+     * Whether the owner has enabled the key. `status` combines this with
+     * the expiry: an enabled key past its expiry is `expired`.
+     */
     is_active: boolean;
     key_prefix: string;
     last_used_at?: string | null;
@@ -2704,6 +2717,29 @@ export type ApiKeyResponse = {
      */
     project_id?: number | null;
     role_type: string;
+    status: ApiKeyStatus;
+};
+
+/**
+ * A key's enabled and expiry state at the time of the response, computed by
+ * the service so every client classifies a key the same way. `active` does
+ * not by itself mean a request with the key is accepted: validation also
+ * checks the key's owner and scope.
+ */
+export type ApiKeyStatus = 'active' | 'expired' | 'inactive';
+
+/**
+ * Counts over all of the caller's keys, not just the returned page. Every key
+ * is exactly one of `active`, `expired` or `inactive`, so they add up to the
+ * list's `total`; `expiring_soon` is the part of `active` that expires within
+ * `expiring_soon_days` days.
+ */
+export type ApiKeySummary = {
+    active: number;
+    expired: number;
+    expiring_soon: number;
+    expiring_soon_days: number;
+    inactive: number;
 };
 
 /**
@@ -32176,6 +32212,17 @@ export type PrimaryUpstreamResponse = {
 export type PrincipalKind = 'login' | 'tag';
 
 /**
+ * The private ranges an address's DNS answers fall in, when every answer
+ * is private: what the console names the address by.
+ */
+export type PrivateDns = {
+    /**
+     * Each range the answers fall in, once, in the order first seen.
+     */
+    ranges: Array<string>;
+};
+
+/**
  * The stored consent.
  */
 export type PrivateIngressConsent = {
@@ -36574,6 +36621,12 @@ export type RestoreCapabilities = {
      * Restore a backup onto the same running service (destructive).
      */
     restore_in_place: boolean;
+    /**
+     * Why `restore_in_place` is false for this service when it is a
+     * limitation of its current setup the operator can act on (an HA
+     * cluster with members on worker nodes), for the console to show.
+     */
+    restore_in_place_unavailable_reason?: string | null;
     /**
      * Restore a backup into a freshly provisioned service.
      */

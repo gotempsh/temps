@@ -172,14 +172,26 @@ impl SandboxService {
     /// [`RETENTION_INTERVAL`], forever, each pass starting where the previous
     /// one stopped. Spawned by the plugin; a failed pass is logged and the
     /// next one runs on schedule, from the oldest again.
+    ///
+    /// Each tick first finishes removals an earlier destroy left
+    /// `removal_pending` ([`Self::finish_pending_removals`]), whatever the
+    /// retention setting: user deletes and evictions leave them too.
     pub async fn run_stopped_sandbox_retention(&self) {
         tracing::info!(
             interval_secs = RETENTION_INTERVAL.as_secs(),
             "Stopped-sandbox retention started"
         );
         let mut cursor: RetentionCursor = None;
+        let mut pending_cursor: super::pending_removal::PendingRemovalCursor = None;
         loop {
             tokio::time::sleep(RETENTION_INTERVAL).await;
+            pending_cursor = match self.finish_pending_removals(pending_cursor).await {
+                Ok(pass) => pass.resume_after,
+                Err(error) => {
+                    tracing::error!(error = %error, "Pending sandbox removal pass failed");
+                    None
+                }
+            };
             cursor = match self.destroy_expired_stopped_sandboxes(cursor).await {
                 Ok(pass) => pass.resume_after,
                 Err(error) => {
@@ -646,10 +658,12 @@ mod tests {
         assert_eq!(next_cursor(&[]), None);
     }
 
-    /// A full batch of sandboxes on a worker that is down is skipped on
-    /// every pass. The next pass starts after them, so a newer sandbox on a
-    /// healthy host is still destroyed; the one after that starts from the
-    /// oldest again and retries the skipped ones.
+    /// A full batch of sandboxes on a worker that is down is skipped. The
+    /// next pass starts after them, so a newer sandbox on a healthy host is
+    /// still destroyed. The skipped ones are `removal_pending` (their worker
+    /// may still remove them): they are no longer the retention's, and the
+    /// pending-removal pass retries them, leaving them pending while the
+    /// worker stays down.
     #[tokio::test]
     async fn sandboxes_that_keep_failing_do_not_hold_back_newer_ones() {
         let db = match TestDatabase::with_migrations().await {
@@ -712,12 +726,27 @@ mod tests {
         assert_eq!(status_of(&db, &healthy).await, "destroyed");
         assert_eq!(second.resume_after, None, "the end was reached");
 
-        // From the oldest again: the worker's sandboxes are retried.
+        // The worker's sandboxes are now retried by the pending-removal pass,
+        // not the retention.
         let third = service
             .destroy_stopped_before(cutoff, second.resume_after)
             .await
             .expect("third pass");
-        assert_eq!(third.skipped, usize::try_from(batch).expect("batch"));
+        assert_eq!(third, RetentionPass::default());
+        let pending = service
+            .finish_pending_removals(None)
+            .await
+            .expect("pending-removal pass");
+        assert_eq!(pending.finished, 0, "{pending:?}");
+        assert_eq!(
+            pending.still_pending,
+            usize::try_from(batch).expect("batch"),
+            "{pending:?}"
+        );
+        assert_eq!(
+            status_of(&db, "sbx_0000000000000001").await,
+            row_status::REMOVAL_PENDING
+        );
     }
 
     #[test]

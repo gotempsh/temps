@@ -34,7 +34,7 @@ import {
 import { writeProjectConfig } from '../../config/project-config.js'
 import { promptText, promptSelect, promptConfirm } from '../../ui/prompts.js'
 import { withSpinner } from '../../ui/spinner.js'
-import { success, info, warning, newline, icons, colors, header, keyValue, box } from '../../ui/output.js'
+import { success, info, warning, newline, icons, colors, header, keyValue, box, failure, cancelled } from '../../ui/output.js'
 import {
   createProject,
   triggerProjectPipeline,
@@ -217,7 +217,7 @@ export async function runSetupWizard(options: SetupWizardOptions): Promise<Setup
     }
 
     if (!existsSync(resolve(staticDir))) {
-      warning(`Folder not found: ${colors.bold(staticDir)}`)
+      failure(`Folder not found: ${colors.bold(staticDir)}`)
       info('Build your project first, then re-run, or pass --static-dir <path>.')
       return null
     }
@@ -345,7 +345,7 @@ export async function runSetupWizard(options: SetupWizardOptions): Promise<Setup
     })
 
     if (!confirmed) {
-      info('Setup cancelled')
+      cancelled('Setup cancelled')
       return null
     }
   }
@@ -429,7 +429,7 @@ export async function runSetupWizard(options: SetupWizardOptions): Promise<Setup
       })
 
       if (pipelineError || !pipelineData) {
-        warning('Could not trigger deployment automatically')
+        failure('Could not trigger deployment automatically')
         info('Push to your repository to trigger the first deployment')
         info(`Or run: ${colors.muted(`temps deploy -p ${project.slug}`)}`)
       } else {
@@ -472,7 +472,7 @@ export async function runSetupWizard(options: SetupWizardOptions): Promise<Setup
         }
       }
     } catch {
-      warning('Could not trigger deployment')
+      failure('Could not trigger deployment')
       info(`Push to your repository or run: ${colors.muted(`temps deploy -p ${project.slug}`)}`)
     }
   } else {

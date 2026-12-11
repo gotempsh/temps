@@ -18,7 +18,7 @@ import { endpoint } from '../../lib/endpoint.js'
 import type { InboundFilterKind, InboundFilterResponse } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable } from '../../ui/table.js'
-import { newline, header, icons, json, success, info, warning, formatRelativeTime } from '../../ui/output.js'
+import { newline, header, icons, json, success, info, formatRelativeTime, failure } from '../../ui/output.js'
 
 /** Every rule kind, and whether it takes a `--pattern`. */
 export const INBOUND_FILTER_KINDS: Record<InboundFilterKind, { pattern: boolean; label: string }> = {
@@ -103,7 +103,7 @@ function ids(options: { projectId: string; filterId?: string }): { projectId: nu
   const projectId = parseInt(options.projectId, 10)
   const filterId = options.filterId === undefined ? 0 : parseInt(options.filterId, 10)
   if (isNaN(projectId) || isNaN(filterId)) {
-    warning('Invalid project or filter ID')
+    failure('Invalid project or filter ID')
     return null
   }
   return { projectId, filterId }
@@ -208,7 +208,7 @@ async function addFilterAction(options: AddOptions): Promise<void> {
     kind = parseFilterKind(options.kind)
     pattern = checkFilterPattern(kind, options.pattern)
   } catch (e) {
-    warning(e instanceof Error ? e.message : String(e))
+    failure(e instanceof Error ? e.message : String(e))
     return
   }
 
@@ -240,7 +240,7 @@ async function updateFilterAction(options: UpdateOptions): Promise<void> {
   try {
     body = buildFilterUpdate(options)
   } catch (e) {
-    warning(e instanceof Error ? e.message : String(e))
+    failure(e instanceof Error ? e.message : String(e))
     return
   }
 
