@@ -726,8 +726,8 @@ impl AnalyticsEventsService {
             conditions.push(format!("e.{} IS NOT NULL", agg_field));
         }
 
-        // Drop same-site referrers unless drilling down from a channel.
-        let exclude_self_referrals = is_referrer_column && filters.channel.is_none();
+        let exclude_self_referrals =
+            referrer_scope::excludes_self_referrals(is_referrer_column, &filters);
         let site_hosts = referrer_scope::load_site_hosts_if(
             exclude_self_referrals,
             self.db.as_ref(),

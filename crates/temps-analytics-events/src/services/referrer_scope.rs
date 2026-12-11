@@ -19,6 +19,7 @@ use sea_orm::{
 use temps_entities::{environment_domains, environments, project_custom_domains};
 
 use super::events_service::EventsError;
+use crate::types::PropertyBreakdownFilters;
 
 /// Display label for the "no referrer" bucket. Applied only when a response is
 /// built ([`label_referrer_value`]); queries group on the raw (empty) key so a
@@ -103,6 +104,25 @@ pub fn label_if_referrer(is_referrer: bool, raw: String) -> String {
     } else {
         raw
     }
+}
+
+/// Whether a property breakdown drops same-site referrers.
+///
+/// It does for the referrer breakdown itself and for any breakdown filtered
+/// to one named referrer (the pages under a referrer row), so the drill-down
+/// counts the same population as the row it opened from. It does not when
+/// drilling down from a channel, whose overview already counted those
+/// visitors, nor for the "Direct" filter, which has no referrer to compare.
+pub fn excludes_self_referrals(
+    groups_by_referrer: bool,
+    filters: &PropertyBreakdownFilters,
+) -> bool {
+    filters.channel.is_none()
+        && (groups_by_referrer
+            || filters
+                .referrer
+                .as_deref()
+                .is_some_and(|r| r != NO_REFERRER_LABEL))
 }
 
 /// [`load_site_hosts`] when `enabled`, otherwise no hosts and no query.
@@ -288,6 +308,28 @@ mod tests {
         let needed = ch_max_query_size_for(sql, &many).expect("20k hosts exceed the default");
         let literal: usize = many.iter().map(|h| h.len() + 3).sum();
         assert!(needed > sql.len() + literal);
+    }
+
+    #[test]
+    fn self_referrals_are_dropped_for_the_referrer_view_and_its_drill_down() {
+        let gate = |groups_by_referrer, channel: Option<&str>, referrer: Option<&str>| {
+            let filters = PropertyBreakdownFilters {
+                channel: channel.map(str::to_string),
+                referrer: referrer.map(str::to_string),
+                ..Default::default()
+            };
+            excludes_self_referrals(groups_by_referrer, &filters)
+        };
+        // The referrer breakdown.
+        assert!(gate(true, None, None));
+        // Pages under one referrer row: same population as that row.
+        assert!(gate(false, None, Some("search.example.invalid")));
+        // Drill-down from a channel keeps what the channel overview counted.
+        assert!(!gate(true, Some("referral"), None));
+        assert!(!gate(false, Some("referral"), Some("a.example.test")));
+        // No referrer to compare, and no referrer involved at all.
+        assert!(!gate(false, None, Some(NO_REFERRER_LABEL)));
+        assert!(!gate(false, None, None));
     }
 
     #[test]

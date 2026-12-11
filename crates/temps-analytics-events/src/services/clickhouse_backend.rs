@@ -859,10 +859,12 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
 
         // Self-referrals (the project's own hosts, subdomains and per-event
         // hostname) are dropped for the referrer breakdown, with the same
-        // dot-boundary rule as channel classification. Skipped when drilling
-        // down from a channel, as in the Postgres path.
+        // dot-boundary rule as channel classification, for the referrer
+        // breakdown and the drill-down under one referrer; the same gate as
+        // the Postgres path.
         let is_referrer = matches!(q.group_by_column, PropertyColumn::ReferrerHostname);
-        let exclude_self_referrals = is_referrer && f.channel.is_none();
+        let exclude_self_referrals =
+            crate::services::referrer_scope::excludes_self_referrals(is_referrer, &f);
         let site_hosts = crate::services::referrer_scope::load_site_hosts_if(
             exclude_self_referrals,
             self.db.as_ref(),
@@ -3465,6 +3467,73 @@ mod tests {
             "{:?}",
             timeline.items
         );
+    }
+
+    /// The pages under a referrer row count the same visitors as the row. No
+    /// configured domains: one visitor on `alpha.example.test` referred by
+    /// itself (same-site), one on `beta.example.test` referred by
+    /// `alpha.example.test` (an outside referrer for that site).
+    #[tokio::test]
+    async fn ch_referrer_drill_down_counts_the_row_s_population() {
+        let Some((_, client, _container)) = setup_clickhouse().await else {
+            println!("SKIPPED: ClickHouse container unavailable — this test asserted NOTHING");
+            return;
+        };
+        let at = (Utc::now() - Duration::minutes(10)).timestamp_millis();
+        let rows: Vec<SeedRow> = ["alpha.example.test", "beta.example.test"]
+            .iter()
+            .enumerate()
+            .map(|(n, host)| {
+                let mut row = make_row(
+                    n as i64 + 1,
+                    79,
+                    &format!("s-{n}"),
+                    Some(n as i32 + 1),
+                    "page_view",
+                    "page_view",
+                    at,
+                );
+                row.hostname = (*host).into();
+                row.referrer_hostname = "alpha.example.test".into();
+                row
+            })
+            .collect();
+        insert_rows(&client, &rows).await;
+        let backend = ClickHouseEventsBackend::new(
+            Arc::clone(&client),
+            site_hosts_db(vec![(Vec::new(), Vec::new()), (Vec::new(), Vec::new())]),
+        );
+        let spec = |column, filters| {
+            PropertyBreakdownSpec::new(
+                full_range(),
+                project_scope(79),
+                None,
+                column,
+                "visitors",
+                Some(20),
+                filters,
+            )
+        };
+        let row = backend
+            .query_property_breakdown(spec(PropertyColumn::ReferrerHostname, None))
+            .await
+            .expect("referrer breakdown");
+        assert_eq!(row.items.len(), 1, "{:?}", row.items);
+        assert_eq!(row.items[0].value, "alpha.example.test");
+        assert_eq!(row.items[0].count, 1);
+
+        let pages = backend
+            .query_property_breakdown(spec(
+                PropertyColumn::Pathname,
+                Some(crate::types::PropertyBreakdownFilters {
+                    referrer: Some("alpha.example.test".to_string()),
+                    ..Default::default()
+                }),
+            ))
+            .await
+            .expect("pages under the referrer");
+        let pages_total: i64 = pages.items.iter().map(|i| i.count).sum();
+        assert_eq!(pages_total, 1, "{:?}", pages.items);
     }
 
     /// Same seed and expectation as
