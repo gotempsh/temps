@@ -822,8 +822,13 @@ impl StreamWal {
 
     /// Write every pending byte, then run `after`, on the blocking pool.
     async fn write_pending(&mut self, after: AfterWrite) -> Result<(), LogAggregatorError> {
-        if let Some(previous) = self.in_flight.take() {
-            self.settle(previous.await)?;
+        // Awaited in place and cleared only once finished: a caller cancelled
+        // here leaves the write stored for the next one, so it is never
+        // detached (overlapping later writes, its failure's bytes lost).
+        if let Some(previous) = self.in_flight.as_mut() {
+            let outcome = previous.await;
+            self.in_flight = None;
+            self.settle(outcome)?;
         }
         if self.pending.is_empty() && matches!(after, AfterWrite::Nothing) {
             return Ok(());
@@ -1321,6 +1326,39 @@ mod tests {
         stream.sync().await.expect("the retry succeeds");
         let on_disk = tokio::fs::read(stream.path()).await.expect("read");
         assert_eq!(on_disk, b"cdefXY");
+    }
+
+    /// A caller cancelled while waiting for an earlier write must leave that
+    /// write stored, so the next call still finishes it and gets back the
+    /// bytes it failed to write.
+    #[tokio::test]
+    async fn a_cancelled_wait_on_an_earlier_write_keeps_it_stored() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wal_dir = WalDir::open(dir.path().to_path_buf()).await.expect("open");
+        let mut stream = wal_dir.stream("container-cancel").await.expect("stream");
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        stream.in_flight = Some(tokio::task::spawn_blocking(move || {
+            released.recv().ok();
+            (
+                b"held".to_vec(),
+                0,
+                Err(std::io::Error::other("no space left on device")),
+            )
+        }));
+
+        let cancelled =
+            tokio::time::timeout(std::time::Duration::from_millis(50), stream.sync()).await;
+        assert!(cancelled.is_err(), "the earlier write is still running");
+        assert!(
+            stream.in_flight.is_some(),
+            "a cancelled wait must not detach the earlier write"
+        );
+
+        release.send(()).expect("release the write");
+        let error = stream.sync().await.expect_err("its failure is reported");
+        assert!(error.to_string().contains("no space left"), "{error}");
+        assert_eq!(stream.pending, b"held", "its unwritten bytes come back");
+        assert!(stream.in_flight.is_none());
     }
 
     /// The caller drops a line whose append failed, so the WAL must not keep
