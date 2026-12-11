@@ -56,6 +56,7 @@ export const SETTING_FIELDS = {
   preview_gateway: 'Workspace preview gateway (also: temps preview-gateway)',
   production_hostname_template: 'Hostname label of an environment named production',
   public_ingress_url: 'Base URL third parties call back into (tracking, webhooks)',
+  reach_observer_url: 'Observer that measures whether the internet reaches ports 80 and 443 (read-only here)',
   rate_limiting: 'Proxy rate limiting',
   registry_mirror_prefix: 'Mirror prefix for Docker Hub base images in generated builds',
   request_timeouts: 'Proxy request, SSE and WebSocket timeouts',

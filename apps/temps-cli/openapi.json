@@ -6637,6 +6637,14 @@
               "whitelist_ips": []
             }
           },
+          "reach_observer_url": {
+            "default": null,
+            "description": "Base URL of the reachability observer that tells this instance\nwhether the internet reaches it on ports 80 and 443 (#2003). `None`\n(the default) means no observer is configured, and reachability is\nreported as unmeasured. Written only through\n`PUT /system/public-reach/observer`, which validates it; the generic\nsettings save keeps the stored value.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "registry_mirror_prefix": {
             "default": null,
             "description": "Prefix applied to Docker Hub base images generated for a build (e.g.\nautopack's `FROM node:22-slim`), turning them into\n`{prefix}/node:22-slim`. Unlike `docker_registry` above — which\nauthenticates pulls to one *named* private registry a user's own image\nreference already points at — this rewrites Temps' own generated,\notherwise-anonymous `docker.io` references, for operators whose\ninternal registry is a path-prefixing reverse proxy rather than a\n`registry-mirrors`-compatible pull-through cache (which needs no\nrewriting at all — see docs/howto/configure-a-docker-registry-mirror).\n`None`/empty (the default) leaves every reference untouched.",
@@ -66232,6 +66240,61 @@
         ],
         "type": "object"
       },
+      "PortOutcome": {
+        "description": "What happened on one port.",
+        "enum": [
+          "reachable",
+          "wrong_answer",
+          "refused",
+          "timed_out",
+          "tls_failed",
+          "peer_mismatch",
+          "observer_failed"
+        ],
+        "type": "string"
+      },
+      "PortReach": {
+        "properties": {
+          "detail": {
+            "description": "What this means for visitors, in a sentence.",
+            "type": "string"
+          },
+          "outcome": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PortOutcome",
+                "description": "What the observer saw, when it measured."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "port": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/PortReachState"
+          }
+        },
+        "required": [
+          "port",
+          "state",
+          "detail"
+        ],
+        "type": "object"
+      },
+      "PortReachState": {
+        "description": "Whether one port was measured, and how it went.",
+        "enum": [
+          "reachable",
+          "not_reachable",
+          "unmeasured"
+        ],
+        "type": "string"
+      },
       "PostgresWalHealth": {
         "properties": {
           "archive_backlog": {
@@ -71884,6 +71947,79 @@
         "required": [
           "branch",
           "presets"
+        ],
+        "type": "object"
+      },
+      "PublicReachMeasurement": {
+        "description": "One measurement. Never contains an address.",
+        "properties": {
+          "measured": {
+            "description": "`false` when the observer gave no per-port answer; `reason` says why.",
+            "type": "boolean"
+          },
+          "measured_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "ports": {
+            "items": {
+              "$ref": "#/components/schemas/PortReach"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "measured_at",
+          "measured",
+          "ports"
+        ],
+        "type": "object"
+      },
+      "PublicReachStatus": {
+        "description": "The capability: whether public reachability can be measured here, why\nnot, where to set it up, and the latest measurement.",
+        "properties": {
+          "configured": {
+            "type": "boolean"
+          },
+          "last_measurement": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PublicReachMeasurement",
+                "description": "The latest measurement since this server started, when there is one."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "observer_url": {
+            "description": "The configured observer, when there is one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "setup_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "configured"
         ],
         "type": "object"
       },
@@ -85367,6 +85503,19 @@
               {
                 "type": "null"
               }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "SetObserverRequest": {
+        "description": "Set or clear the observer.",
+        "properties": {
+          "observer_url": {
+            "description": "`https` URL of the observer; `null` or empty clears it.",
+            "type": [
+              "string",
+              "null"
             ]
           }
         },
@@ -215650,6 +215799,128 @@
         "summary": "Whether deployed containers can reach this Temps instance.",
         "tags": [
           "Alarms"
+        ]
+      }
+    },
+    "/system/public-reach": {
+      "get": {
+        "description": "`configured` is `false` when no observer URL is set, or when the proxy\nthat serves ports 80 and 443 runs in another process; `reason` says\nwhich and `setup_path` where to fix it. `last_measurement` is the latest\nresult since this server started. An observer that could not measure\nyields `measured: false` with its reason, never a port marked reachable\nor blocked.",
+        "operationId": "getPublicReach",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PublicReachStatus"
+                }
+              }
+            },
+            "description": "Whether the internet reaches this instance"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "description": "The instance settings could not be read"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Whether public reachability can be measured, and the latest result.",
+        "tags": [
+          "Platform"
+        ]
+      }
+    },
+    "/system/public-reach/measure": {
+      "post": {
+        "operationId": "measurePublicReach",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PublicReachMeasurement"
+                }
+              }
+            },
+            "description": "The measurement, measured or not"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "409": {
+            "description": "No observer is configured, the proxy runs in another process, or a measurement is already running"
+          },
+          "500": {
+            "description": "The instance settings could not be read"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Measure now: the observer connects back to this server on ports 80 and\n443 and the proxy answers it with one-time nonces.",
+        "tags": [
+          "Platform"
+        ]
+      }
+    },
+    "/system/public-reach/observer": {
+      "put": {
+        "operationId": "setPublicReachObserver",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetObserverRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PublicReachStatus"
+                }
+              }
+            },
+            "description": "The capability after the change"
+          },
+          "400": {
+            "description": "Invalid observer URL"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "500": {
+            "description": "The instance settings could not be saved"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Set or clear the reachability observer. The URL must be `https`, with\nno credentials, query or fragment, on a name or public address.",
+        "tags": [
+          "Platform"
         ]
       }
     },

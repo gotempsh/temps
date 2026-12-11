@@ -90,6 +90,24 @@ describe('settings apply helpers', () => {
     expect(await Bun.file(OUTPUT_FILE).text()).toBe(expected)
   })
 
+  test('the reachability observer is refused with where to change it, unless a file only carries it back', () => {
+    const withObserver = { ...current, reach_observer_url: 'https://observer.example.com/' }
+    for (const assignment of ['reach_observer_url=https://other.example.com', 'reach_observer_url=null']) {
+      expect(() => mergeSettings(withObserver, undefined, settingsAssignments([assignment], undefined))).toThrow(
+        'Settings → Public reachability',
+      )
+    }
+    expect(() => mergeSettings(withObserver, { reach_observer_url: 'https://other.example.com' }, [])).toThrow(
+      '"reach_observer_url" is not changed by a settings save',
+    )
+    expect(() => mergeSettings(current, { reach_observer_url: 'https://other.example.com' }, [])).toThrow(
+      '"reach_observer_url" is not changed by a settings save',
+    )
+    // A file read back from `settings get` round-trips.
+    expect(mergeSettings(withObserver, { reach_observer_url: 'https://observer.example.com/' }, [])).toEqual(withObserver)
+    expect(mergeSettings(current, { reach_observer_url: null }, [])).toEqual({ ...current, reach_observer_url: null })
+  })
+
   test('what the server records about itself cannot be assigned', () => {
     for (const field of ['supplied_external_url', 'telemetry_consent_bootstrapped']) {
       for (const document of [current, { ...current, cloud: { [field]: null } }]) {
