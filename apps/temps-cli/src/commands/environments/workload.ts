@@ -48,6 +48,7 @@ import {
   keyValue,
   info,
   error as errorOutput,
+  cancelled,
 } from '../../ui/output.js'
 
 // ============================================================================
@@ -670,7 +671,7 @@ async function volumesRemoveCmd(
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

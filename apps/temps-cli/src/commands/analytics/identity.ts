@@ -19,7 +19,7 @@ import {
 import type { AnalyticsIdentityMode, AnalyticsIdentitySettings } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { promptConfirm } from '../../ui/prompts.js'
-import { newline, header, json, colors, success, info, warning } from '../../ui/output.js'
+import { newline, header, json, success, info, warning, cancelled } from '../../ui/output.js'
 
 export const IDENTITY_MODES: AnalyticsIdentityMode[] = ['persistent', 'cookieless']
 
@@ -105,7 +105,7 @@ async function setIdentity(
     warning('In cookieless mode a returning visitor counts as new the next day, and session replay is off.')
     const confirmed = await promptConfirm({ message: 'Switch to cookieless tracking?', default: false })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

@@ -19,7 +19,7 @@ import { endpoint } from '../../lib/endpoint.js'
 import type { ProjectSecretResponse } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { promptConfirm } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, warning } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, failure, cancelled } from '../../ui/output.js'
 import {
   addValueSourceOptions,
   resolveValueSource,
@@ -352,7 +352,7 @@ async function updateAction(options: UpdateOptions): Promise<void> {
     options.allServices !== true &&
     options.includeInPreview === undefined
   ) {
-    warning(
+    failure(
       'No fields to update. Provide at least one of --value-file, --value-stdin, --value, --environment, --service, --all-services, or --include-in-preview',
     )
     return
@@ -419,7 +419,7 @@ async function deleteAction(key: string, options: DeleteOptions): Promise<void> 
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

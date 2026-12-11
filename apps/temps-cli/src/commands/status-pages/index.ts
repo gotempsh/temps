@@ -30,7 +30,7 @@ import { printTable, type TableColumn } from '../../ui/table.js'
 import { promptConfirm } from '../../ui/prompts.js'
 import {
   newline, header, icons, json, colors, success, info, warning,
-  keyValue, formatDate,
+  keyValue, formatDate, failure, cancelled,
 } from '../../ui/output.js'
 import { registerSubscriberCommands } from './subscribers.js'
 import { registerMaintenanceCommands } from './maintenance.js'
@@ -189,7 +189,7 @@ export function parseMonitorSpecs(
 function parseId(value: string, what: string): number | null {
   const id = parseInt(value, 10)
   if (isNaN(id)) {
-    warning(`Invalid ${what}`)
+    failure(`Invalid ${what}`)
     return null
   }
   return id
@@ -457,7 +457,7 @@ function registerDomainCommands(pages: Command): void {
           default: false,
         })
         if (!confirmed) {
-          info('Cancelled')
+          cancelled()
           return
         }
       }
@@ -665,7 +665,7 @@ export function registerStatusPagesCommands(program: Command): void {
           default: false,
         })
         if (!confirmed) {
-          info('Cancelled')
+          cancelled()
           return
         }
       }

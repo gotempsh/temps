@@ -11,7 +11,7 @@ import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
 import { getReleaseHealthSeries, listReleaseHealth } from '../../api/sdk.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable } from '../../ui/table.js'
-import { header, info, json, keyValue, warning } from '../../ui/output.js'
+import { header, info, json, keyValue, failure } from '../../ui/output.js'
 
 export const MAX_HEALTH_DAYS = 14
 
@@ -57,7 +57,7 @@ interface SeriesOptions {
 function projectIdOf(raw: string): number | null {
   const id = parseInt(raw, 10)
   if (isNaN(id)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return null
   }
   return id
@@ -66,7 +66,7 @@ function projectIdOf(raw: string): number | null {
 function daysOf(raw: string): number | null {
   const parsed = parseHealthDays(raw)
   if (!parsed.ok) {
-    warning(parsed.error)
+    failure(parsed.error)
     return null
   }
   return parsed.days
@@ -119,7 +119,7 @@ async function listAction(options: ListOptions): Promise<void> {
   }
   header(`Release health, last ${days} ${days === 1 ? 'day' : 'days'}`)
   if (!page.tracking.configured) {
-    warning(page.tracking.reason ?? 'No sessions received yet')
+    failure(page.tracking.reason ?? 'No sessions received yet')
     info("For example: Sentry.init({ dsn, release: 'my-app@1.0.0' }) sends a session on every page load")
     return
   }

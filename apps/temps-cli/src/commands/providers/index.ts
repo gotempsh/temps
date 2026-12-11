@@ -33,7 +33,7 @@ import type { ProviderResponse, ConnectionResponse } from '../../api/types.gen.j
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 import { promptText, promptPassword, promptSelect, promptConfirm } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, warning, keyValue } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, warning, keyValue, failure, cancelled } from '../../ui/output.js'
 import { addCredentialSources } from '../../lib/value-source.js'
 import { fieldFlags } from '../../lib/endpoint.js'
 import type { ListSyncedRepositoriesData } from '../../api/types.gen.js'
@@ -379,7 +379,7 @@ async function addProvider(options: AddOptions): Promise<void> {
     })
   }
   if (!provider || !SUPPORTED_PROVIDERS.includes(provider)) {
-    warning(`Invalid provider: ${provider}. Supported: ${SUPPORTED_PROVIDERS.join(', ')}`)
+    failure(`Invalid provider: ${provider}. Supported: ${SUPPORTED_PROVIDERS.join(', ')}`)
     return
   }
 
@@ -388,7 +388,7 @@ async function addProvider(options: AddOptions): Promise<void> {
     ? await promptText({ message: 'Provider name', default: `${provider}-connection`, required: true })
     : '')
   if (!name) {
-    warning('Provider name is required (use -n/--name)')
+    failure('Provider name is required (use -n/--name)')
     return
   }
 
@@ -483,7 +483,7 @@ async function removeProvider(options: RemoveOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -494,7 +494,7 @@ async function removeProvider(options: RemoveOptions): Promise<void> {
   })
 
   if (getError || !provider) {
-    warning(`Provider ${options.id} not found`)
+    failure(`Provider ${options.id} not found`)
     return
   }
 
@@ -506,7 +506,7 @@ async function removeProvider(options: RemoveOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -530,7 +530,7 @@ async function showProvider(options: ShowOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -569,7 +569,7 @@ async function activateProviderAction(options: IdOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -592,7 +592,7 @@ async function deactivateProviderAction(options: IdOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -615,7 +615,7 @@ async function safeDeleteProviderAction(options: IdForceOptions): Promise<void> 
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -652,7 +652,7 @@ async function safeDeleteProviderAction(options: IdForceOptions): Promise<void> 
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -676,7 +676,7 @@ async function deletionCheckAction(options: IdJsonOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -714,7 +714,7 @@ async function deletionCheckAction(options: IdJsonOptions): Promise<void> {
 
 async function connectGitProvider(options: ConnectOptions): Promise<void> {
   if (!SUPPORTED_PROVIDERS.includes(options.provider)) {
-    warning(`Unsupported provider: ${options.provider}. Supported: ${SUPPORTED_PROVIDERS.join(', ')}`)
+    failure(`Unsupported provider: ${options.provider}. Supported: ${SUPPORTED_PROVIDERS.join(', ')}`)
     return
   }
 
@@ -892,7 +892,7 @@ async function getConnectionAction(options: IdJsonOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid connection ID')
+    failure('Invalid connection ID')
     return
   }
 
@@ -950,7 +950,7 @@ async function showConnectionsAction(options: IdJsonOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -999,7 +999,7 @@ async function deleteConnectionAction(options: IdForceOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid connection ID')
+    failure('Invalid connection ID')
     return
   }
 
@@ -1011,7 +1011,7 @@ async function deleteConnectionAction(options: IdForceOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -1035,7 +1035,7 @@ async function activateConnectionAction(options: IdOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid connection ID')
+    failure('Invalid connection ID')
     return
   }
 
@@ -1058,7 +1058,7 @@ async function deactivateConnectionAction(options: IdOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid connection ID')
+    failure('Invalid connection ID')
     return
   }
 
@@ -1081,7 +1081,7 @@ async function syncConnectionAction(options: IdOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid connection ID')
+    failure('Invalid connection ID')
     return
   }
 
@@ -1112,7 +1112,7 @@ async function updateTokenAction(options: UpdateTokenOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid connection ID')
+    failure('Invalid connection ID')
     return
   }
 
@@ -1137,7 +1137,7 @@ async function validateConnectionAction(options: IdJsonOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid connection ID')
+    failure('Invalid connection ID')
     return
   }
 

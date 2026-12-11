@@ -27,7 +27,7 @@ import {
 import type { EnableKvRequest, SetRequest } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { promptConfirm } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, warning } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, warning, failure, cancelled } from '../../ui/output.js'
 import { ValidationError } from '../../utils/errors.js'
 import { parseIntegerFlag, resolveProjectFlag } from '../../lib/project-id.js'
 import { addValueSourceOptions, resolveValueSource, valueSourceInput } from '../../lib/value-source.js'
@@ -257,7 +257,7 @@ async function setAction(key: string, inline: string | undefined, options: SetOp
     return
   }
   if (result.result !== 'OK') {
-    warning(`Key "${key}" was not set (${options.nx ? 'it already exists' : options.xx ? 'it does not exist' : result.result})`)
+    failure(`Key "${key}" was not set (${options.nx ? 'it already exists' : options.xx ? 'it does not exist' : result.result})`)
     return
   }
   success(`Set ${key}`)
@@ -271,7 +271,7 @@ async function delAction(keys: string[], options: ProjectOptions & ConfirmOption
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled; nothing was deleted.')
+      cancelled('Cancelled; nothing was deleted.')
       return
     }
   }
@@ -334,7 +334,7 @@ async function expireAction(key: string, rawSeconds: string, options: ProjectOpt
     return
   }
   if (!result.success) {
-    warning(`Key "${key}" does not exist; nothing to expire`)
+    failure(`Key "${key}" does not exist; nothing to expire`)
     return
   }
   success(`${key} expires in ${seconds}s`)
@@ -398,7 +398,7 @@ async function updateAction(options: { image: string; json?: boolean } & Confirm
   if (!options.yes) {
     warning('Changing the image recreates the KV container; projects cannot reach KV until it is back.')
     if (!(await promptConfirm({ message: `Run the KV service on ${image}?`, default: false }))) {
-      info('Cancelled; nothing was changed.')
+      cancelled('Cancelled; nothing was changed.')
       return
     }
   }
@@ -420,7 +420,7 @@ async function disableAction(options: ConfirmOptions & { json?: boolean }): Prom
   if (!options.yes) {
     warning('Disabling stops the KV service: every project using @temps-sdk/kv loses access until it is enabled again.')
     if (!(await promptConfirm({ message: 'Disable the KV service?', default: false }))) {
-      info('Cancelled; nothing was changed.')
+      cancelled('Cancelled; nothing was changed.')
       return
     }
   }

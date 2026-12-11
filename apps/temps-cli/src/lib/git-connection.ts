@@ -20,7 +20,7 @@ import type {
   ProjectPresetResponse,
 } from '../api/types.gen.js'
 import { promptSearch, promptSelect, type SelectOption, type SearchOption } from '../ui/prompts.js'
-import { startSpinner, succeedSpinner, failSpinner } from '../ui/spinner.js'
+import { startSpinner, succeedSpinner, failSpinner, warnSpinner } from '../ui/spinner.js'
 import { info, warning, newline, colors } from '../ui/output.js'
 
 /**
@@ -200,7 +200,7 @@ export async function selectBranch(
   })
 
   if (apiError || !data?.branches || data.branches.length === 0) {
-    failSpinner('Could not load branches, using default')
+    warnSpinner('Could not load branches, using default')
     return repository.default_branch || 'main'
   }
 

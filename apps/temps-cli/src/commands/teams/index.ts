@@ -39,7 +39,7 @@ import type {
 import { requireProjectSlug } from '../../config/resolve-project.js'
 import { requireAuth } from '../../config/store.js'
 import { client, getErrorMessage, setupClient } from '../../lib/api-client.js'
-import { colors, header, icons, info, json, keyValue, newline, success, warning } from '../../ui/output.js'
+import { colors, header, icons, info, json, keyValue, newline, success, warning, failure, cancelled } from '../../ui/output.js'
 import { promptConfirm, promptSelect, promptText } from '../../ui/prompts.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, type TableColumn } from '../../ui/table.js'
@@ -510,7 +510,7 @@ async function updateTeamAction(
   await setupClient()
 
   if (!options.name && options.description === undefined) {
-    warning('Nothing to update — pass --name and/or --description')
+    failure('Nothing to update — pass --name and/or --description')
     return
   }
 
@@ -549,7 +549,7 @@ async function deleteTeamAction(teamRef: string, options: { yes?: boolean }): Pr
       default: false
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -696,7 +696,7 @@ async function removeMemberAction(
       default: false
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -884,7 +884,7 @@ async function revokeAccessAction(
       default: false
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -1115,7 +1115,7 @@ async function unsharePersonAction(
       default: false
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

@@ -6,7 +6,7 @@ import { config, credentials, type TempsConfig } from '../config/store.js'
 import { setDefaultProject } from '../config/resolve-project.js'
 import { getActiveDefaultProjectSync } from '../config/contexts.js'
 import { promptUrl, promptSelect, promptConfirm, promptPassword } from '../ui/prompts.js'
-import { success, info, colors, newline, header, keyValue, icons, box } from '../ui/output.js'
+import { success, info, colors, newline, header, keyValue, icons, box, cancelled, failure } from '../ui/output.js'
 import { shouldBeInteractive } from '../utils/tty.js'
 import { setupClient, client } from '../lib/api-client.js'
 import { addCredentialSources } from '../lib/value-source.js'
@@ -420,7 +420,7 @@ async function resetConfig(): Promise<void> {
   })
 
   if (!confirmed) {
-    info('Cancelled')
+    cancelled()
     return
   }
 
@@ -443,7 +443,7 @@ async function validateAndSaveToken(apiToken: string, apiUrl: string): Promise<b
     const { data, error } = await getCurrentUser({ client })
 
     if (error || !data) {
-      console.error(colors.error('Invalid API token'))
+      failure('Invalid API token')
       await credentials.clear()
       return false
     }
@@ -457,7 +457,7 @@ async function validateAndSaveToken(apiToken: string, apiUrl: string): Promise<b
     console.log(colors.success(`${icons.check} API token validated`))
     return true
   } catch (err) {
-    console.error(colors.error('Failed to validate API token'))
+    failure('Failed to validate API token')
     await credentials.clear()
     return false
   }

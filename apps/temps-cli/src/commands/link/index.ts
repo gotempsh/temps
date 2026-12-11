@@ -8,7 +8,7 @@ import { getProjectBySlug, getProjects, getEnvironments } from '../../api/sdk.ge
 import { writeProjectConfig, hasProjectConfig, readProjectConfig } from '../../config/project-config.js'
 import { promptSearch, promptSelect, promptConfirm } from '../../ui/prompts.js'
 import { withSpinner } from '../../ui/spinner.js'
-import { info, warning, newline, icons, colors, box } from '../../ui/output.js'
+import { info, warning, newline, icons, colors, box, failure, cancelled } from '../../ui/output.js'
 
 interface LinkOptions {
   environment?: string
@@ -58,7 +58,7 @@ async function link(projectSlug: string | undefined, options: LinkOptions): Prom
         default: false,
       })
       if (!overwrite) {
-        info('Cancelled')
+        cancelled()
         return
       }
     }
@@ -94,7 +94,7 @@ async function link(projectSlug: string | undefined, options: LinkOptions): Prom
     })
 
     if (projects.length === 0) {
-      warning('No projects found. Create one first with: temps projects create')
+      failure('No projects found. Create one first with: temps projects create')
       return
     }
 

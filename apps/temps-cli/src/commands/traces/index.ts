@@ -17,9 +17,9 @@ import {
   json,
   colors,
   info,
-  warning,
   keyValue,
   formatRelativeTime,
+  failure,
 } from '../../ui/output.js'
 
 interface SpanStatsOptions {
@@ -244,26 +244,26 @@ async function spanStatsAction(options: SpanStatsOptions): Promise<void> {
   await setupClient()
 
   if (!options.projectId && !options.projectIds) {
-    warning('Provide --project-id, or --project-ids with a comma-separated list')
+    failure('Provide --project-id, or --project-ids with a comma-separated list')
     return
   }
   if (options.projectIds) {
     const count = options.projectIds.split(',').filter((s) => s.trim()).length
     if (count > MAX_PROJECTS) {
-      warning(`--project-ids accepts at most ${MAX_PROJECTS} projects, got ${count}`)
+      failure(`--project-ids accepts at most ${MAX_PROJECTS} projects, got ${count}`)
       return
     }
   }
   if (options.sortBy && !SORT_FIELDS.includes(options.sortBy)) {
-    warning(`Invalid --sort-by: ${options.sortBy}. Available: ${SORT_FIELDS.join(', ')}`)
+    failure(`Invalid --sort-by: ${options.sortBy}. Available: ${SORT_FIELDS.join(', ')}`)
     return
   }
   if (options.kind && !SPAN_KINDS.includes(options.kind)) {
-    warning(`Invalid --kind: ${options.kind}. Available: ${SPAN_KINDS.join(', ')}`)
+    failure(`Invalid --kind: ${options.kind}. Available: ${SPAN_KINDS.join(', ')}`)
     return
   }
   if (options.status && !SPAN_STATUSES.includes(options.status)) {
-    warning(`Invalid --status: ${options.status}. Available: ${SPAN_STATUSES.join(', ')}`)
+    failure(`Invalid --status: ${options.status}. Available: ${SPAN_STATUSES.join(', ')}`)
     return
   }
 
@@ -271,7 +271,7 @@ async function spanStatsAction(options: SpanStatsOptions): Promise<void> {
   if (options.apdexMs) {
     const parsed = parseApdexThreshold(options.apdexMs)
     if (!parsed.ok) {
-      warning(parsed.error)
+      failure(parsed.error)
       return
     }
     apdexMs = parsed.ms
@@ -281,7 +281,7 @@ async function spanStatsAction(options: SpanStatsOptions): Promise<void> {
   // than a second, subtly different defaulting rule on the server.
   const window = resolveTimeWindow(options)
   if (!window.ok) {
-    warning(window.error)
+    failure(window.error)
     return
   }
   const { startTime, endTime } = window
