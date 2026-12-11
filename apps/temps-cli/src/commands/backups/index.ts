@@ -28,7 +28,7 @@ import type { BackupScheduleResponse, BackupResponse, S3SourceResponse, SourceBa
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 import { promptConfirm, promptText, promptSelect } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, warning, formatRelativeTime } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, warning, formatRelativeTime, failure, cancelled } from '../../ui/output.js'
 import { addCredentialSources } from '../../lib/value-source.js'
 import { fieldFlags } from '../../lib/endpoint.js'
 import type { CreateBackupScheduleRequest, CreateS3SourceRequest, ListSourceBackupsData, UpdateS3SourceRequest } from '../../api/types.gen.js'
@@ -423,7 +423,7 @@ async function createSchedule(options: CreateScheduleOptions): Promise<void> {
       s3SourceId: options.s3SourceId!,
     })
     if (!validated.ok) {
-      warning(validated.error)
+      failure(validated.error)
       return
     }
 
@@ -503,7 +503,7 @@ async function showSchedule(options: ShowScheduleOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid schedule ID')
+    failure('Invalid schedule ID')
     return
   }
 
@@ -549,7 +549,7 @@ async function enableSchedule(options: EnableDisableOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid schedule ID')
+    failure('Invalid schedule ID')
     return
   }
 
@@ -572,7 +572,7 @@ async function disableSchedule(options: EnableDisableOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid schedule ID')
+    failure('Invalid schedule ID')
     return
   }
 
@@ -595,7 +595,7 @@ async function deleteSchedule(options: DeleteScheduleOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid schedule ID')
+    failure('Invalid schedule ID')
     return
   }
 
@@ -607,7 +607,7 @@ async function deleteSchedule(options: DeleteScheduleOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -782,7 +782,7 @@ async function showSource(options: ShowSourceOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid S3 source ID')
+    failure('Invalid S3 source ID')
     return
   }
 
@@ -827,13 +827,13 @@ async function updateSource(options: UpdateSourceOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid S3 source ID')
+    failure('Invalid S3 source ID')
     return
   }
 
   const hasChanges = options.name || options.bucket || options.region || options.endpoint || options.accessKey || options.secretKey || options.prefix
   if (!hasChanges) {
-    warning('No update options provided. Use --name, --bucket, --region, --endpoint, --access-key, --secret-key, or --prefix')
+    failure('No update options provided. Use --name, --bucket, --region, --endpoint, --access-key, --secret-key, or --prefix')
     return
   }
 
@@ -867,7 +867,7 @@ async function deleteSource(options: DeleteSourceOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid S3 source ID')
+    failure('Invalid S3 source ID')
     return
   }
 
@@ -879,7 +879,7 @@ async function deleteSource(options: DeleteSourceOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -908,7 +908,7 @@ async function listSourceBackupsFn(options: SourceBackupsOptions): Promise<void>
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid S3 source ID')
+    failure('Invalid S3 source ID')
     return
   }
 
@@ -964,7 +964,7 @@ async function runSourceBackup(options: RunSourceBackupOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid S3 source ID')
+    failure('Invalid S3 source ID')
     return
   }
 
@@ -993,13 +993,13 @@ async function runServiceBackup(options: RunServiceBackupOptions): Promise<void>
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid external service ID')
+    failure('Invalid external service ID')
     return
   }
 
   const s3SourceId = parseInt(options.s3SourceId, 10)
   if (isNaN(s3SourceId)) {
-    warning('Invalid S3 source ID')
+    failure('Invalid S3 source ID')
     return
   }
 
@@ -1057,7 +1057,7 @@ async function listBackups(options: ListBackupsOptions): Promise<void> {
 
   const id = parseInt(options.scheduleId, 10)
   if (isNaN(id)) {
-    warning('Invalid schedule ID')
+    failure('Invalid schedule ID')
     return
   }
 
@@ -1158,7 +1158,7 @@ async function deleteBackup(options: DeleteBackupOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -1213,7 +1213,7 @@ async function cleanupBackups(options: CleanupBackupsOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

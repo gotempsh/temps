@@ -18,7 +18,7 @@ import {
   updateSavedInsight,
 } from '../../api/sdk.gen.js'
 import type { SavedInsightDefinition, SavedInsightResponse } from '../../api/types.gen.js'
-import { newline, header, json, colors, info, success } from '../../ui/output.js'
+import { newline, header, json, colors, info, success, cancelled } from '../../ui/output.js'
 import { promptConfirm } from '../../ui/prompts.js'
 import { parsePositive } from './persons.js'
 
@@ -151,7 +151,7 @@ async function remove(id: string, options: ProjectOptions & { yes?: boolean }): 
   if (!options.yes) {
     const confirmed = await promptConfirm({ message: 'Delete this saved insight? No data is deleted.', default: false })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

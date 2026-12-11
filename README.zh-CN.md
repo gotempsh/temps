@@ -16,6 +16,12 @@
 
 Temps 是一个可自托管的单一二进制文件，负责部署你的应用并运行其周边的一切：数据库、网站分析、错误追踪、链路追踪、日志、可用性监控、邮件、AI 沙箱和 AI 网关。开源，运行在你自己的服务器上。
 
+把这段话粘贴到你的编程代理（Claude Code、Codex、Cursor、OpenCode 等）中，即可在这台电脑、你的服务器或一台新服务器上安装 Temps：
+
+```text
+Fetch https://temps.sh/agent/guide with curl, read it in full and follow it to install Temps for me.
+```
+
 ## 在 VPS 上安装
 
 ```bash

@@ -11,7 +11,7 @@ import {
   listContainers,
   getEnvironments,
 } from "../api/sdk.gen.js";
-import { colors, info, warning, newline } from "../ui/output.js";
+import { colors, info, warning, newline, failure } from "../ui/output.js";
 import { startSpinner, succeedSpinner, failSpinner } from "../ui/spinner.js";
 
 export interface RuntimeLogsOptions {
@@ -84,7 +84,7 @@ export async function runtimeLogs(options: RuntimeLogsOptions): Promise<void> {
   const resolved = await resolveProjectSlug(options.project);
 
   if (!resolved) {
-    warning("No project specified");
+    failure("No project specified");
     info("Use: bunx @temps-sdk/cli runtime-logs --project <slug>");
     info("Or link this directory: bunx @temps-sdk/cli link <slug>");
     process.exitCode = 1;

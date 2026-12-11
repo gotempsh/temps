@@ -454,17 +454,31 @@ impl ExternalServiceManager {
         service_id: i32,
         member_requests: &[ClusterMemberRequest],
     ) -> Result<(), ExternalServiceError> {
-        self.initialize_cluster_with_gate(service_id, member_requests, SuperuserGate::Required)
-            .await
+        self.initialize_cluster_with_gate(
+            service_id,
+            member_requests,
+            SuperuserGate::Required,
+            None,
+        )
+        .await
     }
 
     /// [`Self::initialize_cluster`] with an explicit superuser gate: the
     /// rebuild after a restore passes [`SuperuserGate::BestEffort`].
+    ///
+    /// With a `restore_seed` (an in-place restore), the member at its
+    /// ordinal already holds the restored data: it is created right after
+    /// the monitor, and no other data member is created until the monitor
+    /// reports it as the primary with the restored system identifier, so an
+    /// empty member can never register first and initialise a new database.
+    /// The cluster is marked running only once that still holds with every
+    /// member joined.
     pub(super) async fn initialize_cluster_with_gate(
         &self,
         service_id: i32,
         member_requests: &[ClusterMemberRequest],
         superuser_gate: SuperuserGate,
+        restore_seed: Option<&super::cluster_restore::RestoreSeed>,
     ) -> Result<(), ExternalServiceError> {
         info!("Initializing cluster for service {}", service_id);
         let service = self.get_service(service_id).await?;
@@ -629,9 +643,19 @@ impl ExternalServiceManager {
         // start, so every later failure is retryable. Rows are `pending` until
         // their container exists. The same transaction reserves the cluster's
         // host-port block: each row is written with its port.
-        let (pre_created, base_port) =
-            precreate_cluster_members(self.db.as_ref(), service_id, &member_results, &member_specs)
-                .await?;
+        //
+        // An in-place restore keeps the previous rows until here (its
+        // teardown removes the members' containers and volumes, not their
+        // rows), so a restore that fails before this point can still be run
+        // again from them. They are replaced in this same transaction.
+        let (pre_created, base_port) = precreate_cluster_members(
+            self.db.as_ref(),
+            service_id,
+            &member_results,
+            &member_specs,
+            restore_seed.is_some(),
+        )
+        .await?;
 
         // Get the Postgres cluster service for building member params.
         // The guard for local members (LocalWorkloadsDisabled) is below,
@@ -695,7 +719,17 @@ impl ExternalServiceManager {
 
         // Create each member container (in order: monitor first, then data nodes)
         let create_result: Result<(), ExternalServiceError> = async {
-            for (result, spec) in member_results.iter().zip(member_specs.iter()) {
+            let roles: Vec<&str> = member_specs.iter().map(|m| m.role.as_str()).collect();
+            let seed_index = restore_seed.and_then(|seed| usize::try_from(seed.ordinal).ok());
+            for index in super::cluster_restore::member_creation_order(&roles, seed_index) {
+                let (Some(result), Some(spec)) = (member_results.get(index), member_specs.get(index))
+                else {
+                    return Err(ExternalServiceError::InternalError {
+                        reason: format!(
+                            "cluster init of service {service_id} returned no member for index {index}"
+                        ),
+                    });
+                };
                 info!(
                     "Creating cluster member: {} (role: {}, ordinal: {}, node: {:?})",
                     result.container_name, result.role, result.ordinal, spec.node_id
@@ -1009,6 +1043,15 @@ impl ExternalServiceManager {
                 member_update.update(self.db.as_ref()).await?;
                 self.claim_provisioning_step(member_id, member_provisioning_step::DONE)
                     .await?;
+                if let Some(seed) = restore_seed.filter(|seed| seed.ordinal == spec.ordinal) {
+                    self.await_restored_primary(
+                        &service,
+                        seed,
+                        super::cluster_restore::step::ELECT,
+                        super::cluster_restore::RESTORED_PRIMARY_DEADLINE,
+                    )
+                    .await?;
+                }
             }
             Ok(())
         }
@@ -1178,10 +1221,25 @@ impl ExternalServiceManager {
             .gate_cluster_on_superuser_login(service_id, &service_name)
             .await;
         superuser_gate.verdict(service_id, gate)?;
+        if let Some(seed) = restore_seed {
+            // Every other data member must have cloned the seed.
+            let standbys: Vec<String> = member_results
+                .iter()
+                .filter(|m| is_role_data_member(&m.role) && m.ordinal != seed.ordinal)
+                .map(|m| m.container_name.clone())
+                .collect();
+            self.verify_restored_cluster(&service, seed, &standbys)
+                .await?;
+        }
 
         // Update parent service status
         let mut service_update: external_services::ActiveModel = service.into();
         service_update.status = Set("running".to_string());
+        if restore_seed.is_some() {
+            // A rerun of a failed restore succeeded: its error is no longer
+            // the service's.
+            service_update.error_message = Set(None);
+        }
         service_update.updated_at = Set(Utc::now());
         service_update.update(self.db.as_ref()).await?;
 
@@ -1797,11 +1855,16 @@ impl ExternalServiceManager {
 /// advisory lock serializes selection, and writing each row's port before
 /// commit makes the block visible to the next creation. Returns the rows by
 /// ordinal and the block's base port.
+///
+/// With `replace_existing` (an in-place restore rebuilding the cluster), the
+/// service's previous member rows are deleted in the same transaction, so
+/// the service never has no member layout on record.
 async fn precreate_cluster_members(
     db: &DatabaseConnection,
     service_id: i32,
     member_results: &[ClusterMemberResult],
     member_specs: &[ClusterMemberSpec],
+    replace_existing: bool,
 ) -> Result<(HashMap<i32, service_members::Model>, u16), ExternalServiceError> {
     use sea_orm::ConnectionTrait;
 
@@ -1812,6 +1875,12 @@ async fn precreate_cluster_members(
             format!("SELECT pg_advisory_xact_lock({CLUSTER_PORT_LOCK_KEY})"),
         ))
         .await?;
+    if replace_existing {
+        service_members::Entity::delete_many()
+            .filter(service_members::Column::ServiceId.eq(service_id))
+            .exec(&transaction)
+            .await?;
+    }
     let used = used_cluster_ports(&transaction, service_id).await?;
     let base_port = select_cluster_port_base(service_id, &used).ok_or_else(|| {
         ExternalServiceError::ClusterPortsUnavailable {

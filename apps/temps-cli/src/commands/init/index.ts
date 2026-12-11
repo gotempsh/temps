@@ -8,7 +8,7 @@ import { getProjectBySlug, getProjects } from '../../api/sdk.gen.js'
 import { writeProjectConfig, hasProjectConfig, readProjectConfig } from '../../config/project-config.js'
 import { promptSearch, promptSelect, promptConfirm } from '../../ui/prompts.js'
 import { withSpinner } from '../../ui/spinner.js'
-import { info, warning, newline, icons, colors, box } from '../../ui/output.js'
+import { info, warning, newline, icons, colors, box, failure, cancelled } from '../../ui/output.js'
 
 interface InitOptions {
   name?: string
@@ -32,7 +32,7 @@ async function init(projectSlug: string | undefined, options: InitOptions): Prom
           default: false,
         })
         if (!overwrite) {
-          info('Cancelled')
+          cancelled()
           return
         }
       }
@@ -95,7 +95,7 @@ async function init(projectSlug: string | undefined, options: InitOptions): Prom
     })
 
     if (projects.length === 0) {
-      warning('No projects found')
+      failure('No projects found')
       info('Create one with: temps projects create')
       return
     }

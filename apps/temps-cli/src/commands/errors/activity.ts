@@ -16,7 +16,7 @@ import {
 import type { ErrorGroupActivityResponse } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable } from '../../ui/table.js'
-import { header, info, json, success, warning, formatRelativeTime } from '../../ui/output.js'
+import { header, info, json, success, formatRelativeTime, failure } from '../../ui/output.js'
 
 /** Longest comment the server accepts, in characters. */
 export const MAX_COMMENT_CHARS = 10_000
@@ -79,7 +79,7 @@ function ids(options: GroupOptions): { project_id: number; group_id: number } | 
   const project_id = parseInt(options.projectId, 10)
   const group_id = parseInt(options.groupId, 10)
   if (isNaN(project_id) || isNaN(group_id)) {
-    warning('Invalid project or group ID')
+    failure('Invalid project or group ID')
     return null
   }
   return { project_id, group_id }
@@ -117,7 +117,7 @@ async function commentAction(options: CommentOptions): Promise<void> {
   if (options.delete) {
     const comment_id = parseInt(options.delete, 10)
     if (isNaN(comment_id)) {
-      warning('Invalid comment ID')
+      failure('Invalid comment ID')
       return
     }
     await withSpinner('Deleting comment...', async () => {
@@ -132,14 +132,14 @@ async function commentAction(options: CommentOptions): Promise<void> {
   try {
     body = checkCommentBody(options.body)
   } catch (e) {
-    warning(e instanceof Error ? e.message : String(e))
+    failure(e instanceof Error ? e.message : String(e))
     return
   }
 
   if (options.edit) {
     const comment_id = parseInt(options.edit, 10)
     if (isNaN(comment_id)) {
-      warning('Invalid comment ID')
+      failure('Invalid comment ID')
       return
     }
     const result = await withSpinner('Changing comment...', async () => {

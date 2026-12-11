@@ -29,7 +29,7 @@ import type { EnvironmentResponse, EnvironmentVariableResponse, CronInfo, CronEx
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, type TableColumn } from '../../ui/table.js'
 import { promptText, promptPassword, promptConfirm, promptSelect, promptCheckbox } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, warning, keyValue, info, error as errorOutput } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, warning, keyValue, info, error as errorOutput, failure, cancelled } from '../../ui/output.js'
 import { formatMicrocores, parseMillicores } from '../../lib/cpu.js'
 import { registerEnvironmentWorkloadCommands } from './workload.js'
 import { registerEnvironmentRecordingCommands } from './recording.js'
@@ -370,7 +370,7 @@ async function deleteEnvironmentCmd(
   }
 
   if (environment === 'production') {
-    warning('Cannot delete production environment')
+    failure('Cannot delete production environment')
     return
   }
 
@@ -380,7 +380,7 @@ async function deleteEnvironmentCmd(
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -956,7 +956,7 @@ async function deleteEnvVar(
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -1062,6 +1062,7 @@ async function importEnvVars(
   let created = 0
   let updated = 0
   let skipped = 0
+  let failed = 0
 
   for (const [key, value] of Object.entries(variables)) {
     const existing = existingVars.find(v => v.key === key)
@@ -1081,7 +1082,8 @@ async function importEnvVars(
           })
           updated++
         } catch (e) {
-          warning(`Failed to update ${key}: ${getErrorMessage(e)}`)
+          failure(`Failed to update ${key}: ${getErrorMessage(e)}`)
+          failed++
         }
       } else {
         skipped++
@@ -1100,13 +1102,16 @@ async function importEnvVars(
         })
         created++
       } catch (e) {
-        warning(`Failed to create ${key}: ${getErrorMessage(e)}`)
+        failure(`Failed to create ${key}: ${getErrorMessage(e)}`)
+        failed++
       }
     }
   }
 
   newline()
-  success(`Import complete: ${created} created, ${updated} updated, ${skipped} skipped`)
+  const summary = `${created} created, ${updated} updated, ${skipped} skipped`
+  if (failed > 0) failure(`Import incomplete: ${summary}, ${failed} failed`)
+  else success(`Import complete: ${summary}`)
   if (skipped > 0 && !options.overwrite) {
     info(`Use ${colors.bold('--overwrite')} to update existing variables`)
   }

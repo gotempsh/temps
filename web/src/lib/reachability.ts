@@ -172,7 +172,7 @@ export function wayInLabel(wayIn: string | null | undefined): string {
 export function addressAccessLabel(
   address: Pick<
     AddressReachability,
-    'audience' | 'network' | 'state' | 'way_in'
+    'audience' | 'network' | 'private_dns' | 'state' | 'way_in'
   >
 ): string {
   const audience = audienceLabel(address)
@@ -191,12 +191,31 @@ export function privateDnsWarning(option: PlanOption): string | null {
 }
 
 /**
+ * An internal address: its DNS answers only private addresses (the
+ * backend's `private_dns`), usually on purpose, for clients on that network
+ * or VPN. Temps cannot check it from where it is, which is not the same as
+ * not knowing what it is.
+ */
+export function isInternalAddress(
+  address: Pick<AddressReachability, 'state' | 'private_dns'>
+): boolean {
+  return (
+    address.state === 'unknown' && (address.private_dns?.ranges.length ?? 0) > 0
+  )
+}
+
+/**
  * Who an address is for, as the Domains list says it: a private one names
- * its network, `Tailscale` or the range (ADR 064 D7).
+ * its network, `Tailscale` or the range (ADR 064 D7). A public address whose
+ * DNS answers only private addresses reaches that network, not anyone, so it
+ * names the ranges it resolves to instead.
  */
 export function audienceLabel(
-  address: Pick<AddressReachability, 'audience' | 'network'>
+  address: Pick<AddressReachability, 'audience' | 'network' | 'private_dns'>
 ): string {
+  const ranges = address.private_dns?.ranges ?? []
+  if (address.audience === 'public' && ranges.length > 0)
+    return `Private: ${ranges.join(', ')} only`
   if (address.audience !== 'private') return AUDIENCE_LABELS[address.audience]
   const network = address.network
   if (!network) return 'Private'

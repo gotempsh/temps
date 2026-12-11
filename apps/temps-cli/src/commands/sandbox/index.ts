@@ -20,6 +20,7 @@ import {
   info,
   warning,
   keyValue,
+  cancelled,
 } from '../../ui/output.js'
 import {
   resolveWorkspaceSource,
@@ -1573,7 +1574,7 @@ async function nodesEvictAction(
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -1856,7 +1857,7 @@ async function rmAction(id: string, options: { force?: boolean }): Promise<void>
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -2434,7 +2435,7 @@ async function snapshotDeleteAction(snapId: string, options: { force?: boolean }
       default: false,
     })
     if (!confirmed) {
-      info('Aborted.')
+      cancelled('Aborted.')
       return
     }
   }

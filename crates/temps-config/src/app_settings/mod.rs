@@ -1588,7 +1588,7 @@ impl AgentSandboxSettings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(default)]
 pub struct ScreenshotSettings {
     pub enabled: bool,

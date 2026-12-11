@@ -20,7 +20,7 @@ import type { UpdateStatusPageWebhookRequest, StatusPageWebhookResponse } from '
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable } from '../../ui/table.js'
 import { promptConfirm, promptPassword } from '../../ui/prompts.js'
-import { newline, json, colors, success, info, warning, keyValue, formatDate } from '../../ui/output.js'
+import { newline, json, colors, success, info, warning, keyValue, formatDate, failure } from '../../ui/output.js'
 
 export const MIN_PASSWORD_CHARS = 8
 export const MAX_PASSWORD_CHARS = 256
@@ -113,7 +113,7 @@ export function deliveryLine(webhook: StatusPageWebhookResponse): string {
 function parseId(value: string, what: string): number | null {
   const id = parseInt(value, 10)
   if (isNaN(id)) {
-    warning(`Invalid ${what}`)
+    failure(`Invalid ${what}`)
     return null
   }
   return id
@@ -213,7 +213,7 @@ export function registerWebhookCommands(pages: Command): void {
       if (id === null) return
       const problem = webhookUrlProblem(options.url)
       if (problem) {
-        warning(problem)
+        failure(problem)
         return
       }
       const created = await run('Adding webhook...', () =>
@@ -244,7 +244,7 @@ export function registerWebhookCommands(pages: Command): void {
       if (id === null || webhookId === null) return
       const body = webhookUpdateBody(options)
       if (typeof body === 'string') {
-        warning(body)
+        failure(body)
         return
       }
       const updated = await run('Saving webhook...', () =>
@@ -326,24 +326,24 @@ export function registerWebhookCommands(pages: Command): void {
       const id = parseId(options.id, 'status page ID')
       if (id === null) return
       if (options.remove && options.passwordStdin) {
-        warning('Pass either --remove or --password-stdin, not both')
+        failure('Pass either --remove or --password-stdin, not both')
         return
       }
       let value: string | null = null
       if (!options.remove) {
         if (options.passwordStdin) {
           if (process.stdin.isTTY) {
-            warning('--password-stdin reads from stdin, but stdin is a terminal: pipe the password in')
+            failure('--password-stdin reads from stdin, but stdin is a terminal: pipe the password in')
             return
           }
           value = await readFirstLine(process.stdin)
           if (value === null) {
-            warning(`The password on stdin is longer than ${MAX_PASSWORD_CHARS} characters`)
+            failure(`The password on stdin is longer than ${MAX_PASSWORD_CHARS} characters`)
             return
           }
         } else {
           if (!process.stdin.isTTY) {
-            warning('Not a terminal: pass --password-stdin and pipe the password in')
+            failure('Not a terminal: pass --password-stdin and pipe the password in')
             return
           }
           value = await promptPassword({
@@ -354,7 +354,7 @@ export function registerWebhookCommands(pages: Command): void {
         }
         const problem = passwordProblem(value)
         if (problem) {
-          warning(problem)
+          failure(problem)
           return
         }
       }

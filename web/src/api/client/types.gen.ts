@@ -937,6 +937,7 @@ export type AddressReachability = {
      * or the range (ADR 064 D7).
      */
     network?: string | null;
+    private_dns?: PrivateDns | null;
     reason: string;
     source: AddressSource;
     state: ReachState;
@@ -32240,6 +32241,17 @@ export type PrimaryUpstreamResponse = {
 export type PrincipalKind = 'login' | 'tag';
 
 /**
+ * The private ranges an address's DNS answers fall in, when every answer
+ * is private: what the console names the address by.
+ */
+export type PrivateDns = {
+    /**
+     * Each range the answers fall in, once, in the order first seen.
+     */
+    ranges: Array<string>;
+};
+
+/**
  * The stored consent.
  */
 export type PrivateIngressConsent = {
@@ -36666,6 +36678,12 @@ export type RestoreCapabilities = {
      * Restore a backup onto the same running service (destructive).
      */
     restore_in_place: boolean;
+    /**
+     * Why `restore_in_place` is false for this service when it is a
+     * limitation of its current setup the operator can act on (an HA
+     * cluster with members on worker nodes), for the console to show.
+     */
+    restore_in_place_unavailable_reason?: string | null;
     /**
      * Restore a backup into a freshly provisioned service.
      */

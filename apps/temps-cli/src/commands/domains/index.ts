@@ -36,7 +36,7 @@ import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 import { promptConfirm } from '../../ui/prompts.js'
 import {
   newline, header, icons, json, colors, success, warning, info,
-  keyValue, formatDate, box
+  keyValue, formatDate, box, failure, cancelled,
 } from '../../ui/output.js'
 import { chooseDns01Route, waitForTxt, type Dns01Route, type ProviderZones } from './dns01.js'
 import { fieldFlags } from '../../lib/endpoint.js'
@@ -424,7 +424,7 @@ async function issueWithProvider(
     return data
   })
   if (!setup?.success) {
-    warning(setup?.message ?? 'The DNS provider did not publish the challenge record.')
+    failure(setup?.message ?? 'The DNS provider did not publish the challenge record.')
     info(`Retry with "temps domains dns-challenge --domain-id ${domainId} --provider-id ${route.providerId}"`)
     return
   }
@@ -434,7 +434,7 @@ async function issueWithProvider(
     waitForTxt(name, values),
   )
   if (!visible) {
-    warning(`${name} is not visible yet, so the order was not finalized (Let's Encrypt validates once).`)
+    failure(`${name} is not visible yet, so the order was not finalized (Let's Encrypt validates once).`)
     info(`Once it resolves, run "temps domains orders finalize --domain-id ${domainId}"`)
     return
   }
@@ -469,7 +469,7 @@ async function verifyDomain(options: VerifyOptions): Promise<void> {
 
   newline()
   if (!result) {
-    warning('No response received')
+    failure('No response received')
     return
   }
 
@@ -508,7 +508,7 @@ async function removeDomain(options: RemoveOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -547,7 +547,7 @@ async function manageSsl(options: SslOptions): Promise<void> {
   // Look up domain ID by name
   const domainId = await findDomainIdByName(domainName)
   if (!domainId) {
-    warning(`Domain ${domainName} not found`)
+    failure(`Domain ${domainName} not found`)
     return
   }
 
@@ -584,7 +584,7 @@ async function domainStatus(options: StatusOptions): Promise<void> {
   // Look up domain ID by name
   const domainId = await findDomainIdByName(domainName)
   if (!domainId) {
-    warning(`Domain ${domainName} not found`)
+    failure(`Domain ${domainName} not found`)
     return
   }
 
@@ -742,7 +742,7 @@ async function showOrder(options: OrderShowOptions): Promise<void> {
 
   const domainId = parseInt(options.domainId, 10)
   if (isNaN(domainId)) {
-    warning('Invalid domain ID')
+    failure('Invalid domain ID')
     return
   }
 
@@ -763,7 +763,7 @@ async function showOrder(options: OrderShowOptions): Promise<void> {
       json({ order: null, reason: lookup?.reason ?? null })
       return
     }
-    warning(lookup?.reason ?? 'No order found for this domain')
+    failure(lookup?.reason ?? 'No order found for this domain')
     return
   }
 
@@ -823,7 +823,7 @@ async function createOrder(options: OrderCreateOptions): Promise<void> {
 
   const domainId = parseInt(options.domainId, 10)
   if (isNaN(domainId)) {
-    warning('Invalid domain ID')
+    failure('Invalid domain ID')
     return
   }
 
@@ -837,7 +837,7 @@ async function createOrder(options: OrderCreateOptions): Promise<void> {
   })
 
   if (!result) {
-    warning('No response received')
+    failure('No response received')
     return
   }
 
@@ -872,7 +872,7 @@ async function finalizeOrder(options: OrderFinalizeOptions): Promise<void> {
 
   const domainId = parseInt(options.domainId, 10)
   if (isNaN(domainId)) {
-    warning('Invalid domain ID')
+    failure('Invalid domain ID')
     return
   }
 
@@ -886,7 +886,7 @@ async function finalizeOrder(options: OrderFinalizeOptions): Promise<void> {
   })
 
   if (!result) {
-    warning('No response received')
+    failure('No response received')
     return
   }
 
@@ -913,7 +913,7 @@ async function cancelOrder(options: OrderCancelOptions): Promise<void> {
 
   const domainId = parseInt(options.domainId, 10)
   if (isNaN(domainId)) {
-    warning('Invalid domain ID')
+    failure('Invalid domain ID')
     return
   }
 
@@ -925,7 +925,7 @@ async function cancelOrder(options: OrderCancelOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -958,13 +958,13 @@ async function dnsChallengeSetup(options: DnsChallengeOptions): Promise<void> {
 
   const domainId = parseInt(options.domainId, 10)
   if (isNaN(domainId)) {
-    warning('Invalid domain ID')
+    failure('Invalid domain ID')
     return
   }
 
   const providerId = parseInt(options.providerId, 10)
   if (isNaN(providerId)) {
-    warning('Invalid DNS provider ID')
+    failure('Invalid DNS provider ID')
     return
   }
 
@@ -979,7 +979,7 @@ async function dnsChallengeSetup(options: DnsChallengeOptions): Promise<void> {
   })
 
   if (!result) {
-    warning('No response received')
+    failure('No response received')
     return
   }
 
@@ -1029,7 +1029,7 @@ async function httpChallengeDebug(options: HttpDebugOptions): Promise<void> {
   })
 
   if (!result) {
-    warning('No response received')
+    failure('No response received')
     return
   }
 

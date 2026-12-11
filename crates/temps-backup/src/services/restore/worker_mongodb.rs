@@ -36,6 +36,7 @@ pub(super) fn takes_path(target: &temps_entities::external_services::Model) -> b
 pub(super) fn capabilities() -> RestoreCapabilities {
     RestoreCapabilities {
         restore_in_place: true,
+        restore_in_place_unavailable_reason: None,
         restore_to_new_service: false,
         pitr: false,
         earliest_pitr_time: None,

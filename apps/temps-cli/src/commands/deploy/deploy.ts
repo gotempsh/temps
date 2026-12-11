@@ -14,11 +14,12 @@ import {
 import type { EnvironmentResponse, ProjectResponse } from '../../api/types.gen.js'
 import { promptSelect, promptText } from '../../ui/prompts.js'
 import { startSpinner, succeedSpinner, failSpinner } from '../../ui/spinner.js'
-import { info, warning, newline, icons, colors, box } from '../../ui/output.js'
+import { info, warning, newline, icons, colors, box, failure, cancelled } from '../../ui/output.js'
 import { watchDeployment } from '../../lib/deployment-watcher.jsx'
 import { waitForTriggeredDeployment } from '../../lib/find-triggered-deployment.js'
 import { deployLocalImage } from './deploy-local-image.js'
 import { deployStatic } from './deploy-static.js'
+import { environmentNotFound } from './environment-not-found.js'
 
 // Types for the /repository/{id}/commits endpoint (not yet in generated SDK)
 interface CommitInfo {
@@ -121,7 +122,7 @@ export async function deploy(options: DeployOptions): Promise<void> {
   const resolved = await resolveProjectSlug(options.project)
 
   if (!resolved) {
-    warning('No project specified')
+    failure('No project specified')
     info('Use: bunx @temps-sdk/cli deploy --project <slug>')
     info('Or link this directory: bunx @temps-sdk/cli link <slug>')
     return
@@ -251,7 +252,7 @@ export async function deploy(options: DeployOptions): Promise<void> {
         return
       }
 
-      // Cancel
+      cancelled()
       return
     }
 
@@ -312,6 +313,11 @@ export async function deploy(options: DeployOptions): Promise<void> {
         environmentName = environments[0].name
       }
     }
+  }
+
+  if (options.environment && !options.environmentId && environments.length > 0 && environmentId === undefined) {
+    failure(environmentNotFound(options.environment, projectName, environments))
+    return
   }
 
   // Get branch

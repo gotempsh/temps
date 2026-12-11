@@ -20,7 +20,7 @@ import { nextPageHint, pageQuery, type PageFlags } from '../../lib/page-options.
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, type TableColumn } from '../../ui/table.js'
 import { promptText, promptConfirm } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, warning, keyValue } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, keyValue, failure, cancelled } from '../../ui/output.js'
 
 interface ListOptions extends PageFlags {
   projectId: string
@@ -134,18 +134,18 @@ export function parseStepsJson(stepsStr: string): CreateFunnelStep[] | null {
   try {
     const parsed = JSON.parse(stepsStr)
     if (!Array.isArray(parsed)) {
-      warning('Steps must be a JSON array')
+      failure('Steps must be a JSON array')
       return null
     }
     for (const step of parsed) {
       if (!step.event_name || typeof step.event_name !== 'string') {
-        warning('Each step must have an "event_name" string field')
+        failure('Each step must have an "event_name" string field')
         return null
       }
     }
     return parsed as CreateFunnelStep[]
   } catch {
-    warning('Invalid JSON for steps. Expected a JSON array of step definitions.')
+    failure('Invalid JSON for steps. Expected a JSON array of step definitions.')
     info('Example: \'[{"event_name":"page_view"},{"event_name":"signup"}]\'')
     return null
   }
@@ -157,7 +157,7 @@ async function listFunnelsAction(options: ListOptions): Promise<void> {
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
@@ -212,7 +212,7 @@ async function createFunnelAction(options: CreateOptions): Promise<void> {
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
@@ -271,12 +271,12 @@ async function updateFunnelAction(options: UpdateOptions): Promise<void> {
   const projectId = parseInt(options.projectId, 10)
   const funnelId = parseInt(options.funnelId, 10)
   if (isNaN(projectId) || isNaN(funnelId)) {
-    warning('Invalid project or funnel ID')
+    failure('Invalid project or funnel ID')
     return
   }
 
   if (!options.name && !options.steps) {
-    warning('No fields to update. Provide at least one of --name or --steps')
+    failure('No fields to update. Provide at least one of --name or --steps')
     return
   }
 
@@ -295,7 +295,7 @@ async function updateFunnelAction(options: UpdateOptions): Promise<void> {
   })
 
   if (!currentFunnel) {
-    warning(`Funnel ${funnelId} not found in project ${projectId}`)
+    failure(`Funnel ${funnelId} not found in project ${projectId}`)
     return
   }
 
@@ -340,7 +340,7 @@ async function removeFunnelAction(options: RemoveOptions): Promise<void> {
   const projectId = parseInt(options.projectId, 10)
   const funnelId = parseInt(options.funnelId, 10)
   if (isNaN(projectId) || isNaN(funnelId)) {
-    warning('Invalid project or funnel ID')
+    failure('Invalid project or funnel ID')
     return
   }
 
@@ -352,7 +352,7 @@ async function removeFunnelAction(options: RemoveOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -388,7 +388,7 @@ async function getFunnelMetricsAction(options: MetricsOptions): Promise<void> {
   const projectId = parseInt(options.projectId, 10)
   const funnelId = parseInt(options.funnelId, 10)
   if (isNaN(projectId) || isNaN(funnelId)) {
-    warning('Invalid project or funnel ID')
+    failure('Invalid project or funnel ID')
     return
   }
 
@@ -444,7 +444,7 @@ async function previewFunnelMetricsAction(options: PreviewOptions): Promise<void
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 

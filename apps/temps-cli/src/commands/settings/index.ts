@@ -19,7 +19,7 @@ import { withSpinner } from '../../ui/spinner.js'
 import { registerAdvancedSettingsCommands } from './advanced.js'
 import { registerReachabilityCommands } from './reachability.js'
 import { promptText, promptConfirm, promptSelect, promptNumber, promptPassword } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, warning, keyValue } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, warning, keyValue, failure } from '../../ui/output.js'
 
 interface UpdateOptions {
   setting?: string
@@ -423,7 +423,7 @@ async function showSettings(options: { json?: boolean }): Promise<void> {
   })
 
   if (!appSettings) {
-    warning('Settings not found')
+    failure('Settings not found')
     return
   }
 
@@ -618,7 +618,7 @@ async function updateSettingsAction(options: UpdateOptions): Promise<void> {
   if (isAutomation) {
     const result = buildAutomationSettingsUpdate(options, currentSettings ?? undefined)
     if ('error' in result) {
-      warning(result.error)
+      failure(result.error)
       return
     }
     Object.assign(updates, result.updates)

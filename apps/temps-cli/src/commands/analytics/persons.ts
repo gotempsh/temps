@@ -34,7 +34,7 @@ import type {
 } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { promptConfirm } from '../../ui/prompts.js'
-import { newline, header, json, colors, info, keyValue, success, warning } from '../../ui/output.js'
+import { newline, header, json, colors, info, keyValue, success, warning, cancelled } from '../../ui/output.js'
 
 export const SEARCH_FIELDS: PersonSearchField[] = [
   'any',
@@ -305,7 +305,7 @@ async function deletePerson(
     warning(`This permanently deletes ${who}, with their events and session replays.`)
     const confirmed = await promptConfirm({ message: 'Delete this person?', default: false })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

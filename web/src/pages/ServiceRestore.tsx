@@ -1358,6 +1358,15 @@ export function ServiceRestore() {
                 <div className="text-xs text-muted-foreground mt-0.5">
                   Overwrites current data on <strong>{service.name}</strong>.
                 </div>
+                {capabilities?.restore_in_place === false &&
+                capabilities.restore_in_place_unavailable_reason ? (
+                  <div
+                    className="text-xs text-muted-foreground mt-1 [overflow-wrap:anywhere]"
+                    data-testid="in-place-unavailable-reason"
+                  >
+                    Unavailable: {capabilities.restore_in_place_unavailable_reason}
+                  </div>
+                ) : null}
               </div>
             </label>
 

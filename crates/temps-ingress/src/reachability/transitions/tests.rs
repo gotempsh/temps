@@ -19,6 +19,7 @@ fn address(name: &str, state: ReachState, nothing_set_up: bool) -> AddressReacha
         network: None,
         nothing_set_up,
         findings: Vec::new(),
+        private_dns: None,
     }
 }
 

@@ -12,6 +12,7 @@ mod cluster_dns_readiness;
 mod cluster_lifecycle;
 mod cluster_members;
 mod cluster_provisioning;
+mod cluster_restore;
 mod cluster_superuser;
 mod crud;
 mod env_overrides;
@@ -53,6 +54,8 @@ mod wal_health;
 
 pub use archive_target::{ArchiveTargetTestError, ArchiveTargetTestOutcome};
 pub use cluster_dns_readiness::{ClusterDnsAction, ClusterDnsReadiness, ServiceClusterDnsStatus};
+pub(crate) use cluster_lifecycle::ClusterRetries;
+pub use cluster_restore::in_place_cluster_restore_refusal;
 pub(crate) use health::unregistered_members_note;
 pub use healthcheck::{
     service_overrides, HealthcheckApplied, HealthcheckCapability, ServiceHealthcheck,

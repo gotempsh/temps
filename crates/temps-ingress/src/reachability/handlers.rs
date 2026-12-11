@@ -34,9 +34,9 @@ use super::model::{
     ActionKind, AddressAudience, AddressReachability, AddressSource, ApplyRequest, Audience,
     AudienceChoice, DecideRequest, Decision, DnsRecordState, EnvironmentReachability, FindingKind,
     FindingLevel, Intent, JournalEntry, JournalState, PlanBlocked, PlanOption, PlanOptionKind,
-    PlanRequest, PlanStep, PlannedRecord, PreviousChoice, ReachAction, ReachFinding, ReachState,
-    ReachabilityChoices, ReachabilityPlan, ResumeRequest, RunResource, RunState, RunStep,
-    RunStepStatus, RunView, StepKind, UndoResult, WayInChoice,
+    PlanRequest, PlanStep, PlannedRecord, PreviousChoice, PrivateDns, ReachAction, ReachFinding,
+    ReachState, ReachabilityChoices, ReachabilityPlan, ResumeRequest, RunResource, RunState,
+    RunStep, RunStepStatus, RunView, StepKind, UndoResult, WayInChoice,
 };
 use super::plan::permissions_for;
 use super::service::ReachabilityService;
@@ -75,6 +75,7 @@ pub struct ReachabilityAppState {
         ReachAction,
         ActionKind,
         ReachFinding,
+        PrivateDns,
         FindingKind,
         FindingLevel,
         EdgeRulePurpose,

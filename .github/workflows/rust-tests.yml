@@ -205,6 +205,9 @@ jobs:
       - name: Verify runtime image signing fails closed
         run: python3 .github/scripts/test_runtime_image_signing.py
 
+      - name: Verify daemon images are tagged only when both architectures pass
+        run: python3 .github/scripts/test_daemon_image_index.py
+
       - name: Verify workflow caches are save-if guarded
         # An unguarded Swatinem/rust-cache step in a pull_request-triggered
         # workflow duplicates that cache once per open PR ref, evicting the
