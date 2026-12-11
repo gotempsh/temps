@@ -2,7 +2,7 @@
 
 > Auto-generated documentation for the Temps CLI.
 >
-> Generated on: 2026-12-10
+> Generated on: 2026-12-11
 
 ## Installation
 
@@ -3189,6 +3189,7 @@ Manage platform settings
 - `public-ingress` - Show where third parties (webhooks, email tracking) call back into Temps, and whether it is reachable
 - `refresh-routes` - Rebuild the proxy route table now instead of waiting for the next change
 - `weekly-digest` - Generate and send the weekly digest now
+- `reachability` - Whether the internet reaches this server on ports 80 and 443
 
 ### `settings show` (alias: `get`)
 
@@ -3389,6 +3390,42 @@ Generate and send the weekly digest now
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `settings reachability`
+
+Whether the internet reaches this server on ports 80 and 443
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+**Subcommands:**
+
+- `measure` - Ask the reachability observer to connect back on ports 80 and 443 now
+- `set-observer` - Set the https URL of the reachability observer, or remove it with --clear
+
+#### `settings reachability measure`
+
+Ask the reachability observer to connect back on ports 80 and 443 now
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+#### `settings reachability set-observer [url]`
+
+Set the https URL of the reachability observer, or remove it with --clear
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--clear` | Remove the observer | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ## `platform` (alias: `plat`)
