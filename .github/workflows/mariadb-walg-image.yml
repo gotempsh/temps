@@ -95,7 +95,7 @@ jobs:
           for attempt in 1 2 3 4; do
             if output=$(cosign sign --yes "$IMAGE_REPOSITORY@$IMAGE_DIGEST" 2>&1); then printf '%s\n' "$output"; break; fi
             printf '%s\n' "$output" >&2
-            if (( attempt == 4 )) || ! grep -Eqi 'status (429|5[0-9]{2})|timed? ?out|connection (reset|refused)|unexpected EOF|TLS handshake' <<< "$output"; then exit 1; fi
+            if (( attempt == 4 )) || ! grep -Eqi 'status (429|5[0-9]{2})|timed? ?out|connection (reset|refused)|unexpected EOF|TLS handshake|read on closed response body' <<< "$output"; then exit 1; fi
             echo "::warning::Sigstore was unavailable signing $IMAGE_REPOSITORY@$IMAGE_DIGEST (attempt $attempt of 4); retrying in $((attempt * ${COSIGN_RETRY_SECONDS:-20}))s" >&2
             sleep "$((attempt * ${COSIGN_RETRY_SECONDS:-20}))"
           done

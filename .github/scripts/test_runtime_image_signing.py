@@ -75,7 +75,9 @@ class RuntimeImageSigningTests(unittest.TestCase):
     def test_a_sigstore_outage_is_retried_until_signing_succeeds(self):
         outage = '1|error signing bundle: Post "https://rekor.sigstore.dev/api/v1/log/entries": giving up after 2 attempt(s): status 500: {"code":500,"message":"unexpected result from transparency log"}'
         for workflow, _, script in signing_steps():
-            for responses in ([outage, "0|signed"], [outage, "1|net/http: TLS handshake timeout", outage, "0|signed"]):
+            # Fulcio's client gives up after two 503s with this error instead of the status.
+            fulcio = "1|getting signer: getting key from Fulcio: retrieving cert: http: read on closed response body"
+            for responses in ([outage, "0|signed"], [outage, "1|net/http: TLS handshake timeout", outage, "0|signed"], [fulcio, "0|signed"]):
                 with self.subTest(workflow=workflow, attempts=len(responses)):
                     result, calls = self.sign(script, DIGEST, responses)
                     self.assertEqual(result.returncode, 0, result.stderr)
