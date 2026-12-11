@@ -123,6 +123,79 @@ type ProjectPurgeGate = Arc<tokio::sync::RwLock<Option<DateTime<Utc>>>>;
 /// when tracking a head buffer's uncompressed byte estimate.
 const LINE_OVERHEAD_BYTES: usize = 64;
 
+/// Memory every container's unsealed lines may hold together, as estimated by
+/// [`resident_bytes_of`]. Each buffer has its own size and age limits, but
+/// below [`MIN_FLUSH_BYTES`] a buffer waits [`MAX_FLUSH_AGE_SECS`], so with
+/// many quiet containers the heads together grew with the container count: a
+/// server with 150 containers held about 10 MB of unsealed lines after a few
+/// minutes. Past this budget the flush ticker seals the largest buffers first.
+/// The lines are in the WAL either way; sealing earlier only means more,
+/// smaller chunks.
+const MAX_RESIDENT_HEAD_BYTES: usize = 4 * 1024 * 1024;
+
+/// Once over budget, seal down to this share of it, so the next tick does not
+/// seal again for a few more lines.
+const RESIDENT_HEAD_TARGET_PERCENT: usize = 75;
+
+/// Memory one buffered line holds: the struct, its strings, and its parsed
+/// fields. The container ID, service and environment are copied into every
+/// line, and a JSON line keeps its fields as a `serde_json::Value` tree, so
+/// this is several times `msg.len()`.
+fn resident_bytes_of(line: &LogLine) -> usize {
+    std::mem::size_of::<LogLine>()
+        + line.msg.capacity()
+        + line.container_id.capacity()
+        + line.service.capacity()
+        + line.env.capacity()
+        + line.node_name.as_ref().map_or(0, String::capacity)
+        + line.fields.as_ref().map_or(0, json_resident_bytes)
+}
+
+/// Approximate heap held by a parsed JSON value: one node per value plus its
+/// strings. Map entries also hold their keys.
+fn json_resident_bytes(value: &serde_json::Value) -> usize {
+    const NODE: usize = std::mem::size_of::<serde_json::Value>();
+    match value {
+        serde_json::Value::String(s) => NODE + s.capacity(),
+        serde_json::Value::Array(items) => {
+            NODE + items.iter().map(json_resident_bytes).sum::<usize>()
+        }
+        serde_json::Value::Object(map) => {
+            NODE + map
+                .iter()
+                .map(|(key, value)| key.capacity() + NODE + json_resident_bytes(value))
+                .sum::<usize>()
+        }
+        _ => NODE,
+    }
+}
+
+/// The buffers to seal so the heads fit `budget` again: none while within
+/// it, otherwise the largest first until what is left is at most
+/// [`RESIDENT_HEAD_TARGET_PERCENT`] of it. Takes `(container, resident bytes)`
+/// of the buffers that could seal now.
+fn over_budget_seals(
+    mut candidates: Vec<(String, usize)>,
+    total: usize,
+    budget: usize,
+) -> Vec<String> {
+    if total <= budget {
+        return Vec::new();
+    }
+    let target = budget.saturating_mul(RESIDENT_HEAD_TARGET_PERCENT) / 100;
+    candidates.sort_unstable_by_key(|(_, resident)| std::cmp::Reverse(*resident));
+    let mut remaining = total;
+    let mut seal = Vec::new();
+    for (container_id, resident) in candidates {
+        if remaining <= target {
+            break;
+        }
+        remaining = remaining.saturating_sub(resident);
+        seal.push(container_id);
+    }
+    seal
+}
+
 /// A frozen (immutable) run of lines is capped at this many lines...
 const SEGMENT_MAX_LINES: usize = 1024;
 
@@ -180,6 +253,9 @@ struct Thresholds {
     /// On-disk WAL bytes at which a stream seals regardless of
     /// `head_max_bytes` (see [`MAX_GENERATION_BYTES`]).
     generation_max_bytes: u64,
+    /// Memory all unsealed head buffers may hold together (see
+    /// [`MAX_RESIDENT_HEAD_BYTES`]).
+    max_resident_head_bytes: usize,
 }
 
 impl Default for Thresholds {
@@ -190,6 +266,7 @@ impl Default for Thresholds {
             min_flush_bytes: MIN_FLUSH_BYTES,
             max_flush_age_secs: MAX_FLUSH_AGE_SECS,
             generation_max_bytes: MAX_GENERATION_BYTES,
+            max_resident_head_bytes: MAX_RESIDENT_HEAD_BYTES,
         }
     }
 }
@@ -249,6 +326,10 @@ struct HeadBuffer {
     /// Total uncompressed estimate since the last seal — drives
     /// [`Self::should_seal`]. Reset to 0 when a seal starts.
     bytes: usize,
+    /// Estimated memory the lines since the last seal hold (see
+    /// [`resident_bytes_of`]), counted against
+    /// [`Thresholds::max_resident_head_bytes`]. Reset to 0 when a seal starts.
+    resident_bytes: usize,
     opened_at: Instant,
     /// `segments` (+ the then-frozen `active`) moved out while a seal is in
     /// flight; visible to readers via [`HeadSource`] until the seal
@@ -305,6 +386,7 @@ impl HeadBuffer {
             active: Vec::new(),
             active_bytes: 0,
             bytes: 0,
+            resident_bytes: 0,
             opened_at: Instant::now(),
             sealing: None,
             stats: BufferStats::default(),
@@ -332,6 +414,7 @@ impl HeadBuffer {
         self.stats.record(&line);
         let msg_len = line.msg.len();
         self.bytes += msg_len + LINE_OVERHEAD_BYTES;
+        self.resident_bytes += resident_bytes_of(&line);
         self.active_bytes += msg_len;
         self.active.push(line);
         if self.active.len() >= SEGMENT_MAX_LINES || self.active_bytes >= SEGMENT_MAX_BYTES {
@@ -811,6 +894,7 @@ impl ChunkWriterService {
                 min_flush_bytes,
                 max_flush_age_secs,
                 generation_max_bytes: MAX_GENERATION_BYTES,
+                max_resident_head_bytes: MAX_RESIDENT_HEAD_BYTES,
             },
         )
         .await
@@ -965,13 +1049,27 @@ impl ChunkWriterService {
         let head_max_bytes = self.head_max_bytes();
         let due: Vec<String> = {
             let buffers = self.buffers.lock().await;
-            buffers
-                .iter()
-                .filter(|(_, b)| {
-                    b.sealing.is_none() && b.should_seal(&self.thresholds, head_max_bytes)
-                })
-                .map(|(id, _)| id.clone())
-                .collect()
+            let mut due = Vec::new();
+            let mut others = Vec::new();
+            let mut resident_total = 0usize;
+            for (id, b) in buffers.iter() {
+                resident_total += b.resident_bytes;
+                if b.sealing.is_some() || b.is_empty() {
+                    continue;
+                }
+                if b.should_seal(&self.thresholds, head_max_bytes) {
+                    resident_total = resident_total.saturating_sub(b.resident_bytes);
+                    due.push(id.clone());
+                } else {
+                    others.push((id.clone(), b.resident_bytes));
+                }
+            }
+            due.extend(over_budget_seals(
+                others,
+                resident_total,
+                self.thresholds.max_resident_head_bytes,
+            ));
+            due
         };
         for container_id in due {
             if let Err(e) = self.seal(&container_id).await {
@@ -1283,6 +1381,7 @@ impl ChunkWriterService {
                     };
                     let sealing_segments = std::mem::take(&mut buffer.segments);
                     buffer.bytes = 0;
+                    buffer.resident_bytes = 0;
                     buffer.opened_at = Instant::now();
                     buffer.sealing = Some(sealing_segments.clone());
                     buffer.sealing_indexed = false;
@@ -2158,6 +2257,109 @@ mod tests {
         assert!(matches!(status.recovery, RecoveryState::Complete { .. }));
         assert!(status.deferred.is_empty());
         assert_eq!(files_with_extension(&wal_root, "sealed-wal").await, 0);
+    }
+
+    #[tokio::test]
+    async fn heads_over_the_shared_memory_budget_seal_largest_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sink = Arc::new(VecSink::default());
+        let one_line = resident_bytes_of(&make_line("loud", LogLevel::Info, &"x".repeat(100)));
+        // Room for about 30 lines across every container; no buffer is near
+        // its own size or age limit.
+        let writer = ChunkWriterService::open_with_thresholds(
+            Arc::new(FilesystemStorage::new(tmp.path().join("objects")).unwrap()),
+            sink.clone(),
+            Some(tmp.path().join("wal")),
+            None,
+            Arc::new(NoLineIndex::default()),
+            Thresholds {
+                max_resident_head_bytes: one_line * 30,
+                ..Thresholds::default()
+            },
+        )
+        .await
+        .unwrap();
+        let msg = "x".repeat(100);
+        for _ in 0..24 {
+            writer
+                .write_line(make_line("loud", LogLevel::Info, &msg))
+                .await
+                .unwrap();
+        }
+        for container in ["quiet-a", "quiet-b"] {
+            for _ in 0..4 {
+                writer
+                    .write_line(make_line(container, LogLevel::Info, &msg))
+                    .await
+                    .unwrap();
+            }
+        }
+
+        writer.flush_expired().await;
+
+        let sealed: Vec<String> = sink
+            .all()
+            .await
+            .into_iter()
+            .map(|row| row.container_id)
+            .collect();
+        assert_eq!(
+            sealed,
+            vec!["loud".to_string()],
+            "32 lines exceed a 30-line budget; sealing the 24-line buffer alone brings it under"
+        );
+
+        // Back within budget: the next tick seals nothing more.
+        writer.flush_expired().await;
+        assert_eq!(sink.all().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn heads_within_the_shared_memory_budget_wait_for_their_own_limits() {
+        let (writer, sink, _tmp) = writer_with_defaults().await;
+        for container in ["a", "b", "c"] {
+            writer
+                .write_line(make_line(container, LogLevel::Info, "small"))
+                .await
+                .unwrap();
+        }
+        writer.flush_expired().await;
+        assert!(sink.all().await.is_empty());
+    }
+
+    #[test]
+    fn over_budget_seals_picks_the_fewest_largest_buffers() {
+        let heads = vec![
+            ("small".to_string(), 10),
+            ("large".to_string(), 60),
+            ("medium".to_string(), 30),
+        ];
+        assert!(over_budget_seals(heads.clone(), 100, 100).is_empty());
+        // 100 over a budget of 80: seal down to 60, which `large` alone does.
+        assert_eq!(
+            over_budget_seals(heads.clone(), 100, 80),
+            vec!["large".to_string()]
+        );
+        // Over a budget of 40, down to 30: `large` then `medium`.
+        assert_eq!(
+            over_budget_seals(heads, 100, 40),
+            vec!["large".to_string(), "medium".to_string()]
+        );
+    }
+
+    #[test]
+    fn resident_estimate_counts_copied_labels_and_parsed_fields() {
+        let plain = make_line("0123456789abcdef", LogLevel::Info, "hello");
+        let base = resident_bytes_of(&plain);
+        assert!(base >= std::mem::size_of::<LogLine>() + "hello".len() + "0123456789abcdef".len());
+
+        let mut structured = plain.clone();
+        structured.fields =
+            Some(serde_json::json!({"attr": {"remote": "10.0.0.1:5000", "connectionCount": 3}}));
+        assert!(
+            resident_bytes_of(&structured) > base + 4 * std::mem::size_of::<serde_json::Value>(),
+            "a parsed JSON line holds one node per value"
+        );
     }
 
     #[tokio::test]
