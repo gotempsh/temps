@@ -11,13 +11,15 @@
 //! replaces, the downloaded build is always used; an installed system Chrome
 //! is not looked up.
 //!
-//! Everything here blocks. It is called from the launch closure, on a
-//! blocking thread and under `CHROME_LAUNCH_LOCK`, which is exactly where
-//! headless_chrome used to download.
+//! Everything here blocks and runs on a blocking thread: from the launch
+//! closure, where headless_chrome used to download, from the availability
+//! check, and from the background install started when screenshots are
+//! switched on. [`INSTALL_LOCK`] lets one install run at a time.
 
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use tracing::info;
@@ -99,15 +101,23 @@ fn platform_for(os: &str, arch: &str) -> Option<Platform> {
     }
 }
 
+/// One install at a time in this process. Staging files are named by process
+/// ID, so two installs in the same process would write the same files; the
+/// one that waits finds the executable in place once the other finishes.
+static INSTALL_LOCK: Mutex<()> = Mutex::new(());
+
 /// The Chromium executable to launch, downloading it on first use.
 ///
 /// `None` on a platform with no Chromium snapshot: headless_chrome then looks
 /// for an installed Chrome itself.
 pub(crate) fn chromium_executable() -> ScreenshotResult<Option<PathBuf>> {
-    match ChromiumInstaller::for_this_host()? {
-        Some(installer) => installer.ensure_installed().map(Some),
-        None => Ok(None),
-    }
+    let Some(installer) = ChromiumInstaller::for_this_host()? else {
+        return Ok(None);
+    };
+    // A panic while installing leaves nothing the next install relies on:
+    // it replaces any partial download.
+    let _one_install = INSTALL_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    installer.ensure_installed().map(Some)
 }
 
 /// Installs one Chromium revision for one platform under `install_root`.
