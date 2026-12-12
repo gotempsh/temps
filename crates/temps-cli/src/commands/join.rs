@@ -1027,16 +1027,15 @@ fn save_mac_worker(worker: &temps_node_agent::mac_worker::MacWorker) -> anyhow::
         })
 }
 
-/// Extract the port `temps agent` will listen on from `--agent-address`.
-/// Uses `SocketAddr::from_str` rather than a manual `.split(':').next_back()`
-/// so a bracketed IPv6 address with no port (e.g. "[::1]") doesn't glue the
-/// closing bracket onto the extracted "port" -- falls back to the default
-/// agent port only when `agent_address` isn't a parsable socket address at
-/// all.
+/// Read the listener port without resolving a hostname. Parsing the whole
+/// authority keeps the last segment of a bare IPv6 address out of the port.
 fn agent_listen_port(agent_address: &str) -> u16 {
     agent_address
-        .parse::<std::net::SocketAddr>()
-        .map(|addr| addr.port())
+        .trim()
+        .parse::<axum::http::uri::Authority>()
+        .ok()
+        .filter(|addr| !addr.host().is_empty() && !addr.as_str().contains('@'))
+        .and_then(|addr| addr.port_u16())
         .unwrap_or(3100)
 }
 
@@ -2564,12 +2563,8 @@ impl JoinCommand {
             "/internal/nodes/register",
         );
 
-        let agent_port = self
-            .agent_address
-            .split(':')
-            .next_back()
-            .unwrap_or("3100")
-            .trim();
+        let agent_port = agent_listen_port(&self.agent_address);
+        let agent_url_host = socket_authority(&relay_response.assigned_ip, agent_port);
 
         // Generate per-node mTLS material and send the CSR (ADR-020 WS-2.1).
         // The leaf must be valid for the WG IP the CP connects to.
@@ -2594,7 +2589,7 @@ impl JoinCommand {
             "name": node_name,
             "token": relay_response.agent_token,
             "join_token": self.token(),
-            "address": format!("https://{}:{}", relay_response.assigned_ip, agent_port),
+            "address": format!("https://{}", agent_url_host),
             "private_address": relay_response.assigned_ip,
             "wg_public_key": keypair.public_key,
             "public_endpoint": public_endpoint,
@@ -3357,7 +3352,26 @@ mod tests {
 
     #[test]
     fn agent_listen_port_reads_ipv4_socket_addr() {
-        assert_eq!(agent_listen_port("127.0.0.1:3100"), 3100);
+        assert_eq!(agent_listen_port("127.0.0.1:3201"), 3201);
+    }
+
+    #[test]
+    fn agent_listen_port_reads_hostnames_without_dns() {
+        assert_eq!(agent_listen_port("localhost:3201"), 3201);
+        assert_eq!(agent_listen_port("worker.example.test:443"), 443);
+    }
+
+    #[test]
+    fn agent_listen_port_keeps_the_default_without_a_valid_port() {
+        for address in [
+            "localhost",
+            "fc00::1",
+            "fc00::1:8080",
+            "localhost:65536",
+            "host:bad",
+        ] {
+            assert_eq!(agent_listen_port(address), 3100, "{address}");
+        }
     }
 
     #[test]

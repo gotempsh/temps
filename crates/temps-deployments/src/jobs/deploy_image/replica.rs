@@ -128,7 +128,7 @@ fn replica_url(
     if let Some(private_addr) = assignment.private_address() {
         format!(
             "http://{}:{}{}",
-            private_addr,
+            temps_core::node_address::url_host(private_addr),
             host_port,
             path.unwrap_or("")
         )
@@ -3205,6 +3205,20 @@ mod tests {
 
         let cleared = job(|b| b);
         assert_eq!(cleared.effective_replica_health_path(None), None);
+    }
+
+    #[test]
+    fn remote_replica_urls_bracket_ipv6_exactly_once() {
+        for address in ["fd00::9", "[fd00::9]"] {
+            assert_eq!(
+                replica_url(&remote_on(address), "web", 3000, 49000, Some("/ready")),
+                "http://[fd00::9]:49000/ready"
+            );
+            assert_eq!(
+                replica_url(&remote_on(address), "web", 3000, 49000, None),
+                "http://[fd00::9]:49000"
+            );
+        }
     }
 
     #[test]
