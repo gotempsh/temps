@@ -3,7 +3,7 @@
 
 // `temps sandbox public-access <id>`: show or change which ports and paths of
 // a sandbox's previews skip the preview wall, for callers that carry no
-// cookie and cannot sign in. Every path no rule names stays gated.
+// cookie and cannot sign in. Every path no rule names follows preview access.
 import type { Command } from 'commander'
 import { requireAuth } from '../../config/store.js'
 import { client, getErrorMessage, setupClient } from '../../lib/api-client.js'
@@ -17,6 +17,11 @@ import type { PublicAccessResponse } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { colors, header, icons, info, json, keyValue, newline, success } from '../../ui/output.js'
 import { describePreviewAccess } from './access.js'
+
+/** Who can open every path no rule names, as a clause for a status line. */
+export function fallbackClause(res: Pick<PublicAccessResponse, 'preview_access' | 'preview_allowed_cidrs'>): string {
+  return `every path follows preview access (${describePreviewAccess(res.preview_access, res.preview_allowed_cidrs)})`
+}
 
 export interface PublicAccessFlags {
   port?: string
@@ -76,7 +81,7 @@ export function registerSandboxPublicAccessCommand(sandbox: Command): void {
   sandbox
     .command('public-access <id>')
     .description(
-      'Show or set which ports and paths of the previews anyone may open without signing in. Every other path stays behind preview access, and the IP allow-list still applies',
+      'Show or set which ports and paths of the previews anyone may open without signing in. Every other path follows preview access, and the IP allow-list still applies',
     )
     .option('--port <n>', 'Make this port public: the whole port, or only the --path entries')
     .option(
@@ -84,8 +89,8 @@ export function registerSandboxPublicAccessCommand(sandbox: Command): void {
       "Only this path on --port is public: exact ('/api/hook') or a prefix ('/api/events/*'). Repeatable; replaces the port's paths",
       (val: string, prev: string[]) => (prev ? [...prev, val] : [val]),
     )
-    .option('--remove <n>', "Remove this port's rule; the port is gated again")
-    .option('--clear', 'Remove every rule; the whole sandbox is gated again')
+    .option('--remove <n>', "Remove this port's rule; its paths follow preview access again")
+    .option('--clear', 'Remove every rule; every path follows preview access again')
     .option('--json', 'Output as JSON')
     .action(publicAccessAction)
 }
@@ -108,8 +113,10 @@ async function publicAccessAction(id: string, options: PublicAccessOptions): Pro
     return
   }
   if (intent.kind === 'set') success(`Port ${intent.port} of ${colors.primary(result.id)} is now public`)
-  if (intent.kind === 'remove') success(`Port ${intent.port} of ${colors.primary(result.id)} is gated again`)
-  if (intent.kind === 'clear') success(`Every preview of ${colors.primary(result.id)} is gated again`)
+  if (intent.kind === 'remove') {
+    success(`Removed the rule for port ${intent.port} of ${colors.primary(result.id)}; its paths follow preview access again`)
+  }
+  if (intent.kind === 'clear') success(`Removed every public-access rule of ${colors.primary(result.id)}`)
   printPublicAccess(result)
 }
 
@@ -132,7 +139,7 @@ function printPublicAccess(res: PublicAccessResponse): void {
   keyValue('Every other path', describePreviewAccess(res.preview_access, res.preview_allowed_cidrs))
   if (res.declared_ports.length > 0) keyValue('Declared ports', res.declared_ports.join(', '))
   if (res.rules.length === 0) {
-    info('Nothing is public. Open a port with --port <n>, or only some paths with --port <n> --path <path>')
+    info(`No public-access rules: ${fallbackClause(res)}. Add one with --port <n>, or only some paths with --port <n> --path <path>`)
     newline()
     return
   }

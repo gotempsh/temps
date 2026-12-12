@@ -80,7 +80,7 @@ Manage standalone sandboxes (/v1/sandbox API)
 - `recording` - Show or set whether the sandbox records its outbound connections (destination, outcome, bytes; never headers or bodies)
 - `outbound` - List the outbound connections a recording sandbox made, newest first
 - `attach-project` - Attach a project to a sandbox created without one, so it gets the project's databases and services. Once attached, it can't be moved to another project
-- `public-access` - Show or set which ports and paths of the previews anyone may open without signing in. Every other path stays behind preview access, and the IP allow-list still applies
+- `public-access` - Show or set which ports and paths of the previews anyone may open without signing in. Every other path follows preview access, and the IP allow-list still applies
 - `fs` - Filesystem operations inside a sandbox
 - `snapshots` - Manage sandbox snapshots (ADR-037)
 - `snapshot` - Take a snapshot of a sandbox
@@ -489,7 +489,7 @@ Attach a project to a sandbox created without one, so it gets the project's data
 
 ### `sandbox public-access`
 
-Show or set which ports and paths of the previews anyone may open without signing in. Every other path stays behind preview access, and the IP allow-list still applies
+Show or set which ports and paths of the previews anyone may open without signing in. Every other path follows preview access, and the IP allow-list still applies
 
 **Usage:** `sandbox public-access <id> [options]`
 
@@ -499,8 +499,8 @@ Show or set which ports and paths of the previews anyone may open without signin
 |------|-------------|---------|----------|
 | `--port <n>` | Make this port public: the whole port, or only the --path entries | - | No |
 | `--path <path>` | Only this path on --port is public: exact ('/api/hook') or a prefix ('/api/events/*'). Repeatable; replaces the port's paths | - | No |
-| `--remove <n>` | Remove this port's rule; the port is gated again | - | No |
-| `--clear` | Remove every rule; the whole sandbox is gated again | - | No |
+| `--remove <n>` | Remove this port's rule; its paths follow preview access again | - | No |
+| `--clear` | Remove every rule; every path follows preview access again | - | No |
 | `--json` | Output as JSON | - | No |
 
 ### `sandbox fs`

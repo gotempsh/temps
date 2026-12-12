@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, test } from 'bun:test'
-import { parsePublicAccessFlags } from './public-access.js'
+import { fallbackClause, parsePublicAccessFlags } from './public-access.js'
 
 describe('parsePublicAccessFlags', () => {
   test('no flag shows the rules', () => {
@@ -43,5 +43,18 @@ describe('parsePublicAccessFlags', () => {
   test.each(['0', '65536', 'abc', '30.5', ''])('port %p is refused', (value) => {
     expect(() => parsePublicAccessFlags({ port: value })).toThrow(`Invalid --port '${value}'`)
     expect(() => parsePublicAccessFlags({ remove: value })).toThrow(`Invalid --remove '${value}'`)
+  })
+})
+
+describe('fallbackClause', () => {
+  // Removing rules never makes a path private by itself: with public preview
+  // access every path stays open, and the message must not say otherwise.
+  test('names the preview access every other path follows', () => {
+    expect(fallbackClause({ preview_access: 'public', preview_allowed_cidrs: [] })).toBe(
+      'every path follows preview access (anyone with the URL)',
+    )
+    expect(fallbackClause({ preview_access: 'password', preview_allowed_cidrs: ['10.0.0.0/8'] })).toBe(
+      'every path follows preview access (anyone with the preview password, from 10.0.0.0/8 only)',
+    )
   })
 })
