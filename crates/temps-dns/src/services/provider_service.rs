@@ -884,19 +884,18 @@ impl DnsProviderService {
         outcome: Result<bool, DnsError>,
     ) -> Result<bool, DnsError> {
         let now = chrono::Utc::now();
-        let (last_used_at, last_error) = match &outcome {
-            Ok(true) => (Some(now), None),
-            Ok(false) => (
-                provider.last_used_at,
-                Some("Connection test failed".to_string()),
-            ),
-            Err(error) => (
-                provider.last_used_at,
-                Some(format!("Connection test failed: {error}")),
-            ),
+        let mut update = dns_providers::Entity::update_many();
+        // Only a success moves `last_used_at`: a failure leaves the column
+        // alone, so a concurrent success's timestamp is never rolled back.
+        let last_error = match &outcome {
+            Ok(true) => {
+                update = update.col_expr(dns_providers::Column::LastUsedAt, Expr::value(Some(now)));
+                None
+            }
+            Ok(false) => Some("Connection test failed".to_string()),
+            Err(error) => Some(format!("Connection test failed: {error}")),
         };
-        let written = dns_providers::Entity::update_many()
-            .col_expr(dns_providers::Column::LastUsedAt, Expr::value(last_used_at))
+        let written = update
             .col_expr(dns_providers::Column::LastError, Expr::value(last_error))
             .col_expr(dns_providers::Column::UpdatedAt, Expr::value(now))
             .filter(dns_providers::Column::Id.eq(provider.id))

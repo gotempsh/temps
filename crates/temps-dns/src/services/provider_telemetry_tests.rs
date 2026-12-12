@@ -282,6 +282,8 @@ async fn a_rejected_token_on_a_saved_provider_is_recorded_as_its_last_error() {
         statements.contains("Connection test failed: ") && statements.contains("HTTP 401"),
         "{statements}"
     );
+    // A failure never touches last_used_at.
+    assert!(!statements.contains("last_used_at"), "{statements}");
     // Written only while the row holds the credentials that were tested.
     assert!(
         statements.contains("\\\"credentials\\\" = $"),
@@ -295,10 +297,11 @@ async fn a_rejected_token_on_a_saved_provider_is_recorded_as_its_last_error() {
 async fn a_test_of_replaced_credentials_does_not_overwrite_the_newer_result() {
     let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
         Ok(db) => db,
-        Err(_) => {
-            println!("Docker/DB not available, skipping test");
+        Err(error) if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) => {
+            println!("Docker/DB not available, skipping test: {error}");
             return;
         }
+        Err(error) => panic!("test database setup failed: {error}"),
     };
     let db = test_db.connection_arc();
     let encryption = Arc::new(EncryptionService::new_from_password("test"));
@@ -355,17 +358,23 @@ async fn a_test_of_replaced_credentials_does_not_overwrite_the_newer_result() {
         .expect("load provider")
         .expect("provider exists");
     assert_eq!(row.last_error, None, "the newer success stands");
-    assert!(row.last_used_at.is_some());
+    let succeeded_at = row.last_used_at.expect("the success is timestamped");
 
-    // A test of the current credentials is still recorded.
-    service
-        .record_connection_test(row.clone(), Ok(false))
+    // A test of the same credentials loaded before that success fails late:
+    // its error is stored, but the success's timestamp is not rolled back.
+    let _ = service
+        .record_connection_test(replaced.clone(), Ok(false))
         .await
-        .expect("current test recorded");
-    let row = dns_providers::Entity::find_by_id(row.id)
+        .expect("same-credential failure recorded");
+    let row = dns_providers::Entity::find_by_id(replaced.id)
         .one(db.as_ref())
         .await
         .expect("load provider")
         .expect("provider exists");
     assert_eq!(row.last_error.as_deref(), Some("Connection test failed"));
+    assert_eq!(
+        row.last_used_at,
+        Some(succeeded_at),
+        "a failure keeps last_used_at"
+    );
 }
