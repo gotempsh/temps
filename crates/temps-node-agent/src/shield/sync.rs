@@ -9,12 +9,14 @@
 //! that revision differs from the loaded one, decodes it off the request
 //! threads, swaps it in, and keeps the response in the data dir so a
 //! restart without the control plane starts with the same lists and keys.
-//! A 404 is a control plane without Shield on workers, and a 403 a node
-//! that takes no public traffic, so the control plane gives it no Shield:
-//! either way nothing is fetched again until the route snapshot names a
-//! revision, which it does once the node serves public traffic. A 403 while
-//! the routes already name a revision raced a change of the node's traffic
-//! and is retried with backoff.
+//! A 404 means the control plane serves this node no Shield: the node takes
+//! no public traffic, or the control plane does not run Shield on workers.
+//! (Control planes before that answer refused a node without public
+//! traffic with a 403, read the same way.) Either way nothing is fetched
+//! again until the route snapshot names a revision, which it does only for
+//! a node that serves public traffic, so the sync stays quiet and idle on a
+//! private worker. A 404 or 403 while the routes already name a revision
+//! raced a change of the node's traffic and is retried with backoff.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -113,10 +115,8 @@ pub enum Fetched {
     Installed(u64),
     /// The loaded one is the newest.
     Unchanged,
-    /// The control plane does not run Shield on workers.
-    Unsupported,
-    /// This node takes no public traffic, so the control plane gives it no
-    /// Shield.
+    /// The control plane serves this node no Shield: it takes no public
+    /// traffic, or the control plane does not run Shield on workers.
     NotServed,
 }
 
@@ -172,12 +172,10 @@ async fn run(config: ShieldSyncConfig, shield: Arc<WorkerShield>, shutdown: Arc<
                         info!(revision, "loaded the Shield snapshot")
                     }
                     Fetched::Unchanged => debug!("the Shield snapshot is current"),
-                    Fetched::Unsupported => {
-                        debug!("the control plane does not run Shield on workers")
-                    }
                     Fetched::NotServed => debug!(
-                        "this node takes no public traffic, so it runs no Shield until the \
-                         routes name a Shield revision"
+                        "the control plane serves this node no Shield (it takes no public \
+                         traffic, or Shield does not run on workers); waiting until the routes \
+                         name a Shield revision"
                     ),
                 }
                 None
@@ -252,10 +250,11 @@ pub async fn fetch_once(
             }
             return Ok(Fetched::Unchanged);
         }
-        StatusCode::NOT_FOUND => return Ok(Fetched::Unsupported),
-        // Asked before the route snapshot said this node serves no public
-        // traffic: not an error to retry every minute.
-        StatusCode::FORBIDDEN => return Ok(Fetched::NotServed),
+        // No Shield for this node: it takes no public traffic (asked before
+        // the route snapshot said so), or the control plane does not run
+        // Shield on workers. Control planes before the 404 answered a node
+        // without public traffic with a 403. Not an error to retry.
+        StatusCode::NOT_FOUND | StatusCode::FORBIDDEN => return Ok(Fetched::NotServed),
         status if !status.is_success() => {
             return Err(ShieldFetchError::Status { url, status });
         }
@@ -577,7 +576,7 @@ mod tests {
         *plane.answer.lock().unwrap() = Answer::NotFound;
         assert_eq!(
             fetch_once(&config, &shield, None).await.unwrap(),
-            Fetched::Unsupported
+            Fetched::NotServed
         );
         *plane.answer.lock().unwrap() = Answer::Failing;
         assert!(fetch_once(&config, &shield, None).await.is_err());
@@ -586,14 +585,20 @@ mod tests {
         assert!(!dir.path().join(crate::shield::SNAPSHOT_FILE).exists());
     }
 
-    /// A node with no public traffic is refused the snapshot (403). The sync
-    /// takes that as "no Shield here", not as a failure to retry every
-    /// minute, and fetches again only once the routes name a revision.
+    /// A node with no public traffic gets no snapshot: a 404 from the
+    /// control plane, a 403 from one before it. The sync takes either as
+    /// "no Shield here", not as a failure to retry with backoff, and fetches
+    /// again only once the routes name a revision.
     #[tokio::test]
     async fn a_node_without_public_traffic_waits_for_the_routes_to_name_a_revision() {
+        waits_for_the_routes_after(Answer::NotFound).await;
+        waits_for_the_routes_after(Answer::Forbidden).await;
+    }
+
+    async fn waits_for_the_routes_after(refusal: Answer) {
         let (private_key, public_key) = keypair();
         let (plane, url) = control_plane(stored_response(5, &public_key)).await;
-        *plane.answer.lock().unwrap() = Answer::Forbidden;
+        *plane.answer.lock().unwrap() = refusal;
         let config = sync_config(&url, Some(private_key));
         let dir = TempDir::new().unwrap();
         let shield = Arc::new(WorkerShield::new(
@@ -641,14 +646,20 @@ mod tests {
             .unwrap();
     }
 
-    /// A 403 while the routes already name a revision raced a change of the
-    /// node's public traffic: the same revision would never wake the loop
-    /// again, so it keeps asking until the snapshot is served.
+    /// A 404 (or an older control plane's 403) while the routes already
+    /// name a revision raced a change of the node's public traffic: the same
+    /// revision would never wake the loop again, so it keeps asking until
+    /// the snapshot is served.
     #[tokio::test]
     async fn a_refusal_while_the_routes_name_a_revision_is_retried() {
+        retried_while_the_routes_name_a_revision(Answer::NotFound).await;
+        retried_while_the_routes_name_a_revision(Answer::Forbidden).await;
+    }
+
+    async fn retried_while_the_routes_name_a_revision(refusal: Answer) {
         let (private_key, public_key) = keypair();
         let (plane, url) = control_plane(stored_response(5, &public_key)).await;
-        *plane.answer.lock().unwrap() = Answer::Forbidden;
+        *plane.answer.lock().unwrap() = refusal;
         let config = sync_config(&url, Some(private_key));
         let dir = TempDir::new().unwrap();
         let shield = Arc::new(WorkerShield::new(
