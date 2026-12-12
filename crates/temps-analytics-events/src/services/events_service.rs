@@ -7,12 +7,14 @@ use std::sync::Arc;
 use temps_core::{DBDateTime, UtcDateTime};
 use thiserror::Error;
 
+use crate::services::referrer_scope;
 use crate::types::{
     AggregationLevel, AnalyticsSessionEventsResponse, DashboardProjectsAnalyticsResponse,
     EventCount, EventTimeline, EventTypeBreakdown, ProjectDashboardAnalytics,
-    PropertyBreakdownItem, PropertyBreakdownResponse, PropertyTimelineItem,
-    PropertyTimelineResponse, SessionEvent, UniqueCountsResponse,
+    PropertyBreakdownItem, PropertyBreakdownResponse, SessionEvent, UniqueCountsResponse,
 };
+
+mod property_timeline;
 
 #[derive(Debug, Error)]
 pub enum EventsError {
@@ -683,7 +685,7 @@ impl AnalyticsEventsService {
             if is_referrer_column {
                 (
                     "events e LEFT JOIN ip_geolocations ig ON e.ip_geolocation_id = ig.id",
-                    format!("COALESCE(e.{}, 'Direct')", group_by_str),
+                    format!("COALESCE(NULLIF(e.{}, ''), '')", group_by_str),
                 )
             } else {
                 (
@@ -694,7 +696,7 @@ impl AnalyticsEventsService {
         } else if is_referrer_column {
             (
                 "events e",
-                format!("COALESCE(e.{}, 'Direct')", group_by_str),
+                format!("COALESCE(NULLIF(e.{}, ''), '')", group_by_str),
             )
         } else {
             (
@@ -725,17 +727,14 @@ impl AnalyticsEventsService {
             conditions.push(format!("e.{} IS NOT NULL", agg_field));
         }
 
-        // For referrer_hostname, filter out self-referrals (project's own domains)
-        // Skip this filter when drilling down from a channel (filter_channel is set)
-        // because the channel overview already counted these visitors
-        if is_referrer_column && filters.channel.is_none() {
-            conditions.push(
-                r#"(e.referrer_hostname IS NULL OR e.referrer_hostname NOT IN (
-                    SELECT domain FROM project_custom_domains WHERE project_id = $1
-                ))"#
-                .to_string(),
-            );
-        }
+        let exclude_self_referrals =
+            referrer_scope::excludes_self_referrals(is_referrer_column, &filters);
+        let site_hosts = referrer_scope::load_site_hosts_if(
+            exclude_self_referrals,
+            self.db.as_ref(),
+            project_id,
+        )
+        .await?;
 
         let mut param_idx = 4;
         if environment_id.is_some() {
@@ -782,12 +781,15 @@ impl AnalyticsEventsService {
         }
         if let Some(ref referrer) = filters.referrer {
             if referrer == "Direct" {
-                conditions.push("e.referrer_hostname IS NULL".to_string());
+                conditions.push("NULLIF(e.referrer_hostname, '') IS NULL".to_string());
             } else {
                 conditions.push(format!("e.referrer_hostname = ${}", param_idx));
-                let _ = param_idx;
+                param_idx += 1;
             }
         }
+        conditions.extend(
+            exclude_self_referrals.then(|| referrer_scope::pg_exclude_self_referrals(param_idx)),
+        );
 
         let sql_query = format!(
             r#"
@@ -866,6 +868,7 @@ impl AnalyticsEventsService {
                 params.push(referrer.into());
             }
         }
+        params.extend(exclude_self_referrals.then(|| sea_orm::Value::from(site_hosts)));
 
         let results = BreakdownResult::find_by_statement(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
@@ -882,176 +885,12 @@ impl AnalyticsEventsService {
             items: results
                 .into_iter()
                 .map(|r| PropertyBreakdownItem {
-                    value: r.value,
+                    value: referrer_scope::label_if_referrer(is_referrer_column, r.value),
                     count: r.count,
                     percentage: r.percentage,
                 })
                 .collect(),
             total,
-        })
-    }
-
-    /// Get property timeline: group by column over time using TimescaleDB time_bucket
-    /// Example: Channel distribution by hour, device types by day, etc.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn get_property_timeline(
-        &self,
-        start_date: UtcDateTime,
-        end_date: UtcDateTime,
-        project_id: i32,
-        environment_id: Option<i32>,
-        deployment_id: Option<i32>,
-        event_name: Option<String>,
-        group_by_column: crate::types::PropertyColumn,
-        aggregation_level: &str,
-        bucket_size: Option<String>,
-        include_crawlers: bool,
-    ) -> Result<PropertyTimelineResponse, EventsError> {
-        let group_by_str = group_by_column.as_str();
-
-        // Auto-detect bucket size based on date range
-        let duration_days = (end_date - start_date).num_days();
-        let bucket = bucket_size.unwrap_or_else(|| {
-            if duration_days <= 1 {
-                "1 hour".to_string()
-            } else if duration_days <= 7 {
-                "1 day".to_string()
-            } else if duration_days <= 60 {
-                "1 week".to_string()
-            } else {
-                "1 month".to_string()
-            }
-        });
-
-        // Determine aggregation
-        let (agg_field, agg_distinct) = match aggregation_level {
-            "sessions" => ("session_id", "DISTINCT"),
-            "visitors" => ("visitor_id", "DISTINCT"),
-            _ => ("*", ""),
-        };
-
-        // Check if we need to join with ip_geolocations
-        let is_geo_column = matches!(group_by_str, "country" | "region" | "city");
-        let is_referrer_column = group_by_str == "referrer_hostname";
-        let (from_clause, select_column) = if is_geo_column {
-            (
-                "events e LEFT JOIN ip_geolocations ig ON e.ip_geolocation_id = ig.id",
-                format!("COALESCE(ig.{}, 'Unknown')", group_by_str),
-            )
-        } else if is_referrer_column {
-            (
-                "events e",
-                format!("COALESCE(e.{}, 'Direct')", group_by_str),
-            )
-        } else {
-            ("events e", format!("e.{}", group_by_str))
-        };
-
-        let mut conditions = vec!["e.project_id = $1".to_string()];
-        conditions.push("e.timestamp >= $2".to_string());
-        conditions.push("e.timestamp <= $3".to_string());
-        // Exclude crawlers by default so this shares a denominator with the
-        // headline counts from `get_unique_counts`, which filters them too.
-        // Without it a "Bot" row appears in the device breakdown and every
-        // percentage is computed over a larger population than the
-        // visitor/page-view totals shown beside it. Callers that specifically
-        // want bot traffic opt in, mirroring `include_crawlers` on the visitors
-        // endpoint.
-        if !include_crawlers {
-            conditions.push("e.is_crawler = false".to_string());
-        }
-        // When counting DISTINCT visitors/sessions, discard NULL keys up front.
-        // `COUNT(DISTINCT x)` already ignores NULLs, so this changes no result —
-        // it just prunes rows before the sort/hash. Note this query has no
-        // HAVING clause, so unlike the breakdown the prune is not purely
-        // cosmetic: a (bucket, value) group whose rows all carry a NULL key
-        // used to emit count = 0 and now drops out entirely. That is the
-        // correct shape for a chart — a bucket with no identified visitors is
-        // absent rather than a spurious zero — but it IS a response change.
-        if !agg_distinct.is_empty() {
-            conditions.push(format!("e.{} IS NOT NULL", agg_field));
-        }
-
-        let mut param_idx = 4;
-        if environment_id.is_some() {
-            conditions.push(format!("e.environment_id = ${}", param_idx));
-            param_idx += 1;
-        }
-        if deployment_id.is_some() {
-            conditions.push(format!("e.deployment_id = ${}", param_idx));
-            param_idx += 1;
-        }
-        if event_name.is_some() {
-            conditions.push(format!(
-                "COALESCE(e.event_name, e.event_type) = ${}",
-                param_idx
-            ));
-            param_idx += 1;
-        }
-
-        // Pass bucket as a parameterized value ($N::interval) to prevent SQL injection
-        let bucket_param_idx = param_idx;
-
-        let sql_query = format!(
-            r#"
-            SELECT
-                time_bucket(${}::interval, e.timestamp) as bucket,
-                {} as value,
-                COUNT({} e.{}) as count
-            FROM {}
-            WHERE {}
-            GROUP BY bucket, {}
-            ORDER BY bucket ASC, count DESC
-            "#,
-            bucket_param_idx,
-            select_column,
-            agg_distinct,
-            agg_field,
-            from_clause,
-            conditions.join(" AND "),
-            select_column
-        );
-
-        #[derive(FromQueryResult)]
-        struct TimelineResult {
-            bucket: DBDateTime,
-            value: String,
-            count: i64,
-        }
-
-        let mut params: Vec<sea_orm::Value> =
-            vec![project_id.into(), start_date.into(), end_date.into()];
-        if let Some(env_id) = environment_id {
-            params.push(env_id.into());
-        }
-        if let Some(dep_id) = deployment_id {
-            params.push(dep_id.into());
-        }
-        if let Some(evt_name) = event_name {
-            params.push(evt_name.into());
-        }
-        let bucket_size_response = bucket.clone();
-        params.push(bucket.into());
-
-        let results = TimelineResult::find_by_statement(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            &sql_query,
-            params,
-        ))
-        .all(self.db.as_ref())
-        .await?;
-
-        Ok(PropertyTimelineResponse {
-            property: group_by_str.to_string(),
-            bucket_size: bucket_size_response,
-            items: results
-                .into_iter()
-                .map(|r| PropertyTimelineItem {
-                    timestamp: r.bucket.to_rfc3339(),
-                    value: r.value,
-                    count: r.count,
-                })
-                .collect(),
         })
     }
 
@@ -8142,7 +7981,7 @@ pub(crate) mod tests {
 
     /// Seeds a project with a production (returned first) and a staging
     /// environment, and one visitor.
-    async fn retention_project(
+    pub(crate) async fn retention_project(
         db: &sea_orm::DatabaseConnection,
         slug: &str,
     ) -> (i32, i32, i32, i32) {
@@ -8202,7 +8041,7 @@ pub(crate) mod tests {
         clippy::too_many_arguments,
         reason = "test fixture: one argument per event column the scenarios vary"
     )]
-    async fn retention_event(
+    pub(crate) async fn retention_event(
         db: &sea_orm::DatabaseConnection,
         project_id: i32,
         environment_id: i32,

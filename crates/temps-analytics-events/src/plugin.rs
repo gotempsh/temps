@@ -327,5 +327,5 @@ fn build_clickhouse_backend(
         );
     }
 
-    Arc::new(crate::services::ClickHouseEventsBackend::new(client))
+    Arc::new(crate::services::ClickHouseEventsBackend::new(client, db))
 }
