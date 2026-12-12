@@ -2269,6 +2269,26 @@ pub struct RecentActivityQuery {
     pub limit: Option<i32>,
 }
 
+/// An omitted filter means all environments only for a project-wide caller.
+/// Apply the same bound on every poll, including those with a cursor.
+fn recent_activity_environment(
+    auth: &temps_authz::context::AuthContext,
+    requested: Option<i32>,
+) -> Result<Option<i32>, Problem> {
+    let bound = auth
+        .deployment_token_info()
+        .and_then(|token| token.environment_id)
+        .or_else(|| auth.api_key_scope().and_then(|scope| scope.environment_id));
+    match (bound, requested) {
+        (Some(allowed), Some(requested)) if requested != allowed => {
+            Err(temps_core::error_builder::forbidden()
+                .detail("Recent activity is restricted to the credential's environment")
+                .build())
+        }
+        _ => Ok(bound.or(requested)),
+    }
+}
+
 /// Get recent activity events for real-time activity feed
 #[utoipa::path(
     tag = "Analytics",
@@ -2298,11 +2318,12 @@ pub async fn get_recent_activity(
     project_scope_guard!(auth, query.project_id);
     project_access_guard!(auth, query.project_id, app_state.project_access_checker);
 
+    let environment_id = recent_activity_environment(&auth, query.environment_id)?;
     match app_state
         .analytics_service
         .get_recent_activity(
             query.project_id,
-            query.environment_id,
+            environment_id,
             query.since_id,
             query.limit,
         )
@@ -2706,6 +2727,28 @@ mod enrich_handler_tests {
             "app-token".to_string(),
             permissions,
         )
+    }
+
+    #[test]
+    fn recent_activity_confines_omitted_and_explicit_environment_filters() {
+        let scoped =
+            AuthContext::new_deployment_token(1, Some(7), None, 9, "app-token".to_string(), vec![]);
+        for requested in [None, Some(7)] {
+            assert_eq!(
+                recent_activity_environment(&scoped, requested).unwrap(),
+                Some(7)
+            );
+        }
+        let denied = recent_activity_environment(&scoped, Some(8)).unwrap_err();
+        assert_eq!(denied.into_response().status(), StatusCode::FORBIDDEN);
+
+        let project = token(1, vec![]);
+        for requested in [None, Some(8)] {
+            assert_eq!(
+                recent_activity_environment(&project, requested).unwrap(),
+                requested
+            );
+        }
     }
 
     fn status_of(result: Result<impl IntoResponse, Problem>) -> Option<StatusCode> {
