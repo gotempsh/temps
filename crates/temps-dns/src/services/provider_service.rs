@@ -9,6 +9,7 @@
 //! - Creating provider instances from stored configurations
 //! - Testing provider connections
 
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
     DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, SqlErr,
@@ -873,31 +874,49 @@ impl DnsProviderService {
     /// `last_used_at` on success, `last_error` on a failed test or an error
     /// (a rejected token included), so the provider never looks healthy
     /// after a failed test. The test's own error wins over a failed write.
+    ///
+    /// The write only applies while the row still holds the credentials the
+    /// test ran with: a test of replaced credentials that finishes late
+    /// (after a newer test of the new ones) must not overwrite its result.
     pub(super) async fn record_connection_test(
         &self,
         provider: dns_providers::Model,
         outcome: Result<bool, DnsError>,
     ) -> Result<bool, DnsError> {
-        let provider_id = provider.id;
-        let mut active_model: dns_providers::ActiveModel = provider.into();
-        match &outcome {
-            Ok(true) => {
-                active_model.last_used_at = Set(Some(chrono::Utc::now()));
-                active_model.last_error = Set(None);
+        let now = chrono::Utc::now();
+        let (last_used_at, last_error) = match &outcome {
+            Ok(true) => (Some(now), None),
+            Ok(false) => (
+                provider.last_used_at,
+                Some("Connection test failed".to_string()),
+            ),
+            Err(error) => (
+                provider.last_used_at,
+                Some(format!("Connection test failed: {error}")),
+            ),
+        };
+        let written = dns_providers::Entity::update_many()
+            .col_expr(dns_providers::Column::LastUsedAt, Expr::value(last_used_at))
+            .col_expr(dns_providers::Column::LastError, Expr::value(last_error))
+            .col_expr(dns_providers::Column::UpdatedAt, Expr::value(now))
+            .filter(dns_providers::Column::Id.eq(provider.id))
+            .filter(dns_providers::Column::Credentials.eq(provider.credentials))
+            .exec(self.db.as_ref())
+            .await;
+        match (written, outcome) {
+            (Ok(result), outcome) => {
+                if result.rows_affected == 0 {
+                    debug!(
+                        provider_id = provider.id,
+                        "DNS provider credentials changed during its connection test; result not recorded"
+                    );
+                }
+                outcome
             }
-            Ok(false) => {
-                active_model.last_error = Set(Some("Connection test failed".to_string()));
-            }
-            Err(error) => {
-                active_model.last_error = Set(Some(format!("Connection test failed: {error}")));
-            }
-        }
-        match (active_model.update(self.db.as_ref()).await, outcome) {
-            (Ok(_), outcome) => outcome,
             (Err(db_error), Ok(_)) => Err(db_error.into()),
             (Err(db_error), Err(error)) => {
                 warn!(
-                    provider_id,
+                    provider_id = provider.id,
                     error = %db_error,
                     "Failed to record a failed DNS provider connection test"
                 );

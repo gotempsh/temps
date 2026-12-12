@@ -7,7 +7,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use sea_orm::{DatabaseBackend, MockDatabase};
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, DatabaseBackend, EntityTrait, MockDatabase, MockExecResult,
+};
 use temps_core::telemetry::{TelemetryEvent, TelemetryReporter};
 use temps_core::EncryptionService;
 use temps_entities::{dns_managed_domains, dns_providers};
@@ -246,9 +248,10 @@ async fn a_refused_zone_reports_nothing() {
 /// does not look healthy afterwards.
 #[tokio::test]
 async fn a_rejected_token_on_a_saved_provider_is_recorded_as_its_last_error() {
-    let mut failed = provider_row("cloudflare", None);
-    failed.last_error = Some("stored".to_string());
-    let db = MockDatabase::new(DatabaseBackend::Postgres).append_query_results([vec![failed]]);
+    let db = MockDatabase::new(DatabaseBackend::Postgres).append_exec_results([MockExecResult {
+        last_insert_id: 0,
+        rows_affected: 1,
+    }]);
     let connection = Arc::new(db.into_connection());
     let service = DnsProviderService::new(
         connection.clone(),
@@ -279,4 +282,90 @@ async fn a_rejected_token_on_a_saved_provider_is_recorded_as_its_last_error() {
         statements.contains("Connection test failed: ") && statements.contains("HTTP 401"),
         "{statements}"
     );
+    // Written only while the row holds the credentials that were tested.
+    assert!(
+        statements.contains("\\\"credentials\\\" = $"),
+        "{statements}"
+    );
+}
+
+/// A test of credentials that were replaced while it ran finishes late:
+/// its failure must not overwrite the result of the newer credentials.
+#[tokio::test]
+async fn a_test_of_replaced_credentials_does_not_overwrite_the_newer_result() {
+    let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+        Ok(db) => db,
+        Err(_) => {
+            println!("Docker/DB not available, skipping test");
+            return;
+        }
+    };
+    let db = test_db.connection_arc();
+    let encryption = Arc::new(EncryptionService::new_from_password("test"));
+    let service = DnsProviderService::new(db.clone(), encryption.clone());
+    let credentials = |token: &str| {
+        encryption
+            .encrypt_string(&format!("{{\"api_token\":\"{token}\"}}"))
+            .expect("encrypt")
+    };
+    let now = chrono::Utc::now();
+    let stale = dns_providers::ActiveModel {
+        name: Set("Team zone".to_string()),
+        provider_type: Set("cloudflare".to_string()),
+        credentials: Set(credentials("old")),
+        is_active: Set(true),
+        created_at: Set(now),
+        updated_at: Set(now),
+        ..Default::default()
+    }
+    .insert(db.as_ref())
+    .await
+    .expect("insert provider");
+
+    // The credentials are replaced and the new ones pass their test.
+    let mut replaced: dns_providers::ActiveModel = stale.clone().into();
+    replaced.credentials = Set(credentials("new"));
+    let replaced = replaced
+        .update(db.as_ref())
+        .await
+        .expect("replace credentials");
+    assert!(service
+        .record_connection_test(replaced.clone(), Ok(true))
+        .await
+        .expect("newer test recorded"));
+
+    // The old test then fails: its error is returned, but not stored.
+    let error = service
+        .record_connection_test(
+            stale,
+            Err(crate::errors::DnsError::InvalidCredentials(
+                "Cloudflare API permission denied (HTTP 401)".to_string(),
+            )),
+        )
+        .await
+        .expect_err("the stale test's error is still returned");
+    assert!(matches!(
+        error,
+        crate::errors::DnsError::InvalidCredentials(_)
+    ));
+
+    let row = dns_providers::Entity::find_by_id(replaced.id)
+        .one(db.as_ref())
+        .await
+        .expect("load provider")
+        .expect("provider exists");
+    assert_eq!(row.last_error, None, "the newer success stands");
+    assert!(row.last_used_at.is_some());
+
+    // A test of the current credentials is still recorded.
+    service
+        .record_connection_test(row.clone(), Ok(false))
+        .await
+        .expect("current test recorded");
+    let row = dns_providers::Entity::find_by_id(row.id)
+        .one(db.as_ref())
+        .await
+        .expect("load provider")
+        .expect("provider exists");
+    assert_eq!(row.last_error.as_deref(), Some("Connection test failed"));
 }
