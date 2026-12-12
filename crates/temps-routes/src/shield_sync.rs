@@ -234,7 +234,11 @@ enum ShieldSyncError {
 fn error_response(error: ShieldSyncError) -> (StatusCode, String) {
     let status = match &error {
         ShieldSyncError::Database { .. } => StatusCode::INTERNAL_SERVER_ERROR,
-        ShieldSyncError::NoPublicTraffic { .. } => StatusCode::FORBIDDEN,
+        // "This node runs no Shield", not a refusal of who asked: 404 is
+        // what every agent reads as that and stops asking until its routes
+        // name a Shield revision. An agent that predates the 403 handling
+        // would otherwise retry it with backoff, warning each time.
+        ShieldSyncError::NoPublicTraffic { .. } => StatusCode::NOT_FOUND,
         ShieldSyncError::NotGzip { .. } | ShieldSyncError::Malformed { .. } => {
             StatusCode::BAD_REQUEST
         }
@@ -246,9 +250,9 @@ fn error_response(error: ShieldSyncError) -> (StatusCode, String) {
         error!(%error, "Shield sync request failed");
     } else if matches!(error, ShieldSyncError::NoPublicTraffic { .. }) {
         // Expected: an agent asks once at startup, before its routes tell it
-        // the node serves no public traffic (and an older agent keeps
-        // asking), so it is no warning.
-        debug!(%error, "Shield sync request refused");
+        // the node serves no public traffic. A correct configuration, so it
+        // is no warning.
+        debug!(%error, "Shield sync request for a node without public traffic");
     } else {
         warn!(%error, "Shield sync request refused");
     }
@@ -456,6 +460,57 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::sync::Mutex;
+
+    /// The status each refusal answers with. A node without public traffic
+    /// is a 404, which agents of every version read as "no Shield here" and
+    /// stop asking; the other refusals keep their own statuses.
+    #[test]
+    fn a_node_without_public_traffic_is_told_404_and_other_refusals_keep_theirs() {
+        let status = |error| error_response(error).0;
+        assert_eq!(
+            status(ShieldSyncError::NoPublicTraffic { node_id: 8 }),
+            StatusCode::NOT_FOUND
+        );
+        let (_, message) = error_response(ShieldSyncError::NoPublicTraffic { node_id: 8 });
+        assert!(message.contains("Node 8"), "{message}");
+        assert_eq!(
+            status(ShieldSyncError::Database {
+                node_id: 8,
+                operation: "load the newest Shield snapshot revision",
+                source: sea_orm::DbErr::Custom("connection reset".to_string()),
+            }),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            status(ShieldSyncError::NotGzip {
+                node_id: 8,
+                reason: "invalid gzip header".to_string(),
+            }),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            status(ShieldSyncError::Malformed {
+                node_id: 8,
+                reason: "expected a sequence".to_string(),
+            }),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            status(ShieldSyncError::TooLarge {
+                node_id: 8,
+                limit: 1024,
+            }),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(
+            status(ShieldSyncError::TooMany {
+                node_id: 8,
+                count: 11,
+                limit: 10,
+            }),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+    }
 
     #[test]
     fn tokens_for_an_environment_are_its_own_and_its_projects() {
@@ -799,8 +854,8 @@ mod tests {
         );
         assert_eq!(
             fetch(token, 8, 0).await.err().map(|e| e.0),
-            Some(StatusCode::FORBIDDEN),
-            "a node that takes no public traffic gets no keys"
+            Some(StatusCode::NOT_FOUND),
+            "a node that takes no public traffic gets no keys, as a 404 every agent stops on"
         );
         let unchanged = fetch(token, 7, revision).await.map_err(|e| e.1)?;
         assert_eq!(unchanged.status(), StatusCode::NOT_MODIFIED);
@@ -851,7 +906,7 @@ mod tests {
         );
         assert_eq!(
             status(post(token, 8, batch.clone()).await),
-            StatusCode::FORBIDDEN
+            StatusCode::NOT_FOUND
         );
         assert_eq!(status(post(token, 7, batch).await), StatusCode::ACCEPTED);
         {

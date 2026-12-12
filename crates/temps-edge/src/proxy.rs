@@ -112,31 +112,10 @@ impl EdgeProxy {
         cacheable_extensions.iter().any(|ext| path.ends_with(ext))
     }
 
-    /// Infer content type from file extension.
+    /// Infer content type from file extension, with the table static
+    /// deployments use too ([`temps_core::static_files::static_content_type`]).
     fn infer_content_type(path: &str) -> &'static str {
-        let ext = path.rsplit('.').next().unwrap_or("");
-        match ext {
-            "js" | "mjs" => "application/javascript; charset=utf-8",
-            "css" => "text/css; charset=utf-8",
-            "html" | "htm" => "text/html; charset=utf-8",
-            "json" => "application/json; charset=utf-8",
-            "png" => "image/png",
-            "jpg" | "jpeg" => "image/jpeg",
-            "gif" => "image/gif",
-            "svg" => "image/svg+xml",
-            "ico" => "image/x-icon",
-            "webp" => "image/webp",
-            "avif" => "image/avif",
-            "woff" => "font/woff",
-            "woff2" => "font/woff2",
-            "ttf" => "font/ttf",
-            "eot" => "application/vnd.ms-fontobject",
-            "map" => "application/json",
-            "txt" => "text/plain; charset=utf-8",
-            "xml" => "application/xml; charset=utf-8",
-            "wasm" => "application/wasm",
-            _ => "application/octet-stream",
-        }
+        temps_core::static_files::static_content_type(path)
     }
 
     /// Generate ETag from content bytes.
@@ -569,6 +548,24 @@ mod tests {
             analytics,
             None,
         )
+    }
+
+    /// The edge cache answers the same types as static deployments,
+    /// whatever the extension's case.
+    #[test]
+    fn cached_assets_use_the_shared_content_type_table() {
+        for (path, expected) in [
+            ("/docs/SKILL.md", "text/markdown; charset=utf-8"),
+            ("/pkg/Module.WASM", "application/wasm"),
+            ("/site.webmanifest", "application/manifest+json"),
+            ("/intro.mp4", "video/mp4"),
+            ("/export.csv", "text/csv; charset=utf-8"),
+            ("/assets/app.js", "application/javascript; charset=utf-8"),
+            ("/assets/app.js.map", "application/json"),
+            ("/LICENSE", "application/octet-stream"),
+        ] {
+            assert_eq!(EdgeProxy::infer_content_type(path), expected, "{path}");
+        }
     }
 
     #[tokio::test]

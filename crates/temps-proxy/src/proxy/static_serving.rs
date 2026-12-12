@@ -564,34 +564,10 @@ impl LoadBalancer {
         Ok(outcome)
     }
 
-    /// Infer content type from file extension
+    /// Infer content type from file extension, with the table the edge
+    /// cache uses too ([`temps_core::static_files::static_content_type`]).
     pub fn infer_content_type(file_path: &str) -> &'static str {
-        let extension = std::path::Path::new(file_path)
-            .extension()
-            .and_then(std::ffi::OsStr::to_str)
-            .unwrap_or("");
-
-        match extension.to_lowercase().as_str() {
-            "html" => "text/html; charset=utf-8",
-            "css" => "text/css; charset=utf-8",
-            "js" | "mjs" | "cjs" => "application/javascript; charset=utf-8",
-            "json" => "application/json; charset=utf-8",
-            "png" => "image/png",
-            "jpg" | "jpeg" => "image/jpeg",
-            "gif" => "image/gif",
-            "svg" => "image/svg+xml",
-            "webp" => "image/webp",
-            "ico" => "image/x-icon",
-            "woff" => "font/woff",
-            "woff2" => "font/woff2",
-            "ttf" => "font/ttf",
-            "eot" => "application/vnd.ms-fontobject",
-            "pdf" => "application/pdf",
-            "txt" | "log" => "text/plain; charset=utf-8",
-            "xml" => "application/xml; charset=utf-8",
-            "zip" => "application/zip",
-            _ => "application/octet-stream",
-        }
+        temps_core::static_files::static_content_type(file_path)
     }
 
     /// Serve a static asset from CAS via the in-memory lookup cache.
@@ -870,6 +846,25 @@ mod static_response_policy_tests {
             LoadBalancer::static_served_outcome(StaticFileMatch::CanonicalRedirect),
             StaticFileServeOutcome::Redirected
         );
+    }
+
+    /// Static deployments use the shared table: Markdown and WebAssembly
+    /// used to fall through to `application/octet-stream`.
+    #[test]
+    fn static_deployments_serve_common_types_with_their_real_content_type() {
+        for (path, expected) in [
+            ("SKILL.md", "text/markdown; charset=utf-8"),
+            ("pkg/module.wasm", "application/wasm"),
+            ("site.webmanifest", "application/manifest+json"),
+            ("hero.avif", "image/avif"),
+            ("intro.mp4", "video/mp4"),
+            ("intro.webm", "video/webm"),
+            ("export.csv", "text/csv; charset=utf-8"),
+            ("README.MD", "text/markdown; charset=utf-8"),
+            ("index.html", "text/html; charset=utf-8"),
+        ] {
+            assert_eq!(LoadBalancer::infer_content_type(path), expected, "{path}");
+        }
     }
 
     #[test]

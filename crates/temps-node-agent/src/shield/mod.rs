@@ -1425,8 +1425,11 @@ mod tests {
     #[derive(Clone, Copy)]
     pub(super) enum Answer {
         Snapshot,
+        /// A node that takes no public traffic, or a control plane without
+        /// Shield on workers.
         NotFound,
-        /// A node that takes no public traffic.
+        /// A node that takes no public traffic, as control planes before the
+        /// 404 answered it.
         Forbidden,
         Failing,
     }
