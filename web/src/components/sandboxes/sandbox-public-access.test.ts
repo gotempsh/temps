@@ -5,9 +5,13 @@ import { describe, expect, it } from 'bun:test'
 import {
   MAX_PUBLIC_PATHS_PER_RULE,
   MAX_PUBLIC_PATH_LEN,
+  MAX_PUBLIC_RULES,
   describePublicRule,
+  makePublicRuleFormSchema,
   parsePublicPaths,
+  previewAccessFallback,
   publicPathProblem,
+  publicPortProblem,
   publicRuleFormSchema,
   toPublicRuleBody,
 } from './sandbox-public-access'
@@ -49,6 +53,70 @@ describe('publicPathProblem', () => {
     expect(publicPathProblem('')).toContain('empty')
     expect(publicPathProblem(`/${'a'.repeat(MAX_PUBLIC_PATH_LEN)}`)).toContain(
       'longer than'
+    )
+  })
+
+  it('measures the length in UTF-8 bytes, as the server does', () => {
+    // 201 UTF-16 code units, but 401 bytes.
+    expect(publicPathProblem(`/${'é'.repeat(200)}`)).toContain(
+      `longer than ${MAX_PUBLIC_PATH_LEN} bytes`
+    )
+    // 128 bytes: well inside the limit.
+    expect(publicPathProblem(`/${'é'.repeat(63)}`)).toBeNull()
+  })
+
+  it('refuses a control character anywhere in the path', () => {
+    for (const path of ['/api/\u0001hook', '/api/hook\u007f', '/api/\u0085x']) {
+      expect(publicPathProblem(path)).toContain('control character')
+    }
+  })
+
+  it('refuses the namespace Temps answers itself, and only that', () => {
+    for (const path of [
+      '/__temps',
+      '/__temps/preview/login',
+      '/__temps/preview/logout',
+      '/__temps/*',
+    ]) {
+      expect(publicPathProblem(path)).toContain('answered by Temps itself')
+    }
+    for (const path of [
+      '/__tempsx/hook',
+      '/api/__temps/hook',
+      '/__temps-app/*',
+    ]) {
+      expect(publicPathProblem(path)).toBeNull()
+    }
+  })
+})
+
+describe('publicPortProblem', () => {
+  it('takes any port when the sandbox declared none', () => {
+    expect(publicPortProblem(4000, [], [])).toBeNull()
+  })
+
+  it('names the declared ports when the port is not one of them', () => {
+    expect(publicPortProblem(4000, [3000, 8080], [])).toBe(
+      'Port 4000 is not one this sandbox declared (3000, 8080)'
+    )
+    expect(publicPortProblem(3000, [3000, 8080], [])).toBeNull()
+  })
+
+  it('at the rule limit, still lets an existing port change its paths', () => {
+    const full = Array.from({ length: MAX_PUBLIC_RULES }, (_, i) => 3000 + i)
+    expect(publicPortProblem(3000, [], full)).toBeNull()
+    expect(publicPortProblem(9999, [], full)).toContain(
+      `At most ${MAX_PUBLIC_RULES} ports`
+    )
+  })
+})
+
+describe('previewAccessFallback', () => {
+  it('names who can open the paths no rule covers', () => {
+    expect(previewAccessFallback('public')).toBe('anyone with the link')
+    expect(previewAccessFallback('password')).toBe('anyone with the password')
+    expect(previewAccessFallback('temps_login')).toBe(
+      'only you, signed in to Temps'
     )
   })
 })
@@ -121,6 +189,20 @@ describe('publicRuleFormSchema', () => {
         false
       )
     }
+  })
+
+  it('puts a port problem on the port field', () => {
+    const schema = makePublicRuleFormSchema({
+      declaredPorts: [3000],
+      rulePorts: [],
+    })
+    const result = schema.safeParse({ port: '4000', paths: '' })
+    expect(result.success).toBe(false)
+    if (!result.success) {
+      expect(result.error.issues[0]?.path).toEqual(['port'])
+      expect(result.error.issues[0]?.message).toContain('declared (3000)')
+    }
+    expect(schema.safeParse({ port: '3000', paths: '' }).success).toBe(true)
   })
 
   it('surfaces the path problem as the field message', () => {
