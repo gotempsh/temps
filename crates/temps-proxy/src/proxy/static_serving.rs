@@ -588,7 +588,14 @@ impl LoadBalancer {
             "eot" => "application/vnd.ms-fontobject",
             "pdf" => "application/pdf",
             "txt" | "log" => "text/plain; charset=utf-8",
+            "md" | "markdown" => "text/markdown; charset=utf-8",
+            "csv" => "text/csv; charset=utf-8",
             "xml" => "application/xml; charset=utf-8",
+            "webmanifest" => "application/manifest+json; charset=utf-8",
+            "avif" => "image/avif",
+            "wasm" => "application/wasm",
+            "mp4" => "video/mp4",
+            "webm" => "video/webm",
             "zip" => "application/zip",
             _ => "application/octet-stream",
         }
@@ -907,6 +914,44 @@ mod static_response_policy_tests {
             ),
             "public, max-age=0, must-revalidate"
         );
+    }
+
+    #[test]
+    fn common_static_types_are_not_served_as_octet_stream() {
+        for (path, content_type) in [
+            ("/SKILL.md", "text/markdown; charset=utf-8"),
+            ("/docs/guide.markdown", "text/markdown; charset=utf-8"),
+            ("/README.MD", "text/markdown; charset=utf-8"),
+            ("/data/export.csv", "text/csv; charset=utf-8"),
+            (
+                "/site.webmanifest",
+                "application/manifest+json; charset=utf-8",
+            ),
+            ("/images/hero.avif", "image/avif"),
+            ("/pkg/module_bg.wasm", "application/wasm"),
+            ("/media/intro.mp4", "video/mp4"),
+            ("/media/intro.webm", "video/webm"),
+            // Types that were already mapped keep their value.
+            ("/index.html", "text/html; charset=utf-8"),
+            ("/logo.svg", "image/svg+xml"),
+        ] {
+            assert_eq!(
+                LoadBalancer::infer_content_type(path),
+                content_type,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_and_missing_extensions_stay_octet_stream() {
+        for path in ["/download.bin", "/archive.7z", "/LICENSE", "/"] {
+            assert_eq!(
+                LoadBalancer::infer_content_type(path),
+                "application/octet-stream",
+                "{path}"
+            );
+        }
     }
 }
 

@@ -133,8 +133,13 @@ impl EdgeProxy {
             "eot" => "application/vnd.ms-fontobject",
             "map" => "application/json",
             "txt" => "text/plain; charset=utf-8",
+            "md" | "markdown" => "text/markdown; charset=utf-8",
+            "csv" => "text/csv; charset=utf-8",
             "xml" => "application/xml; charset=utf-8",
+            "webmanifest" => "application/manifest+json; charset=utf-8",
             "wasm" => "application/wasm",
+            "mp4" => "video/mp4",
+            "webm" => "video/webm",
             _ => "application/octet-stream",
         }
     }
@@ -633,5 +638,27 @@ mod tests {
             request.headers().get("Authorization").is_none(),
             "origin asset fetches must not expose the edge control-plane token to tenant-routed applications"
         );
+    }
+
+    #[test]
+    fn cached_assets_get_the_same_content_types_as_the_origin() {
+        // A cached response carries only the body, so the edge infers the
+        // type again; these must match temps-proxy's static serving.
+        for (path, content_type) in [
+            ("/assets/guide.md", "text/markdown; charset=utf-8"),
+            ("/assets/notes.markdown", "text/markdown; charset=utf-8"),
+            ("/static/data.csv", "text/csv; charset=utf-8"),
+            (
+                "/static/site.webmanifest",
+                "application/manifest+json; charset=utf-8",
+            ),
+            ("/assets/intro-1a2b3c.mp4", "video/mp4"),
+            ("/static/media/intro.webm", "video/webm"),
+            ("/assets/hero.avif", "image/avif"),
+            ("/assets/module_bg.wasm", "application/wasm"),
+            ("/assets/archive.bin", "application/octet-stream"),
+        ] {
+            assert_eq!(EdgeProxy::infer_content_type(path), content_type, "{path}");
+        }
     }
 }
