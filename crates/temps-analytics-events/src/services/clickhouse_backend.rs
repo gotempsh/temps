@@ -403,6 +403,48 @@ fn event_type_breakdown_sql(level_expr: &str) -> String {
     )
 }
 
+/// Build the `query_property_timeline` SQL. `interval`, `col`, `sentinel`
+/// and `count_sql` are fixed allowlisted strings. With
+/// `exclude_self_referrals` it takes one more bind, the site hosts, after the
+/// event-name filter's.
+fn property_timeline_sql(
+    interval: &str,
+    col: &str,
+    sentinel: &str,
+    count_sql: &str,
+    exclude_self_referrals: bool,
+) -> String {
+    let self_referral_clause = if exclude_self_referrals {
+        format!(
+            "AND {}",
+            crate::services::referrer_scope::CH_EXCLUDE_SELF_REFERRALS
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        r#"
+            SELECT
+                toUnixTimestamp64Milli(toDateTime64(toStartOfInterval(timestamp, {interval}), 3, 'UTC')) AS bucket_ms,
+                if({col} = '', '{sentinel}', {col}) AS value,
+                {count_sql} AS count
+            FROM events FINAL
+            WHERE project_id = ?
+              AND timestamp >= fromUnixTimestamp64Milli(?)
+              AND timestamp <= fromUnixTimestamp64Milli(?)
+              -- Same crawler gate as the breakdown, so the chart and the table
+              -- rendered next to it count the same population.
+              AND (? = 1 OR is_crawler = 0)
+              AND (? = 0 OR environment_id = ?)
+              AND (? = 0 OR deployment_id = ?)
+              AND (? = 0 OR event_name = ?)
+              {self_referral_clause}
+            GROUP BY bucket_ms, value
+            ORDER BY bucket_ms ASC, count DESC
+            "#
+    )
+}
+
 /// One `query_property_timeline` item. The referrer column groups on the raw
 /// empty key ([`property_column_expr`]); the "Direct" label is applied here,
 /// as in the breakdown, so both responses name the no-referrer bucket alike.
@@ -976,26 +1018,19 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
         let start_ms = to_unix_milli(q.range.start);
         let end_ms = to_unix_milli(q.range.end);
 
-        let sql = format!(
-            r#"
-            SELECT
-                toUnixTimestamp64Milli(toDateTime64(toStartOfInterval(timestamp, {interval}), 3, 'UTC')) AS bucket_ms,
-                if({col} = '', '{sentinel}', {col}) AS value,
-                {count_sql} AS count
-            FROM events FINAL
-            WHERE project_id = ?
-              AND timestamp >= fromUnixTimestamp64Milli(?)
-              AND timestamp <= fromUnixTimestamp64Milli(?)
-              -- Same crawler gate as the breakdown, so the chart and the table
-              -- rendered next to it count the same population.
-              AND (? = 1 OR is_crawler = 0)
-              AND (? = 0 OR environment_id = ?)
-              AND (? = 0 OR deployment_id = ?)
-              AND (? = 0 OR event_name = ?)
-            GROUP BY bucket_ms, value
-            ORDER BY bucket_ms ASC, count DESC
-            "#
+        // Same self-referral rule as the breakdown, so the referrer chart and
+        // the table beside it count the same events. No channel filter here.
+        let exclude_self_referrals = crate::services::referrer_scope::excludes_self_referrals(
+            is_referrer,
+            &crate::types::PropertyBreakdownFilters::default(),
         );
+        let site_hosts = crate::services::referrer_scope::load_site_hosts_if(
+            exclude_self_referrals,
+            self.db.as_ref(),
+            q.scope.project_id,
+        )
+        .await?;
+        let sql = property_timeline_sql(interval, col, sentinel, count_sql, exclude_self_referrals);
 
         #[derive(Row, Deserialize)]
         struct TimelineRow {
@@ -1004,7 +1039,7 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
             count: u64,
         }
 
-        let rows = self
+        let mut query = self
             .client
             .query(&sql)
             .bind(q.scope.project_id)
@@ -1017,7 +1052,16 @@ impl AnalyticsEvents for ClickHouseEventsBackend {
             .bind(dep_filter_flag)
             .bind(dep_filter_value)
             .bind(event_filter_flag)
-            .bind(&event_filter_value)
+            .bind(&event_filter_value);
+        if exclude_self_referrals {
+            query = query.bind(&site_hosts);
+        }
+        if let Some(size) =
+            crate::services::referrer_scope::ch_max_query_size_for(&sql, &site_hosts)
+        {
+            query = query.with_setting("max_query_size", size.to_string());
+        }
+        let rows = query
             .fetch_all::<TimelineRow>()
             .await
             .map_err(|e| ch_err("query_property_timeline", e))?;
@@ -3016,6 +3060,19 @@ mod tests {
         assert!(on.find("arrayExists").unwrap() < on.find("LIMIT ?").unwrap());
     }
 
+    #[test]
+    fn property_timeline_sql_self_referral_clause_is_opt_in_and_last() {
+        let on = property_timeline_sql("INTERVAL 1 HOUR", "referrer_hostname", "", "count()", true);
+        let off =
+            property_timeline_sql("INTERVAL 1 HOUR", "referrer_hostname", "", "count()", false);
+        assert!(on.contains("arrayExists"), "SQL:\n{on}");
+        assert!(!off.contains("arrayExists"), "SQL:\n{off}");
+        // One extra placeholder, bound after the event-name filter's.
+        assert_eq!(on.matches('?').count(), off.matches('?').count() + 1);
+        assert!(on.find("event_name = ?)").unwrap() < on.find("arrayExists").unwrap());
+        assert!(on.find("arrayExists").unwrap() < on.find("GROUP BY").unwrap());
+    }
+
     /// The referrer timeline groups on the raw empty key like the breakdown,
     /// so it must label that bucket "Direct" too; other columns pass through.
     #[test]
@@ -3411,7 +3468,13 @@ mod tests {
         many.extend(wildcard.clone());
         let backend = ClickHouseEventsBackend::new(
             Arc::clone(&client),
-            site_hosts_db(vec![(wildcard, Vec::new()), (Vec::new(), many)]),
+            // Breakdown, then timeline; each with the wildcard, then 20k hosts.
+            site_hosts_db(vec![
+                (wildcard.clone(), Vec::new()),
+                (Vec::new(), many.clone()),
+                (wildcard, Vec::new()),
+                (Vec::new(), many),
+            ]),
         );
         let spec = || {
             PropertyBreakdownSpec::new(
@@ -3445,28 +3508,34 @@ mod tests {
             );
         }
 
-        let timeline = backend
-            .query_property_timeline(PropertyTimelineSpec {
-                range: full_range(),
-                scope: project_scope(78),
-                event_name: None,
-                group_by_column: PropertyColumn::ReferrerHostname,
-                aggregation_level: "events".to_string(),
-                bucket_size: Some("1 hour".to_string()),
-                include_crawlers: false,
-            })
-            .await
-            .expect("timeline");
-        assert!(
-            timeline.items.iter().any(|i| i.value == "Direct"),
-            "{:?}",
-            timeline.items
-        );
-        assert!(
-            timeline.items.iter().all(|i| !i.value.is_empty()),
-            "{:?}",
-            timeline.items
-        );
+        // The timeline counts the same events as the breakdown: same-site
+        // referrers dropped, the empty key labelled "Direct".
+        for case in ["wildcard", "20k hosts"] {
+            let timeline = backend
+                .query_property_timeline(PropertyTimelineSpec {
+                    range: full_range(),
+                    scope: project_scope(78),
+                    event_name: None,
+                    group_by_column: PropertyColumn::ReferrerHostname,
+                    aggregation_level: "events".to_string(),
+                    bucket_size: Some("1 day".to_string()),
+                    include_crawlers: false,
+                })
+                .await
+                .unwrap_or_else(|e| panic!("{case}: timeline failed: {e}"));
+            let mut totals = std::collections::BTreeMap::<String, i64>::new();
+            for item in timeline.items {
+                *totals.entry(item.value).or_insert(0) += item.count;
+            }
+            assert_eq!(
+                totals,
+                std::collections::BTreeMap::from([
+                    ("Direct".to_string(), 1),
+                    ("search.example.invalid".to_string(), 1)
+                ]),
+                "{case}"
+            );
+        }
     }
 
     /// The pages under a referrer row count the same visitors as the row. No
