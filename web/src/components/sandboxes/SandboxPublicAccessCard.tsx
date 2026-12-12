@@ -219,7 +219,7 @@ export function SandboxPublicAccessCard({ sandboxId, disabled = false }: Props) 
                       />
                     </FormControl>
                     <FormDescription className="text-xs">
-                      One per line. A trailing <span className="font-mono">/*</span>{' '}
+                      One per line. A trailing <span className="font-mono">{'/*'}</span>{' '}
                       covers everything below it. Leave empty to make the whole
                       port public.
                     </FormDescription>
