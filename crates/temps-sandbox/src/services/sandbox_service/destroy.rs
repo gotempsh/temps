@@ -190,12 +190,35 @@ impl SandboxService {
     /// unreachable worker means (see [`DestroyMode`]). Otherwise the row is
     /// marked destroyed even when the container destroy fails, and the
     /// outcome says whether the container is confirmed gone.
+    ///
+    /// A row this call moves to destroyed is reported as `sandbox_destroyed`
+    /// (agent-run sandboxes, released through their run, are not). When two
+    /// destroys of the same row race, only the one whose update changed the
+    /// status reports it.
     pub(super) async fn destroy_row(
         &self,
         row: sandboxes::Model,
         force: bool,
         mode: DestroyMode<'_>,
     ) -> Result<ContainerOutcome, SandboxError> {
+        let event = row.agent_run_id.is_none().then(|| {
+            super::telemetry::destroyed(&row, super::telemetry::destroy_reason(&mode), Utc::now())
+        });
+        let (outcome, transitioned) = self.destroy_row_unreported(row, force, mode).await?;
+        if let (true, Some(event)) = (transitioned, event) {
+            self.report(event);
+        }
+        Ok(outcome)
+    }
+
+    /// [`Self::destroy_row`] without telemetry. The flag says whether this
+    /// call is the one that moved the row to destroyed.
+    async fn destroy_row_unreported(
+        &self,
+        row: sandboxes::Model,
+        force: bool,
+        mode: DestroyMode<'_>,
+    ) -> Result<(ContainerOutcome, bool), SandboxError> {
         let public_id_value = row.public_id.as_str();
         if let Some(run_id) = row.agent_run_id {
             let run = agent_runs::Entity::find_by_id(run_id)
@@ -212,7 +235,7 @@ impl SandboxService {
             return self
                 .release_for_agent_run(run_id, None)
                 .await
-                .map(|_| ContainerOutcome::Destroyed);
+                .map(|_| (ContainerOutcome::Destroyed, false));
         }
 
         // From here on a failure must not leave a row that can be extended
@@ -370,7 +393,7 @@ impl SandboxService {
         &self,
         row: &sandboxes::Model,
         destroyed: Result<(), AgentError>,
-    ) -> Result<ContainerOutcome, SandboxError> {
+    ) -> Result<(ContainerOutcome, bool), SandboxError> {
         self.finish_destroy_recording(row, destroyed, "destroyed", None)
             .await
     }
@@ -383,7 +406,7 @@ impl SandboxService {
         destroyed: Result<(), AgentError>,
         event_type: &str,
         detail: Option<serde_json::Value>,
-    ) -> Result<ContainerOutcome, SandboxError> {
+    ) -> Result<(ContainerOutcome, bool), SandboxError> {
         let public_id_value = row.public_id.as_str();
         let outcome = match destroyed {
             Ok(()) => ContainerOutcome::Destroyed,
@@ -412,7 +435,7 @@ impl SandboxService {
         // marked destroyed either way.
         self.remove_work_dir(public_id_value).await;
         self.record_event(row.id, event_type, detail).await;
-        self.mark_destroyed(row.id).await?;
+        let transitioned = self.mark_destroyed_if_live(row.id).await?;
 
         // Standalone snapshots may outlive their deleted sandbox without
         // retaining an internal identity. Managed application snapshots keep
@@ -431,7 +454,7 @@ impl SandboxService {
             }
         }
 
-        Ok(outcome)
+        Ok((outcome, transitioned))
     }
 
     /// Delete the host-side `/workspace` directory backing a destroyed

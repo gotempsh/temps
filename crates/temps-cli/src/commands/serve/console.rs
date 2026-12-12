@@ -182,7 +182,9 @@ fn capacity_tier_from_total_ram() -> Option<&'static str> {
 ///   provider connection (a key activation signal — git-push deploys are the
 ///   core workflow),
 /// - `capacity_tier`: a COARSE RAM band (never exact specs; see
-///   [`capacity_tier_from_total_ram`]).
+///   [`capacity_tier_from_total_ram`]),
+/// - the feature inventory: one count band per feature (sandboxes, DNS,
+///   domains, backups, monitors, flags, ...; see [`usage_inventory`]).
 ///
 /// Shared by `instance_started` and the periodic `instance_heartbeat` so both
 /// report the fleet snapshot identically. Each field is independent and
@@ -217,14 +219,16 @@ async fn build_instance_event(
         .map(|c| c > 0);
 
     let capacity_tier = capacity_tier_from_total_ram();
+    let inventory = usage_inventory::feature_inventory(db).await;
 
-    TelemetryEvent::new(kind)
+    let event = TelemetryEvent::new(kind)
         .with_opt("project_count", project_count.map(|c| c as i64))
         .with_opt("environment_count", environment_count.map(|c| c as i64))
         .with_opt("service_count", service_count.map(|c| c as i64))
         .with_opt("node_count", node_count.map(|c| c as i64))
         .with_opt("has_git_provider", has_git_provider)
-        .with_opt("capacity_tier", capacity_tier)
+        .with_opt("capacity_tier", capacity_tier);
+    inventory.apply(event)
 }
 
 /// Interval between anonymous `instance_heartbeat` events. Daily — the minimum
@@ -2384,6 +2388,8 @@ mod ai_secret_fields;
 mod api_docs;
 
 mod startup;
+
+mod usage_inventory;
 pub use startup::start_console_api;
 
 /// Test-only: the allowlists in `temps_ai_api_tools::allowlists` checked

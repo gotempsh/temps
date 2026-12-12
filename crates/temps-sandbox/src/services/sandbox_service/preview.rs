@@ -203,6 +203,7 @@ impl SandboxService {
             .resolve_for_no_wake(public_id_value, caller, SandboxAction::Read)
             .await?;
         let parts = self.preview_parts().await;
+        self.report_first_preview_url();
         Ok(parts.url_for(public_id_value, port))
     }
 
@@ -284,6 +285,7 @@ impl SandboxService {
             })),
         )
         .await;
+        self.report_first_preview_url();
         Ok((url, expires_at))
     }
 }

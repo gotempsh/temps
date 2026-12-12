@@ -13,11 +13,24 @@
 //!   (`anonymous_telemetry_enabled`, applied at runtime via
 //!   [`TelemetryService::apply_admin_preference`]),
 //! - sends each event as a fire-and-forget timed HTTP POST so a dead endpoint
-//!   never affects the running server.
+//!   never affects the running server,
+//! - removes, before anything leaves the process, every property the event's
+//!   contract does not allow ([`TelemetryEvent::enforce_contract`]),
+//! - bounds the sends in flight at [`MAX_IN_FLIGHT_SENDS`].
+//!
+//! # Drop policy
+//!
+//! `report()` never queues and never waits. At most [`MAX_IN_FLIGHT_SENDS`]
+//! POSTs run at once, each bounded by [`SEND_TIMEOUT`]; an event reported
+//! while that many are in flight is dropped and counted
+//! ([`TelemetryService::dropped_events`]). Under a dead or slow endpoint this
+//! caps telemetry at a few dozen idle tasks and sockets instead of one per
+//! event. Losing an event only undercounts a product metric; nothing on the
+//! instance depends on it.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -53,6 +66,11 @@ pub fn effective_enabled(env_opted_out: bool, admin_preference: Option<bool>) ->
 
 /// How long a single telemetry POST is allowed to take before being abandoned.
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Most telemetry POSTs in flight at once; see the module's drop policy.
+/// Normal volume is a handful of events per hour, so this is only reached
+/// when the endpoint stalls during a burst.
+pub const MAX_IN_FLIGHT_SENDS: usize = 32;
 
 #[derive(Error, Debug)]
 pub enum TelemetryInitError {
@@ -114,6 +132,45 @@ struct Inner {
     /// returns on a cheap set lookup and NEVER touches the DB again — so a busy
     /// instance pays no per-event cost on the analytics/AI/deploy hot paths.
     claimed: Mutex<HashSet<&'static str>>,
+    /// POSTs currently in flight (see [`MAX_IN_FLIGHT_SENDS`]).
+    in_flight: AtomicUsize,
+    /// Events dropped because [`MAX_IN_FLIGHT_SENDS`] were in flight.
+    dropped: AtomicU64,
+}
+
+/// Releases one in-flight slot when the send task ends, however it ends.
+struct InFlightSlot(Arc<Inner>);
+
+impl Drop for InFlightSlot {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl Inner {
+    /// Take an in-flight slot, or `None` when all are taken.
+    fn try_acquire_slot(self: &Arc<Self>) -> Option<InFlightSlot> {
+        let previous = self.in_flight.fetch_add(1, Ordering::AcqRel);
+        if previous >= MAX_IN_FLIGHT_SENDS {
+            self.in_flight.fetch_sub(1, Ordering::AcqRel);
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        Some(InFlightSlot(self.clone()))
+    }
+}
+
+/// Apply the event's property contract, logging (at debug, keys only) what
+/// was removed so a developer adding a property sees why it never arrives.
+fn enforce_contract(event: &mut TelemetryEvent) {
+    let violations = event.enforce_contract();
+    if !violations.is_empty() {
+        tracing::debug!(
+            event = %event.event_type,
+            dropped_keys = ?violations.dropped_keys,
+            "telemetry properties outside the event's contract were removed"
+        );
+    }
 }
 
 impl TelemetryService {
@@ -174,6 +231,8 @@ impl TelemetryService {
                 client,
                 db: Mutex::new(None),
                 claimed: Mutex::new(HashSet::new()),
+                in_flight: AtomicUsize::new(0),
+                dropped: AtomicU64::new(0),
             }),
         })
     }
@@ -337,10 +396,11 @@ impl TelemetryService {
     /// client timeout). Only for paths where the process is about to exit, such
     /// as a failed startup, where a fire-and-forget task would never run.
     /// Never returns an error: telemetry must not change the caller's outcome.
-    pub async fn send_now(&self, event: TelemetryEvent) {
+    pub async fn send_now(&self, mut event: TelemetryEvent) {
         if !self.is_enabled() {
             return;
         }
+        enforce_contract(&mut event);
         let payload = EventPayload {
             anonymous_id: &self.inner.anonymous_id,
             event_type: &event.event_type,
@@ -373,6 +433,12 @@ impl TelemetryService {
         }
     }
 
+    /// Events dropped since start because [`MAX_IN_FLIGHT_SENDS`] sends were
+    /// already in flight.
+    pub fn dropped_events(&self) -> u64 {
+        self.inner.dropped.load(Ordering::Relaxed)
+    }
+
     /// The stable anonymous id for this instance (exposed for diagnostics).
     pub fn anonymous_id(&self) -> &str {
         &self.inner.anonymous_id
@@ -381,10 +447,11 @@ impl TelemetryService {
 
 #[async_trait::async_trait]
 impl TelemetryReporter for TelemetryService {
-    fn report(&self, event: TelemetryEvent) {
+    fn report(&self, mut event: TelemetryEvent) {
         if !self.is_enabled() {
             return;
         }
+        enforce_contract(&mut event);
 
         if let Some(kind) = onboarding_milestone(&event) {
             // These actions happen after plugin initialization, with the DB
@@ -400,10 +467,19 @@ impl TelemetryReporter for TelemetryService {
         // point is to return immediately; all network work happens in a
         // detached task with its own timeout (the client is configured with
         // SEND_TIMEOUT).
+        let Some(slot) = self.inner.try_acquire_slot() else {
+            tracing::debug!(
+                event = %event.event_type,
+                max_in_flight = MAX_IN_FLIGHT_SENDS,
+                "telemetry event dropped: too many sends in flight"
+            );
+            return;
+        };
         let inner = self.inner.clone();
         let reporter = self.clone();
 
         tokio::spawn(async move {
+            let _slot = slot;
             // An admin may have turned telemetry off between `report()` and
             // this task running; honour that rather than send one more event.
             if !reporter.is_enabled() {
@@ -843,6 +919,200 @@ mod tests {
             }
         });
         (format!("http://{addr}/v1/events"), hits)
+    }
+
+    /// Like [`spawn_counting_sink`], but keeps each request body.
+    async fn spawn_recording_sink() -> (String, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind sink");
+        let addr = listener.local_addr().expect("sink addr");
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let recorded = bodies.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                // Read until the body declared by Content-Length has arrived.
+                let body = loop {
+                    if let Some(body) = complete_request_body(&buf) {
+                        break body;
+                    }
+                    match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break String::new(),
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                };
+                recorded.lock().unwrap().push(body);
+                let _ = socket
+                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        (format!("http://{addr}/v1/events"), bodies)
+    }
+
+    /// The body of a buffered HTTP request once all `Content-Length` bytes
+    /// of it have arrived; `None` while headers or body are still partial.
+    fn complete_request_body(buf: &[u8]) -> Option<String> {
+        let header_end = buf.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+        let headers = std::str::from_utf8(&buf[..header_end]).ok()?;
+        let length = headers
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, value)| value.trim().parse::<usize>().ok())?;
+        let body = buf.get(header_end..header_end + length)?;
+        Some(String::from_utf8_lossy(body).into_owned())
+    }
+
+    #[test]
+    fn the_sink_waits_for_the_declared_body_length() {
+        let partial = b"POST /v1/events HTTP/1.1\r\ncontent-length: 19\r\n\r\n{\"a\":{\"b\":1}";
+        assert_eq!(complete_request_body(partial), None);
+        let mut full = partial.to_vec();
+        full.extend_from_slice(b",\"c\":2}");
+        assert_eq!(
+            complete_request_body(&full).as_deref(),
+            Some("{\"a\":{\"b\":1},\"c\":2}")
+        );
+        assert_eq!(complete_request_body(b"POST / HTTP/1.1\r\nHost: x"), None);
+    }
+
+    async fn wait_for_bodies(bodies: &Arc<Mutex<Vec<String>>>, count: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while bodies.lock().unwrap().len() < count {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("sink received the events");
+    }
+
+    #[tokio::test]
+    async fn new_usage_event_is_sent_once_with_only_its_contract_properties() {
+        use temps_core::telemetry::usage::{
+            PlacementLabel, SandboxBackendLabel, SandboxCreated, SandboxEgressLabel,
+            SandboxLifecycleLabel, SandboxOrigin, SandboxSeed,
+        };
+        let dir = temp_dir();
+        let (endpoint, bodies) = spawn_recording_sink().await;
+        let svc = service_with_endpoint(&dir, &endpoint, false);
+
+        let event: TelemetryEvent = SandboxCreated {
+            backend: SandboxBackendLabel::Docker,
+            lifecycle: SandboxLifecycleLabel::Ephemeral,
+            origin: SandboxOrigin::Api,
+            seed: SandboxSeed::Git,
+            attached_to_project: false,
+            placement: PlacementLabel::ControlPlane,
+            egress: SandboxEgressLabel::Internet,
+            timeout_secs: 3600,
+        }
+        .into();
+        // A careless future call site attaches identifying values.
+        let event = event
+            .with("repository", "https://git.example.test/team/app")
+            .with("sandbox_name", "team-app-preview");
+        svc.report(event);
+        wait_for_bodies(&bodies, 1).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let bodies = bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 1, "fires exactly once");
+        let payload: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+        assert_eq!(payload["event_type"], "sandbox_created");
+        let keys: Vec<&str> = payload["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let allowed: Vec<&str> = TelemetryEventKind::SandboxCreated
+            .properties()
+            .unwrap()
+            .iter()
+            .map(|spec| spec.key)
+            .collect();
+        for key in &keys {
+            assert!(allowed.contains(key), "'{key}' is outside the allowlist");
+        }
+        assert_eq!(keys.len(), allowed.len());
+        assert!(!bodies[0].contains("example.test"));
+        assert!(!bodies[0].contains("team-app"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn new_usage_events_are_never_sent_when_disabled() {
+        use temps_core::telemetry::usage::{
+            DnsProviderAdded, DnsProviderKind, DnsRecordScopeLabel,
+        };
+        let dir = temp_dir();
+        let (endpoint, hits) = spawn_counting_sink().await;
+        let svc = service_with_endpoint(&dir, &endpoint, false);
+        svc.apply_admin_preference(Some(false));
+        svc.report(
+            DnsProviderAdded {
+                provider: DnsProviderKind::Cloudflare,
+                record_scope: DnsRecordScopeLabel::WholeZone,
+            }
+            .into(),
+        );
+        svc.report_once(
+            "sandbox_first_preview_url",
+            TelemetryEvent::new(TelemetryEventKind::SandboxFirstPreviewUrl),
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn sends_beyond_the_in_flight_cap_are_dropped_and_counted() {
+        let dir = temp_dir();
+        // Accepts connections and never answers, like a stalled endpoint.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1/events", listener.local_addr().unwrap());
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let keep = held.clone();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                keep.lock().unwrap().push(socket);
+            }
+        });
+        let svc = service_with_endpoint(&dir, &endpoint, false);
+        // `report` takes its slot synchronously, before any send task runs.
+        for _ in 0..MAX_IN_FLIGHT_SENDS + 8 {
+            svc.report(TelemetryEvent::new(TelemetryEventKind::InstanceHeartbeat));
+        }
+        assert_eq!(svc.dropped_events(), 8);
+        assert_eq!(
+            svc.inner.in_flight.load(Ordering::SeqCst),
+            MAX_IN_FLIGHT_SENDS
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn in_flight_slots_are_released_when_sends_finish() {
+        let dir = temp_dir();
+        let (endpoint, hits) = spawn_counting_sink().await;
+        let svc = service_with_endpoint(&dir, &endpoint, false);
+        for _ in 0..3 {
+            svc.report(TelemetryEvent::new(TelemetryEventKind::InstanceHeartbeat));
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while hits.load(Ordering::SeqCst) < 3 || svc.inner.in_flight.load(Ordering::SeqCst) > 0
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("slots released");
+        assert_eq!(svc.dropped_events(), 0);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn service_with_endpoint(dir: &Path, endpoint: &str, env_opt_out: bool) -> TelemetryService {

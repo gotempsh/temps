@@ -68,6 +68,7 @@ mod reconcile;
 mod records;
 mod retention;
 mod source_import;
+mod telemetry;
 mod temps_api;
 
 pub use access::{AccessibleSandbox, SandboxAccess, SandboxAction, SandboxCaller};
@@ -538,6 +539,9 @@ pub struct SandboxService {
     /// When each shared workspace change was last audited, so a busy
     /// collaborator is recorded without one audit row per file write.
     shared_change_audits: Arc<access::SharedChangeAudits>,
+    /// Anonymous product telemetry (see [`telemetry`]). Set once, after
+    /// every plugin has registered its services; nothing is reported before.
+    telemetry: Arc<std::sync::OnceLock<Arc<dyn temps_core::telemetry::TelemetryReporter>>>,
 }
 
 /// What must follow a recorded sandbox's new egress policy at once: the
@@ -672,6 +676,7 @@ impl SandboxService {
             api_tokens: Arc::new(std::sync::OnceLock::new()),
             audit: Arc::new(std::sync::OnceLock::new()),
             shared_change_audits: Arc::default(),
+            telemetry: Arc::new(std::sync::OnceLock::new()),
         }
     }
 

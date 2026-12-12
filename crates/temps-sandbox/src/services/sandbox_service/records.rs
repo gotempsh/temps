@@ -91,6 +91,24 @@ impl SandboxService {
         }
     }
 
+    /// Mark sandbox `id` destroyed unless it already is, and say whether this
+    /// call changed it: a live or `removal_pending` row moves to destroyed
+    /// once. Two destroys racing on the same row both succeed; only one of
+    /// them sees `true`, so `sandbox_destroyed` is reported once.
+    pub(super) async fn mark_destroyed_if_live(&self, id: i32) -> Result<bool, SandboxError> {
+        let changes = sandboxes::ActiveModel {
+            id: Set(id),
+            status: Set(row_status::DESTROYED.to_string()),
+            last_activity_at: Set(Utc::now()),
+            ..Default::default()
+        };
+        Ok(
+            row_status::update_when(self.db.as_ref(), changes, Expect::NotDestroyed)
+                .await?
+                .is_some(),
+        )
+    }
+
     /// Move `row` to [`row_status::REMOVAL_PENDING`] before its container is
     /// removed, so a failure between the removal and
     /// [`Self::mark_destroyed`] (a worker that does not answer in time, a
