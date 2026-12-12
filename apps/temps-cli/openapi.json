@@ -91557,7 +91557,8 @@
           "feature_activation",
           "ai",
           "configuration",
-          "health"
+          "health",
+          "sandboxes"
         ],
         "type": "string"
       },
@@ -91567,14 +91568,30 @@
           "category": {
             "$ref": "#/components/schemas/TelemetryEventCategory"
           },
+          "label": {
+            "description": "Short human-readable name, e.g. `Deploy succeeded`.",
+            "example": "Deploy succeeded",
+            "type": "string"
+          },
           "name": {
             "description": "Wire name, e.g. `deploy_succeeded`.",
             "example": "deploy_succeeded",
             "type": "string"
+          },
+          "properties": {
+            "description": "Every property the event may carry; anything else is removed before\nit is sent. `null` for an event whose properties are not catalogued\nyet (the forbidden keys are still removed from it).",
+            "items": {
+              "$ref": "#/components/schemas/TelemetryPropertyInfo"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "required": [
           "name",
+          "label",
           "category"
         ],
         "type": "object"
@@ -91620,6 +91637,47 @@
           "message"
         ],
         "type": "object"
+      },
+      "TelemetryPropertyInfo": {
+        "description": "One property an event may carry.",
+        "properties": {
+          "description": {
+            "description": "What the property says.",
+            "type": "string"
+          },
+          "key": {
+            "description": "Property key, e.g. `backend`.",
+            "example": "backend",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/TelemetryPropertyKind"
+          },
+          "values": {
+            "description": "Every value an `enum` or `bucket` property may take; empty otherwise.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "key",
+          "kind",
+          "values",
+          "description"
+        ],
+        "type": "object"
+      },
+      "TelemetryPropertyKind": {
+        "description": "What kind of value a property holds.",
+        "enum": [
+          "enum",
+          "boolean",
+          "bucket",
+          "count"
+        ],
+        "type": "string"
       },
       "TelemetryRelease": {
         "properties": {

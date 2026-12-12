@@ -369,6 +369,96 @@ mod tests {
         );
     }
 
+    /// `sandbox_destroyed` is reported once, when the row actually becomes
+    /// destroyed: not when it goes `removal_pending`, not by the pass that
+    /// still cannot finish it, and not again by a later pass.
+    #[tokio::test]
+    async fn a_pending_removal_is_reported_once_when_it_is_finished() {
+        use super::super::telemetry::tests::RecordingReporter;
+        let Some(db) = database().await else {
+            return;
+        };
+        let public_id = insert(&db, 1, "stopped", 30).await;
+        refuse_marking_destroyed(&db, 1).await;
+        let service = super::super::tests::preview_test_service_with_db(db.connection_arc());
+        let reporter = std::sync::Arc::new(RecordingReporter::default());
+        service.set_telemetry(reporter.clone());
+
+        service
+            .destroy_stopped_before(Utc::now() - chrono::Duration::days(7), None)
+            .await
+            .expect("retention pass");
+        assert_eq!(
+            status_of(&db, &public_id).await,
+            row_status::REMOVAL_PENDING
+        );
+        service.finish_pending_removals(None).await.expect("pass");
+        assert!(
+            reporter.events.lock().unwrap().is_empty(),
+            "nothing is reported while the row is only removal_pending"
+        );
+
+        allow_marking_destroyed(&db).await;
+        service.finish_pending_removals(None).await.expect("pass");
+        service.finish_pending_removals(None).await.expect("pass");
+        assert_eq!(status_of(&db, &public_id).await, row_status::DESTROYED);
+
+        let events = reporter.events.lock().unwrap();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].event_type, "sandbox_destroyed");
+        assert_eq!(events[0].properties["reason"], "pending_removal");
+        assert!(!serde_json::to_string(&events[0])
+            .unwrap()
+            .contains(&public_id));
+    }
+
+    /// A destroy that finishes in one go reports once, with its own reason,
+    /// and destroying the same sandbox again reports nothing more.
+    #[tokio::test]
+    async fn a_destroyed_sandbox_is_reported_once_across_repeated_destroys() {
+        use super::super::telemetry::tests::RecordingReporter;
+        let Some(db) = database().await else {
+            return;
+        };
+        let public_id = insert(&db, 1, "stopped", 30).await;
+        let service = super::super::tests::preview_test_service_with_db(db.connection_arc());
+        let reporter = std::sync::Arc::new(RecordingReporter::default());
+        service.set_telemetry(reporter.clone());
+
+        service
+            .destroy_sandbox(&public_id, SandboxCaller::Creator(OWNER))
+            .await
+            .expect("destroy");
+        assert_eq!(status_of(&db, &public_id).await, row_status::DESTROYED);
+        let again = service
+            .destroy_sandbox(&public_id, SandboxCaller::Creator(OWNER))
+            .await;
+        assert!(
+            again.is_err(),
+            "a destroyed sandbox is not found again: {again:?}"
+        );
+        // The row itself, destroyed a second time past the access check (as
+        // a destroy that loaded it before the first one finished would).
+        let row = row_of(&db, &public_id).await;
+        let repeated = service
+            .destroy_row(
+                row,
+                false,
+                DestroyMode::Single {
+                    worker_deadline: std::time::Duration::from_secs(5),
+                },
+            )
+            .await;
+        assert!(
+            matches!(repeated, Err(SandboxError::NotFound { .. })),
+            "{repeated:?}"
+        );
+
+        let events = reporter.events.lock().unwrap();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].properties["reason"], "user");
+    }
+
     /// The worker does not answer within the retention's deadline (its
     /// removal may still land later): the row is `removal_pending`, an
     /// extension is refused and does not take the sandbox out of reach, and

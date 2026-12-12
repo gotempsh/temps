@@ -227,6 +227,13 @@ impl TempsPlugin for SandboxPlugin {
             ) {
                 service.set_audit_logger(audit);
             }
+            // Optional: without the telemetry plugin nothing is reported.
+            if let (Some(service), Some(reporter)) = (
+                context.get_service::<SandboxService>(),
+                context.get_service::<dyn temps_core::telemetry::TelemetryReporter>(),
+            ) {
+                service.set_telemetry(reporter);
+            }
 
             // Recover live handles for any sandbox row still marked running.
             // Without this, a server restart leaves zombie DB rows whose

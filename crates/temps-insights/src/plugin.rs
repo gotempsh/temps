@@ -96,7 +96,10 @@ impl TempsPlugin for InsightsPlugin {
             // Event aggregates read from ClickHouse when it replicates them,
             // like the events plugin's own reads (ADR-126 D2).
             let events: Arc<dyn AnalyticsEvents> = match &clickhouse {
-                Some(client) => Arc::new(ClickHouseEventsBackend::new(Arc::new(client.clone()))),
+                Some(client) => Arc::new(ClickHouseEventsBackend::new(
+                    Arc::new(client.clone()),
+                    db.clone(),
+                )),
                 None => context.require_service::<AnalyticsEventsService>(),
             };
             let traffic: Arc<dyn RequestTraffic> = context.require_service::<ApiTrafficService>();

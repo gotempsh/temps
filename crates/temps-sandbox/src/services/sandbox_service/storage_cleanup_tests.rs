@@ -2973,6 +2973,93 @@ async fn eviction_gives_up_on_a_node_that_never_answers() {
     let _ = std::fs::remove_dir_all(&data_root);
 }
 
+/// A row the destroy marks destroyed is reported once, with why it went and
+/// where it ran, and nothing that identifies it.
+#[tokio::test]
+async fn a_destroyed_sandbox_is_reported_once_with_its_reason() {
+    use super::telemetry::tests::RecordingReporter;
+    let data_root = unique_data_root("destroy-telemetry");
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        // mark_removal_pending update (RETURNING)
+        .append_query_results([vec![row(PUBLIC_ID, None)]])
+        .append_query_results([vec![destroyed_event()]])
+        .append_query_results([vec![row(PUBLIC_ID, None)]])
+        .into_connection();
+    let (service, _) = build_service(db, FakeProvider::new(), data_root.clone());
+    let reporter = Arc::new(RecordingReporter::default());
+    service.set_telemetry(reporter.clone());
+    let gate = EvictionGate::new(std::time::Duration::from_secs(5));
+
+    service
+        .destroy_row(row(PUBLIC_ID, None), true, DestroyMode::Evict(&gate))
+        .await
+        .expect("the row is marked destroyed");
+
+    let events = reporter.events.lock().unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert_eq!(event.event_type, "sandbox_destroyed");
+    assert_eq!(event.properties["reason"], "node_eviction");
+    assert_eq!(event.properties["placement"], "control_plane");
+    assert_eq!(event.properties["lifecycle"], "ephemeral");
+    assert_eq!(event.properties["age_bucket"], "<1h");
+    let serialized = serde_json::to_string(event).unwrap();
+    assert!(!serialized.contains(PUBLIC_ID));
+    assert!(!serialized.contains("sbx-7"));
+    let _ = std::fs::remove_dir_all(&data_root);
+}
+
+/// When two destroys of one sandbox race, the one whose update finds the row
+/// already destroyed still succeeds but reports nothing, so a single removal
+/// is never counted twice.
+#[tokio::test]
+async fn a_destroy_that_loses_the_race_is_not_reported_again() {
+    use super::telemetry::tests::RecordingReporter;
+    let data_root = unique_data_root("destroy-telemetry-race");
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        // mark_removal_pending update (RETURNING): both racing destroys get here
+        .append_query_results([vec![row(PUBLIC_ID, None)]])
+        .append_query_results([vec![destroyed_event()]])
+        // The conditional update matched nothing: another call got there first.
+        .append_query_results([Vec::<sandboxes::Model>::new()])
+        .into_connection();
+    let (service, _) = build_service(db, FakeProvider::new(), data_root.clone());
+    let reporter = Arc::new(RecordingReporter::default());
+    service.set_telemetry(reporter.clone());
+    let gate = EvictionGate::new(std::time::Duration::from_secs(5));
+
+    service
+        .destroy_row(row(PUBLIC_ID, None), true, DestroyMode::Evict(&gate))
+        .await
+        .expect("a repeated destroy still succeeds");
+    assert!(reporter.events.lock().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&data_root);
+}
+
+/// A destroy that keeps the row (its worker did not answer) reports nothing.
+#[tokio::test]
+async fn a_kept_sandbox_is_not_reported_as_destroyed() {
+    use super::telemetry::tests::RecordingReporter;
+    let data_root = unique_data_root("destroy-telemetry-kept");
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        // mark_removal_pending update (RETURNING)
+        .append_query_results([vec![worker_row(3)]])
+        .append_query_results([Vec::<temps_entities::nodes::Model>::new()])
+        .into_connection();
+    let mut provider = FakeProvider::new();
+    provider.fail_destroy = true;
+    let (service, _) = build_service(db, provider, data_root.clone());
+    let reporter = Arc::new(RecordingReporter::default());
+    service.set_telemetry(reporter.clone());
+
+    service
+        .destroy_row(worker_row(3), false, single(1_000))
+        .await
+        .expect_err("an unreachable worker keeps the row");
+    assert!(reporter.events.lock().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&data_root);
+}
+
 /// A node that answered once is never written off because a later call
 /// was slow or unreachable; one that never answered is.
 #[test]

@@ -101,6 +101,17 @@ export const KNOWN_EVENT_TYPES = new Set([
   // Status page
   "status_page_published",
 
+  // Sandboxes
+  "sandbox_created",
+  "sandbox_create_failed",
+  "sandbox_destroyed",
+  "sandbox_first_preview_url",
+
+  // DNS
+  "dns_provider_added",
+  "dns_provider_validation_failed",
+  "dns_managed_domain_added",
+
   // Instance health — periodic aggregated error counts (ERROR logs by
   // target, console-API 5xx by route template, panics by source location).
   // Counts keyed by compile-time identifiers only; never error messages.

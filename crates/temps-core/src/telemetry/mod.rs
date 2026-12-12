@@ -24,6 +24,13 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub mod contract;
+pub mod usage;
+
+pub use contract::{
+    ContractViolations, TelemetryPropertyKind, TelemetryPropertySpec, FORBIDDEN_PROPERTY_KEYS,
+};
+
 /// Canonical set of product-telemetry event names.
 ///
 /// Kept as an enum (rather than free strings) so callsites can't typo an event
@@ -126,6 +133,26 @@ pub enum TelemetryEventKind {
     // ---- Status page ----
     StatusPagePublished,
 
+    // ---- Sandboxes ----
+    /// A sandbox create finished. See [`usage::SandboxCreated`].
+    SandboxCreated,
+    /// A sandbox create was refused or failed. See [`usage::SandboxCreateFailed`].
+    SandboxCreateFailed,
+    /// A sandbox was removed. See [`usage::SandboxDestroyed`].
+    SandboxDestroyed,
+    /// First sandbox preview URL handed out on this instance; no properties.
+    SandboxFirstPreviewUrl,
+
+    // ---- DNS ----
+    /// A DNS provider was saved. See [`usage::DnsProviderAdded`].
+    DnsProviderAdded,
+    /// DNS provider credentials failed their connection test. See
+    /// [`usage::DnsProviderValidationFailed`].
+    DnsProviderValidationFailed,
+    /// A zone was put under DNS provider management. See
+    /// [`usage::DnsManagedDomainAdded`].
+    DnsManagedDomainAdded,
+
     // ---- Instance health ----
     /// Periodic aggregated summary of internal errors on the instance (ERROR
     /// logs by target, console-API 5xx by route template, panics by source
@@ -199,6 +226,15 @@ impl TelemetryEventKind {
 
             Self::StatusPagePublished => "status_page_published",
 
+            Self::SandboxCreated => "sandbox_created",
+            Self::SandboxCreateFailed => "sandbox_create_failed",
+            Self::SandboxDestroyed => "sandbox_destroyed",
+            Self::SandboxFirstPreviewUrl => "sandbox_first_preview_url",
+
+            Self::DnsProviderAdded => "dns_provider_added",
+            Self::DnsProviderValidationFailed => "dns_provider_validation_failed",
+            Self::DnsManagedDomainAdded => "dns_managed_domain_added",
+
             Self::ErrorSummary => "error_summary",
         }
     }
@@ -269,7 +305,81 @@ impl TelemetryEventKind {
             | Self::EmailProviderConfigured
             | Self::StatusPagePublished => C::Configuration,
 
+            Self::SandboxCreated
+            | Self::SandboxCreateFailed
+            | Self::SandboxDestroyed
+            | Self::SandboxFirstPreviewUrl => C::Sandboxes,
+
+            Self::DnsProviderAdded
+            | Self::DnsProviderValidationFailed
+            | Self::DnsManagedDomainAdded => C::Domains,
+
             Self::ErrorSummary => C::Health,
+        }
+    }
+
+    /// Short human-readable name, for the disclosure page. Exhaustive, so a
+    /// new event cannot ship without one.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::InstanceStarted => "Server started",
+            Self::InstanceHeartbeat => "Daily check-in",
+            Self::InstanceSetupCompleted => "Setup completed",
+            Self::UpgradeCompleted => "Upgrade completed",
+            Self::UpgradeFailed => "Upgrade failed",
+            Self::WorkerNodeJoined => "Worker node joined",
+            Self::WorkerNodeJoinFailed => "Worker node join failed",
+            Self::DeployAttempted => "Deploy started",
+            Self::DeploySucceeded => "Deploy succeeded",
+            Self::DeployFailed => "Deploy failed",
+            Self::DeployCancelled => "Deploy cancelled",
+            Self::RollbackTriggered => "Rollback started",
+            Self::FirstDeploySucceeded => "First successful deploy",
+            Self::FirstDeployAttempted => "First deploy started",
+            Self::ProjectCreated => "Project created",
+            Self::FirstProjectCreated => "First project created",
+            Self::ProjectCreatedFromTemplate => "Project created from a template",
+            Self::EnvironmentCreated => "Environment created",
+            Self::ScaleToZeroConfigured => "Scale to zero configured",
+            Self::AutoDeployEnabled => "Automatic deploys turned on",
+            Self::AttackModeEnabled => "Attack mode turned on",
+            Self::GitProviderConnected => "Git provider connected",
+            Self::FirstGitProviderConnected => "First git provider connected",
+            Self::GitProviderConnectFailed => "Git provider connection failed",
+            Self::CustomDomainAdded => "Custom domain added",
+            Self::SslCertificateIssued => "Certificate issued",
+            Self::SslCertificateFailed => "Certificate failed",
+            Self::ServiceCreated => "Managed service created",
+            Self::ServiceClusterCreated => "Service cluster created",
+            Self::ServiceCreateFailed => "Managed service creation failed",
+            Self::PgMajorUpgradeCompleted => "PostgreSQL major upgrade completed",
+            Self::PgMajorUpgradeFailed => "PostgreSQL major upgrade failed",
+            Self::PitrRestoreTriggered => "Point-in-time restore started",
+            Self::BackupConfigured => "Backup schedule configured",
+            Self::BackupSucceeded => "Backup succeeded",
+            Self::BackupFailed => "Backup failed",
+            Self::RestoreSucceeded => "Restore succeeded",
+            Self::RestoreFailed => "Restore failed",
+            Self::AnalyticsFirstEventReceived => "First analytics event",
+            Self::SessionReplayFirstSession => "First session replay",
+            Self::ErrorTrackingFirstError => "First tracked error",
+            Self::AiGatewayFirstRequest => "First AI gateway request",
+            Self::AiSreConversationStarted => "AI assistant conversation started",
+            Self::AutofixerFixAccepted => "Suggested fix accepted",
+            Self::AutofixerFixRejected => "Suggested fix rejected",
+            Self::OidcProviderConfigured => "OIDC sign-in configured",
+            Self::ApiKeyCreated => "API key created",
+            Self::VulnerabilityScanTriggered => "Vulnerability scan started",
+            Self::EmailProviderConfigured => "Email provider configured",
+            Self::StatusPagePublished => "Status page published",
+            Self::SandboxCreated => "Sandbox created",
+            Self::SandboxCreateFailed => "Sandbox creation failed",
+            Self::SandboxDestroyed => "Sandbox removed",
+            Self::SandboxFirstPreviewUrl => "First sandbox preview link",
+            Self::DnsProviderAdded => "DNS provider added",
+            Self::DnsProviderValidationFailed => "DNS provider validation failed",
+            Self::DnsManagedDomainAdded => "DNS zone put under management",
+            Self::ErrorSummary => "Internal error summary",
         }
     }
 
@@ -327,6 +437,13 @@ impl TelemetryEventKind {
             Self::VulnerabilityScanTriggered,
             Self::EmailProviderConfigured,
             Self::StatusPagePublished,
+            Self::SandboxCreated,
+            Self::SandboxCreateFailed,
+            Self::SandboxDestroyed,
+            Self::SandboxFirstPreviewUrl,
+            Self::DnsProviderAdded,
+            Self::DnsProviderValidationFailed,
+            Self::DnsManagedDomainAdded,
             Self::ErrorSummary,
         ]
     }
@@ -345,7 +462,7 @@ pub enum TelemetryEventCategory {
     Projects,
     /// Git provider connections.
     Git,
-    /// Custom domains and TLS certificates.
+    /// Custom domains, TLS certificates and DNS providers.
     Domains,
     /// Managed services, backups and restores.
     Services,
@@ -357,6 +474,8 @@ pub enum TelemetryEventCategory {
     Configuration,
     /// Aggregated internal error counts.
     Health,
+    /// Sandbox creation and removal.
+    Sandboxes,
 }
 
 /// Version of the [`OperationFailureCode`] taxonomy. Sent with every failure
@@ -639,6 +758,9 @@ fn has_http_status(message: &str, code: u16) -> bool {
     })
 }
 
+/// Wire labels of [`duration_bucket`], shortest first.
+pub const DURATION_BUCKETS: &[&str] = &["<10s", "10s-1m", "1-5m", "5-30m", "30m-2h", ">2h"];
+
 /// Coarse duration band for operation events. Exact durations would let a
 /// long-running series be correlated across events, so only the band is sent.
 pub fn duration_bucket(duration: std::time::Duration) -> &'static str {
@@ -810,9 +932,9 @@ mod tests {
         // If a variant is added but not added to all(), as_str() on it will be
         // missing from the list and this length check is a cheap tripwire.
         // 38 events (34 initial + instance_heartbeat + project_created_from_template
-        // + error_summary + deploy_cancelled), plus 10 operation outcome events
-        // and 3 first-run funnel milestones.
-        assert_eq!(TelemetryEventKind::all().len(), 51);
+        // + error_summary + deploy_cancelled), plus 10 operation outcome events,
+        // 3 first-run funnel milestones, 4 sandbox events and 3 DNS events.
+        assert_eq!(TelemetryEventKind::all().len(), 58);
     }
 
     #[test]
