@@ -20,6 +20,12 @@ import {
   TEMPS_CLI_VERSION,
 } from './ai-onboarding'
 
+function commandsFor(origin: string) {
+  const commands = buildAiHarnessCommands(origin)
+  if (!commands) throw new Error('Expected a valid server origin')
+  return commands
+}
+
 const STUB_BUNX = 'bunx() { printf "BUNX %s\\n" "$*"; }'
 
 /**
@@ -28,7 +34,7 @@ const STUB_BUNX = 'bunx() { printf "BUNX %s\\n" "$*"; }'
  * the same stdin, line by line. `bunx` is stubbed to print its arguments.
  */
 function runConnect(shell: string, typedKey: string) {
-  const { connectCli } = buildAiHarnessCommands('https://temps.example.com')
+  const { connectCli } = commandsFor('https://temps.example.com')
   // The trailing line runs in the user's shell after the block: the key must
   // not be left behind there.
   const stdin = `${STUB_BUNX}\n${connectCli}\n${typedKey}\necho "AFTER[\${TEMPS_API_KEY-unset}]"\n`
@@ -54,7 +60,7 @@ const STUB_STTY =
  * (echo turned off), then interrupt it the way Ctrl-C does.
  */
 async function interruptAtPrompt(shell: string) {
-  const { connectCli } = buildAiHarnessCommands('https://temps.example.com')
+  const { connectCli } = commandsFor('https://temps.example.com')
   // `:` after the block keeps the shell from exec-ing the subshell in place,
   // so the subshell is a child process that can be signalled.
   const script = `${STUB_BUNX}\n${STUB_STTY}\n${connectCli}\n:\n`
@@ -92,10 +98,25 @@ const shells = ['bash', 'zsh'].map((name) => ({
 }))
 
 describe('AI harness onboarding commands', () => {
+  test('omits commands for invalid or unsupported origins', () => {
+    for (const origin of ['', 'null', 'file:///tmp', 'https://odd;host.test']) {
+      expect(buildAiHarnessCommands(origin)).toBeNull()
+    }
+  })
+
+  test('only the canonical origin reaches login, as a single shell word', () => {
+    const commands = commandsFor('https://[::1]:8443/setup/ai?tab=agent')
+    expect(commands.connectCli).toContain(
+      "login 'https://[::1]:8443' --api-key"
+    )
+    expect(commands.connectCli).toContain('--context 1')
+    expect(commands.verifyIdentity).toContain('--target-context 1 whoami')
+  })
+
   test('installs only the canonical Temps skill', () => {
-    expect(
-      buildAiHarnessCommands('https://temps.example.com').installSkill
-    ).toBe('bunx skills add gotempsh/temps --skill temps')
+    expect(commandsFor('https://temps.example.com').installSkill).toBe(
+      'bunx skills add gotempsh/temps --skill temps'
+    )
   })
 
   test('runs the CLI by the dist-tag of its channel, never an unpublished version', () => {
@@ -106,7 +127,7 @@ describe('AI harness onboarding commands', () => {
   })
 
   test('connects the pinned CLI without putting the API key in command text', () => {
-    const commands = buildAiHarnessCommands('https://temps.example.com/')
+    const commands = commandsFor('https://temps.example.com/')
 
     expect(commands.connectCli).toContain(
       `bunx @temps-sdk/cli@${TEMPS_CLI_VERSION} login https://temps.example.com`
@@ -119,7 +140,7 @@ describe('AI harness onboarding commands', () => {
   })
 
   test('never uses read -p, which zsh treats as a coprocess read', () => {
-    const { connectCli } = buildAiHarnessCommands('https://temps.example.com')
+    const { connectCli } = commandsFor('https://temps.example.com')
     expect(connectCli).not.toMatch(/read\s+-\w*p/)
   })
 
@@ -163,7 +184,7 @@ describe('AI harness onboarding commands', () => {
   }
 
   test('verifies the same explicit target context', () => {
-    const commands = buildAiHarnessCommands('http://localhost:3003')
+    const commands = commandsFor('http://localhost:3003')
 
     expect(commands.verifyIdentity).toBe(
       `bunx @temps-sdk/cli@${TEMPS_CLI_VERSION} --target-context localhost whoami`
