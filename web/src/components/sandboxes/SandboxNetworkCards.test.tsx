@@ -5,7 +5,10 @@ import { afterEach, expect, test } from 'bun:test'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render } from '@testing-library/react'
 import type { ReactNode } from 'react'
-import { getSandboxQueryKey } from '@/api/client/@tanstack/react-query.gen'
+import {
+  getSandboxQueryKey,
+  sandboxGetPublicAccessQueryKey,
+} from '@/api/client/@tanstack/react-query.gen'
 import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import { SandboxEgressCard } from './SandboxEgressCard'
@@ -51,6 +54,11 @@ test('preview access: saves the chosen mode with the allow-list', async () => {
       hasPassword={false}
     />
   )
+  // The public-access card shows the mode unruled paths follow.
+  const publicAccessKey = sandboxGetPublicAccessQueryKey({
+    path: { id: 'sbx_1' },
+  })
+  client.setQueryData(publicAccessKey, { rules: [] })
   const save = view.getByRole('button', { name: 'Save access' })
   expect(save.hasAttribute('disabled')).toBe(true)
 
@@ -63,6 +71,7 @@ test('preview access: saves the chosen mode with the allow-list', async () => {
 
   expect(body).toEqual({ access: 'public', allowed_cidrs: ['203.0.113.7'] })
   expect(client.getQueryState(detailKey)?.isInvalidated).toBe(true)
+  expect(client.getQueryState(publicAccessKey)?.isInvalidated).toBe(true)
   api.restore()
 })
 
