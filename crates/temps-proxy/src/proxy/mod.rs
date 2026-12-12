@@ -2910,14 +2910,15 @@ impl LoadBalancer {
                 // that happen to be present.
                 let _ = session.req_header_mut().remove_header("authorization");
 
-                // The Temps-login session grant is a credential for this
-                // preview: the sandbox never needs it, so it never sees it.
-                if let Some(stripped) = cookie_header.as_deref().and_then(|header| {
-                    crate::preview_auth::cookie_header_without(
-                        header,
-                        crate::ingress::PREVIEW_LOGIN_COOKIE_NAME,
-                    )
-                }) {
+                // The Temps-login session grant and the preview-password
+                // cookies are credentials for previews: the sandbox never
+                // needs them, so it never sees them. That includes another
+                // sandbox's password cookie, which a browser sends here on
+                // plain HTTP and a public rule would otherwise forward.
+                if let Some(stripped) = cookie_header
+                    .as_deref()
+                    .and_then(crate::preview_auth::cookie_header_without_preview_credentials)
+                {
                     let _ = session.req_header_mut().remove_header("cookie");
                     if !stripped.is_empty() {
                         session.req_header_mut().insert_header("cookie", stripped)?;

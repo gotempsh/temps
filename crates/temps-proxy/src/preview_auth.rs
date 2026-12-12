@@ -810,10 +810,30 @@ pub fn is_page_navigation(
 /// none, which is the common case: nothing to rewrite, nothing allocated.
 /// `Some("")` means no cookie is left and the header should be removed.
 pub fn cookie_header_without(cookie_header: &str, name: &str) -> Option<String> {
+    cookie_header_without_matching(cookie_header, |key| key == name)
+}
+
+/// `cookie_header` without the preview credentials a sandbox must never
+/// see: the Temps-login session grant and every preview-password cookie
+/// (`temps_preview_sbx_*`), whichever sandbox it unlocks. On plain HTTP
+/// the password cookie is scoped to the whole preview domain, so a browser
+/// sends sandbox A's to sandbox B; B's owner could otherwise replay it
+/// against A. `None` when there is nothing to strip.
+pub fn cookie_header_without_preview_credentials(cookie_header: &str) -> Option<String> {
+    cookie_header_without_matching(cookie_header, |key| {
+        key == crate::ingress::PREVIEW_LOGIN_COOKIE_NAME
+            || key.starts_with(PREVIEW_SANDBOX_COOKIE_PREFIX)
+    })
+}
+
+fn cookie_header_without_matching(
+    cookie_header: &str,
+    strip: impl Fn(&str) -> bool,
+) -> Option<String> {
     let named = |pair: &str| {
         pair.trim()
             .split_once('=')
-            .is_some_and(|(key, _)| key == name)
+            .is_some_and(|(key, _)| strip(key))
     };
     if !cookie_header.split(';').any(named) {
         return None;
@@ -2266,6 +2286,36 @@ mod tests {
         // A cookie whose name merely starts the same is someone else's.
         assert_eq!(
             cookie_header_without("temps_preview_login_x=1", "temps_preview_login"),
+            None
+        );
+    }
+
+    #[test]
+    fn every_preview_credential_is_stripped_before_forwarding() {
+        // Nothing to strip: nothing rewritten.
+        assert_eq!(
+            cookie_header_without_preview_credentials("a=1; session=abc"),
+            None
+        );
+        // The login grant, this sandbox's password cookie and another
+        // sandbox's (sent here on plain HTTP, where it is domain-wide) all
+        // go; the application's own cookies stay, in order.
+        assert_eq!(
+            cookie_header_without_preview_credentials(
+                "a=1; temps_preview_login=x; temps_preview_sbx_aaaaaaaaaaaaaaaa=p1; \
+                 session=abc; temps_preview_sbx_bbbbbbbbbbbbbbbb=p2"
+            )
+            .as_deref(),
+            Some("a=1; session=abc")
+        );
+        assert_eq!(
+            cookie_header_without_preview_credentials("temps_preview_sbx_aaaaaaaaaaaaaaaa=p1")
+                .as_deref(),
+            Some("")
+        );
+        // A cookie that only resembles one is the application's.
+        assert_eq!(
+            cookie_header_without_preview_credentials("temps_preview_login_x=1; temps_preview=2"),
             None
         );
     }
