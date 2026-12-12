@@ -1005,16 +1005,16 @@ impl PreviewRequest<'_> {
 /// 1. No such sandbox (or destroyed) → [`PreviewAuthOutcome::NotFound`].
 /// 2. A non-empty IP allow-list that does not contain the client address,
 ///    or an unknown address → [`PreviewAuthOutcome::IpDenied`].
-/// 2b. A `public_access` rule naming this port, or this port and path →
+/// 3. A `public_access` rule naming this port, or this port and path →
 ///    Allow, whatever the access mode, or
 ///    [`PreviewAuthOutcome::NotRunning`] when the sandbox cannot serve it.
 ///    A request no rule names goes on to the access mode unchanged.
-/// 3. `public` → Allow.
-/// 4. `password`: rate limited → RateLimited; a valid
+/// 4. `public` → Allow.
+/// 5. `password`: rate limited → RateLimited; a valid
 ///    `temps_preview_sbx_<hex>` cookie → Allow; otherwise LoginRequired
 ///    (the caller redirects to the password form). With no hash stored →
 ///    PasswordMissing.
-/// 5. `temps_login`: a valid `temps_preview_login` session grant for this
+/// 6. `temps_login`: a valid `temps_preview_login` session grant for this
 ///    sandbox and host → Allow; otherwise TempsLoginRequired.
 ///
 /// Note: this does NOT record a rate-limit failure for missing cookies —
