@@ -2568,6 +2568,21 @@ async fn process_git_push_event(
         return Ok(());
     }
 
+    // Check before environment resolution, timestamps and deployment creation.
+    // The planner checks again against the project it loads at execution time.
+    let deploy_caller = job.effective_deploy_caller();
+    if temps_core::docker_socket_grant::deploy_requires_instance_admin(
+        temps_core::docker_socket_grant::process_grant(),
+        &project.slug,
+        deploy_caller,
+    ) {
+        warn!(
+            project_id = project.id,
+            "Skipping Git deployment for a project with host Docker access. An instance administrator must trigger the deployment."
+        );
+        return Ok(());
+    }
+
     // Resolve the deploy target(s). A manual trigger that names an explicit
     // environment (`target_environment_id`) deploys to exactly that environment,
     // bypassing branch → environment matching. Otherwise (webhook push, or a
@@ -2838,19 +2853,8 @@ async fn process_git_push_event(
         }));
         JobProcessorService::send_post_commit_events(&queue, post_commit_events).await;
 
-        // ADR 045: a git push has no authenticated principal — it arrives from
-        // a provider webhook — so it deploys as the platform. What makes that
-        // safe is that the inputs it builds from are admin-controlled: on a
-        // project whose slug this control plane declares, the source
-        // repository fields and the runtime command are themselves
-        // instance-admin-only to change (see `ProjectService`). Without those
-        // guards a non-admin could repoint a granted project at their own
-        // repository and push, and this is where it would run as host root.
         let create_jobs_result = workflow_planner
-            .create_deployment_jobs(
-                deployment.id,
-                temps_core::docker_socket_grant::DeployCaller::Platform,
-            )
+            .create_deployment_jobs(deployment.id, deploy_caller)
             .await;
         let deployment_id = deployment.id;
 
@@ -5191,6 +5195,7 @@ mod tests {
             commit: "abc123".to_string(),
             project_id: 0,
             manual_trigger: false,
+            deploy_caller: temps_core::docker_socket_grant::DeployCaller::ProjectWriter,
             rollback_from_deployment_id: None,
             target_environment_id: None,
             recovery_of_deployment_id: None,
@@ -5653,6 +5658,7 @@ mod tests {
             commit: "abc123".to_string(),
             project_id: project.id,
             manual_trigger: true,
+            deploy_caller: temps_core::docker_socket_grant::DeployCaller::ProjectWriter,
             rollback_from_deployment_id: None,
             target_environment_id: target,
             recovery_of_deployment_id: None,
@@ -6206,6 +6212,7 @@ mod tests {
             commit: "abc123".into(),
             project_id: 1,
             manual_trigger: true,
+            deploy_caller: temps_core::docker_socket_grant::DeployCaller::ProjectWriter,
             rollback_from_deployment_id: None,
             target_environment_id: None,
             recovery_of_deployment_id: None,

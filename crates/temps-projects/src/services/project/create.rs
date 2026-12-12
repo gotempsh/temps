@@ -238,7 +238,7 @@ impl ProjectService {
             .ok_or_else(|| {
                 ProjectError::NotFound(format!("project {} has no environment", project.slug))
             })?;
-        self.queue_initial_deployment_job(&project, &environment)
+        self.queue_initial_deployment_job(&project, &environment, DeployCaller::ProjectWriter)
             .await
     }
 
@@ -707,7 +707,11 @@ impl ProjectService {
             );
 
             match self
-                .queue_initial_deployment_job(&project_found_db, &default_environment)
+                .queue_initial_deployment_job(
+                    &project_found_db,
+                    &default_environment,
+                    DeployCaller::from_instance_admin(caller.authority.may_claim_reserved_slug()),
+                )
                 .await
             {
                 Ok(()) => {
@@ -1438,6 +1442,7 @@ impl ProjectService {
         &self,
         project: &temps_entities::projects::Model,
         _environment: &temps_entities::environments::Model,
+        deploy_caller: DeployCaller,
     ) -> Result<(), ProjectError> {
         // Fetch the latest commit from the git provider if connection exists
         let commit_sha = if let Some(connection_id) = project.git_provider_connection_id {
@@ -1491,6 +1496,7 @@ impl ProjectService {
             // Initial deployment is a user-initiated event (project creation),
             // not a git webhook — bypass automatic_deploy.
             manual_trigger: true,
+            deploy_caller,
             rollback_from_deployment_id: None,
             // Infer the target from the branch at creation time (the default
             // environment tracks main_branch).

@@ -1018,10 +1018,8 @@ impl ProjectService {
                 "Project {} not found",
                 project_id
             )))?;
-        // ADR 045: arming automatic_deploy is what turns a plain git push
-        // into a deployment (`DeployCaller::Platform`, which the deploy gate
-        // does not refuse) -- the same mechanism the preview-environment and
-        // environment-settings guards close for their own trigger fields.
+        // Keep trigger settings admin-only on a granted project even though
+        // the deployment processor independently verifies the queued caller.
         self.guard_granted_project_write(
             &project.slug,
             "whether pushes deploy automatically",

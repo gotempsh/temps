@@ -258,6 +258,13 @@ fail-closed default, or `InstanceAdmin`) from `Platform` -- Temps' own
 failover/drain-reschedule code, which carries no attacker-chosen image or
 command and is deliberately exempt.
 
+A Git provider push has no deployment authority on a granted project, even
+when automatic deployment is enabled. An instance administrator must trigger
+deployment explicitly. The queue carries the caller established at submission
+and the processor checks it before creating work. Older queued Git requests
+without a caller can still deploy ordinary projects. Resubmit any pending
+granted-project requests as an administrator after upgrading the processors.
+
 The predicate is enforced at the two chokepoints every deployment-creation
 and exec path is structurally required to pass through --
 `WorkflowPlanner::create_deployment_jobs` (before any job row is written)
