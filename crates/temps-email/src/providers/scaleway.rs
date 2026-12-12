@@ -377,13 +377,20 @@ fn extract_spf_include(value: &str) -> Option<&str> {
     Some(&rest[..end])
 }
 
+/// Import requests and previously stored identities share this boundary.
+/// Build request paths only with the canonical UUID rendered by the parser.
+fn scaleway_domain_id(raw: &str) -> Result<uuid::Uuid, EmailError> {
+    uuid::Uuid::parse_str(raw)
+        .map_err(|_| EmailError::Scaleway("Invalid Scaleway domain UUID".to_owned()))
+}
+
 /// Verify that a Scaleway identity's own domain name matches the domain the
 /// caller asked for. Without this check, a stale or mistyped
 /// `provider_identity_id` (e.g. reused from a different domain) would
 /// silently bind DNS records and verification status computed for someone
 /// else's Scaleway identity to the requested domain.
 fn check_identity_domain_matches(
-    identity_id: &str,
+    identity_id: impl std::fmt::Display,
     identity_domain: &str,
     requested_domain: &str,
 ) -> Result<(), EmailError> {
@@ -516,6 +523,7 @@ impl EmailProvider for ScalewayProvider {
                 domain
             ))
         })?;
+        let identity_id = scaleway_domain_id(identity_id)?;
 
         // Confirm the UUID still belongs to this domain before triggering a
         // provider-side check against it — the check is a side-effecting call
@@ -618,6 +626,7 @@ impl EmailProvider for ScalewayProvider {
                 domain
             ))
         })?;
+        let identity_id = scaleway_domain_id(identity_id)?;
 
         // Get the domain status from Scaleway
         let response = self
@@ -766,6 +775,7 @@ impl EmailProvider for ScalewayProvider {
                 domain
             ))
         })?;
+        let identity_id = scaleway_domain_id(identity_id)?;
 
         // Deletion is destructive and irreversible, so confirm the UUID still
         // belongs to this domain before sending it — a stale or mistyped
@@ -964,6 +974,23 @@ impl EmailProvider for ScalewayProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn domain_paths_only_accept_uuid_identity_components() {
+        let id = scaleway_domain_id("A03EAB89-6456-4A2B-88D7-80FE5E806084").unwrap();
+        assert_eq!(id.to_string(), "a03eab89-6456-4a2b-88d7-80fe5e806084");
+        for invalid in [
+            "",
+            "not-a-uuid",
+            "domain/name",
+            "a03eab89-6456-4a2b-88d7-80fe5e806084?extra",
+        ] {
+            let error = scaleway_domain_id(invalid).unwrap_err();
+            assert!(
+                matches!(error, EmailError::Scaleway(ref message) if message == "Invalid Scaleway domain UUID")
+            );
+        }
+    }
 
     /// Build an `EmailError::SendFailed` as the live Scaleway `send()` path
     /// does for a given HTTP status, so we can assert retryability without a
