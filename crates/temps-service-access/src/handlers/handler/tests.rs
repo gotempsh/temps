@@ -489,6 +489,7 @@ fn sandbox() -> sandboxes::Model {
         preview_password_hint: None,
         preview_access: Default::default(),
         preview_allowed_cidrs: vec![],
+        public_access: Default::default(),
     }
 }
 #[tokio::test]

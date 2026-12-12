@@ -136,6 +136,23 @@ pub enum SandboxSnapshotError {
     Provider(#[from] AgentError),
 }
 
+/// The ports a sandbox has public-access rules for, for an error message.
+fn describe_public_ports(ports: &[u16]) -> String {
+    if ports.is_empty() {
+        return "It has no public-access rules at all; \
+                add one with POST /v1/sandboxes/{id}/public-access."
+            .to_string();
+    }
+    format!(
+        "It has rules for port(s) {}.",
+        ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
 #[derive(Error, Debug)]
 #[non_exhaustive]
 pub enum SandboxError {
@@ -235,6 +252,20 @@ pub enum SandboxError {
     /// path, etc.). Mapped to HTTP 400.
     #[error("Validation error: {message}")]
     Validation { message: String },
+
+    /// A single public-access rule was addressed by its port, and the
+    /// sandbox has no rule for that port. The message lists the ports that
+    /// do have one, so the caller can see what it meant to address.
+    /// Mapped to HTTP 404.
+    #[error(
+        "Sandbox {sandbox_id} has no public-access rule for port {port}. {}",
+        describe_public_ports(configured_ports)
+    )]
+    PublicAccessRuleNotFound {
+        sandbox_id: String,
+        port: u16,
+        configured_ports: Vec<u16>,
+    },
     #[error("Sandbox {sandbox_id} requested {requested} CPU cores on a host with {host} cores (allowed range 0.01 to {max})")]
     CpuLimit {
         sandbox_id: String,

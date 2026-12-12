@@ -5,12 +5,18 @@ use sea_orm::entity::prelude::*;
 use sea_orm::FromJsonQueryResult;
 use serde::{Deserialize, Serialize};
 use temps_core::DBDateTime;
-use temps_workload::SandboxEgressPolicy;
+use temps_workload::{SandboxEgressPolicy, SandboxPublicAccess};
 
 /// JSON column wrapper for a sandbox's egress policy. The default is
 /// `internet`, the column default too.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, FromJsonQueryResult)]
 pub struct StoredEgressPolicy(pub SandboxEgressPolicy);
+
+/// JSON column wrapper for which parts of a sandbox's preview need no
+/// credential. The default is no rule at all — the column default too — so
+/// `preview_access` decides every request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, FromJsonQueryResult)]
+pub struct StoredPublicAccess(pub SandboxPublicAccess);
 
 /// Standalone sandboxes created via the `/v1/sandbox` API — the temps
 /// counterpart to `@vercel/sandbox`. Separate from workspace sessions
@@ -141,9 +147,19 @@ pub struct Model {
     /// Client networks allowed to open the preview URLs, as normalised
     /// CIDRs (`203.0.113.0/24`, `2001:db8::/32`; a single address is a
     /// `/32` or `/128`). Checked before `preview_access`, whatever the
-    /// mode. Empty = any client address.
+    /// mode, and before `public_access`. Empty = any client address.
     #[serde(default)]
     pub preview_allowed_cidrs: Vec<String>,
+
+    /// Which parts of the preview need no credential at all, as one rule
+    /// per port: a rule with `paths` opens only those paths on that port,
+    /// a rule without opens the whole port. Everything else stays behind
+    /// `preview_access`. The default — no rules — is what every sandbox
+    /// did before this column existed. Set only by the sandbox's owner,
+    /// validated and enforced by `temps_workload::SandboxPublicAccess`.
+    #[serde(default)]
+    #[sea_orm(column_type = "JsonBinary")]
+    pub public_access: StoredPublicAccess,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -219,6 +235,7 @@ mod tests {
             preview_password_hint: None,
             preview_access: Default::default(),
             preview_allowed_cidrs: Vec::new(),
+            public_access: Default::default(),
             egress_policy: Default::default(),
             egress_recording: false,
             lifecycle: "workspace".into(),
@@ -280,6 +297,7 @@ mod tests {
             preview_password_hint: None,
             preview_access: Default::default(),
             preview_allowed_cidrs: Vec::new(),
+            public_access: Default::default(),
         };
 
         let json = serde_json::to_string(&sandbox).expect("serializes");

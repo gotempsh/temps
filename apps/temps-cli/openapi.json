@@ -71108,6 +71108,93 @@
         ],
         "type": "object"
       },
+      "PublicAccessResponse": {
+        "description": "A sandbox's public-access rules.",
+        "properties": {
+          "declared_ports": {
+            "description": "The ports the sandbox declared when it was created. A rule may only\nname one of these; empty means the sandbox declared none and any\nport is accepted.",
+            "items": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "id": {
+            "description": "Sandbox public id (`sbx_...`).",
+            "type": "string"
+          },
+          "preview_access": {
+            "$ref": "#/components/schemas/SandboxPreviewAccess",
+            "description": "The mode every path **not** named by a rule is still gated by."
+          },
+          "preview_allowed_cidrs": {
+            "description": "Client networks allowed to open the preview URLs. Checked before the\nrules below, so it restricts public paths too. Empty = any address.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "rules": {
+            "description": "The rules, sorted by port. Empty = nothing is public.",
+            "items": {
+              "$ref": "#/components/schemas/PublicAccessRuleResponse"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "preview_access",
+          "preview_allowed_cidrs",
+          "declared_ports",
+          "rules"
+        ],
+        "type": "object"
+      },
+      "PublicAccessRuleResponse": {
+        "description": "One port's rule, with the address it applies to.",
+        "properties": {
+          "paths": {
+            "description": "The public paths, or `null` when the whole port is public.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "port": {
+            "description": "The port inside the sandbox.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "public_urls": {
+            "description": "The addresses this rule makes public, ready to paste into whatever\nwill call them. A whole-port rule reports one entry ending in `/*`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "url": {
+            "description": "The port's preview address. Stable for the sandbox's whole life: it\nis derived from the sandbox's public id, so restarting, pausing and\nresuming never change it.",
+            "type": "string"
+          },
+          "whole_port": {
+            "description": "Whether every path on this port is public.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "port",
+          "whole_port",
+          "url",
+          "public_urls"
+        ],
+        "type": "object"
+      },
       "PublicComponentStatus": {
         "description": "Current state of a public component (one selected monitor), or of the page\nas a whole.",
         "enum": [
@@ -71895,6 +71982,33 @@
           "in_progress"
         ],
         "type": "string"
+      },
+      "PublicPortRule": {
+        "additionalProperties": false,
+        "description": "One port's public surface.",
+        "properties": {
+          "paths": {
+            "description": "The public paths on that port. Omitted (or `null`) makes the whole\nport public; an empty list is refused, since it reads either way.\n\nEach entry is an exact path (`/api/hook`) or a prefix ending in\n`/*` (`/api/events/*`), which matches the prefix itself and anything\nbelow it, never a longer sibling name.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "port": {
+            "description": "The port inside the workload this rule is about, 1-65535.",
+            "example": 3000,
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "port"
+        ],
+        "type": "object"
       },
       "PublicPresetResponse": {
         "description": "Response for preset detection",
@@ -74581,6 +74695,23 @@
             "description": "At most 50; the first match wins.",
             "items": {
               "$ref": "#/components/schemas/OwnershipRuleRequest"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "rules"
+        ],
+        "type": "object"
+      },
+      "ReplacePublicAccessBody": {
+        "additionalProperties": false,
+        "description": "Request body for `PUT /v1/sandboxes/{id}/public-access`: the complete\nnew rule list. Required, because the call replaces the whole setting —\nan omitted member could never be read as \"clear it\". Send\n`{\"rules\": []}` to make nothing public.",
+        "properties": {
+          "rules": {
+            "description": "At most 20 rules, at most one per port. A rule's `paths` may hold at\nmost 20 patterns of at most 256 characters; omit `paths` to make the\nwhole port public.",
+            "items": {
+              "$ref": "#/components/schemas/PublicPortRule"
             },
             "type": "array"
           }
@@ -85510,6 +85641,37 @@
         "required": [
           "mode",
           "cidrs"
+        ],
+        "type": "object"
+      },
+      "SetPublicPortRuleBody": {
+        "additionalProperties": false,
+        "description": "Request body for `POST /v1/sandboxes/{id}/public-access`: one port's\nrule, replacing that port's rule if it had one and leaving every other\nport alone.",
+        "properties": {
+          "paths": {
+            "description": "The public paths on that port. Omit (or send `null`) to make the\nwhole port public; an empty list is refused, since it reads both\nways.",
+            "example": [
+              "/api/hook",
+              "/api/events/*"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "port": {
+            "description": "The port inside the sandbox, 1-65535. When the sandbox declared its\nports, this must be one of them.",
+            "example": 3000,
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "port"
         ],
         "type": "object"
       },
@@ -220433,6 +220595,249 @@
           }
         ],
         "summary": "Attach a project to a sandbox created without one.",
+        "tags": [
+          "Sandboxes"
+        ],
+        "x-maturity": "experimental"
+      }
+    },
+    "/v1/sandboxes/{id}/public-access": {
+      "get": {
+        "operationId": "sandbox_get_public_access",
+        "parameters": [
+          {
+            "description": "Sandbox public id (`sbx_...`)",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PublicAccessResponse"
+                }
+              }
+            },
+            "description": "The sandbox's public-access rules"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Sandbox not found"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Read which parts of the sandbox's preview need no credential, and the\naddress of each.",
+        "tags": [
+          "Sandboxes"
+        ],
+        "x-maturity": "experimental"
+      },
+      "post": {
+        "operationId": "sandbox_set_public_port_rule",
+        "parameters": [
+          {
+            "description": "Sandbox public id (`sbx_...`)",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetPublicPortRuleBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PublicAccessResponse"
+                }
+              }
+            },
+            "description": "The port's rule was set"
+          },
+          "400": {
+            "description": "An invalid rule: a port the sandbox does not declare, a path that is `/` or `/*`, a misplaced `*`, or more rules or paths than allowed"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Sandbox not found"
+          },
+          "409": {
+            "description": "The sandbox is managed by an agent run"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Make one port — or named paths on it — public, leaving the other ports\nalone. Replaces that port's rule when it already had one.",
+        "tags": [
+          "Sandboxes"
+        ],
+        "x-maturity": "experimental"
+      },
+      "put": {
+        "description": "The proxy applies the change within 30 seconds (its sandbox lookup\ncache). `{\"rules\": []}` puts the whole preview back behind\n`preview_access`.",
+        "operationId": "sandbox_replace_public_access",
+        "parameters": [
+          {
+            "description": "Sandbox public id (`sbx_...`)",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReplacePublicAccessBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PublicAccessResponse"
+                }
+              }
+            },
+            "description": "Public access replaced"
+          },
+          "400": {
+            "description": "An invalid rule: a port the sandbox does not declare, a path that is `/` or `/*`, a misplaced `*`, or more rules or paths than allowed"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Sandbox not found"
+          },
+          "409": {
+            "description": "The sandbox is managed by an agent run"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Replace every public-access rule.",
+        "tags": [
+          "Sandboxes"
+        ],
+        "x-maturity": "experimental"
+      }
+    },
+    "/v1/sandboxes/{id}/public-access/{port}": {
+      "delete": {
+        "operationId": "sandbox_remove_public_port_rule",
+        "parameters": [
+          {
+            "description": "Sandbox public id (`sbx_...`)",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The port whose rule to remove",
+            "in": "path",
+            "name": "port",
+            "required": true,
+            "schema": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PublicAccessResponse"
+                }
+              }
+            },
+            "description": "The port's rule was removed"
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "403": {
+            "description": "Insufficient permissions"
+          },
+          "404": {
+            "description": "Sandbox not found, or it has no rule for that port"
+          },
+          "409": {
+            "description": "The sandbox is managed by an agent run"
+          },
+          "500": {
+            "description": "Internal server error"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ],
+        "summary": "Remove one port's rule, putting that port back behind\n`preview_access`.",
         "tags": [
           "Sandboxes"
         ],

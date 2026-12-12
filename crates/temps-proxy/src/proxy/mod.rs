@@ -822,6 +822,12 @@ fn preview_next_from_query(query: Option<&str>) -> String {
     sanitize_next(&next)
 }
 
+/// `Retry-After` on the 503 for a public address of a sandbox that is not
+/// running. Short, because resuming a sandbox takes seconds, and a sender
+/// that honours it then delivers without a human noticing. A sender that
+/// ignores it still has its own retry schedule to fall back on.
+const PREVIEW_NOT_RUNNING_RETRY_AFTER: &str = "5";
+
 /// When a request Shield would challenge but that cannot show the page (an
 /// API call, a POST) may retry (ADR 066, D7): by then the visitor may have
 /// loaded a page and earned a clearance.
@@ -2844,6 +2850,7 @@ impl LoadBalancer {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let request = PreviewRequest {
+            path: &ctx.path,
             client_ip,
             cookie_header: cookie_header.as_deref(),
             grants: crate::ingress::GrantFacts {
@@ -2995,6 +3002,42 @@ impl LoadBalancer {
             PreviewAuthOutcome::NotFound { host } => {
                 debug!(target = %host.label(), "preview-auth: sandbox not found");
                 write_preview_not_found(session, ctx).await
+            }
+            // A public rule admits the request, but the sandbox cannot
+            // serve it. The caller is, by construction, one that holds no
+            // cookie and cannot sign in, so it gets the one answer it can
+            // act on: a retryable 503 naming the state. Never a 200 the
+            // sandbox never saw.
+            PreviewAuthOutcome::NotRunning { host, status } => {
+                info!(
+                    target = %host.label(),
+                    port = host.port,
+                    status = %status,
+                    "preview-auth: a public rule admits this request, but the sandbox \
+                     is not running"
+                );
+                let body = format!(
+                    "This address is public, but sandbox sbx_{} is {} and cannot serve \
+                     the request. Resume it and retry.\n",
+                    host.hex, status
+                );
+                let mut response = ResponseHeader::build(StatusCode::SERVICE_UNAVAILABLE, None)?;
+                response.insert_header("Retry-After", PREVIEW_NOT_RUNNING_RETRY_AFTER)?;
+                response.insert_header("Cache-Control", "no-store")?;
+                response.insert_header("X-Request-ID", &ctx.request_id)?;
+                response.insert_header("Content-Type", "text/plain; charset=utf-8")?;
+                response.insert_header("Content-Length", body.len().to_string())?;
+                let head_only = ctx.method == "HEAD";
+                session
+                    .write_response_header(Box::new(response), head_only)
+                    .await?;
+                if !head_only {
+                    session
+                        .write_response_body(Some(Bytes::from(body)), true)
+                        .await?;
+                }
+                ctx.routing_status = "preview_public_not_running".to_string();
+                Ok(true)
             }
             PreviewAuthOutcome::IpDenied { host, client_ip } => {
                 info!(

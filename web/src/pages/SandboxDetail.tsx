@@ -101,6 +101,7 @@ import {
 import { useAuth } from '@/contexts/AuthContext-shared'
 import { SandboxPreviewPasswordCard } from '@/components/sandboxes/SandboxPreviewPasswordCard'
 import { SandboxPreviewAccessCard } from '@/components/sandboxes/SandboxPreviewAccessCard'
+import { SandboxPublicAccessCard } from '@/components/sandboxes/SandboxPublicAccessCard'
 import { SandboxEgressCard } from '@/components/sandboxes/SandboxEgressCard'
 import { sandboxEgress } from '@/components/workloads/egress-recording'
 import { OutboundActivityCard } from '@/components/workloads/OutboundActivityCard'
@@ -1093,6 +1094,10 @@ export default function SandboxDetail() {
                           hint={sandbox.preview_password_hint ?? undefined}
                           shared={Boolean(sandbox.shared)}
                           hasPassword={hasPreviewPassword(sandbox)}
+                          disabled={destroyed || Boolean(sandbox.shared)}
+                        />
+                        <SandboxPublicAccessCard
+                          sandboxId={sandbox.id}
                           disabled={destroyed || Boolean(sandbox.shared)}
                         />
                       </div>
