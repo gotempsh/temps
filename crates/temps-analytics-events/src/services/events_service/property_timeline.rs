@@ -286,9 +286,15 @@ mod tests {
         use crate::types::PropertyColumn;
         use sea_orm::ConnectionTrait;
 
-        let Ok(test_db) = temps_test_utils::TestDatabase::with_migrations().await else {
-            println!("Database not available, skipping test");
-            return;
+        // Skip only when no container runtime is reachable; a database that
+        // starts but fails to migrate must fail the test, not pass it unrun.
+        let test_db = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(e) if temps_test_utils::is_container_runtime_unavailable(&e.to_string()) => {
+                println!("SKIPPED: no container runtime, this test asserted NOTHING: {e}");
+                return;
+            }
+            Err(e) => panic!("test database setup failed: {e:#}"),
         };
         let db = test_db.connection_arc();
         let (project, production, _, visitor) =
