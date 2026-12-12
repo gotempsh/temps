@@ -267,7 +267,8 @@ mod tests {
         ]
     }
 
-    /// The SQL of every statement the service ran, values inlined.
+    /// The SQL of every statement the service ran, values inlined, with the
+    /// quotes inside string literals unescaped so JSON reads as written.
     fn statements(db: Arc<DatabaseConnection>) -> Vec<String> {
         let Ok(db) = Arc::try_unwrap(db) else {
             panic!("the service still holds the connection");
@@ -275,7 +276,7 @@ mod tests {
         db.into_transaction_log()
             .into_iter()
             .flat_map(|txn| txn.statements().to_vec())
-            .map(|statement| statement.to_string())
+            .map(|statement| statement.to_string().replace("\\\"", "\""))
             .collect()
     }
 

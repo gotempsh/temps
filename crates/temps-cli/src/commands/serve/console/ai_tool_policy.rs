@@ -489,6 +489,11 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "remove_team_member",
             "revoke_direct_access",
             "revoke_project_access",
+            // Public-access rules let anonymous callers past a sandbox's
+            // preview wall.
+            "sandbox_remove_public_port_rule",
+            "sandbox_replace_public_access",
+            "sandbox_set_public_port_rule",
             "set_egress_policy",
             "set_profile",
             "update_compose_security",
@@ -951,6 +956,10 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
             "get_edge_rule",
             "list_edge_rules",
         ],
+    ),
+    (
+        "reads which sandbox ports and paths anonymous callers may reach; withheld with the writes that change them (above) until reviewed for the assistant",
+        &["sandbox_get_public_access"],
     ),
     (
         "inbound webhook or machine endpoint, not an operator action",

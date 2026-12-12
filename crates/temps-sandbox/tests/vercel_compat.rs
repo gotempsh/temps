@@ -119,6 +119,10 @@ fn expected_sdk_paths() -> Vec<&'static str> {
         // Directory listing and preview access checks (temps extensions).
         "/v1/sandboxes/{id}/fs/list",
         "/v1/sandboxes/{id}/preview-access",
+        // Ports and paths of the previews that skip the preview wall
+        // (temps extension).
+        "/v1/sandboxes/{id}/public-access",
+        "/v1/sandboxes/{id}/public-access/{port}",
         // Attaching a project to a sandbox created without one (temps
         // extension).
         "/v1/sandboxes/{id}/project",
