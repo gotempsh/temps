@@ -101,6 +101,7 @@ members = [
     "crates/temps-vulnerability-scanner",
     "crates/temps-kv",
     "crates/temps-flags",
+    "crates/temps-public-reach",
     "crates/temps-surveys",
     "crates/temps-insights",
     "crates/temps-workflows",

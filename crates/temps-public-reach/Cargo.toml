@@ -1,0 +1,41 @@
+# SPDX-FileCopyrightText: 2024-2026 Temps Contributors
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = "temps-public-reach"
+version.workspace = true
+edition.workspace = true
+description = "Public reachability: the observer that connects back to an instance on ports 80/443, and the instance's measurement, one-time challenges and capability API"
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+temps-core = { path = "../temps-core" }
+temps-authz = { path = "../temps-authz" }
+temps-config = { path = "../temps-config" }
+
+axum.workspace = true
+hyper.workspace = true
+hyper-util = { workspace = true, features = ["tokio", "service", "http1", "server"] }
+reqwest.workspace = true
+rustls.workspace = true
+tokio = { workspace = true, features = ["net", "time", "sync", "io-util", "macros"] }
+tokio-rustls.workspace = true
+futures-util.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+url.workspace = true
+utoipa = { workspace = true, features = ["chrono"] }
+
+[dev-dependencies]
+temps-entities = { path = "../temps-entities" }
+tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
+tower.workspace = true
+rcgen.workspace = true
+
+[lints]
+workspace = true

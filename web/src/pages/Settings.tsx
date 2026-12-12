@@ -8,6 +8,7 @@ import { Button, Disclosure, Field, FormErrors, SaveRow } from '@temps-sdk/ds'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { CloudSuppliedUrlNote } from '@/components/settings/CloudSuppliedUrlNote'
 import { ControlPlaneReachSummary } from '@/components/settings/ControlPlaneReachSummary'
+import { PublicReachSection } from '@/components/settings/PublicReachSection'
 import { SettingsSection } from '@/components/ui/settings-section'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -125,6 +126,17 @@ function PublicIngressSummary({
 }
 
 export function Settings() {
+  return (
+    <div className="space-y-10">
+      <InstanceSettingsForm />
+      <div className="max-w-5xl">
+        <PublicReachSection />
+      </div>
+    </div>
+  )
+}
+
+function InstanceSettingsForm() {
   const { setBreadcrumbs } = useBreadcrumbs()
   const { data: settings, isLoading, error, refetch } = useSettingsPage()
   const updateSettings = useUpdateSettings()

@@ -57,6 +57,14 @@ pub struct AppSettings {
     /// [`AppSettings::effective_public_ingress_url`].
     #[serde(default)]
     pub public_ingress_url: Option<String>,
+    /// Base URL of the reachability observer that tells this instance
+    /// whether the internet reaches it on ports 80 and 443 (#2003). `None`
+    /// (the default) means no observer is configured, and reachability is
+    /// reported as unmeasured. Written only through
+    /// `PUT /system/public-reach/observer`, which validates it; the generic
+    /// settings save keeps the stored value.
+    #[serde(default)]
+    pub reach_observer_url: Option<String>,
     pub preview_domain: String,
     /// What a hostname under `preview_domain` that no application uses
     /// answers: a 404, or the console for the hosts listed here.
@@ -2587,6 +2595,7 @@ impl Default for AppSettings {
             external_url: None,
             internal_url: None,
             public_ingress_url: None,
+            reach_observer_url: None,
             preview_domain: DEFAULT_LOCAL_DOMAIN.to_string(),
             unrouted_hosts: UnroutedHostSettings::default(),
             environment_hostname_template: None,

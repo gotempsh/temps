@@ -20,6 +20,7 @@ Apply [the CLI runtime and safety contract](../cli-runtime.md) before executing 
 - [`settings public-ingress`](#settings-public-ingress)
 - [`settings refresh-routes`](#settings-refresh-routes)
 - [`settings weekly-digest`](#settings-weekly-digest)
+- [`settings reachability`](#settings-reachability)
 - [`settings onboarding`](#settings-onboarding)
 - [`settings oidc`](#settings-oidc)
 
@@ -43,6 +44,7 @@ Manage platform settings
 - `public-ingress` - Show where third parties (webhooks, email tracking) call back into Temps, and whether it is reachable
 - `refresh-routes` - Rebuild the proxy route table now instead of waiting for the next change
 - `weekly-digest` - Generate and send the weekly digest now
+- `reachability` - Whether the internet reaches this server on ports 80 and 443
 - `onboarding` - Onboarding commands
 - `oidc` - Oidc commands
 
@@ -251,6 +253,44 @@ Generate and send the weekly digest now
 
 | Flag | Description | Default | Required |
 |------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+### `settings reachability`
+
+Whether the internet reaches this server on ports 80 and 443
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+**Subcommands:**
+
+- `measure` - Ask the reachability observer to connect back on ports 80 and 443 now
+- `set-observer` - Set the https URL of the reachability observer, or remove it with --clear
+
+#### `settings reachability measure`
+
+Ask the reachability observer to connect back on ports 80 and 443 now
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--json` | Output in JSON format | - | No |
+
+#### `settings reachability set-observer`
+
+Set the https URL of the reachability observer, or remove it with --clear
+
+**Usage:** `settings reachability set-observer [url] [options]`
+
+**Options:**
+
+| Flag | Description | Default | Required |
+|------|-------------|---------|----------|
+| `--clear` | Remove the observer | - | No |
 | `--json` | Output in JSON format | - | No |
 
 ### `settings onboarding`

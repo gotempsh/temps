@@ -3199,6 +3199,15 @@ export type AppSettings = {
     public_ingress_url?: string | null;
     rate_limiting?: RateLimitSettings;
     /**
+     * Base URL of the reachability observer that tells this instance
+     * whether the internet reaches it on ports 80 and 443 (#2003). `None`
+     * (the default) means no observer is configured, and reachability is
+     * reported as unmeasured. Written only through
+     * `PUT /system/public-reach/observer`, which validates it; the generic
+     * settings save keeps the stored value.
+     */
+    reach_observer_url?: string | null;
+    /**
      * Prefix applied to Docker Hub base images generated for a build (e.g.
      * autopack's `FROM node:22-slim`), turning them into
      * `{prefix}/node:22-slim`. Unlike `docker_registry` above — which
@@ -31773,6 +31782,26 @@ export type PortMapping = {
     protocol: Protocol;
 };
 
+/**
+ * What happened on one port.
+ */
+export type PortOutcome = 'reachable' | 'wrong_answer' | 'refused' | 'timed_out' | 'tls_failed' | 'peer_mismatch' | 'observer_failed';
+
+export type PortReach = {
+    /**
+     * What this means for visitors, in a sentence.
+     */
+    detail: string;
+    outcome?: PortOutcome | null;
+    port: number;
+    state: PortReachState;
+};
+
+/**
+ * Whether one port was measured, and how it went.
+ */
+export type PortReachState = 'reachable' | 'not_reachable' | 'unmeasured';
+
 export type PostgresWalHealth = {
     /**
      * Number of `archive_status*.ready` files — un-shipped WAL segments.
@@ -34569,6 +34598,34 @@ export type PublicPresetResponse = {
      * List of detected presets
      */
     presets: Array<PresetInfo>;
+};
+
+/**
+ * One measurement. Never contains an address.
+ */
+export type PublicReachMeasurement = {
+    /**
+     * `false` when the observer gave no per-port answer; `reason` says why.
+     */
+    measured: boolean;
+    measured_at: string;
+    ports: Array<PortReach>;
+    reason?: string | null;
+};
+
+/**
+ * The capability: whether public reachability can be measured here, why
+ * not, where to set it up, and the latest measurement.
+ */
+export type PublicReachStatus = {
+    configured: boolean;
+    last_measurement?: PublicReachMeasurement | null;
+    /**
+     * The configured observer, when there is one.
+     */
+    observer_url?: string | null;
+    reason?: string | null;
+    setup_path?: string | null;
 };
 
 /**
@@ -40910,6 +40967,16 @@ export type SetNodeResourcesRequest = {
     reset_system_reserved?: boolean;
     resource_policy?: NodeResourcePolicy | null;
     system_reserved?: SystemReserved | null;
+};
+
+/**
+ * Set or clear the observer.
+ */
+export type SetObserverRequest = {
+    /**
+     * `https` URL of the observer; `null` or empty clears it.
+     */
+    observer_url?: string | null;
 };
 
 /**
@@ -50546,6 +50613,15 @@ export type AppSettingsWritable = {
      */
     public_ingress_url?: string | null;
     rate_limiting?: RateLimitSettings;
+    /**
+     * Base URL of the reachability observer that tells this instance
+     * whether the internet reaches it on ports 80 and 443 (#2003). `None`
+     * (the default) means no observer is configured, and reachability is
+     * reported as unmeasured. Written only through
+     * `PUT /system/public-reach/observer`, which validates it; the generic
+     * settings save keeps the stored value.
+     */
+    reach_observer_url?: string | null;
     /**
      * Prefix applied to Docker Hub base images generated for a build (e.g.
      * autopack's `FROM node:22-slim`), turning them into
@@ -117689,6 +117765,107 @@ export type GetControlPlaneReachResponses = {
 };
 
 export type GetControlPlaneReachResponse = GetControlPlaneReachResponses[keyof GetControlPlaneReachResponses];
+
+export type GetPublicReachData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/system/public-reach';
+};
+
+export type GetPublicReachErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * The instance settings could not be read
+     */
+    500: unknown;
+};
+
+export type GetPublicReachResponses = {
+    /**
+     * Whether the internet reaches this instance
+     */
+    200: PublicReachStatus;
+};
+
+export type GetPublicReachResponse = GetPublicReachResponses[keyof GetPublicReachResponses];
+
+export type MeasurePublicReachData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/system/public-reach/measure';
+};
+
+export type MeasurePublicReachErrors = {
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * No observer is configured, the proxy runs in another process, or a measurement is already running
+     */
+    409: unknown;
+    /**
+     * The instance settings could not be read
+     */
+    500: unknown;
+};
+
+export type MeasurePublicReachResponses = {
+    /**
+     * The measurement, measured or not
+     */
+    200: PublicReachMeasurement;
+};
+
+export type MeasurePublicReachResponse = MeasurePublicReachResponses[keyof MeasurePublicReachResponses];
+
+export type SetPublicReachObserverData = {
+    body: SetObserverRequest;
+    path?: never;
+    query?: never;
+    url: '/system/public-reach/observer';
+};
+
+export type SetPublicReachObserverErrors = {
+    /**
+     * Invalid observer URL
+     */
+    400: unknown;
+    /**
+     * Unauthorized
+     */
+    401: unknown;
+    /**
+     * Insufficient permissions
+     */
+    403: unknown;
+    /**
+     * The instance settings could not be saved
+     */
+    500: unknown;
+};
+
+export type SetPublicReachObserverResponses = {
+    /**
+     * The capability after the change
+     */
+    200: PublicReachStatus;
+};
+
+export type SetPublicReachObserverResponse = SetPublicReachObserverResponses[keyof SetPublicReachObserverResponses];
 
 export type ListTeamsData = {
     body?: never;

@@ -728,6 +728,37 @@ Test from a machine outside the server's network. Some providers block connectio
 - A private DNS answer can work on a LAN or VPN. For a public DNS-only record, use the server's public origin address. A proxied console hostname can resolve to the CDN's address.
 - On a generated hostname, the wildcard DNS operator controls the DNS answer. If the service cannot resolve the name, restore DNS or configure your own domain. Repeated certificate requests can exhaust the certificate authority's issuance limits. [Let’s Encrypt rate limits](https://letsencrypt.org/docs/rate-limits/)
 
+### Check whether the internet reaches ports 80 and 443 {{ anchor: true, id: 'public-reachability' }}
+
+A reachability observer connects back to this server on ports 80 and 443 and reports one result per port. In the console, open **Settings → Public reachability**, enter the observer's `https` URL, select **Save**, then **Measure now**. The section shows each port's result and what it means.
+
+The same works through the API, with an API key that has the settings permissions:
+
+```bash
+# Point Temps at your observer (SettingsWrite). Send null to remove it.
+curl -X PUT https://<console>/api/system/public-reach/observer \
+  -H "Authorization: Bearer $TEMPS_API_KEY" -H "Content-Type: application/json" \
+  -d '{"observer_url": "https://observer.example.com"}'
+
+# Measure now (SettingsWrite), then read the last result (SettingsRead).
+curl -X POST https://<console>/api/system/public-reach/measure -H "Authorization: Bearer $TEMPS_API_KEY"
+curl https://<console>/api/system/public-reach -H "Authorization: Bearer $TEMPS_API_KEY"
+```
+
+The observer connects to the address the measurement request came from, and only on ports 80 and 443. It sends a one-time token to the Temps proxy and checks that the answer carries the matching nonce, so another server on the same address cannot pass. It refuses to measure private, reserved, documentation and CDN addresses. If the server's outgoing address differs from the address DNS points to, the result describes the outgoing address.
+
+An observer that is down, rate limited or refusing the address leaves the result **unmeasured**. It never reports the port reachable or blocked. A certificate alone does not show that visitors can connect.
+
+The measurement needs the proxy in the same process as the console (`temps serve`). In split topology the section and the API (`409`) say why it cannot measure.
+
+To run your own observer on a separate public machine, expose it directly, never behind a reverse proxy or CDN, because it measures the TCP peer address:
+
+```bash
+temps reach-observer --listen 0.0.0.0:8443 \
+  --tls-cert /etc/temps-observer/fullchain.pem \
+  --tls-key /etc/temps-observer/privkey.pem
+```
+
 ### Database Connection Error
 
 ```bash

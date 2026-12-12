@@ -17,6 +17,7 @@ import type {
 } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { registerAdvancedSettingsCommands } from './advanced.js'
+import { registerReachabilityCommands } from './reachability.js'
 import { promptText, promptConfirm, promptSelect, promptNumber, promptPassword } from '../../ui/prompts.js'
 import { newline, header, icons, json, colors, success, info, warning, keyValue, failure } from '../../ui/output.js'
 
@@ -348,6 +349,7 @@ export function registerSettingsCommands(program: Command): void {
     .action(setPreviewDomain)
 
   registerAdvancedSettingsCommands(settings)
+  registerReachabilityCommands(settings)
 }
 
 async function showGeoStatus(options: { json?: boolean }): Promise<void> {

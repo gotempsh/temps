@@ -233,9 +233,9 @@ async fn register_builtin_plugins<R: PluginRegistrar>(
     plugin_manager.register_table(&[
         // Blob storage (depends on database, docker).
         || Box::new(BlobPlugin::new()),
-        // Feature flags (depends on database only: flags are control-plane
-        // rows, no container and no background task).
+        // Feature flags (database only: control-plane rows, no container or task).
         || Box::new(FlagsPlugin::new()),
+        || Box::new(PublicReachPlugin::new()), // #2003: config, reach challenges
         // Surveys (ADR 110 D1; depends on database and, for flag
         // conditions, on the flags plugin registered just above).
         || Box::new(SurveysPlugin::new()),
@@ -530,6 +530,7 @@ mod tests {
         "kv",
         "blob",
         "flags",
+        "public-reach",
         "surveys",
         "ingress",
         "environments",

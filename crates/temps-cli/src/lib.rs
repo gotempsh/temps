@@ -25,8 +25,8 @@ use commands::{
     AgentCommand, ApiKeyCommand, BackfillCommand, BackupCommand, BuildCommand, DeployCommand,
     DoctorCommand, DomainCommand, EdgeCommand, FirecrackerCommand, JoinCommand,
     MicrosandboxCommand, MigrateCommand, NetworkCommand, NodeCommand, ProxyCommand,
-    ResetPasswordCommand, SandboxCommand, ServeCommand, ServicesCommand, SetupCommand,
-    UpgradeCommand,
+    ReachObserverCommand, ResetPasswordCommand, SandboxCommand, ServeCommand, ServicesCommand,
+    SetupCommand, UpgradeCommand,
 };
 use tracing_subscriber::{layer::SubscriberExt, Layer};
 
@@ -93,6 +93,9 @@ pub enum Commands {
     Upgrade(UpgradeCommand),
     /// Diagnose the temps installation and check system health
     Doctor(DoctorCommand),
+    /// Run the reachability observer, which tells Temps instances whether the
+    /// internet reaches them on ports 80 and 443
+    ReachObserver(ReachObserverCommand),
     /// Join this machine to a Temps cluster as a worker node
     Join(JoinCommand),
     /// Run the worker node agent server
@@ -328,6 +331,7 @@ pub fn dispatch_with_request_policy_gate(
         Commands::Deploy(deploy_cmd) => deploy_cmd.execute(),
         Commands::Upgrade(upgrade_cmd) => upgrade_cmd.execute(),
         Commands::Doctor(doctor_cmd) => doctor_cmd.execute(),
+        Commands::ReachObserver(command) => command.execute(),
         Commands::Join(join_cmd) => join_cmd.execute(),
         Commands::Agent(agent_cmd) => agent_cmd.execute(),
         Commands::Runner(command) => command.execute(),
@@ -927,6 +931,7 @@ mod command_tree_tests {
             "node show",
             "node undrain",
             "proxy",
+            "reach-observer",
             "reset-admin-password",
             "sandbox create",
             "sandbox exec",

@@ -108,9 +108,16 @@ export function touchedSections(assignments: Assignment[], document: JsonObject 
  */
 export function mergeSettings(current: JsonObject, fromFile: JsonObject | undefined, assignments: Assignment[]): JsonObject {
   if (fromFile) rejectUnknownSectionFields(fromFile)
+  // A file read back from `settings get` carries the current value; only a change is refused.
+  for (const [field, value] of Object.entries(fromFile ?? {})) {
+    if (field in SEPARATELY_WRITTEN_SETTINGS && JSON.stringify(value) !== JSON.stringify(current[field] ?? null)) {
+      throw separatelyWritten(field)
+    }
+  }
   const base = fromFile ? deepMerge(current, fromFile) : current
   return assignments.reduce((document, a) => {
     const [section, ...rest] = a.path
+    if ((section as string) in SEPARATELY_WRITTEN_SETTINGS) throw separatelyWritten(section as string)
     // The server keeps its own value and reports success, so refuse it here.
     if (SERVER_SET_SETTINGS[section as string]?.includes(rest[0] as string)) {
       throw new ValidationError(`"${a.path.join('.')}" is recorded by Temps itself and cannot be set`)
@@ -147,6 +154,19 @@ export const WRITE_ONLY_SETTINGS: Record<string, readonly string[]> = {
  */
 export const SERVER_SET_SETTINGS: Record<string, readonly string[]> = {
   cloud: ['supplied_external_url', 'telemetry_consent_bootstrapped'],
+}
+
+/**
+ * Settings that have their own audited write path. A settings save keeps the
+ * stored value and still reports success, so an edit here is refused with
+ * where to make it instead.
+ */
+export const SEPARATELY_WRITTEN_SETTINGS: Record<string, string> = {
+  reach_observer_url: 'temps settings reachability set-observer, or Settings → Public reachability in the console',
+}
+
+function separatelyWritten(field: string): ValidationError {
+  return new ValidationError(`"${field}" is not changed by a settings save. Change it under ${SEPARATELY_WRITTEN_SETTINGS[field]}`)
 }
 
 /** The fields `section` accepts: its schema fields plus write-only ones, or `undefined` for a section with no field list. */

@@ -761,6 +761,10 @@ pub(super) const EXCLUDED: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "the reachability observer is instance-level configuration like the other platform settings, and a measurement makes this server ask that external observer to connect back to it; the operator does both from Settings or `temps settings reachability`, and the assistant can read the result",
+        &["measurePublicReach", "setPublicReachObserver"],
+    ),
+    (
         "pulling the multi-gigabyte sandbox image onto hosts, and whether each host keeps it pulled, are administrator decisions about disk and bandwidth made in the console",
         &["prepare_sandbox_images", "update_host_image_preparation"],
     ),

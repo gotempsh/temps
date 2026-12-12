@@ -593,6 +593,7 @@ pub fn start_proxy_server(
     console_startup: Arc<temps_core::console_startup::ConsoleStartupState>,
     tunnel_origin: Option<Arc<temps_core::tunnel_origin::ControlPlaneTunnelOrigin>>,
     private_ingress: Option<Arc<temps_core::private_ingress::ControlPlanePrivateIngress>>,
+    reach_challenges: Option<Arc<temps_core::public_reach::ReachChallenges>>,
     listeners_bound: temps_proxy::fatal_service::ListenersBound,
 ) -> anyhow::Result<()> {
     let console_address = config.console_address.clone();
@@ -754,6 +755,9 @@ pub fn start_proxy_server(
         tunnel_origin,
         // ADR-115 D3: node 0's private addresses, once consented.
         private_ingress,
+        // #2003: the console's reachability measurement and this proxy
+        // share the one-time challenges.
+        reach_challenges,
         // Read by the self-updater (issue #2251).
         listeners_bound: Some(listeners_bound),
     };

@@ -2639,8 +2639,14 @@ async fn get_disk_status(
 /// version skew. The GET response never carries it, so without this an operator
 /// round-trip would either spoof it or silently wipe it (`#[serde(default)]` →
 /// `None`). Kept as a small pure helper so the invariant is unit-testable.
+///
+/// `reach_observer_url` is restored too: its only write path is
+/// `PUT /system/public-reach/observer`, which validates the URL. The generic
+/// save neither shows nor accepts it, so a crafted body cannot point the
+/// instance's reachability checks at an unvalidated address.
 fn preserve_self_recorded_fields(incoming: &mut AppSettings, current: &AppSettings) {
     incoming.console_version = current.console_version.clone();
+    incoming.reach_observer_url = current.reach_observer_url.clone();
 }
 
 /// Keep security-relevant settings the client did not mention.
@@ -7779,6 +7785,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_generic_save_never_writes_the_reach_observer_url() {
+        let current = AppSettings {
+            reach_observer_url: Some("https://observer.example.com".into()),
+            ..Default::default()
+        };
+        let mut omitted = AppSettings::default();
+        preserve_self_recorded_fields(&mut omitted, &current);
+        assert_eq!(
+            omitted.reach_observer_url.as_deref(),
+            Some("https://observer.example.com"),
+            "a save that omits it keeps the stored URL"
+        );
+        let mut crafted = AppSettings {
+            reach_observer_url: Some("http://169.254.169.254/".into()),
+            ..Default::default()
+        };
+        preserve_self_recorded_fields(&mut crafted, &current);
+        assert_eq!(
+            crafted.reach_observer_url.as_deref(),
+            Some("https://observer.example.com"),
+            "only the dedicated, validated endpoint changes it"
+        );
+    }
+
     // ADR-024: cluster_dns must be visible in the GET /settings response so
     // operators can read and toggle the feature flag. No masking — it's a
     // plain bool with no sensitive content.
@@ -8062,12 +8093,13 @@ mod tests {
         // Written by their own endpoints or by the system; the generic save
         // keeps the stored values (`update_settings_checked`,
         // `preserve_self_recorded_fields`).
-        const NOT_WRITTEN_BY_A_SETTINGS_SAVE: [&str; 6] = [
+        const NOT_WRITTEN_BY_A_SETTINGS_SAVE: [&str; 7] = [
             "anonymous_telemetry_enabled",
             "blob",
             "console_version",
             "kv",
             "managed_service_healthchecks",
+            "reach_observer_url",
             "shield",
         ];
         let schema = <AppSettings as utoipa::PartialSchema>::schema();

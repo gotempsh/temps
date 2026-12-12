@@ -72,6 +72,7 @@ pub mod project_ip_gate;
 pub mod project_metrics;
 pub mod public_hostname;
 pub mod public_hostname_resolver;
+pub mod public_reach;
 pub mod public_status_page;
 pub mod registry_prefix;
 #[cfg(test)]

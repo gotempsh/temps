@@ -15,7 +15,8 @@
 //!    wake, cache or upstream operations.
 //!    On the control plane's consented private address (ADR-115 D3), the
 //!    private path answers next: outside the range, an unknown host and
-//!    plain HTTP never reach a later stage.
+//!    plain HTTP never reach a later stage. Then a pending reachability
+//!    observer challenge (#2003) is answered, once, whatever the host.
 //! 2. Status-page hostname: answered here and nowhere else. A connection
 //!    negotiated for such a hostname cannot carry any other host (421).
 //! 3. Sandbox preview hostname. The public ingress hostname is never one.
@@ -71,6 +72,7 @@ mod password_wall;
 mod path_route;
 pub(crate) mod private_ingress;
 mod project;
+mod reach;
 mod redirects;
 mod static_content;
 mod upstream;
@@ -120,6 +122,10 @@ impl LoadBalancer {
         // answered from node 0's private routes only, before anything else
         // can match its host against the public maps.
         stage!(self.private_ingress_stage(session, ctx));
+
+        // The reachability observer's one-time challenge (#2003), under any
+        // host and before anything can route or redirect it.
+        stage!(self.reach_challenge_stage(session, ctx));
 
         // No caller-supplied header or IP grants access to executor routes.
         // Orchestrator requests use direct replica endpoints instead.

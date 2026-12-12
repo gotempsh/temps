@@ -798,6 +798,7 @@ pub fn setup_proxy_server(
     .with_shield_events(shield_events)
     .with_netwatch(spawn_netwatch()?)
     .with_tunnel_origin(proxy_config.tunnel_origin.clone())
+    .with_reach_challenges(proxy_config.reach_challenges.clone())
     // ADR-115 D3: node 0's private addresses, from their own view of the
     // route table, only on the consented private address.
     .with_private_ingress(proxy_config.private_ingress.clone().map(|runtime| {

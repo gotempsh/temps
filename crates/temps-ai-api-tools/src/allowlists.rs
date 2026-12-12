@@ -1081,6 +1081,10 @@ pub const AI_READ_ALLOWLIST: &[&str] = &[
     "get_private_ip",
     "get_feature_maturity",
     "get_geo_database_status",
+    // Whether the internet reaches ports 80 and 443, as last measured by the
+    // reachability observer, and the observer's URL (configuration, not a
+    // credential). Measuring and changing the observer stay with the operator.
+    "getPublicReach",
     "get_telemetry_settings",
     "get_cloud_ai_capability",
     "get_cloud_capability",

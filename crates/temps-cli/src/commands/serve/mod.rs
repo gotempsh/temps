@@ -1491,6 +1491,10 @@ impl ServeCommand {
         // ADR-115: private addresses the control plane serves itself, on its
         // proxy's own listener, so only with the proxy in this process. The
         // loop is idle until the operator consents.
+        // #2003: the reachability observer's one-time challenges, issued by
+        // the console and answered by the proxy, so only when both run here.
+        let reach_challenges =
+            (self.role == ServeRole::All).then(temps_core::public_reach::ReachChallenges::new);
         let private_ingress = (self.role == ServeRole::All)
             .then(temps_core::private_ingress::ControlPlanePrivateIngress::new);
         if let Some(runtime) = private_ingress.clone() {
@@ -1554,6 +1558,7 @@ impl ServeCommand {
             startup_state: console_startup_state.clone(),
             control_plane_tunnels,
             control_plane_private_ingress: private_ingress.clone(),
+            reach_challenges: reach_challenges.clone(),
         };
 
         if self.role == ServeRole::Console {
@@ -1707,6 +1712,7 @@ impl ServeCommand {
             console_startup_state,
             tunnel_origin,
             private_ingress,
+            reach_challenges,
             listeners_bound,
         )
     }

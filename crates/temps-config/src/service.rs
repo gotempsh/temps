@@ -2272,6 +2272,11 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         // `update_managed_service_healthcheck_settings`, whose handler
         // validates and audits them.
         settings.managed_service_healthchecks = locked_settings.managed_service_healthchecks;
+        // The reachability observer URL is owned by `set_reach_observer_url`
+        // (`PUT /system/public-reach/observer`), which validates and audits
+        // it. A generic save built from an older snapshot must not restore
+        // an observer the administrator has since changed or removed.
+        settings.reach_observer_url = locked_settings.reach_observer_url.clone();
         rebase_on_cloud_external_url(&mut settings, &locked_settings);
         // Shield's platform settings are owned by `update_shield_settings`
         // (`PUT /settings/shield`), which audits each change.
@@ -2945,6 +2950,22 @@ WHERE proc_name IN ('policy_compression', 'policy_retention')
         transaction.commit().await?;
         self.invalidate_settings_cache().await;
         Ok(value)
+    }
+
+    /// Set the reachability observer URL under the settings-row lock and
+    /// return the URL it replaced, read under the same lock. Generic settings
+    /// saves restore this field from the locked row, so this is its only
+    /// write path; the caller validates it.
+    pub async fn set_reach_observer_url(
+        &self,
+        url: Option<String>,
+    ) -> Result<Option<String>, ConfigServiceError> {
+        let mut previous = None;
+        self.update_settings_section("reach_observer_url", |stored: &mut Option<String>| {
+            previous = std::mem::replace(stored, url);
+        })
+        .await?;
+        Ok(previous)
     }
 
     /// Set the sandbox placement allow-list (ADR-048) under the settings-row
@@ -5590,6 +5611,68 @@ mod tests {
             .await
             .expect("settings after the saves");
         assert_eq!(stored.managed_service_healthchecks, saved);
+    }
+
+    #[tokio::test]
+    async fn the_reach_observer_url_changes_only_through_its_own_write_path() {
+        let database = match temps_test_utils::TestDatabase::with_migrations().await {
+            Ok(database) => database,
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping reach observer settings test: Docker unavailable: {error}");
+                return;
+            }
+            Err(error) => panic!("reach observer settings test database failed: {error}"),
+        };
+        let service = ConfigService::new(test_config(), database.db.clone());
+        let observer = "https://observer-a.example.com/".to_string();
+        let replaced = service
+            .set_reach_observer_url(Some(observer.clone()))
+            .await
+            .expect("save the observer");
+        assert_eq!(replaced, None, "nothing was configured before");
+        let snapshot_with_observer = service.get_settings().await.expect("settings");
+        assert_eq!(
+            snapshot_with_observer.reach_observer_url,
+            Some(observer.clone())
+        );
+
+        // The administrator removes the observer; a save built from the
+        // earlier snapshot must not bring it back.
+        let replaced = service
+            .set_reach_observer_url(None)
+            .await
+            .expect("clear the observer");
+        assert_eq!(replaced, Some(observer), "the cleared URL is returned");
+        service
+            .update_settings(snapshot_with_observer)
+            .await
+            .expect("bulk save from the older snapshot");
+        assert_eq!(
+            service
+                .get_settings()
+                .await
+                .expect("settings")
+                .reach_observer_url,
+            None
+        );
+
+        // Nor can a generic save set one.
+        let mut crafted = service.get_settings().await.expect("settings");
+        crafted.reach_observer_url = Some("https://observer-b.example.com/".to_string());
+        service
+            .update_settings(crafted)
+            .await
+            .expect("bulk save that sets the observer");
+        assert_eq!(
+            service
+                .get_settings()
+                .await
+                .expect("settings")
+                .reach_observer_url,
+            None
+        );
     }
 
     #[tokio::test]

@@ -56,6 +56,10 @@ pub struct ProxyConfig {
     /// single-process `temps serve` sets it; the proxy records what its
     /// listeners bound here.
     pub private_ingress: Option<Arc<temps_core::private_ingress::ControlPlanePrivateIngress>>,
+    /// The reachability observer's one-time challenges (#2003), issued by
+    /// the console in the same process. Only the single-process `temps
+    /// serve` sets it.
+    pub reach_challenges: Option<Arc<temps_core::public_reach::ReachChallenges>>,
     /// Turns true once the proxy service holds every listener it was given,
     /// bound by this process. `temps serve` shares it with its self-updater,
     /// which reports an update as succeeded only after that (issue #2251).
@@ -77,6 +81,7 @@ impl Default for ProxyConfig {
             host_metrics: false,
             tunnel_origin: None,
             private_ingress: None,
+            reach_challenges: None,
             listeners_bound: None,
         }
     }

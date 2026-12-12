@@ -563,6 +563,9 @@ impl ProxyCommand {
             // Private addresses on the control plane are served by the
             // single-process `temps serve` only (ADR-115 D7).
             private_ingress: None,
+            // The console issues reachability challenges in its own process;
+            // a split proxy cannot see them, and the console reports that.
+            reach_challenges: None,
             // Nothing in this process waits for it: the self-updater runs in
             // the console process.
             listeners_bound: None,
