@@ -52,7 +52,7 @@ import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 import { sanitizeTerminalText } from '../../ui/terminal.js'
 import { promptText, promptSelect, promptConfirm } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, warning, keyValue } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, warning, keyValue, failure, cancelled } from '../../ui/output.js'
 import { parseIntegerFlag } from '../../lib/command-kit.js'
 import { ValidationError } from '../../utils/errors.js'
 import type { ClusterMemberRequest, DatabaseProvisioningMode } from '../../api/types.gen.js'
@@ -800,7 +800,7 @@ async function createServiceAction(options: CreateOptions): Promise<void> {
   })
 
   if (types.length === 0) {
-    warning('No service types available')
+    failure('No service types available')
     return
   }
 
@@ -819,7 +819,7 @@ async function createServiceAction(options: CreateOptions): Promise<void> {
   if (isAutomation) {
     // Validate service type
     if (!types.includes(options.type as ServiceTypeRoute)) {
-      warning(`Invalid service type: ${options.type}. Available: ${types.join(', ')}`)
+      failure(`Invalid service type: ${options.type}. Available: ${types.join(', ')}`)
       return
     }
     serviceType = options.type as CreatableServiceTypeRoute
@@ -830,7 +830,7 @@ async function createServiceAction(options: CreateOptions): Promise<void> {
       try {
         parameters = parseSetPairs(options.set!)
       } catch (e) {
-        warning((e as Error).message)
+        failure((e as Error).message)
         return
       }
     } else {
@@ -844,14 +844,14 @@ async function createServiceAction(options: CreateOptions): Promise<void> {
         parameters.env = env
       }
     } catch (e) {
-      warning((e as Error).message)
+      failure((e as Error).message)
       return
     }
   } else {
     // Interactive mode — use --type and --name if provided, prompt for the rest
     if (options.type) {
       if (!types.includes(options.type as ServiceTypeRoute)) {
-        warning(`Invalid service type: ${options.type}. Available: ${types.join(', ')}`)
+        failure(`Invalid service type: ${options.type}. Available: ${types.join(', ')}`)
         return
       }
       serviceType = options.type as CreatableServiceTypeRoute
@@ -884,7 +884,7 @@ async function createServiceAction(options: CreateOptions): Promise<void> {
         parameters.env = env
       }
     } catch (e) {
-      warning((e as Error).message)
+      failure((e as Error).message)
       return
     }
 
@@ -974,7 +974,7 @@ async function showService(options: ShowOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid service ID')
+    failure('Invalid service ID')
     return
   }
 
@@ -1036,7 +1036,7 @@ async function removeService(options: RemoveOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid service ID')
+    failure('Invalid service ID')
     return
   }
 
@@ -1047,7 +1047,7 @@ async function removeService(options: RemoveOptions): Promise<void> {
   })
 
   if (getError || !details) {
-    warning(`Service ${options.id} not found`)
+    failure(`Service ${options.id} not found`)
     return
   }
 
@@ -1061,7 +1061,7 @@ async function removeService(options: RemoveOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -1085,7 +1085,7 @@ async function startServiceAction(options: StartStopOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid service ID')
+    failure('Invalid service ID')
     return
   }
 
@@ -1192,7 +1192,7 @@ async function stopServiceAction(options: StartStopOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid service ID')
+    failure('Invalid service ID')
     return
   }
 
@@ -1260,7 +1260,7 @@ async function showServiceTypeInfo(type: string): Promise<void> {
   })
 
   if (error) {
-    warning(`Failed to get parameters for "${type}": ${getErrorMessage(error)}`)
+    failure(`Failed to get parameters for "${type}": ${getErrorMessage(error)}`)
     return
   }
 
@@ -1311,7 +1311,7 @@ async function listLinkedProjects(options: ProjectsOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid service ID')
+    failure('Invalid service ID')
     return
   }
 
@@ -1352,7 +1352,7 @@ async function updateServiceAction(options: UpdateOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid service ID')
+    failure('Invalid service ID')
     return
   }
 
@@ -1366,7 +1366,7 @@ async function updateServiceAction(options: UpdateOptions): Promise<void> {
       parameters.env = env
     }
   } catch (e) {
-    warning((e as Error).message)
+    failure((e as Error).message)
     process.exitCode = 1
     return
   }
@@ -1395,7 +1395,7 @@ async function upgradeServiceAction(options: UpgradeOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid service ID')
+    failure('Invalid service ID')
     return
   }
 
@@ -1433,13 +1433,13 @@ async function repointContinuousArchiveSourceAction(options: RepointContinuousAr
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid service ID')
+    failure('Invalid service ID')
     return
   }
 
   const newS3SourceId = parseInt(options.s3Source, 10)
   if (isNaN(newS3SourceId)) {
-    warning('Invalid S3 source ID')
+    failure('Invalid S3 source ID')
     return
   }
 
@@ -1485,7 +1485,7 @@ async function importServiceAction(options: ImportOptions): Promise<void> {
     })
 
     if (!types.includes(options.type as ServiceTypeRoute)) {
-      warning(`Invalid service type: ${options.type}. Available: ${types.join(', ')}`)
+      failure(`Invalid service type: ${options.type}. Available: ${types.join(', ')}`)
       return
     }
     serviceType = options.type as ServiceTypeRoute
@@ -1496,7 +1496,7 @@ async function importServiceAction(options: ImportOptions): Promise<void> {
       try {
         parameters = parseSetPairs(options.set)
       } catch (e) {
-        warning((e as Error).message)
+        failure((e as Error).message)
         return
       }
     }
@@ -1511,7 +1511,7 @@ async function importServiceAction(options: ImportOptions): Promise<void> {
     })
 
     if (types.length === 0) {
-      warning('No service types available')
+      failure('No service types available')
       return
     }
 
@@ -1538,7 +1538,7 @@ async function importServiceAction(options: ImportOptions): Promise<void> {
       try {
         parameters = parseSetPairs(options.set)
       } catch (e) {
-        warning((e as Error).message)
+        failure((e as Error).message)
         return
       }
     }
@@ -1615,7 +1615,7 @@ async function linkServiceAction(options: LinkOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid service ID')
+    failure('Invalid service ID')
     return
   }
 
@@ -1645,7 +1645,7 @@ async function unlinkServiceAction(options: UnlinkOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid service ID')
+    failure('Invalid service ID')
     return
   }
 
@@ -1659,7 +1659,7 @@ async function unlinkServiceAction(options: UnlinkOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -1683,7 +1683,7 @@ async function envAction(options: EnvOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid service ID')
+    failure('Invalid service ID')
     return
   }
 
@@ -1727,7 +1727,7 @@ async function envVarAction(options: EnvVarOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid service ID')
+    failure('Invalid service ID')
     return
   }
 
@@ -1786,7 +1786,7 @@ async function connectAction(name: string, options: { project?: string; json?: b
   }
 
   if (!service) {
-    warning(`Service "${name}" not found`)
+    failure(`Service "${name}" not found`)
     info('Run: temps services list to see available services')
     return
   }
@@ -1934,7 +1934,7 @@ async function serviceLogsAction(options: ServiceLogsOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid service ID — --id must be a numeric service ID')
+    failure('Invalid service ID — --id must be a numeric service ID')
     return
   }
 
@@ -2071,7 +2071,7 @@ async function serviceSlowQueriesAction(options: ServiceSlowQueriesOptions): Pro
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid service ID — --id must be a numeric service ID')
+    failure('Invalid service ID — --id must be a numeric service ID')
     return
   }
 
@@ -2184,7 +2184,7 @@ async function serviceEnablePgStatStatementsAction(
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid service ID — --id must be a numeric service ID')
+    failure('Invalid service ID — --id must be a numeric service ID')
     return
   }
 
@@ -2197,7 +2197,7 @@ async function serviceEnablePgStatStatementsAction(
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -2538,25 +2538,25 @@ async function serviceMetricsAlertRulesCreateAction(
   if (id === undefined) return
 
   if (!isValidComparator(options.comparator)) {
-    warning(`Invalid --comparator "${options.comparator}" — must be one of >, <, >=, <=`)
+    failure(`Invalid --comparator "${options.comparator}" — must be one of >, <, >=, <=`)
     return
   }
 
   const threshold = Number(options.threshold)
   if (isNaN(threshold)) {
-    warning('Invalid --threshold — must be a number')
+    failure('Invalid --threshold — must be a number')
     return
   }
 
   const forDurationSecs = options.forDuration !== undefined ? Number(options.forDuration) : undefined
   if (forDurationSecs !== undefined && (isNaN(forDurationSecs) || forDurationSecs < 0)) {
-    warning('Invalid --for-duration — must be a non-negative number of seconds')
+    failure('Invalid --for-duration — must be a non-negative number of seconds')
     return
   }
 
   const severity = options.severity ?? 'warning'
   if (!isValidSeverity(severity)) {
-    warning('Invalid --severity — must be "warning" or "critical"')
+    failure('Invalid --severity — must be "warning" or "critical"')
     return
   }
 
@@ -2615,17 +2615,17 @@ async function serviceMetricsAlertRulesUpdateAction(
   if (ruleId === undefined) return
 
   if (options.comparator !== undefined && !isValidComparator(options.comparator)) {
-    warning(`Invalid --comparator "${options.comparator}" — must be one of >, <, >=, <=`)
+    failure(`Invalid --comparator "${options.comparator}" — must be one of >, <, >=, <=`)
     return
   }
 
   if (options.severity !== undefined && !isValidSeverity(options.severity)) {
-    warning('Invalid --severity — must be "warning" or "critical"')
+    failure('Invalid --severity — must be "warning" or "critical"')
     return
   }
 
   if (options.enable && options.disable) {
-    warning('Cannot pass both --enable and --disable')
+    failure('Cannot pass both --enable and --disable')
     return
   }
 
@@ -2633,7 +2633,7 @@ async function serviceMetricsAlertRulesUpdateAction(
   if (options.threshold !== undefined) {
     threshold = Number(options.threshold)
     if (isNaN(threshold)) {
-      warning('Invalid --threshold — must be a number')
+      failure('Invalid --threshold — must be a number')
       return
     }
   }
@@ -2642,7 +2642,7 @@ async function serviceMetricsAlertRulesUpdateAction(
   if (options.forDuration !== undefined) {
     forDurationSecs = Number(options.forDuration)
     if (isNaN(forDurationSecs) || forDurationSecs < 0) {
-      warning('Invalid --for-duration — must be a non-negative number of seconds')
+      failure('Invalid --for-duration — must be a non-negative number of seconds')
       return
     }
   }
@@ -2699,7 +2699,7 @@ async function serviceMetricsAlertRulesRemoveAction(
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

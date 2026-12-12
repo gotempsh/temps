@@ -15,7 +15,7 @@ import type { ApiKeyResponse, ListApiKeysData } from '../../api/types.gen.js'
 import { fieldFlags } from '../../lib/endpoint.js'
 import { requireAuth } from '../../config/store.js'
 import { client, getErrorMessage, setupClient } from '../../lib/api-client.js'
-import { colors, header, icons, info, json, keyValue, newline, success, warning } from '../../ui/output.js'
+import { colors, header, icons, info, json, keyValue, newline, success, warning, failure, cancelled } from '../../ui/output.js'
 import { promptConfirm, promptSelect, promptText } from '../../ui/prompts.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
@@ -259,13 +259,13 @@ async function listApiKeysAction(options: { json?: boolean }): Promise<void> {
 async function createApiKeyAction(options: CreateOptions): Promise<void> {
   const scope = parseApiKeyScope(options.projectId, options.environmentId)
   if (!scope) {
-    warning('Use positive project/environment IDs; --environment-id requires --project-id')
+    failure('Use positive project/environment IDs; --environment-id requires --project-id')
     process.exitCode = 1
     return
   }
   const ownerUserId = parsePositiveId(options.ownerUserId)
   if (options.ownerUserId !== undefined && ownerUserId === null) {
-    warning('--owner-user-id must be a positive user ID')
+    failure('--owner-user-id must be a positive user ID')
     process.exitCode = 1
     return
   }
@@ -281,7 +281,7 @@ async function createApiKeyAction(options: CreateOptions): Promise<void> {
   if (options.permissions !== undefined) {
     const parsed = parsePermissionsFlag(options.permissions)
     if (!parsed.ok) {
-      warning(parsed.error)
+      failure(parsed.error)
       process.exitCode = 1
       return
     }
@@ -297,7 +297,7 @@ async function createApiKeyAction(options: CreateOptions): Promise<void> {
 
     // Validate role type
     if (!ROLE_TYPES.includes(roleType)) {
-      warning(`Invalid role type: ${roleType}. Available: ${ROLE_TYPES.join(', ')}`)
+      failure(`Invalid role type: ${roleType}. Available: ${ROLE_TYPES.join(', ')}`)
       return
     }
 
@@ -305,7 +305,7 @@ async function createApiKeyAction(options: CreateOptions): Promise<void> {
     if (options.expiresIn) {
       const iso = computeExpiryIso(options.expiresIn)
       if (iso === null) {
-        warning('Invalid expiration days')
+        failure('Invalid expiration days')
         return
       }
       expiresAt = iso
@@ -369,7 +369,7 @@ async function createApiKeyAction(options: CreateOptions): Promise<void> {
 
         const picked = parsePermissionSelection(permInput, permissionsList.map(p => p.name))
         if (!picked.ok) {
-          warning(`${picked.error}. No API key was created.`)
+          failure(`${picked.error}. No API key was created.`)
           process.exitCode = 1
           return
         }
@@ -433,7 +433,7 @@ async function showApiKey(options: ShowOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid API key ID')
+    failure('Invalid API key ID')
     return
   }
 
@@ -475,7 +475,7 @@ async function removeApiKey(options: RemoveOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid API key ID')
+    failure('Invalid API key ID')
     return
   }
 
@@ -486,7 +486,7 @@ async function removeApiKey(options: RemoveOptions): Promise<void> {
   })
 
   if (getError || !key) {
-    warning(`API key ${options.id} not found`)
+    failure(`API key ${options.id} not found`)
     return
   }
 
@@ -499,7 +499,7 @@ async function removeApiKey(options: RemoveOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -523,7 +523,7 @@ async function activateApiKeyAction(options: ActivateDeactivateOptions): Promise
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid API key ID')
+    failure('Invalid API key ID')
     return
   }
 
@@ -546,7 +546,7 @@ async function deactivateApiKeyAction(options: ActivateDeactivateOptions): Promi
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid API key ID')
+    failure('Invalid API key ID')
     return
   }
 

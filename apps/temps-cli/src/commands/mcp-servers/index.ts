@@ -15,7 +15,8 @@ import {
   colors,
   success,
   info,
-  warning,
+  failure,
+  cancelled,
 } from '../../ui/output.js'
 
 // --- Types ---
@@ -281,7 +282,7 @@ async function updateAction(
   if (config) body.config = config
 
   if (Object.keys(body).length === 0) {
-    warning(
+    failure(
       'No fields to update. Provide at least one of --name, --config, or --description',
     )
     return
@@ -323,7 +324,7 @@ async function deleteAction(
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

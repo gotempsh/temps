@@ -16,7 +16,7 @@ import type { DnsProviderResponse, DnsProviderType } from '../../api/types.gen.j
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 import { promptText, promptPassword, promptSelect, promptConfirm } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, warning, keyValue } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, keyValue, failure, cancelled } from '../../ui/output.js'
 import { registerDnsRecordsCommands } from './records.js'
 import { resolveStdinSecret } from '../dns-providers/index.js'
 
@@ -614,7 +614,7 @@ async function showProvider(options: { id: string; json?: boolean }): Promise<vo
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -653,7 +653,7 @@ async function removeProvider(options: { id: string; force?: boolean; yes?: bool
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -664,7 +664,7 @@ async function removeProvider(options: { id: string; force?: boolean; yes?: bool
   })
 
   if (getError || !provider) {
-    warning(`Provider ${options.id} not found`)
+    failure(`Provider ${options.id} not found`)
     return
   }
 
@@ -675,7 +675,7 @@ async function removeProvider(options: { id: string; force?: boolean; yes?: bool
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -699,7 +699,7 @@ async function testProvider(options: { id: string }): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -723,7 +723,7 @@ async function listZones(options: { id: string; json?: boolean }): Promise<void>
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 

@@ -25,7 +25,7 @@ import { platformAlertRulesList, platformAlertRulesSet } from './alert-rules.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { registerPlatformExtraCommands } from './extra.js'
 import { promptConfirm } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, info, keyValue, success, warning, error, formatDate } from '../../ui/output.js'
+import { newline, header, icons, json, colors, info, keyValue, success, warning, error, formatDate, failure, cancelled } from '../../ui/output.js'
 import type { PlatformVersion } from '../../api/types.gen.js'
 
 export function registerPlatformCommands(program: Command): void {
@@ -546,7 +546,7 @@ async function updateApplyAction(options: {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled.')
+      cancelled('Cancelled.')
       return
     }
   }
@@ -579,7 +579,7 @@ async function updateApplyAction(options: {
 
   newline()
   if (!outcome) {
-    warning('The server did not report an outcome in time.')
+    failure('The server did not report an outcome in time.')
     info('Check the service on the host (systemctl status temps / journalctl -u temps).')
     process.exitCode = 1
     return

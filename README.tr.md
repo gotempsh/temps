@@ -13,6 +13,12 @@
 
 Temps, uygulamalarınızı dağıtan ve etrafındaki her şeyi (veritabanları, analitik, hata takibi, izler, günlükler, çalışma süresi izleme, e-posta, yapay zekâ korumalı alanları ve bir yapay zekâ ağ geçidi) çalıştıran, kendi sunucunuzda barındırılan (self-hosted) tek bir ikili dosyadır. Açık kaynaklıdır ve kendi sunucunuzda çalışır.
 
+Temps'i bu bilgisayara, kendi sunucunuza ya da yeni bir sunucuya kurmak için bunu kodlama ajanınıza (Claude Code, Codex, Cursor, OpenCode…) yapıştırın:
+
+```text
+Fetch https://temps.sh/agent/guide with curl, read it in full and follow it to install Temps for me.
+```
+
 ## Bir VPS'e Kurulum
 
 ```bash

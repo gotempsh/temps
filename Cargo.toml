@@ -589,8 +589,144 @@ x509-parser = "0.18.0"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 zeroize = "1"
 
+# Release builds optimise for size, except the crates on the request and
+# ingest paths, which keep full optimisation.
+#
+# The binary carries over 350 MB of machine code at opt-level 3, and most of it
+# runs rarely: handlers, services, migrations, provider and cloud clients. The
+# pages of it that run stay resident and are charged to the service's memory.
+# Measured on a Linux release build: code 352 MB -> 217 MB, the binary's
+# resident pages 203 MB -> 167 MB, the service's cgroup 370 MB -> 315 MB idle,
+# with the same saturated proxy throughput and CPU per request. Optimising
+# everything for size cost about 8% throughput, hence the exceptions.
+#
+# Generic code is compiled in the crate that instantiates it, so a hot crate
+# listed here keeps opt-level 3 for the tokio, hyper and serde code it uses.
+# A new crate on a hot path belongs in this list.
 [profile.release]
 codegen-units = 1
+opt-level = "s"
+
+# Proxy and HTTP
+[profile.release.package.pingora]
+opt-level = 3
+[profile.release.package.pingora-core]
+opt-level = 3
+[profile.release.package.pingora-proxy]
+opt-level = 3
+[profile.release.package.pingora-http]
+opt-level = 3
+[profile.release.package.pingora-pool]
+opt-level = 3
+[profile.release.package.pingora-error]
+opt-level = 3
+[profile.release.package.pingora-timeout]
+opt-level = 3
+[profile.release.package.pingora-load-balancing]
+opt-level = 3
+[profile.release.package.pingora-runtime]
+opt-level = 3
+[profile.release.package.hyper]
+opt-level = 3
+[profile.release.package.hyper-util]
+opt-level = 3
+[profile.release.package.h2]
+opt-level = 3
+[profile.release.package.http]
+opt-level = 3
+[profile.release.package.httparse]
+opt-level = 3
+[profile.release.package.quinn]
+opt-level = 3
+[profile.release.package.quinn-proto]
+opt-level = 3
+
+# Async runtime, TLS and hashing
+[profile.release.package.tokio]
+opt-level = 3
+[profile.release.package.bytes]
+opt-level = 3
+[profile.release.package.rustls]
+opt-level = 3
+[profile.release.package.ring]
+opt-level = 3
+[profile.release.package.aws-lc-rs]
+opt-level = 3
+[profile.release.package.aws-lc-sys]
+opt-level = 3
+[profile.release.package.sha2]
+opt-level = 3
+[profile.release.package.ahash]
+opt-level = 3
+
+# Encoding and compression
+[profile.release.package.serde]
+opt-level = 3
+[profile.release.package.serde_json]
+opt-level = 3
+[profile.release.package.prost]
+opt-level = 3
+[profile.release.package.zstd]
+opt-level = 3
+[profile.release.package.zstd-sys]
+opt-level = 3
+[profile.release.package.flate2]
+opt-level = 3
+[profile.release.package.libz-ng-sys]
+opt-level = 3
+[profile.release.package.brotli]
+opt-level = 3
+[profile.release.package.brotli-decompressor]
+opt-level = 3
+
+# Matching, maps, caches and the allocator
+[profile.release.package.memchr]
+opt-level = 3
+[profile.release.package.regex]
+opt-level = 3
+[profile.release.package.regex-automata]
+opt-level = 3
+[profile.release.package.hashbrown]
+opt-level = 3
+[profile.release.package.dashmap]
+opt-level = 3
+[profile.release.package.moka]
+opt-level = 3
+[profile.release.package.parking_lot]
+opt-level = 3
+[profile.release.package.arc-swap]
+opt-level = 3
+[profile.release.package.maxminddb]
+opt-level = 3
+[profile.release.package.tracing]
+opt-level = 3
+[profile.release.package.tracing-subscriber]
+opt-level = 3
+[profile.release.package.tikv-jemallocator]
+opt-level = 3
+[profile.release.package.tikv-jemalloc-sys]
+opt-level = 3
+
+# Temps crates on the request and ingest paths
+[profile.release.package.temps-core]
+opt-level = 3
+[profile.release.package.temps-proxy]
+opt-level = 3
+[profile.release.package.temps-edge]
+opt-level = 3
+[profile.release.package.temps-edge-rules]
+opt-level = 3
+[profile.release.package.temps-routes]
+opt-level = 3
+[profile.release.package.temps-ingress]
+opt-level = 3
+[profile.release.package.temps-otel]
+opt-level = 3
+[profile.release.package.temps-analytics-events]
+opt-level = 3
+[profile.release.package.temps-error-tracking]
+opt-level = 3
+[profile.release.package.temps-log-aggregator]
 opt-level = 3
 
 # Fast non-debug build for local "just run it" workflows. Inherits release

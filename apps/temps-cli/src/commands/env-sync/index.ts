@@ -24,6 +24,8 @@ import {
   newline,
   colors,
   error as errorOutput,
+  cancelled,
+  failure,
 } from '../../ui/output.js'
 
 export function findEnvironment<T extends { name: string; slug: string }>(
@@ -178,7 +180,7 @@ async function pull(
       default: false,
     })
     if (!overwrite) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -268,6 +270,7 @@ async function push(
   let created = 0
   let updated = 0
   let skipped = 0
+  let failed = 0
 
   for (const [key, value] of Object.entries(variables)) {
     const existing = result.vars.find(v => v.key === key)
@@ -282,7 +285,8 @@ async function push(
           })
           updated++
         } catch (e) {
-          warning(`Failed to update ${key}: ${getErrorMessage(e)}`)
+          failure(`Failed to update ${key}: ${getErrorMessage(e)}`)
+          failed++
         }
       } else {
         skipped++
@@ -296,13 +300,16 @@ async function push(
         })
         created++
       } catch (e) {
-        warning(`Failed to create ${key}: ${getErrorMessage(e)}`)
+        failure(`Failed to create ${key}: ${getErrorMessage(e)}`)
+        failed++
       }
     }
   }
 
   newline()
-  success(`Push complete: ${created} created, ${updated} updated, ${skipped} skipped`)
+  const summary = `${created} created, ${updated} updated, ${skipped} skipped`
+  if (failed > 0) failure(`Push incomplete: ${summary}, ${failed} failed`)
+  else success(`Push complete: ${summary}`)
   if (skipped > 0 && !options.overwrite) {
     info(`Use ${colors.bold('--overwrite')} to update existing variables`)
   }

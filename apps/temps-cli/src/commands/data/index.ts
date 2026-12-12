@@ -27,10 +27,10 @@ import {
   icons,
   json,
   colors,
-  success,
   info,
   warning,
   keyValue,
+  failure,
 } from '../../ui/output.js'
 
 /**
@@ -212,7 +212,7 @@ async function infoCmd(
   newline()
 
   if (!support?.supported) {
-    warning('This service does not support data browsing.')
+    failure('This service does not support data browsing.')
     if (support?.reason) info(support.reason)
     newline()
     return

@@ -21,7 +21,7 @@ import {
 import type { IssueLinkList, IssueLinkView, OwnershipRuleRequest, SourceControlStatusView } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable } from '../../ui/table.js'
-import { header, info, json, keyValue, success, warning } from '../../ui/output.js'
+import { header, info, json, keyValue, success, warning, cancelled } from '../../ui/output.js'
 import { promptConfirm } from '../../ui/prompts.js'
 
 /** Most ownership rules a project has. */
@@ -281,7 +281,7 @@ async function unlinkAction(options: GroupOptions & { linkId: string; yes?: bool
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

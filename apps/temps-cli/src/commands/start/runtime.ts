@@ -26,6 +26,17 @@ export const DB_VOLUME = 'temps-local-db-data'
 export const DB_USER = 'temps'
 
 /**
+ * ClickHouse, where Temps keeps request logs, analytics and traces. Pinned to
+ * the tag the installer and the Compose files use: a newer server can change
+ * its default wire compression, which Temps then cannot decode.
+ */
+export const CLICKHOUSE_IMAGE = 'clickhouse/clickhouse-server:26.8.36.3-alpine'
+export const CLICKHOUSE_CONTAINER = 'temps-local-clickhouse'
+export const CLICKHOUSE_VOLUME = 'temps-local-clickhouse-data'
+export const CLICKHOUSE_USER = 'temps'
+export const CLICKHOUSE_DATABASE = 'temps'
+
+/**
  * Docker network the local server puts every app, Compose stack and managed
  * service on (`TEMPS_NETWORK_NAME`). A name of its own is what lets
  * `temps stop --delete-data` find exactly this install's containers: labels
@@ -52,6 +63,13 @@ export interface LocalState {
   version: string
   dbPort: number
   dbPassword: string
+  /**
+   * The local ClickHouse, set on a fresh install. An install made before
+   * `temps start` ran ClickHouse has neither and keeps TimescaleDB: switching
+   * it would hide the request logs and traces it already holds there.
+   */
+  clickhousePort?: number
+  clickhousePassword?: string
   proxyPort: number
   consolePort: number
   adminEmail: string
@@ -423,6 +441,8 @@ export function isLocalState(value: unknown): value is LocalState {
     port(state.proxyPort) &&
     port(state.consolePort) &&
     typeof state.setupComplete === 'boolean' &&
+    (state.clickhousePort === undefined || port(state.clickhousePort)) &&
+    (state.clickhousePassword === undefined || text(state.clickhousePassword)) &&
     (state.pid === undefined || (Number.isInteger(state.pid) && (state.pid as number) > 0))
   )
 }
@@ -470,6 +490,45 @@ export function dbPortCandidates(): number[] {
   const out: number[] = []
   for (let port = 55432; port < 55452; port++) out.push(port)
   return out
+}
+
+export function clickhousePortCandidates(): number[] {
+  const out: number[] = []
+  for (let port = 58123; port < 58143; port++) out.push(port)
+  return out
+}
+
+/** The state's ClickHouse settings, when it has them. */
+export function clickhouseOf(state: LocalState): { port: number; password: string } | null {
+  return state.clickhousePort && state.clickhousePassword
+    ? { port: state.clickhousePort, password: state.clickhousePassword }
+    : null
+}
+
+/**
+ * Whether this install has a ClickHouse: its state records one. Only then does
+ * `start` bring `temps-local-clickhouse` up (also under a running server, if
+ * it was stopped) and `stop` stop it. An install without one (`--no-clickhouse`,
+ * or made before `start` ran ClickHouse) never touches a container of that name.
+ */
+export function hasClickHouse(state: LocalState | null): boolean {
+  return state !== null && clickhouseOf(state) !== null
+}
+
+/**
+ * The environment `temps serve`, `setup` and `api-key` get for ClickHouse:
+ * the four variables that switch request logs, analytics and traces to it.
+ * Empty for a state without ClickHouse, which keeps them in TimescaleDB.
+ */
+export function clickhouseEnv(state: LocalState): Record<string, string> {
+  const clickhouse = clickhouseOf(state)
+  if (!clickhouse) return {}
+  return {
+    TEMPS_CLICKHOUSE_URL: `http://127.0.0.1:${clickhouse.port}`,
+    TEMPS_CLICKHOUSE_DATABASE: CLICKHOUSE_DATABASE,
+    TEMPS_CLICKHOUSE_USER: CLICKHOUSE_USER,
+    TEMPS_CLICKHOUSE_PASSWORD: clickhouse.password,
+  }
 }
 
 const PROJECT_MARKERS = [

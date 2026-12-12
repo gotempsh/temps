@@ -3,6 +3,7 @@
 
 import ora, { type Ora } from 'ora'
 import { colors } from './output.js'
+import { EXIT_FAILURE, markFailed } from '../utils/exit-status.js'
 
 export interface SpinnerOptions {
   text: string
@@ -65,7 +66,13 @@ export function succeedSpinner(text?: string): void {
   }
 }
 
+/**
+ * End the current step as failed. A failed step is a failed command: this
+ * makes the run exit non-zero even when the caller returns instead of
+ * throwing. A step the command recovers from ends with `warnSpinner`.
+ */
 export function failSpinner(text?: string): void {
+  markFailed(EXIT_FAILURE)
   if (currentSpinner) {
     if (quietMode) currentSpinner.stop()
     else currentSpinner.fail(text)

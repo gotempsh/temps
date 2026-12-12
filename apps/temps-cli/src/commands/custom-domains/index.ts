@@ -16,7 +16,7 @@ import type { CustomDomainResponse } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 import { promptText, promptConfirm } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, warning, keyValue } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, keyValue, failure, cancelled } from '../../ui/output.js'
 
 interface ListOptions {
   projectId: string
@@ -143,7 +143,7 @@ async function listCustomDomains(options: ListOptions): Promise<void> {
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
@@ -193,7 +193,7 @@ async function createCustomDomainAction(options: CreateOptions): Promise<void> {
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
@@ -217,7 +217,7 @@ async function createCustomDomainAction(options: CreateOptions): Promise<void> {
   }
 
   if (isNaN(environmentId)) {
-    warning('Invalid environment ID')
+    failure('Invalid environment ID')
     return
   }
 
@@ -257,13 +257,13 @@ async function showCustomDomain(options: ShowOptions): Promise<void> {
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
   const domainId = parseInt(options.domainId, 10)
   if (isNaN(domainId)) {
-    warning('Invalid domain ID')
+    failure('Invalid domain ID')
     return
   }
 
@@ -358,20 +358,20 @@ async function updateCustomDomainAction(options: UpdateOptions): Promise<void> {
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
   const domainId = parseInt(options.domainId, 10)
   if (isNaN(domainId)) {
-    warning('Invalid domain ID')
+    failure('Invalid domain ID')
     return
   }
 
   const body = buildCustomDomainUpdateBody(options)
 
   if (Object.keys(body).length === 0) {
-    warning('No update options provided')
+    failure('No update options provided')
     info('Use --domain, --environment-id, --branch, --redirect-to, --status-code or --service to update fields')
     return
   }
@@ -400,13 +400,13 @@ async function removeCustomDomain(options: RemoveOptions): Promise<void> {
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
   const domainId = parseInt(options.domainId, 10)
   if (isNaN(domainId)) {
-    warning('Invalid domain ID')
+    failure('Invalid domain ID')
     return
   }
 
@@ -417,7 +417,7 @@ async function removeCustomDomain(options: RemoveOptions): Promise<void> {
   })
 
   if (getError || !domain) {
-    warning(`Custom domain ${options.domainId} not found`)
+    failure(`Custom domain ${options.domainId} not found`)
     return
   }
 
@@ -429,7 +429,7 @@ async function removeCustomDomain(options: RemoveOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -453,19 +453,19 @@ async function linkCertificate(options: LinkCertOptions): Promise<void> {
 
   const projectId = parseInt(options.projectId, 10)
   if (isNaN(projectId)) {
-    warning('Invalid project ID')
+    failure('Invalid project ID')
     return
   }
 
   const domainId = parseInt(options.domainId, 10)
   if (isNaN(domainId)) {
-    warning('Invalid domain ID')
+    failure('Invalid domain ID')
     return
   }
 
   const certificateId = parseInt(options.certificateId, 10)
   if (isNaN(certificateId)) {
-    warning('Invalid certificate ID')
+    failure('Invalid certificate ID')
     return
   }
 

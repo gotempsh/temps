@@ -17,7 +17,7 @@ import {
 import type { IpAccessCidrEntry, UptimeMonitorIpBlock } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { promptConfirm } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, keyValue, warning } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, keyValue, warning, cancelled } from '../../ui/output.js'
 
 const MODES = ['disabled', 'allow', 'deny'] as const
 type Mode = (typeof MODES)[number]
@@ -304,7 +304,7 @@ async function clearAction(options: ClearOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

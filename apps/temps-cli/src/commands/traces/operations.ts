@@ -19,7 +19,7 @@ import type {
 } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, type TableColumn } from '../../ui/table.js'
-import { newline, header, icons, json, colors, info, warning, keyValue } from '../../ui/output.js'
+import { newline, header, icons, json, colors, info, warning, keyValue, failure } from '../../ui/output.js'
 
 /** The widest trend the server keeps, in days. */
 export const MAX_TREND_DAYS = 30
@@ -201,11 +201,11 @@ Examples:
 
 async function breakdownAction(options: BreakdownOptions): Promise<void> {
   if (!options.projectId || !options.service || !options.operation) {
-    warning('Provide --project-id, --service and --operation')
+    failure('Provide --project-id, --service and --operation')
     return
   }
   if (!BREAKDOWN_SAMPLES.includes(options.sample)) {
-    warning(`Invalid --sample: ${options.sample}. Available: ${BREAKDOWN_SAMPLES.join(', ')}`)
+    failure(`Invalid --sample: ${options.sample}. Available: ${BREAKDOWN_SAMPLES.join(', ')}`)
     return
   }
   await requireAuth()
@@ -269,11 +269,11 @@ async function breakdownAction(options: BreakdownOptions): Promise<void> {
 
 async function pageAction(options: PageOptions): Promise<void> {
   if (!options.projectId || !options.path) {
-    warning('Provide --project-id and --path')
+    failure('Provide --project-id and --path')
     return
   }
   if (!options.path.startsWith('/')) {
-    warning(`Invalid --path: ${options.path}. A page path starts with /`)
+    failure(`Invalid --path: ${options.path}. A page path starts with /`)
     return
   }
   await requireAuth()
@@ -326,12 +326,12 @@ async function pageAction(options: PageOptions): Promise<void> {
 
 async function trendAction(options: TrendOptions): Promise<void> {
   if (!options.projectId || !options.service || !options.operation) {
-    warning('Provide --project-id, --service and --operation')
+    failure('Provide --project-id, --service and --operation')
     return
   }
   const days = parseTrendDays(options.days)
   if (!days.ok) {
-    warning(days.error)
+    failure(days.error)
     return
   }
   await requireAuth()
@@ -394,7 +394,7 @@ async function trendAction(options: TrendOptions): Promise<void> {
 
 async function regressionsAction(options: RegressionsOptions): Promise<void> {
   if (!options.projectId || !options.deploymentId) {
-    warning('Provide --project-id and --deployment-id')
+    failure('Provide --project-id and --deployment-id')
     return
   }
   await requireAuth()

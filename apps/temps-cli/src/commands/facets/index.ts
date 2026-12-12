@@ -9,7 +9,7 @@ import type { FacetInfo } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 import { promptConfirm } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, warning } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, warning, cancelled } from '../../ui/output.js'
 
 export function registerFacetsCommands(program: Command): void {
   const facets = program
@@ -146,7 +146,7 @@ async function removeFacetAction(
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }

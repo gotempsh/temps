@@ -22,7 +22,7 @@ import type { DnsProviderResponse, DnsProviderType, ManagedDomainResponse } from
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 import { promptText, promptPassword, promptSelect, promptConfirm } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, warning, keyValue } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, warning, keyValue, failure, cancelled } from '../../ui/output.js'
 import { readSecretFromStdin } from '../delivery-profiles/index.js'
 import { fieldFlags } from '../../lib/endpoint.js'
 import type { AddManagedDomainApiRequest } from '../../api/types.gen.js'
@@ -877,7 +877,7 @@ async function showAction(options: ShowOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -995,7 +995,7 @@ async function updateAction(rawOptions: UpdateOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -1028,7 +1028,7 @@ async function updateAction(rawOptions: UpdateOptions): Promise<void> {
   }
 
   if (Object.keys(body).length === 0) {
-    warning('No fields to update. Provide at least one of --name, --description, --api-key, --active, or --record-scope')
+    failure('No fields to update. Provide at least one of --name, --description, --api-key, --active, or --record-scope')
     return
   }
 
@@ -1066,7 +1066,7 @@ async function removeAction(options: RemoveOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -1077,7 +1077,7 @@ async function removeAction(options: RemoveOptions): Promise<void> {
   })
 
   if (getError || !provider) {
-    warning(`Provider ${options.id} not found`)
+    failure(`Provider ${options.id} not found`)
     return
   }
 
@@ -1089,7 +1089,7 @@ async function removeAction(options: RemoveOptions): Promise<void> {
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -1113,7 +1113,7 @@ async function testAction(options: TestOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -1145,7 +1145,7 @@ async function zonesAction(options: ZonesOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -1192,7 +1192,7 @@ async function domainsListAction(options: DomainsListOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -1248,7 +1248,7 @@ async function domainsAddAction(options: DomainsAddOptions): Promise<void> {
 
   const id = parseInt(options.id, 10)
   if (isNaN(id)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -1280,7 +1280,7 @@ async function domainsRemoveAction(options: DomainsRemoveOptions): Promise<void>
 
   const providerId = parseInt(options.providerId, 10)
   if (isNaN(providerId)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 
@@ -1292,7 +1292,7 @@ async function domainsRemoveAction(options: DomainsRemoveOptions): Promise<void>
       default: false,
     })
     if (!confirmed) {
-      info('Cancelled')
+      cancelled()
       return
     }
   }
@@ -1318,7 +1318,7 @@ async function domainsVerifyAction(options: DomainsVerifyOptions): Promise<void>
 
   const providerId = parseInt(options.providerId, 10)
   if (isNaN(providerId)) {
-    warning('Invalid provider ID')
+    failure('Invalid provider ID')
     return
   }
 

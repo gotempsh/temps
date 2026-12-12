@@ -15,7 +15,7 @@ import type { EmailResponse } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
 import { promptText, promptConfirm } from '../../ui/prompts.js'
-import { newline, header, icons, json, colors, success, info, warning, keyValue, formatDate } from '../../ui/output.js'
+import { newline, header, icons, json, colors, success, info, warning, keyValue, formatDate, cancelled } from '../../ui/output.js'
 import { fieldFlags } from '../../lib/endpoint.js'
 import type { SendEmailRequestBody } from '../../api/types.gen.js'
 
@@ -235,7 +235,7 @@ async function sendEmailAction(options: SendOptions): Promise<void> {
         default: true,
       })
       if (!confirmed) {
-        info('Cancelled')
+        cancelled()
         return
       }
     }

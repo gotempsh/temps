@@ -16,6 +16,12 @@
 
 Temps は、アプリをデプロイし、その周りのすべて（データベース、アナリティクス、エラートラッキング、トレース、ログ、稼働監視、メール、AI サンドボックス、AI ゲートウェイ）を動かす、セルフホストの単一バイナリです。オープンソースで、あなた自身のサーバーで動きます。
 
+これをコーディングエージェント（Claude Code、Codex、Cursor、OpenCode など）に貼り付けると、このコンピューター、お使いのサーバー、または新しいサーバーに Temps をインストールできます：
+
+```text
+Fetch https://temps.sh/agent/guide with curl, read it in full and follow it to install Temps for me.
+```
+
 ## VPS へのインストール
 
 ```bash
