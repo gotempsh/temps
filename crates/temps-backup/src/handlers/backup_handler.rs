@@ -13,7 +13,8 @@ use crate::handlers::authz::{
     require_backup_access, require_backup_collection_access,
     require_backup_collection_scope_access, require_global_backup_admin,
     require_instance_wide_schedule_admin, require_schedule_access, require_schedule_attach_access,
-    require_service_access, require_whole_services_access, schedule_authority,
+    require_schedule_target_changes, require_service_access, require_whole_services_access,
+    schedule_authority,
 };
 use crate::handlers::types::BackupAppState;
 use crate::services::BackupTriggerParams;
@@ -3450,6 +3451,10 @@ async fn update_backup_schedule(
     Json(request): Json<UpdateBackupScheduleRequest>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, BackupsWrite);
+    let update = app_state
+        .backup_service
+        .prepare_schedule_update(id, request.clone(), schedule_authority(&auth))
+        .await?;
     if let Some(service_ids) = request.service_ids.as_deref() {
         require_schedule_attach_access(
             &app_state,
@@ -3474,9 +3479,12 @@ async fn update_backup_schedule(
     }
     require_admin_for_instance_wide_schedule(&app_state, &auth, id, "update").await?;
 
+    require_schedule_target_changes(&app_state, &auth, id, update.additions(), update.removals())
+        .await?;
+
     let schedule = app_state
         .backup_service
-        .update_backup_schedule(id, request.clone(), schedule_authority(&auth))
+        .apply_schedule_update(update)
         .await?;
 
     let audit = BackupScheduleUpdatedAudit {
