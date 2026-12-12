@@ -8,6 +8,8 @@ import {
   findTreeNode,
   isExpectedNavigationRejection,
   resolveNodeListing,
+  switchFilterDraft,
+  type FilterDraft,
   type PathNode,
 } from './service-data-browser-tree'
 
@@ -125,5 +127,43 @@ describe('browserSelection', () => {
     const text = browserSelection('app', 'orders', { filter: 'pending' })
     expect(text.filterInput).toBe('pending')
     expect(text.filterFormData).toEqual({})
+  })
+})
+
+describe('filter drafts', () => {
+  it('restores an unapplied MariaDB logic choice in its own tab', () => {
+    const drafts = new Map<string, FilterDraft>()
+    const form = { filterInput: '', filterFormData: { logic: 'or' } }
+    expect(switchFilterDraft(drafts, 'a', 'b', form)).toBeUndefined()
+
+    const text = { filterInput: 'pending', filterFormData: {} }
+    const draft = switchFilterDraft(drafts, 'b', 'a', text)
+    const restored = browserSelection('app', 'users', undefined, draft)
+    expect(restored.filterFormData).toEqual({ logic: 'or' })
+    expect(restored.filterInput).toBe('')
+    expect(restored.tab.filter).toBeUndefined()
+    expect(restored.tab).toEqual(browserSelection('app', 'users').tab)
+
+    // A different tree target must discard the old form on the next switch.
+    const { filterInput, filterFormData } = browserSelection('app', 'orders')
+    const other = switchFilterDraft(drafts, 'a', 'b', {
+      filterInput,
+      filterFormData,
+    })
+    expect(other).toEqual(text)
+    const orders = switchFilterDraft(drafts, 'b', 'a', text)
+    expect(orders?.filterFormData).toEqual({})
+  })
+
+  it('keeps an empty edit over an applied filter when closing a tab', () => {
+    const drafts = new Map<string, FilterDraft>()
+    const cleared = { filterInput: '', filterFormData: {} }
+    switchFilterDraft(drafts, 'a', 'b', cleared)
+    const draft = switchFilterDraft(drafts, 'b', 'a')
+    const saved = { filter: 'pending' }
+    const restored = browserSelection('app', 'orders', saved, draft)
+    expect(restored.filterInput).toBe('')
+    expect(restored.tab.filter).toBe('pending')
+    expect(drafts.size).toBe(0)
   })
 })
