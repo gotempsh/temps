@@ -1913,6 +1913,16 @@ pub async fn set_project_hosting(
     Ok(Json(ProjectResponse::map_from_project(updated)).into_response())
 }
 
+async fn require_alternate_source_write(
+    auth: &AuthContext,
+    id: i32,
+    checker: Option<&dyn temps_core::ProjectAccessChecker>,
+) -> Result<(), Problem> {
+    project_permission_guard!(auth, ProjectsWrite, id, checker);
+    project_scope_guard!(auth, id);
+    Ok(())
+}
+
 /// Opt a project in or out of accepting deployments from a source other than
 /// its configured `source_type`.
 ///
@@ -1943,9 +1953,7 @@ pub async fn set_alternate_sources(
     Extension(metadata): Extension<RequestMetadata>,
     Json(req): Json<SetAlternateSourcesRequest>,
 ) -> Result<impl IntoResponse, Problem> {
-    permission_guard!(auth, ProjectsWrite);
-    project_scope_guard!(auth, id);
-    project_access_guard!(auth, id, state.project_access_checker);
+    require_alternate_source_write(&auth, id, state.project_access_checker.as_deref()).await?;
 
     let updated = state
         .project_service
@@ -4860,6 +4868,14 @@ mod tests {
                 .collect())
         }
 
+        async fn effective_project_permissions(
+            &self,
+            _user_id: i32,
+            project_id: i32,
+        ) -> Result<Option<Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(self.permissions.get(&project_id).cloned().flatten())
+        }
+
         async fn effective_project_permissions_batch(
             &self,
             _user_id: i32,
@@ -4876,6 +4892,32 @@ mod tests {
                 })
                 .collect())
         }
+    }
+
+    #[tokio::test]
+    async fn alternate_sources_require_write_on_the_selected_project() {
+        // Both projects are accessible, but only project 8 grants write.
+        let checker = StorageAccessChecker {
+            permissions: BTreeMap::from([
+                (7, Some(vec![Permission::ProjectsRead.to_string()])),
+                (8, Some(vec![Permission::ProjectsWrite.to_string()])),
+            ]),
+            coarse_access: BTreeMap::from([(7, true), (8, true)]),
+        };
+        let writer = custom_api_key(vec![Permission::ProjectsWrite]);
+        let denied = super::require_alternate_source_write(&writer, 7, Some(&checker))
+            .await
+            .expect_err("membership and a global write grant cannot override a viewer role");
+        assert_eq!(denied.status_code, StatusCode::FORBIDDEN);
+        super::require_alternate_source_write(&writer, 8, Some(&checker))
+            .await
+            .expect("project writer");
+
+        let reader = custom_api_key(vec![Permission::ProjectsRead]);
+        let denied = super::require_alternate_source_write(&reader, 8, Some(&checker))
+            .await
+            .expect_err("a project role cannot expand the key's grants");
+        assert_eq!(denied.status_code, StatusCode::FORBIDDEN);
     }
 
     fn service_scope(service_id: i32, project_ids: Vec<i32>) -> ExternalServiceProjectScope {
