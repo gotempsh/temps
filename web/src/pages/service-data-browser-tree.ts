@@ -9,6 +9,39 @@
  * rendering the page.
  */
 
+export interface BrowserSelection {
+  filter?: unknown
+  sortField?: string
+  sortOrder?: 'asc' | 'desc'
+  page?: number
+}
+
+/** A fresh selection must explicitly clear the previous tab's query fields.
+ * A saved view or reopened tab may supply its own values.
+ */
+export function browserSelection(
+  path: string,
+  entity?: string,
+  saved?: BrowserSelection
+) {
+  const filter = saved?.filter
+  return {
+    tab: {
+      path,
+      entity: entity || undefined,
+      filter,
+      sortField: saved?.sortField || undefined,
+      sortOrder: saved?.sortField ? (saved.sortOrder ?? 'asc') : undefined,
+      page: saved?.page ?? 1,
+    },
+    filterInput: typeof filter === 'string' ? filter : '',
+    filterFormData:
+      filter && typeof filter === 'object' && !Array.isArray(filter)
+        ? { ...filter }
+        : {},
+  }
+}
+
 export interface PathNode {
   path: string
   children?: PathNode[]

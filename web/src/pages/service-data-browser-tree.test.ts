@@ -3,6 +3,7 @@
 
 import { describe, expect, it } from 'bun:test'
 import {
+  browserSelection,
   containerPathLevel,
   findTreeNode,
   isExpectedNavigationRejection,
@@ -83,5 +84,46 @@ describe('isExpectedNavigationRejection', () => {
     expect(isExpectedNavigationRejection({ status: 500 })).toBe(false)
     expect(isExpectedNavigationRejection('boom')).toBe(false)
     expect(isExpectedNavigationRejection(null)).toBe(false)
+  })
+})
+
+describe('browserSelection', () => {
+  it('clears stale filters, sorting and page when merging into an active tab', () => {
+    const previous = {
+      path: 'app/public',
+      entity: 'users',
+      filter: { active: true },
+      sortField: 'email',
+      sortOrder: 'desc',
+      page: 4,
+    }
+    for (const entity of ['orders', undefined]) {
+      const selection = browserSelection('app/archive', entity)
+      expect({ ...previous, ...selection.tab }).toEqual({
+        path: 'app/archive',
+        entity,
+        filter: undefined,
+        sortField: undefined,
+        sortOrder: undefined,
+        page: 1,
+      })
+      expect(selection.filterInput).toBe('')
+      expect(selection.filterFormData).toEqual({})
+    }
+  })
+
+  it('restores only the destination tab’s explicit query and form state', () => {
+    const saved = browserSelection('app', 'users', {
+      filter: { active: true },
+      sortField: 'name',
+      sortOrder: 'desc',
+      page: 3,
+    })
+    expect(saved.filterFormData).toEqual({ active: true })
+    expect(saved.tab.page).toBe(3)
+    expect(saved.tab.sortOrder).toBe('desc')
+    const text = browserSelection('app', 'orders', { filter: 'pending' })
+    expect(text.filterInput).toBe('pending')
+    expect(text.filterFormData).toEqual({})
   })
 })
