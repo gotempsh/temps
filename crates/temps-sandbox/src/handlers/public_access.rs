@@ -87,9 +87,10 @@ pub struct PublicAccessRuleResponse {
     /// is derived from the sandbox's public id, so restarting, pausing and
     /// resuming never change it.
     pub url: String,
-    /// The addresses this rule makes public, ready to paste into whatever
-    /// will call them. A whole-port rule reports one entry: the port's
-    /// address with a last segment of a lone `*`.
+    /// The addresses this rule makes public. An exact path is a callable
+    /// address as it stands; an entry whose last segment is a lone `*` (a
+    /// prefix, or the whole port) is a pattern, so a caller replaces the
+    /// `*` with the path it calls.
     pub public_urls: Vec<String>,
 }
 

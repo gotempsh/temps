@@ -71172,7 +71172,7 @@
             "type": "integer"
           },
           "public_urls": {
-            "description": "The addresses this rule makes public, ready to paste into whatever\nwill call them. A whole-port rule reports one entry: the port's\naddress with a last segment of a lone `*`.",
+            "description": "The addresses this rule makes public. An exact path is a callable\naddress as it stands; an entry whose last segment is a lone `*` (a\nprefix, or the whole port) is a pattern, so a caller replaces the\n`*` with the path it calls.",
             "items": {
               "type": "string"
             },
