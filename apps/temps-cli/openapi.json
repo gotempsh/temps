@@ -71172,7 +71172,7 @@
             "type": "integer"
           },
           "public_urls": {
-            "description": "The addresses this rule makes public, ready to paste into whatever\nwill call them. A whole-port rule reports one entry ending in `/*`.",
+            "description": "The addresses this rule makes public, ready to paste into whatever\nwill call them. A whole-port rule reports one entry: the port's\naddress with a last segment of a lone `*`.",
             "items": {
               "type": "string"
             },
@@ -71988,7 +71988,7 @@
         "description": "One port's public surface.",
         "properties": {
           "paths": {
-            "description": "The public paths on that port. Omitted (or `null`) makes the whole\nport public; an empty list is refused, since it reads either way.\n\nEach entry is an exact path (`/api/hook`) or a prefix ending in\n`/*` (`/api/events/*`), which matches the prefix itself and anything\nbelow it, never a longer sibling name.",
+            "description": "The public paths on that port. Omitted (or `null`) makes the whole\nport public; an empty list is refused, since it reads either way.\n\nEach entry is an exact path (`/api/hook`) or a prefix: a path whose\nlast segment is a lone `*`, such as `/api/events` with that segment\nadded. A prefix matches itself and anything below it, never a longer\nsibling name.",
             "items": {
               "type": "string"
             },

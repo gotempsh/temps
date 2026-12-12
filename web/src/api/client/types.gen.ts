@@ -34228,7 +34228,8 @@ export type PublicAccessRuleResponse = {
     port: number;
     /**
      * The addresses this rule makes public, ready to paste into whatever
-     * will call them. A whole-port rule reports one entry ending in `*`.
+     * will call them. A whole-port rule reports one entry: the port's
+     * address with a last segment of a lone `*`.
      */
     public_urls: Array<string>;
     /**
@@ -34623,9 +34624,10 @@ export type PublicPortRule = {
      * The public paths on that port. Omitted (or `null`) makes the whole
      * port public; an empty list is refused, since it reads either way.
      *
-     * Each entry is an exact path (`/api/hook`) or a prefix ending in
-     * `*` (`/api/events*`), which matches the prefix itself and anything
-     * below it, never a longer sibling name.
+     * Each entry is an exact path (`/api/hook`) or a prefix: a path whose
+     * last segment is a lone `*`, such as `/api/events` with that segment
+     * added. A prefix matches itself and anything below it, never a longer
+     * sibling name.
      */
     paths?: Array<string> | null;
     /**

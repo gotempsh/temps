@@ -88,7 +88,8 @@ pub struct PublicAccessRuleResponse {
     /// resuming never change it.
     pub url: String,
     /// The addresses this rule makes public, ready to paste into whatever
-    /// will call them. A whole-port rule reports one entry ending in `/*`.
+    /// will call them. A whole-port rule reports one entry: the port's
+    /// address with a last segment of a lone `*`.
     pub public_urls: Vec<String>,
 }
 
