@@ -215,11 +215,22 @@ impl ProjectService {
     /// Queue the first deployment of a source-built project whose creation
     /// deferred it. Image projects deploy through their image job instead.
     pub async fn queue_initial_deployment(&self, project_id: i32) -> Result<(), ProjectError> {
+        self.queue_initial_deployment_as(project_id, DeployCaller::ProjectWriter)
+            .await
+    }
+
+    /// Preserve the caller that approved the deferred template deployment.
+    pub(crate) async fn queue_initial_deployment_as(
+        &self,
+        project_id: i32,
+        caller: DeployCaller,
+    ) -> Result<(), ProjectError> {
         let project = projects::Entity::find_by_id(project_id)
             .filter(projects::Column::IsDeleted.eq(false))
             .one(self.db.as_ref())
             .await?
             .ok_or_else(|| ProjectError::NotFound(format!("project {project_id} not found")))?;
+        self.guard_granted_project_deploy(&project.slug, caller)?;
         if !project.source_type.requires_git_info()
             || project.repo_owner.is_empty()
             || project.repo_name.is_empty()
@@ -238,7 +249,7 @@ impl ProjectService {
             .ok_or_else(|| {
                 ProjectError::NotFound(format!("project {} has no environment", project.slug))
             })?;
-        self.queue_initial_deployment_job(&project, &environment, DeployCaller::ProjectWriter)
+        self.queue_initial_deployment_job(&project, &environment, caller)
             .await
     }
 
