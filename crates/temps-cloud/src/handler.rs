@@ -222,7 +222,8 @@ fn problem(error: CloudServiceError) -> Problem {
             | temps_core::ManagedBackupScheduleError::Create { .. }
             | temps_core::ManagedBackupScheduleError::Release { .. },
         ) => StatusCode::CONFLICT,
-        CloudServiceError::ManagedBackupSchedule(
+        CloudServiceError::ManagedBackupAdminRequired
+        | CloudServiceError::ManagedBackupSchedule(
             temps_core::ManagedBackupScheduleError::NotAuthorized { .. },
         ) => StatusCode::FORBIDDEN,
         CloudServiceError::Client(
@@ -297,8 +298,12 @@ async fn update_cloud_features(
     Json(request): Json<CloudFeatureSwitchesRequest>,
 ) -> Result<Json<CloudStatus>, Problem> {
     permission_guard!(auth, SettingsWrite);
-    if request.backups_enabled == Some(true) {
+    if let Some(enabled) = request.backups_enabled {
         permission_guard!(auth, BackupsWrite);
+        if enabled {
+            permission_guard!(auth, BackupsCreate);
+        }
+        require_managed_schedule_admin(&auth)?;
     }
     if request.notifications_enabled == Some(true) {
         permission_guard!(auth, NotificationProvidersWrite);
@@ -344,10 +349,7 @@ async fn enroll_cloud(
     }
     let (result, backup_outcome, enrollment) = state
         .service
-        .enroll(
-            &request.enrollment_code,
-            temps_core::BackupScheduleAuthority::from_instance_admin(auth.is_instance_admin()),
-        )
+        .enroll(&request.enrollment_code, enrollment_backup_authority(&auth))
         .await
         .map_err(problem)?;
     record_enrollment_audit(
@@ -382,6 +384,20 @@ async fn enroll_cloud(
     Ok(Json(result))
 }
 
+/// Enrollment can create a destination and a global schedule, or update an
+/// existing one. An administrator using a restricted key still needs both
+/// grants. The service allows a settings-only enrollment without backups.
+fn enrollment_backup_authority(
+    auth: &temps_auth::AuthContext,
+) -> temps_core::BackupScheduleAuthority {
+    use temps_auth::Permission;
+    temps_core::BackupScheduleAuthority::from_instance_admin(
+        auth.is_instance_admin()
+            && auth.has_permission(&Permission::BackupsWrite)
+            && auth.has_permission(&Permission::BackupsCreate),
+    )
+}
+
 /// Whether *this* enrollment, by *this* principal, may auto-start a spend.
 ///
 /// Two independent gates, and both are on the side effect rather than on
@@ -408,9 +424,8 @@ async fn enroll_cloud(
 /// switching every project's telemetry to Cloud and shipping its history is
 /// instance-wide by construction. A `SettingsWrite` holder reaching the same
 /// spend through the enroll endpoint would make the confirmed path's bar
-/// decorative. Enrollment itself still succeeds for them — backup provisioning,
-/// feature switches and the link are unaffected — the activation simply is not
-/// queued, and a qualified administrator can start it from the status card.
+/// decorative. The backup authorization check is separate. A qualified
+/// administrator can start telemetry activation from the status card.
 fn may_start_activation(
     auth: &temps_auth::AuthContext,
     enrollment: temps_cloud_client::EnrollmentKind,
@@ -577,6 +592,8 @@ async fn reconcile_cloud_backup_source(
 ) -> Result<Json<ManagedBackupSetup>, Problem> {
     permission_guard!(auth, SettingsWrite);
     permission_guard!(auth, BackupsWrite);
+    permission_guard!(auth, BackupsCreate);
+    require_managed_schedule_admin(&auth)?;
     let result = state
         .service
         .reconcile_managed_backup_source(temps_core::BackupScheduleAuthority::from_instance_admin(
@@ -608,13 +625,13 @@ fn require_managed_schedule_admin(auth: &temps_auth::AuthContext) -> Result<(), 
     tracing::error!(
         user_id = auth.user_id(),
         user_role = %auth.effective_role,
-        "non-admin caller denied creating the Temps Cloud managed backup schedule"
+        "non-admin caller denied managing Temps Cloud backups"
     );
     Err(ErrorBuilder::new(StatusCode::FORBIDDEN)
         .title("Instance Administrator Required")
         .detail(
-            "Only an instance administrator may create the Temps Cloud nightly backup \
-             schedule: it backs up every database and the control plane",
+            "Only an instance administrator may manage Temps Cloud backups for all \
+             databases and the control plane",
         )
         .value("user_role", auth.effective_role.to_string())
         .build())
@@ -643,6 +660,7 @@ async fn ensure_cloud_backup_schedule(
 ) -> Result<Json<ManagedBackupSetup>, Problem> {
     permission_guard!(auth, SettingsWrite);
     permission_guard!(auth, BackupsWrite);
+    permission_guard!(auth, BackupsCreate);
     require_managed_schedule_admin(&auth)?;
     let result = state
         .service
@@ -670,8 +688,17 @@ async fn disconnect_cloud(
     Extension(metadata): Extension<RequestMetadata>,
 ) -> Result<Json<CloudStatus>, Problem> {
     permission_guard!(auth, SettingsWrite);
-    let (result, backup_credential_revoked, console_oidc_revoked) =
-        state.service.disconnect().await.map_err(problem)?;
+    // Disconnect disables operator schedules and deletes managed schedules.
+    permission_guard!(auth, BackupsWrite);
+    permission_guard!(auth, BackupsDelete);
+    require_managed_schedule_admin(&auth)?;
+    let (result, backup_credential_revoked, console_oidc_revoked) = state
+        .service
+        .disconnect(temps_core::BackupScheduleAuthority::from_instance_admin(
+            auth.is_instance_admin(),
+        ))
+        .await
+        .map_err(problem)?;
     audit(
         &state,
         &auth,
@@ -1454,9 +1481,7 @@ mod tests {
         // Finding 4. The operator path to the same engine requires `OtelWrite`
         // *and* instance admin; reaching the identical spend through
         // `POST /cloud/enroll` with only `SettingsWrite` would make that bar
-        // decorative. Enrollment itself is untouched — this predicate governs
-        // only the side effect — so the link, the feature switches and the
-        // managed backup source are all still established.
+        // decorative. This predicate governs only telemetry activation.
         for role in [
             temps_auth::Role::User,
             temps_auth::Role::Reader,
@@ -1478,6 +1503,28 @@ mod tests {
             Vec::new(),
         );
         assert!(!may_start_activation(&token, first_enrollment()));
+    }
+
+    #[test]
+    fn enrollment_requires_backup_permissions_even_for_a_restricted_admin_key() {
+        use temps_auth::{Permission, Role};
+        for grant in [Permission::BackupsWrite, Permission::BackupsCreate] {
+            let key = temps_auth::AuthContext::new_api_key(
+                test_user(),
+                Some(Role::Admin),
+                Some(vec![Permission::SettingsWrite, grant]),
+                "cloud-operator".to_string(),
+                9,
+            );
+            assert!(!enrollment_backup_authority(&key).is_instance_admin());
+        }
+        assert!(enrollment_backup_authority(&principal(Role::Admin)).is_instance_admin());
+        assert!(enrollment_backup_authority(&principal(Role::PlatformAdmin)).is_instance_admin());
+        assert!(!enrollment_backup_authority(&principal(Role::User)).is_instance_admin());
+        assert_eq!(
+            problem_status(CloudServiceError::ManagedBackupAdminRequired),
+            StatusCode::FORBIDDEN
+        );
     }
 
     /// NV1: a custom grant holding exactly the two permissions the ensure

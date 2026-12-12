@@ -6,7 +6,7 @@ use std::{sync::Arc, time::Duration};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
-use crate::service::{CloudService, ManagedBackupOutcome};
+use crate::service::CloudService;
 
 /// How often to re-fetch and rotate the Cloud-managed backup credential.
 ///
@@ -44,19 +44,7 @@ pub async fn run(service: Arc<CloudService>, mut cancel: watch::Receiver<bool>) 
                 }
                 // The instance rotating its own credential: no request
                 // principal, so it acts as the instance.
-                match service
-                    .provision_managed_backup_source(temps_core::BackupScheduleAuthority::InstanceAdmin)
-                    .await
-                {
-                    // `provision_managed_backup_source` already logs the
-                    // specifics (including the loud error for a bucket
-                    // change) at every outcome; the loop itself only needs
-                    // to keep ticking.
-                    ManagedBackupOutcome::Provisioned
-                    | ManagedBackupOutcome::ProvisionedBucketChanged { .. }
-                    | ManagedBackupOutcome::NotConfigured { .. }
-                    | ManagedBackupOutcome::Unavailable(_) => {}
-                }
+                service.rotate_managed_backup_credentials().await;
             }
         }
     }
