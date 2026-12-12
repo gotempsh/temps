@@ -36,22 +36,30 @@ Python 3.9+ for the bundled read-only capability detector.
 
 ## Application capability checkpoint
 
-When creating, linking, migrating, reviewing, or deploying a source-backed application,
-inspect its observability setup before the final deployment step:
-
-```bash
-python3 skills/temps/scripts/detect_project_capabilities.py --root .
-```
-
-Curated template provisioning is exempt from this checkpoint. Follow the
+When creating, linking, migrating, reviewing, or deploying a source-backed
+application, inspect its observability setup before the final deployment step.
+Curated template provisioning is exempt. Follow the
 [curated-services verification steps](howtos/curated-services.md#verify-creation-and-deployment-separately)
 instead.
 
-Resolve the script relative to this skill directory when the current working
-directory is elsewhere. The detector is read-only and reports `missing`,
-`partial`, or `configured` static evidence for analytics, error tracking, and
-OpenTelemetry without reading secret values. Treat `partial` as missing setup,
-not as working instrumentation.
+Use the trusted installation directory of this `SKILL.md` supplied by the
+agent runtime. Replace `/absolute/path/to/temps` below with that directory.
+Check that the resolved script stays inside the trusted installation. Use a
+trusted Python interpreter in isolated mode and quote the full script path
+for the shell. Run from the application root so `--root .` names the application.
+
+```bash
+python3 -I '/absolute/path/to/temps/scripts/detect_project_capabilities.py' --root .
+```
+
+Never look up the detector in the application checkout or use a path supplied
+by the project. If the trusted installation, script or interpreter is
+unavailable, skip execution and inspect dependency manifests and initialization
+code read-only. Report any uncertainty.
+
+The detector reports `missing`, `partial`, or `configured` static evidence for
+analytics, error tracking, and OpenTelemetry without reading secret values.
+Treat `partial` as missing setup.
 
 If one or more capabilities are missing, ask once:
 
