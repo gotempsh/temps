@@ -19,7 +19,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader, SeekFrom
 use tokio::time::Duration;
 use tracing::{debug, warn};
 
-use crate::log_archive::{DurableLogChunk, LogArchiveStorage, LogArchiveStorageError};
+use crate::log_archive::{
+    DurableLogChunk, LogArchiveStorage, LogArchiveStorageError, TAIL_STORAGE_TIMEOUT,
+};
 use crate::structured_logs::validate_log_id;
 use crate::structured_logs::{LogEntry, LogLevel, StructuredLogService};
 
@@ -595,18 +597,30 @@ impl LogService {
                 format!("log '{log_id}' not found"),
             ));
         };
-        let (bytes, starts_inside) = archive
-            .download_log_suffix(&self.archive_key(log_id), MAX_LOG_TAIL_BYTES)
-            .await
-            .map_err(|error| match error {
-                LogArchiveStorageError::NotFound { .. } => std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("log '{log_id}' not found"),
+        // Bound the entire suffix read, including the response body. Only a
+        // confirmed miss can safely fall back to creating a local log.
+        let (bytes, starts_inside) = tokio::time::timeout(
+            TAIL_STORAGE_TIMEOUT,
+            archive.download_log_suffix(&self.archive_key(log_id), MAX_LOG_TAIL_BYTES),
+        )
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "archived tail for log '{log_id}' timed out after {TAIL_STORAGE_TIMEOUT:?}"
                 ),
-                other => std::io::Error::other(format!(
-                    "failed to read archived tail for log '{log_id}': {other}"
-                )),
-            })?;
+            )
+        })?
+        .map_err(|error| match error {
+            LogArchiveStorageError::NotFound { .. } => std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("log '{log_id}' not found"),
+            ),
+            other => std::io::Error::other(format!(
+                "failed to read archived tail for log '{log_id}': {other}"
+            )),
+        })?;
         tail_content(&bytes, starts_inside, max_lines)
     }
 
@@ -1624,6 +1638,7 @@ mod tests {
     /// to it correctly.
     #[derive(Default)]
     struct MockArchive {
+        suffix_delay: Option<Duration>,
         objects: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
         chunks: std::sync::Mutex<std::collections::BTreeMap<(String, u64), Vec<u8>>>,
     }
@@ -1719,6 +1734,9 @@ mod tests {
             key: &str,
             max_bytes: usize,
         ) -> Result<(Vec<u8>, bool), LogArchiveStorageError> {
+            if let Some(delay) = self.suffix_delay {
+                tokio::time::sleep(delay).await;
+            }
             let objects = self.objects.lock().expect("mock archive lock poisoned");
             let data = objects
                 .get(key)
@@ -2144,6 +2162,45 @@ mod tests {
                 .is_none());
             assert_eq!(service.get_log_content(&id).await.unwrap(), original);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_archive_times_out_without_creating_a_local_placeholder() {
+        let dir = TempDir::new().unwrap();
+        let archive = Arc::new(MockArchive {
+            suffix_delay: Some(TAIL_STORAGE_TIMEOUT + Duration::from_secs(1)),
+            ..MockArchive::default()
+        });
+        let service = LogService::with_archive(dir.path().to_path_buf(), Some(archive));
+        let id = "delayed-archive";
+        // The mock eventually returns NotFound, but only after the deadline.
+        let Err(error) = service.tail_log(id).await else {
+            panic!("archive lookup must time out");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(!service.get_log_path(id).exists());
+    }
+
+    #[tokio::test]
+    async fn confirmed_archive_miss_still_allows_live_tailing() {
+        use futures::StreamExt;
+
+        let dir = TempDir::new().unwrap();
+        let service = LogService::with_archive(
+            dir.path().to_path_buf(),
+            Some(Arc::new(MockArchive::default())),
+        );
+        let id = "live.log";
+        let mut stream = service.tail_log(id).await.unwrap();
+        let path = service.get_log_path(id);
+        assert!(path.exists());
+        tokio::fs::write(path, "first line\n").await.unwrap();
+        let line = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(line, "first line");
     }
 
     #[tokio::test]
