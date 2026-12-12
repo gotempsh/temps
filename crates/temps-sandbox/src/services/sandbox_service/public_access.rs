@@ -241,3 +241,133 @@ fn validate(
             message: format!("public access for sandbox {public_id_value}: {error}"),
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{preview_row_for_telemetry, preview_test_service_with_db};
+    use super::*;
+    use sea_orm::{DatabaseBackend, DbErr, MockDatabase};
+
+    const SANDBOX: &str = "sbx_deadbeef01234567";
+
+    /// A running sandbox owned by user 1 that declared ports 3000 and 8080,
+    /// with `rules`.
+    fn row(rules: Vec<PublicPortRule>) -> sandboxes::Model {
+        sandboxes::Model {
+            metadata: Some(serde_json::json!({"ports": [3000, 8080]})),
+            public_access: sandboxes::StoredPublicAccess(SandboxPublicAccess { rules }),
+            ..preview_row_for_telemetry()
+        }
+    }
+
+    fn both_ports() -> Vec<PublicPortRule> {
+        vec![
+            PublicPortRule::paths(3000, &["/api/hook"]),
+            PublicPortRule::whole_port(8080),
+        ]
+    }
+
+    /// The SQL of every statement the service ran, values inlined.
+    fn statements(db: Arc<DatabaseConnection>) -> Vec<String> {
+        let Ok(db) = Arc::try_unwrap(db) else {
+            panic!("the service still holds the connection");
+        };
+        db.into_transaction_log()
+            .into_iter()
+            .flat_map(|txn| txn.statements().to_vec())
+            .map(|statement| statement.to_string())
+            .collect()
+    }
+
+    fn the_update(statements: &[String]) -> &str {
+        statements
+            .iter()
+            .find(|sql| sql.starts_with("UPDATE"))
+            .map(String::as_str)
+            .unwrap_or_else(|| panic!("no UPDATE in {statements:?}"))
+    }
+
+    #[tokio::test]
+    async fn setting_one_port_keeps_the_other_ports_rule() {
+        let written = vec![
+            PublicPortRule::paths(3000, &["/api/events/*"]),
+            PublicPortRule::whole_port(8080),
+        ];
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                // find_accessible, the locked read, the write.
+                .append_query_results([
+                    vec![row(both_ports())],
+                    vec![row(both_ports())],
+                    vec![row(written)],
+                ])
+                .into_connection(),
+        );
+        let service = preview_test_service_with_db(db.clone());
+        let change = service
+            .set_public_port_rule(SANDBOX, 1, PublicPortRule::paths(3000, &["/api/events/*"]))
+            .await
+            .expect("the owner may change a rule");
+        assert_eq!(change.previous.rules, both_ports());
+        drop(service);
+
+        let statements = statements(db);
+        let update = the_update(&statements);
+        // Port 3000's paths are replaced; port 8080's rule is untouched.
+        assert!(update.contains("/api/events/*"), "{update}");
+        assert!(!update.contains("/api/hook"), "{update}");
+        assert!(update.contains(r#"{"port":8080}"#), "{update}");
+    }
+
+    #[tokio::test]
+    async fn removing_one_port_keeps_the_other_ports_rule() {
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([
+                    vec![row(both_ports())],
+                    vec![row(both_ports())],
+                    vec![row(vec![PublicPortRule::whole_port(8080)])],
+                ])
+                .into_connection(),
+        );
+        let service = preview_test_service_with_db(db.clone());
+        service
+            .remove_public_port_rule(SANDBOX, 1, 3000)
+            .await
+            .expect("the owner may remove a rule");
+        drop(service);
+
+        let statements = statements(db);
+        let update = the_update(&statements);
+        assert!(update.contains(r#"{"rules":[{"port":8080}]}"#), "{update}");
+        assert!(!update.contains(r#""port":3000"#), "{update}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_is_reported_and_records_nothing() {
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![row(both_ports())], vec![row(both_ports())]])
+                .append_query_errors([DbErr::Custom("connection reset".into())])
+                .into_connection(),
+        );
+        let service = preview_test_service_with_db(db.clone());
+        let error = service
+            .set_public_port_rule(SANDBOX, 1, PublicPortRule::whole_port(3000))
+            .await
+            .expect_err("the write failed");
+        assert!(
+            matches!(error, SandboxError::Database(_)),
+            "the database error is surfaced, not swallowed: {error:?}"
+        );
+        drop(service);
+
+        // The transaction was never committed, and the change was not
+        // recorded as if it had happened.
+        let statements = statements(db);
+        assert!(
+            !statements.iter().any(|sql| sql.contains("sandbox_events")),
+            "{statements:?}"
+        );
+    }
+}
