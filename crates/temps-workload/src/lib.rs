@@ -49,7 +49,7 @@ pub use egress::{
 pub use public_access::{
     normalize_request_path, CompiledPublicAccess, PathPattern, PathRejection, PublicAccessError,
     PublicPortRule, SandboxPublicAccess, MAX_PUBLIC_PATHS_PER_RULE, MAX_PUBLIC_PATH_LEN,
-    MAX_PUBLIC_RULES,
+    MAX_PUBLIC_RULES, RESERVED_PREVIEW_PATH_PREFIX,
 };
 pub use reference::{InvalidWorkloadRef, UnknownWorkloadKind, WorkloadKind, WorkloadRef};
 pub use resources::{ResourceAmounts, Resources};

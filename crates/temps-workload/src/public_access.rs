@@ -52,6 +52,12 @@ pub const MAX_PUBLIC_PATHS_PER_RULE: usize = 20;
 /// The longest path pattern, in bytes.
 pub const MAX_PUBLIC_PATH_LEN: usize = 256;
 
+/// The path namespace the proxy answers itself on a preview address (the
+/// preview login and logout). A rule may not name a path in it: the
+/// workload would never receive the request, so the API would report an
+/// address as public that the application cannot serve.
+pub const RESERVED_PREVIEW_PATH_PREFIX: &str = "/__temps";
+
 /// One port's public surface.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -63,9 +69,10 @@ pub struct PublicPortRule {
     /// The public paths on that port. Omitted (or `null`) makes the whole
     /// port public; an empty list is refused, since it reads either way.
     ///
-    /// Each entry is an exact path (`/api/hook`) or a prefix ending in
-    /// `/*` (`/api/events/*`), which matches the prefix itself and anything
-    /// below it, never a longer sibling name.
+    /// Each entry is an exact path (`/api/hook`) or a prefix: a path whose
+    /// last segment is a lone `*`, such as `/api/events` with that segment
+    /// added. A prefix matches itself and anything below it, never a longer
+    /// sibling name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paths: Option<Vec<String>>,
 }
@@ -178,6 +185,9 @@ pub enum PathRejection {
     IllegalCharacter,
     /// An empty segment left by a repeated or trailing slash.
     EmptySegment,
+    /// Under [`RESERVED_PREVIEW_PATH_PREFIX`], which the proxy answers itself (the
+    /// preview login and logout), so the workload never receives it.
+    Reserved,
 }
 
 impl fmt::Display for PathRejection {
@@ -196,8 +206,13 @@ impl fmt::Display for PathRejection {
                 "it contains a '%' escape; write the path decoded, as the proxy matches it"
             }
             PathRejection::QueryOrFragment => "a path carries no '?' query or '#' fragment",
-            PathRejection::IllegalCharacter => "it contains a space or control character",
+            PathRejection::IllegalCharacter => {
+                "it contains a space, a control character or a backslash"
+            }
             PathRejection::EmptySegment => "it has an empty segment (a repeated '/')",
+            PathRejection::Reserved => {
+                "paths under '/__temps' are answered by Temps itself and never reach the sandbox"
+            }
         })
     }
 }
@@ -338,6 +353,13 @@ fn canonical_pattern(path: &str) -> Result<String, PathRejection> {
     if body.is_empty() {
         return Err(PathRejection::OpensEverything);
     }
+    if body == RESERVED_PREVIEW_PATH_PREFIX
+        || body
+            .strip_prefix(RESERVED_PREVIEW_PATH_PREFIX)
+            .is_some_and(|rest| rest.starts_with('/'))
+    {
+        return Err(PathRejection::Reserved);
+    }
     for segment in body.split('/').skip(1) {
         if segment.is_empty() {
             return Err(PathRejection::EmptySegment);
@@ -435,8 +457,14 @@ impl CompiledPublicAccess {
 
 /// The form a request path is matched in: percent-decoded once, `.` and
 /// `..` resolved, repeated slashes collapsed, trailing slash removed
-/// (except on the root). `None` when the decoded path is not UTF-8, which
-/// matches nothing.
+/// (except on the root). `None` when the decoded path is not UTF-8, or
+/// holds a backslash, which matches nothing.
+///
+/// A backslash is refused rather than kept as an ordinary character: an
+/// application that resolves paths with WHATWG URL rules reads `\` as `/`,
+/// so `/public/..\private` would match a `/public/*` rule here and be
+/// served as `/private` there. No rule can contain one, so refusing it
+/// only ever keeps a request gated.
 ///
 /// Decoding happens once, as a server's own router does. Decoding twice
 /// would resolve `%252e%252e` into `..` where the workload behind the proxy
@@ -444,6 +472,9 @@ impl CompiledPublicAccess {
 /// is.
 pub fn normalize_request_path(raw: &str) -> Option<Cow<'_, str>> {
     let decoded = percent_decode(raw)?;
+    if decoded.contains('\\') {
+        return None;
+    }
     // The common case: already one leading slash, no `.`/`..`, no repeated
     // or trailing slash. Nothing to rebuild, nothing to allocate.
     if !needs_rebuilding(&decoded) {
@@ -633,6 +664,28 @@ mod tests {
     }
 
     #[test]
+    fn a_path_with_a_backslash_is_never_public() {
+        // An application resolving paths with WHATWG URL rules reads `\` as
+        // `/`, so each of these could be served as `/private`.
+        let compiled = normalized(vec![PublicPortRule::paths(3000, &["/public/*"])]).compile();
+        for path in [
+            "/public/..\\private",
+            "/public\\..\\private",
+            "/public/%5C..%5Cprivate",
+            "/public/..%5cprivate",
+            "/public/child\\",
+        ] {
+            assert!(!compiled.admits(3000, path), "{path} must stay gated");
+            assert_eq!(normalize_request_path(path), None, "{path}");
+        }
+        // The same rule still admits what it names.
+        assert!(compiled.admits(3000, "/public/child"));
+        // A whole-port rule is about the port, not the path.
+        let whole = normalized(vec![PublicPortRule::whole_port(3000)]).compile();
+        assert!(whole.admits(3000, "/public/..\\private"));
+    }
+
+    #[test]
     fn normalizing_a_request_path() {
         for (raw, expected) in [
             ("/api/hook", "/api/hook"),
@@ -759,6 +812,19 @@ mod tests {
     }
 
     #[test]
+    fn only_the_reserved_namespace_itself_is_refused() {
+        // A longer sibling name or the same name deeper in the tree is the
+        // application's own path.
+        let ok = access(vec![PublicPortRule::paths(
+            3000,
+            &["/__tempsx/hook", "/api/__temps/hook", "/__temps-app/*"],
+        )])
+        .normalized(&[])
+        .expect("paths outside the reserved namespace are accepted");
+        assert_eq!(ok.rules.len(), 1);
+    }
+
+    #[test]
     fn invalid_patterns_name_the_rule_the_path_and_the_reason() {
         for (path, reason) in [
             ("api/hook", PathRejection::NotAbsolute),
@@ -776,6 +842,11 @@ mod tests {
             ("/api/ho ok", PathRejection::IllegalCharacter),
             ("/api\\hook", PathRejection::IllegalCharacter),
             ("/api//hook", PathRejection::EmptySegment),
+            // The proxy answers these itself; the workload never would.
+            ("/__temps/preview/login", PathRejection::Reserved),
+            ("/__temps/preview/logout", PathRejection::Reserved),
+            ("/__temps/*", PathRejection::Reserved),
+            ("/__temps", PathRejection::Reserved),
         ] {
             let err = access(vec![PublicPortRule::paths(3000, &["/ok", path])])
                 .normalized(&[])
