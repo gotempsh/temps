@@ -13,6 +13,7 @@ import { installBrowserWindow } from '@/test/dom'
 import { jsonResponse, mockApi } from '@/test/fetch-mock'
 import { SandboxEgressCard } from './SandboxEgressCard'
 import { SandboxPreviewAccessCard } from './SandboxPreviewAccessCard'
+import { SandboxPublicAccessCard } from './SandboxPublicAccessCard'
 
 installBrowserWindow()
 afterEach(cleanup)
@@ -72,6 +73,58 @@ test('preview access: saves the chosen mode with the allow-list', async () => {
   expect(body).toEqual({ access: 'public', allowed_cidrs: ['203.0.113.7'] })
   expect(client.getQueryState(detailKey)?.isInvalidated).toBe(true)
   expect(client.getQueryState(publicAccessKey)?.isInvalidated).toBe(true)
+  api.restore()
+})
+
+test('preview access: a public-access read still in flight is replaced, not reused', async () => {
+  let reads = 0
+  let releaseFirst: (response: Response) => void = () => {}
+  const publicAccess = (access: string) => ({
+    id: 'sbx_1',
+    preview_access: access,
+    preview_allowed_cidrs: [],
+    declared_ports: [],
+    rules: [],
+  })
+  const api = mockApi({
+    // The first read hangs until released, and then answers with the mode
+    // from before the save.
+    'GET /v1/sandboxes/sbx_1/public-access': () => {
+      reads += 1
+      if (reads === 1) {
+        return new Promise<Response>((resolve) => {
+          releaseFirst = resolve
+        })
+      }
+      return jsonResponse(publicAccess('public'))
+    },
+    'PUT /v1/sandboxes/sbx_1/preview-access': () =>
+      jsonResponse({
+        id: 'sbx_1',
+        preview_access: 'public',
+        preview_allowed_cidrs: [],
+      }),
+  })
+  const { view } = withClient(
+    <>
+      <SandboxPreviewAccessCard
+        sandboxId="sbx_1"
+        access="temps_login"
+        allowedCidrs={[]}
+        hasPassword={false}
+      />
+      <SandboxPublicAccessCard sandboxId="sbx_1" />
+    </>
+  )
+  fireEvent.click(view.getByRole('radio', { name: /Anyone with the link/ }))
+  fireEvent.click(view.getByRole('button', { name: 'Save access' }))
+  await settle()
+  releaseFirst(jsonResponse(publicAccess('temps_login')))
+  await settle()
+
+  expect(reads).toBe(2)
+  expect(view.getAllByText(/anyone with the link\)/).length).toBeGreaterThan(0)
+  expect(view.queryByText(/only you, signed in to Temps\)/)).toBeNull()
   api.restore()
 })
 

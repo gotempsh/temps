@@ -100,9 +100,16 @@ export function SandboxPreviewAccessCard({
       })
       queryClient.invalidateQueries({ queryKey: listSandboxesQueryKey() })
       // The public-access card names the mode every unruled path follows.
-      queryClient.invalidateQueries({
-        queryKey: sandboxGetPublicAccessQueryKey({ path: { id: sandboxId } }),
+      // Cancel first: a first read still in flight (no data yet) would
+      // otherwise be reused by the refetch and answer with the old mode.
+      const publicAccessKey = sandboxGetPublicAccessQueryKey({
+        path: { id: sandboxId },
       })
+      void queryClient
+        .cancelQueries({ queryKey: publicAccessKey })
+        .then(() =>
+          queryClient.invalidateQueries({ queryKey: publicAccessKey })
+        )
       toast.success('Preview access saved. It applies within 30 seconds.')
     },
   })
