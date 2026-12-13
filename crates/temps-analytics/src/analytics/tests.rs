@@ -3488,3 +3488,17 @@ fn event_property_keys_are_limited_to_sdk_shaped_names() {
     assert!(err.is_some_and(|message| message.contains("65 characters")));
     assert!(validate_event_property_key(&"k".repeat(MAX_EVENT_PROPERTY_KEY_LEN)).is_ok());
 }
+
+/// #2436: a negative or zero `limit` and a negative `offset` never reach SQL.
+#[test]
+fn limit_and_offset_are_bounded_before_reaching_sql() {
+    assert_eq!(bounded_limit(None, 50, 100), 50);
+    assert_eq!(bounded_limit(Some(-1), 50, 100), 1);
+    assert_eq!(bounded_limit(Some(0), 50, 100), 1);
+    assert_eq!(bounded_limit(Some(7), 50, 100), 7);
+    assert_eq!(bounded_limit(Some(i32::MAX), 50, 100), 100);
+    assert_eq!(bounded_offset(None), 0);
+    assert_eq!(bounded_offset(Some(-1)), 0);
+    assert_eq!(bounded_offset(Some(i32::MIN)), 0);
+    assert_eq!(bounded_offset(Some(40)), 40);
+}

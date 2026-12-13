@@ -19,6 +19,16 @@ pub const DEFAULT_PAGE_SIZE: u64 = 20;
 /// Largest `page_size` a list serves; larger requests are clamped to it.
 pub const MAX_PAGE_SIZE: u64 = 100;
 
+/// The `page_size` to serve for an optional caller-supplied value: the default
+/// when absent, otherwise clamped to `1..=MAX_PAGE_SIZE`. A size of 0 would
+/// trip the sea-orm paginator's `page_size != 0` assertion and panic the
+/// handler, so every list that paginates from a raw `Option<u64>` uses this.
+pub fn clamp_page_size(page_size: Option<u64>) -> u64 {
+    page_size
+        .unwrap_or(DEFAULT_PAGE_SIZE)
+        .clamp(1, MAX_PAGE_SIZE)
+}
+
 /// `page` and `page_size` query parameters of a paginated list.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -110,6 +120,15 @@ macro_rules! paginated_response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2435: `page_size=0` must never reach the sea-orm paginator.
+    #[test]
+    fn clamp_page_size_never_returns_zero_or_more_than_the_maximum() {
+        assert_eq!(clamp_page_size(None), DEFAULT_PAGE_SIZE);
+        assert_eq!(clamp_page_size(Some(0)), 1);
+        assert_eq!(clamp_page_size(Some(37)), 37);
+        assert_eq!(clamp_page_size(Some(u64::MAX)), MAX_PAGE_SIZE);
+    }
 
     #[test]
     fn defaults_and_clamps() {

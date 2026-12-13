@@ -274,7 +274,7 @@ impl EmailEventService {
         options: ListEmailEventsOptions,
     ) -> Result<(Vec<email_events::Model>, u64), EmailTrackingError> {
         let page = options.page.unwrap_or(1);
-        let page_size = std::cmp::min(options.page_size.unwrap_or(20), 100);
+        let page_size = temps_core::pagination::clamp_page_size(options.page_size);
 
         let mut query = email_events::Entity::find().order_by_desc(email_events::Column::CreatedAt);
 

@@ -327,7 +327,7 @@ pub async fn get_proxy_logs(
     .await?;
 
     let page = query.page.unwrap_or(1);
-    let page_size = std::cmp::min(query.page_size.unwrap_or(20), 100);
+    let page_size = temps_core::pagination::clamp_page_size(query.page_size);
     let start_date = query.start_date.map(|d| d.into());
     let end_date = query.end_date.map(|d| d.into());
     let (logs, total) = service

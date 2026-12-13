@@ -1652,7 +1652,7 @@ impl EmailService {
         options: ListEmailsOptions,
     ) -> Result<(Vec<emails::Model>, u64), EmailError> {
         let page = options.page.unwrap_or(1);
-        let page_size = std::cmp::min(options.page_size.unwrap_or(20), 100);
+        let page_size = temps_core::pagination::clamp_page_size(options.page_size);
 
         let mut query = emails::Entity::find().order_by_desc(emails::Column::CreatedAt);
 

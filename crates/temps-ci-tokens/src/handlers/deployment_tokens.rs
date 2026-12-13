@@ -187,7 +187,7 @@ async fn list_deployment_tokens(
     project_access_guard!(auth, project_id, app_state.project_access_checker);
 
     let page = query.page.unwrap_or(1);
-    let page_size = std::cmp::min(query.page_size.unwrap_or(20), 100);
+    let page_size = temps_core::pagination::clamp_page_size(query.page_size);
 
     let response = app_state
         .deployment_token_service

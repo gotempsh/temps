@@ -117,6 +117,9 @@ pub enum EnvironmentError {
         binding_ids: Vec<i32>,
     },
 
+    #[error("Environment '{name}' already exists in project {project_id}")]
+    NameAlreadyExists { project_id: i32, name: String },
+
     #[error("Other error: {0}")]
     Other(String),
 }
@@ -167,6 +170,10 @@ impl From<EnvironmentError> for Problem {
             }
             EnvironmentError::BranchAlreadyInUse { .. } => temps_core::error_builder::bad_request()
                 .title("Branch Already In Use")
+                .detail(error.to_string())
+                .build(),
+            EnvironmentError::NameAlreadyExists { .. } => temps_core::error_builder::conflict()
+                .title("Environment Already Exists")
                 .detail(error.to_string())
                 .build(),
             EnvironmentError::DeliveryBindingsExist { .. } => temps_core::error_builder::conflict()
@@ -813,16 +820,19 @@ impl EnvironmentService {
         // Check if an active environment with same name already exists
         let existing_env = environments::Entity::find()
             .filter(environments::Column::ProjectId.eq(project_id))
-            .filter(environments::Column::Name.eq(&name))
+            .filter(
+                sea_orm::sea_query::Expr::expr(sea_orm::sea_query::Func::lower(
+                    sea_orm::sea_query::Expr::col(environments::Column::Name),
+                ))
+                .eq(name.to_lowercase()),
+            )
             .filter(environments::Column::DeletedAt.is_null())
             .one(&txn)
             .await
             .map_err(|e| EnvironmentError::Other(e.to_string()))?;
 
         if existing_env.is_some() {
-            return Err(EnvironmentError::Other(
-                "Environment with this name already exists".to_string(),
-            ));
+            return Err(EnvironmentError::NameAlreadyExists { project_id, name });
         }
 
         // Multiple environments can track the same branch (Vercel-like model:
@@ -2313,6 +2323,38 @@ mod tests {
             .require_project(42)
             .await
             .expect("the project exists");
+    }
+
+    /// #2432: a duplicate environment name (any letter case) is a typed
+    /// conflict naming the project and name, mapped to 409, not a 500.
+    #[tokio::test]
+    async fn create_new_environment_rejects_a_duplicate_name_with_a_conflict() {
+        let project = hosting_project(temps_entities::source_type::SourceType::Git);
+        let mut existing = make_env_model(false, false);
+        existing.name = "staging".to_string();
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![project]])
+            .append_query_results(vec![vec![existing]])
+            .into_connection();
+        let service = make_service(db);
+
+        let error = service
+            .create_new_environment(10, "Staging".to_string(), "main".to_string(), None)
+            .await
+            .expect_err("the name is taken");
+        assert!(
+            matches!(
+                &error,
+                EnvironmentError::NameAlreadyExists { project_id: 10, name } if name == "Staging"
+            ),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "Environment 'Staging' already exists in project 10"
+        );
+        let problem = temps_core::problemdetails::Problem::from(error);
+        assert_eq!(problem.status_code, axum::http::StatusCode::CONFLICT);
     }
 
     #[tokio::test]

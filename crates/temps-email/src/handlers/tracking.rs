@@ -312,7 +312,7 @@ pub async fn get_global_events(
     require_instance_admin_for_global_tracking(&auth, "event feed")?;
 
     let page = query.page.unwrap_or(1);
-    let page_size = std::cmp::min(query.page_size.unwrap_or(20), 100);
+    let page_size = temps_core::pagination::clamp_page_size(query.page_size);
 
     let (events, total) = state
         .tracking_service

@@ -20,6 +20,15 @@ use crate::error::BlobError;
 /// Default bucket name for blobs
 pub const DEFAULT_BUCKET: &str = "temps-blobs";
 
+/// Largest page S3 `ListObjectsV2` serves.
+const MAX_LIST_LIMIT: i32 = 1000;
+
+/// A caller-supplied list `limit` bounded to `1..=1000`; zero or a negative
+/// value would be rejected by the object store.
+fn clamp_list_limit(limit: i32) -> i32 {
+    limit.clamp(1, MAX_LIST_LIMIT)
+}
+
 /// Options for PUT operations
 #[derive(Debug, Clone, Default)]
 pub struct PutOptions {
@@ -367,7 +376,7 @@ impl BlobService {
             .prefix(&prefix);
 
         if let Some(limit) = options.limit {
-            request = request.max_keys(limit);
+            request = request.max_keys(clamp_list_limit(limit));
         }
 
         if let Some(cursor) = options.cursor {
@@ -584,6 +593,14 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn list_limit_is_clamped_to_a_valid_range() {
+        assert_eq!(super::clamp_list_limit(0), 1);
+        assert_eq!(super::clamp_list_limit(-5), 1);
+        assert_eq!(super::clamp_list_limit(50), 50);
+        assert_eq!(super::clamp_list_limit(i32::MAX), 1000);
+    }
+
     use super::*;
     use temps_core::EncryptionService;
 

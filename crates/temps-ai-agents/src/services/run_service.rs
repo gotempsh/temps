@@ -485,7 +485,7 @@ impl AgentRunService {
         page_size: Option<u64>,
     ) -> Result<(Vec<agent_runs::Model>, u64), AgentError> {
         let page = page.unwrap_or(1);
-        let page_size = std::cmp::min(page_size.unwrap_or(20), 100);
+        let page_size = temps_core::pagination::clamp_page_size(page_size);
 
         let paginator = agent_runs::Entity::find()
             .filter(agent_runs::Column::ProjectId.eq(project_id))
@@ -509,7 +509,7 @@ impl AgentRunService {
         page_size: Option<u64>,
     ) -> Result<(Vec<agent_runs::Model>, u64), AgentError> {
         let page = page.unwrap_or(1);
-        let page_size = std::cmp::min(page_size.unwrap_or(20), 100);
+        let page_size = temps_core::pagination::clamp_page_size(page_size);
 
         let paginator = agent_runs::Entity::find()
             .filter(

@@ -257,7 +257,7 @@ pub async fn list_all_runs(
     project_access_guard!(auth, project_id, app_state.project_access_checker);
 
     let page = query.page.unwrap_or(1);
-    let page_size = query.page_size.unwrap_or(20);
+    let page_size = temps_core::pagination::clamp_page_size(query.page_size);
 
     let (runs, total) = app_state
         .run_service
@@ -393,7 +393,7 @@ pub async fn list_agent_runs(
         })?;
 
     let page = query.page.unwrap_or(1);
-    let page_size = query.page_size.unwrap_or(20);
+    let page_size = temps_core::pagination::clamp_page_size(query.page_size);
 
     let (runs, total) = app_state
         .run_service

@@ -686,7 +686,7 @@ pub async fn list_project_alarms(
     project_access_guard!(auth, project_id, state.project_access_checker);
 
     let page = params.page.unwrap_or(1);
-    let page_size = params.page_size.unwrap_or(20);
+    let page_size = temps_core::pagination::clamp_page_size(params.page_size);
 
     let filters = list_filters(&params)?;
 
@@ -1096,7 +1096,7 @@ pub async fn list_system_alarms(
     permission_guard!(auth, SystemAdmin);
 
     let page = params.page.unwrap_or(1);
-    let page_size = params.page_size.unwrap_or(20);
+    let page_size = temps_core::pagination::clamp_page_size(params.page_size);
 
     let filters = list_filters(&params)?;
 

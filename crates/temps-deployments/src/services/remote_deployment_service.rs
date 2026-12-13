@@ -307,7 +307,7 @@ impl RemoteDeploymentService {
         page_size: Option<u64>,
     ) -> Result<(Vec<ExternalImageInfo>, u64), RemoteDeploymentError> {
         let page = page.unwrap_or(1);
-        let page_size = std::cmp::min(page_size.unwrap_or(20), 100);
+        let page_size = temps_core::pagination::clamp_page_size(page_size);
 
         let query = external_images::Entity::find()
             .filter(external_images::Column::ProjectId.eq(project_id))
@@ -453,7 +453,7 @@ impl RemoteDeploymentService {
         page_size: Option<u64>,
     ) -> Result<(Vec<StaticBundleInfo>, u64), RemoteDeploymentError> {
         let page = page.unwrap_or(1);
-        let page_size = std::cmp::min(page_size.unwrap_or(20), 100);
+        let page_size = temps_core::pagination::clamp_page_size(page_size);
 
         let query = static_bundles::Entity::find()
             .filter(static_bundles::Column::ProjectId.eq(project_id))
