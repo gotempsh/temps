@@ -423,6 +423,32 @@ fn ensure_repository_is_public(
     }
 }
 
+/// Validate a GitHub rename redirect target and return it normalised.
+///
+/// The target is parsed with the `url` crate (which resolves encoded dot
+/// segments and lowercases the host) and accepted only when scheme, host and
+/// port equal the configured API URL and the path is exactly
+/// `/repositories/<digits>`: no further segments, query, fragment or userinfo.
+fn checked_rename_target(api_url: &str, location: &str) -> Option<String> {
+    let api = url::Url::parse(api_url).ok()?;
+    let target = url::Url::parse(location).ok()?;
+    if target.scheme() != api.scheme()
+        || target.host_str()? != api.host_str()?
+        || target.port_or_known_default() != api.port_or_known_default()
+        || !target.username().is_empty()
+        || target.password().is_some()
+        || target.query().is_some()
+        || target.fragment().is_some()
+    {
+        return None;
+    }
+    let id = target.path().strip_prefix("/repositories/")?;
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(target.to_string())
+}
+
 impl GitHubPublicProvider {
     pub fn new() -> Result<Self, PublicRepoError> {
         let client = reqwest::Client::builder()
@@ -486,10 +512,8 @@ impl GitHubPublicProvider {
     }
 
     /// The `Location` of a GitHub rename redirect worth following: a 301 or
-    /// 308 whose target is `{api_url}/repositories/{id}...` on the same
-    /// origin as this client's API. Anything else (another host, another
-    /// path, a 302) is not followed, so the SSRF guard of the disabled
-    /// redirect policy and the auth header stay confined to the API host.
+    /// 308 whose target passes [`checked_rename_target`]. Anything else is not
+    /// followed, so the auth header stays confined to the API host.
     fn rename_redirect_target(&self, response: &reqwest::Response) -> Option<String> {
         if !matches!(
             response.status(),
@@ -502,15 +526,7 @@ impl GitHubPublicProvider {
             .get(reqwest::header::LOCATION)?
             .to_str()
             .ok()?;
-        let prefix = format!("{}/repositories/", self.api_url.trim_end_matches('/'));
-        let rest = location.strip_prefix(&prefix)?;
-        // Only a numeric repository id, then an optional sub-path: no
-        // userinfo, no `..` segments.
-        let id = rest.split(['/', '?']).next()?;
-        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) || rest.contains("..") {
-            return None;
-        }
-        Some(location.to_string())
+        checked_rename_target(&self.api_url, location)
     }
 
     /// Send an HTTP request with retry logic for transient failures.
@@ -2017,6 +2033,42 @@ mod tests {
         let deserialized: PublicRepoInfo = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized.owner, "facebook");
         assert_eq!(deserialized.stars, 200000);
+    }
+
+    #[test]
+    fn rename_redirect_target_is_strict() {
+        let api = "https://api.github.com";
+        let ok = |l: &str| checked_rename_target(api, l);
+        assert_eq!(
+            ok("https://api.github.com/repositories/1234").as_deref(),
+            Some("https://api.github.com/repositories/1234")
+        );
+        // Uppercase host normalises to the same origin; the normalised URL is used.
+        assert_eq!(
+            ok("https://API.GITHUB.COM/repositories/1234").as_deref(),
+            Some("https://api.github.com/repositories/1234")
+        );
+        for bad in [
+            "https://api.github.com/repositories/1234/branches/main",
+            "https://api.github.com/repositories/1234/",
+            "https://api.github.com/repositories/1234?x=1",
+            "https://api.github.com/repositories/1234#frag",
+            "https://api.github.com/repositories/1/%2e%2e/x",
+            "https://api.github.com/repositories/1/%2E%2E/user",
+            "https://api.github.com/repositories/1%2f..%2fuser",
+            "https://api.github.com/repositories/%2e%2e/user",
+            "https://api.github.com@evil.example/repositories/1",
+            "https://user:pw@api.github.com/repositories/1",
+            "https://api.github.com:8443/repositories/1",
+            "http://api.github.com/repositories/1",
+            "https://api.github.com/repositories/abc",
+            "https://api.github.com/repositories/",
+            "https://api.github.com/repos/o/r",
+            "https://evil.example/repositories/1",
+            "/repositories/1",
+        ] {
+            assert_eq!(ok(bad), None, "{bad}");
+        }
     }
 
     fn renamed_repository_body() -> String {
