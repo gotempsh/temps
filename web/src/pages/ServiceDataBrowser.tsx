@@ -143,6 +143,10 @@ import {
 } from './service-object-download'
 import { ScrollRegion } from '@/components/ui/scroll-region'
 import {
+  browserSelection,
+  type BrowserSelection,
+  type FilterDraft,
+  switchFilterDraft,
   containerPathLevel,
   findTreeNode,
   isExpectedNavigationRejection,
@@ -287,6 +291,9 @@ export function ServiceDataBrowser() {
   const [activeTabId, setActiveTabId] = useState<string>(
     () => tabs[0]?.id ?? makeTabId()
   )
+  // BrowserTab records are serialized into share links. Unapplied edits
+  // belong only to this component, never the URL or browser storage.
+  const inactiveDrafts = useRef(new Map<string, FilterDraft>())
   const [copyLinkFeedback, setCopyLinkFeedback] = useState(false)
 
   // Per-tab scroll position.
@@ -484,12 +491,9 @@ export function ServiceDataBrowser() {
   const navigateTo = (
     path: string,
     entity?: string,
-    opts?: {
-      filter?: unknown
-      sortField?: string
-      sortOrder?: 'asc' | 'desc'
-      page?: number
+    opts?: BrowserSelection & {
       commitToActiveTab?: boolean
+      draft?: FilterDraft
     }
   ) => {
     const next = new URLSearchParams(searchParams)
@@ -499,18 +503,18 @@ export function ServiceDataBrowser() {
     else next.delete('entity')
     setSearchParams(next, { replace: true })
 
-    const nextFilter = opts?.filter
-    const nextFilterInput =
-      typeof opts?.filter === 'string' ? (opts.filter as string) : ''
-    const nextSortField = opts?.sortField ?? ''
-    const nextSortOrder = opts?.sortOrder ?? 'asc'
-    const nextPage = opts?.page ?? 1
-
-    setDataFilter(nextFilter)
-    setDataFilterInput(nextFilterInput)
-    setDataSortField(nextSortField)
-    setDataSortOrder(nextSortOrder)
-    setPage(nextPage)
+    const { tab, filterInput, filterFormData } = browserSelection(
+      path,
+      entity,
+      opts,
+      opts?.draft
+    )
+    setDataFilter(tab.filter)
+    setDataFilterInput(filterInput)
+    setFilterFormData(filterFormData)
+    setDataSortField(tab.sortField ?? '')
+    setDataSortOrder(tab.sortOrder ?? 'asc')
+    setPage(tab.page)
     // Restoring a tab is the one path that sets a page other than 1, so the
     // `page === 1` reset effect does not cover it. Without this, reopening a
     // tab saved at page 5 kept whatever offset the previous tab left behind and
@@ -518,37 +522,37 @@ export function ServiceDataBrowser() {
     // silently-wrong-data failure the paging fix exists to remove. Uniform
     // pages are the right assumption *here*, because a restore has no earlier
     // response to have been truncated.
-    setDataOffset((nextPage - 1) * pageSize)
+    setDataOffset((tab.page - 1) * pageSize)
 
-    if (opts?.commitToActiveTab !== false) {
-      commitActiveTab({
-        path,
-        entity: entity || undefined,
-        filter: nextFilter,
-        sortField: nextSortField || undefined,
-        sortOrder: nextSortField ? nextSortOrder : undefined,
-        page: nextPage,
-      })
-    }
+    if (opts?.commitToActiveTab !== false) commitActiveTab(tab)
   }
 
   // Tab handlers. We pass `commitToActiveTab: false` so navigateTo does not
   // clobber the target tab with the (still reconciling) outgoing state.
+  const activateTab = (tab: BrowserTab, closingCurrent = false) => {
+    const draft = switchFilterDraft(
+      inactiveDrafts.current,
+      activeTabId,
+      tab.id,
+      closingCurrent
+        ? undefined
+        : { filterInput: dataFilterInput, filterFormData }
+    )
+    setActiveTabId(tab.id)
+    navigateTo(tab.path, tab.entity, {
+      ...tab,
+      commitToActiveTab: false,
+      draft,
+    })
+  }
   const handleActivateTab = (tabId: string) => {
     const tab = tabs.find((t) => t.id === tabId)
-    if (!tab) return
-    setActiveTabId(tabId)
-    navigateTo(tab.path, tab.entity, {
-      filter: tab.filter,
-      sortField: tab.sortField,
-      sortOrder: tab.sortOrder,
-      page: tab.page,
-      commitToActiveTab: false,
-    })
+    if (tab) activateTab(tab)
   }
   const handleCloseTab = (tabId: string) => {
     const idx = tabs.findIndex((t) => t.id === tabId)
     if (idx === -1) return
+    inactiveDrafts.current.delete(tabId)
     // Drop this tab's remembered scroll offset — a closed tab's position is
     // meaningless, and without this the keys accumulate for the session.
     try {
@@ -560,35 +564,20 @@ export function ServiceDataBrowser() {
     if (next.length === 0) {
       const fresh: BrowserTab = { id: makeTabId(), path: '' }
       setTabs([fresh])
-      setActiveTabId(fresh.id)
-      navigateTo('', undefined, { commitToActiveTab: false })
+      activateTab(fresh, true)
       return
     }
     setTabs(next)
     if (tabId === activeTabId) {
-      const fallback = next[Math.max(0, idx - 1)]
-      setActiveTabId(fallback.id)
-      navigateTo(fallback.path, fallback.entity, {
-        filter: fallback.filter,
-        sortField: fallback.sortField,
-        sortOrder: fallback.sortOrder,
-        page: fallback.page,
-        commitToActiveTab: false,
-      })
+      activateTab(next[Math.max(0, idx - 1)], true)
     }
-  }
-  const handleNewTab = () => {
-    const fresh: BrowserTab = { id: makeTabId(), path: '' }
-    setTabs((prev) => [...prev, fresh])
-    setActiveTabId(fresh.id)
-    navigateTo('', undefined, { commitToActiveTab: false })
   }
   const handleOpenInNewTab = (path: string, entity?: string) => {
     const fresh: BrowserTab = { id: makeTabId(), path, entity }
     setTabs((prev) => [...prev, fresh])
-    setActiveTabId(fresh.id)
-    navigateTo(path, entity, { commitToActiveTab: false })
+    activateTab(fresh)
   }
+  const handleNewTab = () => handleOpenInNewTab('')
 
   // Saved-view handlers
   const handlePinCurrentView = () => {
@@ -1375,10 +1364,9 @@ export function ServiceDataBrowser() {
         !hasLoadedChildren
 
       if (isLeafContainer) {
-        // Update URL params - use replace to avoid page reload
-        setSearchParams({ path: node.path }, { replace: true })
-        setPage(1)
-        commitActiveTab({ path: node.path, entity: undefined, page: 1 })
+        if (node.path !== selectedPath || selectedEntity) {
+          navigateTo(node.path)
+        }
 
         // Don't expand in tree, just select it
         // The main content area will show the entities table via ContainerEntitiesView
@@ -1421,9 +1409,7 @@ export function ServiceDataBrowser() {
           }
         } else {
           // Different container - select it and expand if not already expanded
-          setSearchParams({ path: node.path }, { replace: true })
-          setPage(1)
-          commitActiveTab({ path: node.path, entity: undefined, page: 1 })
+          navigateTo(node.path)
 
           // If not currently expanded, expand it
           if (!isCurrentlyExpanded) {
@@ -1451,17 +1437,10 @@ export function ServiceDataBrowser() {
         }
       }
     } else if (node.type === 'entity') {
-      // Update URL params for entity selection - use replace to avoid page reload
       const parentPath = node.path.split('/').slice(0, -1).join('/')
-      setSearchParams(
-        {
-          path: parentPath,
-          entity: node.name,
-        },
-        { replace: true }
-      )
-      setPage(1)
-      commitActiveTab({ path: parentPath, entity: node.name, page: 1 })
+      if (parentPath !== selectedPath || node.name !== selectedEntity) {
+        navigateTo(parentPath, node.name)
+      }
 
       // Close sidebar on mobile when selecting an entity
       if (window.innerWidth < 768) {

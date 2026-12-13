@@ -45,6 +45,7 @@ import { handleServiceCreateError } from '@/lib/service-create-error'
 import { placementNeedsClusterDns } from '@/lib/cluster-dns'
 import {
   CONTROL_PLANE_PLACEMENT,
+  clusterPlacementAvailable,
   placementNodeId,
   standalonePlacement,
 } from '@/lib/service-placement'
@@ -456,6 +457,14 @@ export function CreateService() {
     [chosenNodeId, capability.data?.local_workloads, nodes]
   )
   const standaloneNodeId = placement.value
+  const clusterUnavailable =
+    topology === 'cluster' &&
+    (!supportsCluster ||
+      !clusterPlacementAvailable(
+        clusterMembers.map((member) => member.node_id),
+        nodes.map((node) => node.id),
+        placement.offerControlPlane
+      ))
 
   // When switching to cluster topology, pre-populate default members:
   //   - 1 monitor on the control plane (node_id = null)
@@ -596,6 +605,10 @@ export function CreateService() {
     }
     if (startFrom === 'backup' && !restoreBackup) {
       toast.error('Choose the backup to restore')
+      return
+    }
+    if (clusterUnavailable) {
+      toast.error('Update cluster placement or choose standalone.')
       return
     }
     if (topology === 'standalone' && standaloneNodeId === null) {
@@ -911,6 +924,16 @@ export function CreateService() {
         {/* Type-specific preset (version/engine pills) */}
         {topology === 'standalone' && preset.ui}
 
+        {clusterUnavailable && (
+          <Alert variant="destructive">
+            <AlertTitle>Cluster placement unavailable</AlertTitle>
+            <AlertDescription>
+              Update the cluster members or choose standalone under Advanced
+              settings.
+            </AlertDescription>
+          </Alert>
+        )}
+
         {topology === 'standalone' &&
           placement.chosenUnavailable &&
           !placement.noTarget && (
@@ -978,6 +1001,7 @@ export function CreateService() {
             !serviceName.trim() ||
             !!preset.error ||
             (startFrom === 'backup' && !restoreBackup) ||
+            clusterUnavailable ||
             (topology === 'standalone' && standaloneNodeId === null)
           }
           isSubmitting={submitting}
@@ -988,7 +1012,8 @@ export function CreateService() {
           advancedContent={
             <AdvancedPlacement
               showTopology={
-                supportsCluster && hasWorkerNodes && startFrom === 'empty'
+                topology === 'cluster' ||
+                (supportsCluster && hasWorkerNodes && startFrom === 'empty')
               }
               topology={topology}
               onTopologyChange={selectTopology}

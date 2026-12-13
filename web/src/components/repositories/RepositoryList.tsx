@@ -554,12 +554,7 @@ export function RepositoryList({
                     )}
                   </button>
                   <div className="shrink-0 pr-1.5">
-                    <RepositoryPresetLogos
-                      repository={repo}
-                      automaticDetectionEnabled={
-                        connection?.has_authenticated_credentials ?? false
-                      }
-                    />
+                    <RepositoryPresetLogos repository={repo} />
                   </div>
                 </div>
               )

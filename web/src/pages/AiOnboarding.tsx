@@ -197,6 +197,14 @@ export function AiOnboarding() {
   const keyReady =
     (harnessKeyId !== null && !harnessKeyUnusable) || !!createdKeySecret
 
+  if (!commands) {
+    return (
+      <Callout tone="error" title="Could not determine the server address">
+        <p>Open this page at the HTTP or HTTPS address of your Temps server.</p>
+      </Callout>
+    )
+  }
+
   return (
     <div className="w-full min-w-0 space-y-6">
       <PageHeader
