@@ -53,18 +53,17 @@ const CONTACT_REFUSALS: [&str; 5] = [
 /// reserved domain such as `example.com`, a malformed or undeliverable
 /// address). Only the saved contact can fix it, so retrying cannot help.
 pub fn is_contact_rejection(text: &str) -> bool {
-    // The CA's problem types are exact: a contact type decides, and any other
-    // recognised type (an `unauthorized` challenge failure whose body happens
-    // to say "invalid contact") keeps its own diagnosis.
-    let mut other_type = false;
+    // The CA's problem type is exact, and the first recognised one is the
+    // CA's own: a later URN is part of a fetched body or another detail (an
+    // `unauthorized` challenge failure whose body quotes `invalidContact`
+    // or says "invalid contact" keeps its challenge diagnosis).
     for kind in problem_types(text) {
-        match kind {
-            "invalidContact" | "unsupportedContact" => return true,
-            _ => other_type |= cause_of_problem_type(kind) != CertFailureCause::Unknown,
+        if matches!(kind, "invalidContact" | "unsupportedContact") {
+            return true;
         }
-    }
-    if other_type {
-        return false;
+        if cause_of_problem_type(kind) != CertFailureCause::Unknown {
+            return false;
+        }
     }
     let lower = text.to_ascii_lowercase();
     CONTACT_REFUSALS.iter().any(|phrase| lower.contains(phrase))
@@ -374,6 +373,10 @@ mod tests {
         // its challenge diagnosis.
         let echoed = "[app.example.com Http01] urn:ietf:params:acme:error:unauthorized: 198.51.100.7: Invalid response from http://app.example.com/.well-known/acme-challenge/abc: \"invalid contact\"";
         assert!(!is_contact_rejection(echoed));
+        // ...and so does one whose body quotes the contact URN itself.
+        let quoted = "[app.example.com Http01] urn:ietf:params:acme:error:unauthorized: 198.51.100.7: Invalid response from http://app.example.com/.well-known/acme-challenge/abc: \"urn:ietf:params:acme:error:invalidContact\"";
+        assert!(!is_contact_rejection(quoted));
+        assert_eq!(classify(quoted), CertFailureCause::UpstreamAnswered);
         assert_eq!(classify(echoed), CertFailureCause::UpstreamAnswered);
     }
 
