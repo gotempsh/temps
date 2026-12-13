@@ -86,7 +86,7 @@ const apiUrl = import.meta.env.VITE_API_URL;
 ```
 
 <Note>
-  Variables without the `VITE_` prefix are available during the build step (they are passed as Docker build arguments) but are NOT included in the client bundle. This is a Vite security feature, not a Temps limitation.
+  Variables without the `VITE_` prefix are available during the build step (as Docker build arguments, or for a secret as a [secret mount](/docs/deploy/docker-containers#build-secrets)) but are NOT included in the client bundle. This is a Vite security feature, not a Temps limitation.
 </Note>
 
 ### Custom build output

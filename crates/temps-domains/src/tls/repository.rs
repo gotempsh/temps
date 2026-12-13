@@ -319,23 +319,40 @@ impl CertificateRepository for DefaultCertificateRepository {
         }
     }
 
+    /// The certificate served for `sni`, by the proxy's rule: the row named
+    /// exactly `sni`, then the one-label wildcard covering it, then the
+    /// wildcard named after `sni` when its certificate lists `sni`
+    /// (`temps_entities::domains::{wildcard_covering, base_name_wildcard}`).
     async fn find_certificate_for_sni(
         &self,
         sni: &str,
     ) -> Result<Option<Certificate>, RepositoryError> {
-        // First try exact match
+        let servable = |cert: &Certificate| {
+            !cert.certificate_pem.is_empty() && !cert.private_key_pem.is_empty()
+        };
+
         if let Some(cert) = self.find_certificate(sni).await? {
-            if !cert.certificate_pem.is_empty() && !cert.private_key_pem.is_empty() {
+            if servable(&cert) {
                 return Ok(Some(cert));
             }
         }
 
-        // Try wildcard match
-        let parts: Vec<&str> = sni.split('.').collect();
-        if parts.len() >= 2 {
-            let wildcard = format!("*.{}", parts[1..].join("."));
+        if let Some(wildcard) = temps_entities::domains::wildcard_covering(sni) {
             if let Some(cert) = self.find_certificate(&wildcard).await? {
-                if !cert.certificate_pem.is_empty() && !cert.private_key_pem.is_empty() {
+                if servable(&cert) {
+                    return Ok(Some(cert));
+                }
+            }
+        }
+
+        if let Some(wildcard) = temps_entities::domains::base_name_wildcard(sni) {
+            if let Some(cert) = self.find_certificate(&wildcard).await? {
+                if servable(&cert)
+                    && temps_core::certificate_names::pem_leaf_lists_dns_name(
+                        &cert.certificate_pem,
+                        sni,
+                    )
+                {
                     return Ok(Some(cert));
                 }
             }
@@ -1575,6 +1592,87 @@ pub mod test_utils {
                 .await
                 .unwrap()
                 .is_none());
+        }
+
+        /// #2407: the apex is served from the wildcard certificate that lists
+        /// it, never from one that omits it, and an exact row still wins.
+        #[tokio::test]
+        async fn test_find_certificate_for_sni_serves_a_listed_base_name() {
+            use temps_test_utils::TestDatabase;
+
+            let test_db = match TestDatabase::with_migrations().await {
+                Ok(test_db) => test_db,
+                Err(error) => {
+                    eprintln!("SKIPPED: no test database: {error}");
+                    return;
+                }
+            };
+            let encryption_service = Arc::new(
+                temps_core::EncryptionService::new(
+                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                )
+                .unwrap(),
+            );
+            let repo = DefaultCertificateRepository::new(test_db.db.clone(), encryption_service);
+            let certificate = |domain: &str, names: &[&str]| {
+                let issued = rcgen::generate_simple_self_signed(
+                    names.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                )
+                .unwrap();
+                Certificate {
+                    id: 0,
+                    domain: domain.to_string(),
+                    certificate_pem: issued.cert.pem(),
+                    private_key_pem: issued.signing_key.serialize_pem(),
+                    expiration_time: Utc::now() + Duration::days(60),
+                    last_renewed: None,
+                    is_wildcard: domain.starts_with("*."),
+                    verification_method: "dns-01".to_string(),
+                    status: CertificateStatus::Active,
+                }
+            };
+            repo.save_certificate(certificate(
+                "*.example.com",
+                &["*.example.com", "example.com"],
+            ))
+            .await
+            .unwrap();
+            repo.save_certificate(certificate("*.example.net", &["*.example.net"]))
+                .await
+                .unwrap();
+
+            let apex = repo.find_certificate_for_sni("example.com").await.unwrap();
+            assert_eq!(
+                apex.map(|cert| cert.domain).as_deref(),
+                Some("*.example.com")
+            );
+            let under = repo
+                .find_certificate_for_sni("web.example.com")
+                .await
+                .unwrap();
+            assert_eq!(
+                under.map(|cert| cert.domain).as_deref(),
+                Some("*.example.com")
+            );
+            assert!(repo
+                .find_certificate_for_sni("example.net")
+                .await
+                .unwrap()
+                .is_none());
+            assert!(repo
+                .find_certificate_for_sni("example.org")
+                .await
+                .unwrap()
+                .is_none());
+
+            repo.save_certificate(certificate("example.com", &["example.com"]))
+                .await
+                .unwrap();
+            let exact = repo.find_certificate_for_sni("example.com").await.unwrap();
+            assert_eq!(
+                exact.map(|cert| cert.domain).as_deref(),
+                Some("example.com")
+            );
         }
 
         #[tokio::test]

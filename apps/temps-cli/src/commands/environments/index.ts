@@ -412,7 +412,7 @@ async function listEnvVars(
     info(`Using project ${colors.bold(project)} (from ${resolved.source})`)
   }
 
-  const [vars, environments] = await withSpinner('Fetching environment variables...', async () => {
+  const [projectId, vars, environments] = await withSpinner('Fetching environment variables...', async () => {
     const projectId = await getProjectId(project)
 
     const [varsResult, envsResult] = await Promise.all([
@@ -429,11 +429,12 @@ async function listEnvVars(
     if (varsResult.error) throw new Error(getErrorMessage(varsResult.error))
     if (envsResult.error) throw new Error(getErrorMessage(envsResult.error))
 
-    return [varsResult.data ?? [], envsResult.data ?? []] as const
+    return [projectId, varsResult.data ?? [], envsResult.data ?? []] as const
   })
 
   // Filter by environment if specified
   let filteredVars = vars
+  let targetEnvId: number | undefined
   if (options.environment) {
     const targetEnv = environments.find(
       e => e.name.toLowerCase() === options.environment!.toLowerCase() ||
@@ -444,13 +445,44 @@ async function listEnvVars(
       info(`Available environments: ${environments.map(e => e.name).join(', ')}`)
       return
     }
+    targetEnvId = targetEnv.id
     filteredVars = vars.filter(v =>
       v.environments.some(e => e.id === targetEnv.id)
     )
   }
 
+  // The list masks every regular value as `***`, so --show-values reveals
+  // each one through the audited per-key endpoint, as `vars get` and
+  // `export` do. Without the flag nothing is revealed (and nothing audited).
+  const revealed = new Map<number, string>()
+  const unreadable: string[] = []
+  if (options.showValues) {
+    const readable = filteredVars.filter(v => !v.is_secret)
+    if (readable.length > 0) {
+      const { resolved, failed } = await withSpinner('Resolving values...', () =>
+        resolveEnvVarValues(projectId, readable, targetEnvId)
+      )
+      for (const [id, value] of resolved) revealed.set(id, value)
+      unreadable.push(...failed)
+    }
+  }
+  const reportUnreadable = (): void => {
+    if (unreadable.length === 0) return
+    failure(
+      `Could not read ${unreadable.length} value(s): ${unreadable.join(', ')}. ` +
+        'Reading plaintext needs the secrets:read or environments:write permission.'
+    )
+  }
+
   if (options.json) {
-    json(filteredVars)
+    // Never pass the `***` placeholder off as a value: a revealed value
+    // replaces it, and one that could not be read becomes null.
+    json(
+      options.showValues
+        ? filteredVars.map(v => ({ ...v, value: v.is_secret ? v.value : (revealed.get(v.id) ?? null) }))
+        : filteredVars
+    )
+    reportUnreadable()
     return
   }
 
@@ -475,9 +507,13 @@ async function listEnvVars(
       // Secrets come back with no value at all — the API never returns their
       // plaintext — so --show-values must say so rather than print an empty cell.
       accessor: (v) =>
-        v.is_secret ? '(secret)' : options.showValues ? (v.value ?? '') : '••••••••',
+        v.is_secret
+          ? '(secret)'
+          : options.showValues
+            ? (revealed.get(v.id) ?? UNREADABLE_VALUE)
+            : '••••••••',
       color: (v) =>
-        v === '(secret)'
+        v === '(secret)' || v === UNREADABLE_VALUE
           ? colors.warning(v)
           : options.showValues
             ? colors.primary(v)
@@ -502,7 +538,11 @@ async function listEnvVars(
     info(`Use ${colors.bold('--show-values')} to reveal actual values`)
   }
   newline()
+  reportUnreadable()
 }
+
+/** Shown by `vars list --show-values` for a value the reveal endpoint refused. */
+const UNREADABLE_VALUE = '(not readable)'
 
 /**
  * Render an env var's value for display. Secrets carry no value at all — the

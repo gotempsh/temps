@@ -284,6 +284,40 @@ async fn secret_mount_serves_the_value_and_leaves_no_trace() {
     fixture.cleanup().await;
 }
 
+/// A build step of a secret-mount build resolves `host.docker.internal`, as
+/// one of every other build does, so a generated build that calls Temps on
+/// that name still reaches it once it is served secrets (#2408 review).
+#[tokio::test]
+async fn secret_mount_build_resolves_the_host_gateway_name() {
+    let unique = uuid::Uuid::new_v4().simple().to_string();
+    let dockerfile = format!(
+        "FROM alpine:3.20\nRUN echo {unique}\n\
+         RUN --mount=type=secret,id=API_KEY,env=API_KEY \
+         grep -q host.docker.internal /etc/hosts && echo gateway-name-mapped\n"
+    );
+    let Some(fixture) = SecretBuildFixture::new(&dockerfile).await else {
+        return;
+    };
+    // Docker Desktop resolves the name itself rather than through the hosts file.
+    let desktop = fixture
+        .docker
+        .info()
+        .await
+        .ok()
+        .and_then(|info| info.operating_system)
+        .is_some_and(|system| system.contains("Docker Desktop"));
+    if desktop {
+        fixture.cleanup().await;
+        return;
+    }
+    let (result, logged) = fixture
+        .build(fixture.request(&[], &[("API_KEY", "gateway-test")], Vec::new()))
+        .await;
+    result.unwrap_or_else(|error| panic!("{error:?}\n{logged}"));
+    assert!(logged.contains("gateway-name-mapped"), "{logged}");
+    fixture.cleanup().await;
+}
+
 /// Every way of naming a secret, with the mount required so that a name read
 /// differently from BuildKit fails the build. What is served is exactly what
 /// the Dockerfile parser found, as a real deployment does.
@@ -443,7 +477,7 @@ fn frontend_options_keep_the_dockerfile_path_arguments_and_platform() {
             variant: Some("v8".to_string()),
         })
         .build();
-    let actual = secret_mount_frontend_options(&request, "linux/amd64", &[]);
+    let actual = secret_mount_frontend_options(&request, "linux/amd64", &[], None);
     // Argument order comes from a HashMap, so compare with a canonical form.
     let canonical = |options: &bollard::grpc::build::ImageBuildFrontendOptions| {
         let mut rendered: Vec<char> = format!("{options:?}").chars().collect();
@@ -474,7 +508,7 @@ fn secret_mount_builds_carry_the_ownership_labels() {
     };
     let rendered = format!(
         "{:?}",
-        secret_mount_frontend_options(&request, "linux/amd64", &[])
+        secret_mount_frontend_options(&request, "linux/amd64", &[], None)
     );
     assert!(
         rendered.contains(r#""sh.temps.image.project_id": "7""#),
@@ -482,6 +516,36 @@ fn secret_mount_builds_carry_the_ownership_labels() {
     );
     assert!(rendered.contains(r#""built-by": "temps""#), "{rendered}");
     assert!(!rendered.contains("someone-else"), "{rendered}");
+}
+
+/// A secret-mount build maps `host.docker.internal` like every other build,
+/// to the host gateway's address, which is all this solve accepts.
+#[test]
+fn secret_mount_builds_map_the_host_gateway() {
+    let request = BuildRequest {
+        labels: HashMap::new(),
+        build_secrets: Default::default(),
+        cache_from: Vec::new(),
+        image_name: "app:latest".into(),
+        context_path: PathBuf::from("/tmp/context"),
+        dockerfile_path: None,
+        build_args: HashMap::new(),
+        build_args_buildkit: HashMap::new(),
+        platform: None,
+        log_path: PathBuf::new(),
+    };
+    let gateway: std::net::IpAddr = "172.17.0.1".parse().expect("an address");
+    let mapped = format!(
+        "{:?}",
+        secret_mount_frontend_options(&request, "linux/amd64", &[], Some(gateway))
+    );
+    assert!(mapped.contains("host.docker.internal"), "{mapped}");
+    assert!(mapped.contains("172.17.0.1"), "{mapped}");
+    let unmapped = format!(
+        "{:?}",
+        secret_mount_frontend_options(&request, "linux/amd64", &[], None)
+    );
+    assert!(!unmapped.contains("host.docker.internal"), "{unmapped}");
 }
 
 #[test]
