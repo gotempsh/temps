@@ -183,10 +183,18 @@ impl ProjectService {
                     )));
                 }
                 Err(e) => {
-                    return Err(ProjectError::Other(format!(
-                        "Failed to resolve '{}' in {}/{} before triggering the pipeline: {}",
-                        lookup_ref, project.repo_owner, project.repo_name, e
-                    )));
+                    // The provider's raw error can carry internal detail: log
+                    // it here, return a generic message to the caller.
+                    error!(
+                        project_id,
+                        git_ref = lookup_ref,
+                        repository = %format!("{}/{}", project.repo_owner, project.repo_name),
+                        error = %e,
+                        "Failed to resolve ref on the git provider before triggering the pipeline"
+                    );
+                    return Err(ProjectError::Other(
+                        "Could not resolve the ref on the git provider; try again".to_string(),
+                    ));
                 }
             }
         } else if project.is_public_repo {
