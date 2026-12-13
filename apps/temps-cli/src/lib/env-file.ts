@@ -18,10 +18,14 @@ import { resolve } from 'node:path'
  *   `\'` are decoded, any other backslash pair is kept as written.
  *   Limitation: `"C:\" # c` is unterminated (the backslash escapes the quote)
  *   and stays raw.
- * - Single quotes (dotenv/shell semantics): contents are literal, there are
- *   no escapes, and the value closes at the first `'`. So `'C:\' # c` is
- *   `C:\`, and `\'` does not escape: `'it\'s fine' # c` is not closed
- *   cleanly and stays raw. (`'C:\'` and `'it\'s'` cannot both be supported.)
+ * - Single quotes: contents are literal (so `\n` stays two characters, a
+ *   deliberate change aligned with dotenv and shells) with no escapes, and the
+ *   value closes at the first `'`. So `'C:\' # c` is `C:\`. Exception: when
+ *   that first `'` follows a backslash and another `'` comes later, the text
+ *   is ambiguous (`'C:\'` and `'it\'s'` cannot both be supported); it is
+ *   never cut, but kept whole without decoding: `'say \' # tag'` is
+ *   `say \' # tag`. A value that then does not close cleanly, such as
+ *   `'it\'s fine' # c`, stays raw.
  */
 function scanQuoted(rhs: string): string | null {
   const quote = rhs[0]
@@ -35,7 +39,12 @@ function scanQuoted(rhs: string): string | null {
       out += next === 'n' ? '\n' : next === '"' || next === "'" ? next : c + next
       i++
     } else if (c === quote) {
-      return /^\s*(#.*)?$/.test(rhs.slice(i + 1)) ? out : null
+      if (!/^\s*(#.*)?$/.test(rhs.slice(i + 1))) return null
+      if (quote === "'" && rhs[i - 1] === '\\' && rhs.indexOf("'", i + 1) !== -1) {
+        // ambiguous backslash before the first quote: keep the whole text
+        return rhs.endsWith("'") ? rhs.slice(1, -1) : rhs
+      }
+      return out
     } else {
       out += c
     }
