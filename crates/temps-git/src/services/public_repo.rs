@@ -2362,6 +2362,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rename_redirect_to_another_host_never_receives_the_token_through_send_with_retry() {
+        // The API answers from `127.0.0.1`; the redirect points at `localhost`
+        // on another port: a different host that a server of ours can observe.
+        let mut api = mockito::Server::new_async().await;
+        let mut other = mockito::Server::new_async().await;
+        let other_port = other.socket_address().port();
+        let moved = api
+            .mock("GET", "/repos/example/old/commits/refs/tags/v1")
+            .match_header("authorization", "token secret-token")
+            .with_status(301)
+            .with_header(
+                "location",
+                &format!("http://localhost:{other_port}/repositories/9/commits/refs/tags/v1"),
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let leaked = other
+            .mock("GET", mockito::Matcher::Any)
+            .with_status(200)
+            .with_body(TAG_COMMIT)
+            .expect(0)
+            .create_async()
+            .await;
+        let provider =
+            GitHubPublicProvider::with_token_and_api_url("secret-token".to_string(), api.url());
+
+        let result = provider.get_tag_commit("example", "old", "v1").await;
+
+        assert!(
+            !matches!(result, Ok(Some(_))),
+            "a cross-host redirect must not be followed: {result:?}"
+        );
+        moved.assert_async().await;
+        leaked.assert_async().await;
+    }
+
+    #[tokio::test]
     async fn github_repository_lookup_uses_token_and_rejects_private_repository() {
         let mut server = mockito::Server::new_async().await;
         let repository = server
