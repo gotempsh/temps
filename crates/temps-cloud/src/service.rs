@@ -2729,7 +2729,7 @@ mod tests {
         Arc::new(db.into_connection())
     }
 
-    fn settings_db_accepting_consent_writes(writes: usize) -> Arc<sea_orm::DatabaseConnection> {
+    fn consent_writes_mock(writes: usize) -> sea_orm::MockDatabase {
         let row = bootstrap_settings_row();
         let mut db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres);
         for _ in 0..writes {
@@ -2741,16 +2741,17 @@ mod tests {
                 vec![row.clone()],
             ]);
         }
-        Arc::new(
-            db.append_exec_results(vec![
-                sea_orm::MockExecResult {
-                    last_insert_id: 1,
-                    rows_affected: 1,
-                };
-                writes
-            ])
-            .into_connection(),
-        )
+        db.append_exec_results(vec![
+            sea_orm::MockExecResult {
+                last_insert_id: 1,
+                rows_affected: 1,
+            };
+            writes
+        ])
+    }
+
+    fn settings_db_accepting_consent_writes(writes: usize) -> Arc<sea_orm::DatabaseConnection> {
+        Arc::new(consent_writes_mock(writes).into_connection())
     }
 
     /// Every `cloud.console_access_enabled` value that was actually written
@@ -3392,7 +3393,18 @@ mod tests {
     /// invalidate its sessions and login states.
     #[tokio::test]
     async fn disabling_console_access_after_bootstrap_still_removes_the_provider() {
-        let service = test_cloud_service(settings_db_accepting_consent_writes(1));
+        // A console-only patch leaves backup setup untouched. With no cached
+        // setup, status() counts the existing managed destinations after
+        // reloading settings. Model one destination that must stay available.
+        let count = std::collections::BTreeMap::from([(
+            "num_items".to_string(),
+            sea_orm::Value::BigInt(Some(1)),
+        )]);
+        let service = test_cloud_service(Arc::new(
+            consent_writes_mock(1)
+                .append_query_results([vec![count]])
+                .into_connection(),
+        ));
         service.console_access_tx.send_replace(true);
         let oidc_db = Arc::new(
             sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres)
@@ -3413,7 +3425,7 @@ mod tests {
         );
         attach_oidc(&service, oidc_db);
 
-        service
+        let status = service
             .patch_feature_switches(
                 None,
                 None,
@@ -3424,6 +3436,8 @@ mod tests {
             .await
             .expect("disabling must succeed and revoke the provider");
 
+        assert!(!status.console_access_enabled);
+        assert!(status.managed_backup_setup.ready);
         assert!(!service.console_access_enabled());
         assert!(!service.feature_switches().console_access);
         // The first revoke deleted the row; a second finds nothing to do.
