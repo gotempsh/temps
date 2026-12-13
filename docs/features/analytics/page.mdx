@@ -1502,7 +1502,7 @@ Temps analytics is designed with privacy in mind and complies with GDPR, CCPA, a
     A configurable window per kind of data: events, error events, visitors and stored IP addresses (see [What is stored, and for how long](#stored-data))
   </Property>
   <Property name="Right to Erasure">
-    Delete an identified person and everything recorded about them with `POST /projects/{project_id}/analytics/persons/deletions`
+    Request a person's deletion with `POST /projects/{project_id}/analytics/persons/deletions` (see [Deleting a person](#person-deletion))
   </Property>
   <Property name="Data Export">
     Export events as CSV with `GET /projects/{project_id}/exports/events.csv`
@@ -1524,10 +1524,21 @@ Set how long each kind of data is kept under **Settings â†’ Metrics collection â
 
 Audit logs keep their address for as long as the audit entry exists. With the defaults, visitors and error events are kept until the project is deleted, so the addresses they point at are kept too.
 
+### Deleting a person {{ anchor: true, id: 'person-deletion' }}
+
+`POST /projects/{project_id}/analytics/persons/deletions` with `{"user_id": "..."}` (or `{"visitor_id": ...}`) answers `202 Accepted`: the deletion is queued and runs in the background, so the response does not mean the data is gone. Poll `GET /projects/{project_id}/analytics/persons/deletions/{deletion_id}` with the `id` it returned until `status` reads `completed`. A pass that fails goes back to `pending` and is retried with a backoff; after five failed attempts the deletion reads `failed`, with the last error, and the data was not fully erased. `GET /projects/{project_id}/analytics/persons/deletions` lists every deletion and its status.
+
+What a completed deletion does:
+
+- **Deleted:** the person's visitors, their events, session replays, error events, request logs, request sessions, web-vitals samples, and sent emails addressed only to their `email` trait.
+- **Redacted:** emails also sent to someone else lose the person's address and their opens and clicks; an error group first opened by one of their events loses the title and message taken from it, and the in-app notifications that repeated them are deleted.
+- **Kept for accounting, without the person:** revenue records keep amount, currency and time, without the customer reference or payload; AI usage keeps its cost, without the person's tag.
+- **Not removed by the deletion:** the stored client address rows (see [What is stored](#stored-data)). One is removed by the `unreferenced_ip_days` sweep once nothing points at it, so an address an audit log entry still points at stays as long as that entry.
+
 ### GDPR Compliance
 
 <Note>
-  In the default `persistent` identity mode, the **proxy** sets the `_temps_visitor_id` (365 days) and `_temps_sid` (30 minutes) cookies on every page navigation it serves, whether or not the page loads the analytics script. The consent example below gates only the JavaScript tracker, not these cookies. To set no identifier before consent, switch the project to [cookieless](#cookieless), which stops the proxy's cookies too.
+  In the default `persistent` identity mode, the **proxy** sets cookies on the pages it serves, whether or not a page loads the analytics script: `_temps_sid` (30 minutes) on every navigation, renewing the session window, and `_temps_visitor_id` (365 days) whenever the request does not already carry a valid one. The consent example below gates only the JavaScript tracker, not these cookies. To set no identifier before consent, switch the project to [cookieless](#cookieless), which stops the proxy's cookies too.
 </Note>
 
 <CodeGroup title="Consent for the tracker">
