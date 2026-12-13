@@ -40,6 +40,10 @@ test('single quotes: a backslash before the closing quote, with and without a co
     ["Q='a\\\\' # c", 'a\\\\'],
     ["R='\\'", '\\'],
     ["R='\\' # c", '\\'],
+    ["P='C:\\' # users'", 'C:\\'],
+    ['P="C:\\" # note', 'C:\\'],
+    ['P="C:\\"', 'C:\\'],
+    ['T="say \\"hi\\"" # c', 'say "hi"'],
   ]
   for (const [line, expected] of cases) {
     expect(parseEnvFile(line)).toEqual({ [line[0] as string]: expected })

@@ -8,6 +8,16 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 
+/** The leading quoted token of `value` per the rule in `parseEnvFile`, or null. */
+function closedQuoted(value: string): string | null {
+  const quote = value[0]
+  if (quote !== '"' && quote !== "'") return null
+  for (let i = value.indexOf(quote, 1); i !== -1; i = value.indexOf(quote, i + 1)) {
+    if (/^\s*(#.*)?$/.test(value.slice(i + 1))) return value.slice(0, i + 1)
+  }
+  return null
+}
+
 /**
  * Parse a .env file content string into a key-value record.
  * Supports: comments (#), inline comments, `export ` prefix, empty lines, KEY=VALUE, single/double quoted values,
@@ -34,15 +44,14 @@ export function parseEnvFile(content: string): Record<string, string> {
     // `KEY= # note`: whitespace then `#` is a comment on an empty value
     if (value.startsWith('#') && /^\s/.test(rawValue)) value = ''
 
-    // Quoted value followed by an inline comment: KEY="a b" # note
-    // Single quotes: `\'` is an escaped apostrophe only when a later
-    // unescaped `'` closes the value (`'it\'s fine' # c`). Otherwise the
-    // backslash is literal and that quote closes it (`'C:\' # c` -> `C:\`).
-    const quoted =
-      value.match(/^("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*(?:#.*)?$/) ??
-      value.match(/^('[^']*')\s*(?:#.*)?$/)
-    if (quoted?.[1]) {
-      value = quoted[1]
+    // Quoted value, optionally followed by an inline comment. The value ends
+    // at the first matching quote that is followed only by whitespace and an
+    // optional `# comment`, so `\'` and `\"` inside the value are escapes
+    // (`'it\'s fine' # c`) but a backslash right before the closing quote is
+    // literal (`'C:\' # c` -> `C:\`), and apostrophes in the comment are ignored.
+    const quoted = closedQuoted(value)
+    if (quoted) {
+      value = quoted
     } else if (!/^["']/.test(value)) {
       // Unquoted value: ` #` starts an inline comment
       value = value.replace(/\s+#.*$/, '')
