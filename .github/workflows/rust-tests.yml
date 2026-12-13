@@ -231,6 +231,12 @@ jobs:
       - name: Verify pinned agent SDK and daemon build inputs
         run: python3 tools/sandbox-runtime/test_build_inputs.py
 
+      - name: Test published image digest resolution
+        run: python3 .github/scripts/test_published_image_digest.py
+
+      - name: Test skill scan isolation and gating
+        run: python3 .github/scripts/test_skill_security_workflow.py
+
       - name: Test CAPTCHA WASM rebuild gate
         run: python3 scripts/test_captcha_wasm_build.py
 
