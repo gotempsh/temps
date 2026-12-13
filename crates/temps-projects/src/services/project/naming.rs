@@ -128,6 +128,7 @@ impl ProjectService {
         let id = active.id.clone().take();
         let slug = active.slug.clone().take().unwrap_or_default();
         let txn = self.db.begin().await?;
+        let mut previous_branch = None;
         let changing_name = if !inserting {
             let current = projects::Entity::find_by_id(id.ok_or_else(|| {
                 ProjectError::InvalidInput("Project ID is required for an update".to_string())
@@ -138,6 +139,7 @@ impl ProjectService {
             .ok_or_else(|| {
                 ProjectError::NotFound("Project disappeared during update".to_string())
             })?;
+            previous_branch = Some(current.main_branch.clone());
             current.name.to_lowercase() != name.to_lowercase()
         } else {
             true
@@ -167,6 +169,17 @@ impl ProjectService {
                 }
             }
         })?;
+        // The branch is read from the locked row, so a concurrent change
+        // cannot slip between the comparison and this write (#2411).
+        if let Some(previous_branch) = previous_branch {
+            production_branch::follow_project_branch(
+                &txn,
+                result.id,
+                &previous_branch,
+                &result.main_branch,
+            )
+            .await?;
+        }
         txn.commit().await?;
         Ok(result)
     }
