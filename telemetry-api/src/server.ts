@@ -68,6 +68,9 @@ export function startServer({ port, maxRequestBodyBytes, routes }: ServerOptions
       if (method === "GET" && path === "/v1/stats/countries") {
         return stats.getCountries(req);
       }
+      if (method === "GET" && path === "/v1/stats/weekly") {
+        return stats.getWeekly(req);
+      }
       if (method === "GET" && path === "/v1/stats/usage") {
         return stats.getUsage(req);
       }

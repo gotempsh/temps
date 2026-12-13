@@ -11,8 +11,108 @@ import {
   isAllowedInventory,
 } from "../usage-contract.js";
 
+const WEEKLY_DEFAULT = 4;
+const WEEKLY_MAX = 26;
+
+// `?weeks=` as a whole number in 1..=WEEKLY_MAX; anything else is the default.
+export function parseWeeks(raw: string | null): number {
+  if (raw === null || !/^\d{1,3}$/.test(raw)) return WEEKLY_DEFAULT;
+  const n = parseInt(raw, 10);
+  return n >= 1 && n <= WEEKLY_MAX ? n : WEEKLY_DEFAULT;
+}
+
 export function createStatsRoutes(pool: Pool) {
   return {
+    // GET /v1/stats/weekly?weeks=4 — per ISO week (Monday start, UTC), counts
+    // only, never an anonymous_id:
+    //  - new_instances: instances whose first-ever active day (any event but
+    //    the installer's cli_setup_step) falls in the week. A reinstall without
+    //    the data directory is a new random id and counts again, which is why
+    //    new_instances_returned (seen on 2+ distinct days) is reported too.
+    //  - first_deploy_instances: instances whose first-ever successful deploy
+    //    (first_deploy_succeeded, or deploy_succeeded from older versions)
+    //    falls in the week.
+    //  - deploy_*: raw event totals in the week.
+    // The current week is partial (`partial: true`).
+    async getWeekly(req: Request): Promise<Response> {
+      const weeks = parseWeeks(new URL(req.url).searchParams.get("weeks"));
+      const [fresh, firstDeploy, deploys] = await Promise.all([
+        pool.query<{ week: string; new_instances: string; returned: string }>(
+          `SELECT to_char(date_trunc('week', f.first_day), 'YYYY-MM-DD') AS week,
+                  COUNT(*)::text AS new_instances,
+                  COUNT(*) FILTER (WHERE f.days > 1)::text AS returned
+           FROM (SELECT anonymous_id, MIN(day) AS first_day, COUNT(*) AS days
+                 FROM telemetry_instance_days GROUP BY anonymous_id) f
+           WHERE f.first_day >= date_trunc('week', CURRENT_DATE) - ($1::int * 7) * INTERVAL '1 day'
+           GROUP BY 1`,
+          [weeks - 1],
+        ),
+        pool.query<{ week: string; instances: string }>(
+          `SELECT to_char(date_trunc('week', t.first_at), 'YYYY-MM-DD') AS week,
+                  COUNT(*)::text AS instances
+           FROM (SELECT anonymous_id, MIN(occurred_at) AS first_at
+                 FROM telemetry_events
+                 WHERE event_type IN ('first_deploy_succeeded', 'deploy_succeeded')
+                 GROUP BY anonymous_id) t
+           WHERE t.first_at >= date_trunc('week', CURRENT_DATE) - ($1::int * 7) * INTERVAL '1 day'
+           GROUP BY 1`,
+          [weeks - 1],
+        ),
+        pool.query<{ week: string; event_type: string; events: string }>(
+          `SELECT to_char(date_trunc('week', occurred_at), 'YYYY-MM-DD') AS week,
+                  event_type, COUNT(*)::text AS events
+           FROM telemetry_events
+           WHERE event_type IN ('deploy_attempted', 'deploy_succeeded', 'deploy_failed')
+             AND occurred_at >= date_trunc('week', CURRENT_DATE) - ($1::int * 7) * INTERVAL '1 day'
+           GROUP BY 1, 2`,
+          [weeks - 1],
+        ),
+      ]);
+
+      const byWeek = new Map<string, {
+        week: string;
+        partial: boolean;
+        new_instances: number;
+        new_instances_returned: number;
+        first_deploy_instances: number;
+        deploy_attempted: number;
+        deploy_succeeded: number;
+        deploy_failed: number;
+      }>();
+      const now = new Date();
+      const monday = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+      monday.setUTCDate(monday.getUTCDate() - ((monday.getUTCDay() + 6) % 7));
+      for (let i = weeks - 1; i >= 0; i--) {
+        const d = new Date(monday);
+        d.setUTCDate(d.getUTCDate() - i * 7);
+        const week = d.toISOString().slice(0, 10);
+        byWeek.set(week, {
+          week, partial: i === 0, new_instances: 0, new_instances_returned: 0,
+          first_deploy_instances: 0, deploy_attempted: 0, deploy_succeeded: 0, deploy_failed: 0,
+        });
+      }
+      for (const r of fresh.rows) {
+        const w = byWeek.get(r.week);
+        if (w) {
+          w.new_instances = parseInt(r.new_instances, 10);
+          w.new_instances_returned = parseInt(r.returned, 10);
+        }
+      }
+      for (const r of firstDeploy.rows) {
+        const w = byWeek.get(r.week);
+        if (w) w.first_deploy_instances = parseInt(r.instances, 10);
+      }
+      for (const r of deploys.rows) {
+        const w = byWeek.get(r.week);
+        if (!w) continue;
+        if (r.event_type === "deploy_attempted") w.deploy_attempted = parseInt(r.events, 10);
+        else if (r.event_type === "deploy_succeeded") w.deploy_succeeded = parseInt(r.events, 10);
+        else if (r.event_type === "deploy_failed") w.deploy_failed = parseInt(r.events, 10);
+      }
+
+      return Response.json({ weeks: [...byWeek.values()] });
+    },
+
     // GET /v1/stats/usage — how installs use each feature (30 days).
     // `breakdowns`: per event and allowlisted property, events and distinct
     // instances per label. `inventory`: from each instance's latest
