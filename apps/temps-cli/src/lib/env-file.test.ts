@@ -30,6 +30,9 @@ const QUOTING: Array<[string, string]> = [
   ["T=\"say \\\" # tag\"", "say \" # tag"],
   ["T=\"say \\\" # tag\" # real comment", "say \" # tag"],
   ["T=\"a\\nb\"", "a\nb"],
+  // single quotes are literal: backslash-n stays two characters
+  ["T='a\\nb'", "a\\nb"],
+  ["T='a\\nb' # c", "a\\nb"],
   ["W=\"a\" # c", "a"],
   ["W=\"a # b\" # c", "a # b"],
   ["P=\"C:\\\" # note", "\"C:\\\" # note"],
