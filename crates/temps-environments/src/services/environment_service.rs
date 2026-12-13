@@ -2331,17 +2331,34 @@ mod tests {
     }
 
     /// #2432: a duplicate environment name (any letter case) is a typed
-    /// conflict naming the project and name, mapped to 409, not a 500.
+    /// conflict naming the project and name, mapped to 409, not a 500. The
+    /// stored name is `staging` and the request says `Staging`: the query
+    /// must compare lower-cased on both sides, which the logged SQL proves
+    /// (a case-sensitive `name = $2` would not carry `LOWER(` nor the
+    /// lower-cased parameter).
     #[tokio::test]
     async fn create_new_environment_rejects_a_duplicate_name_with_a_conflict() {
         let project = hosting_project(temps_entities::source_type::SourceType::Git);
         let mut existing = make_env_model(false, false);
         existing.name = "staging".to_string();
-        let db = MockDatabase::new(DatabaseBackend::Postgres)
-            .append_query_results(vec![vec![project]])
-            .append_query_results(vec![vec![existing]])
-            .into_connection();
-        let service = make_service(db);
+        let db = Arc::new(
+            MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results(vec![vec![project]])
+                .append_query_results(vec![vec![existing]])
+                .into_connection(),
+        );
+        let server_config = temps_config::ServerConfig::new(
+            "127.0.0.1:3000".to_string(),
+            "postgres://localhost/test".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+        let config_service = Arc::new(temps_config::ConfigService::new(
+            Arc::new(server_config),
+            Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection()),
+        ));
+        let service = EnvironmentService::new(db.clone(), config_service);
 
         let error = service
             .create_new_environment(10, "Staging".to_string(), "main".to_string(), None)
@@ -2360,6 +2377,21 @@ mod tests {
         );
         let problem = temps_core::problemdetails::Problem::from(error);
         assert_eq!(problem.status_code, axum::http::StatusCode::CONFLICT);
+
+        drop(service);
+        let Ok(db) = Arc::try_unwrap(db) else {
+            panic!("the service dropped its handle");
+        };
+        let log = db.into_transaction_log();
+        let sql = format!("{log:?}");
+        assert!(
+            sql.contains("LOWER(") && sql.contains("\"staging\""),
+            "the name match must be case-insensitive, got: {sql}"
+        );
+        assert!(
+            !sql.contains("\"Staging\""),
+            "the requested name must be lower-cased before binding: {sql}"
+        );
     }
 
     #[tokio::test]

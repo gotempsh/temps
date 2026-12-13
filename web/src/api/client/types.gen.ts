@@ -94986,7 +94986,7 @@ export type CreateEnvironmentErrors = {
     /**
      * An environment with this name already exists in the project
      */
-    409: unknown;
+    409: ProblemDetails;
     /**
      * Internal server error
      */

@@ -414,7 +414,7 @@ pub async fn list_snapshots(
 
     let user_id = auth.user_id();
     let page = query.page.unwrap_or(1);
-    let page_size = query.page_size.unwrap_or(20);
+    let page_size = temps_core::pagination::clamp_page_size(query.page_size);
 
     let snapshot_svc = state.snapshot_service.as_ref().ok_or_else(|| {
         Problem::from(SandboxSnapshotError::NotSupported {

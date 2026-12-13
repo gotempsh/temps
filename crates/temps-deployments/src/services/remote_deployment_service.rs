@@ -508,6 +508,37 @@ impl RemoteDeploymentService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2435: `page_size=0` reached the sea-orm paginator and panicked. Both
+    /// lists now serve the smallest page instead.
+    #[tokio::test]
+    async fn a_zero_page_size_lists_external_images_and_static_bundles_without_panicking() {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+        let count = || {
+            vec![std::collections::BTreeMap::from([(
+                "num_items".to_string(),
+                sea_orm::Value::BigInt(Some(0)),
+            )])]
+        };
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results([count()])
+            .append_query_results([Vec::<temps_entities::external_images::Model>::new()])
+            .append_query_results([count()])
+            .append_query_results([Vec::<temps_entities::static_bundles::Model>::new()])
+            .into_connection();
+        let service = RemoteDeploymentService::new(Arc::new(db));
+
+        let (images, total) = service
+            .list_external_images(1, None, Some(0))
+            .await
+            .expect("page_size=0 is served, not rejected");
+        assert!((images.len(), total) == (0, 0));
+        let (bundles, total) = service
+            .list_static_bundles(1, Some(0), Some(0))
+            .await
+            .expect("page=0 and page_size=0 are served, not rejected");
+        assert!((bundles.len(), total) == (0, 0));
+    }
     use temps_entities::preset::Preset;
     use temps_test_utils::TestDatabase;
 

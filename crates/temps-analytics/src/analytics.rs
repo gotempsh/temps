@@ -306,11 +306,15 @@ const PAGE_VISITORS_SESSION_LOOKAHEAD_MINUTES: i64 = 30;
 const ANALYTICS_ROW_CLOCK_SLACK_HOURS: i32 = 24;
 
 /// A caller-supplied `limit` for a SQL `LIMIT`: `default` when absent,
-/// otherwise within `0..=max` (`LIMIT 0` is valid and returns no rows, which
-/// callers have always been able to ask for). A negative value is rejected by
-/// Postgres ("LIMIT must not be negative"), so it never reaches the query.
+/// otherwise at most `max`. An explicit `0` stays `0` (`LIMIT 0` is valid and
+/// returns no rows, which callers have always been able to ask for). A
+/// negative value is rejected by Postgres ("LIMIT must not be negative"), so
+/// it becomes the smallest real page, `1`, and never reaches the query.
 fn bounded_limit(limit: Option<i32>, default: i32, max: i32) -> i32 {
-    limit.unwrap_or(default).clamp(0, max)
+    match limit.unwrap_or(default) {
+        negative if negative < 0 => 1,
+        requested => requested.min(max),
+    }
 }
 
 /// A caller-supplied `offset` for a SQL `OFFSET`: 0 when absent or negative.
