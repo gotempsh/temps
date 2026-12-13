@@ -116,6 +116,18 @@ describe('settings apply helpers', () => {
     expect(() => mergeSettings(withGateway, { preview_gateway: { enabled: false } }, [])).toThrow(
       'The settings file changes "preview_gateway.enabled", which a settings save does not change. Use: temps preview-gateway configure --enable | --disable',
     )
+    // So is a whole section assigned at once.
+    expect(() =>
+      mergeSettings(withGateway, undefined, settingsAssignments(['preview_gateway={"enabled":false}'], undefined)),
+    ).toThrow(
+      '"preview_gateway" changes "preview_gateway.enabled", which a settings save does not change. Use: temps preview-gateway configure --enable | --disable',
+    )
+    // A section that omits it or keeps its value is not a change.
+    for (const value of ['{"image":"gateway:2"}', '{"enabled":true,"image":"gateway:2"}']) {
+      expect(
+        mergeSettings(withGateway, undefined, settingsAssignments([`preview_gateway=${value}`], undefined)).preview_gateway,
+      ).toMatchObject({ image: 'gateway:2' })
+    }
     // One saved from `settings get` carries the current value and stays usable.
     expect(mergeSettings(withGateway, { preview_gateway: { enabled: true } }, []).preview_gateway).toMatchObject({
       enabled: true,

@@ -123,6 +123,10 @@ export function mergeSettings(current: JsonObject, fromFile: JsonObject | undefi
     if (rest.length === 1 && command) {
       throw new ValidationError(`"${a.path.join('.')}" is not changed by a settings save. Use: ${command}`)
     }
+    // A whole section assigned at once is checked like a settings file.
+    if (section !== undefined && rest.length === 0 && isJsonObject(a.value)) {
+      rejectOwnCommandChanges(current, { [section]: a.value }, `"${section}"`)
+    }
     // An unset (null) or absent section has no fields to check a name against: use the schema's.
     if (section !== undefined && rest.length > 0 && !isJsonObject(document[section])) {
       const known = sectionFields(section)
@@ -166,11 +170,12 @@ export const OWN_COMMAND_SETTINGS: Record<string, Readonly<Record<string, string
 }
 
 /**
- * Refuse a settings file that changes a field only its own command changes.
- * A file saved from `temps settings get` carries the current value, which is
+ * Refuse a settings file, or a whole section assigned at once, that changes
+ * a field only its own command changes. One that omits the field, or
+ * carries its current value (a file saved from `temps settings get`), is
  * not a change, so it stays usable.
  */
-function rejectOwnCommandChanges(current: JsonObject, fromFile: JsonObject): void {
+function rejectOwnCommandChanges(current: JsonObject, fromFile: JsonObject, source = 'The settings file'): void {
   for (const [section, fields] of Object.entries(OWN_COMMAND_SETTINGS)) {
     const wanted = fromFile[section]
     if (!isJsonObject(wanted)) continue
@@ -179,7 +184,7 @@ function rejectOwnCommandChanges(current: JsonObject, fromFile: JsonObject): voi
       if (!(field in wanted)) continue
       const stored = isJsonObject(now) ? now[field] : undefined
       if (JSON.stringify(wanted[field]) !== JSON.stringify(stored)) {
-        throw new ValidationError(`The settings file changes "${section}.${field}", which a settings save does not change. Use: ${command}`)
+        throw new ValidationError(`${source} changes "${section}.${field}", which a settings save does not change. Use: ${command}`)
       }
     }
   }
