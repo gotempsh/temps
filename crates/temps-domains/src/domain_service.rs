@@ -2046,13 +2046,17 @@ impl DomainService {
     }
 
     /// Of `hostnames`, return those a serving certificate already covers: a
-    /// `domains` row for the host itself, or for its one-level wildcard parent
-    /// (`app.example.com` -> `*.example.com`), holding both certificate and key.
+    /// `domains` row for the host itself, for its one-level wildcard parent
+    /// (`app.example.com` -> `*.example.com`), or for the wildcard named after
+    /// the host when that certificate lists the host (`example.com` ->
+    /// `*.example.com`, which Temps orders with its base name), holding both
+    /// certificate and key.
     ///
     /// This is the same rule the proxy's certificate loader applies at handshake
-    /// time (exact match first, then the wildcard), so "covered" here means
-    /// exactly "the handshake would be served". One query regardless of how many
-    /// hostnames are passed.
+    /// time (exact match first, then the wildcard, then the base-name wildcard),
+    /// so "covered" here means exactly "the handshake would be served". One
+    /// query per chunk of hostnames, plus one that reads the certificates of
+    /// the base-name wildcards only for the hosts nothing else covers.
     pub async fn find_covered_hostnames(
         &self,
         hostnames: &[String],
@@ -2066,12 +2070,11 @@ impl DomainService {
 
         // Chunked so a large route table never builds an unbounded IN list.
         for chunk in hostnames.chunks(500) {
-            let mut candidates: Vec<String> = Vec::with_capacity(chunk.len() * 2);
+            let mut candidates: Vec<String> = Vec::with_capacity(chunk.len() * 3);
             for host in chunk {
                 candidates.push(host.clone());
-                if let Some(wildcard) = wildcard_parent(host) {
-                    candidates.push(wildcard);
-                }
+                candidates.extend(wildcard_parent(host));
+                candidates.extend(domains::base_name_wildcard(host));
             }
             candidates.sort();
             candidates.dedup();
@@ -2088,9 +2091,42 @@ impl DomainService {
                 .into_iter()
                 .collect();
 
+            // Hosts only a base-name wildcard could cover, by that wildcard.
+            let mut by_base_name: Vec<(&String, String)> = Vec::new();
             for host in chunk {
                 let by_wildcard = wildcard_parent(host).is_some_and(|w| served.contains(&w));
                 if served.contains(host) || by_wildcard {
+                    covered.insert(host.clone());
+                } else if let Some(wildcard) =
+                    domains::base_name_wildcard(host).filter(|w| served.contains(w))
+                {
+                    by_base_name.push((host, wildcard));
+                }
+            }
+            if by_base_name.is_empty() {
+                continue;
+            }
+
+            let mut wildcards: Vec<String> = by_base_name.iter().map(|(_, w)| w.clone()).collect();
+            wildcards.sort();
+            wildcards.dedup();
+            let certificates: std::collections::HashMap<String, String> = domains::Entity::find()
+                .select_only()
+                .column(domains::Column::Domain)
+                .column(domains::Column::Certificate)
+                .filter(domains::Column::Domain.is_in(wildcards))
+                .filter(domains::Column::Certificate.is_not_null())
+                .filter(domains::Column::PrivateKey.is_not_null())
+                .into_tuple::<(String, String)>()
+                .all(self.db.as_ref())
+                .await?
+                .into_iter()
+                .collect();
+            for (host, wildcard) in by_base_name {
+                let lists_host = certificates.get(&wildcard).is_some_and(|pem| {
+                    temps_core::certificate_names::pem_leaf_lists_dns_name(pem, host)
+                });
+                if lists_host {
                     covered.insert(host.clone());
                 }
             }
@@ -3980,6 +4016,70 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    /// Seed a served row whose certificate lists `names`.
+    async fn insert_served_cert_listing(db: &DatabaseConnection, domain: &str, names: &[&str]) {
+        let issued = rcgen::generate_simple_self_signed(
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>(),
+        )
+        .expect("generate a test certificate");
+        let now = Utc::now();
+        domains::ActiveModel {
+            domain: Set(domain.to_string()),
+            certificate: Set(Some(issued.cert.pem())),
+            private_key: Set(Some("KEY".to_string())),
+            status: Set("active".to_string()),
+            is_wildcard: Set(domain.starts_with("*.")),
+            verification_method: Set("dns-01".to_string()),
+            created_at: Set(now),
+            updated_at: Set(now),
+            ..Default::default()
+        }
+        .insert(db)
+        .await
+        .expect("seed domains row");
+    }
+
+    /// #2407: an apex counts as covered by the wildcard certificate that
+    /// lists it, so on-demand TLS does not order a second certificate for it,
+    /// and only by one that lists it.
+    #[tokio::test]
+    async fn test_find_covered_hostnames_counts_the_base_name_a_wildcard_lists() {
+        let Some((service, db, _guard)) = on_demand_service(OnDemandMockMode::ImmediateCert).await
+        else {
+            return;
+        };
+        insert_served_cert_listing(
+            db.as_ref(),
+            "*.example.com",
+            &["*.example.com", "example.com"],
+        )
+        .await;
+        // Imported without its base name.
+        insert_served_cert_listing(db.as_ref(), "*.example.net", &["*.example.net"]).await;
+
+        let hosts: Vec<String> = [
+            "example.com",
+            "example.net",
+            "example.org",
+            "web.example.com",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let covered = service
+            .find_covered_hostnames(&hosts)
+            .await
+            .expect("coverage query should succeed");
+
+        assert!(covered.contains("example.com"));
+        assert!(covered.contains("web.example.com"));
+        assert!(!covered.contains("example.net"));
+        assert!(!covered.contains("example.org"));
     }
 
     #[tokio::test]

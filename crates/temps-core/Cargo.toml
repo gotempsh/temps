@@ -74,10 +74,12 @@ webpki-roots = { workspace = true }
 # every plugin resolves it from the shared service registry, and it must be
 # resolvable in a process that has no daemon at all.
 bollard = { workspace = true }
+# Reads the names a stored certificate lists (`certificate_names`), so every
+# TLS listener decides the same way which names a wildcard certificate covers.
+# Already in the workspace; also asserts SANs and key usages in tests.
+x509-parser = { workspace = true }
 
 [dev-dependencies]
-# Asserts SANs, key usages and signatures of issued certificates.
-x509-parser = { workspace = true }
 # Signs test Access JWTs.
 rsa = { workspace = true }
 tempfile = { workspace = true }

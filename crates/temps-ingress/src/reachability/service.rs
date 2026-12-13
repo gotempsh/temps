@@ -3891,16 +3891,26 @@ impl RunOps for LiveOps {
             .map_err(text)
     }
 
+    /// Whether an active certificate already covers `host`, by the proxy's
+    /// rule: the row named `host`, the one-label wildcard covering it, or the
+    /// wildcard named after it when that certificate lists `host` (Temps
+    /// orders `*.example.com` with `example.com`, so the apex needs no order
+    /// of its own).
     async fn certificate_exists(&self, host: &str) -> Result<bool, String> {
         let mut names = vec![host.to_string()];
         names.extend(domains::wildcard_covering(host));
-        Ok(domains::Entity::find()
+        names.extend(domains::base_name_wildcard(host));
+        let rows: Vec<(String, Option<String>)> = domains::Entity::find()
+            .select_only()
+            .column(domains::Column::Domain)
+            .column(domains::Column::Certificate)
             .filter(domains::Column::Domain.is_in(names))
             .filter(domains::Column::Status.starts_with("active"))
-            .one(self.deps.db.as_ref())
+            .into_tuple()
+            .all(self.deps.db.as_ref())
             .await
-            .map_err(text)?
-            .is_some())
+            .map_err(text)?;
+        Ok(active_rows_cover(host, &rows))
     }
 
     async fn start_certificate(&self, host: &str, challenge: &str) -> Result<(), String> {
@@ -4802,9 +4812,60 @@ impl TunnelMoveGuard for WaysIn {
     }
 }
 
+/// Whether the active `domains` rows read for `host` (its own, the wildcard
+/// covering it, the wildcard named after it, each with its certificate)
+/// cover it: any of the first two does, the base-name wildcard only when its
+/// certificate lists `host`.
+fn active_rows_cover(host: &str, rows: &[(String, Option<String>)]) -> bool {
+    let base_name = domains::base_name_wildcard(host);
+    rows.iter().any(|(domain, certificate)| {
+        Some(domain) != base_name.as_ref()
+            || certificate.as_deref().is_some_and(|pem| {
+                temps_core::certificate_names::pem_leaf_lists_dns_name(pem, host)
+            })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2407: the reachability setup does not order a certificate for an apex
+    /// the wildcard named after it already lists, and still orders one when
+    /// that wildcard does not list it.
+    #[test]
+    fn a_base_name_wildcard_covers_a_host_only_when_it_lists_it() {
+        let certificate_for = |names: &[&str]| {
+            let sans: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+            let ca = temps_core::node_pki::generate_cluster_ca().expect("cluster CA");
+            let csr =
+                temps_core::node_pki::generate_node_keypair_csr(names[0], &sans).expect("csr");
+            temps_core::node_pki::sign_node_csr(&ca.cert_pem, &ca.key_pem, &csr.csr_pem, &sans)
+                .expect("sign")
+                .cert_pem
+        };
+        let listing = certificate_for(&["*.example.com", "example.com"]);
+        let omitting = certificate_for(&["*.example.com"]);
+
+        assert!(active_rows_cover(
+            "example.com",
+            &[("*.example.com".to_string(), Some(listing))]
+        ));
+        assert!(!active_rows_cover(
+            "example.com",
+            &[("*.example.com".to_string(), Some(omitting))]
+        ));
+        assert!(!active_rows_cover("example.com", &[]));
+        // The host's own row and the covering wildcard need no such check.
+        assert!(active_rows_cover(
+            "example.com",
+            &[("example.com".to_string(), Some("CERT".to_string()))]
+        ));
+        assert!(active_rows_cover(
+            "app.example.com",
+            &[("*.example.com".to_string(), None)]
+        ));
+    }
 
     /// A report built from an earlier consent describes that consent's
     /// listener (a consent moved from address A to B): planning must not use
