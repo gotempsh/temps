@@ -53,10 +53,21 @@ const CONTACT_REFUSALS: [&str; 5] = [
 /// reserved domain such as `example.com`, a malformed or undeliverable
 /// address). Only the saved contact can fix it, so retrying cannot help.
 pub fn is_contact_rejection(text: &str) -> bool {
+    // The CA's problem types are exact: a contact type decides, and any other
+    // recognised type (an `unauthorized` challenge failure whose body happens
+    // to say "invalid contact") keeps its own diagnosis.
+    let mut other_type = false;
+    for kind in problem_types(text) {
+        match kind {
+            "invalidContact" | "unsupportedContact" => return true,
+            _ => other_type |= cause_of_problem_type(kind) != CertFailureCause::Unknown,
+        }
+    }
+    if other_type {
+        return false;
+    }
     let lower = text.to_ascii_lowercase();
-    lower.contains("urn:ietf:params:acme:error:invalidcontact")
-        || lower.contains("urn:ietf:params:acme:error:unsupportedcontact")
-        || CONTACT_REFUSALS.iter().any(|phrase| lower.contains(phrase))
+    CONTACT_REFUSALS.iter().any(|phrase| lower.contains(phrase))
 }
 
 /// Why the last certificate attempt for a domain failed.
@@ -359,6 +370,11 @@ mod tests {
         // A closed port 80 or a rate limit is not a contact problem.
         assert!(!is_contact_rejection(PORT_80_TIMEOUT));
         assert!(!is_contact_rejection(CDN_ERROR_PAGE));
+        // A challenge failure whose fetched body says "invalid contact" keeps
+        // its challenge diagnosis.
+        let echoed = "[app.example.com Http01] urn:ietf:params:acme:error:unauthorized: 198.51.100.7: Invalid response from http://app.example.com/.well-known/acme-challenge/abc: \"invalid contact\"";
+        assert!(!is_contact_rejection(echoed));
+        assert_eq!(classify(echoed), CertFailureCause::UpstreamAnswered);
     }
 
     #[test]

@@ -2344,7 +2344,9 @@ impl DomainService {
 
         let chain = error_chain_string(err);
         // A refused contact email is fixed by changing the saved contact, not
-        // by retrying; name it instead of filing it as `internal`.
+        // by retrying; name it instead of filing it as `internal`. The CA's
+        // problem types are consulted first inside, so a challenge failure
+        // that merely quotes "invalid contact" keeps its challenge category.
         if crate::failure_cause::is_contact_rejection(&chain) {
             return ("invalid_contact".to_string(), None);
         }
@@ -5013,6 +5015,16 @@ mod tests {
         let (category, backoff) = DomainService::categorize_on_demand_error(&err);
         assert_eq!(category, "invalid_contact");
         assert!(backoff.is_none());
+    }
+
+    #[test]
+    fn a_challenge_failure_quoting_invalid_contact_keeps_its_category() {
+        let err = DomainServiceError::Provider(crate::tls::ProviderError::Acme(
+            "[app.example.com Http01] urn:ietf:params:acme:error:unauthorized: 198.51.100.7: Invalid response from http://app.example.com/.well-known/acme-challenge/abc: \"invalid contact\""
+                .to_string(),
+        ));
+        let (category, _) = DomainService::categorize_on_demand_error(&err);
+        assert_eq!(category, "challenge_mismatch");
     }
 
     /// The audit row's category agrees with the stored cause: the CA refusing
