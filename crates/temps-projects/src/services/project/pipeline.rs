@@ -171,12 +171,22 @@ impl ProjectService {
                     );
                     commit_info.sha
                 }
+                Err(temps_git::services::git_provider_manager::GitProviderManagerError::ProviderError(
+                    temps_git::services::git_provider::GitProviderError::CommitNotFound { .. },
+                )) => {
+                    // Reject up front and name what the user asked for: the
+                    // deployment would otherwise fail later in the clone.
+                    let kind = if tag.is_some() { "Tag" } else { "Branch" };
+                    return Err(ProjectError::InvalidInput(format!(
+                        "{} '{}' not found in {}/{}",
+                        kind, lookup_ref, project.repo_owner, project.repo_name
+                    )));
+                }
                 Err(e) => {
-                    warn!(
-                        "Failed to fetch latest commit from ref {}: {}, using placeholder",
-                        lookup_ref, e
-                    );
-                    format!("manual-trigger-{}", chrono::Utc::now().timestamp())
+                    return Err(ProjectError::Other(format!(
+                        "Failed to resolve '{}' in {}/{} before triggering the pipeline: {}",
+                        lookup_ref, project.repo_owner, project.repo_name, e
+                    )));
                 }
             }
         } else if project.is_public_repo {
