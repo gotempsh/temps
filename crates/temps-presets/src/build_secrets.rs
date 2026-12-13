@@ -149,7 +149,9 @@ pub fn mount_build_secrets(content: &str, secrets: &[String]) -> String {
             _ => {}
         }
         if matches!(keyword.as_str(), "RUN" | "COPY" | "ADD") {
-            heredoc = trimmed.split_whitespace().find_map(heredoc_terminator);
+            heredoc = shell_words(trimmed)
+                .into_iter()
+                .find_map(heredoc_terminator);
         }
         continuing = line.ends_with('\\');
         lines.push(output);
@@ -182,6 +184,46 @@ pub fn mounted_secret_ids(content: &str) -> Vec<String> {
         }
     }
     ids.into_iter().collect()
+}
+
+/// `line` split into shell words the way BuildKit splits it before it looks
+/// for heredocs: on unquoted whitespace, with quotes and escapes kept in the
+/// word. So `node -e 'a <<b'` has the word `'a <<b'`, which opens nothing.
+fn shell_words(line: &str) -> Vec<&str> {
+    let mut words = Vec::new();
+    let mut start = None;
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, character) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, character) {
+            (Some('\''), '\'') | (Some('"'), '"') => quote = None,
+            (Some('"'), '\\') | (None, '\\') => escaped = true,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => {
+                quote = Some(character);
+                start.get_or_insert(index);
+            }
+            (None, character) if character.is_whitespace() => {
+                if let Some(begin) = start.take() {
+                    words.push(&line[begin..index]);
+                }
+            }
+            (None, _) => {
+                start.get_or_insert(index);
+            }
+        }
+        if escaped {
+            start.get_or_insert(index);
+        }
+    }
+    if let Some(begin) = start {
+        words.push(&line[begin..]);
+    }
+    words
 }
 
 /// The terminator of a word that opens a heredoc (`<<EOF`, `<<-"EOF"`), and
@@ -318,6 +360,32 @@ mod tests {
             "{rendered}"
         );
         assert!(rendered.contains("required=false build\n"), "{rendered}");
+    }
+
+    /// `<<` inside a quoted argument opens no heredoc, so the rest of the
+    /// file is still read: the later `ARG` becomes a mount.
+    #[test]
+    fn a_quoted_shift_is_not_a_heredoc() {
+        for run in [
+            "RUN npm ci && node -e 'console.log( 1<<2 )'",
+            "RUN node -e \"console.log(1<<2)\"",
+            "RUN echo \\<<EOF",
+        ] {
+            let rendered = mount_build_secrets(
+                &format!("FROM node:22\n{run}\nARG TOKEN\nRUN build\n"),
+                &secrets(&["TOKEN"]),
+            );
+            assert!(
+                rendered
+                    .contains("RUN --mount=type=secret,id=TOKEN,env=TOKEN,required=false build"),
+                "{run}: {rendered}"
+            );
+            assert!(!rendered.contains("ARG TOKEN"), "{run}: {rendered}");
+        }
+        assert_eq!(
+            shell_words("RUN a 'b c' \"d e\" f\\ g <<EOF"),
+            vec!["RUN", "a", "'b c'", "\"d e\"", "f\\ g", "<<EOF"]
+        );
     }
 
     #[test]
@@ -468,6 +536,31 @@ mod tests {
                 "{slug}"
             );
         }
+    }
+
+    /// A Vite install command with a quoted `<<` still has every secret
+    /// mounted on its build steps (#2408 review).
+    #[tokio::test]
+    async fn a_quoted_shift_in_an_install_command_keeps_the_mounts() {
+        let dir = node_app();
+        let preset = crate::get_preset_by_slug("vite").expect("a catalog preset");
+        let secret = vec!["DATABASE_URL".to_string()];
+        let rendered = generate_dockerfile(
+            preset.as_ref(),
+            DockerfileConfig::new(dir.path(), dir.path(), "app")
+                .with_buildkit(true)
+                .with_install_command("npm ci && node -e 'console.log( 1<<2 )'")
+                .with_build_secrets(&secret),
+        )
+        .await;
+        assert_eq!(rendered.served_secrets, secret, "{}", rendered.content);
+        assert!(
+            rendered.content.lines().any(|line| line.starts_with("RUN ")
+                && line.contains("--mount=type=secret,id=DATABASE_URL")
+                && line.contains("build")),
+            "{}",
+            rendered.content
+        );
     }
 
     /// Without secrets, generation is exactly what the preset renders.
