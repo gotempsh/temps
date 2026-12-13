@@ -8,14 +8,33 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 
-/** The leading quoted token of `value` per the rule in `parseEnvFile`, or null. */
+/**
+ * The leading quoted token of `value`, or null. The value ends at a matching
+ * quote followed only by whitespace and an optional `# comment`. A quote
+ * preceded by a backslash is an escape (`"say \" # tag"` keeps its interior
+ * quote) unless no unescaped closing quote follows, in which case the
+ * backslash is literal and the first such quote closes (`'C:\' # c` -> `C:\`).
+ * Genuinely ambiguous text such as `'C:\' # it's` reads the later quote as the
+ * closing one.
+ */
 function closedQuoted(value: string): string | null {
   const quote = value[0]
   if (quote !== '"' && quote !== "'") return null
-  for (let i = value.indexOf(quote, 1); i !== -1; i = value.indexOf(quote, i + 1)) {
-    if (/^\s*(#.*)?$/.test(value.slice(i + 1))) return value.slice(0, i + 1)
+  let firstClosing: number | null = null
+  let backslashes = 0
+  for (let i = 1; i < value.length; i++) {
+    const c = value[i]
+    if (c === '\\') {
+      backslashes++
+      continue
+    }
+    const escaped = backslashes % 2 === 1
+    backslashes = 0
+    if (c !== quote || !/^\s*(#.*)?$/.test(value.slice(i + 1))) continue
+    if (!escaped) return value.slice(0, i + 1)
+    firstClosing ??= i
   }
-  return null
+  return firstClosing === null ? null : value.slice(0, firstClosing + 1)
 }
 
 /**
@@ -46,9 +65,7 @@ export function parseEnvFile(content: string): Record<string, string> {
 
     // Quoted value, optionally followed by an inline comment. The value ends
     // at the first matching quote that is followed only by whitespace and an
-    // optional `# comment`, so `\'` and `\"` inside the value are escapes
-    // (`'it\'s fine' # c`) but a backslash right before the closing quote is
-    // literal (`'C:\' # c` -> `C:\`), and apostrophes in the comment are ignored.
+    // optional `# comment`; see `closedQuoted` for how escapes are read.
     const quoted = closedQuoted(value)
     if (quoted) {
       value = quoted
