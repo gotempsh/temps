@@ -213,11 +213,32 @@ pub(crate) fn build_inlined_variables<'a>(names: impl IntoIterator<Item = &'a st
     inlined
 }
 
+/// Build arguments Docker reads without an `ARG` line in the Dockerfile.
+/// They stay build arguments even when the Dockerfile does not declare them.
+const PREDEFINED_BUILD_ARGS: [&str; 11] = [
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "FTP_PROXY",
+    "ftp_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "SOURCE_DATE_EPOCH",
+];
+
 /// What a local build of a user's own Dockerfile does with its variables.
 #[derive(Default)]
 struct CustomDockerfileBuildArgs {
     /// Not passed: Docker would keep the value in the final image's metadata.
     withheld: Vec<String>,
+    /// Not passed: the Dockerfile declares no `ARG` for it (at most it reads
+    /// it through a secret mount), so the build cannot use it as a build
+    /// argument, and BuildKit would still record its value in the build
+    /// history on the host (#2408).
+    not_declared: Vec<String>,
     /// Passed anyway, because `.temps.yaml` `build.secret_build_args` says so.
     opted_in: Vec<String>,
     /// The Dockerfile could not be analysed, so everything non-public counted.
@@ -230,11 +251,17 @@ struct CustomDockerfileBuildArgs {
 
 /// Decide what a user's own Dockerfile receives on a local build.
 ///
-/// A value is at risk when the planner did not record it as public (so linked
-/// service credentials and platform tokens count, as they do for worker
-/// builds) and the Dockerfile declares it in the final stage or a stage that
-/// stage is built `FROM`. Framework-public variables end up in the client
-/// bundle anyway, and `BUILDKIT_*` arguments are settings rather than values.
+/// A value is sensitive when the planner did not record it as public (so
+/// linked service credentials and platform tokens count, as they do for
+/// worker builds). Framework-public variables end up in the client bundle
+/// anyway, and `BUILDKIT_*` arguments are settings rather than values.
+///
+/// A sensitive value is passed as a build argument only when the Dockerfile
+/// declares an `ARG` for it outside the final image (or `.temps.yaml` opts it
+/// in): one declared in the final stage, or a stage that stage is built
+/// `FROM`, would be kept in the image's metadata, and one not declared at
+/// all would only be recorded in BuildKit's build history. A value the
+/// Dockerfile reads with `RUN --mount=type=secret` is served as that mount.
 fn plan_custom_dockerfile_build_args(
     dockerfile: &str,
     build_args: &[(String, String)],
@@ -242,31 +269,42 @@ fn plan_custom_dockerfile_build_args(
     opted_in: &[String],
 ) -> CustomDockerfileBuildArgs {
     use temps_deployer::build_protocol::{
-        dockerfile_final_image_arg_names, dockerfile_secret_mount_ids,
+        dockerfile_build_arg_names, dockerfile_final_image_arg_names, dockerfile_secret_mount_ids,
     };
     let is_setting = |name: &str| name.to_ascii_uppercase().starts_with("BUILDKIT_");
     let in_final_image = dockerfile_final_image_arg_names(dockerfile);
+    let declared = dockerfile_build_arg_names(dockerfile);
     let mut plan = CustomDockerfileBuildArgs {
         unreadable: in_final_image.is_none(),
         ..Default::default()
     };
     for (name, _) in build_args {
-        let at_risk = !public_names.contains(name)
+        let sensitive = !public_names.contains(name)
             && !is_setting(name)
-            && build_inlined_variables([name.as_str()]).is_empty()
-            && in_final_image
+            && build_inlined_variables([name.as_str()]).is_empty();
+        if !sensitive {
+            continue;
+        }
+        let at_risk = in_final_image
+            .as_ref()
+            .is_none_or(|declared| declared.contains(name));
+        let undeclared = !PREDEFINED_BUILD_ARGS.contains(&name.as_str())
+            && declared
                 .as_ref()
-                .is_none_or(|declared| declared.contains(name));
+                .is_some_and(|declared| !declared.contains(name));
         if at_risk {
             if opted_in.contains(name) {
                 plan.opted_in.push(name.clone());
             } else {
                 plan.withheld.push(name.clone());
             }
+        } else if undeclared {
+            plan.not_declared.push(name.clone());
         }
     }
     plan.withheld.sort();
     plan.opted_in.sort();
+    plan.not_declared.sort();
 
     let mut secrets = std::collections::BTreeMap::new();
     for id in dockerfile_secret_mount_ids(dockerfile) {
@@ -1996,6 +2034,22 @@ impl BuildImageJob {
             )
             .await?;
         }
+        if !plan.not_declared.is_empty() {
+            self.log(
+                context,
+                format!(
+                    "Not passing {} secret value(s) as build arguments, because '{shown}' \
+                     declares no ARG for them, so the build could not use them that way, and \
+                     BuildKit would keep them in its build history: {}. A value the Dockerfile \
+                     mounts with RUN --mount=type=secret is still served as that mount; to use \
+                     one as a build argument, declare it with ARG in a stage that does not reach \
+                     the final image.",
+                    plan.not_declared.len(),
+                    name_list(&plan.not_declared),
+                ),
+            )
+            .await?;
+        }
         if !plan.opted_in.is_empty() {
             self.log_with_level(
                 context,
@@ -2325,7 +2379,9 @@ impl BuildImageJob {
                     );
                     self.log_custom_dockerfile_build_args(context, &plan)
                         .await?;
-                    build_args.retain(|(name, _)| !plan.withheld.contains(name));
+                    build_args.retain(|(name, _)| {
+                        !plan.withheld.contains(name) && !plan.not_declared.contains(name)
+                    });
                     build_secrets = plan.secrets;
                 }
                 (build_args, self.build_config.build_args_buildkit.clone())
@@ -5024,6 +5080,8 @@ mod tests {
             &[],
         );
         assert!(plan.withheld.is_empty());
+        // DATABASE_URL is not declared anywhere, so it is not passed either.
+        assert_eq!(plan.not_declared, vec!["DATABASE_URL"]);
     }
 
     #[test]
@@ -5052,6 +5110,44 @@ mod tests {
         let plan = custom_dockerfile_plan("FROM alpine\nARG $DYNAMIC\n", &["PUBLIC_URL_BASE"], &[]);
         assert!(plan.unreadable);
         assert_eq!(plan.withheld, vec!["API_KEY", "DATABASE_URL"]);
+        assert!(plan.not_declared.is_empty());
+    }
+
+    /// Issue #2408: a secret the Dockerfile never declares is not passed as a
+    /// build argument, while public values and `BUILDKIT_*` settings are.
+    #[test]
+    fn custom_dockerfile_undeclared_secret_is_not_passed() {
+        let plan = custom_dockerfile_plan("FROM alpine\nRUN build\n", &["PUBLIC_URL_BASE"], &[]);
+        assert_eq!(plan.not_declared, vec!["API_KEY", "DATABASE_URL"]);
+        assert!(plan.withheld.is_empty());
+        assert!(plan.opted_in.is_empty());
+        assert!(!plan.unreadable);
+    }
+
+    /// Issue #2408: a global `ARG` before the first `FROM` is a declaration.
+    #[test]
+    fn custom_dockerfile_global_arg_counts_as_declared() {
+        let plan = custom_dockerfile_plan("ARG API_KEY\nFROM alpine\nRUN build\n", &[], &[]);
+        assert!(plan.withheld.is_empty());
+        assert_eq!(plan.not_declared, vec!["DATABASE_URL"]);
+    }
+
+    /// Issue #2408: Docker's predefined arguments need no `ARG` line, so they
+    /// are passed even when the Dockerfile does not declare them.
+    #[test]
+    fn custom_dockerfile_predefined_args_are_passed_undeclared() {
+        let build_args: Vec<(String, String)> = ["HTTP_PROXY", "no_proxy", "API_KEY"]
+            .iter()
+            .map(|name| (name.to_string(), format!("value-of-{name}")))
+            .collect();
+        let plan = plan_custom_dockerfile_build_args(
+            "FROM alpine\nRUN build\n",
+            &build_args,
+            &Default::default(),
+            &[],
+        );
+        assert_eq!(plan.not_declared, vec!["API_KEY"]);
+        assert!(plan.withheld.is_empty());
     }
 
     #[test]
@@ -5072,6 +5168,9 @@ mod tests {
             vec!["BUILDKIT_INLINE_CACHE", "MISSING"]
         );
         assert!(plan.withheld.is_empty());
+        // Issue #2408: the mounted secret is served as the mount only, never
+        // also as a build argument BuildKit records in its history.
+        assert_eq!(plan.not_declared, vec!["API_KEY", "DATABASE_URL"]);
     }
 
     #[test]

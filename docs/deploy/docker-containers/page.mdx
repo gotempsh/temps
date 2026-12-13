@@ -209,6 +209,8 @@ Environment variables configured in the Temps dashboard are also passed as build
 
 Docker keeps the value of an `ARG` declared in the final stage, or in a stage the final stage is built `FROM`, in the image history, where anyone who can pull the image can read it. So Temps doesn't pass a secret there: the variable is empty in that build, and the build log names it and says why. This covers variables marked secret, linked-service credentials and platform tokens. Framework-public variables (`NEXT_PUBLIC_*`, `VITE_*` and similar) are still passed, because they end up in the client bundle anyway.
 
+A secret your Dockerfile declares no `ARG` for isn't passed as a build argument either, because the build couldn't read it that way and BuildKit would still record its value in the build history on the host. That includes a secret the Dockerfile reads only through a secret mount: it is served as the mount and nothing else. The build log lists these variables. Docker's predefined proxy arguments (`HTTP_PROXY` and similar) are passed without an `ARG` line, as Docker expects.
+
 To use a secret while building, mount it. Temps serves any variable a `RUN` step asks for by name, and the mount itself leaves nothing in the image:
 
 ```dockerfile {{ title: 'Dockerfile' }}
