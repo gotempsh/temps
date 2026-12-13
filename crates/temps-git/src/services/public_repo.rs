@@ -425,25 +425,44 @@ fn ensure_repository_is_public(
 
 /// Validate a GitHub rename redirect target and return it normalised.
 ///
+/// `original` is the GET request that was answered with the redirect, always
+/// `{api}/repos/{owner}/{repo}[/{rest}][?{query}]`. GitHub redirects a renamed
+/// repository to the same call on its numeric id, so the target must be
+/// exactly `{api}/repositories/{digits}[/{rest}][?{query}]` with the very
+/// same `rest` and query as the original request. Nothing is inferred from
+/// the redirect itself: no new segment, query, fragment or userinfo can be
+/// introduced, and the encoded or dot segments of `rest` were the caller's own.
+///
 /// The target is parsed with the `url` crate (which resolves encoded dot
-/// segments and lowercases the host) and accepted only when scheme, host and
-/// port equal the configured API URL and the path is exactly
-/// `/repositories/<digits>`: no further segments, query, fragment or userinfo.
-fn checked_rename_target(api_url: &str, location: &str) -> Option<String> {
+/// segments and lowercases the host) and its scheme, host and port must equal
+/// the configured API URL.
+fn checked_rename_target(api_url: &str, original: &url::Url, location: &str) -> Option<String> {
     let api = url::Url::parse(api_url).ok()?;
     let target = url::Url::parse(location).ok()?;
-    if target.scheme() != api.scheme()
-        || target.host_str()? != api.host_str()?
-        || target.port_or_known_default() != api.port_or_known_default()
+    let same_origin = |url: &url::Url| {
+        url.scheme() == api.scheme()
+            && url.host_str() == api.host_str()
+            && url.port_or_known_default() == api.port_or_known_default()
+    };
+    if !same_origin(original)
+        || !same_origin(&target)
         || !target.username().is_empty()
         || target.password().is_some()
-        || target.query().is_some()
         || target.fragment().is_some()
+        || target.query() != original.query()
     {
         return None;
     }
-    let id = target.path().strip_prefix("/repositories/")?;
-    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+    // `/repos/{owner}/{repo}` and whatever the request asked for after it.
+    let mut original_parts = original.path().strip_prefix("/repos/")?.splitn(3, '/');
+    let (_owner, _repo) = (original_parts.next()?, original_parts.next()?);
+    let rest = original_parts.next().map(|rest| format!("/{rest}"));
+    let id_and_rest = target.path().strip_prefix("/repositories/")?;
+    let (id, target_rest) = match id_and_rest.split_once('/') {
+        Some((id, rest)) => (id, Some(format!("/{rest}"))),
+        None => (id_and_rest, None),
+    };
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) || target_rest != rest {
         return None;
     }
     Some(target.to_string())
@@ -512,9 +531,14 @@ impl GitHubPublicProvider {
     }
 
     /// The `Location` of a GitHub rename redirect worth following: a 301 or
-    /// 308 whose target passes [`checked_rename_target`]. Anything else is not
-    /// followed, so the auth header stays confined to the API host.
-    fn rename_redirect_target(&self, response: &reqwest::Response) -> Option<String> {
+    /// 308 whose target passes [`checked_rename_target`] for the `original`
+    /// request. Anything else is not followed, so the auth header stays
+    /// confined to the API host.
+    fn rename_redirect_target(
+        &self,
+        original: &url::Url,
+        response: &reqwest::Response,
+    ) -> Option<String> {
         if !matches!(
             response.status(),
             reqwest::StatusCode::MOVED_PERMANENTLY | reqwest::StatusCode::PERMANENT_REDIRECT
@@ -526,7 +550,7 @@ impl GitHubPublicProvider {
             .get(reqwest::header::LOCATION)?
             .to_str()
             .ok()?;
-        checked_rename_target(&self.api_url, location)
+        checked_rename_target(&self.api_url, original, location)
     }
 
     /// Send an HTTP request with retry logic for transient failures.
@@ -543,13 +567,22 @@ impl GitHubPublicProvider {
             .retry(|| {
                 let request = self.auth_request(build_request());
                 async move {
+                    // Only a plain GET can be answered by a rename redirect.
+                    let original = request
+                        .try_clone()
+                        .and_then(|request| request.build().ok())
+                        .filter(|built| built.method() == reqwest::Method::GET)
+                        .map(|built| built.url().clone());
                     let mut response = request.send().await.map_err(Self::map_error)?;
 
                     // GitHub answers a renamed or transferred repository with
                     // a 301/308 to `/repositories/{id}` on the same API host.
                     // Follow that single hop; any other redirect target is
                     // refused (see the client's redirect policy).
-                    if let Some(target) = self.rename_redirect_target(&response) {
+                    if let Some(target) = original
+                        .as_ref()
+                        .and_then(|original| self.rename_redirect_target(original, &response))
+                    {
                         response = self
                             .auth_request(self.client.get(target))
                             .send()
@@ -2038,36 +2071,188 @@ mod tests {
     #[test]
     fn rename_redirect_target_is_strict() {
         let api = "https://api.github.com";
-        let ok = |l: &str| checked_rename_target(api, l);
+        let get = |u: &str| url::Url::parse(u).unwrap();
+        let repo = get("https://api.github.com/repos/o/old");
+        let branch = get("https://api.github.com/repos/o/old/branches/main");
+        let commit = get("https://api.github.com/repos/o/old/commits/feature%2Fx?per_page=1");
+
+        // Valid: the same call on the numeric id.
         assert_eq!(
-            ok("https://api.github.com/repositories/1234").as_deref(),
+            checked_rename_target(api, &repo, "https://api.github.com/repositories/1234")
+                .as_deref(),
             Some("https://api.github.com/repositories/1234")
+        );
+        assert_eq!(
+            checked_rename_target(
+                api,
+                &branch,
+                "https://api.github.com/repositories/1234/branches/main"
+            )
+            .as_deref(),
+            Some("https://api.github.com/repositories/1234/branches/main")
+        );
+        assert_eq!(
+            checked_rename_target(
+                api,
+                &commit,
+                "https://api.github.com/repositories/1234/commits/feature%2Fx?per_page=1"
+            )
+            .as_deref(),
+            Some("https://api.github.com/repositories/1234/commits/feature%2Fx?per_page=1")
         );
         // Uppercase host normalises to the same origin; the normalised URL is used.
         assert_eq!(
-            ok("https://API.GITHUB.COM/repositories/1234").as_deref(),
+            checked_rename_target(api, &repo, "https://API.GITHUB.COM/repositories/1234")
+                .as_deref(),
             Some("https://api.github.com/repositories/1234")
         );
-        for bad in [
-            "https://api.github.com/repositories/1234/branches/main",
-            "https://api.github.com/repositories/1234/",
-            "https://api.github.com/repositories/1234?x=1",
-            "https://api.github.com/repositories/1234#frag",
-            "https://api.github.com/repositories/1/%2e%2e/x",
-            "https://api.github.com/repositories/1/%2E%2E/user",
-            "https://api.github.com/repositories/1%2f..%2fuser",
-            "https://api.github.com/repositories/%2e%2e/user",
-            "https://api.github.com@evil.example/repositories/1",
-            "https://user:pw@api.github.com/repositories/1",
-            "https://api.github.com:8443/repositories/1",
-            "http://api.github.com/repositories/1",
-            "https://api.github.com/repositories/abc",
-            "https://api.github.com/repositories/",
-            "https://api.github.com/repos/o/r",
-            "https://evil.example/repositories/1",
-            "/repositories/1",
+
+        let rejected: [(&url::Url, &str); 22] = [
+            // Sub-path the request did not ask for.
+            (
+                &repo,
+                "https://api.github.com/repositories/1234/branches/main",
+            ),
+            (&repo, "https://api.github.com/repositories/1234/"),
+            // Different sub-path than the request.
+            (
+                &branch,
+                "https://api.github.com/repositories/1234/branches/other",
+            ),
+            (&branch, "https://api.github.com/repositories/1234"),
+            (
+                &branch,
+                "https://api.github.com/repositories/1234/branches/main/x",
+            ),
+            // Query or fragment the request did not carry.
+            (&repo, "https://api.github.com/repositories/1234?x=1"),
+            (
+                &commit,
+                "https://api.github.com/repositories/1234/commits/feature%2Fx",
+            ),
+            (
+                &commit,
+                "https://api.github.com/repositories/1234/commits/feature%2Fx?per_page=2",
+            ),
+            (&repo, "https://api.github.com/repositories/1234#frag"),
+            // Dot segments, encoded or not.
+            (&repo, "https://api.github.com/repositories/1/%2e%2e/x"),
+            (&repo, "https://api.github.com/repositories/1/%2E%2E/user"),
+            (
+                &branch,
+                "https://api.github.com/repositories/1234/branches/../../user",
+            ),
+            (
+                &branch,
+                "https://api.github.com/repositories/1234/branches%2fmain",
+            ),
+            (&repo, "https://api.github.com/repositories/1%2f..%2fuser"),
+            (&repo, "https://api.github.com/repositories/%2e%2e/user"),
+            // Another authority.
+            (&repo, "https://api.github.com@evil.example/repositories/1"),
+            (&repo, "https://user:pw@api.github.com/repositories/1"),
+            (&repo, "https://api.github.com:8443/repositories/1"),
+            (&repo, "http://api.github.com/repositories/1"),
+            (&repo, "https://evil.example/repositories/1"),
+            // Not a numeric repository id.
+            (&repo, "https://api.github.com/repositories/abc"),
+            (&repo, "/repositories/1"),
+        ];
+        for (original, target) in rejected {
+            assert_eq!(
+                checked_rename_target(api, original, target),
+                None,
+                "{target}"
+            );
+        }
+        // A request that was not for `/repos/{owner}/{repo}` is never followed.
+        assert_eq!(
+            checked_rename_target(
+                api,
+                &get("https://api.github.com/user"),
+                "https://api.github.com/repositories/1"
+            ),
+            None
+        );
+    }
+
+    /// A renamed public repository answers every request on the old name with
+    /// a 301 to the same call on `/repositories/{id}`: each lookup follows it.
+    #[tokio::test]
+    async fn github_public_lookups_follow_rename_redirects_for_every_call() {
+        let mut server = mockito::Server::new_async().await;
+        let base = server.url();
+        let mut mocks = Vec::new();
+        for (old, new, body) in [
+            (
+                "/repos/o/old/branches/main",
+                "/repositories/7/branches/main",
+                serde_json::json!({"name":"main","commit":{"sha":"a".repeat(40)},"protected":false}),
+            ),
+            (
+                "/repos/o/old/contents/dir",
+                "/repositories/7/contents/dir",
+                serde_json::json!([{"name":"f.txt","type":"file"}]),
+            ),
+            (
+                "/repos/o/old/contents/f.txt",
+                "/repositories/7/contents/f.txt",
+                serde_json::json!({"path":"f.txt","content":"aGk=","encoding":"base64"}),
+            ),
         ] {
-            assert_eq!(ok(bad), None, "{bad}");
+            mocks.push(
+                server
+                    .mock("GET", old)
+                    .match_query(mockito::Matcher::Any)
+                    .with_status(301)
+                    // GitHub keeps the request's query on the redirect target.
+                    .with_header(
+                        "location",
+                        &format!(
+                            "{base}{new}{}",
+                            if old.contains("/contents/") {
+                                "?ref=main"
+                            } else {
+                                ""
+                            }
+                        ),
+                    )
+                    .create_async()
+                    .await,
+            );
+            mocks.push(
+                server
+                    .mock("GET", new)
+                    .match_query(mockito::Matcher::Any)
+                    .with_status(200)
+                    .with_header("content-type", "application/json")
+                    .with_body(body.to_string())
+                    .create_async()
+                    .await,
+            );
+        }
+        let provider = GitHubPublicProvider::with_token_and_api_url("token".to_string(), base);
+
+        // The call `trigger_pipeline` makes for a branch of a renamed repo
+        // (`resolve_ref` looks the branch up with `get_branch`).
+        let resolved = provider
+            .resolve_ref("o", "old", "main")
+            .await
+            .expect("resolve_ref follows the rename")
+            .expect("main resolves");
+        assert_eq!(resolved.commit_sha, "a".repeat(40));
+        let entries = provider
+            .list_directory("o", "old", "dir", "main")
+            .await
+            .expect("list_directory follows the rename");
+        assert_eq!(entries.len(), 1);
+        let file = provider
+            .get_file_content("o", "old", "f.txt", "main")
+            .await
+            .expect("get_file_content follows the rename");
+        assert_eq!(file.path, "f.txt");
+        for mock in &mocks {
+            mock.assert_async().await;
         }
     }
 
