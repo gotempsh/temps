@@ -1195,7 +1195,7 @@ pub struct ProviderConfigMasked {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct PreviewGatewaySettingsMasked {
     /// Whether Temps runs the shared preview gateway. Read-only here: it is
-    /// changed through `PUT /preview-gateway/settings`, and a generic
+    /// changed through `PATCH /preview-gateway/settings`, and a generic
     /// `PUT /settings` keeps the stored value.
     pub enabled: bool,
     pub image: String,

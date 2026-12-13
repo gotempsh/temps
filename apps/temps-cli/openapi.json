@@ -66694,7 +66694,7 @@
             "type": "boolean"
           },
           "enabled": {
-            "description": "Whether Temps runs the shared preview gateway. Read-only here: it is\nchanged through `PUT /preview-gateway/settings`, and a generic\n`PUT /settings` keeps the stored value.",
+            "description": "Whether Temps runs the shared preview gateway. Read-only here: it is\nchanged through `PATCH /preview-gateway/settings`, and a generic\n`PUT /settings` keeps the stored value.",
             "type": "boolean"
           },
           "host_port": {
