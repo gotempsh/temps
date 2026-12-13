@@ -117,6 +117,9 @@ export async function collectDropFiles(
         throw new Error(`Drop does not follow symbolic links: ${join(root, path)}`)
       } else if (isDirectory) {
         await walk(path, rules)
+      } else if (!metadata.isFile()) {
+        // FIFOs, sockets and devices: reading one can block forever.
+        skipped.push(path)
       } else if (/[\r\n]/.test(path)) {
         // Kept out of archives: such a name is almost always a mistake and
         // some extractors and tools split on line breaks.

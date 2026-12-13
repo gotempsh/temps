@@ -481,7 +481,7 @@ Create a new service (git-based or manual deployment); add it to a project with 
 | `--no-cloudflare-enabled` | Set cloudflare_enabled to false | - | No |
 | `--custom-domain <value>` | Custom domain to attach to the production environment | - | No |
 | `--expected-slug <value>` | Fail unless the project gets exactly this URL slug | - | No |
-| `--git-url <value>` | Clone URL of a public repository (default: https://github.com/<owner>/<name>.git; needs --is-public-repo) | - | No |
+| `--git-url <value>` | Clone URL of a public repository (default: `https://github.com/<owner>/<name>.git`; needs --is-public-repo) | - | No |
 | `--is-on-demand` | Start containers on the first request and stop them when idle | - | No |
 | `--no-is-on-demand` | Set is_on_demand to false | - | No |
 | `--is-public-repo` | The repository is public (cloned without a git connection) | - | No |

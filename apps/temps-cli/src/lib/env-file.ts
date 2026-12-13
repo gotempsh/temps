@@ -31,9 +31,11 @@ export function parseEnvFile(content: string): Record<string, string> {
     if (!key || rawValue === undefined) continue
 
     let value = rawValue.trim()
+    // `KEY= # note`: whitespace then `#` is a comment on an empty value
+    if (value.startsWith('#') && /^\s/.test(rawValue)) value = ''
 
     // Quoted value followed by an inline comment: KEY="a b" # note
-    const quoted = value.match(/^("(?:[^"\\]|\\.)*"|'[^']*')\s*(?:#.*)?$/)
+    const quoted = value.match(/^("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*(?:#.*)?$/)
     if (quoted?.[1]) {
       value = quoted[1]
     } else if (!/^["']/.test(value)) {

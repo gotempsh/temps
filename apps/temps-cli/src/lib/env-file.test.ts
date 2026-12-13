@@ -18,3 +18,11 @@ test('handles tabs after export, comments and quotes', () => {
   )
   expect(parsed).toEqual({ A: '1', B: 'x # y', C: 'a b', D: 'http://h/#frag', exportX: '2' })
 })
+
+test('an inline comment after an empty value leaves it empty', () => {
+  expect(parseEnvFile('EMPTY= # note\nHASH=#abc')).toEqual({ EMPTY: '', HASH: '#abc' })
+})
+
+test('an escaped apostrophe in a single-quoted value before a comment', () => {
+  expect(parseEnvFile("T='it\\'s fine' # note")).toEqual({ T: "it's fine" })
+})

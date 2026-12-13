@@ -133,3 +133,35 @@ describe('projects create --is-public-repo', () => {
     expect(run.stderr + run.stdout).toContain('nixpacks-node')
   })
 })
+
+describe('projects git preset', () => {
+  const presets = { presets: [{ slug: 'nixpacks-node' }], total: 1 }
+
+  test('--yes keeps a null preset null instead of sending a made-up one', async () => {
+    const run = await runWithApi(
+      registerProjectsCommands,
+      ['projects', 'git', '-p', 'web', '--yes', '--json'],
+      { 'GET /projects/by-slug/web': { ...project, preset: null }, 'POST /projects/7/git': project },
+    )
+    expect(run.error).toBeUndefined()
+    expect(run.bodies.at(-1)?.body).toMatchObject({ preset: null })
+  })
+
+  test('sends a preset the server lists and refuses one it does not', async () => {
+    const ok = await runWithApi(
+      registerProjectsCommands,
+      ['projects', 'git', '-p', 'web', '--yes', '--preset', 'nixpacks-node', '--json'],
+      { ...lookup, 'GET /presets': presets, 'POST /projects/7/git': project },
+    )
+    expect(ok.bodies.at(-1)?.body).toMatchObject({ preset: 'nixpacks-node' })
+
+    const bad = await runWithApi(
+      registerProjectsCommands,
+      ['projects', 'git', '-p', 'web', '--yes', '--preset', 'docker', '--json'],
+      { ...lookup, 'GET /presets': presets },
+    )
+    expect(bad.exitCode).toBe(1)
+    expect(bad.requests.some((r) => r.startsWith('POST'))).toBe(false)
+    expect(bad.stderr + bad.stdout).toContain('nixpacks-node')
+  })
+})
