@@ -4898,6 +4898,7 @@ async fn every_chat_sharing_a_sandbox_lists_it() {
         preview_password_hint: None,
         preview_access: Default::default(),
         preview_allowed_cidrs: Vec::new(),
+        public_access: Default::default(),
         egress_policy: Default::default(),
         egress_recording: false,
     };

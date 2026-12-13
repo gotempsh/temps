@@ -29,6 +29,7 @@ import {
 import { shellAction } from './shell.js'
 import { registerSandboxRecordingCommands } from './recording.js'
 import { registerSandboxProjectCommand } from './project.js'
+import { registerSandboxPublicAccessCommand } from './public-access.js'
 import {
   buildEgressPolicy,
   buildPreviewAccessBody,
@@ -673,6 +674,7 @@ export function registerSandboxCommands(program: Command): void {
 
   registerSandboxRecordingCommands(sandbox)
   registerSandboxProjectCommand(sandbox)
+  registerSandboxPublicAccessCommand(sandbox)
 
   // ── Filesystem subgroup ──
   const fs = sandbox.command('fs').description('Filesystem operations inside a sandbox')

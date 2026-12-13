@@ -292,6 +292,22 @@ fn html_escape(s: &str) -> String {
 mod tests {
     use super::*;
 
+    /// A public-access rule may not name a path the proxy answers itself;
+    /// validation refuses the reserved namespace, so every such path has to
+    /// live in it.
+    #[test]
+    fn the_paths_the_proxy_answers_are_in_the_reserved_namespace() {
+        for path in [PREVIEW_LOGIN_PATH, PREVIEW_LOGOUT_PATH] {
+            let rest = path
+                .strip_prefix(temps_workload::RESERVED_PREVIEW_PATH_PREFIX)
+                .unwrap_or_default();
+            assert!(
+                rest.starts_with('/'),
+                "{path} is outside the reserved namespace"
+            );
+        }
+    }
+
     #[test]
     fn form_substitutes_label_port_and_next() {
         let html =

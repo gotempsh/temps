@@ -16,6 +16,7 @@ import type { SandboxPreviewAccess } from '@/api/client'
 import {
   getSandboxQueryKey,
   listSandboxesQueryKey,
+  sandboxGetPublicAccessQueryKey,
   updatePreviewAccessMutation,
 } from '@/api/client/@tanstack/react-query.gen'
 import { Button } from '@/components/ui/button'
@@ -98,6 +99,17 @@ export function SandboxPreviewAccessCard({
         queryKey: getSandboxQueryKey({ path: { id: sandboxId } }),
       })
       queryClient.invalidateQueries({ queryKey: listSandboxesQueryKey() })
+      // The public-access card names the mode every unruled path follows.
+      // Cancel first: a first read still in flight (no data yet) would
+      // otherwise be reused by the refetch and answer with the old mode.
+      const publicAccessKey = sandboxGetPublicAccessQueryKey({
+        path: { id: sandboxId },
+      })
+      void queryClient
+        .cancelQueries({ queryKey: publicAccessKey })
+        .then(() =>
+          queryClient.invalidateQueries({ queryKey: publicAccessKey })
+        )
       toast.success('Preview access saved. It applies within 30 seconds.')
     },
   })

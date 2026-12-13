@@ -64,6 +64,7 @@ mod links;
 mod node_placement;
 mod pending_removal;
 mod preview;
+mod public_access;
 mod reconcile;
 mod records;
 mod retention;
@@ -91,6 +92,7 @@ pub use node_placement::{
 };
 use node_placement::{EVICTION_CONCURRENCY, EVICTION_DESTROY_DEADLINE, MAX_PAGE};
 pub use preview::PreviewAccessChange;
+pub use public_access::{PublicAccessChange, PublicAccessView};
 pub use reconcile::{reconcilable_at_startup, VmReconcileReport};
 use source_import::{
     bounded_command_error, source_kind, validate_resolved_source, SOURCE_IMPORT_SYSTEM_PATH,
@@ -405,7 +407,7 @@ impl From<&sandboxes::Model> for SandboxSummary {
 /// Tolerates missing/malformed data — a sandbox created before ports
 /// were tracked simply returns `[]`, and a value we can't parse is
 /// dropped silently rather than erroring out list reads.
-fn ports_from_metadata(metadata: Option<&serde_json::Value>) -> Vec<u16> {
+pub(crate) fn ports_from_metadata(metadata: Option<&serde_json::Value>) -> Vec<u16> {
     metadata
         .and_then(|v| v.get("ports"))
         .and_then(|v| v.as_array())

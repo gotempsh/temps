@@ -758,6 +758,7 @@ mod tests {
             preview_password_hint: None,
             preview_access: Default::default(),
             preview_allowed_cidrs: Vec::new(),
+            public_access: Default::default(),
             egress_policy: Default::default(),
             egress_recording: false,
             lifecycle: "workspace".to_string(),
