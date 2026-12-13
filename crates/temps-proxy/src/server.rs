@@ -94,13 +94,19 @@ async fn load_https_redirect_policy(
     config_service: &temps_config::ConfigService,
     explicitly_disabled: bool,
 ) -> Result<bool> {
-    let external_tls = config_service
+    Ok(explicitly_disabled || load_external_tls(config_service).await?)
+}
+
+/// Whether TLS ends in front of this proxy. Kept apart from the redirect gate
+/// because an explicit `console_force_https` outranks the operator's
+/// `--disable-https-redirect` switch, but never this.
+async fn load_external_tls(config_service: &temps_config::ConfigService) -> Result<bool> {
+    config_service
         .external_tls_enabled()
         .await
         .map_err(|error| {
             anyhow::anyhow!("Cannot start proxy: failed to load external TLS policy: {error}")
-        })?;
-    Ok(explicitly_disabled || external_tls)
+        })
 }
 
 /// `None` means the settings read failed. Keep the last known value until a
@@ -773,6 +779,7 @@ pub fn setup_proxy_server(
     let disable_https_redirect = security_refresh_runtime()?.block_on(
         load_https_redirect_policy(&config_service, proxy_config.disable_https_redirect),
     )?;
+    let external_tls = security_refresh_runtime()?.block_on(load_external_tls(&config_service))?;
     let mut lb = LoadBalancer::new(
         upstream_resolver,
         proxy_log_handle,
@@ -787,6 +794,7 @@ pub fn setup_proxy_server(
         cert_host_cache,
         disable_https_redirect,
     )
+    .with_external_tls(external_tls)
     .with_expose_platform_identity(loopback_trust.expose_platform_identity)
     .with_trust_loopback_forwarded_ip(loopback_trust.forwarded_ip)
     .with_loopback_ja4_header(loopback_trust.ja4_header)
@@ -1340,6 +1348,7 @@ pub fn create_proxy_service(
     let disable_https_redirect = security_refresh_runtime()?.block_on(
         load_https_redirect_policy(&config_service, proxy_config.disable_https_redirect),
     )?;
+    let external_tls = security_refresh_runtime()?.block_on(load_external_tls(&config_service))?;
     let lb = LoadBalancer::new(
         upstream_resolver,
         proxy_log_handle,
@@ -1354,6 +1363,7 @@ pub fn create_proxy_service(
         cert_host_cache,
         disable_https_redirect,
     )
+    .with_external_tls(external_tls)
     .with_expose_platform_identity(loopback_trust.expose_platform_identity)
     .with_trust_loopback_forwarded_ip(loopback_trust.forwarded_ip)
     .with_loopback_ja4_header(loopback_trust.ja4_header)

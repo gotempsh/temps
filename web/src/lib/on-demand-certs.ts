@@ -102,6 +102,8 @@ export function errorCategoryLabel(
       return 'ACME order expired before validation completed'
     case 'timeout':
       return 'Issuance timed out before completing'
+    case 'invalid_contact':
+      return "Let's Encrypt rejected the account contact email — set a deliverable address (not a reserved domain such as example.com) in the Let's Encrypt settings, or rerun setup with --email"
     case 'internal':
       return acmeResponseStatus
         ? `Internal issuance error (${acmeResponseStatus})`

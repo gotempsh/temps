@@ -181,8 +181,13 @@ impl LoadBalancer {
         // Exactly one of these can be set: `console_force_https` is only
         // computed when no environment resolved.
         let force_https = env_force_https.or(console_force_https);
-        let production_https = if should_apply_production_https_default(
+        let globally_disabled = https_redirect_globally_disabled(
             self.disable_https_redirect,
+            self.external_tls,
+            console_force_https,
+        );
+        let production_https = if should_apply_production_https_default(
+            globally_disabled,
             // A tunnel's visitor is already on HTTPS (ADR-107 D3); a plain
             // TLS check here would redirect it to itself forever.
             self.is_https_request(session),
@@ -204,7 +209,7 @@ impl LoadBalancer {
             false
         };
         let needs_redirect = should_redirect_to_https(
-            self.disable_https_redirect,
+            globally_disabled,
             // A tunnel's visitor is already on HTTPS (ADR-107 D3); a plain
             // TLS check here would redirect it to itself forever.
             self.is_https_request(session),

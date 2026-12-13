@@ -387,6 +387,23 @@ fn legacy_deployment_asset_scope(
         .then_some((origin.environment_id, origin.deployment_id))
 }
 
+/// Whether the global HTTPS-redirect kill switch applies to this request.
+///
+/// `--disable-https-redirect` is the operator's blanket "do not redirect", and
+/// it normally outranks everything. The one exception is the console: an
+/// operator who set `console_force_https = true` on the settings row asked for
+/// plain-HTTP console requests (login included) to be redirected, which is a
+/// more specific and more recent instruction than a service-unit flag, so it
+/// wins. It never wins when TLS ends in front of this proxy (`external_tls`):
+/// the redirect would loop there.
+fn https_redirect_globally_disabled(
+    disable_https_redirect: bool,
+    external_tls: bool,
+    console_force_https: Option<bool>,
+) -> bool {
+    disable_https_redirect && (external_tls || console_force_https != Some(true))
+}
+
 fn inherited_https_policy(production_https: bool, host_has_cert: bool) -> bool {
     production_https || host_has_cert
 }
@@ -641,6 +658,10 @@ pub struct LoadBalancer {
     /// Refreshed every 30 s by `CertHostCache::run_refresh_loop`. See WS3.
     cert_host_cache: Arc<CertHostCache>,
     disable_https_redirect: bool,
+    /// TLS ends in front of this proxy (`external_tls` in the settings row).
+    /// Unlike the operator's `--disable-https-redirect` switch, an explicit
+    /// `console_force_https` never overrides it.
+    external_tls: bool,
     trust_loopback_forwarded_ip: Arc<AtomicBool>,
     expose_platform_identity: Arc<AtomicBool>,
     /// The header a trusted loopback proxy sends the visitor's JA4 in
@@ -965,6 +986,7 @@ impl LoadBalancer {
             edge_geo: None,
             cert_host_cache,
             disable_https_redirect,
+            external_tls: false,
             trust_loopback_forwarded_ip: Arc::new(AtomicBool::new(false)),
             expose_platform_identity: Arc::new(AtomicBool::new(false)),
             loopback_ja4_header: Arc::new(arc_swap::ArcSwapOption::empty()),
@@ -984,6 +1006,13 @@ impl LoadBalancer {
             gate: None,
             private_ingress: None,
         }
+    }
+
+    /// Record that TLS is terminated in front of this proxy, so the console is
+    /// never redirected to HTTPS by `console_force_https`.
+    pub fn with_external_tls(mut self, external_tls: bool) -> Self {
+        self.external_tls = external_tls;
+        self
     }
 
     /// Enforce the signed-in gate (ADR 065 D8) for hosts the route table

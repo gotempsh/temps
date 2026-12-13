@@ -36,6 +36,29 @@ const ACCOUNT_REFUSALS: [&str; 3] = [
     "account is deactivated",
 ];
 
+/// How a CA words a rejected account contact, lowercase. Boulder-style CAs
+/// answer `Error validating contact(s) :: contact email has forbidden domain
+/// "example.com"` (or `... has invalid domain`), and the provider boundary
+/// keeps that text without the `invalidContact` URN, so the URN-based
+/// classification never sees it. Full phrases, not the word "contact".
+const CONTACT_REFUSALS: [&str; 5] = [
+    "error validating contact",
+    "invalid contact",
+    "contact email has forbidden domain",
+    "contact email has invalid",
+    "unsupported contact",
+];
+
+/// Whether `text` is the CA refusing the ACME account's contact email (a
+/// reserved domain such as `example.com`, a malformed or undeliverable
+/// address). Only the saved contact can fix it, so retrying cannot help.
+pub fn is_contact_rejection(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("urn:ietf:params:acme:error:invalidcontact")
+        || lower.contains("urn:ietf:params:acme:error:unsupportedcontact")
+        || CONTACT_REFUSALS.iter().any(|phrase| lower.contains(phrase))
+}
+
 /// Why the last certificate attempt for a domain failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -244,6 +267,9 @@ pub fn classify(text: &str) -> CertFailureCause {
     if let Some(cause) = classify_problem(text) {
         return cause;
     }
+    if is_contact_rejection(text) {
+        return CertFailureCause::Config;
+    }
     let lower = text.to_ascii_lowercase();
 
     if text.contains(DNS_PREFLIGHT_PREFIX) {
@@ -316,6 +342,23 @@ mod tests {
         // "challenge" in the token path as the cause.
         let text = "[mydns.example.com Http01] urn:ietf:params:acme:error:connection: Fetching http://mydns.example.com/.well-known/acme-challenge/abc: Connection refused";
         assert_eq!(classify(text), CertFailureCause::Unreachable);
+    }
+
+    /// Regression: a rejected contact email came back as `internal` because
+    /// the provider text carries no problem-type URN.
+    #[test]
+    fn a_rejected_contact_email_is_a_config_failure() {
+        let text = "Provider error: ACME error: API error: Error validating contact(s) :: contact email has forbidden domain \"example.com\"";
+        assert!(is_contact_rejection(text));
+        assert_eq!(classify(text), CertFailureCause::Config);
+        assert_eq!(failure_cause_label(text), "config");
+        assert!(!CertFailureCause::Config.is_transient());
+        assert!(is_contact_rejection(
+            "urn:ietf:params:acme:error:invalidContact: bad address"
+        ));
+        // A closed port 80 or a rate limit is not a contact problem.
+        assert!(!is_contact_rejection(PORT_80_TIMEOUT));
+        assert!(!is_contact_rejection(CDN_ERROR_PAGE));
     }
 
     #[test]

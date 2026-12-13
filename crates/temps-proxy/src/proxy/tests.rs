@@ -144,8 +144,9 @@ mod domain_redirect_location_tests {
 #[cfg(test)]
 mod deployment_asset_scope_tests {
     use super::{
-        deployment_asset_scope, inherited_https_policy, legacy_deployment_asset_scope,
-        should_apply_production_https_default, should_redirect_to_https,
+        deployment_asset_scope, https_redirect_globally_disabled, inherited_https_policy,
+        legacy_deployment_asset_scope, should_apply_production_https_default,
+        should_redirect_to_https,
     };
     use crate::service::static_asset_lookup::LegacyAssetOrigin;
 
@@ -201,6 +202,57 @@ mod deployment_asset_scope_tests {
             legacy_deployment_asset_scope("legacy-promotion", &origin, "unrelated"),
             None
         );
+    }
+
+    /// A console with its own certificate must not keep serving login over
+    /// plain HTTP because a service unit carries `--disable-https-redirect`:
+    /// an explicit `console_force_https = true` outranks that switch, so the
+    /// request is redirected and its cookie is `Secure`.
+    #[test]
+    fn explicit_console_force_https_outranks_the_kill_switch() {
+        let disabled = https_redirect_globally_disabled(true, false, Some(true));
+        assert!(!disabled);
+        assert!(should_redirect_to_https(
+            disabled,
+            false,
+            "/",
+            Some(true),
+            || false
+        ));
+    }
+
+    #[test]
+    fn the_kill_switch_still_applies_without_an_explicit_console_choice() {
+        for choice in [None, Some(false)] {
+            let disabled = https_redirect_globally_disabled(true, false, choice);
+            assert!(disabled);
+            assert!(!should_redirect_to_https(
+                disabled,
+                false,
+                "/",
+                choice,
+                || true
+            ));
+        }
+        // Not disabled at all: nothing changes.
+        assert!(!https_redirect_globally_disabled(false, false, None));
+    }
+
+    /// TLS ending in front of the proxy would loop on a redirect, so no
+    /// console setting overrides it.
+    #[test]
+    fn external_tls_is_never_overridden_by_console_force_https() {
+        for choice in [None, Some(false), Some(true)] {
+            let disabled = https_redirect_globally_disabled(true, true, choice);
+            assert!(disabled);
+            assert!(!should_redirect_to_https(
+                disabled,
+                false,
+                "/",
+                choice,
+                || true
+            ));
+        }
     }
 
     #[test]
