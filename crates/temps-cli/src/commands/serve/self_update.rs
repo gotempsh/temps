@@ -1372,8 +1372,7 @@ impl UpdateJob {
         // credential out of the parent's own log stream — `warn!` below IS
         // the parent's log stream, same as `Stdio::inherit()` would have
         // been, just structured instead of raw. `redact_dsn` is what
-        // actually prevents the leak, by stripping any `scheme://user:pass@`
-        // prefix before the line is logged.
+        // removes URL credentials and withholds ambiguous DSN diagnostics.
         let stderr_task = tokio::spawn(async move {
             let mut lines = tokio::io::BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -1412,14 +1411,17 @@ impl UpdateJob {
                         );
                     }
                     "finished" => {
+                        // The failure also reaches the update result and logs via
+                        // the structured progress stream.
+                        let error = event.error.as_deref().map(redact_dsn);
                         if event.success {
                             applied += 1;
                         } else {
                             last_failure = Some((
                                 event.name.clone(),
-                                event
-                                    .error
-                                    .clone()
+                                error
+                                    .as_deref()
+                                    .map(str::to_owned)
                                     .unwrap_or_else(|| "no error detail reported".to_string()),
                             ));
                         }
@@ -1432,7 +1434,7 @@ impl UpdateJob {
                             total = event.total,
                             name = %event.name,
                             success = event.success,
-                            error = event.error.as_deref().unwrap_or(""),
+                            error = error.as_deref().unwrap_or(""),
                             "Migration step finished"
                         );
                     }
@@ -1504,7 +1506,7 @@ impl UpdateJob {
     }
 }
 
-/// Strip `scheme://user:pass@` credentials from a line before it is logged.
+/// Remove URL userinfo or suppress diagnostics with sensitive DSN options.
 ///
 /// Defense in depth for the `migrate` child's stderr: that child has
 /// `TEMPS_DATABASE_URL` in its environment, and a connection-failure message
@@ -1513,6 +1515,27 @@ impl UpdateJob {
 /// inheriting it only changes WHERE the line goes, not whether it contains a
 /// credential — this is what actually keeps one out of the log.
 fn redact_dsn(line: &str) -> std::borrow::Cow<'_, str> {
+    const WITHHELD: &str = "[database connection details redacted]";
+    // libpq accepts spaces around '=' and quoted/escaped values. Do not
+    // attempt to find the end of a password in arbitrary log text.
+    if line.match_indices('=').any(|(i, _)| {
+        let key = line[..i]
+            .trim_end()
+            .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .unwrap_or_default();
+        [
+            "password",
+            "sslpassword",
+            "passfile",
+            "pgpassword",
+            "pgpassfile",
+        ]
+        .iter()
+        .any(|name| key.eq_ignore_ascii_case(name))
+    }) {
+        return std::borrow::Cow::Borrowed(WITHHELD);
+    }
     if !line.contains("://") {
         return std::borrow::Cow::Borrowed(line);
     }
@@ -1521,6 +1544,16 @@ fn redact_dsn(line: &str) -> std::borrow::Cow<'_, str> {
     let mut redacted_any = false;
     while let Some(scheme_pos) = rest.find("://") {
         let (before, after_marker) = rest.split_at(scheme_pos + 3);
+        // Query keys may be percent encoded. Suppress the whole diagnostic
+        // even when URL parsing would fail, including malformed userinfo.
+        let token = after_marker.split_whitespace().next().unwrap_or_default();
+        if token.contains(['?', '#'])
+            || token
+                .split_once('/')
+                .is_some_and(|(_, path)| path.contains('@'))
+        {
+            return std::borrow::Cow::Borrowed(WITHHELD);
+        }
         result.push_str(before);
         // The userinfo component, if present, ends at the next '/' or
         // whitespace — scan only that span for a trailing '@'.

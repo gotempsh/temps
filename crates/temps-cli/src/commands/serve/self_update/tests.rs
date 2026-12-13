@@ -134,6 +134,24 @@ fn test_redact_dsn_strips_credentials() {
 }
 
 #[test]
+fn test_redact_dsn_withholds_query_and_keyword_passwords() {
+    for diagnostic in [
+        "connect postgres://db/app?user=app&password=private",
+        "postgresql://app:private@db/app?%70assword=private",
+        "postgresql://db/app?%70assword=private",
+        "host=db user=app password=private",
+        "host=db PASSWORD = 'private value' sslmode=require",
+        "sslpassword='private value without closing quote",
+        "postgres://user:private/part@db/app",
+    ] {
+        assert_eq!(
+            redact_dsn(diagnostic),
+            "[database connection details redacted]"
+        );
+    }
+}
+
+#[test]
 fn test_redact_dsn_leaves_credential_free_lines_untouched() {
     let line = "FATAL: password authentication failed for user \"app\"";
     assert_eq!(redact_dsn(line), line);

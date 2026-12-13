@@ -294,8 +294,8 @@ export async function resolveWorkspaceSource(
       `Using the git remote of this directory: ${colors.bold(`${remote.owner}/${remote.repo}`)}`,
     )
     // Prefer the connection's own clone URL when the repo is connected —
-    // it's the one the server can authenticate. Falls back to the raw
-    // remote, which is fine for public repos.
+    // it's the one the server can authenticate. For public repos fall back
+    // to the HTTPS URL built from just the detected repository coordinates.
     if (connectionId !== undefined) {
       const repository = await findRepositoryByName(connectionId, remote.owner, remote.repo)
       if (repository) {
@@ -305,9 +305,8 @@ export async function resolveWorkspaceSource(
         }
       }
     }
-    const httpsUrl = `https://${remote.host}/${remote.owner}/${remote.repo}.git`
     return {
-      source: gitSource(httpsUrl, revision, connectionId, options),
+      source: gitSource(remote.url, revision, connectionId, options),
       origin: `${remote.owner}/${remote.repo}${revision ? ` @ ${revision}` : ''}`,
     }
   }

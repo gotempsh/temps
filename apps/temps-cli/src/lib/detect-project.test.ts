@@ -5,7 +5,7 @@ import { test, expect, describe, beforeEach, afterEach } from 'bun:test'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { detectStaticDir } from './detect-project.js'
+import { detectStaticDir, parseGitUrl } from './detect-project.js'
 
 describe('detectStaticDir', () => {
   let dir: string
@@ -52,5 +52,44 @@ describe('detectStaticDir', () => {
   test('treats a root index.html (no build step) as the current directory', () => {
     writeFileSync(join(dir, 'index.html'), '<html></html>')
     expect(detectStaticDir(dir)).toBe('.')
+  })
+})
+
+describe('parseGitUrl', () => {
+  test.each([
+    'https://git.example.com/team/project.git',
+    'https://git.example.com/team/project',
+    'git@git.example.com:team/project.git',
+    'ssh://git@git.example.com:2222/team/project.git',
+    'https://user@git.example.com/team/project.git',
+  ])('infers only repository coordinates from %s', (remote) => {
+    expect(parseGitUrl(remote)).toEqual({
+      host: 'git.example.com',
+      owner: 'team',
+      repo: 'project',
+      url: 'https://git.example.com/team/project.git',
+    })
+  })
+
+  test('keeps the web port but drops userinfo, query and fragment', () => {
+    const remote = 'https://user:local%40only@git.example.com:8443/team/my.repo.git?ref=test#note'
+    expect(parseGitUrl(remote)).toEqual({
+      host: 'git.example.com:8443',
+      owner: 'team',
+      repo: 'my.repo',
+      url: 'https://git.example.com:8443/team/my.repo.git',
+    })
+  })
+
+  test.each([
+    'file:///team/project.git',
+    'https:///team/project.git',
+    'https://git.example.com:invalid/team/project',
+    'https://git.example.com/team',
+    'https://git.example.com/team/.git',
+    'git@git.example.com:team/subgroup/project.git',
+    'not a remote',
+  ])('declines invalid or unsupported remotes: %s', (remote) => {
+    expect(parseGitUrl(remote)).toBeNull()
   })
 })
