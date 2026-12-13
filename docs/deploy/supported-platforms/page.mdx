@@ -198,7 +198,7 @@ When using a custom Dockerfile or the generated Dockerfile, Temps supports:
 
 - **Multi-stage builds** — all generated Dockerfiles use separate build and production stages
 - **BuildKit** — enabled by default; supports `--mount=type=cache` for dependency caching
-- **Build arguments** — environment variables are injected as `ARG` directives and passed via `--build-arg`
+- **Build arguments** — environment variables are injected as `ARG` directives and passed via `--build-arg`; a [secret](/docs/deploy/docker-containers#build-secrets) is served to the build steps as a BuildKit secret mount instead
 - **Custom base images** — any base image works in your custom Dockerfile
 - **Platform targeting** — `linux/amd64` and `linux/arm64`
 

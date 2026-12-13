@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use std::{fmt, path::Path};
 
 mod autopack_preset;
+pub mod build_secrets;
 mod build_system;
 mod compiled_workspace;
 pub mod compose_check;
@@ -237,6 +238,11 @@ pub struct DockerfileConfig<'a> {
     pub build_command: Option<&'a str>,
     pub output_dir: Option<&'a str>,
     pub build_vars: Option<&'a Vec<String>>,
+    /// Names of variables that are not public. A Dockerfile reads them only
+    /// through BuildKit secret mounts, never as `ARG`s: build with
+    /// [`build_secrets::generate_dockerfile`], which serves them that way, and
+    /// pass their values as secrets, not build arguments (#2408).
+    pub build_secrets: Option<&'a Vec<String>>,
     pub project_slug: &'a str,
     /// Whether BuildKit is available for use
     /// If true, Dockerfiles can use --mount syntax for caching
@@ -254,6 +260,7 @@ impl<'a> DockerfileConfig<'a> {
             build_command: None,
             output_dir: None,
             build_vars: None,
+            build_secrets: None,
             project_slug,
             use_buildkit: false, // Default to false for compatibility
         }
@@ -287,6 +294,22 @@ impl<'a> DockerfileConfig<'a> {
     pub fn with_build_vars(mut self, vars: &'a Vec<String>) -> Self {
         self.build_vars = Some(vars);
         self
+    }
+
+    /// Set the names of the variables served as secret mounts
+    pub fn with_build_secrets(mut self, secrets: &'a Vec<String>) -> Self {
+        self.build_secrets = Some(secrets);
+        self
+    }
+
+    /// Every variable a hand-written template declares an `ARG` for: the
+    /// build variables, then the secrets, whose `ARG`s
+    /// [`build_secrets::mount_build_secrets`] turns into mounts.
+    pub fn arg_names(&self) -> impl Iterator<Item = &'a String> {
+        self.build_vars
+            .into_iter()
+            .flatten()
+            .chain(self.build_secrets.into_iter().flatten())
     }
 }
 
@@ -344,6 +367,9 @@ pub struct DockerfileWithArgs {
     /// Non-fatal findings the user should see in the deployment log, e.g.
     /// legacy `nixpacks.toml` settings that could not be translated.
     pub warnings: Vec<String>,
+    /// The secrets the Dockerfile's `RUN` steps mount, to serve as BuildKit
+    /// secrets. Set by [`build_secrets::generate_dockerfile`].
+    pub served_secrets: Vec<String>,
 }
 
 impl DockerfileWithArgs {
@@ -354,6 +380,7 @@ impl DockerfileWithArgs {
             build_args: std::collections::HashMap::new(),
             plan_failure: None,
             warnings: Vec::new(),
+            served_secrets: Vec::new(),
         }
     }
 
@@ -367,6 +394,7 @@ impl DockerfileWithArgs {
             build_args,
             plan_failure: None,
             warnings: Vec::new(),
+            served_secrets: Vec::new(),
         }
     }
 

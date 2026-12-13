@@ -262,6 +262,57 @@ struct CustomDockerfileBuildArgs {
 /// `FROM`, would be kept in the image's metadata, and one not declared at
 /// all would only be recorded in BuildKit's build history. A value the
 /// Dockerfile reads with `RUN --mount=type=secret` is served as that mount.
+/// Whether a build variable is a secret: the planner did not record it as
+/// public (so linked service credentials and platform tokens count, as they
+/// do for worker builds), it is not a `BUILDKIT_*` setting, and it is not a
+/// framework-public variable, which ends up in the client bundle anyway.
+fn is_secret_build_arg(name: &str, public_names: &BTreeSet<String>) -> bool {
+    !public_names.contains(name)
+        && !name.to_ascii_uppercase().starts_with("BUILDKIT_")
+        && build_inlined_variables([name]).is_empty()
+}
+
+/// What a control-plane build of a generated Dockerfile does with its
+/// secrets: none is a build argument; the ones the Dockerfile mounts are
+/// served as BuildKit secrets (#2408).
+#[derive(Default)]
+struct GeneratedDockerfileSecrets {
+    /// The build arguments to pass: every value but the secrets.
+    build_args: Vec<(String, String)>,
+    /// Served to the `RUN` steps that mount them.
+    secrets: temps_deployer::BuildSecrets,
+    /// Names of the secrets served.
+    served: Vec<String>,
+    /// Secrets the generated Dockerfile reads nowhere, so not sent at all.
+    unread: Vec<String>,
+}
+
+/// Split `build_args` for a generated Dockerfile whose generator was given
+/// `secret_names` as secrets and whose `RUN` steps mount `mounted`.
+fn plan_generated_dockerfile_secrets(
+    build_args: Vec<(String, String)>,
+    secret_names: &[String],
+    mounted: &[String],
+) -> GeneratedDockerfileSecrets {
+    let mut plan = GeneratedDockerfileSecrets::default();
+    let mut served = std::collections::BTreeMap::new();
+    for (name, value) in build_args {
+        if !secret_names.contains(&name) {
+            plan.build_args.push((name, value));
+        } else if mounted.contains(&name) {
+            if !value.is_empty() {
+                served.insert(name, value);
+            }
+        } else {
+            plan.unread.push(name);
+        }
+    }
+    plan.served = served.keys().cloned().collect();
+    plan.unread.sort();
+    plan.secrets = temps_deployer::BuildSecrets::new(served);
+    plan
+}
+
 fn plan_custom_dockerfile_build_args(
     dockerfile: &str,
     build_args: &[(String, String)],
@@ -282,10 +333,7 @@ fn plan_custom_dockerfile_build_args(
         ..Default::default()
     };
     for (name, _) in build_args {
-        let sensitive = !public_names.contains(name)
-            && !is_setting(name)
-            && build_inlined_variables([name.as_str()]).is_empty();
-        if !sensitive {
+        if !is_secret_build_arg(name, public_names) {
             continue;
         }
         let at_risk = in_final_image
@@ -1111,6 +1159,11 @@ struct GeneratedDockerfile {
     generated: bool,
     /// The preset it was generated from, when `generated`.
     preset_slug: Option<String>,
+    /// The variables the generator was given as secrets, to read only
+    /// through secret mounts (control-plane builds of a generated file).
+    secret_names: Vec<String>,
+    /// Those of them its `RUN` steps mount.
+    mounted_secrets: Vec<String>,
 }
 
 /// A worker build's build arguments, split by whether their values may leave
@@ -1623,6 +1676,8 @@ impl BuildImageJob {
                 build_root: build_context_dir.clone(),
                 generated: false,
                 preset_slug: None,
+                secret_names: Vec::new(),
+                mounted_secrets: Vec::new(),
             });
         }
 
@@ -1732,6 +1787,10 @@ impl BuildImageJob {
             .iter()
             .map(|(key, _)| key.clone())
             .collect();
+        // On the control plane a secret is never a build argument of a
+        // generated Dockerfile: the generator serves it through secret
+        // mounts instead (#2408).
+        let mut secret_names: Vec<String> = Vec::new();
 
         // A worker build receives the values of the variables that are not
         // secret; the generated Dockerfile declares exactly those, so it
@@ -1743,6 +1802,10 @@ impl BuildImageJob {
             let split = self.worker_build_args();
             build_vars = split.variable_names();
             self.log_worker_build_args(context, node_id, &split).await?;
+        } else {
+            (secret_names, build_vars) = build_vars
+                .into_iter()
+                .partition(|name| is_secret_build_arg(name, &self.worker_build_arg_keys));
         }
 
         // Get repository output to extract repo name for project slug
@@ -1803,18 +1866,21 @@ impl BuildImageJob {
 
         // Generate Dockerfile content with build args and .temps.yaml overrides
         // Workspace installs need the root lockfile and sibling packages.
-        let mut dockerfile_with_args = preset
-            .dockerfile(temps_presets::DockerfileConfig {
+        let mut dockerfile_with_args = temps_presets::generate_dockerfile(
+            preset.as_ref(),
+            temps_presets::DockerfileConfig {
                 root_local_path: &preset_root,
                 local_path: build_context_dir,
                 install_command: install_cmd_owned.as_deref(),
                 build_command: build_cmd_owned.as_deref(),
                 output_dir: output_dir_owned.as_deref(),
                 build_vars: Some(&build_vars), // ARG directives for env vars
+                build_secrets: Some(&secret_names),
                 project_slug: &project_slug,
                 use_buildkit: true, // Enable BuildKit for faster builds and caching
-            })
-            .await;
+            },
+        )
+        .await;
 
         // Non-fatal planning findings (e.g. nixpacks.toml settings autopack
         // could not translate) belong in the deployment log, not only in the
@@ -1882,6 +1948,8 @@ impl BuildImageJob {
             build_root: preset_root,
             generated: true,
             preset_slug: Some(preset_slug.to_string()),
+            secret_names,
+            mounted_secrets: dockerfile_with_args.served_secrets,
         })
     }
 
@@ -2001,6 +2069,41 @@ impl BuildImageJob {
 
     /// Say in the build log what a local build of a user's own Dockerfile did
     /// with its secrets. Names only, never values.
+    /// Say which secrets a generated Dockerfile reads through secret mounts,
+    /// and which it reads nowhere. Names only.
+    async fn log_generated_dockerfile_secrets(
+        &self,
+        context: &WorkflowContext,
+        plan: &GeneratedDockerfileSecrets,
+    ) -> Result<(), WorkflowError> {
+        if !plan.served.is_empty() {
+            self.log(
+                context,
+                format!(
+                    "Serving {} secret value(s) to the generated Dockerfile's build steps as \
+                     BuildKit secret mounts, not build arguments, so they are not kept in the \
+                     image or the build history: {}",
+                    plan.served.len(),
+                    name_list(&plan.served),
+                ),
+            )
+            .await?;
+        }
+        if !plan.unread.is_empty() {
+            self.log(
+                context,
+                format!(
+                    "Not passing {} secret value(s) to the build: the generated Dockerfile reads \
+                     no build variable for them. They still reach the running container: {}",
+                    plan.unread.len(),
+                    name_list(&plan.unread),
+                ),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     async fn log_custom_dockerfile_build_args(
         &self,
         context: &WorkflowContext,
@@ -2366,7 +2469,17 @@ impl BuildImageJob {
             }
             None => {
                 let mut build_args = self.build_config.build_args.clone();
-                if !dockerfile.generated {
+                if dockerfile.generated {
+                    let plan = plan_generated_dockerfile_secrets(
+                        build_args,
+                        &dockerfile.secret_names,
+                        &dockerfile.mounted_secrets,
+                    );
+                    self.log_generated_dockerfile_secrets(context, &plan)
+                        .await?;
+                    build_args = plan.build_args;
+                    build_secrets = plan.secrets;
+                } else {
                     let contents =
                         fs::read_to_string(&dockerfile_path).map_err(WorkflowError::IoError)?;
                     let opted_in = self
@@ -5127,6 +5240,104 @@ mod tests {
         assert!(!plan.unreadable);
     }
 
+    /// Issue #2408: a control-plane build of a generated Dockerfile passes no
+    /// secret as a build argument. The secrets its steps mount are served as
+    /// BuildKit secrets; one it reads nowhere is not sent at all.
+    #[test]
+    fn generated_dockerfile_secrets_are_mounts_never_build_args() {
+        let build_args = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect()
+        };
+        let plan = plan_generated_dockerfile_secrets(
+            build_args(&[
+                ("VITE_API_URL", "https://api.example.com"),
+                ("DATABASE_URL", "postgres://example"),
+                ("API_KEY", "key-value"),
+                ("EMPTY_SECRET", ""),
+            ]),
+            &[
+                "DATABASE_URL".to_string(),
+                "API_KEY".to_string(),
+                "EMPTY_SECRET".to_string(),
+            ],
+            &["DATABASE_URL".to_string(), "EMPTY_SECRET".to_string()],
+        );
+        assert_eq!(
+            plan.build_args,
+            build_args(&[("VITE_API_URL", "https://api.example.com")])
+        );
+        let served: Vec<(&String, &String)> = plan.secrets.iter().collect();
+        assert_eq!(served.len(), 1);
+        assert_eq!(served[0].0, "DATABASE_URL");
+        assert_eq!(served[0].1, "postgres://example");
+        assert_eq!(plan.served, vec!["DATABASE_URL"]);
+        assert_eq!(plan.unread, vec!["API_KEY"]);
+    }
+
+    /// Issue #2408 end to end for the default preset and a framework preset:
+    /// which variables are secret is decided here, the generator mounts them,
+    /// and the build arguments that result hold no secret.
+    #[tokio::test]
+    async fn generated_dockerfiles_receive_secrets_only_as_mounts() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for (path, contents) in [
+            (
+                "package.json",
+                r#"{"scripts":{"build":"node build.js","start":"node server.js"},"dependencies":{"next":"15.0.0"}}"#,
+            ),
+            ("package-lock.json", "{}"),
+        ] {
+            std::fs::write(dir.path().join(path), contents).expect("fixture");
+        }
+        let public: BTreeSet<String> = ["PUBLIC_SITE_NAME".to_string()].into();
+        let values = vec![
+            ("PUBLIC_SITE_NAME".to_string(), "Example".to_string()),
+            (
+                "NEXT_PUBLIC_API".to_string(),
+                "https://api.example.com".to_string(),
+            ),
+            ("DATABASE_URL".to_string(), "postgres://example".to_string()),
+        ];
+        let (secret_names, build_vars): (Vec<String>, Vec<String>) = values
+            .iter()
+            .map(|(name, _)| name.clone())
+            .partition(|name| is_secret_build_arg(name, &public));
+        assert_eq!(secret_names, vec!["DATABASE_URL"]);
+        for slug in ["autopack", "nextjs"] {
+            let preset = temps_presets::get_preset_by_slug(slug).expect("preset");
+            let rendered = temps_presets::generate_dockerfile(
+                preset.as_ref(),
+                temps_presets::DockerfileConfig::new(dir.path(), dir.path(), "app")
+                    .with_buildkit(true)
+                    .with_build_vars(&build_vars)
+                    .with_build_secrets(&secret_names),
+            )
+            .await;
+            assert!(
+                rendered
+                    .content
+                    .contains("--mount=type=secret,id=DATABASE_URL,env=DATABASE_URL"),
+                "{slug}: {}",
+                rendered.content
+            );
+            let plan = plan_generated_dockerfile_secrets(
+                values.clone(),
+                &secret_names,
+                &rendered.served_secrets,
+            );
+            assert!(
+                plan.build_args
+                    .iter()
+                    .all(|(name, _)| name != "DATABASE_URL"),
+                "{slug}"
+            );
+            assert_eq!(plan.served, vec!["DATABASE_URL"], "{slug}");
+        }
+    }
+
     /// Issue #2408: an `ARG` line inside a heredoc body is copied text, not a
     /// declaration, so the secret is still not passed.
     #[test]
@@ -5631,8 +5842,10 @@ mod tests {
     /// Issue #1344: the generated Vite Dockerfile for a worker build declares
     /// the variables the worker receives -- the platform's public Sentry DSN
     /// and tunnel among them -- and none whose value stays on the control
-    /// plane, while a local build keeps declaring every variable. A secret
-    /// inlined variable does not refuse the build: the log names it.
+    /// plane. A local build declares the public variables and the secret
+    /// ones inlined into the bundle, and mounts every other secret instead
+    /// of declaring it (#2408). A secret inlined variable does not refuse
+    /// the build: the log names it.
     #[tokio::test]
     async fn generated_vite_dockerfile_on_worker_declares_the_values_it_receives() {
         let (args, public) = planned_build_args(StoredPreset::Vite);
@@ -5667,9 +5880,16 @@ mod tests {
             ] {
                 assert!(declared.contains(name), "{name} undeclared:\n{rendered}");
             }
-            for name in ["VITE_PRIVATE_TOKEN", "DATABASE_URL", "TEMPS_API_TOKEN"] {
+            assert_eq!(
+                declared.contains("VITE_PRIVATE_TOKEN"),
+                worker.is_none(),
+                "VITE_PRIVATE_TOKEN (worker: {worker:?}):\n{rendered}"
+            );
+            let mounted = temps_presets::mounted_secret_ids(&rendered);
+            for name in ["DATABASE_URL", "TEMPS_API_TOKEN"] {
+                assert!(!declared.contains(name), "{name} declared:\n{rendered}");
                 assert_eq!(
-                    declared.contains(name),
+                    mounted.iter().any(|id| id == name),
                     worker.is_none(),
                     "{name} (worker: {worker:?}):\n{rendered}"
                 );
@@ -6177,10 +6397,10 @@ mod tests {
         assert!(log.contains("Serving 1 build secret"), "{log}");
     }
 
-    /// Generated Dockerfiles declare these only in a build stage, so they keep
-    /// receiving every value.
+    /// A generated Dockerfile receives a secret only as a BuildKit secret
+    /// mount on its build steps, never as a build argument.
     #[tokio::test]
-    async fn local_build_of_a_generated_dockerfile_is_unchanged() {
+    async fn local_build_of_a_generated_dockerfile_serves_secrets_as_mounts() {
         let (args, public) = planned_build_args(StoredPreset::Vite);
         let secret = args
             .iter()
@@ -6200,9 +6420,16 @@ mod tests {
             .unwrap();
         job.build_image(&repo, &context).await.unwrap();
         let request = builder.requests.lock().unwrap()[0].clone();
-        assert_eq!(request.build_args[&secret.0], secret.1);
-        assert!(request.build_secrets.is_empty());
-        assert!(!logs.lines.lock().unwrap().join("\n").contains("not passed"));
+        assert!(!request.build_args.contains_key(&secret.0));
+        let served: Vec<_> = request.build_secrets.iter().collect();
+        assert!(served.contains(&(&secret.0, &secret.1)), "{served:?}");
+        for (name, _) in &served {
+            assert!(!request.build_args.contains_key(*name), "{name}");
+        }
+        let log = logs.lines.lock().unwrap().join("\n");
+        assert!(log.contains("as BuildKit secret mounts"), "{log}");
+        assert!(log.contains(&secret.0), "{log}");
+        assert!(!log.contains(&secret.1), "{log}");
     }
 
     #[tokio::test]

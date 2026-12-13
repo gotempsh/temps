@@ -3660,6 +3660,7 @@ pub async fn generate_preset_dockerfile(
         build_command: build_cmd_owned.as_deref(),
         output_dir: output_dir_owned.as_deref(),
         build_vars: Some(&build_vars),
+        build_secrets: None,
         project_slug: project_name,
         use_buildkit: request.use_buildkit,
     };
