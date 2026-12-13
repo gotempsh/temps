@@ -32,6 +32,7 @@ on:
       - "scripts/*advisory_ignores.py"
       - "deny.toml"
       - ".github/workflows/dependency-scan.yml"
+      - ".github/scripts/*published_image_digest.py"
   schedule:
     # Every Monday at 06:00 UTC.
     - cron: "0 6 * * 1"
@@ -374,7 +375,7 @@ jobs:
           OWNER: ${{ github.repository_owner }}
         run: |
           image="ghcr.io/${OWNER}/temps:${CHANNEL}"
-          digest="$(docker buildx imagetools inspect "$image" --format '{{json .Manifest}}' | jq -r '.digest // empty')"
+          digest="$(python3 -I .github/scripts/published_image_digest.py "$image")"
           if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
             echo "Could not resolve a valid digest for $image" >&2
             exit 1

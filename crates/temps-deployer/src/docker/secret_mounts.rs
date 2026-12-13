@@ -96,10 +96,11 @@ fn secret_mount_frontend_options(
     request: &BuildRequest,
     default_platform: &str,
     secrets: &[(String, PathBuf)],
+    host_gateway: Option<std::net::IpAddr>,
 ) -> bollard::grpc::build::ImageBuildFrontendOptions {
     use bollard::grpc::build::{
-        moby::buildkit::v1::CacheOptionsEntry, ImageBuildFrontendOptions, ImageBuildPlatform,
-        SecretSource,
+        moby::buildkit::v1::CacheOptionsEntry, ImageBuildFrontendOptions, ImageBuildHostIp,
+        ImageBuildPlatform, SecretSource,
     };
     let dockerfile = request
         .dockerfile_path
@@ -136,7 +137,69 @@ fn secret_mount_frontend_options(
     for (id, path) in secrets {
         options = options.set_secret(id, &SecretSource::File(path.clone()));
     }
+    if let Some(ip) = host_gateway {
+        options = options.extrahost(&ImageBuildHostIp {
+            host: BUILD_GATEWAY_HOST.to_string(),
+            ip,
+        });
+    }
     options.build()
+}
+
+/// The name a build reaches Temps on, as in every other build.
+const BUILD_GATEWAY_HOST: &str = "host.docker.internal";
+
+/// The address [`BUILD_GATEWAY_HOST`] maps to in a secret-mount build.
+///
+/// Every other build asks dockerd for `host-gateway`, which it resolves
+/// itself; the solve this build goes through takes only an address. On Linux
+/// that is the default bridge's gateway, dockerd's own `host-gateway` unless
+/// its configuration overrides it. Docker Desktop resolves the name on its
+/// own, so it is not mapped there. Without a default bridge nothing is
+/// mapped, as in every other build.
+async fn build_host_gateway(
+    docker: &bollard::Docker,
+    image_name: &str,
+) -> Option<std::net::IpAddr> {
+    let desktop = docker
+        .info()
+        .await
+        .ok()
+        .and_then(|info| info.operating_system)
+        .is_some_and(|system| system.contains("Docker Desktop"));
+    if desktop {
+        return None;
+    }
+    let gateway = match docker
+        .inspect_network(
+            "bridge",
+            None::<bollard::query_parameters::InspectNetworkOptions>,
+        )
+        .await
+    {
+        Ok(network) => network
+            .ipam
+            .and_then(|ipam| ipam.config)
+            .into_iter()
+            .flatten()
+            .filter_map(|config| config.gateway)
+            .filter_map(|gateway| gateway.parse::<std::net::IpAddr>().ok())
+            .find(std::net::IpAddr::is_ipv4),
+        Err(error) => {
+            debug!(image = %image_name, error = %error, "Could not inspect Docker's default bridge network");
+            None
+        }
+    };
+    if gateway.is_none() {
+        warn!(
+            image = %image_name,
+            "Docker's default bridge network has no IPv4 gateway on this host, so \
+             host.docker.internal is not mapped in the build: a build step that calls the Temps \
+             API on that name will not reach it. Set an external URL builds can reach, or enable \
+             Docker's default bridge network"
+        );
+    }
+    gateway
 }
 
 /// The daemon's message, without the stack trace and metadata the gRPC status
@@ -468,7 +531,14 @@ impl DockerRuntime {
         }
         let (secret_dir, secret_sources) = write_build_secret_files(&request.build_secrets)?;
         let default_platform = self.detect_native_platform();
-        let options = secret_mount_frontend_options(&request, &default_platform, &secret_sources);
+        let docker = self.require_docker_for_build()?;
+        let host_gateway = build_host_gateway(&docker, &request.image_name).await;
+        let options = secret_mount_frontend_options(
+            &request,
+            &default_platform,
+            &secret_sources,
+            host_gateway,
+        );
         let context = self
             .create_gzipped_context(
                 request.context_path.clone(),
@@ -491,7 +561,6 @@ impl DockerRuntime {
             .await
             .map_err(BuilderError::IoError)?;
 
-        let docker = self.require_docker_for_build()?;
         let build_start = self.sample_build_start();
         let build_ref = bollard::grpc::BuildRef::random();
         let (status_sender, mut status_receiver) = tokio::sync::mpsc::channel(256);

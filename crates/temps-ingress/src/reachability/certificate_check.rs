@@ -8,9 +8,12 @@
 //! plane's proxy or a worker's direct ingress), this reads the certificate
 //! that listener would serve for the name from what Temps stores, with no
 //! network ([`Listener`]). The control plane's proxy serves the row named
-//! exactly like the address, else the one-label wildcard covering it, each
-//! only when it holds a certificate and its key
-//! ([`temps_entities::domains::wildcard_covering`], the proxy's own rule).
+//! exactly like the address, else the one-label wildcard covering it, else
+//! the wildcard named after the address when its certificate lists the
+//! address (`example.com` from `*.example.com`), each only when it holds a
+//! certificate and its key ([`temps_entities::domains::wildcard_covering`]
+//! and [`temps_entities::domains::base_name_wildcard`], the proxy's own
+//! rule).
 //! A worker is only ever sent the row named exactly like the address, and
 //! only while that row's status is one that serves: never a wildcard, whose
 //! key would let it answer for every other name of the zone.
@@ -29,8 +32,8 @@
 //! ([`GeneratedHosts`]).
 //!
 //! The judgment itself is pure. [`stored_certificates`] is the one read it
-//! needs: the rows of an environment's names, without their certificates or
-//! keys.
+//! needs: the rows of an environment's names, without their keys, and with
+//! only the one fact the judgment needs from a wildcard's certificate.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -80,6 +83,10 @@ pub struct StoredCertificate {
     pub updated_at: DateTime<Utc>,
     /// Why the last attempt to issue it failed.
     pub failure: Option<String>,
+    /// For a wildcard row (`*.example.com`): whether its certificate also
+    /// lists the base name (`example.com`), which the proxy then serves from
+    /// it. Always false for a row named exactly.
+    pub lists_base_name: bool,
 }
 
 /// The listener of Temps that ends TLS for an address.
@@ -119,7 +126,9 @@ impl Listener {
 pub struct CertificateFacts {
     /// The row named exactly like the address.
     pub exact: Option<StoredCertificate>,
-    /// The one-label wildcard row covering it.
+    /// The wildcard row the proxy would serve it from: the one-label
+    /// wildcard covering it, or the wildcard named after it when that
+    /// certificate lists it.
     pub wildcard: Option<StoredCertificate>,
     /// When the address was added, for a custom domain: one added a moment
     /// ago has not had the time to get a certificate.
@@ -136,9 +145,28 @@ impl CertificateFacts {
                 .find(|(row, _)| row.eq_ignore_ascii_case(name))
                 .map(|(_, certificate)| certificate.clone())
         };
+        let exact = named(host);
+        let covering = domains::wildcard_covering(host).and_then(|name| named(&name));
+        // The proxy reads the exact row before the base-name wildcard and
+        // keeps whichever it found under the host's own name, so a servable
+        // exact row is always what a visitor gets, expired or not: the
+        // base-name wildcard counts only when there is none.
+        let base_name = domains::base_name_wildcard(host)
+            .and_then(|name| named(&name))
+            .filter(|row| row.lists_base_name)
+            .filter(|_| !exact.as_ref().is_some_and(|row| row.served));
+        // The proxy falls through to the base-name wildcard only when the
+        // covering one cannot answer a handshake.
+        let wildcard = match (covering, base_name) {
+            (Some(covering), Some(base_name)) if !covering.served && base_name.served => {
+                Some(base_name)
+            }
+            (Some(covering), _) => Some(covering),
+            (None, base_name) => base_name,
+        };
         Self {
-            exact: named(host),
-            wildcard: domains::wildcard_covering(host).and_then(|name| named(&name)),
+            exact,
+            wildcard,
             added: None,
             listener: Listener::ControlPlane,
         }
@@ -464,12 +492,16 @@ pub fn unread(
         .collect()
 }
 
-/// Every name whose row the judgment of `hosts` reads: each host and the
-/// one-label wildcard covering it.
+/// Every name whose row the judgment of `hosts` reads: each host, the
+/// one-label wildcard covering it, and the wildcard named after it.
 pub fn names_to_read(hosts: &[String]) -> Vec<String> {
     let mut names: Vec<String> = hosts
         .iter()
-        .flat_map(|host| std::iter::once(host.clone()).chain(domains::wildcard_covering(host)))
+        .flat_map(|host| {
+            std::iter::once(host.clone())
+                .chain(domains::wildcard_covering(host))
+                .chain(domains::base_name_wildcard(host))
+        })
         .collect();
     names.sort();
     names.dedup();
@@ -515,8 +547,9 @@ pub fn generated_hosts(external_url: Option<&str>, force_https: Option<bool>) ->
     }
 }
 
-/// A `domains` row without its certificate or key, which the judgment does
-/// not need: only whether both are stored.
+/// A `domains` row without its key, which the judgment does not need: only
+/// whether both are stored. The certificate is read only to learn whether a
+/// wildcard lists its base name, then dropped.
 #[derive(Debug, FromQueryResult)]
 struct CertificateRow {
     domain: String,
@@ -525,6 +558,7 @@ struct CertificateRow {
     expiration_time: Option<DateTime<Utc>>,
     updated_at: DateTime<Utc>,
     last_error: Option<String>,
+    certificate: Option<String>,
 }
 
 /// The stored certificate rows the judgment of `hosts` reads, by name: one
@@ -540,6 +574,7 @@ pub async fn stored_certificates(
         .column(domains::Column::ExpirationTime)
         .column(domains::Column::UpdatedAt)
         .column(domains::Column::LastError)
+        .column(domains::Column::Certificate)
         .column_as(
             domains::Column::Certificate
                 .is_not_null()
@@ -553,6 +588,11 @@ pub async fn stored_certificates(
     Ok(rows
         .into_iter()
         .map(|row| {
+            let lists_base_name = row.domain.strip_prefix("*.").is_some_and(|base| {
+                row.certificate.as_deref().is_some_and(|pem| {
+                    temps_core::certificate_names::pem_leaf_lists_dns_name(pem, base)
+                })
+            });
             (
                 row.domain,
                 StoredCertificate {
@@ -561,6 +601,7 @@ pub async fn stored_certificates(
                     expires: row.expiration_time,
                     updated_at: row.updated_at,
                     failure: row.last_error,
+                    lists_base_name,
                 },
             )
         })

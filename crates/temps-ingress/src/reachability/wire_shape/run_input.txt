@@ -29,6 +29,7 @@ certificate_challenge: null
 certificate_challenge: string
 direct: null
 direct[]: string
+direct_on_worker: bool
 dns_before.state: string
 dns_proxied: null
 environment_id: number

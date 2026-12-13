@@ -17,9 +17,11 @@ use std::sync::Arc;
 use tokio::fs::{create_dir_all, File};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader, SeekFrom};
 use tokio::time::Duration;
-use tracing::{debug, trace, warn};
+use tracing::{debug, warn};
 
-use crate::log_archive::{DurableLogChunk, LogArchiveStorage, LogArchiveStorageError};
+use crate::log_archive::{
+    DurableLogChunk, LogArchiveStorage, LogArchiveStorageError, TAIL_STORAGE_TIMEOUT,
+};
 use crate::structured_logs::validate_log_id;
 use crate::structured_logs::{LogEntry, LogLevel, StructuredLogService};
 
@@ -77,7 +79,7 @@ pub const DEFAULT_TAIL_REPLAY_LINES: usize = 100_000;
 /// how long individual lines are.
 const TAIL_SCAN_CHUNK: usize = 64 * 1024;
 
-/// Maximum bytes fetched for one HTTP log-tail snapshot.
+/// Maximum bytes fetched for a log-tail snapshot or archived replay.
 pub const MAX_LOG_TAIL_BYTES: usize = 8 * 1024 * 1024;
 
 /// The suffix of `content` holding its last `max_lines` lines, with the same
@@ -595,18 +597,30 @@ impl LogService {
                 format!("log '{log_id}' not found"),
             ));
         };
-        let (bytes, starts_inside) = archive
-            .download_log_suffix(&self.archive_key(log_id), MAX_LOG_TAIL_BYTES)
-            .await
-            .map_err(|error| match error {
-                LogArchiveStorageError::NotFound { .. } => std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("log '{log_id}' not found"),
+        // Bound the entire suffix read, including the response body. Only a
+        // confirmed miss can safely fall back to creating a local log.
+        let (bytes, starts_inside) = tokio::time::timeout(
+            TAIL_STORAGE_TIMEOUT,
+            archive.download_log_suffix(&self.archive_key(log_id), MAX_LOG_TAIL_BYTES),
+        )
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "archived tail for log '{log_id}' timed out after {TAIL_STORAGE_TIMEOUT:?}"
                 ),
-                other => std::io::Error::other(format!(
-                    "failed to read archived tail for log '{log_id}': {other}"
-                )),
-            })?;
+            )
+        })?
+        .map_err(|error| match error {
+            LogArchiveStorageError::NotFound { .. } => std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("log '{log_id}' not found"),
+            ),
+            other => std::io::Error::other(format!(
+                "failed to read archived tail for log '{log_id}': {other}"
+            )),
+        })?;
         tail_content(&bytes, starts_inside, max_lines)
     }
 
@@ -662,7 +676,10 @@ impl LogService {
     /// Tail a log file, replaying up to `replay_lines` trailing lines before
     /// streaming new lines as they are appended.
     ///
-    /// Pass `usize::MAX` to replay the entire file. The replay backlog is the
+    /// A finished, archived file has no live updates. Replay its bounded
+    /// suffix (up to [`MAX_LOG_TAIL_BYTES`]) and end the stream.
+    ///
+    /// Pass `usize::MAX` to replay the entire local file. The replay backlog is the
     /// last `replay_lines` lines of the file at the moment the stream attaches;
     /// any line written afterwards is streamed live regardless of this cap.
     pub async fn tail_log_with_replay(
@@ -720,14 +737,39 @@ impl LogService {
             return Ok(Box::pin(durable_tail_stream(archive, log_id, initial)));
         }
 
-        // Create file if it doesn't exist in filesystem-only mode.
-        if !log_path.exists() {
-            trace!("Log file doesn't exist, creating new file");
-            File::create(&log_path).await?;
-        }
-
-        // Open file in read mode
-        let file = File::open(&log_path).await?;
+        // Opening first keeps an active local log authoritative and pins the
+        // file even if archival removes its directory entry while we read.
+        let file = match File::open(&log_path).await {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Creating an empty scratch file over an archived job would
+                // hide its contents from all later local-first reads.
+                if self.archive.is_some() {
+                    match self.read_archived_tail(log_id, replay_lines).await {
+                        Ok(content) => {
+                            return Ok(Box::pin(async_stream::stream! {
+                                for line in content.lines().map(str::trim_end) {
+                                    if !line.is_empty() {
+                                        yield Ok(line.to_owned());
+                                    }
+                                }
+                            }));
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                // The writer may have started during the archive lookup.
+                File::options()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&log_path)
+                    .await?
+            }
+            Err(error) => return Err(error),
+        };
         let file_size = file.metadata().await?.len();
         let mut reader = BufReader::new(file);
 
@@ -1596,6 +1638,7 @@ mod tests {
     /// to it correctly.
     #[derive(Default)]
     struct MockArchive {
+        suffix_delay: Option<Duration>,
         objects: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
         chunks: std::sync::Mutex<std::collections::BTreeMap<(String, u64), Vec<u8>>>,
     }
@@ -1691,6 +1734,9 @@ mod tests {
             key: &str,
             max_bytes: usize,
         ) -> Result<(Vec<u8>, bool), LogArchiveStorageError> {
+            if let Some(delay) = self.suffix_delay {
+                tokio::time::sleep(delay).await;
+            }
             let objects = self.objects.lock().expect("mock archive lock poisoned");
             let data = objects
                 .get(key)
@@ -2087,6 +2133,85 @@ mod tests {
 
         let content = log_service.get_log_content(log_id).await.unwrap();
         assert!(content.contains("archived content"));
+    }
+
+    #[tokio::test]
+    async fn tail_archived_job_replays_then_ends_without_masking_subsequent_reads() {
+        use futures::StreamExt;
+
+        let dir = TempDir::new().unwrap();
+        let service = LogService::with_archive(
+            dir.path().to_path_buf(),
+            Some(Arc::new(MockArchive::default())),
+        );
+        let id = realistic_log_id("tail-archived");
+        service.log_info(&id, "first").await.unwrap();
+        service.log_info(&id, "last").await.unwrap();
+        let original = service.get_log_content(&id).await.unwrap();
+        service.archive_log(&id).await.unwrap();
+
+        for limit in [0, 1, DEFAULT_TAIL_REPLAY_LINES] {
+            let mut stream = service.tail_log_with_replay(&id, limit).await.unwrap();
+            assert!(!service.get_log_path(&id).exists());
+            for expected in last_lines(&original, limit).lines() {
+                assert_eq!(stream.next().await.unwrap().unwrap(), expected);
+            }
+            assert!(tokio::time::timeout(Duration::from_secs(1), stream.next())
+                .await
+                .unwrap()
+                .is_none());
+            assert_eq!(service.get_log_content(&id).await.unwrap(), original);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_archive_times_out_without_creating_a_local_placeholder() {
+        let dir = TempDir::new().unwrap();
+        let archive = Arc::new(MockArchive {
+            suffix_delay: Some(TAIL_STORAGE_TIMEOUT + Duration::from_secs(1)),
+            ..MockArchive::default()
+        });
+        let service = LogService::with_archive(dir.path().to_path_buf(), Some(archive));
+        let id = "delayed-archive";
+        // The mock eventually returns NotFound, but only after the deadline.
+        let Err(error) = service.tail_log(id).await else {
+            panic!("archive lookup must time out");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(!service.get_log_path(id).exists());
+    }
+
+    #[tokio::test]
+    async fn confirmed_archive_miss_still_allows_live_tailing() {
+        use futures::StreamExt;
+
+        let dir = TempDir::new().unwrap();
+        let service = LogService::with_archive(
+            dir.path().to_path_buf(),
+            Some(Arc::new(MockArchive::default())),
+        );
+        let id = "live.log";
+        let mut stream = service.tail_log(id).await.unwrap();
+        let path = service.get_log_path(id);
+        assert!(path.exists());
+        tokio::fs::write(path, "first line\n").await.unwrap();
+        let line = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(line, "first line");
+    }
+
+    #[tokio::test]
+    async fn archived_tail_error_does_not_create_a_local_placeholder() {
+        let dir = TempDir::new().unwrap();
+        // This backend has no bounded suffix support. A failed lookup is
+        // distinct from a missing log whose writer has not started yet.
+        let archive = Arc::new(FailingArchive::new(0, false));
+        let service = LogService::with_archive(dir.path().to_path_buf(), Some(archive));
+        assert!(service.tail_log("unavailable").await.is_err());
+        assert!(!service.get_log_path("unavailable").exists());
     }
 
     #[tokio::test]

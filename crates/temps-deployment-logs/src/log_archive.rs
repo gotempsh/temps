@@ -34,7 +34,7 @@ const MAX_CHUNK_OBJECT_BYTES: u64 = 1024 * 1024;
 // Bound cold durable snapshots as well as their response size. Compacted
 // logs use one Range GET instead of this fallback.
 const MAX_TAIL_LIST_PAGES: usize = 32;
-const TAIL_STORAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub(crate) const TAIL_STORAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DurableLogChunk {

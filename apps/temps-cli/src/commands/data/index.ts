@@ -21,6 +21,7 @@ import type {
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, type TableColumn } from '../../ui/table.js'
 import { sanitizeTerminalText } from '../../ui/terminal.js'
+import { dataCommandHint } from './hints.js'
 import {
   newline,
   header,
@@ -173,7 +174,7 @@ export function validateFilter(raw: string | undefined, service: string): string
   } catch {
     throw new Error(
       `--filter must be valid JSON. Received: ${sanitizeTerminalText(raw)}. ` +
-        `Run "temps data info ${sanitizeTerminalText(service)}" to see this backend's filter schema.`,
+        `Run "${dataCommandHint('info', service)}" to see this backend's filter schema.`,
     )
   }
 }
@@ -240,7 +241,7 @@ async function infoCmd(
     newline()
   }
 
-  info(`Next: temps data containers ${sanitizeTerminalText(service.name)}`)
+  info(`Next: ${dataCommandHint('containers', service.name)}`)
   newline()
 }
 
@@ -310,14 +311,11 @@ async function containersCmd(
   // common thing to get wrong, so show a real one rather than a placeholder.
   const first = rows[0]
   if (first) {
-    const nextPath = sanitizeTerminalText(
-      options.path ? `${options.path}/${first.name}` : first.name,
-    )
-    const safeServiceName = sanitizeTerminalText(service.name)
+    const nextPath = options.path ? `${options.path}/${first.name}` : first.name
     if (first.can_contain_entities) {
-      info(`Next: temps data tables ${safeServiceName} --path ${nextPath}`)
+      info(`Next: ${dataCommandHint('tables', service.name, nextPath)}`)
     } else if (first.can_contain_containers) {
-      info(`Next: temps data containers ${safeServiceName} --path ${nextPath}`)
+      info(`Next: ${dataCommandHint('containers', service.name, nextPath)}`)
     }
   }
   newline()
@@ -358,10 +356,7 @@ async function tablesCmd(
   )
 
   if (entities.length === 0) {
-    info(
-      'No entities found. Check the path with: temps data containers ' +
-        sanitizeTerminalText(service.name),
-    )
+    info(`No entities found. Check the path with: ${dataCommandHint('containers', service.name)}`)
     newline()
     return
   }
@@ -383,9 +378,7 @@ async function tablesCmd(
   }
   const firstEntity = entities[0]
   if (firstEntity) {
-    info(
-      `Next: temps data rows ${sanitizeTerminalText(service.name)} ${sanitizeTerminalText(firstEntity.name)} --path ${sanitizeTerminalText(options.path)}`,
-    )
+    info(`Next: ${dataCommandHint('rows', service.name, options.path, firstEntity.name)}`)
   }
   newline()
 }

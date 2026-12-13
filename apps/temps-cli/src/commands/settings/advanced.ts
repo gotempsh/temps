@@ -107,13 +107,25 @@ export function touchedSections(assignments: Assignment[], document: JsonObject 
  * document, so starting from the current one keeps every other setting.
  */
 export function mergeSettings(current: JsonObject, fromFile: JsonObject | undefined, assignments: Assignment[]): JsonObject {
-  if (fromFile) rejectUnknownSectionFields(fromFile)
+  if (fromFile) {
+    rejectUnknownSectionFields(fromFile)
+    rejectOwnCommandChanges(current, fromFile)
+  }
   const base = fromFile ? deepMerge(current, fromFile) : current
   return assignments.reduce((document, a) => {
     const [section, ...rest] = a.path
     // The server keeps its own value and reports success, so refuse it here.
     if (SERVER_SET_SETTINGS[section as string]?.includes(rest[0] as string)) {
       throw new ValidationError(`"${a.path.join('.')}" is recorded by Temps itself and cannot be set`)
+    }
+    // A generic save keeps these too, but they have a command that changes them.
+    const command = OWN_COMMAND_SETTINGS[section as string]?.[rest[0] as string]
+    if (rest.length === 1 && command) {
+      throw new ValidationError(`"${a.path.join('.')}" is not changed by a settings save. Use: ${command}`)
+    }
+    // A whole section assigned at once is checked like a settings file.
+    if (section !== undefined && rest.length === 0 && isJsonObject(a.value)) {
+      rejectOwnCommandChanges(current, { [section]: a.value }, `"${section}"`)
     }
     // An unset (null) or absent section has no fields to check a name against: use the schema's.
     if (section !== undefined && rest.length > 0 && !isJsonObject(document[section])) {
@@ -147,6 +159,35 @@ export const WRITE_ONLY_SETTINGS: Record<string, readonly string[]> = {
  */
 export const SERVER_SET_SETTINGS: Record<string, readonly string[]> = {
   cloud: ['supplied_external_url', 'telemetry_consent_bootstrapped'],
+}
+
+/**
+ * Fields a response shows but a settings write never changes, because their
+ * own endpoint does: the command to use instead, by section and field.
+ */
+export const OWN_COMMAND_SETTINGS: Record<string, Readonly<Record<string, string>>> = {
+  preview_gateway: { enabled: 'temps preview-gateway configure --enable | --disable' },
+}
+
+/**
+ * Refuse a settings file, or a whole section assigned at once, that changes
+ * a field only its own command changes. One that omits the field, or
+ * carries its current value (a file saved from `temps settings get`), is
+ * not a change, so it stays usable.
+ */
+function rejectOwnCommandChanges(current: JsonObject, fromFile: JsonObject, source = 'The settings file'): void {
+  for (const [section, fields] of Object.entries(OWN_COMMAND_SETTINGS)) {
+    const wanted = fromFile[section]
+    if (!isJsonObject(wanted)) continue
+    const now = current[section]
+    for (const [field, command] of Object.entries(fields)) {
+      if (!(field in wanted)) continue
+      const stored = isJsonObject(now) ? now[field] : undefined
+      if (JSON.stringify(wanted[field]) !== JSON.stringify(stored)) {
+        throw new ValidationError(`${source} changes "${section}.${field}", which a settings save does not change. Use: ${command}`)
+      }
+    }
+  }
 }
 
 /** The fields `section` accepts: its schema fields plus write-only ones, or `undefined` for a section with no field list. */

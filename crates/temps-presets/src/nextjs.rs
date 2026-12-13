@@ -327,10 +327,8 @@ WORKDIR /{project_slug}
         }
 
         // Add build variables if present
-        if let Some(vars) = config.build_vars {
-            for var in vars {
-                dockerfile.push_str(&format!("ARG {}\n", var));
-            }
+        for var in config.arg_names() {
+            dockerfile.push_str(&format!("ARG {}\n", var));
         }
 
         // Build command depends on BuildKit availability
@@ -557,6 +555,7 @@ mod tests {
                     build_command: None,
                     output_dir: None,
                     build_vars: None,
+                    build_secrets: None,
                 })
                 .await;
             let script = output
@@ -642,6 +641,7 @@ mod tests {
                 build_command: None,
                 output_dir: None,
                 build_vars: None,
+                build_secrets: None,
                 project_slug: "test-project",
             })
             .await;
@@ -679,6 +679,7 @@ mod tests {
                 build_command: None,
                 output_dir: None,
                 build_vars: None,
+                build_secrets: None,
                 project_slug: "test-project",
             })
             .await;
@@ -716,6 +717,7 @@ mod tests {
                 build_command: None,
                 output_dir: None,
                 build_vars: None,
+                build_secrets: None,
                 project_slug: "test-project",
             })
             .await;
@@ -766,6 +768,7 @@ mod tests {
                 build_command: None,
                 output_dir: None,
                 build_vars: None,
+                build_secrets: None,
                 project_slug: "test-project",
             })
             .await;
@@ -797,6 +800,7 @@ mod tests {
                 build_command: None,
                 output_dir: None,
                 build_vars: None,
+                build_secrets: None,
                 project_slug: "test-project",
             })
             .await;
@@ -828,6 +832,7 @@ mod tests {
                 build_command: None,
                 output_dir: None,
                 build_vars: None,
+                build_secrets: None,
                 project_slug: "test-project",
             })
             .await;
@@ -861,6 +866,7 @@ mod tests {
                 build_command: None,
                 output_dir: None,
                 build_vars: None,
+                build_secrets: None,
                 project_slug: "test-project",
             })
             .await;
@@ -896,6 +902,7 @@ mod tests {
                 build_command: None,
                 output_dir: None,
                 build_vars: None,
+                build_secrets: None,
                 project_slug: "test-project",
             })
             .await;
@@ -923,6 +930,7 @@ mod tests {
                 build_command: Some("bun run build:prod"),
                 output_dir: None,
                 build_vars: None,
+                build_secrets: None,
                 project_slug: "test-project",
             })
             .await;
@@ -952,6 +960,7 @@ mod tests {
                 build_command: None,
                 output_dir: None,
                 build_vars: None,
+                build_secrets: None,
                 project_slug: "test-project",
             })
             .await;
@@ -1052,6 +1061,7 @@ mod tests {
                 build_command: None,
                 output_dir: None,
                 build_vars: None,
+                build_secrets: None,
                 project_slug: "test-project",
             })
             .await
@@ -1285,6 +1295,7 @@ mod tests {
                 build_command: None,
                 output_dir: None,
                 build_vars: None,
+                build_secrets: None,
             })
             .await;
         assert!(output
@@ -1320,6 +1331,7 @@ mod tests {
                     build_command: None,
                     output_dir: None,
                     build_vars: None,
+                    build_secrets: None,
                 })
                 .await;
             let manager = if pnpm { "pnpm" } else { "npm" };
@@ -1363,6 +1375,7 @@ mod tests {
                 build_command: None,
                 output_dir: None,
                 build_vars: None,
+                build_secrets: None,
             })
             .await;
         let sources = output.content.find("COPY . .").unwrap();
@@ -1387,6 +1400,7 @@ mod tests {
                 build_command: None,
                 output_dir: None,
                 build_vars: None,
+                build_secrets: None,
             })
             .await;
         assert!(
@@ -1547,6 +1561,7 @@ mod tests {
                 build_command: None,
                 output_dir: None,
                 build_vars: None,
+                build_secrets: None,
                 project_slug: "nextjs-test",
             })
             .await;

@@ -145,6 +145,8 @@ curl "https://your-temps-instance/api/projects/{project_id}/env-vars?environment
   -H "Authorization: Bearer YOUR_TOKEN"
 ```
 
+The list never contains plaintext. A regular variable's `value` is always `"***"` and a marked secret's is `null`, so listing variables needs only read access to environments. To read values, reveal them one at a time with [Get a single value](#get-a-single-value).
+
 ### Create a variable
 
 ```bash
@@ -180,12 +182,19 @@ curl -X DELETE "https://your-temps-instance/api/projects/{project_id}/env-vars/{
   -H "Authorization: Bearer YOUR_TOKEN"
 ```
 
-### Get a single value
+### Get a single value {{ anchor: true, id: 'get-a-single-value' }}
 
 ```bash
-curl "https://your-temps-instance/api/projects/{project_id}/env-vars/{key}/value" \
+curl "https://your-temps-instance/api/projects/{project_id}/env-vars/{key}/value?var_id={var_id}" \
   -H "Authorization: Bearer YOUR_TOKEN"
 ```
+
+- Revealing a value needs the `secrets:read` or `environments:write` permission.
+- Each reveal is recorded in the audit log as `ENVIRONMENT_VARIABLE_VALUE_REVEALED`, with the key, but never the value.
+- A marked secret is write-only: its reveal answers `403` and its value can't be read back.
+- Pass `var_id` (the `id` from the list) when the same key exists as separate variables in different environments; otherwise the request can answer `409`.
+
+The CLI reveals the same way: `temps environments vars get KEY`, `temps environments vars export` and `temps environments vars list --show-values` each make one audited request per value.
 
 ---
 

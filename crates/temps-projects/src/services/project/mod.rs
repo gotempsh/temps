@@ -14,6 +14,7 @@
 //! - `live_status`: whether each listed project serves a deployment now
 //! - `project_settings`: project, deployment and Compose-security settings updates
 //! - `git_settings`: Git source updates
+//! - `production_branch`: production follows the project branch when it changes
 //! - `source_directory`: project root-directory validation
 //! - `presets`: preset resolution, merging and validation
 //! - `templates`: service-template provenance, runtime and upgrades
@@ -70,6 +71,7 @@ mod live_status;
 mod naming;
 mod pipeline;
 mod presets;
+mod production_branch;
 mod project_settings;
 mod queries;
 mod source_directory;

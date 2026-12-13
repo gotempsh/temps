@@ -1495,23 +1495,54 @@ Temps analytics is designed with privacy in mind and complies with GDPR, CCPA, a
   <Property name="Cookieless Mode">
     Per project: nothing stored on the visitor's device, visitors counted by a daily-rotating hash (see [Cookieless Tracking](#cookieless))
   </Property>
-  <Property name="Anonymization">
-    IP address hashing and anonymization options
+  <Property name="Client addresses">
+    Stored in full, in both identity modes; not hashed, truncated or anonymized. See [What is stored, and for how long](#stored-data)
   </Property>
   <Property name="Data Retention">
-    Configurable retention policies (30/90/180/365 days, or custom)
+    A configurable window per kind of data: events, error events, visitors and stored IP addresses (see [What is stored, and for how long](#stored-data))
   </Property>
   <Property name="Right to Erasure">
-    User data deletion via API or dashboard
+    Request a person's deletion with `POST /projects/{project_id}/analytics/persons/deletions` (see [Deleting a person](#person-deletion))
   </Property>
   <Property name="Data Export">
-    Export user data in JSON/CSV format
+    Export events as CSV with `GET /projects/{project_id}/exports/events.csv`
   </Property>
 </Properties>
 
+### What is stored, and for how long {{ anchor: true, id: 'stored-data' }}
+
+Temps stores each client address in full in the `ip_geolocations` table, together with the location derived from it. Events, visitors, request logs, error events, performance metrics and audit logs point at that row, so an address is kept for as long as anything still points at it. Cookieless mode does not change this: it changes how visitors are counted, not which address is stored.
+
+Set how long each kind of data is kept under **Settings → Metrics collection → Analytics data retention**, or through the `analytics_retention` block of `PUT /api/settings`:
+
+| Setting | Default | What it removes |
+| --- | --- | --- |
+| `events_days` | 365 | Page views and custom events |
+| `error_events_days` | Keep | Individual error occurrences; error groups and their counters stay |
+| `visitor_days` | Keep | Visitors not seen for this many days, and their session replays |
+| `unreferenced_ip_days` | 30 | A stored address once nothing points at it and it has not been looked up for this many days; never sooner than the request-log retention |
+
+Audit logs keep their address for as long as the audit entry exists. With the defaults, visitors and error events are kept until the project is deleted, so the addresses they point at are kept too.
+
+### Deleting a person {{ anchor: true, id: 'person-deletion' }}
+
+`POST /projects/{project_id}/analytics/persons/deletions` with `{"user_id": "..."}` (or `{"visitor_id": ...}`) answers `202 Accepted`: the deletion is queued and runs in the background, so the response does not mean the data is gone. Poll `GET /projects/{project_id}/analytics/persons/deletions/{deletion_id}` with the `id` it returned until `status` reads `completed`. A pass that fails goes back to `pending` and is retried with a backoff; after five failed attempts the deletion reads `failed`, with the last error, and the data was not fully erased. `GET /projects/{project_id}/analytics/persons/deletions` lists every deletion and its status.
+
+What a completed deletion does:
+
+- **Deleted:** the person's visitors, their events, session replays, error events, request logs, request sessions and web-vitals samples, and sent emails addressed only to their `email` trait (see the exception below).
+- **Redacted:** emails also sent to someone else lose the person's address and their opens and clicks; an error group first opened by one of their events loses the title and message taken from it, and the in-app notifications and error alarms that repeated them are deleted. Copies already sent by email, Slack or webhook cannot be recalled.
+- **Kept for accounting, without the person:** revenue records keep amount, currency and time, without the customer reference or payload; AI usage keeps its cost, without the person's tag.
+- **Kept when the trait does not prove whose it is:** mail sent to the person's `email`, and the revenue records of their `customer_ref`, are only erased when your backend set that trait and no other person in the project carries it. When the browser set it, or another person shares it (two people of one company can share a billing customer), those records are kept as they are and the deletion still completes. The deletion's status reports them as `emails_kept` and `customer_refs_kept`: check both, and erase what they count by hand if it is the person's.
+- **Not removed by the deletion:** the stored client address rows (see [What is stored](#stored-data)). One is removed by the `unreferenced_ip_days` sweep once nothing points at it, so an address an audit log entry still points at stays as long as that entry.
+
 ### GDPR Compliance
 
-<CodeGroup title="GDPR Configuration">
+<Note>
+  In the default `persistent` identity mode, the **proxy** sets cookies on the pages it serves, whether or not a page loads the analytics script: `_temps_sid` (30 minutes) on every navigation, renewing the session window, and `_temps_visitor_id` (365 days) whenever the request does not already carry a valid one. The consent example below gates only the JavaScript tracker, not these cookies. To set no identifier before consent, switch the project to [cookieless](#cookieless), which stops the proxy's cookies too.
+</Note>
+
+<CodeGroup title="Consent for the tracker">
 ```typescript {{ title: 'Consent Mode' }}
 import { TempsAnalyticsProvider } from '@temps-sdk/react-analytics';
 
@@ -1520,7 +1551,7 @@ function App() {
 
   return (
     <TempsAnalyticsProvider
-      disabled={!consent} // Only track if user consents
+      disabled={!consent} // Gates the tracker only; see the note above
     >
       <CookieBanner onAccept={() => setConsent(true)} />
       <YourApp />
@@ -1528,22 +1559,9 @@ function App() {
   );
 }
 ```
-
-```yaml {{ title: 'Data Retention' }}
-# config/settings.yml
-analytics:
-  data_retention:
-    pageviews: 365  # days
-    events: 180
-    session_replays: 30
-    performance_metrics: 90
-
-  privacy:
-    anonymize_ip: true
-    respect_dnt: true
-    ip_retention: 7  # days before hashing
-```
 </CodeGroup>
+
+Retention is configured as described in [What is stored, and for how long](#stored-data). Temps has no setting that hashes or truncates stored addresses, and it does not act on the browser's Do Not Track signal.
 
 ### Compliance Features
 

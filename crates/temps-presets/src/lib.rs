@@ -24,6 +24,9 @@ mod mod_rs {
 }
 
 // Re-export main types for easy access
+pub use mod_rs::build_secrets::{
+    generate_dockerfile, mount_build_secrets, mounted_secret_ids, SECRET_MOUNT_SYNTAX,
+};
 pub use mod_rs::docker_compose::{
     list_compose_services, list_compose_services_with_override, render_effective_compose_preview,
     render_effective_compose_preview_with_policy, ComposeParseError, ComposeServicePreview,
@@ -684,6 +687,7 @@ mod tests {
                     build_command: Some("npm run build"),
                     output_dir: Some("dist"),
                     build_vars: None,
+                    build_secrets: None,
                     project_slug: "test-project",
                 })
                 .await;

@@ -121,7 +121,6 @@ export function SecretsSettings({ project }: SecretsSettingsProps) {
   const secrets = secretsQuery.data?.items ?? []
   const editingSecret: ProjectSecretResponse | null =
     secrets.find((s) => s.id === editingSecretId) ?? null
-  const environments = environmentsQuery.data ?? []
   const liveEnvironmentIds = useMemo(
     () =>
       environmentsQuery.data
@@ -225,10 +224,13 @@ export function SecretsSettings({ project }: SecretsSettingsProps) {
       />
 
       <CreateSecretDialog
+        key={project.id}
         open={isCreateOpen}
         onOpenChange={setIsCreateOpen}
         projectId={project.id}
-        environments={environments}
+        environments={environmentsQuery.data}
+        environmentsError={environmentsQuery.isError}
+        retryEnvironments={() => void environmentsQuery.refetch()}
         composeServiceNames={composeServiceNames}
         isComposeProject={isComposeProject}
         onCreated={(key, environmentIds) => {
@@ -383,7 +385,9 @@ interface CreateSecretDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   projectId: number
-  environments: Array<{ id: number; name: string }>
+  environments: Array<{ id: number; name: string }> | undefined
+  environmentsError: boolean
+  retryEnvironments: () => void
   composeServiceNames: string[]
   isComposeProject: boolean
   /** Called with the new secret's key and the environments it was scoped to. */
@@ -408,15 +412,19 @@ function CreateSecretDialog({
   onOpenChange,
   projectId,
   environments,
+  environmentsError,
+  retryEnvironments,
   composeServiceNames,
   isComposeProject,
   onCreated,
 }: CreateSecretDialogProps) {
   const [key, setKey] = useState('')
   const [value, setValue] = useState('')
-  const [environmentIds, setEnvironmentIds] = useState<number[]>(() =>
-    defaultEnvironmentSelection(environments)
-  )
+  // A null draft follows the defaults as the query resolves. An explicit
+  // empty selection means every environment and must survive refetches.
+  const [environmentIds, setEnvironmentIds] = useState<number[] | null>(null)
+  const effectiveEnvironmentIds =
+    environmentIds ?? defaultEnvironmentSelection(environments ?? [])
   const [includeInPreview, setIncludeInPreview] = useState(false)
   // Empty means every service, matching the API. Restricting is opt-in so an
   // untouched form never withholds a secret from the service that needs it.
@@ -424,22 +432,13 @@ function CreateSecretDialog({
   const [keyError, setKeyError] = useState<string | null>(null)
   const [valueError, setValueError] = useState<string | null>(null)
 
-  // Re-sync the default selection when the environments list resolves after
-  // the dialog has already mounted. Only applies before the user has touched
-  // the selection — once they've made an explicit choice, leave it alone.
-  const [hasUserEditedEnvs, setHasUserEditedEnvs] = useState(false)
-  const effectiveEnvironmentIds = hasUserEditedEnvs
-    ? environmentIds
-    : defaultEnvironmentSelection(environments)
-
   const createMutation = useMutation({
     ...createProjectSecretMutation(),
     onSuccess: (_data, request) => {
       onCreated(request.body.key, request.body.environment_ids ?? [])
       setKey('')
       setValue('')
-      setEnvironmentIds(defaultEnvironmentSelection(environments))
-      setHasUserEditedEnvs(false)
+      setEnvironmentIds(null)
       setIncludeInPreview(false)
       setComposeServices([])
       setKeyError(null)
@@ -469,7 +468,7 @@ function CreateSecretDialog({
     } else {
       setValueError(null)
     }
-    if (!ok) return
+    if (!ok || !environments || environmentsError) return
     createMutation.mutate({
       path: { project_id: projectId },
       body: {
@@ -528,7 +527,20 @@ function CreateSecretDialog({
           <div>
             <Label>Environments</Label>
             <div className="mt-2 space-y-2">
-              {environments.length === 0 ? (
+              {environmentsError ? (
+                <div role="alert" className="text-sm text-destructive">
+                  Could not load environments.{' '}
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={retryEnvironments}
+                  >
+                    Retry
+                  </Button>
+                </div>
+              ) : !environments ? (
+                <Skeleton className="h-8 w-full" />
+              ) : environments.length === 0 ? (
                 <p className="text-xs text-muted-foreground">
                   No environments yet — secret will apply to all environments
                   once created.
@@ -542,21 +554,25 @@ function CreateSecretDialog({
                     <Checkbox
                       checked={effectiveEnvironmentIds.includes(env.id)}
                       onCheckedChange={(checked) => {
-                        setHasUserEditedEnvs(true)
-                        setEnvironmentIds((prev) =>
-                          checked
-                            ? [...prev, env.id]
-                            : prev.filter((id) => id !== env.id)
-                        )
+                        setEnvironmentIds((prev) => {
+                          const selected = prev ?? effectiveEnvironmentIds
+                          return checked
+                            ? [...selected, env.id]
+                            : selected.filter((id) => id !== env.id)
+                        })
                       }}
                     />
                     {env.name}
                   </label>
                 ))
               )}
-              <p className="text-xs text-muted-foreground">
-                Leave empty to apply to all environments.
-              </p>
+              {environments &&
+                environments.length > 0 &&
+                !environmentsError && (
+                  <p className="text-xs text-muted-foreground">
+                    Leave empty to apply to all environments.
+                  </p>
+                )}
             </div>
           </div>
           {isComposeProject && composeServiceNames.length === 0 && (
@@ -615,7 +631,13 @@ function CreateSecretDialog({
           </Button>
           <Button
             onClick={validateAndSubmit}
-            disabled={!key || !value || createMutation.isPending}
+            disabled={
+              !key ||
+              !value ||
+              !environments ||
+              environmentsError ||
+              createMutation.isPending
+            }
           >
             {createMutation.isPending ? 'Saving…' : 'Create secret'}
           </Button>
