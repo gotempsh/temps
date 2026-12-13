@@ -47,8 +47,23 @@ test('clamps modification years to the DOS range', () => {
   }
 })
 
-test('a date past the DOS range becomes a valid boundary date', () => {
-  const zip = createZip([{ name: 'a', data: Buffer.from('x'), modified: new Date(2108, 1, 29) }])
-  // local header: time at offset 10, date at offset 12
-  expect(zip.readUInt16LE(12)).toBe(((2107 - 1980) << 9) | (12 << 5) | 31)
+function decode(zip: Buffer): Date {
+  const time = zip.readUInt16LE(10)
+  const date = zip.readUInt16LE(12)
+  const d = new Date(
+    Date.UTC(1980 + (date >> 9), ((date >> 5) & 15) - 1, date & 31, time >> 11, (time >> 5) & 63, (time & 31) * 2)
+  )
+  // a valid calendar date round-trips unchanged
+  expect(d.getUTCDate()).toBe(date & 31)
+  expect(d.getUTCMonth()).toBe(((date >> 5) & 15) - 1)
+  return d
+}
+
+test('dates outside the DOS range become the nearest boundary instant, always valid', () => {
+  const at = (modified: Date) => decode(createZip([{ name: 'a', data: Buffer.from('x'), modified }]))
+  expect(at(new Date(1970, 5, 1)).toISOString()).toBe('1980-01-01T00:00:00.000Z')
+  expect(at(new Date(2108, 1, 29)).toISOString()).toBe('2107-12-31T23:59:58.000Z')
+  expect(at(new Date(2500, 0, 1)).toISOString()).toBe('2107-12-31T23:59:58.000Z')
+  // in range is kept
+  expect(at(new Date(2024, 1, 29, 10, 20, 30)).toISOString()).toBe('2024-02-29T10:20:30.000Z')
 })

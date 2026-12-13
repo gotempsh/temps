@@ -30,3 +30,18 @@ test('an escaped apostrophe in a single-quoted value before a comment', () => {
 test('a trailing backslash in a single-quoted value stays literal before a comment', () => {
   expect(parseEnvFile("P='C:\\' # note\nQ='C:\\'")).toEqual({ P: 'C:\\', Q: 'C:\\' })
 })
+
+test('single quotes: a backslash before the closing quote, with and without a comment', () => {
+  const cases: Array<[string, string]> = [
+    ["P='C:\\' # note", 'C:\\'],
+    ["P='C:\\'", 'C:\\'],
+    ["T='it\\'s fine' # note", "it's fine"],
+    ["T='it\\'s fine'", "it's fine"],
+    ["Q='a\\\\' # c", 'a\\\\'],
+    ["R='\\'", '\\'],
+    ["R='\\' # c", '\\'],
+  ]
+  for (const [line, expected] of cases) {
+    expect(parseEnvFile(line)).toEqual({ [line[0] as string]: expected })
+  }
+})
