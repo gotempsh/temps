@@ -47,6 +47,38 @@ async fn resolve_public_trigger_ref(
         .ok_or(PublicTriggerRefError::Missing(missing))
 }
 
+/// The error for a ref the git provider could not resolve when a pipeline is
+/// triggered. A ref the repository does not have is the caller's mistake (400,
+/// naming the branch or tag they asked for). Any other failure is ours or the
+/// provider's: its raw message can carry internal detail, so it is logged here
+/// and the caller gets a generic message.
+fn ref_lookup_error(
+    project_id: i32,
+    is_tag: bool,
+    lookup_ref: &str,
+    owner: &str,
+    repo: &str,
+    error: &temps_git::services::git_provider_manager::GitProviderManagerError,
+) -> ProjectError {
+    use temps_git::services::git_provider::GitProviderError;
+    use temps_git::services::git_provider_manager::GitProviderManagerError;
+
+    if let GitProviderManagerError::ProviderError(GitProviderError::CommitNotFound { .. }) = error {
+        let kind = if is_tag { "Tag" } else { "Branch" };
+        return ProjectError::InvalidInput(format!(
+            "{kind} '{lookup_ref}' not found in {owner}/{repo}"
+        ));
+    }
+    error!(
+        project_id,
+        git_ref = lookup_ref,
+        repository = %format!("{owner}/{repo}"),
+        error = %error,
+        "Failed to resolve ref on the git provider before triggering the pipeline"
+    );
+    ProjectError::Other("Could not resolve the ref on the git provider; try again".to_string())
+}
+
 impl ProjectService {
     /// Load an active environment under the project the caller authorized.
     pub async fn get_pipeline_environment(
@@ -171,29 +203,14 @@ impl ProjectService {
                     );
                     commit_info.sha
                 }
-                Err(temps_git::services::git_provider_manager::GitProviderManagerError::ProviderError(
-                    temps_git::services::git_provider::GitProviderError::CommitNotFound { .. },
-                )) => {
-                    // Reject up front and name what the user asked for: the
-                    // deployment would otherwise fail later in the clone.
-                    let kind = if tag.is_some() { "Tag" } else { "Branch" };
-                    return Err(ProjectError::InvalidInput(format!(
-                        "{} '{}' not found in {}/{}",
-                        kind, lookup_ref, project.repo_owner, project.repo_name
-                    )));
-                }
                 Err(e) => {
-                    // The provider's raw error can carry internal detail: log
-                    // it here, return a generic message to the caller.
-                    error!(
+                    return Err(ref_lookup_error(
                         project_id,
-                        git_ref = lookup_ref,
-                        repository = %format!("{}/{}", project.repo_owner, project.repo_name),
-                        error = %e,
-                        "Failed to resolve ref on the git provider before triggering the pipeline"
-                    );
-                    return Err(ProjectError::Other(
-                        "Could not resolve the ref on the git provider; try again".to_string(),
+                        tag.is_some(),
+                        lookup_ref,
+                        &project.repo_owner,
+                        &project.repo_name,
+                        &e,
                     ));
                 }
             }
@@ -389,6 +406,46 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    mod ref_lookup_errors {
+        use super::*;
+        use temps_git::services::git_provider::GitProviderError;
+        use temps_git::services::git_provider_manager::GitProviderManagerError;
+
+        #[test]
+        fn a_missing_ref_is_a_400_naming_the_branch_or_tag() {
+            let missing =
+                GitProviderManagerError::ProviderError(GitProviderError::CommitNotFound {
+                    repository: "o/r".into(),
+                    commit_sha: "no-such-branch".into(),
+                });
+            let error = ref_lookup_error(1, false, "no-such-branch", "o", "r", &missing);
+            assert!(
+                matches!(&error, ProjectError::InvalidInput(m) if m == "Branch 'no-such-branch' not found in o/r"),
+                "{error:?}"
+            );
+            let error = ref_lookup_error(1, true, "v9.9.9", "o", "r", &missing);
+            assert!(
+                matches!(&error, ProjectError::InvalidInput(m) if m == "Tag 'v9.9.9' not found in o/r"),
+                "{error:?}"
+            );
+        }
+
+        #[test]
+        fn any_other_lookup_failure_is_generic_and_hides_the_provider_message() {
+            let failure = GitProviderManagerError::ProviderError(GitProviderError::ApiError(
+                "internal-host.example:8443 refused".into(),
+            ));
+            let error = ref_lookup_error(1, false, "main", "o", "r", &failure);
+            let ProjectError::Other(message) = error else {
+                panic!("expected a generic error, got {error:?}");
+            };
+            assert_eq!(
+                message,
+                "Could not resolve the ref on the git provider; try again"
+            );
+        }
     }
 
     // ------------------------------------------------------------------
