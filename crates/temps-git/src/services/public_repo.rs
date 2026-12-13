@@ -553,7 +553,45 @@ impl GitHubPublicProvider {
         checked_rename_target(&self.api_url, original, location)
     }
 
+    /// The request for the single rename-redirect hop: the original request's
+    /// headers (so `Accept: application/vnd.github.sha` survives) on the
+    /// validated `target`. The original `Authorization` is dropped and the
+    /// configured token is attached only when `target` is on the API origin
+    /// ([`checked_rename_target`] already guarantees it; this keeps the
+    /// credential from ever leaving that host even if the check is loosened).
+    fn redirect_hop_request(
+        &self,
+        target: String,
+        mut headers: reqwest::header::HeaderMap,
+    ) -> reqwest::RequestBuilder {
+        headers.remove(reqwest::header::AUTHORIZATION);
+        let request = self.client.get(&target).headers(headers);
+        let same_host = url::Url::parse(&target)
+            .ok()
+            .zip(url::Url::parse(&self.api_url).ok())
+            .is_some_and(|(target, api)| {
+                target.scheme() == api.scheme()
+                    && target.host_str() == api.host_str()
+                    && target.port_or_known_default() == api.port_or_known_default()
+            });
+        if same_host {
+            self.auth_request(request)
+        } else {
+            request
+        }
+    }
+
     /// Send an HTTP request with retry logic for transient failures.
+    ///
+    /// Renamed repositories: every lookup of this provider (repository,
+    /// branch, tag, commit, tree, file, directory) goes through here and
+    /// follows the rename redirect on its own, with its original headers. The
+    /// stored `owner/name` therefore keeps working for each later call without
+    /// carrying the canonical identity from the first redirect into the next
+    /// request: the callers (branch handler, public pipeline) hold only the
+    /// stored name, and rewriting it per call would add a second source of
+    /// truth that can go stale. Persisting the new name is a separate,
+    /// user-visible change to the project and is deliberately not done here.
     async fn send_with_retry<F>(
         &self,
         mut build_request: F,
@@ -572,19 +610,21 @@ impl GitHubPublicProvider {
                         .try_clone()
                         .and_then(|request| request.build().ok())
                         .filter(|built| built.method() == reqwest::Method::GET)
-                        .map(|built| built.url().clone());
+                        .map(|built| (built.url().clone(), built.headers().clone()));
                     let mut response = request.send().await.map_err(Self::map_error)?;
 
                     // GitHub answers a renamed or transferred repository with
                     // a 301/308 to `/repositories/{id}` on the same API host.
                     // Follow that single hop; any other redirect target is
                     // refused (see the client's redirect policy).
-                    if let Some(target) = original
-                        .as_ref()
-                        .and_then(|original| self.rename_redirect_target(original, &response))
+                    if let Some((target, headers)) =
+                        original.as_ref().and_then(|(original, headers)| {
+                            self.rename_redirect_target(original, &response)
+                                .map(|target| (target, headers.clone()))
+                        })
                     {
                         response = self
-                            .auth_request(self.client.get(target))
+                            .redirect_hop_request(target, headers)
                             .send()
                             .await
                             .map_err(Self::map_error)?;
@@ -2914,6 +2954,103 @@ mod tests {
             .is_none());
         found.assert_async().await;
         missing.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn github_rename_redirect_hop_keeps_the_sha_media_type_for_tag_and_commit_lookups() {
+        let mut server = mockito::Server::new_async().await;
+        let base = server.url();
+        let mut mocks = Vec::new();
+        let commit_id = format!("abcdef0{}", "1".repeat(33));
+        for (old, new, answer) in [
+            (
+                "/repos/example/old/commits/refs/tags/v1",
+                "/repositories/9/commits/refs/tags/v1",
+                TAG_COMMIT.to_string(),
+            ),
+            (
+                "/repos/example/old/commits/abcdef0",
+                "/repositories/9/commits/abcdef0",
+                commit_id.clone(),
+            ),
+        ] {
+            mocks.push(
+                server
+                    .mock("GET", old)
+                    .with_status(301)
+                    .with_header("location", &format!("{base}{new}"))
+                    .expect(1)
+                    .create_async()
+                    .await,
+            );
+            // Without the Accept header GitHub answers JSON, not a bare id.
+            mocks.push(
+                server
+                    .mock("GET", new)
+                    .match_header("accept", "application/vnd.github.sha")
+                    .match_header("authorization", "token token")
+                    .with_status(200)
+                    .with_body(format!("{answer}\n"))
+                    .expect(1)
+                    .create_async()
+                    .await,
+            );
+        }
+        let provider = GitHubPublicProvider::with_token_and_api_url("token".to_string(), base);
+
+        assert_eq!(
+            provider
+                .get_tag_commit("example", "old", "v1")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(TAG_COMMIT)
+        );
+        assert_eq!(
+            provider
+                .get_commit_sha("example", "old", "abcdef0")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(commit_id.as_str())
+        );
+        for mock in &mocks {
+            mock.assert_async().await;
+        }
+    }
+
+    #[test]
+    fn redirect_hop_request_keeps_headers_and_never_sends_the_token_to_another_host() {
+        let provider = GitHubPublicProvider::with_token_and_api_url(
+            "secret".to_string(),
+            "https://api.example.test".to_string(),
+        );
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::ACCEPT,
+            reqwest::header::HeaderValue::from_static("application/vnd.github.sha"),
+        );
+        headers.insert(
+            reqwest::header::AUTHORIZATION,
+            reqwest::header::HeaderValue::from_static("token stale"),
+        );
+
+        let same = provider
+            .redirect_hop_request(
+                "https://api.example.test/repositories/1".into(),
+                headers.clone(),
+            )
+            .build()
+            .unwrap();
+        assert_eq!(same.headers()["accept"], "application/vnd.github.sha");
+        assert_eq!(same.headers()["authorization"], "token secret");
+
+        let other = provider
+            .redirect_hop_request("https://other.example.test/repositories/1".into(), headers)
+            .build()
+            .unwrap();
+        assert_eq!(other.headers()["accept"], "application/vnd.github.sha");
+        assert!(other.headers().get("authorization").is_none());
     }
 
     #[tokio::test]
