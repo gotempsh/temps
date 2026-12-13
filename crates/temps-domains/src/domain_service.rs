@@ -2138,17 +2138,24 @@ impl DomainService {
             let mut wildcards: Vec<String> = by_base_name.iter().map(|(_, w)| w.clone()).collect();
             wildcards.sort();
             wildcards.dedup();
+            // Only an unexpired certificate covers the base name: an expired
+            // (or undated) one must not stop the apex getting its own order,
+            // which is what happened before the base-name rule existed.
+            let now = Utc::now();
             let certificates: std::collections::HashMap<String, String> = domains::Entity::find()
                 .select_only()
                 .column(domains::Column::Domain)
                 .column(domains::Column::Certificate)
+                .column(domains::Column::ExpirationTime)
                 .filter(domains::Column::Domain.is_in(wildcards))
                 .filter(domains::Column::Certificate.is_not_null())
                 .filter(domains::Column::PrivateKey.is_not_null())
-                .into_tuple::<(String, String)>()
+                .into_tuple::<(String, String, Option<DateTime<Utc>>)>()
                 .all(self.db.as_ref())
                 .await?
                 .into_iter()
+                .filter(|(_, _, expires)| expires.is_some_and(|at| at > now))
+                .map(|(domain, pem, _)| (domain, pem))
                 .collect();
             for (host, wildcard) in by_base_name {
                 let lists_host = certificates.get(&wildcard).is_some_and(|pem| {
@@ -4046,8 +4053,24 @@ mod tests {
             .is_empty());
     }
 
-    /// Seed a served row whose certificate lists `names`.
+    /// Seed a served row whose certificate lists `names`, valid for 60 days.
     async fn insert_served_cert_listing(db: &DatabaseConnection, domain: &str, names: &[&str]) {
+        insert_served_cert_listing_expiring(
+            db,
+            domain,
+            names,
+            Some(Utc::now() + Duration::days(60)),
+        )
+        .await;
+    }
+
+    /// Seed a served row whose certificate lists `names` and expires at `expires`.
+    async fn insert_served_cert_listing_expiring(
+        db: &DatabaseConnection,
+        domain: &str,
+        names: &[&str],
+        expires: Option<DateTime<Utc>>,
+    ) {
         let issued = rcgen::generate_simple_self_signed(
             names
                 .iter()
@@ -4063,6 +4086,7 @@ mod tests {
             status: Set("active".to_string()),
             is_wildcard: Set(domain.starts_with("*.")),
             verification_method: Set("dns-01".to_string()),
+            expiration_time: Set(expires),
             created_at: Set(now),
             updated_at: Set(now),
             ..Default::default()
@@ -4108,6 +4132,53 @@ mod tests {
         assert!(covered.contains("web.example.com"));
         assert!(!covered.contains("example.net"));
         assert!(!covered.contains("example.org"));
+    }
+
+    /// An expired (or undated) wildcard certificate that lists the base name
+    /// does not cover it, so on-demand TLS still orders the apex its own
+    /// certificate, as it did before the base-name rule.
+    #[tokio::test]
+    async fn test_find_covered_hostnames_ignores_an_expired_base_name_listing() {
+        let Some((service, db, _guard)) = on_demand_service(OnDemandMockMode::ImmediateCert).await
+        else {
+            return;
+        };
+        insert_served_cert_listing_expiring(
+            db.as_ref(),
+            "*.example.com",
+            &["*.example.com", "example.com"],
+            Some(Utc::now() - Duration::days(1)),
+        )
+        .await;
+        insert_served_cert_listing_expiring(
+            db.as_ref(),
+            "*.example.net",
+            &["*.example.net", "example.net"],
+            None,
+        )
+        .await;
+        insert_served_cert_listing(
+            db.as_ref(),
+            "*.example.org",
+            &["*.example.org", "example.org"],
+        )
+        .await;
+
+        let hosts: Vec<String> = ["example.com", "example.net", "example.org"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let covered = service
+            .find_covered_hostnames(&hosts)
+            .await
+            .expect("coverage query should succeed");
+
+        assert!(!covered.contains("example.com"), "expired listing");
+        assert!(!covered.contains("example.net"), "undated listing");
+        assert!(
+            covered.contains("example.org"),
+            "valid listing still covers"
+        );
     }
 
     #[tokio::test]
