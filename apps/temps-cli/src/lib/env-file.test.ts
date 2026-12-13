@@ -23,30 +23,45 @@ test('an inline comment after an empty value leaves it empty', () => {
   expect(parseEnvFile('EMPTY= # note\nHASH=#abc')).toEqual({ EMPTY: '', HASH: '#abc' })
 })
 
-test('an escaped apostrophe in a single-quoted value before a comment', () => {
-  expect(parseEnvFile("T='it\\'s fine' # note")).toEqual({ T: "it's fine" })
-})
 
-test('a trailing backslash in a single-quoted value stays literal before a comment', () => {
-  expect(parseEnvFile("P='C:\\' # note\nQ='C:\\'")).toEqual({ P: 'C:\\', Q: 'C:\\' })
-})
+// [line, expected value]. Rules: see `scanQuoted` in env-file.ts.
+const QUOTING: Array<[string, string]> = [
+  ["T=\"msg \\\"x\\\" # y\"", "msg \"x\" # y"],
+  ["T=\"say \\\" # tag\"", "say \" # tag"],
+  ["T=\"say \\\" # tag\" # real comment", "say \" # tag"],
+  ["T=\"a\\nb\"", "a\nb"],
+  ["W=\"a\" # c", "a"],
+  ["W=\"a # b\" # c", "a # b"],
+  ["P=\"C:\\\" # note", "\"C:\\\" # note"],
+  ["P='C:\\' # note", "C:\\"],
+  ["P='C:\\'", "C:\\"],
+  ["Q='a\\\\' # c", "a\\\\"],
+  ["R='\\'", "\\"],
+  ["T='say \\' # tag'", "say \\"],
+  ["T='a # b' # c", "a # b"],
+  ["T='it\\'s fine' # note", "'it\\'s fine' # note"],
+  ["A='it\\'s' # it's a comment", "'it\\'s' # it's a comment"],
+  ["T='it\\'s fine'", "it's fine"],
+  ["X='a'b' # c", "'a'b' # c"],
+  ["Y='unterminated", "'unterminated"],
+  ["Z='a' b", "'a' b"],
+  ["V=it's", "it's"],
+  ["EMPTY= # note", ""],
+  ["HASH=#abc", "#abc"],
+  ["U=http://h/#frag", "http://h/#frag"],
+  ["PW=pa#ss word # c", "pa#ss word"],
+]
 
-test('single quotes: a backslash before the closing quote, with and without a comment', () => {
-  const cases: Array<[string, string]> = [
-    ["P='C:\\' # note", 'C:\\'],
-    ["P='C:\\'", 'C:\\'],
-    ["T='it\\'s fine' # note", "it's fine"],
-    ["T='it\\'s fine'", "it's fine"],
-    ["Q='a\\\\' # c", 'a\\\\'],
-    ["R='\\'", '\\'],
-    ["R='\\' # c", '\\'],
-    ['T="say \\" # tag"', 'say " # tag'],
-    ["T='it\\'s' # it's", "it's"],
-    ['P="C:\\" # note', 'C:\\'],
-    ['P="C:\\"', 'C:\\'],
-    ['T="say \\"hi\\"" # c', 'say "hi"'],
-  ]
-  for (const [line, expected] of cases) {
-    expect(parseEnvFile(line)).toEqual({ [line[0] as string]: expected })
+test('quoting and inline comments (table)', () => {
+  for (const prefix of ['', 'export ']) {
+    for (const eol of ['', '\r']) {
+      for (const [line, expected] of QUOTING) {
+        const name = line.slice(0, line.indexOf('='))
+        expect({ line, parsed: parseEnvFile(`${prefix}${line}${eol}\n`) }).toEqual({
+          line,
+          parsed: { [name]: expected },
+        })
+      }
+    }
   }
 })

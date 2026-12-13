@@ -9,32 +9,38 @@ import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 
 /**
- * The leading quoted token of `value`, or null. The value ends at a matching
- * quote followed only by whitespace and an optional `# comment`. A quote
- * preceded by a backslash is an escape (`"say \" # tag"` keeps its interior
- * quote) unless no unescaped closing quote follows, in which case the
- * backslash is literal and the first such quote closes (`'C:\' # c` -> `C:\`).
- * Genuinely ambiguous text such as `'C:\' # it's` reads the later quote as the
- * closing one.
+ * Single-pass scanner for a quoted right-hand side. Returns the decoded value,
+ * or null when `rhs` is not a closed quoted value followed by only whitespace
+ * and an optional `# comment` (the caller then keeps `rhs` raw).
+ *
+ * - Double quotes: a backslash escapes the next character, so `\"` never
+ *   closes the value; it closes at the first unescaped `"`. `\n`, `\"` and
+ *   `\'` are decoded, any other backslash pair is kept as written.
+ *   Limitation: `"C:\" # c` is unterminated (the backslash escapes the quote)
+ *   and stays raw.
+ * - Single quotes (dotenv/shell semantics): contents are literal, there are
+ *   no escapes, and the value closes at the first `'`. So `'C:\' # c` is
+ *   `C:\`, and `\'` does not escape: `'it\'s fine' # c` is not closed
+ *   cleanly and stays raw. (`'C:\'` and `'it\'s'` cannot both be supported.)
  */
-function closedQuoted(value: string): string | null {
-  const quote = value[0]
+function scanQuoted(rhs: string): string | null {
+  const quote = rhs[0]
   if (quote !== '"' && quote !== "'") return null
-  let firstClosing: number | null = null
-  let backslashes = 0
-  for (let i = 1; i < value.length; i++) {
-    const c = value[i]
-    if (c === '\\') {
-      backslashes++
-      continue
+  let out = ''
+  for (let i = 1; i < rhs.length; i++) {
+    const c = rhs[i] as string
+    if (quote === '"' && c === '\\') {
+      const next = rhs[i + 1]
+      if (next === undefined) return null
+      out += next === 'n' ? '\n' : next === '"' || next === "'" ? next : c + next
+      i++
+    } else if (c === quote) {
+      return /^\s*(#.*)?$/.test(rhs.slice(i + 1)) ? out : null
+    } else {
+      out += c
     }
-    const escaped = backslashes % 2 === 1
-    backslashes = 0
-    if (c !== quote || !/^\s*(#.*)?$/.test(value.slice(i + 1))) continue
-    if (!escaped) return value.slice(0, i + 1)
-    firstClosing ??= i
   }
-  return firstClosing === null ? null : value.slice(0, firstClosing + 1)
+  return null
 }
 
 /**
@@ -63,27 +69,27 @@ export function parseEnvFile(content: string): Record<string, string> {
     // `KEY= # note`: whitespace then `#` is a comment on an empty value
     if (value.startsWith('#') && /^\s/.test(rawValue)) value = ''
 
-    // Quoted value, optionally followed by an inline comment. The value ends
-    // at the first matching quote that is followed only by whitespace and an
-    // optional `# comment`; see `closedQuoted` for how escapes are read.
-    const quoted = closedQuoted(value)
-    if (quoted) {
+    // Quoted value (optionally followed by an inline comment); see `scanQuoted`.
+    const quoted = scanQuoted(value)
+    if (quoted !== null) {
       value = quoted
-    } else if (!/^["']/.test(value)) {
-      // Unquoted value: ` #` starts an inline comment
-      value = value.replace(/\s+#.*$/, '')
-    }
-
-    // Handle quoted values
-    if (
-      (value.startsWith('"') && value.endsWith('"')) ||
-      (value.startsWith("'") && value.endsWith("'"))
-    ) {
-      value = value
-        .slice(1, -1)
-        .replace(/\\n/g, '\n')
-        .replace(/\\"/g, '"')
-        .replace(/\\'/g, "'")
+    } else {
+      if (!/^["']/.test(value)) {
+        // Unquoted value: ` #` starts an inline comment
+        value = value.replace(/\s+#.*$/, '')
+      }
+      // Raw fallback keeps the long-standing handling of a value that merely
+      // starts and ends with the same quote.
+      if (
+        (value.startsWith('"') && value.endsWith('"')) ||
+        (value.startsWith("'") && value.endsWith("'"))
+      ) {
+        value = value
+          .slice(1, -1)
+          .replace(/\\n/g, '\n')
+          .replace(/\\"/g, '"')
+          .replace(/\\'/g, "'")
+      }
     }
 
     variables[key.trim()] = value
