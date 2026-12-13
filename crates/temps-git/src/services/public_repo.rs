@@ -485,6 +485,34 @@ impl GitHubPublicProvider {
         }
     }
 
+    /// The `Location` of a GitHub rename redirect worth following: a 301 or
+    /// 308 whose target is `{api_url}/repositories/{id}...` on the same
+    /// origin as this client's API. Anything else (another host, another
+    /// path, a 302) is not followed, so the SSRF guard of the disabled
+    /// redirect policy and the auth header stay confined to the API host.
+    fn rename_redirect_target(&self, response: &reqwest::Response) -> Option<String> {
+        if !matches!(
+            response.status(),
+            reqwest::StatusCode::MOVED_PERMANENTLY | reqwest::StatusCode::PERMANENT_REDIRECT
+        ) {
+            return None;
+        }
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)?
+            .to_str()
+            .ok()?;
+        let prefix = format!("{}/repositories/", self.api_url.trim_end_matches('/'));
+        let rest = location.strip_prefix(&prefix)?;
+        // Only a numeric repository id, then an optional sub-path: no
+        // userinfo, no `..` segments.
+        let id = rest.split(['/', '?']).next()?;
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) || rest.contains("..") {
+            return None;
+        }
+        Some(location.to_string())
+    }
+
     /// Send an HTTP request with retry logic for transient failures.
     async fn send_with_retry<F>(
         &self,
@@ -499,7 +527,19 @@ impl GitHubPublicProvider {
             .retry(|| {
                 let request = self.auth_request(build_request());
                 async move {
-                    let response = request.send().await.map_err(Self::map_error)?;
+                    let mut response = request.send().await.map_err(Self::map_error)?;
+
+                    // GitHub answers a renamed or transferred repository with
+                    // a 301/308 to `/repositories/{id}` on the same API host.
+                    // Follow that single hop; any other redirect target is
+                    // refused (see the client's redirect policy).
+                    if let Some(target) = self.rename_redirect_target(&response) {
+                        response = self
+                            .auth_request(self.client.get(target))
+                            .send()
+                            .await
+                            .map_err(Self::map_error)?;
+                    }
 
                     let status = response.status();
                     if status.is_server_error() {
@@ -1977,6 +2017,71 @@ mod tests {
         let deserialized: PublicRepoInfo = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized.owner, "facebook");
         assert_eq!(deserialized.stars, 200000);
+    }
+
+    fn renamed_repository_body() -> String {
+        serde_json::json!({
+            "name": "new-name",
+            "full_name": "example/new-name",
+            "description": null,
+            "default_branch": "main",
+            "language": "Rust",
+            "stargazers_count": 0,
+            "forks_count": 0,
+            "private": false,
+            "owner": { "login": "example" }
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn github_repository_lookup_follows_rename_redirect_on_same_api_host() {
+        let mut server = mockito::Server::new_async().await;
+        let moved = server
+            .mock("GET", "/repos/example/old-name")
+            .with_status(301)
+            .with_header("location", &format!("{}/repositories/4242", server.url()))
+            .create_async()
+            .await;
+        let target = server
+            .mock("GET", "/repositories/4242")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(renamed_repository_body())
+            .create_async()
+            .await;
+        let provider =
+            GitHubPublicProvider::with_token_and_api_url("token".to_string(), server.url());
+
+        let info = provider
+            .get_repository("example", "old-name")
+            .await
+            .expect("a rename redirect on the API host is followed");
+
+        assert_eq!(info.name, "new-name");
+        moved.assert_async().await;
+        target.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn github_repository_lookup_refuses_redirect_to_another_host() {
+        let mut server = mockito::Server::new_async().await;
+        let moved = server
+            .mock("GET", "/repos/example/old-name")
+            .with_status(301)
+            .with_header("location", "http://169.254.169.254/repositories/1")
+            .create_async()
+            .await;
+        let provider =
+            GitHubPublicProvider::with_token_and_api_url("token".to_string(), server.url());
+
+        let error = provider
+            .get_repository("example", "old-name")
+            .await
+            .expect_err("a redirect off the API host must not be followed");
+
+        assert!(matches!(error, PublicRepoError::ApiError(_)), "{error:?}");
+        moved.assert_async().await;
     }
 
     #[tokio::test]
