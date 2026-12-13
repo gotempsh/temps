@@ -10,7 +10,7 @@ import { resolve } from 'node:path'
 
 /**
  * Parse a .env file content string into a key-value record.
- * Supports: comments (#), empty lines, KEY=VALUE, single/double quoted values,
+ * Supports: comments (#), inline comments, `export ` prefix, empty lines, KEY=VALUE, single/double quoted values,
  * escape sequences (\n, \", \').
  */
 export function parseEnvFile(content: string): Record<string, string> {
@@ -23,13 +23,23 @@ export function parseEnvFile(content: string): Record<string, string> {
     if (!trimmed || trimmed.startsWith('#')) continue
 
     // Parse KEY=VALUE
-    const match = trimmed.match(/^([^=]+)=(.*)$/)
+    // An optional shell-style `export ` prefix is not part of the name.
+    const match = trimmed.replace(/^export\s+/, '').match(/^([^=]+)=(.*)$/)
     if (!match) continue
 
     const [, key, rawValue] = match
     if (!key || rawValue === undefined) continue
 
     let value = rawValue.trim()
+
+    // Quoted value followed by an inline comment: KEY="a b" # note
+    const quoted = value.match(/^("(?:[^"\\]|\\.)*"|'[^']*')\s*(?:#.*)?$/)
+    if (quoted?.[1]) {
+      value = quoted[1]
+    } else if (!/^["']/.test(value)) {
+      // Unquoted value: ` #` starts an inline comment
+      value = value.replace(/\s+#.*$/, '')
+    }
 
     // Handle quoted values
     if (

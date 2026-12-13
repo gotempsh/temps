@@ -2,10 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { existsSync, statSync } from 'node:fs'
-import { lstat, mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
+import { lstat, readFile, readdir, stat } from 'node:fs/promises'
 import { basename, join, resolve } from 'node:path'
-import { tmpdir } from 'node:os'
-import { spawn } from 'node:child_process'
 import {
   createProject,
   deleteProject,
@@ -22,6 +20,7 @@ import { client, normalizeApiUrl, setupClient } from '../../lib/api-client.js'
 import { watchDeployment } from '../../lib/deployment-watcher.jsx'
 import { failSpinner, startSpinner, succeedSpinner } from '../../ui/spinner.js'
 import { info, success, warning } from '../../ui/output.js'
+import { createZip, type ZipEntry } from '../../lib/zip.js'
 import { isIgnored, parseIgnoreFile, type IgnoreRule } from '../../lib/ignore-rules.js'
 
 interface DropOptions {
@@ -119,8 +118,8 @@ export async function collectDropFiles(
       } else if (isDirectory) {
         await walk(path, rules)
       } else if (/[\r\n]/.test(path)) {
-        // zip reads its file list one name per line and also splits on a
-        // carriage return, so such a name could smuggle in a file left out.
+        // Kept out of archives: such a name is almost always a mistake and
+        // some extractors and tools split on line breaks.
         throw new Error(`Drop cannot package a file whose name contains a line break: ${JSON.stringify(path)}`)
       } else {
         files.push(path)
@@ -138,32 +137,17 @@ export async function zipDirectory(
   if (files.length === 0) {
     throw new Error(`Nothing to upload in ${directory}: every file is ignored or never uploaded`)
   }
-  const temporaryDirectory = await mkdtemp(join(tmpdir(), 'temps-drop-'))
-  const archivePath = join(temporaryDirectory, 'source.zip')
-  try {
-    await new Promise<void>((resolvePromise, reject) => {
-      // `-@` reads the file list from stdin; `-nw` takes every name literally
-      // (no wildcard expansion), so a file named `a*b` is just that file.
-      const child = spawn('zip', ['-q', '-nw', archivePath, '-@'], {
-        cwd: directory,
-        stdio: ['pipe', 'ignore', 'ignore'],
-      })
-      child.once('error', reject)
-      child.once('exit', (code) => {
-        if (code === 0) resolvePromise()
-        else reject(new Error(`zip exited with status ${code ?? 'unknown'}`))
-      })
-      child.stdin.end(files.map((file) => `${file}\n`).join(''))
+  const entries: ZipEntry[] = []
+  for (const file of files) {
+    const metadata = await stat(join(directory, file))
+    entries.push({
+      name: file,
+      data: await readFile(join(directory, file)),
+      mode: metadata.mode,
+      modified: metadata.mtime,
     })
-    return {
-      data: await readFile(archivePath),
-      skipped,
-      cleanup: () => rm(temporaryDirectory, { recursive: true, force: true }),
-    }
-  } catch (error) {
-    await rm(temporaryDirectory, { recursive: true, force: true })
-    throw error
   }
+  return { data: createZip(entries), skipped, cleanup: async () => {} }
 }
 
 /** One line per left-out entry, capped so a huge ignored tree does not flood the terminal. */

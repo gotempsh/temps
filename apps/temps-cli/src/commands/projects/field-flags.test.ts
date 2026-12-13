@@ -101,3 +101,35 @@ describe('projects git request fields', () => {
     })
   })
 })
+
+describe('projects create --is-public-repo', () => {
+  const presets = { presets: [{ slug: 'nixpacks-node' }, { slug: 'nextjs' }], total: 2 }
+
+  test('creates the project from the clone URL without a git connection', async () => {
+    const run = await runWithApi(
+      registerProjectsCommands,
+      ['projects', 'create', '-n', 'demo', '--repo', 'acme/web', '--branch', 'main', '--preset', 'nixpacks-node', '--is-public-repo', '-y'],
+      { 'GET /presets': presets, 'POST /projects': project },
+    )
+    expect(run.error).toBeUndefined()
+    expect(run.requests.some((r) => r.includes('git/connections') || r.includes('/git'))).toBe(false)
+    expect(run.bodies.find((b) => b.request.startsWith('POST /projects'))?.body).toMatchObject({
+      repo_owner: 'acme',
+      repo_name: 'web',
+      git_url: 'https://github.com/acme/web.git',
+      is_public_repo: true,
+      preset: 'nixpacks-node',
+    })
+  })
+
+  test('rejects a preset the server does not list, naming the valid ones', async () => {
+    const run = await runWithApi(
+      registerProjectsCommands,
+      ['projects', 'create', '-n', 'demo', '--repo', 'acme/web', '--preset', 'nodejs', '--is-public-repo', '-y'],
+      { 'GET /presets': presets },
+    )
+    expect(run.exitCode).toBe(1)
+    expect(run.requests).toEqual(['GET /presets'])
+    expect(run.stderr + run.stdout).toContain('nixpacks-node')
+  })
+})
