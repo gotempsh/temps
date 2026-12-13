@@ -269,11 +269,14 @@ fn plan_custom_dockerfile_build_args(
     opted_in: &[String],
 ) -> CustomDockerfileBuildArgs {
     use temps_deployer::build_protocol::{
-        dockerfile_build_arg_names, dockerfile_final_image_arg_names, dockerfile_secret_mount_ids,
+        dockerfile_declared_arg_names, dockerfile_final_image_arg_names,
+        dockerfile_secret_mount_ids,
     };
     let is_setting = |name: &str| name.to_ascii_uppercase().starts_with("BUILDKIT_");
     let in_final_image = dockerfile_final_image_arg_names(dockerfile);
-    let declared = dockerfile_build_arg_names(dockerfile);
+    // Heredoc bodies are data: `ARG API_KEY` copied into a file declares
+    // nothing, and counting it would pass the secret anyway.
+    let declared = dockerfile_declared_arg_names(dockerfile);
     let mut plan = CustomDockerfileBuildArgs {
         unreadable: in_final_image.is_none(),
         ..Default::default()
@@ -5121,6 +5124,20 @@ mod tests {
         assert_eq!(plan.not_declared, vec!["API_KEY", "DATABASE_URL"]);
         assert!(plan.withheld.is_empty());
         assert!(plan.opted_in.is_empty());
+        assert!(!plan.unreadable);
+    }
+
+    /// Issue #2408: an `ARG` line inside a heredoc body is copied text, not a
+    /// declaration, so the secret is still not passed.
+    #[test]
+    fn custom_dockerfile_heredoc_text_is_not_a_declaration() {
+        let plan = custom_dockerfile_plan(
+            "# syntax=docker/dockerfile:1\nFROM scratch\nCOPY <<EOF /example.txt\nARG API_KEY\nEOF\n",
+            &[],
+            &[],
+        );
+        assert_eq!(plan.not_declared, vec!["API_KEY", "DATABASE_URL"]);
+        assert!(plan.withheld.is_empty());
         assert!(!plan.unreadable);
     }
 
