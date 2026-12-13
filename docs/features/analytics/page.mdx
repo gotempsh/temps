@@ -1530,9 +1530,10 @@ Audit logs keep their address for as long as the audit entry exists. With the de
 
 What a completed deletion does:
 
-- **Deleted:** the person's visitors, their events, session replays, error events, request logs, request sessions, web-vitals samples, and sent emails addressed only to their `email` trait.
-- **Redacted:** emails also sent to someone else lose the person's address and their opens and clicks; an error group first opened by one of their events loses the title and message taken from it, and the in-app notifications that repeated them are deleted.
+- **Deleted:** the person's visitors, their events, session replays, error events, request logs, request sessions and web-vitals samples, and sent emails addressed only to their `email` trait (see the exception below).
+- **Redacted:** emails also sent to someone else lose the person's address and their opens and clicks; an error group first opened by one of their events loses the title and message taken from it, and the in-app notifications and error alarms that repeated them are deleted. Copies already sent by email, Slack or webhook cannot be recalled.
 - **Kept for accounting, without the person:** revenue records keep amount, currency and time, without the customer reference or payload; AI usage keeps its cost, without the person's tag.
+- **Kept when the trait does not prove whose it is:** mail sent to the person's `email`, and the revenue records of their `customer_ref`, are only erased when your backend set that trait and no other person in the project carries it. When the browser set it, or another person shares it (two people of one company can share a billing customer), those records are kept as they are and the deletion still completes. The deletion's status reports them as `emails_kept` and `customer_refs_kept`: check both, and erase what they count by hand if it is the person's.
 - **Not removed by the deletion:** the stored client address rows (see [What is stored](#stored-data)). One is removed by the `unreferenced_ip_days` sweep once nothing points at it, so an address an audit log entry still points at stays as long as that entry.
 
 ### GDPR Compliance
