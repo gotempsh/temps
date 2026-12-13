@@ -371,7 +371,7 @@ pub async fn list_emails(
         data,
         total,
         page: query.page.unwrap_or(1),
-        page_size: query.page_size.unwrap_or(20),
+        page_size: temps_core::pagination::clamp_page_size(query.page_size),
     };
 
     Ok(Json(response))

@@ -3493,8 +3493,8 @@ fn event_property_keys_are_limited_to_sdk_shaped_names() {
 #[test]
 fn limit_and_offset_are_bounded_before_reaching_sql() {
     assert_eq!(bounded_limit(None, 50, 100), 50);
-    assert_eq!(bounded_limit(Some(-1), 50, 100), 1);
-    assert_eq!(bounded_limit(Some(0), 50, 100), 1);
+    assert_eq!(bounded_limit(Some(-1), 50, 100), 0);
+    assert_eq!(bounded_limit(Some(0), 50, 100), 0);
     assert_eq!(bounded_limit(Some(7), 50, 100), 7);
     assert_eq!(bounded_limit(Some(i32::MAX), 50, 100), 100);
     assert_eq!(bounded_offset(None), 0);

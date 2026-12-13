@@ -305,13 +305,12 @@ const PAGE_VISITORS_SESSION_LOOKAHEAD_MINUTES: i64 = 30;
 /// retention removes those sessions' events.
 const ANALYTICS_ROW_CLOCK_SLACK_HOURS: i32 = 24;
 
-/// `ts` minus [`ANALYTICS_ROW_CLOCK_SLACK_HOURS`], saturated at the minimum
-/// timestamp.
 /// A caller-supplied `limit` for a SQL `LIMIT`: `default` when absent,
-/// otherwise within `1..=max`. A negative value is rejected by Postgres
-/// ("LIMIT must not be negative"), so it never reaches the query.
+/// otherwise within `0..=max` (`LIMIT 0` is valid and returns no rows, which
+/// callers have always been able to ask for). A negative value is rejected by
+/// Postgres ("LIMIT must not be negative"), so it never reaches the query.
 fn bounded_limit(limit: Option<i32>, default: i32, max: i32) -> i32 {
-    limit.unwrap_or(default).clamp(1, max)
+    limit.unwrap_or(default).clamp(0, max)
 }
 
 /// A caller-supplied `offset` for a SQL `OFFSET`: 0 when absent or negative.
@@ -319,6 +318,8 @@ fn bounded_offset(offset: Option<i32>) -> i32 {
     offset.unwrap_or(0).max(0)
 }
 
+/// `ts` minus [`ANALYTICS_ROW_CLOCK_SLACK_HOURS`], saturated at the minimum
+/// timestamp.
 fn earliest_row_time(ts: UtcDateTime) -> UtcDateTime {
     ts.checked_sub_signed(chrono::Duration::hours(i64::from(
         ANALYTICS_ROW_CLOCK_SLACK_HOURS,

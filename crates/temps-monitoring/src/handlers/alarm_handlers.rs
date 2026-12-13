@@ -2175,4 +2175,23 @@ mod tests {
         assert_eq!(body["by_type"]["container_crash"], 2);
         assert!(body["since"].as_str().unwrap().ends_with('Z'), "{body}");
     }
+    /// #2435: `page_size=0` used to panic the paginator (a 503 at the proxy).
+    /// It is served as the smallest page and reported as such.
+    #[tokio::test]
+    async fn a_zero_page_size_is_served_as_one_not_a_panic() {
+        for (uri, role) in [
+            ("/projects/1/alarms?page_size=0", temps_authz::Role::Admin),
+            ("/system/alarms?page_size=0", temps_authz::Role::Admin),
+        ] {
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([[maplit::btreemap! {
+                    "num_items" => sea_orm::Value::BigInt(Some(0)),
+                }]])
+                .append_query_results(vec![Vec::<temps_entities::alarms::Model>::new()])
+                .into_connection();
+            let (status, body) = get(db, Some(session(role)), uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            assert_eq!(body["page_size"], 1, "{uri}: {body}");
+        }
+    }
 }

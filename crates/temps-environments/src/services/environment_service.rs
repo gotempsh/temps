@@ -817,7 +817,12 @@ impl EnvironmentService {
         let txn = self.db.begin().await?;
         let project = self.lock_project(&txn, project_id).await?;
 
-        // Check if an active environment with same name already exists
+        // Check if an active environment with same name already exists. The
+        // read-then-insert cannot race: `lock_project` above holds the project
+        // row `FOR UPDATE` until this transaction ends, so every concurrent
+        // create/restore/rename in the project waits. No unique index is added:
+        // existing projects may already hold names differing only by case, and
+        // a migration would fail on them.
         let existing_env = environments::Entity::find()
             .filter(environments::Column::ProjectId.eq(project_id))
             .filter(
