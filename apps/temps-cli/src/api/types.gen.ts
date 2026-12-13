@@ -31461,6 +31461,12 @@ export type PreviewGatewaySettings = {
  */
 export type PreviewGatewaySettingsMasked = {
     auto_upgrade: boolean;
+    /**
+     * Whether Temps runs the shared preview gateway. Read-only here: it is
+     * changed through `PUT /preview-gateway/settings`, and a generic
+     * `PUT /settings` keeps the stored value.
+     */
+    enabled: boolean;
     host_port: number;
     image: string;
     shared_secret_set: boolean;
