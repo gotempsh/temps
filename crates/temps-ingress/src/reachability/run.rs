@@ -43,6 +43,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use super::access::{AccessApp, AccessPolicyAnswer};
+use super::certificate_check::Listener;
 use super::edge_rules::HttpPolicy;
 use super::model::{
     AccessBinding, AddressAudience, AddressReachability, Audience, Decision, DnsRecordState,
@@ -340,7 +341,9 @@ pub trait RunOps: Send + Sync {
         label: &str,
         record_type: &str,
     ) -> Result<(), String>;
-    async fn certificate_exists(&self, host: &str) -> Result<bool, String>;
+    /// Whether an active certificate `listener` can serve already covers
+    /// `host`, so none needs ordering for it.
+    async fn certificate_exists(&self, host: &str, listener: Listener) -> Result<bool, String>;
     /// Creates the certificate's record, validated by `challenge`
     /// (`http-01` or `dns-01`); issuing it is [`Self::finish_certificate`].
     async fn start_certificate(&self, host: &str, challenge: &str) -> Result<(), String>;
@@ -710,6 +713,12 @@ pub struct RunInput {
     pub token: Option<String>,
     /// A direct ingress and the address DNS points at.
     pub direct: Option<(String, IpAddr)>,
+    /// `direct` is a worker's listener, which is only ever sent the
+    /// certificate named exactly like an address it serves, never a
+    /// wildcard. `false` for the control plane's, and for a run stored
+    /// before this was recorded.
+    #[serde(default)]
+    pub direct_on_worker: bool,
     /// For Let's Encrypt; the signed-in user's.
     pub acme_email: Option<String>,
     /// The `direct` record's type at `address` as the plan saw it: what
@@ -2248,7 +2257,14 @@ impl Runner<'_> {
                     domain: address.clone(),
                 };
                 if !self.known(&intent) {
-                    match self.ops.certificate_exists(&address).await {
+                    // A worker is never sent a wildcard key: only a row
+                    // named like the address spares it an order.
+                    let listener = if input.direct_on_worker {
+                        Listener::Worker
+                    } else {
+                        Listener::ControlPlane
+                    };
+                    match self.ops.certificate_exists(&address, listener).await {
                         Ok(true) => {
                             return Outcome::Skipped("A certificate already covers it.".into())
                         }
@@ -3646,8 +3662,12 @@ mod tests {
             self.log(format!("remove_dns_record {host} {label} {record_type}"));
             Ok(())
         }
-        async fn certificate_exists(&self, _host: &str) -> Result<bool, String> {
-            self.log("certificate_exists");
+        async fn certificate_exists(
+            &self,
+            _host: &str,
+            listener: Listener,
+        ) -> Result<bool, String> {
+            self.log(format!("certificate_exists {listener:?}"));
             Ok(false)
         }
         async fn start_certificate(&self, _host: &str, challenge: &str) -> Result<(), String> {
@@ -4495,6 +4515,7 @@ mod tests {
             }),
             token: Some("secret-token".into()),
             direct: None,
+            direct_on_worker: false,
             acme_email: None,
             dns_before: PlannedRecord::Absent,
             certificate_challenge: None,
@@ -4943,8 +4964,40 @@ mod tests {
             new_tunnel: None,
             token: None,
             direct: Some(("edge-1".into(), "203.0.113.5".parse().expect("ip"))),
+            direct_on_worker: true,
             dns_before,
             ..token_input()
+        }
+    }
+
+    /// A worker's listener is never sent a wildcard key, so the run asks
+    /// whether a certificate covers the address for that listener, and for
+    /// the control plane's otherwise.
+    #[tokio::test]
+    async fn the_certificate_check_names_the_listener_that_ends_tls() {
+        for (on_worker, expected) in [
+            (true, "certificate_exists Worker"),
+            (false, "certificate_exists ControlPlane"),
+        ] {
+            let ops = Fake {
+                reachable: true,
+                ..Default::default()
+            };
+            let input = RunInput {
+                option: PlanOptionKind::DirectManualDns,
+                steps: steps(&[StepKind::IssueCertificate]),
+                new_tunnel: None,
+                token: None,
+                direct: Some(("edge-1".into(), "203.0.113.5".parse().expect("ip"))),
+                direct_on_worker: on_worker,
+                ..token_input()
+            };
+            execute(&input, &ops, &Saved::default(), timing()).await;
+            assert!(
+                ops.calls().contains(&expected.to_string()),
+                "{:?}",
+                ops.calls()
+            );
         }
     }
 
@@ -6436,6 +6489,21 @@ mod tests {
         );
     }
 
+    /// A run stored before `direct_on_worker` existed reads back with it
+    /// unset, so its certificate check keeps the control-plane listener it
+    /// was planned with; no stored row needs migrating.
+    #[test]
+    fn a_run_stored_without_direct_on_worker_reads_as_the_control_plane() {
+        let mut stored = serde_json::to_value(direct_input(7, PlannedRecord::default()))
+            .expect("a run input serializes");
+        let removed = stored
+            .as_object_mut()
+            .and_then(|fields| fields.remove("direct_on_worker"));
+        assert_eq!(removed, Some(serde_json::Value::Bool(true)));
+        let back: RunInput = serde_json::from_value(stored).expect("an older stored run reads");
+        assert!(!back.direct_on_worker);
+    }
+
     #[test]
     fn the_token_is_never_serialized_with_the_input() {
         let input = token_input();
@@ -6524,7 +6592,7 @@ mod tests {
         );
         assert!(!calls.iter().any(|c| c.starts_with("write_dns_record")
             || c.starts_with("challenge")
-            || c == "certificate_exists"));
+            || c.starts_with("certificate_exists")));
         assert_eq!(
             ops.audience
                 .lock()

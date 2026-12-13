@@ -675,6 +675,30 @@ fn a_wildcard_that_lists_its_base_name_covers_it() {
     assert!(facts.wildcard.as_ref().is_some_and(|row| row.served));
 }
 
+/// The proxy serves a stored exact row before the base-name wildcard, so an
+/// expired exact certificate is what visitors get even when a valid wildcard
+/// lists the name: the address is judged by the exact one.
+#[test]
+fn a_base_name_wildcard_does_not_hide_an_expired_exact_certificate() {
+    let expired = stored("active", true, Some(-3));
+    let mut listing = stored("active", true, Some(60));
+    listing.lists_base_name = true;
+    let both = verdict_with(&[
+        (HOST, expired.clone()),
+        ("*.shop.example.com", listing.clone()),
+    ]);
+    assert_eq!(both, verdict_with(&[(HOST, expired)]));
+    assert_ne!(both.state, ReachState::Reachable);
+
+    // With no servable exact row, the wildcard still answers.
+    let keyless = stored("failed", false, None);
+    let facts = CertificateFacts::for_host(
+        HOST,
+        &rows(&[(HOST, keyless), ("*.shop.example.com", listing)]),
+    );
+    assert!(facts.wildcard.is_some());
+}
+
 /// A worker is never sent a wildcard key, so a base-name wildcard does not
 /// cover an address a worker serves.
 #[test]

@@ -145,10 +145,16 @@ impl CertificateFacts {
                 .find(|(row, _)| row.eq_ignore_ascii_case(name))
                 .map(|(_, certificate)| certificate.clone())
         };
+        let exact = named(host);
         let covering = domains::wildcard_covering(host).and_then(|name| named(&name));
+        // The proxy reads the exact row before the base-name wildcard and
+        // keeps whichever it found under the host's own name, so a servable
+        // exact row is always what a visitor gets, expired or not: the
+        // base-name wildcard counts only when there is none.
         let base_name = domains::base_name_wildcard(host)
             .and_then(|name| named(&name))
-            .filter(|row| row.lists_base_name);
+            .filter(|row| row.lists_base_name)
+            .filter(|_| !exact.as_ref().is_some_and(|row| row.served));
         // The proxy falls through to the base-name wildcard only when the
         // covering one cannot answer a handshake.
         let wildcard = match (covering, base_name) {
@@ -159,7 +165,7 @@ impl CertificateFacts {
             (None, base_name) => base_name,
         };
         Self {
-            exact: named(host),
+            exact,
             wildcard,
             added: None,
             listener: Listener::ControlPlane,

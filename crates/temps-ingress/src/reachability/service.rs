@@ -57,6 +57,7 @@ use tracing::{info, warn};
 use super::access::{self as access_api, AccessPolicyAnswer, ACCESS_TUNNEL_ONLY};
 use super::access_service::AccessProviderService;
 use super::certificate_check;
+use super::certificate_check::Listener;
 use super::compute::{
     address_reachability, control_plane_origin, is_local_only, needs_lookup, overall_state,
     summary, AddressFacts, AddressInput, ControlPlaneHost, ControlPlaneOrigin, DirectIngress,
@@ -2105,6 +2106,7 @@ impl ReachabilityService {
             )),
             token: None,
             direct: None,
+            direct_on_worker: false,
             dns_before: PlannedRecord::Absent,
             certificate_challenge: None,
             dns_proxied: None,
@@ -2240,6 +2242,7 @@ impl ReachabilityService {
                     ))
                 })?;
                 input.direct = Some((worker.name.clone(), ip));
+                input.direct_on_worker = worker.id != temps_core::CONTROL_PLANE_NODE_ID;
                 input.dns_before = planned_record(&facts, &address, record_type_of(ip));
                 // No CA can reach a private listener: DNS-01 only.
                 input.certificate_challenge = Some("dns-01".to_string());
@@ -2356,6 +2359,7 @@ impl ReachabilityService {
                     )
                 })?;
                 input.direct = Some((direct.name.clone(), direct.ips[0]));
+                input.direct_on_worker = direct.node_id.is_some();
                 input.dns_before = planned_record(&facts, &address, record_type_of(direct.ips[0]));
                 if option.kind == PlanOptionKind::DirectManagedDns {
                     // The zone's DNS provider writes the challenge: no port
@@ -3891,15 +3895,18 @@ impl RunOps for LiveOps {
             .map_err(text)
     }
 
-    /// Whether an active certificate already covers `host`, by the proxy's
-    /// rule: the row named `host`, the one-label wildcard covering it, or the
-    /// wildcard named after it when that certificate lists `host` (Temps
-    /// orders `*.example.com` with `example.com`, so the apex needs no order
-    /// of its own).
-    async fn certificate_exists(&self, host: &str) -> Result<bool, String> {
+    /// Whether an active certificate `listener` can serve already covers
+    /// `host`. The control plane's proxy goes by the row named `host`, the
+    /// one-label wildcard covering it, or the wildcard named after it when
+    /// that certificate lists `host` (Temps orders `*.example.com` with
+    /// `example.com`, so the apex needs no order of its own). A worker is
+    /// only ever sent the row named `host`, so only that one counts there.
+    async fn certificate_exists(&self, host: &str, listener: Listener) -> Result<bool, String> {
         let mut names = vec![host.to_string()];
-        names.extend(domains::wildcard_covering(host));
-        names.extend(domains::base_name_wildcard(host));
+        if listener == Listener::ControlPlane {
+            names.extend(domains::wildcard_covering(host));
+            names.extend(domains::base_name_wildcard(host));
+        }
         let rows: Vec<(String, Option<String>)> = domains::Entity::find()
             .select_only()
             .column(domains::Column::Domain)
@@ -3910,7 +3917,7 @@ impl RunOps for LiveOps {
             .all(self.deps.db.as_ref())
             .await
             .map_err(text)?;
-        Ok(active_rows_cover(host, &rows))
+        Ok(active_rows_cover(host, &rows, listener))
     }
 
     async fn start_certificate(&self, host: &str, challenge: &str) -> Result<(), String> {
@@ -4814,11 +4821,15 @@ impl TunnelMoveGuard for WaysIn {
 
 /// Whether the active `domains` rows read for `host` (its own, the wildcard
 /// covering it, the wildcard named after it, each with its certificate)
-/// cover it: any of the first two does, the base-name wildcard only when its
-/// certificate lists `host`.
-fn active_rows_cover(host: &str, rows: &[(String, Option<String>)]) -> bool {
+/// cover it for `listener`. On the control plane any of the first two does,
+/// the base-name wildcard only when its certificate lists `host`. A worker is
+/// never sent a wildcard key, so there only the row named `host` does.
+fn active_rows_cover(host: &str, rows: &[(String, Option<String>)], listener: Listener) -> bool {
     let base_name = domains::base_name_wildcard(host);
     rows.iter().any(|(domain, certificate)| {
+        if listener == Listener::Worker {
+            return domain.eq_ignore_ascii_case(host);
+        }
         Some(domain) != base_name.as_ref()
             || certificate.as_deref().is_some_and(|pem| {
                 temps_core::certificate_names::pem_leaf_lists_dns_name(pem, host)
@@ -4849,21 +4860,48 @@ mod tests {
 
         assert!(active_rows_cover(
             "example.com",
-            &[("*.example.com".to_string(), Some(listing))]
+            &[("*.example.com".to_string(), Some(listing))],
+            Listener::ControlPlane
         ));
         assert!(!active_rows_cover(
             "example.com",
-            &[("*.example.com".to_string(), Some(omitting))]
+            &[("*.example.com".to_string(), Some(omitting))],
+            Listener::ControlPlane
         ));
-        assert!(!active_rows_cover("example.com", &[]));
+        assert!(!active_rows_cover(
+            "example.com",
+            &[],
+            Listener::ControlPlane
+        ));
         // The host's own row and the covering wildcard need no such check.
         assert!(active_rows_cover(
             "example.com",
-            &[("example.com".to_string(), Some("CERT".to_string()))]
+            &[("example.com".to_string(), Some("CERT".to_string()))],
+            Listener::ControlPlane
         ));
         assert!(active_rows_cover(
             "app.example.com",
-            &[("*.example.com".to_string(), None)]
+            &[("*.example.com".to_string(), None)],
+            Listener::ControlPlane
+        ));
+
+        // A worker is only sent the certificate named like the address, so a
+        // wildcard, of either kind, never spares it an order.
+        let listing = certificate_for(&["*.example.com", "example.com"]);
+        assert!(!active_rows_cover(
+            "example.com",
+            &[("*.example.com".to_string(), Some(listing))],
+            Listener::Worker
+        ));
+        assert!(!active_rows_cover(
+            "app.example.com",
+            &[("*.example.com".to_string(), None)],
+            Listener::Worker
+        ));
+        assert!(active_rows_cover(
+            "app.example.com",
+            &[("app.example.com".to_string(), Some("CERT".to_string()))],
+            Listener::Worker
         ));
     }
 
