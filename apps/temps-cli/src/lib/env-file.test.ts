@@ -26,3 +26,7 @@ test('an inline comment after an empty value leaves it empty', () => {
 test('an escaped apostrophe in a single-quoted value before a comment', () => {
   expect(parseEnvFile("T='it\\'s fine' # note")).toEqual({ T: "it's fine" })
 })
+
+test('a trailing backslash in a single-quoted value stays literal before a comment', () => {
+  expect(parseEnvFile("P='C:\\' # note\nQ='C:\\'")).toEqual({ P: 'C:\\', Q: 'C:\\' })
+})

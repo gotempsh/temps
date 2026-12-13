@@ -46,3 +46,9 @@ test('clamps modification years to the DOS range', () => {
     expect(() => createZip([{ name: 'a', data: Buffer.from('x'), modified: new Date(year, 5, 15) }])).not.toThrow()
   }
 })
+
+test('a date past the DOS range becomes a valid boundary date', () => {
+  const zip = createZip([{ name: 'a', data: Buffer.from('x'), modified: new Date(2108, 1, 29) }])
+  // local header: time at offset 10, date at offset 12
+  expect(zip.readUInt16LE(12)).toBe(((2107 - 1980) << 9) | (12 << 5) | 31)
+})

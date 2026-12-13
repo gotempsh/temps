@@ -35,10 +35,15 @@ export function crc32(data: Uint8Array): number {
 }
 
 function dosDateTime(date: Date): { time: number; date: number } {
-  const year = Math.min(Math.max(date.getFullYear(), 1980), 2107)
+  // Outside what DOS can store, use the nearest boundary instant (a clamped
+  // year alone could leave an invalid day such as Feb 29).
+  if (date.getFullYear() < 1980) return { time: 0, date: (0 << 9) | (1 << 5) | 1 }
+  if (date.getFullYear() > 2107) {
+    return { time: (23 << 11) | (59 << 5) | 29, date: ((2107 - 1980) << 9) | (12 << 5) | 31 }
+  }
   return {
     time: (date.getHours() << 11) | (date.getMinutes() << 5) | (date.getSeconds() >> 1),
-    date: ((year - 1980) << 9) | ((date.getMonth() + 1) << 5) | date.getDate(),
+    date: ((date.getFullYear() - 1980) << 9) | ((date.getMonth() + 1) << 5) | date.getDate(),
   }
 }
 

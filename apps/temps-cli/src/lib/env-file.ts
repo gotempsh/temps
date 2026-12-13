@@ -35,7 +35,11 @@ export function parseEnvFile(content: string): Record<string, string> {
     if (value.startsWith('#') && /^\s/.test(rawValue)) value = ''
 
     // Quoted value followed by an inline comment: KEY="a b" # note
-    const quoted = value.match(/^("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*(?:#.*)?$/)
+    // A single-quoted value may hold `\'`; if that reading finds no closing
+    // quote (`'C:\' # note`), the backslash is literal and the quote closes.
+    const quoted =
+      value.match(/^("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*(?:#.*)?$/) ??
+      value.match(/^('[^']*')\s*(?:#.*)?$/)
     if (quoted?.[1]) {
       value = quoted[1]
     } else if (!/^["']/.test(value)) {
