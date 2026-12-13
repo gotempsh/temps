@@ -103,7 +103,7 @@ use crate::service::{
 const DNS_CONTROLLER: &str = "reachability";
 /// How long one DNS lookup may take before the address is `unknown`.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
-const CONTROL_PLANE: &str = "control-plane";
+pub(super) const CONTROL_PLANE: &str = "control-plane";
 /// How long a stored plan can be applied.
 pub const PLAN_TTL: chrono::Duration = chrono::Duration::minutes(15);
 
@@ -2106,7 +2106,7 @@ impl ReachabilityService {
             )),
             token: None,
             direct: None,
-            direct_on_worker: false,
+            direct_on_worker: Some(false),
             dns_before: PlannedRecord::Absent,
             certificate_challenge: None,
             dns_proxied: None,
@@ -2242,7 +2242,7 @@ impl ReachabilityService {
                     ))
                 })?;
                 input.direct = Some((worker.name.clone(), ip));
-                input.direct_on_worker = worker.id != temps_core::CONTROL_PLANE_NODE_ID;
+                input.direct_on_worker = Some(worker.id != temps_core::CONTROL_PLANE_NODE_ID);
                 input.dns_before = planned_record(&facts, &address, record_type_of(ip));
                 // No CA can reach a private listener: DNS-01 only.
                 input.certificate_challenge = Some("dns-01".to_string());
@@ -2359,7 +2359,7 @@ impl ReachabilityService {
                     )
                 })?;
                 input.direct = Some((direct.name.clone(), direct.ips[0]));
-                input.direct_on_worker = direct.node_id.is_some();
+                input.direct_on_worker = Some(direct.node_id.is_some());
                 input.dns_before = planned_record(&facts, &address, record_type_of(direct.ips[0]));
                 if option.kind == PlanOptionKind::DirectManagedDns {
                     // The zone's DNS provider writes the challenge: no port
@@ -3907,17 +3907,18 @@ impl RunOps for LiveOps {
             names.extend(domains::wildcard_covering(host));
             names.extend(domains::base_name_wildcard(host));
         }
-        let rows: Vec<(String, Option<String>)> = domains::Entity::find()
+        let rows: Vec<CertificateRow> = domains::Entity::find()
             .select_only()
             .column(domains::Column::Domain)
             .column(domains::Column::Certificate)
+            .column(domains::Column::ExpirationTime)
             .filter(domains::Column::Domain.is_in(names))
             .filter(domains::Column::Status.starts_with("active"))
             .into_tuple()
             .all(self.deps.db.as_ref())
             .await
             .map_err(text)?;
-        Ok(active_rows_cover(host, &rows, listener))
+        Ok(active_rows_cover(host, &rows, listener, chrono::Utc::now()))
     }
 
     async fn start_certificate(&self, host: &str, challenge: &str) -> Result<(), String> {
@@ -4819,14 +4820,32 @@ impl TunnelMoveGuard for WaysIn {
     }
 }
 
+/// A stored certificate row: its name, PEM and expiry.
+type CertificateRow = (
+    String,
+    Option<String>,
+    Option<chrono::DateTime<chrono::Utc>>,
+);
+
 /// Whether the active `domains` rows read for `host` (its own, the wildcard
 /// covering it, the wildcard named after it, each with its certificate)
 /// cover it for `listener`. On the control plane any of the first two does,
 /// the base-name wildcard only when its certificate lists `host`. A worker is
-/// never sent a wildcard key, so there only the row named `host` does.
-fn active_rows_cover(host: &str, rows: &[(String, Option<String>)], listener: Listener) -> bool {
+/// never sent a wildcard key, so there only the row named `host` does. A
+/// row whose certificate expired by `now` covers nothing.
+fn active_rows_cover(
+    host: &str,
+    rows: &[CertificateRow],
+    listener: Listener,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
     let base_name = domains::base_name_wildcard(host);
-    rows.iter().any(|(domain, certificate)| {
+    rows.iter().any(|(domain, certificate, expires)| {
+        // An `active_renewal_failed` row keeps its status after its
+        // certificate expires: an expired one covers nothing.
+        if expires.is_some_and(|expires| expires <= now) {
+            return false;
+        }
         if listener == Listener::Worker {
             return domain.eq_ignore_ascii_case(host);
         }
@@ -4855,34 +4874,40 @@ mod tests {
                 .expect("sign")
                 .cert_pem
         };
+        let now = chrono::Utc::now();
         let listing = certificate_for(&["*.example.com", "example.com"]);
         let omitting = certificate_for(&["*.example.com"]);
 
         assert!(active_rows_cover(
             "example.com",
-            &[("*.example.com".to_string(), Some(listing))],
-            Listener::ControlPlane
+            &[("*.example.com".to_string(), Some(listing), None)],
+            Listener::ControlPlane,
+            now
         ));
         assert!(!active_rows_cover(
             "example.com",
-            &[("*.example.com".to_string(), Some(omitting))],
-            Listener::ControlPlane
+            &[("*.example.com".to_string(), Some(omitting), None)],
+            Listener::ControlPlane,
+            now
         ));
         assert!(!active_rows_cover(
             "example.com",
             &[],
-            Listener::ControlPlane
+            Listener::ControlPlane,
+            now
         ));
         // The host's own row and the covering wildcard need no such check.
         assert!(active_rows_cover(
             "example.com",
-            &[("example.com".to_string(), Some("CERT".to_string()))],
-            Listener::ControlPlane
+            &[("example.com".to_string(), Some("CERT".to_string()), None)],
+            Listener::ControlPlane,
+            now
         ));
         assert!(active_rows_cover(
             "app.example.com",
-            &[("*.example.com".to_string(), None)],
-            Listener::ControlPlane
+            &[("*.example.com".to_string(), None, None)],
+            Listener::ControlPlane,
+            now
         ));
 
         // A worker is only sent the certificate named like the address, so a
@@ -4890,18 +4915,56 @@ mod tests {
         let listing = certificate_for(&["*.example.com", "example.com"]);
         assert!(!active_rows_cover(
             "example.com",
-            &[("*.example.com".to_string(), Some(listing))],
-            Listener::Worker
+            &[("*.example.com".to_string(), Some(listing), None)],
+            Listener::Worker,
+            now
         ));
         assert!(!active_rows_cover(
             "app.example.com",
-            &[("*.example.com".to_string(), None)],
-            Listener::Worker
+            &[("*.example.com".to_string(), None, None)],
+            Listener::Worker,
+            now
         ));
         assert!(active_rows_cover(
             "app.example.com",
-            &[("app.example.com".to_string(), Some("CERT".to_string()))],
-            Listener::Worker
+            &[(
+                "app.example.com".to_string(),
+                Some("CERT".to_string()),
+                None
+            )],
+            Listener::Worker,
+            now
+        ));
+
+        // An expired certificate covers nothing, whatever its row: an
+        // `active_renewal_failed` wildcard keeps that status after it expires.
+        let expired = Some(now - chrono::Duration::hours(1));
+        let current = Some(now + chrono::Duration::days(30));
+        let listing = certificate_for(&["*.example.com", "example.com"]);
+        for (domain, host) in [
+            ("*.example.com", "example.com"),
+            ("*.example.com", "app.example.com"),
+            ("app.example.com", "app.example.com"),
+        ] {
+            let row = |expires| vec![(domain.to_string(), Some(listing.clone()), expires)];
+            assert!(
+                !active_rows_cover(host, &row(expired), Listener::ControlPlane, now),
+                "{domain} for {host}"
+            );
+            assert!(
+                active_rows_cover(host, &row(current), Listener::ControlPlane, now),
+                "{domain} for {host}"
+            );
+        }
+        assert!(!active_rows_cover(
+            "app.example.com",
+            &[(
+                "app.example.com".to_string(),
+                Some("CERT".to_string()),
+                expired
+            )],
+            Listener::Worker,
+            now
         ));
     }
 

@@ -715,10 +715,11 @@ pub struct RunInput {
     pub direct: Option<(String, IpAddr)>,
     /// `direct` is a worker's listener, which is only ever sent the
     /// certificate named exactly like an address it serves, never a
-    /// wildcard. `false` for the control plane's, and for a run stored
-    /// before this was recorded.
+    /// wildcard. `Some(false)` for the control plane's. `None` for a run
+    /// stored before this was recorded: [`RunInput::direct_listener`] then
+    /// reads it from what that run stored.
     #[serde(default)]
-    pub direct_on_worker: bool,
+    pub direct_on_worker: Option<bool>,
     /// For Let's Encrypt; the signed-in user's.
     pub acme_email: Option<String>,
     /// The `direct` record's type at `address` as the plan saw it: what
@@ -755,6 +756,35 @@ pub struct RunInput {
     /// stored.
     #[serde(skip)]
     pub tailscale_credential: Option<TailscaleCredential>,
+}
+
+impl RunInput {
+    /// The listener that ends TLS for the address: a worker's direct or
+    /// private listener, or the control plane's.
+    ///
+    /// A run stored before `direct_on_worker` was recorded is read from what
+    /// it did store: a direct way in names the control plane's ingress
+    /// `control-plane` and a worker's by the worker, and a private one keeps
+    /// the node it is for in its audience.
+    pub fn direct_listener(&self) -> Listener {
+        let on_worker = self.direct_on_worker.unwrap_or_else(|| match self.option {
+            PlanOptionKind::PrivateWorker => self
+                .audience
+                .as_ref()
+                .and_then(|(after, _)| after.private_node_id)
+                .is_some_and(|node| node != temps_core::CONTROL_PLANE_NODE_ID),
+            PlanOptionKind::DirectManagedDns | PlanOptionKind::DirectManualDns => self
+                .direct
+                .as_ref()
+                .is_some_and(|(name, _)| name != super::service::CONTROL_PLANE),
+            _ => false,
+        });
+        if on_worker {
+            Listener::Worker
+        } else {
+            Listener::ControlPlane
+        }
+    }
 }
 
 /// A Tailscale OAuth client, decrypted for the length of a call.
@@ -2259,11 +2289,7 @@ impl Runner<'_> {
                 if !self.known(&intent) {
                     // A worker is never sent a wildcard key: only a row
                     // named like the address spares it an order.
-                    let listener = if input.direct_on_worker {
-                        Listener::Worker
-                    } else {
-                        Listener::ControlPlane
-                    };
+                    let listener = input.direct_listener();
                     match self.ops.certificate_exists(&address, listener).await {
                         Ok(true) => {
                             return Outcome::Skipped("A certificate already covers it.".into())
@@ -4515,7 +4541,7 @@ mod tests {
             }),
             token: Some("secret-token".into()),
             direct: None,
-            direct_on_worker: false,
+            direct_on_worker: Some(false),
             acme_email: None,
             dns_before: PlannedRecord::Absent,
             certificate_challenge: None,
@@ -4964,7 +4990,7 @@ mod tests {
             new_tunnel: None,
             token: None,
             direct: Some(("edge-1".into(), "203.0.113.5".parse().expect("ip"))),
-            direct_on_worker: true,
+            direct_on_worker: Some(true),
             dns_before,
             ..token_input()
         }
@@ -4989,7 +5015,7 @@ mod tests {
                 new_tunnel: None,
                 token: None,
                 direct: Some(("edge-1".into(), "203.0.113.5".parse().expect("ip"))),
-                direct_on_worker: on_worker,
+                direct_on_worker: Some(on_worker),
                 ..token_input()
             };
             execute(&input, &ops, &Saved::default(), timing()).await;
@@ -6489,19 +6515,38 @@ mod tests {
         );
     }
 
-    /// A run stored before `direct_on_worker` existed reads back with it
-    /// unset, so its certificate check keeps the control-plane listener it
-    /// was planned with; no stored row needs migrating.
+    /// A run stored before `direct_on_worker` existed reads it back unset,
+    /// and its listener comes from what it stored: the direct ingress's
+    /// name, or the private node in its audience.
     #[test]
-    fn a_run_stored_without_direct_on_worker_reads_as_the_control_plane() {
-        let mut stored = serde_json::to_value(direct_input(7, PlannedRecord::default()))
-            .expect("a run input serializes");
-        let removed = stored
-            .as_object_mut()
-            .and_then(|fields| fields.remove("direct_on_worker"));
-        assert_eq!(removed, Some(serde_json::Value::Bool(true)));
-        let back: RunInput = serde_json::from_value(stored).expect("an older stored run reads");
-        assert!(!back.direct_on_worker);
+    fn a_run_stored_without_direct_on_worker_keeps_its_listener() {
+        let stored_without_flag = |input: RunInput| {
+            let mut stored = serde_json::to_value(input).expect("a run input serializes");
+            let removed = stored
+                .as_object_mut()
+                .and_then(|fields| fields.remove("direct_on_worker"));
+            assert!(removed.is_some());
+            let back: RunInput = serde_json::from_value(stored).expect("an older stored run reads");
+            assert_eq!(back.direct_on_worker, None);
+            back
+        };
+        // A worker's direct ingress, by its name.
+        let worker = stored_without_flag(direct_input(7, PlannedRecord::default()));
+        assert_eq!(worker.direct_listener(), Listener::Worker);
+        // The control plane's direct ingress.
+        let mut control_plane = direct_input(7, PlannedRecord::default());
+        if let Some((name, _)) = control_plane.direct.as_mut() {
+            *name = "control-plane".to_string();
+        }
+        let control_plane = stored_without_flag(control_plane);
+        assert_eq!(control_plane.direct_listener(), Listener::ControlPlane);
+        // A private listener, by the node in its audience (a worker's).
+        let private = stored_without_flag(private_input(7));
+        assert_eq!(private.direct_listener(), Listener::Worker);
+        // A run that recorded it keeps what it recorded.
+        let mut recorded = direct_input(7, PlannedRecord::default());
+        recorded.direct_on_worker = Some(false);
+        assert_eq!(recorded.direct_listener(), Listener::ControlPlane);
     }
 
     #[test]
