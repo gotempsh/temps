@@ -395,6 +395,16 @@ impl CertificateLoader {
                         );
                         return Ok(Some(lkg));
                     }
+                    // A certificate served from the wildcard named after the
+                    // SNI is kept under the SNI itself; the exact lookup found
+                    // no row, so that entry is the one to fall back to.
+                    if let Some(lkg) = self.last_known_good.get(sni).await {
+                        warn!(
+                            sni = sni,
+                            "Serving stale last-known-good certificate for SNI due to DB error"
+                        );
+                        return Ok(Some(lkg));
+                    }
                     // Nothing to fall back to — propagate the DB error.
                     return Err(e);
                 }
@@ -1439,6 +1449,49 @@ mod tests {
             .await
             .expect("cache hit")
             .is_some());
+    }
+
+    /// A base-name certificate is kept in last-known-good under the apex, so
+    /// when the exact lookup finds no row and the `*.com`-style wildcard
+    /// lookup fails, the apex is still served from it.
+    #[tokio::test]
+    async fn an_apex_keeps_its_base_name_certificate_when_the_wildcard_lookup_fails() {
+        let enc = test_enc();
+        let (pem, key) = make_multi_name_cert(&["*.example.com", "example.com"], &enc);
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![
+                Vec::<domains::Model>::new(),
+                Vec::<domains::Model>::new(),
+                vec![domain_model("*.example.com", &pem, &key)],
+            ])
+            // After the cache expires: no exact row, then the wildcard lookup fails.
+            .append_query_results(vec![Vec::<domains::Model>::new()])
+            .append_query_errors(vec![sea_orm::DbErr::Custom(
+                "simulated outage on the wildcard lookup".to_string(),
+            )])
+            .into_connection();
+        let loader = CertificateLoader::new_with_ttls(
+            Arc::new(db),
+            enc,
+            Duration::from_millis(1),
+            Duration::from_secs(30),
+        );
+        assert!(loader
+            .load_certificate("example.com")
+            .await
+            .expect("first load")
+            .is_some());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let served = loader
+            .load_certificate("example.com")
+            .await
+            .expect("the apex's last-known-good certificate answers")
+            .expect("a certificate");
+        assert!(temps_core::certificate_names::der_lists_dns_name(
+            served.0[0].as_ref(),
+            "example.com"
+        ));
     }
 
     /// An imported wildcard certificate that does not list its base name is
