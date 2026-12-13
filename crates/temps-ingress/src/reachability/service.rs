@@ -3959,18 +3959,12 @@ impl RunOps for LiveOps {
         }
         self.deps
             .domains
-            .request_challenge(host, email)
+            .issue_over_http01(host, email)
             .await
-            .map_err(|e| format!("Let's Encrypt could not start: {e}"))?;
-        self.deps
-            .domains
-            .complete_challenge(host, email)
-            .await
-            .map(|_| ())
             .map_err(|e| {
                 format!(
-                    "Let's Encrypt could not validate {host}: {e}. Over HTTP-01 its DNS must \
-                     point at this ingress with port 80 open to the internet."
+                    "Let's Encrypt could not issue {host} over HTTP-01: {e}. Over HTTP-01 its \
+                     DNS must point at this ingress with port 80 open to the internet."
                 )
             })
     }

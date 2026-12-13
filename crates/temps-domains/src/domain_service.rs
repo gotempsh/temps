@@ -1097,6 +1097,34 @@ impl DomainService {
         }
     }
 
+    /// Issue `domain_name`'s certificate over HTTP-01, whatever challenge
+    /// its record was created or configured with: the caller has made the
+    /// name reach this ingress on port 80 and asked for HTTP-01, so a DNS-01
+    /// policy on an existing record must not turn it into a DNS order nobody
+    /// publishes. A certificate the CA issues outright (it still held a valid
+    /// authorization) is already stored; only a pending challenge is
+    /// finalized.
+    pub async fn issue_over_http01(
+        &self,
+        domain_name: &str,
+        user_email: &str,
+    ) -> Result<(), DomainServiceError> {
+        let challenge = self
+            .request_challenge_with(
+                DomainLookup::Name(domain_name),
+                user_email,
+                true,
+                Some(ChallengeType::Http01),
+                None,
+            )
+            .await?;
+        if challenge.status == "completed" {
+            return Ok(());
+        }
+        self.complete_challenge(domain_name, user_email).await?;
+        Ok(())
+    }
+
     /// [`Self::request_challenge`] for the row with id `domain_id`.
     ///
     /// For callers that own a specific row: a hostname can be deleted and
@@ -4293,6 +4321,8 @@ mod tests {
         provisions: std::sync::atomic::AtomicUsize,
         completions: std::sync::atomic::AtomicUsize,
         mode: std::sync::Mutex<CompletionMode>,
+        /// The challenge each `provision` asked for, in order.
+        challenges: std::sync::Mutex<Vec<ChallengeType>>,
     }
 
     impl ScriptedProvider {
@@ -4303,6 +4333,7 @@ mod tests {
                 provisions: std::sync::atomic::AtomicUsize::new(0),
                 completions: std::sync::atomic::AtomicUsize::new(0),
                 mode: std::sync::Mutex::new(mode),
+                challenges: std::sync::Mutex::new(Vec::new()),
             })
         }
 
@@ -4323,6 +4354,7 @@ mod tests {
             challenge: ChallengeType,
             _email: &str,
         ) -> Result<ProvisioningResult, crate::tls::ProviderError> {
+            self.challenges.lock().unwrap().push(challenge.clone());
             if self
                 .fail_provision
                 .load(std::sync::atomic::Ordering::SeqCst)
@@ -4691,6 +4723,49 @@ mod tests {
         assert_eq!(kept.order_url, url);
         assert_eq!(kept.status, "valid");
         assert_eq!(cleanup_receipt_of(&kept), Some(receipt));
+    }
+
+    /// A record created for DNS-01 is still ordered over HTTP-01 when the
+    /// caller asks for it, and finalized once.
+    #[tokio::test]
+    async fn issue_over_http01_orders_http01_whatever_the_record_says() {
+        let provider = ScriptedProvider::new(CompletionMode::Succeed);
+        let Some((service, _repository, _db, _guard)) = scripted_service(provider.clone()).await
+        else {
+            return;
+        };
+        let name = "renewed.example.com";
+        service.create_domain(name, "dns-01").await.unwrap();
+        service
+            .issue_over_http01(name, "ops@example.com")
+            .await
+            .expect("issued over HTTP-01");
+        assert_eq!(
+            *provider.challenges.lock().unwrap(),
+            vec![ChallengeType::Http01]
+        );
+        assert_eq!(provider.completions(), 1);
+    }
+
+    /// A certificate the CA issues outright is not finalized again, which
+    /// would fail for want of a pending order.
+    #[tokio::test]
+    async fn issue_over_http01_accepts_a_certificate_issued_outright() {
+        let provider = ScriptedProvider::new(CompletionMode::Succeed);
+        let Some((service, _repository, _db, _guard)) = scripted_service(provider.clone()).await
+        else {
+            return;
+        };
+        let name = "cached-http.example.com";
+        service.create_domain(name, "http-01").await.unwrap();
+        provider
+            .immediate_certificate
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        service
+            .issue_over_http01(name, "ops@example.com")
+            .await
+            .expect("a certificate issued outright is success");
+        assert_eq!(provider.completions(), 0);
     }
 
     #[tokio::test]
