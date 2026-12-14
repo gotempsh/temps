@@ -191,6 +191,7 @@ def matching_brace(masked: str, open_index: int) -> int:
 # Helpers shared between crates' tests sit behind a `test-support` feature that
 # only dev-dependencies turn on, so they are test code too.
 _CFG_TEST = re.compile(r'^(\s*)#\[cfg\((?:test|any\(test, feature = "test-support"\))\)\]\s*$')
+_PATH_MOD = re.compile(r'#\[path\s*=\s*"([^"]+)"\]\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*;')
 _OUT_OF_LINE_MOD = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;")
 
 
@@ -317,7 +318,8 @@ def _mod_dirs(path: Path, crate_dir: Path) -> list[Path]:
 
 
 def _out_of_line_test_files(crate_dir: Path) -> set[Path]:
-    """Files declared as `#[cfg(test)] mod x;` anywhere in the crate."""
+    """Files declared as `#[cfg(test)] mod x;` anywhere in the crate, and the
+    files those load with `#[path = "y.rs"] mod y;`."""
     found: set[Path] = set()
     for path in crate_dir.rglob("*.rs"):
         if "target" in path.relative_to(crate_dir).parts:
@@ -335,6 +337,14 @@ def _out_of_line_test_files(crate_dir: Path) -> set[Path]:
         for name in modules:
             found.add(base / f"{name}.rs")
             found.add(base / name / "mod.rs")
+    pending = [path for path in found if path.is_file()]
+    while pending:
+        path = pending.pop()
+        for module in _PATH_MOD.finditer(path.read_text(encoding="utf-8", errors="replace")):
+            loaded = path.parent / module.group(1)
+            if loaded not in found and loaded.is_file():
+                found.add(loaded)
+                pending.append(loaded)
     return found
 
 

@@ -265,6 +265,23 @@ class RuleTests(unittest.TestCase):
         )
         self.assertEqual(counts(self.root)["temps-demo"].get("rcgen_default_key"), 2)
 
+    def test_files_a_test_module_loads_by_path_are_test_code(self) -> None:
+        call = "fn t() { let _ = rcgen::generate_simple_self_signed(names); }\n"
+        write_crate(
+            self.root,
+            "temps-demo",
+            {
+                "src/lib.rs": '#[path = "wired.rs"]\nmod production;\n#[cfg(test)]\nmod tests;\n',
+                "src/tests.rs": '#[cfg(unix)]\n#[path = "traffic_tests.rs"]\nmod traffic;\n',
+                "src/traffic_tests.rs": '#[path = "more_tests.rs"]\nmod more;\n' + call,
+                "src/more_tests.rs": call,
+                # Loaded the same way, but by production code.
+                "src/wired.rs": call,
+            },
+        )
+        found = rule_drift.collect(self.root)["temps-demo"].findings
+        self.assertEqual([f.path for f in found if f.metric == "rcgen_default_key"], ["crates/temps-demo/src/wired.rs"])
+
     def test_anyhow_allowed_in_binary_crate(self) -> None:
         write_crate(self.root, "temps-cli", {"src/lib.rs": "use anyhow::Result;\n"})
         self.assertNotIn("anyhow_in_library", counts(self.root).get("temps-cli", {}))
