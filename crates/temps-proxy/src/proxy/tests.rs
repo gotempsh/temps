@@ -146,7 +146,7 @@ mod deployment_asset_scope_tests {
     use super::{
         console_override_needs_live_tls_check, deployment_asset_scope, external_tls_cache_fresh,
         https_redirect_globally_disabled, inherited_https_policy, legacy_deployment_asset_scope,
-        should_apply_production_https_default, should_redirect_to_https,
+        read_within, should_apply_production_https_default, should_redirect_to_https,
     };
     use crate::service::static_asset_lookup::LegacyAssetOrigin;
 
@@ -236,6 +236,8 @@ mod deployment_asset_scope_tests {
         }
         // Not disabled at all: nothing changes.
         assert!(!https_redirect_globally_disabled(false, false, None));
+        // TLS ending in front wins even without the kill switch.
+        assert!(https_redirect_globally_disabled(false, true, Some(true)));
     }
 
     /// TLS ending in front of the proxy would loop on a redirect, so no
@@ -256,34 +258,32 @@ mod deployment_asset_scope_tests {
     }
 
     /// The startup `external_tls` can be stale after a setup rerun, so the
-    /// stored value is re-read exactly when the override would take effect.
+    /// stored value is re-read whenever the console forces HTTPS on the
+    /// strength of it, with or without the kill switch.
     #[test]
-    fn a_stale_startup_external_tls_is_rechecked_before_overriding_the_switch() {
-        assert!(console_override_needs_live_tls_check(
-            true,
-            false,
-            Some(true)
-        ));
-        assert!(!console_override_needs_live_tls_check(
-            true,
-            true,
-            Some(true)
-        ));
-        assert!(!console_override_needs_live_tls_check(true, false, None));
-        assert!(!console_override_needs_live_tls_check(
-            true,
-            false,
-            Some(false)
-        ));
-        assert!(!console_override_needs_live_tls_check(
-            false,
-            false,
-            Some(true)
-        ));
+    fn a_stale_startup_external_tls_is_rechecked_before_forcing_https() {
+        assert!(console_override_needs_live_tls_check(false, Some(true)));
+        assert!(!console_override_needs_live_tls_check(true, Some(true)));
+        assert!(!console_override_needs_live_tls_check(false, None));
+        assert!(!console_override_needs_live_tls_check(false, Some(false)));
     }
 
-    /// The stored `external_tls` is reused for 30 s, so the console override
-    /// costs atomics, not a database read per request.
+    /// A read that never answers counts as failed once the limit passes.
+    #[tokio::test(start_paused = true)]
+    async fn an_external_tls_read_that_never_answers_times_out() {
+        let limit = std::time::Duration::from_secs(2);
+        let never = std::future::pending::<Result<bool, String>>();
+        assert_eq!(read_within(never, limit).await, None);
+        assert_eq!(
+            read_within(async { Ok::<_, String>(true) }, limit).await,
+            Some(true)
+        );
+        assert_eq!(
+            read_within(async { Err::<bool, _>("down".to_string()) }, limit).await,
+            None
+        );
+    }
+
     #[test]
     fn the_stored_external_tls_is_cached_for_thirty_seconds() {
         assert!(!external_tls_cache_fresh(0, 1_000));

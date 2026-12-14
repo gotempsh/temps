@@ -126,3 +126,29 @@ async fn a_failed_external_tls_read_is_not_retried_by_every_request() {
         );
     }
 }
+
+/// Without `--disable-https-redirect` the console still re-reads the stored
+/// `external_tls`: `temps setup` turned it on after startup, so TLS ends in
+/// front and a redirect would loop.
+#[tokio::test]
+async fn external_tls_switched_on_later_stops_the_redirect_without_the_kill_switch() {
+    let mut f = fixture_with_db(ProxyConfig::default(), db(vec![settings_row(true); 4]));
+    f.lb.disable_https_redirect = false;
+    f.lb.external_tls = false;
+    let reply = send(&f.lb, &get_on(CONSOLE_HOST, "/"), "8.8.8.8").await;
+    assert!(
+        !reply.head.starts_with("HTTP/1.1 301"),
+        "TLS ends in front, so no redirect: {}",
+        reply.head
+    );
+}
+
+/// ...and while it is still off, the explicit setting redirects as before.
+#[tokio::test]
+async fn console_force_https_redirects_without_the_kill_switch_while_tls_is_ours() {
+    let mut f = fixture_with_db(ProxyConfig::default(), db(vec![settings_row(false); 4]));
+    f.lb.disable_https_redirect = false;
+    f.lb.external_tls = false;
+    let reply = send(&f.lb, &get_on(CONSOLE_HOST, "/"), "8.8.8.8").await;
+    assert!(reply.head.starts_with("HTTP/1.1 301"), "{}", reply.head);
+}

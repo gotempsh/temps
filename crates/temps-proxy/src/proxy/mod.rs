@@ -394,12 +394,41 @@ fn legacy_deployment_asset_scope(
 /// changes and cannot invalidate the value on write. After a setup rerun that
 /// switches it, a console request may be decided on the old value for up to
 /// this long. The shorter the window, the more database reads on the (rare)
-/// plain-HTTP console path; 30 s keeps that to a couple per minute.
+/// plain-HTTP console path; 30 s keeps that to a couple per minute. The check
+/// runs for every plain-HTTP console request under `console_force_https =
+/// true`, with or without the operator's `--disable-https-redirect` switch.
 const EXTERNAL_TLS_RECHECK_MS: u64 = 30_000;
 
 /// After a failed read, how long before the next attempt: an outage costs one
 /// query per interval, and requests in between get the 503 straight away.
 const EXTERNAL_TLS_RETRY_MS: u64 = 2_000;
+
+/// How long one read of the stored `external_tls` may take before it counts
+/// as failed (and the failure backoff applies).
+const EXTERNAL_TLS_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Await one `external_tls` read, treating a read that does not answer within
+/// `limit` as failed.
+async fn read_within<F, E>(read: F, limit: std::time::Duration) -> Option<bool>
+where
+    F: std::future::Future<Output = Result<bool, E>>,
+    E: std::fmt::Display,
+{
+    match tokio::time::timeout(limit, read).await {
+        Ok(Ok(enabled)) => Some(enabled),
+        Ok(Err(error)) => {
+            warn!(error = %error, "Failed to read external TLS setting for the console HTTPS override");
+            None
+        }
+        Err(_) => {
+            warn!(
+                timeout_ms = limit.as_millis() as u64,
+                "Timed out reading external TLS setting for the console HTTPS override"
+            );
+            None
+        }
+    }
+}
 
 /// Whether a stored-`external_tls` read from `checked_ms` (0 = never) can
 /// still be reused at `now_ms`.
@@ -421,22 +450,22 @@ fn https_redirect_globally_disabled(
     external_tls: bool,
     console_force_https: Option<bool>,
 ) -> bool {
-    disable_https_redirect && (external_tls || console_force_https != Some(true))
+    // TLS ending in front always wins, with or without the operator's switch:
+    // a redirect there loops.
+    external_tls || (disable_https_redirect && console_force_https != Some(true))
 }
 
-/// Whether the console override would bypass the kill switch on the strength
-/// of the startup `external_tls` value, so that value must be confirmed
-/// against the stored setting first.
+/// Whether the console's `console_force_https = true` rests on the startup
+/// `external_tls` value, so that value must be confirmed against the stored
+/// setting first: `temps setup` can switch it on while this proxy runs, and a
+/// redirect behind a TLS terminator loops. Independent of the operator's
+/// `--disable-https-redirect` switch. When the startup value already says TLS
+/// ends in front, nothing redirects, so there is nothing to confirm.
 fn console_override_needs_live_tls_check(
-    disable_https_redirect: bool,
     startup_external_tls: bool,
     console_force_https: Option<bool>,
 ) -> bool {
-    !https_redirect_globally_disabled(
-        disable_https_redirect,
-        startup_external_tls,
-        console_force_https,
-    ) && disable_https_redirect
+    !startup_external_tls && console_force_https == Some(true)
 }
 
 fn inherited_https_policy(production_https: bool, host_has_cert: bool) -> bool {
@@ -1086,15 +1115,19 @@ impl LoadBalancer {
         if failed != 0 && now_ms.saturating_sub(failed) < EXTERNAL_TLS_RETRY_MS {
             return None;
         }
-        match self.config_service.external_tls_enabled().await {
-            Ok(enabled) => {
+        match read_within(
+            self.config_service.external_tls_enabled(),
+            EXTERNAL_TLS_READ_TIMEOUT,
+        )
+        .await
+        {
+            Some(enabled) => {
                 self.external_tls_observed
                     .store((now_ms << 1) | u64::from(enabled), Ordering::Relaxed);
                 Some(enabled)
             }
-            Err(error) => {
+            None => {
                 self.external_tls_failed_ms.store(now_ms, Ordering::Relaxed);
-                warn!(error = %error, "Failed to read external TLS setting for the console HTTPS override");
                 None
             }
         }

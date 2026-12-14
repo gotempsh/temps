@@ -182,19 +182,16 @@ impl LoadBalancer {
         // computed when no environment resolved.
         let force_https = env_force_https.or(console_force_https);
         // `external_tls` is read once at startup, but `temps setup` can switch
-        // it while this proxy runs. Only for a plain-HTTP, redirectable
-        // request whose console override would bypass the kill switch is the
-        // stored value consulted (cached for 30 s). When it cannot be read the
+        // it while this proxy runs. For a plain-HTTP, redirectable console
+        // request under `console_force_https = true` (with or without the
+        // kill switch) the stored value is consulted (cached for 30 s). When it cannot be read the
         // TLS owner is unknown: answer 503 rather than forward plaintext
         // (fail closed) or redirect (a loop if TLS ends in front).
         let external_tls = if !self.is_https_request(session)
             && !ctx.path.starts_with(ACME_HTTP01_PREFIX)
             && !ctx.path.starts_with(INTERNAL_CLUSTER_PREFIX)
-            && console_override_needs_live_tls_check(
-                self.disable_https_redirect,
-                self.external_tls,
-                console_force_https,
-            ) {
+            && console_override_needs_live_tls_check(self.external_tls, console_force_https)
+        {
             match self.live_external_tls().await {
                 Some(enabled) => enabled,
                 None => {

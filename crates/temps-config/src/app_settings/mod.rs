@@ -95,8 +95,12 @@ pub struct AppSettings {
     ///   the console hostname has actually completed TLS provisioning. An
     ///   HTTP-only install, and an install whose TLS is terminated upstream,
     ///   are both left alone.
-    /// - `Some(true)` — always redirect. For operators who terminate TLS at
-    ///   Temps but have not provisioned the cert through Temps.
+    /// - `Some(true)` — redirect plain HTTP to HTTPS even before a certificate
+    ///   exists, and even with `--disable-https-redirect`. For operators who
+    ///   terminate TLS at Temps but have not provisioned the cert through
+    ///   Temps. Never redirects while `external_tls` is on (TLS ends in front
+    ///   of Temps, so a redirect would loop); the proxy re-reads that setting
+    ///   for such requests, so a change applies within about 30 s.
     /// - `Some(false)` — never redirect, even once a certificate exists.
     ///
     /// Deliberately operator-set rather than inferred. Temps cannot tell
