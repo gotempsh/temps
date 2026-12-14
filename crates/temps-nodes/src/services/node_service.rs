@@ -566,6 +566,23 @@ pub enum NodeError {
     },
 
     #[error(
+        "No eligible node for the {requested_replicas} requested replica(s), and at least one \
+         was skipped because it has less than the {} of free disk a new replica needs: \
+         {excluded}. Free disk space on one of them (unused images and stopped containers are \
+         the usual cause), or add a node",
+        temps_workload_plane::scheduler::format_bytes(*minimum_free_bytes)
+    )]
+    InsufficientDiskSpace {
+        requested_replicas: u32,
+        /// The free space a node must have to take a replica.
+        minimum_free_bytes: u64,
+        /// Every node dropped from the pool, formatted as
+        /// `node <id> (<name>) <reason>`; at least one is short of disk,
+        /// with its free and total space.
+        excluded: String,
+    },
+
+    #[error(
         "This control plane does not run application containers (serve profile \
          'control-plane'), and no eligible worker node is available for the \
          {requested_replicas} requested replica(s). Join a worker node with \

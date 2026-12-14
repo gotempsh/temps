@@ -1666,6 +1666,7 @@ mod tests {
                 memory_used_bytes: Some(0.0),
                 memory_total_bytes: Some(512.0 * 1024.0 * 1024.0),
                 cpu_cores: Some(4.0),
+                ..scheduler::NodeUsage::default()
             });
             Ok(vec![node])
         }

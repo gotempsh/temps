@@ -5022,6 +5022,12 @@ impl From<NodeError> for Problem {
             NodeError::DedicatedNodesNotPinned { .. } => problemdetails::new(StatusCode::CONFLICT)
                 .with_title("Only Dedicated Nodes Available")
                 .with_detail(error.to_string()),
+            NodeError::InsufficientDiskSpace {
+                minimum_free_bytes, ..
+            } => problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Insufficient Disk Space")
+                .with_detail(error.to_string())
+                .with_value("minimum_free_bytes", minimum_free_bytes),
             // Reuses the platform's existing worker-node problem rather than
             // inventing a second "nowhere to put this" shape: the remedy is
             // the same page, and the console already renders this error code
@@ -6515,6 +6521,43 @@ mod tests {
         }
         .into();
         assert_eq!(problem.status_code, StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn insufficient_disk_space_maps_to_conflict_naming_the_nodes() {
+        let problem: Problem = NodeError::InsufficientDiskSpace {
+            requested_replicas: 2,
+            minimum_free_bytes: 1024 * 1024 * 1024,
+            excluded: "node 4 (worker-b) has only 0 B of 50.0 GiB disk free; a new replica \
+                       needs at least 1.0 GiB free"
+                .to_string(),
+        }
+        .into();
+        assert_eq!(problem.status_code, StatusCode::CONFLICT);
+        assert_eq!(
+            problem.body.get("title").and_then(|t| t.as_str()),
+            Some("Insufficient Disk Space")
+        );
+        let detail = problem
+            .body
+            .get("detail")
+            .and_then(|d| d.as_str())
+            .unwrap_or_default();
+        assert!(
+            detail.contains("node 4 (worker-b) has only 0 B of 50.0 GiB disk free"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("less than the 1.0 GiB of free disk"),
+            "{detail}"
+        );
+        assert_eq!(
+            problem
+                .body
+                .get("minimum_free_bytes")
+                .and_then(|v| v.as_u64()),
+            Some(1024 * 1024 * 1024)
+        );
     }
 
     #[test]

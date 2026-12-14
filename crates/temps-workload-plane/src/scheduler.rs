@@ -25,8 +25,11 @@
 //!    requested isolation;
 //! 8. **socket grant** (ADR-045): the project is declared and this node does
 //!    not grant it;
-//! 9. **capacity on enforcing nodes**: the reservations, plus this
-//!    placement, exceed capacity minus `system_reserved`.
+//! 9. **disk**: less than [`MIN_FREE_DISK_BYTES`] free on the root
+//!    filesystem (the control plane included; a node that does not report
+//!    its disk is kept);
+//! 10. **capacity on enforcing nodes**: the reservations, plus this
+//!     placement, exceed capacity minus `system_reserved`.
 //!
 //! The errors are decided on the sets `NodeScheduler` decided them on: a node
 //! the label selector excludes counts as never considered (as it is dropped
@@ -82,6 +85,62 @@ pub const LOAD_TIE_TOLERANCE: f64 = 0.10;
 
 /// The load score the control plane ranks with when it reports none.
 pub const NEUTRAL_LOAD: f64 = 0.5;
+
+/// Free space a node's root filesystem must have for the scheduler to place
+/// a new replica there.
+///
+/// A node with less is skipped, as one that is draining is: pulling or
+/// receiving an image, writing the container's layer and its logs all need
+/// disk, and on a full disk the deployment fails on the node (`no space left
+/// on device`, or a container that exits at startup) instead of at
+/// placement, where the cause can be named. 1 GiB is deliberately low: it
+/// only catches a node that is (nearly) full, never a large disk that is
+/// merely well used, and on a small (10 GB) disk it coincides with the 90%
+/// disk alert, so a node is not skipped long before its operator is told.
+///
+/// A constant, not a per-node setting: it is a safety floor below which no
+/// placement can succeed, not a policy an operator tunes per tenant.
+pub const MIN_FREE_DISK_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// A node whose root filesystem has less than [`MIN_FREE_DISK_BYTES`] free.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct DiskShortage {
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+    pub minimum_free_bytes: u64,
+}
+
+impl fmt::Display for DiskShortage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "has only {} of {} disk free; a new replica needs at least {} free",
+            format_bytes(self.free_bytes),
+            format_bytes(self.total_bytes),
+            format_bytes(self.minimum_free_bytes)
+        )
+    }
+}
+
+/// `bytes` in binary units, for messages (`812 MiB`, `1.5 GiB`).
+pub fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    const TIB: f64 = GIB * 1024.0;
+    let value = bytes as f64;
+    if value >= TIB {
+        format!("{:.1} TiB", value / TIB)
+    } else if value >= GIB {
+        format!("{:.1} GiB", value / GIB)
+    } else if value >= MIB {
+        format!("{:.0} MiB", value / MIB)
+    } else if value >= KIB {
+        format!("{:.0} KiB", value / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
 
 /// The load each node ranks with: its own score, or for one that reported
 /// none, the least-loaded score among those that did when it is a worker (a
@@ -164,21 +223,52 @@ pub struct NodeUsage {
     /// Number of CPU cores. Needed to deduct the CPU reserve and to enforce
     /// CPU reservations.
     pub cpu_cores: Option<f64>,
+    /// Space in use on the root filesystem, and its size. Only set together:
+    /// an agent that cannot read its disks reports `0` for both, which is
+    /// read as not reported.
+    pub disk_used_bytes: Option<f64>,
+    pub disk_total_bytes: Option<f64>,
 }
 
 impl NodeUsage {
     /// Read the heartbeat `capacity` JSON (`cpu_percent`,
-    /// `memory_used_bytes`, `memory_total_bytes`, `cpu_cores`).
+    /// `memory_used_bytes`, `memory_total_bytes`, `cpu_cores`,
+    /// `disk_used_bytes`, `disk_total_bytes`).
     pub fn from_capacity_json(capacity: &serde_json::Value) -> Option<Self> {
         let object = capacity.as_object()?;
         let number = |key: &str| object.get(key).and_then(serde_json::Value::as_f64);
+        let disk_total_bytes = number("disk_total_bytes").filter(|total| *total > 0.0);
         let usage = NodeUsage {
             cpu_percent: number("cpu_percent"),
             memory_used_bytes: number("memory_used_bytes"),
             memory_total_bytes: number("memory_total_bytes"),
             cpu_cores: number("cpu_cores").filter(|cores| *cores > 0.0),
+            disk_used_bytes: disk_total_bytes.and(number("disk_used_bytes")),
+            disk_total_bytes,
         };
         (usage != NodeUsage::default()).then_some(usage)
+    }
+
+    /// Free space on the root filesystem, when the node reports both its
+    /// size and what is in use.
+    pub fn disk_free_bytes(&self) -> Option<f64> {
+        let total = self.disk_total_bytes.filter(|total| *total > 0.0)?;
+        let used = self.disk_used_bytes?;
+        Some((total - used).max(0.0))
+    }
+
+    /// The shortage when the node has less than [`MIN_FREE_DISK_BYTES`]
+    /// free. `None` when it has enough, and when it does not report its disk:
+    /// an unknown disk is not a full one (an older agent, or one that could
+    /// not read its mounts), so it never excludes a node by itself.
+    pub fn disk_shortage(&self) -> Option<DiskShortage> {
+        let free = self.disk_free_bytes()?;
+        let total = self.disk_total_bytes?;
+        (free < MIN_FREE_DISK_BYTES as f64).then(|| DiskShortage {
+            free_bytes: free.floor() as u64,
+            total_bytes: total.floor() as u64,
+            minimum_free_bytes: MIN_FREE_DISK_BYTES,
+        })
     }
 }
 
@@ -409,6 +499,16 @@ impl NodeFacts {
         }
         None
     }
+
+    /// Whether the node's root filesystem is (nearly) full. The figures come
+    /// from the node's last heartbeat, which [`Self::availability_problem`]
+    /// has already required to be fresh; a node that does not report them is
+    /// kept (see [`NodeUsage::disk_shortage`]).
+    fn disk_problem(&self) -> Option<ExclusionReason> {
+        self.usage
+            .and_then(|usage| usage.disk_shortage())
+            .map(ExclusionReason::InsufficientDisk)
+    }
 }
 
 /// The ADR-045 gate for one project: it exists only when the control plane
@@ -480,6 +580,10 @@ pub enum ExclusionReason {
         state: String,
     },
     Draining,
+    /// Its root filesystem has less than [`MIN_FREE_DISK_BYTES`] free.
+    /// Transient, like load: it does not count toward the anti-affinity
+    /// shortfall.
+    InsufficientDisk(DiskShortage),
     /// Pinned by id, but no such node exists.
     TargetMissing,
     /// Not on the operator allow-list.
@@ -541,6 +645,7 @@ impl ExclusionReason {
         match self {
             ExclusionReason::Unavailable { .. } => "NodeUnavailable",
             ExclusionReason::Draining => "NodeDraining",
+            ExclusionReason::InsufficientDisk(_) => "InsufficientDisk",
             ExclusionReason::TargetMissing => "TargetNodeMissing",
             ExclusionReason::NotAllowed => "NodeNotAllowed",
             ExclusionReason::BuildOnly => "BuildOnlyNode",
@@ -563,6 +668,7 @@ impl fmt::Display for ExclusionReason {
         match self {
             ExclusionReason::Unavailable { state } => write!(f, "is unavailable ({state})"),
             ExclusionReason::Draining => f.write_str("is draining"),
+            ExclusionReason::InsufficientDisk(shortage) => shortage.fmt(f),
             ExclusionReason::TargetMissing => {
                 f.write_str("is listed in target_nodes but does not exist")
             }
@@ -714,6 +820,19 @@ pub enum ScheduleError {
         needed: Reservation,
         excluded: String,
     },
+    /// No node could take it, and at least one was skipped because its disk
+    /// is (nearly) full. Every skipped node is named with its reason.
+    #[error(
+        "no node can take the {replicas} replica(s), and at least one was skipped because it \
+         has less than the {} of free disk a new replica needs: {excluded}. Free disk space on \
+         one of them, or add a node",
+        format_bytes(*minimum_free_bytes)
+    )]
+    InsufficientDisk {
+        replicas: u32,
+        minimum_free_bytes: u64,
+        excluded: String,
+    },
 }
 
 impl ScheduleError {
@@ -730,6 +849,7 @@ impl ScheduleError {
             ScheduleError::NoIsolationProvider { .. } => "NoIsolationProvider",
             ScheduleError::DockerSocketNotSchedulable { .. } => "DockerSocketNotSchedulable",
             ScheduleError::InsufficientCapacity { .. } => "InsufficientCapacity",
+            ScheduleError::InsufficientDisk { .. } => "InsufficientDisk",
         }
     }
 }
@@ -963,7 +1083,9 @@ impl UnifiedScheduler {
                 });
             }
         }
-        None
+        // Last, so the architecture, driver and socket errors are decided on
+        // the nodes they were decided on before disk was checked.
+        node.disk_problem()
     }
 
     /// Decide where every replica of `request` runs. `nodes` is every node
@@ -1035,7 +1157,8 @@ impl UnifiedScheduler {
                 None => true,
                 Some(
                     ExclusionReason::IncompatibleArchitecture { .. }
-                    | ExclusionReason::DriverUnsupported { .. },
+                    | ExclusionReason::DriverUnsupported { .. }
+                    | ExclusionReason::InsufficientDisk(_),
                 ) => {
                     // Failed a later filter; would it pass the socket gate?
                     request
@@ -1114,6 +1237,8 @@ impl UnifiedScheduler {
                 Some(ExclusionReason::DriverUnsupported {
                     isolation: isolation_name(request.isolation).to_string(),
                 })
+            } else if let Some(full) = control.disk_problem() {
+                Some(full)
             } else if control.resource_policy == NodeResourcePolicy::Enforced {
                 match enforced_headroom(control, need) {
                     Ok(room) => {
@@ -1196,6 +1321,21 @@ impl UnifiedScheduler {
                     replicas,
                     placed: 0,
                     needed: need,
+                    excluded: join_exclusions(&hard),
+                },
+            ));
+        }
+        // A full disk is what a placement fails on otherwise: on the node,
+        // with an error that names neither it nor the cause.
+        let disk_bound = hard
+            .iter()
+            .any(|e| matches!(e.reason, ExclusionReason::InsufficientDisk(_)));
+        if eligible.is_empty() && !include_local && disk_bound {
+            return Err(Rejected::new(
+                &exclusions,
+                ScheduleError::InsufficientDisk {
+                    replicas,
+                    minimum_free_bytes: MIN_FREE_DISK_BYTES,
                     excluded: join_exclusions(&hard),
                 },
             ));
@@ -1863,6 +2003,7 @@ mod tests {
             memory_used_bytes: Some(mem_used_gb * 1024.0 * BYTES_PER_MB),
             memory_total_bytes: Some(mem_total_gb * 1024.0 * BYTES_PER_MB),
             cpu_cores: Some(2.0),
+            ..NodeUsage::default()
         });
         node
     }
@@ -2100,6 +2241,7 @@ mod tests {
             memory_used_bytes: Some(1.0),
             memory_total_bytes: Some(8.0 * 1024.0 * BYTES_PER_MB),
             cpu_cores: None,
+            ..NodeUsage::default()
         });
         let mut cfg = SchedulerConfig::new(platforms_equal);
         cfg.local_workloads_enabled = false;
@@ -2483,5 +2625,193 @@ mod tests {
         req.isolation = Isolation::MicroVm;
         let outcome = scheduler().schedule(&nodes, &req).expect("placed");
         assert_eq!(outcome.nodes, vec![CONTROL_PLANE_NODE_ID]);
+    }
+
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+    /// `node` reporting `free_gib` free of a `total_gib` root filesystem, on
+    /// top of whatever load it already reports.
+    fn with_disk(mut node: NodeFacts, free_gib: f64, total_gib: f64) -> NodeFacts {
+        let usage = node.usage.unwrap_or_default();
+        node.usage = Some(NodeUsage {
+            disk_used_bytes: Some((total_gib - free_gib) * GIB),
+            disk_total_bytes: Some(total_gib * GIB),
+            ..usage
+        });
+        node
+    }
+
+    #[test]
+    fn heartbeat_disk_is_read_and_an_unreadable_disk_is_unknown() {
+        let usage = NodeUsage::from_capacity_json(&serde_json::json!({
+            "cpu_percent": 1.0, "disk_used_bytes": 30, "disk_total_bytes": 120
+        }))
+        .expect("usage");
+        assert_eq!(usage.disk_free_bytes(), Some(90.0));
+        // An agent that cannot list its mounts reports 0 of 0: unknown, not
+        // full.
+        let unreadable = NodeUsage::from_capacity_json(&serde_json::json!({
+            "cpu_percent": 1.0, "disk_used_bytes": 0, "disk_total_bytes": 0
+        }))
+        .expect("usage");
+        assert_eq!(unreadable.disk_total_bytes, None);
+        assert_eq!(unreadable.disk_used_bytes, None);
+        assert_eq!(unreadable.disk_shortage(), None);
+        assert_eq!(
+            NodeUsage::from_capacity_json(&serde_json::json!({
+                "disk_used_bytes": 0, "disk_total_bytes": 0
+            })),
+            None
+        );
+        // Over-reported use never yields negative free space.
+        let over = NodeUsage {
+            disk_used_bytes: Some(130.0),
+            disk_total_bytes: Some(120.0),
+            ..NodeUsage::default()
+        };
+        assert_eq!(over.disk_free_bytes(), Some(0.0));
+    }
+
+    #[test]
+    fn the_free_disk_floor_is_exclusive_at_the_minimum() {
+        let at = |free: u64| NodeUsage {
+            disk_used_bytes: Some((100 * MIN_FREE_DISK_BYTES - free) as f64),
+            disk_total_bytes: Some((100 * MIN_FREE_DISK_BYTES) as f64),
+            ..NodeUsage::default()
+        };
+        assert_eq!(at(MIN_FREE_DISK_BYTES).disk_shortage(), None);
+        let short = at(MIN_FREE_DISK_BYTES - 1)
+            .disk_shortage()
+            .expect("one byte under the floor is short");
+        assert_eq!(short.free_bytes, MIN_FREE_DISK_BYTES - 1);
+        assert_eq!(short.total_bytes, 100 * MIN_FREE_DISK_BYTES);
+        assert_eq!(short.minimum_free_bytes, MIN_FREE_DISK_BYTES);
+    }
+
+    /// A worker whose disk is full is skipped even when it is the least
+    /// loaded node, and the skip names its free space.
+    #[test]
+    fn a_node_with_a_nearly_full_disk_is_passed_over_for_one_with_room() {
+        let full = with_disk(loaded(worker(1, "a-full"), 1.0, 0.5, 8.0), 0.2, 50.0);
+        let roomy = with_disk(loaded(worker(2, "b-roomy"), 60.0, 6.0, 8.0), 20.0, 50.0);
+        let nodes = vec![full, roomy];
+        let placement = PlacementSpec {
+            replicas: 3,
+            spread: true,
+            ..PlacementSpec::default()
+        };
+        let resources = Resources::default();
+        let outcome = scheduler()
+            .schedule(&nodes, &request(&placement, &resources))
+            .expect("the worker with room takes every replica");
+        assert_eq!(outcome.nodes, vec![2, 2, 2]);
+        assert_eq!(reasons(&outcome), vec![(1, "InsufficientDisk")]);
+        assert_eq!(
+            outcome.exclusions[0].to_string(),
+            "node 1 (a-full) has only 205 MiB of 50.0 GiB disk free; a new replica needs at \
+             least 1.0 GiB free"
+        );
+        // A full disk is transient, like load: anti-affinity stacks with a
+        // warning instead of failing.
+        assert_eq!(outcome.warnings.len(), 1);
+    }
+
+    #[test]
+    fn every_node_out_of_disk_is_a_typed_error_naming_each_one() {
+        let nodes = vec![
+            with_disk(control(), 0.5, 40.0),
+            with_disk(worker(1, "a-full"), 0.0, 50.0),
+            with_disk(worker(2, "b-full"), 0.9, 100.0),
+        ];
+        let placement = PlacementSpec::default();
+        let resources = Resources::default();
+        let error = scheduler()
+            .schedule(&nodes, &request(&placement, &resources))
+            .expect_err("no node has the disk for a replica");
+        let ScheduleError::InsufficientDisk {
+            replicas,
+            minimum_free_bytes,
+            ref excluded,
+        } = error
+        else {
+            panic!("expected InsufficientDisk, got {error:?}");
+        };
+        assert_eq!(replicas, 1);
+        assert_eq!(minimum_free_bytes, MIN_FREE_DISK_BYTES);
+        assert_eq!(error.reason(), "InsufficientDisk");
+        for expected in [
+            "node 1 (a-full) has only 0 B of 50.0 GiB disk free",
+            "node 2 (b-full) has only 922 MiB of 100.0 GiB disk free",
+            "node 0 (control-plane) has only 512 MiB of 40.0 GiB disk free",
+        ] {
+            assert!(excluded.contains(expected), "{excluded}");
+        }
+        assert!(error.to_string().contains("Free disk space"), "{error}");
+    }
+
+    /// The control plane is a node like any other: a full disk keeps it out
+    /// of the pool, and a worker with room takes the replica.
+    #[test]
+    fn a_control_plane_with_a_full_disk_is_skipped() {
+        let nodes = vec![with_disk(control(), 0.1, 40.0), worker(1, "a-ok")];
+        let placement = PlacementSpec {
+            replicas: 2,
+            ..PlacementSpec::default()
+        };
+        let resources = Resources::default();
+        let outcome = scheduler()
+            .schedule(&nodes, &request(&placement, &resources))
+            .expect("placed on the worker");
+        assert_eq!(outcome.nodes, vec![1, 1]);
+        assert_eq!(
+            reasons(&outcome),
+            vec![(CONTROL_PLANE_NODE_ID, "InsufficientDisk")]
+        );
+    }
+
+    /// A node that never reported its disk, or could not read it, is not
+    /// treated as full.
+    #[test]
+    fn a_node_that_does_not_report_its_disk_stays_eligible() {
+        let silent = loaded(worker(1, "a-silent"), 5.0, 1.0, 8.0);
+        let mut unreadable = worker(2, "b-unreadable");
+        unreadable.usage = NodeUsage::from_capacity_json(&serde_json::json!({
+            "cpu_percent": 5.0, "memory_used_bytes": 1, "memory_total_bytes": 8,
+            "disk_used_bytes": 0, "disk_total_bytes": 0
+        }));
+        let nodes = vec![silent, unreadable];
+        let placement = PlacementSpec {
+            replicas: 2,
+            spread: true,
+            ..PlacementSpec::default()
+        };
+        let resources = Resources::default();
+        let outcome = scheduler()
+            .schedule(&nodes, &request(&placement, &resources))
+            .expect("placed");
+        assert!(outcome.exclusions.is_empty(), "{:?}", outcome.exclusions);
+        let mut placed = outcome.nodes.clone();
+        placed.sort_unstable();
+        assert_eq!(placed, vec![1, 2]);
+    }
+
+    /// The dry run lists the full node as excluded and never recommends it.
+    #[test]
+    fn explain_excludes_a_node_with_a_full_disk() {
+        let nodes = vec![with_disk(worker(1, "a-full"), 0.0, 50.0), worker(2, "b-ok")];
+        let placement = PlacementSpec::default();
+        let resources = Resources::default();
+        let explanation = explain(
+            &scheduler(),
+            &nodes,
+            &request(&placement, &resources),
+            &ExplainContext::default(),
+        );
+        assert_eq!(explanation.placement, Some(vec![2]));
+        assert!(explanation
+            .excluded
+            .iter()
+            .any(|e| e.node_id == 1 && e.reason.code() == "InsufficientDisk"));
+        assert!(explanation.recommended.iter().all(|r| r.node_id != 1));
     }
 }

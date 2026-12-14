@@ -352,6 +352,7 @@ pub fn legacy_reason(error: &NodeError) -> &'static str {
         NodeError::InsufficientCompatibleNodes { .. } => "InsufficientCompatibleNodes",
         NodeError::PlacementConstraintsUnsatisfied { .. } => "PlacementConstraintsUnsatisfied",
         NodeError::DedicatedNodesNotPinned { .. } => "DedicatedNodesNotPinned",
+        NodeError::InsufficientDiskSpace { .. } => "InsufficientDisk",
         NodeError::LocalWorkloadsDisabled { .. } => "LocalWorkloadsDisabled",
         NodeError::DockerSocketNotSchedulable { .. } => "DockerSocketNotSchedulable",
         NodeError::Validation { .. } => "Validation",
@@ -1848,6 +1849,7 @@ mod tests {
                 memory_used_bytes: Some(2.0 * 1024.0 * 1024.0 * 1024.0),
                 memory_total_bytes: Some(16.0 * 1024.0 * 1024.0 * 1024.0),
                 cpu_cores: Some(4.0),
+                ..NodeUsage::default()
             })
         }));
         service
@@ -1985,6 +1987,7 @@ mod tests {
                 memory_used_bytes: None,
                 memory_total_bytes: Some(4.0 * 1024.0 * 1024.0 * 1024.0),
                 cpu_cores: Some(4.0),
+                ..NodeUsage::default()
             })
         }));
         service
@@ -2067,6 +2070,7 @@ mod tests {
             memory_used_bytes: Some(mem_used_gb * 1024.0 * 1024.0 * 1024.0),
             memory_total_bytes: Some(2.0 * 1024.0 * 1024.0 * 1024.0),
             cpu_cores: Some(2.0),
+            ..NodeUsage::default()
         });
         node
     }

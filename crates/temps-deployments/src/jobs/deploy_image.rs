@@ -3741,6 +3741,12 @@ impl DeployImageJob {
                     | crate::services::node_service::NodeError::DedicatedNodesNotPinned {
                         ..
                     }
+                    // Every node that could take it is (nearly) out of disk.
+                    // Degrading to Local would ignore why the control plane
+                    // was not in the pool, or put it on a full disk too.
+                    | crate::services::node_service::NodeError::InsufficientDiskSpace {
+                        ..
+                    }
                     | crate::services::node_service::NodeError::Validation {
                         ..
                     }
