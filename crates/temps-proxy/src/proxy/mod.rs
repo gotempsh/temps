@@ -404,6 +404,21 @@ fn https_redirect_globally_disabled(
     disable_https_redirect && (external_tls || console_force_https != Some(true))
 }
 
+/// Whether the console override would bypass the kill switch on the strength
+/// of the startup `external_tls` value, so that value must be confirmed
+/// against the stored setting first.
+fn console_override_needs_live_tls_check(
+    disable_https_redirect: bool,
+    startup_external_tls: bool,
+    console_force_https: Option<bool>,
+) -> bool {
+    !https_redirect_globally_disabled(
+        disable_https_redirect,
+        startup_external_tls,
+        console_force_https,
+    ) && disable_https_redirect
+}
+
 fn inherited_https_policy(production_https: bool, host_has_cert: bool) -> bool {
     production_https || host_has_cert
 }

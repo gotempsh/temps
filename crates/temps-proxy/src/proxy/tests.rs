@@ -144,9 +144,9 @@ mod domain_redirect_location_tests {
 #[cfg(test)]
 mod deployment_asset_scope_tests {
     use super::{
-        deployment_asset_scope, https_redirect_globally_disabled, inherited_https_policy,
-        legacy_deployment_asset_scope, should_apply_production_https_default,
-        should_redirect_to_https,
+        console_override_needs_live_tls_check, deployment_asset_scope,
+        https_redirect_globally_disabled, inherited_https_policy, legacy_deployment_asset_scope,
+        should_apply_production_https_default, should_redirect_to_https,
     };
     use crate::service::static_asset_lookup::LegacyAssetOrigin;
 
@@ -253,6 +253,33 @@ mod deployment_asset_scope_tests {
                 || true
             ));
         }
+    }
+
+    /// The startup `external_tls` can be stale after a setup rerun, so the
+    /// stored value is re-read exactly when the override would take effect.
+    #[test]
+    fn a_stale_startup_external_tls_is_rechecked_before_overriding_the_switch() {
+        assert!(console_override_needs_live_tls_check(
+            true,
+            false,
+            Some(true)
+        ));
+        assert!(!console_override_needs_live_tls_check(
+            true,
+            true,
+            Some(true)
+        ));
+        assert!(!console_override_needs_live_tls_check(true, false, None));
+        assert!(!console_override_needs_live_tls_check(
+            true,
+            false,
+            Some(false)
+        ));
+        assert!(!console_override_needs_live_tls_check(
+            false,
+            false,
+            Some(true)
+        ));
     }
 
     #[test]

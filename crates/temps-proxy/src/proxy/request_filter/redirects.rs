@@ -181,9 +181,32 @@ impl LoadBalancer {
         // Exactly one of these can be set: `console_force_https` is only
         // computed when no environment resolved.
         let force_https = env_force_https.or(console_force_https);
-        let globally_disabled = https_redirect_globally_disabled(
+        // `external_tls` is read once at startup, but `temps setup` can switch
+        // it while this proxy runs. Only when the console override would
+        // actually bypass the kill switch is the stored value read again; a
+        // failed read counts as "TLS ends in front" (no override), so a stale
+        // startup value can never turn into a redirect loop.
+        let external_tls = if console_override_needs_live_tls_check(
             self.disable_https_redirect,
             self.external_tls,
+            console_force_https,
+        ) {
+            match self.config_service.external_tls_enabled().await {
+                Ok(enabled) => enabled,
+                Err(error) => {
+                    warn!(
+                        error = %error,
+                        "Failed to read external TLS setting; not overriding the HTTPS redirect switch for the console"
+                    );
+                    true
+                }
+            }
+        } else {
+            self.external_tls
+        };
+        let globally_disabled = https_redirect_globally_disabled(
+            self.disable_https_redirect,
+            external_tls,
             console_force_https,
         );
         let production_https = if should_apply_production_https_default(
