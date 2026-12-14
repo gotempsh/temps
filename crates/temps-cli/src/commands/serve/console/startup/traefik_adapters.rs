@@ -91,10 +91,11 @@ impl DiscoveredHostTlsProvisioner for TraefikTlsProvisioner {
         host: &str,
         challenge_type: &str,
     ) -> Result<(), TlsProvisionerError> {
+        let host = temps_domains::normalize_domain_name(host);
         let email = self.get_acme_email().await;
 
         // Check whether a domains row already exists for this host.
-        let existing = self.cert_repo.find_certificate(host).await.map_err(|e| {
+        let existing = self.cert_repo.find_certificate(&host).await.map_err(|e| {
             TlsProvisionerError::Failed {
                 host: host.to_string(),
                 reason: e.to_string(),
@@ -112,7 +113,7 @@ impl DiscoveredHostTlsProvisioner for TraefikTlsProvisioner {
                 // blocked by the host-ownership check, and it reuses
                 // this same pending row via the branch below.
                 self.domain_service
-                    .create_domain(host, challenge_type)
+                    .create_domain(&host, challenge_type)
                     .await
                     .map_err(|e| TlsProvisionerError::Failed {
                         host: host.to_string(),
@@ -133,7 +134,7 @@ impl DiscoveredHostTlsProvisioner for TraefikTlsProvisioner {
         };
 
         self.domain_service
-            .request_challenge(host, &email)
+            .request_challenge(&host, &email)
             .await
             .map_err(|e| TlsProvisionerError::Failed {
                 host: host.to_string(),

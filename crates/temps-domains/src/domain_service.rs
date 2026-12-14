@@ -586,6 +586,9 @@ impl DomainService {
         domain_name: &str,
         challenge_type: &str,
     ) -> Result<domains::Model, DomainServiceError> {
+        let domain_name = normalize_domain_name(domain_name);
+        let domain_name = domain_name.as_str();
+
         info!(
             "Creating domain: {} with challenge type: {}",
             domain_name, challenge_type
@@ -2648,6 +2651,24 @@ impl DomainService {
 
         true
     }
+}
+
+/// Normalize a DNS name to its canonical lowercase form: trim surrounding
+/// whitespace, strip trailing dots and whitespace until stable, and
+/// ASCII-lowercase. Wildcard prefixes (`*.`) are preserved.
+///
+/// This is idempotent: `normalize_domain_name(normalize_domain_name(name))`
+/// always equals `normalize_domain_name(name)`.
+pub fn normalize_domain_name(name: &str) -> String {
+    let mut normalized = name.trim();
+    loop {
+        let trimmed = normalized.trim_end_matches('.').trim_end();
+        if trimmed == normalized {
+            break;
+        }
+        normalized = trimmed;
+    }
+    normalized.to_ascii_lowercase()
 }
 
 #[derive(Debug, Clone)]
@@ -5374,6 +5395,94 @@ mod tests {
         assert!(!service.is_valid_domain("example"));
         assert!(!service.is_valid_domain("-example.com"));
         assert!(!service.is_valid_domain("example-.com"));
+    }
+
+    #[tokio::test]
+    async fn test_create_domain_normalizes_and_deduplicates() {
+        let Ok(test_db) = temps_test_utils::TestDatabase::with_migrations().await else {
+            return;
+        };
+        let encryption_service = Arc::new(
+            EncryptionService::new(
+                "0000000000000000000000000000000000000000000000000000000000000000",
+            )
+            .unwrap(),
+        );
+        let repository = Arc::new(crate::tls::repository::DefaultCertificateRepository::new(
+            test_db.db.clone(),
+            encryption_service.clone(),
+        ));
+        let service = DomainService::new(
+            test_db.db.clone(),
+            Arc::new(MockProvider),
+            repository,
+            encryption_service,
+        );
+
+        // Mixed-case input is stored normalized and not marked wildcard.
+        let created = service
+            .create_domain("Example.COM", "http-01")
+            .await
+            .unwrap();
+        assert_eq!(created.domain, "example.com");
+        assert!(!created.is_wildcard);
+
+        // Case-only duplicate is rejected with the normalized name in the message.
+        let duplicate = service
+            .create_domain("example.com", "http-01")
+            .await
+            .unwrap_err();
+        match duplicate {
+            DomainServiceError::InvalidDomain(message) => {
+                assert_eq!(message, "Domain example.com already exists");
+            }
+            other => panic!("expected InvalidDomain, got: {other:?}"),
+        }
+        assert!(service
+            .create_domain("EXAMPLE.COM", "http-01")
+            .await
+            .is_err());
+
+        // Wildcard input keeps its `*.` prefix and is normalized.
+        let wildcard = service
+            .create_domain("*.Example.COM", "dns-01")
+            .await
+            .unwrap();
+        assert_eq!(wildcard.domain, "*.example.com");
+        assert!(wildcard.is_wildcard);
+
+        // Trailing dot and surrounding whitespace are normalized before validation.
+        let trailing_dot = service
+            .create_domain("  Trailing.Example.COM.  ", "http-01")
+            .await
+            .unwrap();
+        assert_eq!(trailing_dot.domain, "trailing.example.com");
+
+        // Mixed trailing dots/whitespace normalize stably (idempotent helper).
+        assert_eq!(normalize_domain_name("example.com ."), "example.com");
+        assert_eq!(
+            normalize_domain_name(&normalize_domain_name("example.com .")),
+            "example.com"
+        );
+        let spaced_dot = service
+            .create_domain("Spaced.Example.COM .", "http-01")
+            .await
+            .unwrap();
+        assert_eq!(spaced_dot.domain, "spaced.example.com");
+
+        // Invalid inputs are still rejected.
+        for invalid in [
+            "",
+            ".leading.example.com",
+            "-bad.example.com",
+            "bad-.example.com",
+        ] {
+            let err = service.create_domain(invalid, "http-01").await.unwrap_err();
+            assert!(
+                matches!(err, DomainServiceError::InvalidDomain(_)),
+                "expected InvalidDomain for {invalid:?}, got: {err:?}"
+            );
+        }
     }
 
     /// Build a minimal domain model for `fallback_status_for` tests, varying only

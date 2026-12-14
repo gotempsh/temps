@@ -3933,9 +3933,10 @@ impl RunOps for LiveOps {
     }
 
     async fn start_certificate(&self, host: &str, challenge: &str) -> Result<(), String> {
+        let host = temps_domains::normalize_domain_name(host);
         self.deps
             .domains
-            .create_domain(host, challenge)
+            .create_domain(&host, challenge)
             .await
             .map(|_| ())
             .map_err(text)
@@ -3947,19 +3948,20 @@ impl RunOps for LiveOps {
         email: &str,
         challenge: &str,
     ) -> Result<(), String> {
+        let host = temps_domains::normalize_domain_name(host);
         if challenge == "dns-01" {
             // The zone's DNS provider publishes the challenge record, public
             // resolvers are waited for, and the record is removed after.
             return self
                 .deps
                 .domains
-                .issue_dns01_through_provider(host, email, &self.deps.dns_providers)
+                .issue_dns01_through_provider(&host, email, &self.deps.dns_providers)
                 .await
                 .map_err(|e| format!("Let's Encrypt could not issue {host} over DNS-01: {e}"));
         }
         self.deps
             .domains
-            .issue_over_http01(host, email)
+            .issue_over_http01(&host, email)
             .await
             .map_err(|e| {
                 format!(

@@ -864,3 +864,113 @@ async fn address_record_for_a_missing_domain_is_not_found() {
     assert_eq!(content_type.as_deref(), Some("application/problem+json"));
     assert!(problem["detail"].as_str().unwrap().contains("55"));
 }
+
+/// Provider that fails order creation immediately, so the HTTP create-domain
+/// path returns its stored row without leaving the test network.
+struct FailingProvisionProvider;
+
+#[async_trait]
+impl CertificateProvider for FailingProvisionProvider {
+    async fn provision(
+        &self,
+        _domain: &str,
+        _challenge: ChallengeType,
+        _email: &str,
+    ) -> Result<ProvisioningResult, ProviderError> {
+        Err(ProviderError::Acme(
+            "simulated provisioning failure".to_string(),
+        ))
+    }
+
+    async fn complete_challenge(
+        &self,
+        _domain: &str,
+        _challenge_data: &ChallengeData,
+        _email: &str,
+    ) -> Result<Certificate, ProviderError> {
+        unimplemented!("create-domain test never completes a challenge")
+    }
+
+    fn supported_challenges(&self) -> Vec<ChallengeType> {
+        vec![ChallengeType::Http01, ChallengeType::Dns01]
+    }
+
+    async fn validate_prerequisites(
+        &self,
+        _domain: &str,
+        _email: &str,
+    ) -> Result<ValidationResult, ProviderError> {
+        Ok(ValidationResult {
+            is_valid: true,
+            errors: vec![],
+            warnings: vec![],
+        })
+    }
+
+    async fn cancel_order(&self, _domain: &str) -> Result<(), ProviderError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn create_domain_http_normalizes_mixed_trailing_whitespace_and_dots() {
+    use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+    let Ok(test_db) = temps_test_utils::TestDatabase::with_migrations().await else {
+        return;
+    };
+    let db = test_db.db.clone();
+    let encryption = Arc::new(temps_core::EncryptionService::new_from_password("test"));
+    let repository = Arc::new(DefaultCertificateRepository::new(
+        db.clone(),
+        encryption.clone(),
+    ));
+    let provider = Arc::new(FailingProvisionProvider);
+    let domain_service = Arc::new(DomainService::new(
+        db.clone(),
+        provider.clone(),
+        repository.clone(),
+        encryption,
+    ));
+    let state = Arc::new(DomainAppState {
+        tls_service: Arc::new(TlsService::new(repository.clone(), provider).unwrap()),
+        repository,
+        domain_service,
+        dns_provider_service: None,
+        audit_service: Arc::new(RecordingAudit::default()),
+        telemetry: Arc::new(NoopTelemetryReporter),
+        sensitive_action_authorizer: Arc::new(AllowAllSensitiveActions),
+        address_records: unused_address_records(),
+    });
+    let router = temps_domains::configure_routes().with_state(state);
+
+    let mut request = Request::builder()
+        .method(Method::POST)
+        .uri("/domains")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"domain":"example.com ."}"#))
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(auth(vec![temps_auth::Permission::DomainsCreate]));
+    request.extensions_mut().insert(metadata());
+    let response = router.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["domain"], "example.com");
+
+    // The handler's challenge request and re-read found the stored row under
+    // the canonical name; the simulated provider error is persisted on it.
+    let row = temps_entities::domains::Entity::find()
+        .filter(temps_entities::domains::Column::Domain.eq("example.com"))
+        .one(db.as_ref())
+        .await
+        .unwrap()
+        .expect("normalized domain row exists");
+    assert_eq!(row.domain, "example.com");
+    assert!(row
+        .last_error
+        .as_deref()
+        .is_some_and(|error| error.contains("simulated provisioning failure")));
+}
