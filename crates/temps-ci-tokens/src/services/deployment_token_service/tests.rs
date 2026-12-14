@@ -1213,6 +1213,60 @@ async fn test_get_or_create_finds_eligible_token_behind_many_restricted_ones() {
     );
 }
 
+/// A permanent token stored with the long `full_access` name grants
+/// `events:write` like `*`, so it is reused rather than a new token minted.
+#[tokio::test]
+async fn test_get_or_create_reuses_a_full_access_token() {
+    let Some((_db, service, project)) = setup_test_env().await else {
+        return;
+    };
+
+    let full_access = service
+        .create_token(
+            project.id,
+            Some(1),
+            CreateDeploymentTokenRequest {
+                name: "long-form full access".to_string(),
+                environment_id: None,
+                deployment_id: None,
+                permissions: Some(vec!["full_access".to_string()]),
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let returned = service
+        .get_or_create_deployment_token(project.id, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        returned, full_access.token,
+        "a full_access token must be reused, not replaced by a new one"
+    );
+}
+
+/// Every name the SQL filter lists grants `events:write`, and the names it
+/// leaves out do not, so the filter and the row check agree.
+#[test]
+fn events_write_grant_names_match_the_permission_model() {
+    for name in EVENTS_WRITE_GRANT_NAMES {
+        assert!(
+            token_grants_events_write(Some(&serde_json::json!([name]))),
+            "{name} is listed but does not grant events:write"
+        );
+    }
+    for permission in DeploymentTokenPermission::all() {
+        let grants = permission.grants(&DeploymentTokenPermission::EventsWrite);
+        assert_eq!(
+            EVENTS_WRITE_GRANT_NAMES.contains(&permission.as_str()),
+            grants,
+            "{} must be listed exactly when it grants events:write",
+            permission.as_str()
+        );
+    }
+}
+
 /// Concurrent deployments of a project with no token race to create the
 /// default one under the same unique name. Every caller must still get a
 /// usable token: the losers retry and reuse the winner's.

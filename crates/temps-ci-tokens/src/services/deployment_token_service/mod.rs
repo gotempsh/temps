@@ -374,6 +374,11 @@ const MAX_REUSABLE_TOKEN_CANDIDATES: u64 = 100;
 /// deployments race on the unique token name.
 const MAX_TOKEN_CREATE_ATTEMPTS: u32 = 3;
 
+/// Every stored permission name that grants `events:write`, so the reuse
+/// query can select eligible tokens in SQL. `full_access` is the long form of
+/// `*` that [`DeploymentTokenPermission::from_str`] also accepts.
+const EVENTS_WRITE_GRANT_NAMES: [&str; 3] = ["events:write", "*", "full_access"];
+
 /// Whether a stored permission list lets the deployment's exporters write
 /// telemetry (`events:write`, directly or through `*`).
 fn token_grants_events_write(permissions: Option<&serde_json::Value>) -> bool {
@@ -983,16 +988,17 @@ impl DeploymentTokenService {
         // token is minted below if no candidate qualifies. The grant is
         // filtered in SQL, so ineligible tokens cannot fill the candidate
         // limit; the same check runs again on the rows as a backstop.
-        let existing_token = query
-            .filter(
-                sea_orm::Condition::any()
-                    .add(Expr::cust(
-                        r#"deployment_tokens.permissions::jsonb @> '["events:write"]'::jsonb"#,
+        let grants_events_write =
+            EVENTS_WRITE_GRANT_NAMES
+                .iter()
+                .fold(sea_orm::Condition::any(), |condition, name| {
+                    condition.add(Expr::cust_with_values(
+                        "deployment_tokens.permissions::jsonb @> $1::jsonb",
+                        [serde_json::json!([name]).to_string()],
                     ))
-                    .add(Expr::cust(
-                        r#"deployment_tokens.permissions::jsonb @> '["*"]'::jsonb"#,
-                    )),
-            )
+                });
+        let existing_token = query
+            .filter(grants_events_write)
             .limit(MAX_REUSABLE_TOKEN_CANDIDATES)
             .all(self.db.as_ref())
             .await?
