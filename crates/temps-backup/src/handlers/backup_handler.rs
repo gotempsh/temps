@@ -13,7 +13,8 @@ use crate::handlers::authz::{
     require_backup_access, require_backup_collection_access,
     require_backup_collection_scope_access, require_global_backup_admin,
     require_instance_wide_schedule_admin, require_schedule_access, require_schedule_attach_access,
-    require_service_access, require_whole_services_access, schedule_authority,
+    require_schedule_target_changes, require_service_access, require_whole_services_access,
+    schedule_authority,
 };
 use crate::handlers::types::BackupAppState;
 use crate::services::BackupTriggerParams;
@@ -114,6 +115,10 @@ impl From<BackupError> for Problem {
 
             BackupError::CleanupPreviewStale { .. } => problemdetails::new(StatusCode::CONFLICT)
                 .with_title("Cleanup Preview Is Stale")
+                .with_detail(error.to_string()),
+
+            BackupError::ScheduleTargetsChanged { .. } => problemdetails::new(StatusCode::CONFLICT)
+                .with_title("Backup Schedule Targets Changed")
                 .with_detail(error.to_string()),
 
             BackupError::Unsupported(_) => problemdetails::new(StatusCode::CONFLICT)
@@ -303,6 +308,7 @@ fn internal_failure_summary(error: &BackupError) -> (&'static str, &'static str)
         | BackupError::BackupHasRestoreHistory { .. }
         | BackupError::PartialDeletion { .. }
         | BackupError::CleanupPreviewStale { .. }
+        | BackupError::ScheduleTargetsChanged { .. }
         | BackupError::DefaultSourceConflict { .. }
         | BackupError::TemporarilyUnavailable { .. }
         | BackupError::ServiceContainerUnavailable { .. }
@@ -3474,9 +3480,17 @@ async fn update_backup_schedule(
     }
     require_admin_for_instance_wide_schedule(&app_state, &auth, id, "update").await?;
 
+    // Read current memberships only once the caller may touch the schedule.
+    let update = app_state
+        .backup_service
+        .prepare_schedule_update(id, request.clone(), schedule_authority(&auth))
+        .await?;
+    require_schedule_target_changes(&app_state, &auth, id, update.additions(), update.removals())
+        .await?;
+
     let schedule = app_state
         .backup_service
-        .update_backup_schedule(id, request.clone(), schedule_authority(&auth))
+        .apply_schedule_update(update)
         .await?;
 
     let audit = BackupScheduleUpdatedAudit {

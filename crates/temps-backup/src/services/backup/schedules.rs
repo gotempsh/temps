@@ -61,6 +61,99 @@ fn ensure_schedule_authority(
     })
 }
 
+/// Keep the proposed mutation and its authorization inputs together. A PATCH
+/// can implicitly detach every explicit service by selecting all services.
+pub(crate) struct ScheduleUpdate {
+    existing: BackupSchedule,
+    request: UpdateBackupScheduleRequest,
+    previous_ids: Option<BTreeSet<i32>>,
+    added: Vec<i32>,
+    removed: Vec<i32>,
+}
+
+impl ScheduleUpdate {
+    fn new(
+        existing: BackupSchedule,
+        request: UpdateBackupScheduleRequest,
+        previous_ids: Option<BTreeSet<i32>>,
+    ) -> Self {
+        let (added, removed) = if let Some(before) = &previous_ids {
+            let after: BTreeSet<_> = request.service_ids.iter().flatten().copied().collect();
+            (
+                after.difference(before).copied().collect(),
+                before.difference(&after).copied().collect(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        Self {
+            existing,
+            request,
+            previous_ids,
+            added,
+            removed,
+        }
+    }
+
+    /// Some(empty) means enabling an instance-wide target without attaching IDs.
+    pub(crate) fn additions(&self) -> Option<&[i32]> {
+        (!self.added.is_empty()
+            || (!self.existing.target_all_services
+                && self.request.target_all_services == Some(true))
+            || (!self.existing.include_control_plane
+                && self.request.include_control_plane == Some(true)))
+        .then_some(self.added.as_slice())
+    }
+
+    pub(crate) fn removals(&self) -> Option<&[i32]> {
+        (!self.removed.is_empty()
+            || (self.existing.target_all_services
+                && self.request.target_all_services == Some(false))
+            || (self.existing.include_control_plane
+                && self.request.include_control_plane == Some(false)))
+        .then_some(self.removed.as_slice())
+    }
+}
+
+async fn schedule_member_ids(
+    db: &impl sea_orm::ConnectionTrait,
+    id: i32,
+) -> Result<BTreeSet<i32>, BackupError> {
+    use temps_entities::backup_schedule_services::{Column, Entity};
+    Ok(Entity::find()
+        .select_only()
+        .column(Column::ServiceId)
+        .filter(Column::ScheduleId.eq(id))
+        .into_tuple::<i32>()
+        .all(db)
+        .await?
+        .into_iter()
+        .collect())
+}
+
+/// [`schedule_member_ids`] inside the update transaction, taking a share lock
+/// on every membership row. A replacement writes only its delta, so a retained
+/// target is never re-inserted (and FK-checked); without the lock a service
+/// deleted after this read would cascade away its membership before commit and
+/// could leave the schedule with no targets. A deletion that already removed a
+/// row shows up as a changed membership instead.
+async fn locked_schedule_member_ids(
+    txn: &sea_orm::DatabaseTransaction,
+    id: i32,
+) -> Result<BTreeSet<i32>, BackupError> {
+    use temps_entities::backup_schedule_services::{Column, Entity};
+    Ok(Entity::find()
+        .select_only()
+        .column(Column::ServiceId)
+        .filter(Column::ScheduleId.eq(id))
+        .lock_shared()
+        .into_tuple::<i32>()
+        .all(txn)
+        .await?
+        .into_iter()
+        .collect())
+}
+
 impl BackupService {
     /// Normalize and validate an explicit schedule target list before it is
     /// written. Returning the de-duplicated IDs keeps create, update, and the
@@ -705,7 +798,33 @@ impl BackupService {
         Ok(())
     }
 
-    /// Update an existing backup schedule with a partial set of changes.
+    /// Resolve changes before project authorization. Only replacements need
+    /// to read memberships, so ordinary metadata edits do not pay for a list.
+    pub(crate) async fn prepare_schedule_update(
+        &self,
+        id: i32,
+        request: UpdateBackupScheduleRequest,
+        authority: BackupScheduleAuthority,
+    ) -> Result<ScheduleUpdate, BackupError> {
+        let existing = self.get_backup_schedule(id).await?;
+        ensure_schedule_authority(
+            authority,
+            &format!("backup schedule {id}"),
+            existing.target_all_services || request.target_all_services == Some(true),
+            existing.include_control_plane || request.include_control_plane == Some(true),
+            "update",
+        )?;
+        let previous_ids =
+            if request.service_ids.is_some() || request.target_all_services == Some(true) {
+                Some(schedule_member_ids(self.db.as_ref(), id).await?)
+            } else {
+                None
+            };
+        Ok(ScheduleUpdate::new(existing, request, previous_ids))
+    }
+
+    /// Update a schedule for a trusted service caller. HTTP callers must
+    /// authorize the result of `prepare_schedule_update` before applying it.
     ///
     /// Only fields that are present (`Some`) in `request` are written to the
     /// database. Absent fields leave the column unchanged. Validation:
@@ -725,19 +844,26 @@ impl BackupService {
         request: UpdateBackupScheduleRequest,
         authority: BackupScheduleAuthority,
     ) -> Result<temps_entities::backup_schedules::Model, BackupError> {
+        let update = self.prepare_schedule_update(id, request, authority).await?;
+        self.apply_schedule_update(update).await
+    }
+
+    /// Apply only the deltas the caller authorized, preserving unchanged memberships.
+    pub(crate) async fn apply_schedule_update(
+        &self,
+        update: ScheduleUpdate,
+    ) -> Result<BackupSchedule, BackupError> {
         use sea_orm::{ActiveModelTrait, ConnectionTrait, IntoActiveModel, QuerySelect, Set};
 
-        // 1. Load the existing schedule (returns NotFound if absent).
-        let existing = self.get_backup_schedule(id).await?;
-        ensure_schedule_authority(
-            authority,
-            &format!("backup schedule {id}"),
-            existing.target_all_services || request.target_all_services == Some(true),
-            existing.include_control_plane || request.include_control_plane == Some(true),
-            "update",
-        )?;
-        let requested_target_all = request.target_all_services;
-        let requested_service_ids = request.service_ids.clone();
+        let ScheduleUpdate {
+            existing,
+            request,
+            previous_ids,
+            added,
+            removed,
+        } = update;
+        let id = existing.id;
+        let requested_service_ids = request.service_ids;
 
         // 2. Validate fields before touching the ActiveModel.
         if let Some(ref name) = request.name {
@@ -877,6 +1003,19 @@ impl BackupService {
             });
         }
 
+        // Authorization ran before the transaction. Never apply a replacement
+        // to different targets, even if the concurrent edit kept the same count.
+        let members_changed = match previous_ids {
+            Some(ids) => locked_schedule_member_ids(&txn, id).await? != ids,
+            None => false,
+        };
+        if members_changed
+            || locked.target_all_services != existing.target_all_services
+            || locked.include_control_plane != existing.include_control_plane
+        {
+            return Err(BackupError::ScheduleTargetsChanged { schedule_id: id });
+        }
+
         active.updated_at = Set(Utc::now());
 
         let updated = active.update(&txn).await?;
@@ -913,33 +1052,26 @@ impl BackupService {
         // Apply the target-mode and explicit selection in the same transaction
         // as the schedule fields. This prevents both no-target scheduler races
         // and partial UI saves when switching from all to specific databases.
-        if matches!(requested_target_all, Some(true)) || validated_service_ids.is_some() {
-            let deleted = temps_entities::backup_schedule_services::Entity::delete_many()
-                .filter(temps_entities::backup_schedule_services::Column::ScheduleId.eq(id))
+        if !removed.is_empty() {
+            use temps_entities::backup_schedule_services::{Column, Entity};
+            Entity::delete_many()
+                .filter(Column::ScheduleId.eq(id))
+                .filter(Column::ServiceId.is_in(removed))
                 .exec(&txn)
                 .await?;
-            info!(
-                schedule_id = id,
-                rows_deleted = deleted.rows_affected,
-                "Cleared explicit service memberships before applying schedule targets",
-            );
         }
-        if !final_target_all {
-            if let Some(service_ids) = validated_service_ids {
-                if !service_ids.is_empty() {
-                    let now = Utc::now();
-                    let memberships = service_ids.into_iter().map(|service_id| {
-                        temps_entities::backup_schedule_services::ActiveModel {
-                            schedule_id: Set(id),
-                            service_id: Set(service_id),
-                            created_at: Set(now),
-                        }
-                    });
-                    temps_entities::backup_schedule_services::Entity::insert_many(memberships)
-                        .exec(&txn)
-                        .await?;
+        if !added.is_empty() {
+            let now = Utc::now();
+            let memberships = added.into_iter().map(|service_id| {
+                temps_entities::backup_schedule_services::ActiveModel {
+                    schedule_id: Set(id),
+                    service_id: Set(service_id),
+                    created_at: Set(now),
                 }
-            }
+            });
+            temps_entities::backup_schedule_services::Entity::insert_many(memberships)
+                .exec(&txn)
+                .await?;
         }
         txn.commit().await?;
 

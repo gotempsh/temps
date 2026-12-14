@@ -670,6 +670,88 @@ fn nv1_project_scoped_schedule(id: i32) -> temps_entities::backup_schedules::Mod
     }
 }
 
+#[test]
+fn schedule_replacement_distinguishes_target_changes_from_reordering() {
+    let metadata_only =
+        ScheduleUpdate::new(nv1_project_scoped_schedule(1), nv1_rename_request(), None);
+    assert_eq!(metadata_only.additions(), None);
+    assert_eq!(metadata_only.removals(), None);
+
+    let plan = |ids| {
+        ScheduleUpdate::new(
+            nv1_project_scoped_schedule(1),
+            control_plane_only_update(Some(false), Some(false), Some(ids)),
+            Some(BTreeSet::from([7, 9])),
+        )
+    };
+    let unchanged = plan(vec![9, 7, 7]);
+    assert_eq!(unchanged.additions(), None);
+    assert_eq!(unchanged.removals(), None);
+    let replaced = plan(vec![7, 11]);
+    assert_eq!(replaced.additions(), Some(&[11][..]));
+    assert_eq!(replaced.removals(), Some(&[9][..]));
+    let all_services = ScheduleUpdate::new(
+        nv1_project_scoped_schedule(1),
+        control_plane_only_update(Some(true), None, None),
+        Some(BTreeSet::from([7, 9])),
+    );
+    assert_eq!(all_services.additions(), Some(&[][..]));
+    assert_eq!(all_services.removals(), Some(&[7, 9][..]));
+    let disable_control_plane = ScheduleUpdate::new(
+        specific_schedule(1, true),
+        control_plane_only_update(None, Some(false), None),
+        None,
+    );
+    assert_eq!(disable_control_plane.additions(), None);
+    assert_eq!(disable_control_plane.removals(), Some(&[][..]));
+}
+
+#[tokio::test]
+async fn schedule_replacement_rejects_a_different_membership_under_lock() {
+    let member = |id| BTreeMap::from([("service_id".to_string(), sea_orm::Value::Int(Some(id)))]);
+    let db = Arc::new(
+        MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![specific_schedule(6, true)]])
+            .append_query_results(vec![vec![member(7)]])
+            .append_query_results(vec![vec![specific_schedule(6, true)]])
+            .append_query_results(vec![vec![member(9)]])
+            .into_connection(),
+    );
+    let service = make_scope_test_service(db.clone());
+    let update = service
+        .prepare_schedule_update(
+            6,
+            control_plane_only_update(None, None, Some(vec![])),
+            BackupScheduleAuthority::InstanceAdmin,
+        )
+        .await
+        .expect("snapshot the initial membership");
+    assert_eq!(update.removals(), Some(&[7][..]));
+    let error = service
+        .apply_schedule_update(update)
+        .await
+        .expect_err("the new membership was never authorized");
+    assert!(
+        matches!(
+            error,
+            BackupError::ScheduleTargetsChanged { schedule_id: 6 }
+        ),
+        "{error:?}"
+    );
+
+    // The re-read under the schedule lock also share-locks the membership
+    // rows, so a concurrent service deletion cannot cascade away a retained
+    // target between this check and the commit.
+    drop(service);
+    let statements = transaction_statements(db);
+    assert!(
+        statements
+            .iter()
+            .any(|sql| sql.contains("backup_schedule_services") && sql.contains("FOR SHARE")),
+        "membership re-check is not locked: {statements:#?}"
+    );
+}
+
 /// The rule itself: only the combination "scoped caller + instance-wide
 /// reach" is refused; an administrator may do anything and a scoped
 /// caller keeps project-scoped schedules.
