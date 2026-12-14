@@ -43,6 +43,7 @@ async fn main() {
 
     let request = BuildRequest {
         labels: Default::default(),
+        registry_credentials: Default::default(),
         build_secrets: Default::default(),
         cache_from: Vec::new(),
         image_name: tag.clone(),

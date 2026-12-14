@@ -873,6 +873,9 @@ pub struct BuildConfig {
     /// project and deployment built it (`sh.temps.image.*`), so housekeeping
     /// recognises the image after the project's rows are gone.
     pub image_labels: HashMap<String, String>,
+    /// Credentials of the configured Docker registry, which the daemon uses to
+    /// pull a `FROM` image from it. `Debug` names the registries only.
+    pub registry_credentials: temps_deployer::BuildRegistryCredentials,
 }
 
 impl std::fmt::Debug for BuildConfig {
@@ -893,6 +896,7 @@ impl std::fmt::Debug for BuildConfig {
             .field("target_platforms", &self.target_platforms)
             .field("cache_from", &self.cache_from)
             .field("image_labels", &self.image_labels)
+            .field("registry_credentials", &self.registry_credentials)
             .finish()
     }
 }
@@ -907,6 +911,7 @@ impl Default for BuildConfig {
             target_platforms: Vec::new(),
             cache_from: Vec::new(),
             image_labels: HashMap::new(),
+            registry_credentials: Default::default(),
         }
     }
 }
@@ -2624,6 +2629,7 @@ impl BuildImageJob {
                     &self.build_config.image_labels,
                     &tag,
                 ),
+                registry_credentials: self.build_config.registry_credentials.clone(),
                 build_secrets: build_secrets.clone(),
                 cache_from: self.build_config.cache_from.clone(),
                 image_name: tag.clone(),
@@ -3001,6 +3007,7 @@ impl BuildImageJob {
                     &self.build_config.image_labels,
                     &tag,
                 ),
+                registry_credentials: Default::default(),
                 build_secrets: Default::default(),
                 cache_from: self.build_config.cache_from.clone(),
                 image_name: tag.clone(),
@@ -3692,6 +3699,16 @@ impl BuildImageJobBuilder {
 
     pub fn image_labels(mut self, image_labels: HashMap<String, String>) -> Self {
         self.build_config.image_labels = image_labels;
+        self
+    }
+
+    /// Credentials the daemon uses to pull the Dockerfile's `FROM` images
+    /// from the configured Docker registry.
+    pub fn registry_credentials(
+        mut self,
+        registry_credentials: temps_deployer::BuildRegistryCredentials,
+    ) -> Self {
+        self.build_config.registry_credentials = registry_credentials;
         self
     }
 

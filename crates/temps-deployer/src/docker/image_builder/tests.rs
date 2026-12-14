@@ -215,6 +215,7 @@ async fn local_workspace_archive_intersects_root_and_specific_rules() {
 fn buildkit_arguments_extend_user_arguments() {
     let request = BuildRequest {
         labels: Default::default(),
+        registry_credentials: Default::default(),
         build_secrets: Default::default(),
         cache_from: Vec::new(),
         image_name: "test".into(),
@@ -251,6 +252,7 @@ fn build_args_keep_the_primary_endpoint_name() {
             "postgresql://app:pw@temps-node.internal:6040/app".into(),
         )]),
         labels: Default::default(),
+        registry_credentials: Default::default(),
         build_secrets: Default::default(),
         cache_from: Vec::new(),
         image_name: "test".into(),
@@ -284,6 +286,7 @@ fn built_images_carry_the_requested_labels_and_cannot_drop_built_by() {
         platform: None,
         log_path: PathBuf::from("/tmp/build.log"),
         labels: HashMap::new(),
+        registry_credentials: Default::default(),
         build_secrets: Default::default(),
     };
     request
@@ -494,6 +497,7 @@ CMD ["cat", "/hello.txt"]
         Ok(runtime) => {
             let request = BuildRequest {
                 labels: Default::default(),
+                registry_credentials: Default::default(),
                 build_secrets: Default::default(),
                 cache_from: Vec::new(),
                 image_name: "docker-test:latest".to_string(),
@@ -741,6 +745,7 @@ async fn buildkit_build_stage_sees_root_owned_context() {
     let log_dir = TempDir::new().unwrap();
     let request = BuildRequest {
         labels: Default::default(),
+        registry_credentials: Default::default(),
         build_secrets: Default::default(),
         cache_from: Vec::new(),
         image_name: image.clone(),
@@ -1194,6 +1199,31 @@ async fn build_queries(
     bridge: Option<(u16, serde_json::Value)>,
     with_log_callback: bool,
 ) -> Vec<String> {
+    build_calls(bridge, with_log_callback, Default::default())
+        .await
+        .calls
+        .into_iter()
+        .map(|call| call.query)
+        .collect()
+}
+
+/// What a refused build sent and wrote.
+struct RefusedBuild {
+    /// The `POST /build` requests the daemon received.
+    calls: Vec<temps_docker_capture::Call>,
+    /// The build log.
+    log: String,
+    /// The error the build failed with.
+    error: String,
+}
+
+/// Runs an image build against a fake daemon that refuses it, with the given
+/// registry credentials, and returns what it sent and wrote.
+async fn build_calls(
+    bridge: Option<(u16, serde_json::Value)>,
+    with_log_callback: bool,
+    registry_credentials: crate::BuildRegistryCredentials,
+) -> RefusedBuild {
     use temps_docker_capture::{FakeDocker, Method};
 
     let fake = FakeDocker::start().await.expect("start the fake daemon");
@@ -1201,11 +1231,15 @@ async fn build_queries(
         fake.respond(Method::GET, "/networks/bridge", status, body);
     }
     let context = TempDir::new().expect("create a build context");
-    fs::write(context.path().join("Dockerfile"), "FROM scratch\n")
-        .await
-        .expect("write the Dockerfile");
+    fs::write(
+        context.path().join("Dockerfile"),
+        "FROM registry.example.com:5000/base/node:22\n",
+    )
+    .await
+    .expect("write the Dockerfile");
     let request = BuildRequest {
         labels: Default::default(),
+        registry_credentials,
         build_secrets: Default::default(),
         cache_from: Vec::new(),
         image_name: "app:latest".to_string(),
@@ -1231,12 +1265,70 @@ async fn build_queries(
     } else {
         runtime.build_image(request).await
     };
-    assert!(result.is_err(), "the fake daemon refuses every build");
-    fake.calls()
-        .into_iter()
-        .filter(|call| call.path == "/build")
-        .map(|call| call.query)
-        .collect()
+    let error = match result {
+        Ok(_) => panic!("the fake daemon refuses every build"),
+        Err(error) => format!("{error} {error:?}"),
+    };
+    RefusedBuild {
+        calls: fake
+            .calls()
+            .into_iter()
+            .filter(|call| call.path == "/build")
+            .collect(),
+        log: std::fs::read_to_string(context.path().join("build.log")).unwrap_or_default(),
+        error,
+    }
+}
+
+/// A Dockerfile whose `FROM` image is in the private registry configured in
+/// settings is pulled with that registry's credentials: the build request
+/// carries them, keyed by the registry host the daemon looks them up by.
+/// Without them the daemon pulls anonymously and the registry answers 401
+/// (the daemon does not read the host's `docker login` for an API build).
+/// The password never reaches the build log or the error.
+#[tokio::test]
+async fn builds_send_the_configured_registry_credentials_with_the_build() {
+    let password = "registry-password-7f3a";
+    for with_log_callback in [false, true] {
+        let credentials = crate::BuildRegistryCredentials::for_registry(
+            "https://Registry.example.com:5000/v2/",
+            crate::remote::RemotePullCredentials {
+                username: Some("builder".to_string()),
+                password: Some(password.to_string()),
+                identity_token: None,
+                server_address: Some("https://Registry.example.com:5000/v2/".to_string()),
+            },
+        )
+        .expect("the URL names a registry");
+        let build = build_calls(None, with_log_callback, credentials).await;
+        assert_eq!(build.calls.len(), 1, "{:?}", build.calls);
+        let config = build.calls[0]
+            .registry_config
+            .as_ref()
+            .expect("the build sends the registry credentials");
+        let registries: Vec<&String> = config
+            .as_object()
+            .expect("credentials by registry")
+            .keys()
+            .collect();
+        assert_eq!(registries, ["registry.example.com:5000"], "{config}");
+        let auth = &config["registry.example.com:5000"];
+        assert_eq!(auth["username"], "builder");
+        assert_eq!(auth["password"], password);
+        assert_eq!(auth["serveraddress"], "registry.example.com:5000");
+        assert!(!build.log.contains(password), "{}", build.log);
+        assert!(!build.error.contains(password), "{}", build.error);
+    }
+}
+
+/// With no registry configured the build sends no credentials at all.
+#[tokio::test]
+async fn builds_without_a_configured_registry_send_no_credentials() {
+    for with_log_callback in [false, true] {
+        let build = build_calls(None, with_log_callback, Default::default()).await;
+        assert_eq!(build.calls.len(), 1, "{:?}", build.calls);
+        assert_eq!(build.calls[0].registry_config, None);
+    }
 }
 
 /// With `"bridge": "none"` Docker cannot resolve the host gateway and fails
