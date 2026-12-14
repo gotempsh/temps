@@ -20,7 +20,8 @@ pub struct Model {
     /// The workload a `job` run executes as. NULL for `http` runs.
     pub workload_id: Option<i64>,
     /// `running | succeeded | failed | skipped` for `job` runs; NULL for
-    /// `http` runs, whose outcome is `status_code`.
+    /// `http` runs, whose outcome is `status_code`, except `skipped` for an
+    /// occurrence not called because the previous call had not finished.
     pub state: Option<String>,
     /// Exit code of the run's last attempt.
     pub exit_code: Option<i32>,
