@@ -174,7 +174,7 @@ mod tests {
     }
 
     fn self_signed() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
-        let key = rcgen::KeyPair::generate().unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let certificate = rcgen::CertificateParams::new(vec!["peer.test".to_string()])
             .unwrap()
             .self_signed(&key)

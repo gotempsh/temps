@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from dataclasses import dataclass, field
@@ -55,6 +56,7 @@ METRICS: dict[str, str] = {
     "files_over_3000_lines": f"production files over {FILE_LINE_LIMIT} lines (split by responsibility)",
     "functions_over_300_lines": f"functions over {FUNCTION_LINE_LIMIT} lines (extract steps)",
     "reqwest_client_own_tls": "reqwest clients built with their own TLS configuration (use temps_core::http_client unless the client sets TLS options)",
+    "rcgen_default_key": "certificates from rcgen::generate_simple_self_signed, whose key algorithm is rcgen's default (name one with KeyPair::generate_for, ADR-129)",
     "provider_named_outside_module": "temps-ingress code naming an ingress provider outside its module (go through the registry and the provider traits, ADR-117 D1)",
 }
 
@@ -190,6 +192,11 @@ def matching_brace(masked: str, open_index: int) -> int:
 # Helpers shared between crates' tests sit behind a `test-support` feature that
 # only dev-dependencies turn on, so they are test code too.
 _CFG_TEST = re.compile(r'^(\s*)#\[cfg\((?:test|any\(test, feature = "test-support"\))\)\]\s*$')
+# Only at the top level of a file: inside `mod x { .. }` the path starts from
+# another directory, and a file that is not followed stays under the rules.
+_PATH_MOD = re.compile(
+    r'^#\[path\s*=\s*"([^"]+)"\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*;', re.M
+)
 _OUT_OF_LINE_MOD = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;")
 
 
@@ -316,7 +323,8 @@ def _mod_dirs(path: Path, crate_dir: Path) -> list[Path]:
 
 
 def _out_of_line_test_files(crate_dir: Path) -> set[Path]:
-    """Files declared as `#[cfg(test)] mod x;` anywhere in the crate."""
+    """Files declared as `#[cfg(test)] mod x;` anywhere in the crate, and the
+    files those load with `#[path = "y.rs"] mod y;`."""
     found: set[Path] = set()
     for path in crate_dir.rglob("*.rs"):
         if "target" in path.relative_to(crate_dir).parts:
@@ -334,6 +342,18 @@ def _out_of_line_test_files(crate_dir: Path) -> set[Path]:
         for name in modules:
             found.add(base / f"{name}.rs")
             found.add(base / name / "mod.rs")
+    pending = [path for path in found if path.is_file()]
+    while pending:
+        path = pending.pop()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        masked = mask_source(text)
+        for module in _PATH_MOD.finditer(text):
+            if masked[module.start()] != "#":
+                continue  # in a comment or a string
+            loaded = Path(os.path.normpath(path.parent / module.group(1)))
+            if loaded not in found and loaded.is_file():
+                found.add(loaded)
+                pending.append(loaded)
     return found
 
 
@@ -369,6 +389,9 @@ _REQWEST_OWN_TLS = re.compile(
 _REQWEST_IMPORT = re.compile(r"\buse\s+reqwest::(\{[^}]*\}|\w+(?:\s+as\s+\w+)?)\s*;")
 _IMPORTED_NAME = re.compile(r"\b(Client|ClientBuilder)\b(?:\s+as\s+(\w+))?")
 _SHARED_HTTP_CLIENT = "crates/temps-core/src/http_client.rs"
+# `KeyPair::generate` is a clippy `disallowed-method`. This helper has the same
+# default key, and many tests use it, where the algorithm does not matter.
+_RCGEN_DEFAULT_KEY = re.compile(r"\bgenerate_simple_self_signed\b")
 # ADR-117 D1: an ingress provider lives in its own module, and the rest of
 # temps-ingress reaches it only through the registry and the traits.
 _PROVIDER_CRATE = "temps-ingress"
@@ -483,6 +506,10 @@ def analyze_file(source: SourceFile, text: str) -> list[Finding]:
         for idx, line in enumerate(lines, start=1):
             if own_tls.search(line):
                 findings.append(Finding("reqwest_client_own_tls", source.rel, idx, line.strip()[:80]))
+
+    for idx, line in enumerate(lines, start=1):
+        if _RCGEN_DEFAULT_KEY.search(line):
+            findings.append(Finding("rcgen_default_key", source.rel, idx, line.strip()[:80]))
 
     if source.crate not in ANYHOW_ALLOWED_CRATES and not source.is_binary_root:
         for idx, line in enumerate(lines, start=1):

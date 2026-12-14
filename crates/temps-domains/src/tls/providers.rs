@@ -8,7 +8,10 @@ use instant_acme::{
     ChallengeType as AcmeChallengeType, HttpClient, Identifier, NewAccount, NewOrder, Order,
     OrderStatus,
 };
-use rcgen::{CertificateParams, DistinguishedName, KeyPair};
+use rcgen::{
+    CertificateParams, CertificateSigningRequest, DistinguishedName, KeyPair,
+    PKCS_ECDSA_P256_SHA256,
+};
 use serde_json;
 use std::sync::Arc;
 use temps_core::UtcDateTime;
@@ -709,18 +712,7 @@ impl LetsEncryptProvider {
         order: &mut Order,
         challenge_type: &str,
     ) -> Result<Certificate, ProviderError> {
-        // Generate CSR
-        // For wildcard domains, include both wildcard and base domain
-        let names = if let Some(base_domain) = domain.strip_prefix("*.") {
-            vec![domain.to_string(), base_domain.to_string()]
-        } else {
-            vec![domain.to_string()]
-        };
-        let mut params = CertificateParams::new(names)?;
-        params.distinguished_name = DistinguishedName::new();
-
-        let private_key = KeyPair::generate()?;
-        let csr = params.serialize_request(&private_key)?;
+        let (private_key, csr) = certificate_request(domain)?;
 
         // Finalize order. In instant-acme 0.8.5 the CSR-based finalize is
         // `finalize_csr` (`finalize` is the rcgen-convenience variant that
@@ -1423,10 +1415,53 @@ impl From<super::errors::RepositoryError> for ProviderError {
     }
 }
 
+/// A fresh private key for `domain` and the signing request made with it. A
+/// wildcard's request also names its base domain.
+fn certificate_request(
+    domain: &str,
+) -> Result<(KeyPair, CertificateSigningRequest), ProviderError> {
+    let names = if let Some(base_domain) = domain.strip_prefix("*.") {
+        vec![domain.to_string(), base_domain.to_string()]
+    } else {
+        vec![domain.to_string()]
+    };
+    let mut params = CertificateParams::new(names)?;
+    params.distinguished_name = DistinguishedName::new();
+
+    let private_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
+    let csr = params.serialize_request(&private_key)?;
+    Ok((private_key, csr))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tls::repository::test_utils::MockCertificateRepository;
+
+    /// The key algorithm is Temps' choice, not whatever `rcgen` defaults to: a
+    /// custom ACME directory may refuse a key type it never saw before.
+    #[test]
+    fn a_public_certificate_is_requested_for_a_p256_key() {
+        use x509_parser::prelude::{FromDer, X509CertificationRequest};
+
+        for domain in ["app.example.com", "*.example.com"] {
+            let (key, csr) = certificate_request(domain).unwrap();
+            let pem = key.serialize_pem();
+            assert!(pem.starts_with("-----BEGIN PRIVATE KEY-----"), "PKCS#8");
+            assert_eq!(
+                KeyPair::from_pem(&pem).unwrap().algorithm(),
+                &PKCS_ECDSA_P256_SHA256
+            );
+
+            let (_, request) = X509CertificationRequest::from_der(csr.der()).unwrap();
+            let public_key = &request.certification_request_info.subject_pki;
+            assert_eq!(
+                public_key.subject_public_key.data.as_ref(),
+                key.public_key_raw(),
+                "the request is for the key that is stored"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn test_letsencrypt_provider_validation() {
