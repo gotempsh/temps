@@ -276,12 +276,15 @@ class RuleTests(unittest.TestCase):
                 "src/traffic_tests.rs": (
                     '#[path = "more_tests.rs"]\n#[allow(dead_code)]\nmod more;\n'
                     '#[path = "../src/parent_tests.rs"]\nmod parent;\n'
-                    '/* #[path = "wired.rs"] mod wired; */\n'
+                    '/*\n#[path = "wired.rs"]\nmod wired;\n*/\n'
+                    'mod nested {\n    #[path = "nested.rs"]\n    mod helper;\n}\n'
                     "const DOC: &str = r#\"\n#[path = \"quoted.rs\"]\nmod quoted;\n\"#;\n" + call
                 ),
                 "src/more_tests.rs": call,
                 "src/parent_tests.rs": call,
                 # Loaded by production code, or only mentioned in a test file.
+                # The one named in `mod nested` is another directory's.
+                "src/nested.rs": call,
                 "src/wired.rs": call,
                 "src/quoted.rs": call,
             },
@@ -289,7 +292,7 @@ class RuleTests(unittest.TestCase):
         found = rule_drift.collect(self.root)["temps-demo"].findings
         self.assertEqual(
             [f.path for f in found if f.metric == "rcgen_default_key"],
-            ["crates/temps-demo/src/quoted.rs", "crates/temps-demo/src/wired.rs"],
+            [f"crates/temps-demo/src/{name}.rs" for name in ("nested", "quoted", "wired")],
         )
 
     def test_anyhow_allowed_in_binary_crate(self) -> None:

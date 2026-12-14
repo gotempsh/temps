@@ -192,7 +192,11 @@ def matching_brace(masked: str, open_index: int) -> int:
 # Helpers shared between crates' tests sit behind a `test-support` feature that
 # only dev-dependencies turn on, so they are test code too.
 _CFG_TEST = re.compile(r'^(\s*)#\[cfg\((?:test|any\(test, feature = "test-support"\))\)\]\s*$')
-_PATH_MOD = re.compile(r'#\[path\s*=\s*"([^"]+)"\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*;')
+# Only at the top level of a file: inside `mod x { .. }` the path starts from
+# another directory, and a file that is not followed stays under the rules.
+_PATH_MOD = re.compile(
+    r'^#\[path\s*=\s*"([^"]+)"\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*;', re.M
+)
 _OUT_OF_LINE_MOD = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;")
 
 
