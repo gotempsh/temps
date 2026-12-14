@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { existsSync, statSync } from 'node:fs'
-import { lstat, readFile, readdir, stat } from 'node:fs/promises'
+import { lstat, mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import {
   createProject,
@@ -20,7 +21,7 @@ import { client, normalizeApiUrl, setupClient } from '../../lib/api-client.js'
 import { watchDeployment } from '../../lib/deployment-watcher.jsx'
 import { failSpinner, startSpinner, succeedSpinner } from '../../ui/spinner.js'
 import { info, success, warning } from '../../ui/output.js'
-import { createZip, type ZipEntry } from '../../lib/zip.js'
+import { writeZipFile, type ZipFileEntry } from '../../lib/zip.js'
 import { isIgnored, parseIgnoreFile, type IgnoreRule } from '../../lib/ignore-rules.js'
 
 interface DropOptions {
@@ -140,17 +141,23 @@ export async function zipDirectory(
   if (files.length === 0) {
     throw new Error(`Nothing to upload in ${directory}: every file is ignored or never uploaded`)
   }
-  const entries: ZipEntry[] = []
-  for (const file of files) {
-    const metadata = await stat(join(directory, file))
-    entries.push({
-      name: file,
-      data: await readFile(join(directory, file)),
-      mode: metadata.mode,
-      modified: metadata.mtime,
-    })
+  // Stream each file through deflate into an archive file: only the
+  // compressed archive is read back, never the raw tree.
+  const temporaryDirectory = await mkdtemp(join(tmpdir(), 'temps-drop-'))
+  const cleanup = () => rm(temporaryDirectory, { recursive: true, force: true })
+  try {
+    const entries: ZipFileEntry[] = []
+    for (const file of files) {
+      const metadata = await stat(join(directory, file))
+      entries.push({ name: file, path: join(directory, file), mode: metadata.mode, modified: metadata.mtime })
+    }
+    const archivePath = join(temporaryDirectory, 'source.zip')
+    await writeZipFile(archivePath, entries)
+    return { data: await readFile(archivePath), skipped, cleanup }
+  } catch (error) {
+    await cleanup()
+    throw error
   }
-  return { data: createZip(entries), skipped, cleanup: async () => {} }
 }
 
 /** One line per left-out entry, capped so a huge ignored tree does not flood the terminal. */

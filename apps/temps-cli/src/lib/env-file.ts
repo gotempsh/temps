@@ -15,7 +15,9 @@ import { resolve } from 'node:path'
  *
  * - Double quotes: a backslash escapes the next character, so `\"` never
  *   closes the value; it closes at the first unescaped `"`. `\n`, `\"` and
- *   `\'` are decoded, any other backslash pair is kept as written.
+ *   `\'` are decoded, and `\\n` (as the exporters write a backslash before a
+ *   newline) is decoded to a backslash and a newline; any other backslash pair
+ *   is kept as written.
  *   Limitation: `"C:\" # c` is unterminated (the backslash escapes the quote)
  *   and stays raw.
  * - Single quotes: contents are literal (so `\n` stays two characters, a
@@ -36,6 +38,13 @@ function scanQuoted(rhs: string): string | null {
     if (quote === '"' && c === '\\') {
       const next = rhs[i + 1]
       if (next === undefined) return null
+      if (next === '\\' && rhs[i + 2] === 'n') {
+        // `temps envs vars export` writes a backslash before a newline as
+        // two backslashes and `n`; read it back as that backslash + newline.
+        out += '\\\n'
+        i += 2
+        continue
+      }
       out += next === 'n' ? '\n' : next === '"' || next === "'" ? next : c + next
       i++
     } else if (c === quote) {

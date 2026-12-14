@@ -5,7 +5,10 @@
  * Minimal in-process ZIP writer (deflate, no ZIP64), so `temps drop` does not
  * depend on a `zip` binary being installed.
  */
-import { deflateRawSync } from 'node:zlib'
+import { createReadStream } from 'node:fs'
+import { open } from 'node:fs/promises'
+import { pipeline } from 'node:stream/promises'
+import { createDeflateRaw, deflateRawSync } from 'node:zlib'
 
 export interface ZipEntry {
   /** Path inside the archive, `/`-separated. */
@@ -26,8 +29,9 @@ const CRC_TABLE = (() => {
   return table
 })()
 
-export function crc32(data: Uint8Array): number {
-  let crc = 0xffffffff
+/** CRC-32 of `data`; pass the previous result as `previous` to continue over more chunks. */
+export function crc32(data: Uint8Array, previous = 0): number {
+  let crc = (previous ^ 0xffffffff) >>> 0
   for (let i = 0; i < data.length; i++) {
     crc = (CRC_TABLE[(crc ^ data[i]!) & 0xff] as number) ^ (crc >>> 8)
   }
@@ -107,4 +111,110 @@ export function createZip(entries: ZipEntry[]): Buffer {
   end.writeUInt32LE(centralSize, 12)
   end.writeUInt32LE(offset, 16)
   return Buffer.concat([...chunks, ...central, end])
+}
+
+export interface ZipFileEntry {
+  /** Path inside the archive, `/`-separated. */
+  name: string
+  /** File to read; its contents are streamed, never held whole in memory. */
+  path: string
+  mode?: number
+  modified?: Date
+}
+
+/**
+ * Write a ZIP of files to `archivePath`, streaming each file through deflate
+ * so memory stays bounded by the stream chunk size plus the central directory
+ * (one small record per file). Sizes and CRC follow the data in a data
+ * descriptor. Like `createZip`, no ZIP64.
+ */
+export async function writeZipFile(archivePath: string, entries: ZipFileEntry[]): Promise<void> {
+  if (entries.length > 0xffff) {
+    throw new Error(`Cannot build a zip with ${entries.length} files: the limit is 65535`)
+  }
+  const handle = await open(archivePath, 'w')
+  try {
+    const central: Buffer[] = []
+    let offset = 0
+    const write = async (chunk: Buffer): Promise<void> => {
+      await handle.write(chunk, 0, chunk.length)
+      offset += chunk.length
+    }
+    for (const entry of entries) {
+      const name = Buffer.from(entry.name, 'utf8')
+      const { time, date } = dosDateTime(entry.modified ?? new Date())
+      const headerOffset = offset
+      const local = Buffer.alloc(30)
+      local.writeUInt32LE(0x04034b50, 0)
+      local.writeUInt16LE(20, 4)
+      local.writeUInt16LE(0x0808, 6) // UTF-8 names + data descriptor
+      local.writeUInt16LE(8, 8) // deflate
+      local.writeUInt16LE(time, 10)
+      local.writeUInt16LE(date, 12)
+      local.writeUInt16LE(name.length, 26)
+      await write(local)
+      await write(name)
+
+      let crc = 0
+      let size = 0
+      let compressed = 0
+      const input = createReadStream(entry.path)
+      input.on('data', (chunk) => {
+        const buf = chunk as Buffer
+        crc = crc32(buf, crc)
+        size += buf.length
+      })
+      const deflate = createDeflateRaw()
+      const piping = pipeline(input, deflate)
+      const draining = (async () => {
+        for await (const chunk of deflate) {
+          const buf = chunk as Buffer
+          compressed += buf.length
+          await write(buf)
+        }
+      })()
+      await Promise.all([piping, draining])
+      if (size > MAX_ZIP32 || offset > MAX_ZIP32) {
+        throw new Error(`Cannot build a zip over 4 GiB (while adding "${entry.name}")`)
+      }
+
+      const descriptor = Buffer.alloc(16)
+      descriptor.writeUInt32LE(0x08074b50, 0)
+      descriptor.writeUInt32LE(crc, 4)
+      descriptor.writeUInt32LE(compressed, 8)
+      descriptor.writeUInt32LE(size, 12)
+      await write(descriptor)
+
+      const header = Buffer.alloc(46)
+      header.writeUInt32LE(0x02014b50, 0)
+      header.writeUInt16LE((3 << 8) | 20, 4)
+      header.writeUInt16LE(20, 6)
+      header.writeUInt16LE(0x0808, 8)
+      header.writeUInt16LE(8, 10)
+      header.writeUInt16LE(time, 12)
+      header.writeUInt16LE(date, 14)
+      header.writeUInt32LE(crc, 16)
+      header.writeUInt32LE(compressed, 20)
+      header.writeUInt32LE(size, 24)
+      header.writeUInt16LE(name.length, 28)
+      header.writeUInt32LE((((entry.mode ?? 0o100644) & 0xffff) << 16) >>> 0, 38)
+      header.writeUInt32LE(headerOffset, 42)
+      central.push(header, name)
+    }
+    const centralOffset = offset
+    let centralSize = 0
+    for (const part of central) {
+      await write(part)
+      centralSize += part.length
+    }
+    const end = Buffer.alloc(22)
+    end.writeUInt32LE(0x06054b50, 0)
+    end.writeUInt16LE(entries.length, 8)
+    end.writeUInt16LE(entries.length, 10)
+    end.writeUInt32LE(centralSize, 12)
+    end.writeUInt32LE(centralOffset, 16)
+    await write(end)
+  } finally {
+    await handle.close()
+  }
 }

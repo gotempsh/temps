@@ -122,6 +122,27 @@ describe('projects create --is-public-repo', () => {
     })
   })
 
+  test('without --branch it uses the default branch the repository reports', async () => {
+    const run = await runWithApi(
+      registerProjectsCommands,
+      ['projects', 'create', '-n', 'demo', '--repo', 'acme/web', '--preset', 'nixpacks-node', '--is-public-repo', '-y'],
+      { 'GET /presets': presets, 'GET /git/public/github/acme/web': { default_branch: 'master' }, 'POST /projects': project },
+    )
+    expect(run.error).toBeUndefined()
+    expect(run.bodies.find((b) => b.request.startsWith('POST /projects'))?.body).toMatchObject({ main_branch: 'master' })
+  })
+
+  test('without --branch and no way to read the default, it asks for --branch instead of guessing', async () => {
+    const run = await runWithApi(
+      registerProjectsCommands,
+      ['projects', 'create', '-n', 'demo', '--repo', 'acme/web', '--git-url', 'https://git.example.test/acme/web.git', '--preset', 'nixpacks-node', '--is-public-repo', '-y'],
+      { 'GET /presets': presets },
+    )
+    expect(run.exitCode).toBe(1)
+    expect(run.requests.some((r) => r.startsWith('POST /projects'))).toBe(false)
+    expect(run.stderr + run.stdout).toContain('--branch')
+  })
+
   test('rejects a preset the server does not list, naming the valid ones', async () => {
     const run = await runWithApi(
       registerProjectsCommands,

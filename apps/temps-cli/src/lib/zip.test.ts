@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { crc32, createZip } from './zip.js'
+import { crc32, createZip, writeZipFile } from './zip.js'
 
 const dirs: string[] = []
 afterEach(() => {
@@ -66,4 +66,24 @@ test('dates outside the DOS range become the nearest boundary instant, always va
   expect(at(new Date(2500, 0, 1)).toISOString()).toBe('2107-12-31T23:59:58.000Z')
   // in range is kept
   expect(at(new Date(2024, 1, 29, 10, 20, 30)).toISOString()).toBe('2024-02-29T10:20:30.000Z')
+})
+
+test('writeZipFile streams files into an archive unzip accepts, with the right bytes and a running crc', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'temps-zip-stream-'))
+  dirs.push(dir)
+  const big = Buffer.from('streamed line\n'.repeat(200_000))
+  writeFileSync(join(dir, 'big.txt'), big)
+  writeFileSync(join(dir, 'empty'), '')
+  const archive = join(dir, 'out.zip')
+  await writeZipFile(archive, [
+    { name: 'sub/big.txt', path: join(dir, 'big.txt'), mode: 0o100644 },
+    { name: 'empty', path: join(dir, 'empty') },
+  ])
+  expect(crc32(Buffer.from('56789'), crc32(Buffer.from('1234')))).toBe(crc32(Buffer.from('123456789')))
+  expect(readFileSync(archive).length).toBeLessThan(big.length)
+  const check = spawnSync('unzip', ['-tq', archive], { encoding: 'utf8' })
+  if (check.error) return // unzip not installed
+  expect(check.status).toBe(0)
+  const out = spawnSync('unzip', ['-p', archive, 'sub/big.txt'], { maxBuffer: 1 << 28 })
+  expect(Buffer.compare(out.stdout, big)).toBe(0)
 })

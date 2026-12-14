@@ -23,7 +23,7 @@ import {
   warning,
 } from '../../ui/output.js'
 import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
-import { createProject } from '../../api/sdk.gen.js'
+import { createProject, getPublicRepository } from '../../api/sdk.gen.js'
 import type { RepositoryResponse, SourceType } from '../../api/types.gen.js'
 import {
   DELIVERY_PROVIDER_CHOICES,
@@ -429,6 +429,37 @@ export async function create(options: CreateOptions): Promise<void> {
   }
 }
 
+/** Provider slug the public-repository API knows for a clone URL, or null for other hosts. */
+export function publicRepoProvider(gitUrl: string): 'github' | 'gitlab' | null {
+  let host: string
+  try {
+    host = new URL(gitUrl).hostname.toLowerCase()
+  } catch {
+    return null
+  }
+  if (host === 'github.com' || host === 'www.github.com') return 'github'
+  if (host === 'gitlab.com' || host === 'www.gitlab.com') return 'gitlab'
+  return null
+}
+
+/** The default branch of a public repository; throws with the flag to use when it cannot be found. */
+async function resolvePublicDefaultBranch(gitUrl: string, owner: string, name: string): Promise<string> {
+  const provider = publicRepoProvider(gitUrl)
+  if (!provider) {
+    throw new Error(`Cannot look up the default branch of ${gitUrl}; pass --branch <name>.`)
+  }
+  const { data, error: apiError } = await getPublicRepository({
+    client,
+    path: { provider, owner, repo: name },
+  })
+  if (apiError || !data?.default_branch) {
+    throw new Error(
+      `Could not read the default branch of ${owner}/${name} on ${provider} (${getErrorMessage(apiError) || 'no branch reported'}); pass --branch <name>.`
+    )
+  }
+  return data.default_branch
+}
+
 /**
  * Public repository flow (`--is-public-repo`): the repository is cloned from
  * its URL, so no git connection is looked up or required.
@@ -473,9 +504,10 @@ async function createPublicRepoProject(
     }
 
     const projectName = options.name ?? (await promptText({ message: 'Project name', required: true }))
-    const branch = options.branch ?? 'main'
     const directory = options.directory || './'
     const gitUrl = options.extra?.git_url || `https://github.com/${parsed.owner}/${parsed.name}.git`
+    // An explicit --branch wins; otherwise ask for the repository's default branch.
+    const branch = options.branch ?? (await resolvePublicDefaultBranch(gitUrl, parsed.owner, parsed.name))
     info(`Using public repository: ${parsed.owner}/${parsed.name} (${branch}), preset: ${preset}`)
 
     const project = await withSpinner('Creating project...', async () => {
