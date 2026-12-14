@@ -118,8 +118,19 @@ struct RunningCiBuild {
 }
 
 impl RunningCiBuild {
-    async fn start() -> Result<Self, Box<dyn std::error::Error>> {
-        let test_db = TestDatabase::with_migrations().await?;
+    /// `None`, with a message, when there is no database to run on.
+    async fn start() -> Result<Option<Self>, Box<dyn std::error::Error>> {
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(test_db) => test_db,
+            // Only a missing runtime: a failed migration must fail the test.
+            Err(error)
+                if temps_test_utils::is_container_runtime_unavailable(&error.to_string()) =>
+            {
+                eprintln!("Skipping CI build output test: {error}");
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
         let db = test_db.connection_arc();
         let data_dir = tempfile::tempdir()?;
         let context = registered_context(db.clone(), data_dir.path()).await?;
@@ -242,7 +253,7 @@ impl RunningCiBuild {
         ))
         .await?;
 
-        Ok(Self {
+        Ok(Some(Self {
             logs: context.require_service::<LogService>(),
             log_id: db_job.log_id,
             deployment_id: deployment.id,
@@ -252,7 +263,7 @@ impl RunningCiBuild {
             routes,
             build_id,
             job,
-        })
+        }))
     }
 
     async fn post(&self, route: &str, body: serde_json::Value) {
@@ -334,7 +345,9 @@ async fn give_runner_token(
 #[tokio::test(flavor = "multi_thread")]
 async fn the_runner_routes_mask_what_the_build_job_registered(
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let build = RunningCiBuild::start().await?;
+    let Some(build) = RunningCiBuild::start().await? else {
+        return Ok(());
+    };
     build
         .send_lines(&[
             &format!("RUN |1 API_TOKEN={SECRET} build"),
@@ -402,7 +415,9 @@ async fn the_runner_routes_mask_what_the_build_job_registered(
 #[tokio::test(flavor = "multi_thread")]
 async fn output_after_the_build_job_is_gone_is_withheld() -> Result<(), Box<dyn std::error::Error>>
 {
-    let build = RunningCiBuild::start().await?;
+    let Some(build) = RunningCiBuild::start().await? else {
+        return Ok(());
+    };
     build.send_lines(&["before"]).await;
     build.job.abort();
     while !build.job.is_finished() {

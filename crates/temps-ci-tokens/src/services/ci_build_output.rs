@@ -295,7 +295,7 @@ fn mask_lines(stream: &mut RedactingStream, lines: &[String]) -> String {
     for line in lines {
         let mut text = stream.push(line);
         if line.chars().count() >= MAX_RUNNER_LOG_LINE_CHARS {
-            text.push_str(&stream.finish_cut_off());
+            text.push_str(&stream.may_be_cut());
         }
         // Held back whole: it comes out with the next piece.
         if !text.is_empty() || line.is_empty() {
@@ -563,6 +563,35 @@ mod tests {
             .unwrap();
         executing.complete().await;
         assert_eq!(build.stored().await, [format!("{filler}***\nnext")]);
+    }
+
+    /// A piece of exactly the limit may also be complete, and then the rest of
+    /// the value is in the next piece. Nothing in the request tells the two
+    /// apart.
+    #[tokio::test]
+    async fn a_secret_split_after_a_complete_piece_of_the_limit_is_masked() {
+        for split in 1..SECRET.len() {
+            for one_request in [true, false] {
+                let build = Build::new();
+                let executing = build.execute();
+                let filler = "x".repeat(MAX_RUNNER_LOG_LINE_CHARS - split);
+                let first = format!("{filler}{}", &SECRET[..split]);
+                let second = format!("{} end", &SECRET[split..]);
+                if one_request {
+                    build.send(&[&first, &second]).await.unwrap();
+                } else {
+                    build.send(&[&first]).await.unwrap();
+                    build.send(&[&second]).await.unwrap();
+                }
+                executing.complete().await;
+                let stored = build.stored().await.concat();
+                assert_eq!(
+                    stored.trim_start_matches('x').replace('\n', ""),
+                    "*** end",
+                    "split at {split}, one request: {one_request}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

@@ -14,9 +14,11 @@
 //!
 //! A record is this build's only when an exporter names this build's image
 //! and it holds every secret build argument with exactly the value this build
-//! passed: another build's record is never touched. Image names are compared
-//! as Docker resolves them, because the daemon records the name it was given
-//! fully qualified (`app:1` as `docker.io/library/app:1`).
+//! passed. BuildKit gives no closer link, so builds of one image with the same
+//! values are not told apart: either removes every such record. A deployment's
+//! image name contains its ID, which keeps deployments apart. Image names are
+//! compared as Docker resolves them, because the daemon records the name it was
+//! given fully qualified (`app:1` as `docker.io/library/app:1`).
 
 use super::build_output::BuildOutput;
 use super::image_builder::docker_build_args;

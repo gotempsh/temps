@@ -262,17 +262,27 @@ impl RedactingStream {
     }
 
     /// Like [`finish`](Self::finish), for output that was cut off rather than
-    /// ended: a build that was stopped, or text its sender truncated. The rest
-    /// of a value may be what is missing, so an end that is the first
-    /// [`MIN_MASKED_SECRET_LEN`] or more characters of one is masked.
+    /// ended, such as a build that was stopped. See [`may_be_cut`](Self::may_be_cut).
     pub fn finish_cut_off(&mut self) -> String {
+        let mut masked = self.may_be_cut();
+        masked.push_str(&self.finish());
+        masked
+    }
+
+    /// Call it after a chunk whose sender may have cut off its end. The rest of
+    /// a value may be missing, so a held-back end that is the first
+    /// [`MIN_MASKED_SECRET_LEN`] or more characters of one is masked now: this
+    /// returns the mask, if one is due. It stays held back as already masked,
+    /// because the chunk may be complete and the next one hold the rest.
+    pub fn may_be_cut(&mut self) -> String {
         if !is_maskable(&self.pending) {
-            return self.finish();
+            return String::new();
         }
-        self.pending.clear();
-        // Something is covered only when this overlaps a value whose mask is
-        // already out, and overlapping values share one mask.
-        if std::mem::take(&mut self.covered) > 0 {
+        // Something is covered only when this continues or overlaps a value
+        // whose mask is already out, and overlapping values share one mask.
+        let mask_is_out = self.covered > 0;
+        self.covered = self.pending.len();
+        if mask_is_out {
             String::new()
         } else {
             SECRET_MASK.to_string()
@@ -436,6 +446,42 @@ mod tests {
         let mut out = stream.push("https://example.test:priv");
         out.push_str(&stream.finish_cut_off());
         assert_eq!(out, "***");
+    }
+
+    #[test]
+    fn a_chunk_that_may_be_cut_hides_a_secret_whether_or_not_the_rest_follows() {
+        let redactor = BuildLogRedactor::new([SECRET]);
+        for split in 1..SECRET.len() {
+            let after = |next: &[&str]| {
+                let mut stream = redactor.stream();
+                let mut out = stream.push(&format!("value {}", &SECRET[..split]));
+                out.push_str(&stream.may_be_cut());
+                for chunk in next {
+                    out.push_str(&stream.push(chunk));
+                }
+                out.push_str(&stream.finish());
+                out
+            };
+            let rest = &SECRET[split..];
+            // It was complete: the rest follows, whole or in pieces.
+            assert_eq!(after(&[rest, " end"]), "value *** end", "at {split}");
+            assert_eq!(
+                after(&[&rest[..1], &rest[1..], " end"]),
+                "value *** end",
+                "at {split}"
+            );
+            // It was cut: something else follows, and may hold a value too.
+            let start = if split < MIN_MASKED_SECRET_LEN {
+                &SECRET[..split]
+            } else {
+                SECRET_MASK
+            };
+            assert_eq!(
+                after(&["|next ", SECRET, " end"]),
+                format!("value {start}|next *** end"),
+                "at {split}"
+            );
+        }
     }
 
     #[tokio::test]
