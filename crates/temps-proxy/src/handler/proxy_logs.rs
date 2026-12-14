@@ -1815,12 +1815,6 @@ mod tests {
         use axum::response::IntoResponse;
         use sea_orm::{DatabaseBackend, MockDatabase, Value};
         use std::collections::BTreeMap;
-        #[allow(unsafe_code, reason = "test-only switch to the mock GeoIP service")]
-        // SAFETY: the same mock switch other tests of this crate set; the value
-        // is constant, so a concurrent set is harmless.
-        unsafe {
-            std::env::set_var("TEMPS_GEO_MOCK", "true")
-        };
         for (requested, served) in [(0u64, 1u64), (101, 100)] {
             let db = Arc::new(
                 MockDatabase::new(DatabaseBackend::Postgres)
