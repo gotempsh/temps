@@ -1880,11 +1880,13 @@ impl SetupCommand {
             println!();
         }
 
-        let wildcard_domain = self.wildcard_domain.clone().ok_or_else(|| {
-            anyhow::anyhow!(
-                "internal error: wildcard_domain must be set explicitly or defaulted to sslip.io"
-            )
-        })?;
+        let wildcard_domain = temps_domains::normalize_domain_name(
+            self.wildcard_domain.as_deref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "internal error: wildcard_domain must be set explicitly or defaulted to sslip.io"
+                )
+            })?,
+        );
 
         // Initialize roles (admin, user)
         print_section("Initializing Roles");
