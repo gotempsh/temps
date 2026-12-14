@@ -10,7 +10,7 @@
 //!
 //! - Values are matched exactly, longest first, so a secret that contains
 //!   another is masked whole and the shorter one is masked wherever it appears
-//!   alone.
+//!   alone. Values that overlap in the output are masked together.
 //! - A value shorter than [`MIN_MASKED_SECRET_LEN`] characters is not masked:
 //!   masking `true` or `8080` everywhere would make logs unreadable without
 //!   protecting anything. Callers report such names (see
@@ -137,26 +137,7 @@ impl BuildLogRedactor {
         let Some(needles) = &self.needles else {
             return Cow::Borrowed(text);
         };
-        let (masked, _) = needles.scan(text, true);
-        masked
-    }
-
-    /// `callback` with every line it is given masked first. Each call is
-    /// masked on its own; use a [`RedactingStream`] where output arrives in
-    /// arbitrary chunks.
-    pub fn wrap_callback(
-        &self,
-        callback: Option<crate::LogCallback>,
-    ) -> Option<crate::LogCallback> {
-        let callback = callback?;
-        if self.is_empty() {
-            return Some(callback);
-        }
-        let redactor = self.clone();
-        Some(Arc::new(move |line: String| {
-            let line = redactor.redact(&line).into_owned();
-            callback(line)
-        }))
+        needles.scan(text, 0, true).0
     }
 
     /// A stream for output that arrives in chunks.
@@ -164,18 +145,28 @@ impl BuildLogRedactor {
         RedactingStream {
             redactor: self.clone(),
             pending: String::new(),
+            covered: 0,
         }
     }
 }
 
 impl Needles {
-    /// Mask `text`. Unless `at_end`, stop before a tail that is the start of a
-    /// value, and return where it begins, so the caller can prepend it to the
-    /// next chunk.
-    fn scan<'a>(&self, text: &'a str, at_end: bool) -> (Cow<'a, str>, usize) {
+    /// Mask `text`, whose first `covered` bytes are the rest of a value whose
+    /// mask is already out. Values that overlap are masked together, so the end
+    /// of one never shows because another began before it. Unless `at_end`,
+    /// stop before a tail that is the start of a value, and return where it
+    /// begins and how much of it is covered, so the caller can prepend it to
+    /// the next chunk.
+    fn scan<'a>(
+        &self,
+        text: &'a str,
+        covered: usize,
+        at_end: bool,
+    ) -> (Cow<'a, str>, usize, usize) {
         let bytes = text.as_bytes();
         let mut masked: Option<String> = None;
-        let mut copied_from = 0;
+        // Everything before this is already out, as itself or as a mask.
+        let mut written_to = covered;
         let mut position = 0;
         while position < bytes.len() {
             if !self.first_bytes[usize::from(bytes[position])] {
@@ -195,30 +186,38 @@ impl Needles {
                     .any(|value| value.len() > rest.len() && value.starts_with(rest));
             if incomplete {
                 let mut out = masked.unwrap_or_default();
-                out.push_str(&text[copied_from..position]);
-                return (Cow::Owned(out), position);
+                if position > written_to {
+                    out.push_str(&text[written_to..position]);
+                }
+                return (
+                    Cow::Owned(out),
+                    position,
+                    written_to.saturating_sub(position),
+                );
             }
-            match self
+            if let Some(value) = self
                 .values
                 .iter()
                 .find(|value| rest.starts_with(value.as_str()))
             {
-                Some(value) => {
+                if position >= written_to {
                     let out = masked.get_or_insert_with(|| String::with_capacity(text.len()));
-                    out.push_str(&text[copied_from..position]);
+                    out.push_str(&text[written_to..position]);
                     out.push_str(SECRET_MASK);
-                    position += value.len();
-                    copied_from = position;
                 }
-                None => position += 1,
+                written_to = written_to.max(position + value.len());
             }
+            // Keep looking inside the match: another value may begin there and
+            // end after it.
+            position += 1;
         }
+        let tail = &text[written_to..];
         match masked {
             Some(mut out) => {
-                out.push_str(&text[copied_from..]);
-                (Cow::Owned(out), text.len())
+                out.push_str(tail);
+                (Cow::Owned(out), text.len(), 0)
             }
-            None => (Cow::Borrowed(text), text.len()),
+            None => (Cow::Borrowed(tail), text.len(), 0),
         }
     }
 }
@@ -229,6 +228,9 @@ impl Needles {
 pub struct RedactingStream {
     redactor: BuildLogRedactor,
     pending: String,
+    /// How many bytes at the start of `pending` belong to a value whose mask
+    /// is already out.
+    covered: usize,
 }
 
 impl RedactingStream {
@@ -240,21 +242,67 @@ impl RedactingStream {
         };
         let mut text = std::mem::take(&mut self.pending);
         text.push_str(chunk);
-        let (masked, held_from) = needles.scan(&text, false);
+        let (masked, held_from, covered) = needles.scan(&text, self.covered, false);
         let masked = masked.into_owned();
         self.pending = text[held_from..].to_string();
+        self.covered = covered;
         masked
     }
 
     /// Whatever is still held back, masked. The stream is empty afterwards.
     pub fn finish(&mut self) -> String {
         let pending = std::mem::take(&mut self.pending);
-        self.redactor.redact(&pending).into_owned()
+        let covered = std::mem::take(&mut self.covered);
+        match &self.redactor.needles {
+            Some(needles) => needles.scan(&pending, covered, true).0.into_owned(),
+            None => pending,
+        }
     }
 
     /// Whether some output is held back.
     pub fn has_pending(&self) -> bool {
         !self.pending.is_empty()
+    }
+}
+
+/// A log whose entries are the pieces of one build's output, in the order a
+/// worker sent them: a value split across consecutive entries is still masked.
+///
+/// A worker does not say which step printed an entry, so a value split by
+/// another step's output in between is not recognised. No secret is sent to a
+/// worker; this covers a public value that equals one.
+pub struct RedactingLog {
+    stream: RedactingStream,
+    callback: Option<crate::LogCallback>,
+}
+
+impl RedactingLog {
+    pub fn new(redactor: &BuildLogRedactor, callback: Option<crate::LogCallback>) -> Self {
+        Self {
+            stream: redactor.stream(),
+            callback,
+        }
+    }
+
+    /// Log `text`, less an end that may be the start of a value.
+    pub async fn entry(&mut self, text: &str) {
+        let released = self.stream.push(text);
+        self.emit(released).await;
+    }
+
+    /// Log what is still held back. Call it however the build ended.
+    pub async fn finish(&mut self) {
+        let rest = self.stream.finish();
+        self.emit(rest).await;
+    }
+
+    async fn emit(&self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(callback) = &self.callback {
+            callback(text).await;
+        }
     }
 }
 
@@ -299,6 +347,74 @@ mod tests {
         out.push_str(&stream.push("-extended-part y"));
         out.push_str(&stream.finish());
         assert_eq!(out, "x *** y");
+    }
+
+    /// A connection URL's host and a credential that starts with that host:
+    /// masking the first must not leave the rest of the second readable.
+    #[test]
+    fn overlapping_secrets_are_masked_together_however_they_are_split() {
+        let redactor =
+            BuildLogRedactor::new(["https://example.test", "example.test:private-password"]);
+        let text = "url https://example.test:private-password end";
+        assert_eq!(redactor.redact(text), "url *** end");
+        for first in 1..text.len() {
+            for second in first..text.len() {
+                let mut stream = redactor.stream();
+                let mut out = stream.push(&text[..first]);
+                out.push_str(&stream.push(&text[first..second]));
+                out.push_str(&stream.push(&text[second..]));
+                out.push_str(&stream.finish());
+                assert_eq!(out, "url *** end", "split at {first} and {second}");
+            }
+        }
+        // The second value never completes: its start was masked with the first
+        // one, and the rest is ordinary output.
+        let mut stream = redactor.stream();
+        let mut out = stream.push("https://example.test");
+        out.push_str(&stream.push(":priv"));
+        out.push_str(&stream.push("ilege"));
+        out.push_str(&stream.finish());
+        assert_eq!(out, "***:privilege");
+    }
+
+    /// A value that overlaps itself would grow one match without end; what a
+    /// stream holds back stays within one value's length.
+    #[test]
+    fn a_self_overlapping_secret_holds_back_at_most_its_length() {
+        let secret = "abababababab";
+        let redactor = BuildLogRedactor::new([secret]);
+        let mut stream = redactor.stream();
+        let mut out = String::new();
+        for _ in 0..500 {
+            out.push_str(&stream.push("ab"));
+            assert!(stream.pending.len() < secret.len(), "{}", stream.pending);
+        }
+        out.push_str(&stream.push("\n"));
+        out.push_str(&stream.finish());
+        assert_eq!(out, "***\n");
+    }
+
+    #[tokio::test]
+    async fn a_worker_log_masks_a_secret_split_across_entries() {
+        let entries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = entries.clone();
+        let callback: crate::LogCallback = Arc::new(move |line: String| {
+            let sink = sink.clone();
+            Box::pin(async move {
+                sink.lock().expect("recording callback lock").push(line);
+            })
+        });
+        let mut log = RedactingLog::new(&BuildLogRedactor::new([SECRET]), Some(callback));
+        log.entry("plain line\n").await;
+        log.entry(&format!("value {}", &SECRET[..9])).await;
+        log.entry(&format!("{}\n", &SECRET[9..])).await;
+        // Held back as the possible start of the value, then released.
+        log.entry("ends in s3cr").await;
+        log.finish().await;
+        assert_eq!(
+            *entries.lock().expect("recording callback lock"),
+            ["plain line\n", "value ", "***\n", "ends in ", "s3cr"]
+        );
     }
 
     #[test]

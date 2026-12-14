@@ -19,6 +19,7 @@
 //! fully qualified (`app:1` as `docker.io/library/app:1`).
 
 use super::build_output::BuildOutput;
+use super::image_builder::docker_build_args;
 use super::secret_mounts::{connect_buildkit_control, docker_unix_socket};
 use crate::{BuildOutputSecrets, BuildRequest};
 use bollard::grpc::build::moby::buildkit::v1::{
@@ -181,21 +182,17 @@ async fn matching_records(
     Ok(refs.into_iter().collect())
 }
 
-/// The secret build arguments `request` passes, with their values.
+/// The secret build arguments `request` passes to BuildKit, with the values
+/// BuildKit gets, and so records.
 fn passed_secret_args(
     request: &BuildRequest,
     secrets: &BuildOutputSecrets,
 ) -> Vec<(String, String)> {
+    let passed = docker_build_args(request, true);
     secrets
         .history_secret_args
         .iter()
-        .filter_map(|name| {
-            request
-                .build_args
-                .get(name)
-                .filter(|value| !value.is_empty())
-                .map(|value| (name.clone(), value.clone()))
-        })
+        .filter_map(|name| passed.get(name).map(|value| (name.clone(), value.clone())))
         .collect()
 }
 
@@ -375,8 +372,12 @@ mod tests {
                 ("API_KEY".to_string(), "value-one-123456".to_string()),
                 ("EMPTY".to_string(), String::new()),
                 ("PUBLIC".to_string(), "public".to_string()),
+                ("OVERRIDDEN".to_string(), "value-replaced".to_string()),
             ]),
-            build_args_buildkit: HashMap::new(),
+            build_args_buildkit: HashMap::from([
+                ("ONLY_BUILDKIT".to_string(), "value-three-99999".to_string()),
+                ("OVERRIDDEN".to_string(), "value-buildkit-gets".to_string()),
+            ]),
             platform: None,
             log_path: "/tmp/build.log".into(),
             labels: HashMap::new(),
@@ -387,12 +388,18 @@ mod tests {
                 "API_KEY".to_string(),
                 "EMPTY".to_string(),
                 "WITHHELD".to_string(),
+                "ONLY_BUILDKIT".to_string(),
+                "OVERRIDDEN".to_string(),
             ],
             ..Default::default()
         };
         assert_eq!(
             passed_secret_args(&request, &secrets),
-            vec![secret("API_KEY", "value-one-123456")]
+            vec![
+                secret("API_KEY", "value-one-123456"),
+                secret("ONLY_BUILDKIT", "value-three-99999"),
+                secret("OVERRIDDEN", "value-buildkit-gets"),
+            ]
         );
         assert!(passed_secret_args(&request, &BuildOutputSecrets::default()).is_empty());
     }

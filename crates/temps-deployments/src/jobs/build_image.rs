@@ -2613,13 +2613,15 @@ impl BuildImageJob {
         // Secret values to mask in the build's output, and the secret build
         // arguments passed, whose BuildKit history record the builder removes.
         // Computed before preset defaults are merged in: those are not secrets.
+        let passed: Vec<(String, String)> =
+            build_args.iter().chain(&buildkit_args).cloned().collect();
         let output_secrets = build_output_secrets(
             &self.build_config.build_args,
             &self.build_config.build_args_buildkit,
-            &build_args,
+            &passed,
             &self.worker_build_arg_keys,
         );
-        self.log_unmasked_secrets(context, &build_args, &build_secrets)
+        self.log_unmasked_secrets(context, &passed, &build_secrets)
             .await?;
 
         // Merge preset build args with user-provided build args. User-provided
@@ -6470,6 +6472,30 @@ mod tests {
             ),
             "{log}"
         );
+    }
+
+    /// BuildKit records the arguments only it gets too, so a secret among them
+    /// has to have the build's history record removed.
+    #[tokio::test]
+    async fn a_secret_passed_only_to_buildkit_is_tracked_for_history_removal() {
+        let (_dir, repo, context, _logs) =
+            worker_checkout(&[("Dockerfile", "FROM alpine\nRUN build\n")]);
+        let builder = Arc::new(RecordingImageBuilder::default());
+        let job = BuildImageJobBuilder::new()
+            .job_id("build".into())
+            .download_job_id("download_repo".into())
+            .image_tag("custom:local".into())
+            .preset(StoredPreset::Dockerfile)
+            .build_args_buildkit(vec![
+                ("LATE_KEY".into(), "synthetic-secret-2469".into()),
+                ("LATE_URL".into(), "https://api.example.test".into()),
+            ])
+            .worker_build_arg_keys(BTreeSet::from(["LATE_URL".to_string()]))
+            .build(builder.clone())
+            .unwrap();
+        job.build_image(&repo, &context).await.unwrap();
+        let secrets = builder.output_secrets.lock().unwrap()[0].clone();
+        assert_eq!(secrets.history_secret_args, ["LATE_KEY"]);
     }
 
     /// Docker reads `API_KEY` as the argument of `ARG` here, past a continuation

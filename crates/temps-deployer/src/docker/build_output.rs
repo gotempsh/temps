@@ -77,45 +77,31 @@ impl BuildOutput {
         let released = if self.redactor.is_empty() {
             text.to_string()
         } else {
-            let stream = self
+            let mut stream = self
                 .streams
-                .entry(key)
-                .or_insert_with(|| self.redactor.stream());
-            stream.push(text)
+                .remove(&key)
+                .unwrap_or_else(|| self.redactor.stream());
+            let released = stream.push(text);
+            // Only a stream that holds something back has any state to keep.
+            if stream.has_pending() {
+                self.streams.insert(key, stream);
+            }
+            released
         };
         if !released.is_empty() {
             self.emit(released).await;
         }
     }
 
-    /// Release whatever `key`'s stream holds back (its step finished).
-    pub(super) async fn end_stream(&mut self, key: &StreamKey) {
-        if let Some(mut stream) = self.streams.remove(key) {
+    /// Release everything held back and flush the log file. Call it when the
+    /// build has ended, not a step: BuildKit can report a step finished before
+    /// its last output, and a value split there would be released in halves.
+    pub(super) async fn finish(&mut self) {
+        for (_, mut stream) in std::mem::take(&mut self.streams) {
             let rest = stream.finish();
             if !rest.is_empty() {
                 self.emit(rest).await;
             }
-        }
-    }
-
-    /// Release every stream's held-back output whose step is `vertex`.
-    pub(super) async fn end_vertex(&mut self, vertex: &str) {
-        let keys: Vec<StreamKey> = self
-            .streams
-            .keys()
-            .filter(|(digest, _)| digest == vertex)
-            .cloned()
-            .collect();
-        for key in keys {
-            self.end_stream(&key).await;
-        }
-    }
-
-    /// Release everything held back and flush the log file.
-    pub(super) async fn finish(&mut self) {
-        let keys: Vec<StreamKey> = self.streams.keys().cloned().collect();
-        for key in keys {
-            self.end_stream(&key).await;
         }
         let _ = self.log_file.flush().await;
     }

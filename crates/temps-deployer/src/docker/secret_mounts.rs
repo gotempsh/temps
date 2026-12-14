@@ -252,12 +252,6 @@ pub(super) async fn emit_buildkit_status(
         let text = String::from_utf8_lossy(&log.msg[..]);
         output.chunk((log.vertex.clone(), log.stream), &text).await;
     }
-    // A finished step prints nothing more: release what its streams held.
-    for vertex in &status.vertexes {
-        if vertex.completed.is_some() {
-            output.end_vertex(&vertex.digest).await;
-        }
-    }
 }
 
 /// What [`follow_build_status`] reports.

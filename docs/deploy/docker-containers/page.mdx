@@ -256,7 +256,7 @@ Secret mounts have a few limits:
 
 Don't pass a secret as a build argument. Any build argument, whatever stage declares it, is recorded with its value in BuildKit's build history on the build host (`docker buildx history inspect` shows it, and the build's provenance repeats it). BuildKit also writes build arguments into the names of `RUN` steps, which appear in the build log.
 
-A secret your Dockerfile declares with `ARG` only in a stage that doesn't reach the final image (and copies the result out with `COPY --from`) is still passed, so Dockerfiles that work today keep building. The final image doesn't contain it, but the build log warns on every such build, and Temps:
+A secret your Dockerfile declares with `ARG` only in a stage that doesn't reach the final image (and copies the result out with `COPY --from`) is still passed, so Dockerfiles that work today keep building. Docker doesn't record it in the final image's history, but whatever you copy from that stage can still contain it, such as a generated config file. The build log warns on every such build, and Temps:
 
 - masks the value in the build output (see below);
 - removes that build's history record from BuildKit when the build ends, whether it succeeded, failed or was cancelled, and says so in the build log (for a cancelled build, in the server log).
@@ -272,7 +272,7 @@ A secret mount (`RUN --mount=type=secret`) or a runtime variable avoids all of t
 
 ### Secrets in build output {{ anchor: true, id: 'build-output-masking' }}
 
-Temps replaces the value of every secret variable with `***` in the build output before it is written to the deployment's build log, the build's log file on the server and the server log: the names of build steps, what the steps print (also when a value is split across lines or output chunks) and build errors. Values are matched exactly, so a value printed in another form (encoded, reversed, partly) isn't masked.
+Temps replaces the value of every secret variable with `***` in the build output before it is written to the deployment's build log, the build's log file on the server and the server log: the names of build steps, what the steps print (also when a value arrives in several chunks) and build errors. Values are matched exactly, so a value printed in another form (encoded, reversed, partly) isn't masked. A value with several lines is masked as a whole and line by line, because BuildKit can log each printed line separately. Line by line, only lines of at least 8 characters are masked.
 
 Values shorter than 8 characters aren't masked, because masking a value like `true` or `8080` everywhere would make the log unreadable. The build log names any secret it receives with a value that short.
 

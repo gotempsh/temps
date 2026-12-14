@@ -933,7 +933,7 @@ impl ImageBuilder for DockerRuntime {
                         step_timer.observe_vertices(&res.vertexes);
                     }
                     if let Some(error_detail) = info.error_detail {
-                        output.end_stream(&legacy_stream).await;
+                        output.finish().await;
                         let error = output
                             .redact(
                                 &error_detail
@@ -964,6 +964,7 @@ impl ImageBuilder for DockerRuntime {
                 Err(e) => {
                     // `BuilderError::BuildFailed` adds the "Build failed:"
                     // prefix itself; passing it in too doubled it.
+                    output.finish().await;
                     let error_text = output.redact(&build_stream_error_text(&e)).into_owned();
                     error!("Build failed: {}", error_text);
                     output

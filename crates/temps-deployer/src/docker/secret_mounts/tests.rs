@@ -972,3 +972,44 @@ async fn a_cancelled_build_leaves_no_secret_in_the_build_history() {
 async fn a_cancelled_secret_mount_build_leaves_no_secret_in_the_build_history() {
     assert_cancelled_build_leaves_no_history(true).await;
 }
+
+/// BuildKit can report a step finished before its last output arrives, so a
+/// secret split there must still be recognised.
+#[tokio::test]
+async fn a_secret_split_around_its_steps_completion_is_masked() {
+    use bollard::grpc::build::moby::buildkit::v1::{Vertex, VertexLog};
+    const SECRET: &str = "very-secret-build-value-42";
+    let log = |text: &str| VertexLog {
+        vertex: "sha256:step".to_string(),
+        stream: 1,
+        msg: text.as_bytes().to_vec(),
+        ..Default::default()
+    };
+    let completed = BuildKitStatus {
+        vertexes: vec![Vertex {
+            digest: "sha256:step".to_string(),
+            name: "RUN print".to_string(),
+            completed: Some(Default::default()),
+            ..Default::default()
+        }],
+        logs: vec![log(&format!("printed {}", &SECRET[..8]))],
+        ..Default::default()
+    };
+    let late = BuildKitStatus {
+        logs: vec![log(&format!("{}\n", &SECRET[8..]))],
+        ..Default::default()
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join("build.log");
+    let redactor = crate::build_log_redaction::BuildLogRedactor::new([SECRET]);
+    let mut output = BuildOutput::open(&log_path, None, redactor).await.unwrap();
+    let mut dns_watch = BuildDnsWatch::default();
+    emit_buildkit_status(&completed, &mut output, &mut dns_watch).await;
+    emit_buildkit_status(&late, &mut output, &mut dns_watch).await;
+    output.finish().await;
+    assert_eq!(
+        std::fs::read_to_string(&log_path).unwrap(),
+        "[DONE] RUN print\nprinted ***\n"
+    );
+}
