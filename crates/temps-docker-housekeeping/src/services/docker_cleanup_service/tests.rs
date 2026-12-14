@@ -1621,6 +1621,7 @@ async fn console_local_pass_only_removes_infra_images() {
         &client,
         LocalImagePrunePolicy::default(),
         LocalPrunePasses::InfraOnly,
+        &[],
     )
     .await;
 
@@ -1640,6 +1641,7 @@ async fn local_pruning_fails_closed_when_the_daemon_cannot_be_listed() {
         &client,
         LocalImagePrunePolicy::default(),
         LocalPrunePasses::WorkerNode,
+        &[],
     )
     .await;
 
@@ -2421,4 +2423,104 @@ async fn test_registry_retention_keeps_uploads_serving_and_live_images(
          container's image must all survive"
     );
     Ok(())
+}
+
+/// With the preview gateway off, the console's nightly pass removes the
+/// node sandbox image the gateway's former relay pulled, unless a container
+/// uses it; with the gateway on, it is kept.
+#[tokio::test]
+async fn console_pass_removes_the_unused_node_sandbox_image_only_when_the_gateway_is_off() {
+    use crate::services::local_image_pruning::{
+        tests::local_image, unneeded_infra_repositories, TEMPS_SANDBOX_NODE_REPOSITORY,
+    };
+    let node = || {
+        local_image(
+            "sha256:sandboxnode",
+            1,
+            &[],
+            &[&format!("{TEMPS_SANDBOX_NODE_REPOSITORY}@sha256:node")],
+        )
+    };
+    let run = |containers: Vec<LocalContainer>, gateway_enabled: bool| async move {
+        let docker = Arc::new(RecordingDockerClient::with_inventory(
+            vec![node()],
+            containers,
+        ));
+        let client: Arc<dyn DockerClient> = docker.clone();
+        prune_local_images_without_database(
+            &client,
+            LocalImagePrunePolicy::default(),
+            LocalPrunePasses::InfraOnly,
+            unneeded_infra_repositories(Some(gateway_enabled)),
+        )
+        .await;
+        docker.removed_sorted()
+    };
+
+    assert_eq!(run(vec![], false).await, vec!["sha256:sandboxnode"]);
+    assert!(run(vec![], true).await.is_empty());
+    let sandbox = LocalContainer {
+        image: format!("{TEMPS_SANDBOX_NODE_REPOSITORY}@sha256:node"),
+        image_id: "sha256:sandboxnode".to_string(),
+        is_temps_deployment: false,
+    };
+    assert!(run(vec![sandbox], false).await.is_empty());
+}
+
+/// "Keep this host prepared" pulls the default sandbox image again whenever it
+/// is missing, so the cleanup must not remove it, gateway or not.
+#[tokio::test]
+async fn a_host_kept_prepared_keeps_its_node_sandbox_image_with_the_gateway_off() {
+    use crate::services::local_image_pruning::TEMPS_SANDBOX_NODE_REPOSITORY;
+    use temps_entities::sandbox_image_preparations::Model;
+
+    let node_image = format!("{TEMPS_SANDBOX_NODE_REPOSITORY}:tag");
+    let row = |keep_prepared: bool, prepared_image: Option<&str>| Model {
+        id: 1,
+        node_id: None,
+        keep_prepared,
+        prepared_image: prepared_image.map(str::to_string),
+        stale_images: vec![],
+        last_error: None,
+        last_error_at: None,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    };
+    let unneeded = |rows: Result<Vec<Model>, sea_orm::DbErr>, gateway: Option<bool>| async move {
+        let db = sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres);
+        let db = match rows {
+            Ok(rows) => db.append_query_results([rows]),
+            Err(error) => db.append_query_errors([error]),
+        };
+        DockerCleanupService::new(
+            Arc::new(RecordingDockerClient::with_inventory(vec![], vec![])),
+            Arc::new(db.into_connection()),
+            mock_file_store(),
+        )
+        .unneeded_infra(gateway)
+        .await
+    };
+
+    let removable: &[&str] = &[TEMPS_SANDBOX_NODE_REPOSITORY];
+    let off = Some(false);
+    assert_eq!(unneeded(Ok(vec![]), off).await, removable);
+    assert_eq!(
+        unneeded(Ok(vec![row(false, Some(&node_image))]), off).await,
+        removable
+    );
+    // Kept prepared with another runtime: the node image is still not needed.
+    let other = "ghcr.io/gotempsh/temps-sandbox-python:tag";
+    assert_eq!(
+        unneeded(Ok(vec![row(true, Some(other))]), off).await,
+        removable
+    );
+
+    assert!(unneeded(Ok(vec![row(true, Some(&node_image))]), off)
+        .await
+        .is_empty());
+    // Asked for, but the pull has not been recorded yet.
+    assert!(unneeded(Ok(vec![row(true, None)]), off).await.is_empty());
+    let unreadable = Err(sea_orm::DbErr::Custom("pool timed out".to_string()));
+    assert!(unneeded(unreadable, off).await.is_empty());
+    assert!(unneeded(Ok(vec![]), Some(true)).await.is_empty());
 }

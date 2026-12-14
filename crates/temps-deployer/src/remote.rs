@@ -21,6 +21,7 @@ use crate::build_protocol::{
     WORKSPACE_ROOT_IGNORE_MARKER,
 };
 
+use crate::build_log_redaction::RedactingLog;
 use crate::image_scan::{
     ImageScanReport, ImageScanRequest, MAX_SCAN_FINDINGS, MAX_SCAN_REPORT_BYTES,
 };
@@ -467,16 +468,14 @@ pub fn prepare_build_context(
 
 async fn dispatch_build_event(
     line: &[u8],
-    callback: Option<&crate::LogCallback>,
+    log: &mut RedactingLog,
 ) -> Result<Option<BuildResult>, BuilderError> {
     let event: BuildEvent = serde_json::from_slice(line).map_err(|error| {
         BuilderError::Other(format!("Worker returned an invalid build event: {error}"))
     })?;
     match event {
         BuildEvent::Log(message) => {
-            if let Some(callback) = callback {
-                callback(message).await;
-            }
+            log.entry(&message).await;
             Ok(None)
         }
         BuildEvent::Result(result) => Ok(Some(result)),
@@ -487,6 +486,52 @@ async fn dispatch_build_event(
             }
         }),
     }
+}
+
+/// Read the build events a worker streams until its result or failure, logging
+/// its output to `log`. The caller finishes `log`, however this ends.
+async fn read_build_events(
+    node_name: &str,
+    response: reqwest::Response,
+    log: &mut RedactingLog,
+) -> Result<BuildResult, BuilderError> {
+    let mut chunks = response.bytes_stream();
+    let mut pending = Vec::new();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(|error| {
+            BuilderError::Other(format!(
+                "Lost build stream from node '{}': {error}",
+                node_name
+            ))
+        })?;
+        // A transport chunk may contain many events or one huge event.
+        // Check each fragment before copying it into our bounded buffer.
+        for fragment in chunk.split_inclusive(|byte| *byte == b'\n') {
+            let complete = fragment.last() == Some(&b'\n');
+            let data = if complete {
+                &fragment[..fragment.len() - 1]
+            } else {
+                fragment
+            };
+            if pending.len().saturating_add(data.len()) > MAX_BUILD_EVENT_BYTES {
+                return Err(BuilderError::Other(format!(
+                    "Node '{}' sent an oversized build event",
+                    node_name
+                )));
+            }
+            pending.extend_from_slice(data);
+            if complete {
+                if let Some(result) = dispatch_build_event(&pending, log).await? {
+                    return Ok(result);
+                }
+                pending.clear();
+            }
+        }
+    }
+    Err(BuilderError::Other(format!(
+        "Build stream from node '{}' ended without a terminal result",
+        node_name
+    )))
 }
 
 /// Registry credentials to forward to the worker's `POST /agent/images/pull`
@@ -1935,6 +1980,7 @@ impl ImageBuilder for RemoteNodeDeployer {
         self.build_image_with_callback(BuildRequestWithCallback {
             request,
             log_callback: None,
+            output_secrets: Default::default(),
         })
         .await
     }
@@ -1946,6 +1992,7 @@ impl ImageBuilder for RemoteNodeDeployer {
         let BuildRequestWithCallback {
             request,
             log_callback,
+            output_secrets,
         } = request;
         // The job refuses this earlier with a fuller explanation. This guards
         // the rule itself: secret values never leave the control plane.
@@ -2102,45 +2149,12 @@ impl ImageBuilder for RemoteNodeDeployer {
                 self.node_name
             )));
         }
-        let mut chunks = response.bytes_stream();
-        let mut pending = Vec::new();
-        while let Some(chunk) = chunks.next().await {
-            let chunk = chunk.map_err(|error| {
-                BuilderError::Other(format!(
-                    "Lost build stream from node '{}': {error}",
-                    self.node_name
-                ))
-            })?;
-            // A transport chunk may contain many events or one huge event.
-            // Check each fragment before copying it into our bounded buffer.
-            for fragment in chunk.split_inclusive(|byte| *byte == b'\n') {
-                let complete = fragment.last() == Some(&b'\n');
-                let data = if complete {
-                    &fragment[..fragment.len() - 1]
-                } else {
-                    fragment
-                };
-                if pending.len().saturating_add(data.len()) > MAX_BUILD_EVENT_BYTES {
-                    return Err(BuilderError::Other(format!(
-                        "Node '{}' sent an oversized build event",
-                        self.node_name
-                    )));
-                }
-                pending.extend_from_slice(data);
-                if complete {
-                    if let Some(result) =
-                        dispatch_build_event(&pending, log_callback.as_ref()).await?
-                    {
-                        return Ok(result);
-                    }
-                    pending.clear();
-                }
-            }
-        }
-        Err(BuilderError::Other(format!(
-            "Build stream from node '{}' ended without a terminal result",
-            self.node_name
-        )))
+        // A worker never receives a secret value, but its output is masked
+        // like a local build's before it reaches the deployment log.
+        let mut log = RedactingLog::new(&output_secrets.redactor, log_callback);
+        let result = read_build_events(&self.node_name, response, &mut log).await;
+        log.finish().await;
+        result
     }
 
     async fn import_image(&self, image_path: PathBuf, tag: &str) -> Result<String, BuilderError> {
