@@ -2937,15 +2937,35 @@ fn instance_admin_required_git_deployment_reason(project_slug: &str) -> String {
     )
 }
 
+/// `context_vars` key marking a deployment recorded only to show a refusal.
+pub(crate) const REFUSED_DEPLOYMENT_CONTEXT_KEY: &str = "refused";
+
+/// [`REFUSED_DEPLOYMENT_CONTEXT_KEY`] value of a Git deployment refused
+/// because only an instance administrator may deploy the project.
+pub(crate) const REFUSED_INSTANCE_ADMIN_REQUIRED: &str = "instance_admin_required";
+
+/// SQL condition that holds for every deployment except one marked refused
+/// for want of an instance administrator. NULL-safe: a deployment with no
+/// `context_vars`, or without the key, is not refused.
+pub(crate) fn not_refused_for_instance_admin_sql() -> String {
+    format!(
+        "COALESCE(deployments.context_vars->>'{REFUSED_DEPLOYMENT_CONTEXT_KEY}', '') \
+         <> '{REFUSED_INSTANCE_ADMIN_REQUIRED}'"
+    )
+}
+
 /// Record a Git deployment refused because only an instance administrator may
 /// deploy this project (ADR 045), so the refusal is visible in the project's
 /// deployment history instead of a push silently doing nothing.
 ///
-/// The row is written directly as `failed` with no jobs: it never passes the
-/// generation fence, so it does not supersede an in-flight deployment an
-/// administrator started, and it never becomes the environment's current
-/// deployment. A redelivered webhook for the same commit finds the existing
-/// refusal and records nothing new.
+/// The row is written directly as `failed` with no jobs and is marked refused
+/// in its `context_vars`: it never passes the generation fence, the route
+/// promotion check skips it (so it does not supersede an in-flight deployment
+/// an administrator started), and it never becomes the environment's current
+/// deployment. The lookup for an earlier refusal of the same commit and the
+/// insert run in one transaction under the environment's generation lock, so
+/// concurrent redeliveries of one webhook record one refusal and send one
+/// event.
 async fn record_git_deployment_requiring_instance_admin(
     db: &DbConnection,
     queue: &dyn JobQueue,
@@ -2963,14 +2983,29 @@ async fn record_git_deployment_requiring_instance_admin(
         }
     };
 
+    let transaction = db
+        .begin()
+        .await
+        .map_err(|e| creation_failed("start recording a refused Git deployment", e))?;
+    super::services::lock_environment_for_deployment_generation(
+        &transaction,
+        project.id,
+        environment.id,
+    )
+    .await
+    .map_err(|e| creation_failed("lock the environment to record a refused Git deployment", e))?;
+
     if let sea_orm::ActiveValue::Set(Some(commit)) = &new_deployment.commit_sha {
         let existing = deployments::Entity::find()
             .filter(deployments::Column::ProjectId.eq(project.id))
             .filter(deployments::Column::EnvironmentId.eq(environment.id))
             .filter(deployments::Column::CommitSha.eq(commit.as_str()))
             .filter(deployments::Column::State.eq("failed"))
-            .filter(deployments::Column::CancelledReason.eq(reason.as_str()))
-            .one(db)
+            .filter(sea_orm::sea_query::Expr::cust(format!(
+                "NOT ({})",
+                not_refused_for_instance_admin_sql()
+            )))
+            .one(&transaction)
             .await
             .map_err(|e| creation_failed("look up an earlier refused Git deployment", e))?;
         if let Some(existing) = existing {
@@ -2985,17 +3020,31 @@ async fn record_git_deployment_requiring_instance_admin(
         }
     }
 
+    let mut context_vars = match new_deployment.context_vars.take().flatten() {
+        Some(serde_json::Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    context_vars.insert(
+        REFUSED_DEPLOYMENT_CONTEXT_KEY.to_string(),
+        serde_json::Value::String(REFUSED_INSTANCE_ADMIN_REQUIRED.to_string()),
+    );
     let now = chrono::Utc::now();
+    new_deployment.context_vars = Set(Some(serde_json::Value::Object(context_vars)));
     new_deployment.state = Set("failed".to_string());
     new_deployment.cancelled_reason = Set(Some(reason.clone()));
+    new_deployment.created_at = Set(now);
     new_deployment.finished_at = Set(Some(now));
     new_deployment.updated_at = Set(now);
-    let deployment = new_deployment.insert(db).await.map_err(|e| {
+    let deployment = new_deployment.insert(&transaction).await.map_err(|e| {
         creation_failed(
             "record a Git deployment requiring an instance administrator",
             e,
         )
     })?;
+    transaction
+        .commit()
+        .await
+        .map_err(|e| creation_failed("commit a refused Git deployment", e))?;
 
     info!(
         project_id = project.id,
@@ -5452,8 +5501,99 @@ mod tests {
                 _ => continue,
             }
         };
+        assert_eq!(
+            recorded
+                .context_vars
+                .as_ref()
+                .and_then(|vars| vars.get(REFUSED_DEPLOYMENT_CONTEXT_KEY))
+                .and_then(|value| value.as_str()),
+            Some(REFUSED_INSTANCE_ADMIN_REQUIRED),
+            "the refusal must be marked so route promotion skips it"
+        );
         assert_eq!(event.deployment_id, recorded.id);
         assert_eq!(event.error_message.as_deref(), Some(reason.as_str()));
+
+        Ok(())
+    }
+
+    /// Two deliveries of the same push that arrive together record one
+    /// refusal and send one DeploymentFailed event: the lookup and the insert
+    /// run under the environment's generation lock.
+    #[tokio::test]
+    async fn concurrent_redeliveries_record_one_refused_git_deployment(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        if !database_integration_tests_available().await {
+            eprintln!("Docker unavailable; skipping concurrent refused Git deployment test");
+            return Ok(());
+        }
+
+        // Arrange
+        let test_db = TestDatabase::with_migrations().await?;
+        let db = test_db.connection_arc();
+        let (project_id, environment_id) = setup_git_push_test_data(db.as_ref()).await?;
+        let project = temps_entities::projects::Entity::find_by_id(project_id)
+            .one(db.as_ref())
+            .await?
+            .expect("project should exist");
+        let environment = temps_entities::environments::Entity::find_by_id(environment_id)
+            .one(db.as_ref())
+            .await?
+            .expect("environment should exist");
+        let pushed = |slug: &str| deployments::ActiveModel {
+            project_id: Set(project_id),
+            environment_id: Set(environment_id),
+            slug: Set(slug.to_string()),
+            state: Set("pending".to_string()),
+            commit_sha: Set(Some("def456".to_string())),
+            metadata: Set(Some(
+                temps_entities::deployments::DeploymentMetadata::default(),
+            )),
+            created_at: Set(Utc::now()),
+            updated_at: Set(Utc::now()),
+            ..Default::default()
+        };
+        let (queue, mut events) = temps_queue::BroadcastQueueService::create_broadcast_channel(16);
+
+        // Act
+        let (first, second) = tokio::join!(
+            record_git_deployment_requiring_instance_admin(
+                db.as_ref(),
+                &queue,
+                &project,
+                &environment,
+                pushed("git-push-concurrent-1"),
+            ),
+            record_git_deployment_requiring_instance_admin(
+                db.as_ref(),
+                &queue,
+                &project,
+                &environment,
+                pushed("git-push-concurrent-2"),
+            ),
+        );
+
+        // Assert
+        let recorded: Vec<_> = [first?, second?].into_iter().flatten().collect();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "exactly one delivery records the refusal"
+        );
+        let refusals = deployments::Entity::find()
+            .filter(deployments::Column::EnvironmentId.eq(environment_id))
+            .filter(deployments::Column::State.eq("failed"))
+            .count(db.as_ref())
+            .await?;
+        assert_eq!(refusals, 1);
+        let mut failed_events = Vec::new();
+        while let Ok(Ok(job)) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), events.recv()).await
+        {
+            if let Job::DeploymentFailed(event) = job {
+                failed_events.push(event.deployment_id);
+            }
+        }
+        assert_eq!(failed_events, vec![recorded[0].id]);
 
         Ok(())
     }
