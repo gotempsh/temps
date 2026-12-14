@@ -61,7 +61,7 @@ pub async fn list_project_feedback(
                 project_id,
                 query.status,
                 query.page.unwrap_or(1),
-                query.page_size.unwrap_or(20),
+                temps_core::pagination::clamp_page_size(query.page_size),
             )
             .await?,
     ))

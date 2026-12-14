@@ -50,6 +50,8 @@ macro_rules! page_access_guard {
 mod audit;
 pub mod maintenance;
 pub mod page_password;
+#[cfg(test)]
+mod page_size_tests;
 pub mod public;
 pub mod public_subscriptions;
 pub mod status_page;
