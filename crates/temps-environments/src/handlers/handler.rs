@@ -2415,6 +2415,7 @@ async fn require_environment_deletion_authorization(
         (status = 201, description = "Environment created successfully", body = EnvironmentResponse),
         (status = 400, description = "Invalid input"),
         (status = 404, description = "Project not found"),
+        (status = 409, description = "An environment with this name already exists in the project", body = temps_core::problemdetails::ProblemDetails),
         (status = 500, description = "Internal server error")
     ),
     params(

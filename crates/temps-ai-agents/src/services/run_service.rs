@@ -485,7 +485,7 @@ impl AgentRunService {
         page_size: Option<u64>,
     ) -> Result<(Vec<agent_runs::Model>, u64), AgentError> {
         let page = page.unwrap_or(1);
-        let page_size = std::cmp::min(page_size.unwrap_or(20), 100);
+        let page_size = temps_core::pagination::clamp_page_size(page_size);
 
         let paginator = agent_runs::Entity::find()
             .filter(agent_runs::Column::ProjectId.eq(project_id))
@@ -509,7 +509,7 @@ impl AgentRunService {
         page_size: Option<u64>,
     ) -> Result<(Vec<agent_runs::Model>, u64), AgentError> {
         let page = page.unwrap_or(1);
-        let page_size = std::cmp::min(page_size.unwrap_or(20), 100);
+        let page_size = temps_core::pagination::clamp_page_size(page_size);
 
         let paginator = agent_runs::Entity::find()
             .filter(
@@ -1176,6 +1176,22 @@ mod tests {
         let (runs, total) = result.unwrap();
         assert_eq!(runs.len(), 2);
         assert_eq!(total, 2);
+    }
+
+    #[tokio::test]
+    async fn test_list_runs_serve_a_zero_page_size_without_panicking() {
+        let db = MockDatabase::new(DatabaseBackend::Postgres)
+            .append_query_results(vec![vec![count_row(0)]])
+            .append_query_results(vec![Vec::<agent_runs::Model>::new()])
+            .append_query_results(vec![vec![count_row(0)]])
+            .append_query_results(vec![Vec::<agent_runs::Model>::new()])
+            .into_connection();
+        let svc = AgentRunService::new(Arc::new(db));
+
+        let (runs, total) = svc.list_runs(10, Some(0), Some(0)).await.unwrap();
+        assert_eq!((runs.len(), total), (0, 0));
+        let (runs, total) = svc.list_runs_for_agent(3, Some(0), Some(0)).await.unwrap();
+        assert_eq!((runs.len(), total), (0, 0));
     }
 
     #[tokio::test]

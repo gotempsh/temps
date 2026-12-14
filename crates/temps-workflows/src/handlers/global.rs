@@ -65,7 +65,7 @@ pub async fn list_all_workflow_runs(
                 workflow_name: query.workflow,
             },
             query.cursor.as_deref(),
-            query.page_size.unwrap_or(20),
+            temps_core::pagination::clamp_page_size(query.page_size),
         )
         .await?;
     let runs = result

@@ -1640,7 +1640,7 @@ pub async fn list_sandboxes(
 ) -> Result<impl IntoResponse, Problem> {
     sandbox_permission_guard(&auth, Permission::SandboxesRead, Permission::ProjectsRead)?;
     let page = q.page.unwrap_or(1);
-    let page_size = q.page_size.or(q.limit).unwrap_or(20);
+    let page_size = temps_core::pagination::clamp_page_size(q.page_size.or(q.limit));
     let lifecycle = q
         .lifecycle
         .as_deref()

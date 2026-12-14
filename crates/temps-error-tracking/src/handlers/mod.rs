@@ -20,6 +20,8 @@ pub mod inbound_filter_handler;
 pub mod ingest_status_handler;
 /// The template issues opened from errors follow.
 pub mod issue_template_handler;
+#[cfg(test)]
+mod page_size_tests;
 pub mod performance_handler;
 pub mod proguard_mapping_handler;
 pub mod sentry_compat_handlers;

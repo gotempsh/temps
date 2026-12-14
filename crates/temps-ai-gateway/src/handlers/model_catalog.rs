@@ -351,7 +351,7 @@ async fn list_model_catalog_entries(
                 search: query.search,
             },
             query.page.unwrap_or(1),
-            query.page_size.unwrap_or(20),
+            temps_core::pagination::clamp_page_size(query.page_size),
         )
         .await?;
     Ok(Json(page))

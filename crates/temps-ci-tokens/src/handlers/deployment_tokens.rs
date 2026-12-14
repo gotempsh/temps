@@ -187,7 +187,7 @@ async fn list_deployment_tokens(
     project_access_guard!(auth, project_id, app_state.project_access_checker);
 
     let page = query.page.unwrap_or(1);
-    let page_size = std::cmp::min(query.page_size.unwrap_or(20), 100);
+    let page_size = temps_core::pagination::clamp_page_size(query.page_size);
 
     let response = app_state
         .deployment_token_service
@@ -594,5 +594,78 @@ mod tests {
         let problem = enforce_update_ceiling(&user, Some(&names(&["visitors:enrich"])))
             .expect_err("widening to visitors:enrich exceeds a user");
         assert_eq!(problem.status_code, StatusCode::FORBIDDEN);
+    }
+    struct AllowAll;
+
+    #[async_trait::async_trait]
+    impl temps_core::SensitiveActionAuthorizer for AllowAll {
+        async fn authorize(
+            &self,
+            _action: &temps_core::SensitiveAction,
+            _principal: &temps_core::SensitiveActionPrincipal,
+        ) -> Result<
+            temps_core::SensitiveActionDecision,
+            temps_core::SensitiveActionAuthorizationError,
+        > {
+            Ok(temps_core::SensitiveActionDecision::Allow)
+        }
+    }
+
+    struct NoAudit;
+
+    #[async_trait::async_trait]
+    impl temps_core::AuditLogger for NoAudit {
+        async fn create_audit_log(
+            &self,
+            _: &dyn temps_core::AuditOperation,
+        ) -> temps_core::AuditResult<()> {
+            Ok(())
+        }
+    }
+
+    /// #2435: `page_size=0` and `101` list tokens (the paginator asserts a
+    /// non-zero size) instead of panicking the handler.
+    #[tokio::test]
+    async fn the_list_serves_a_zero_or_oversized_page_size() {
+        use sea_orm::{DatabaseBackend, MockDatabase, Value};
+        use std::collections::BTreeMap;
+        for requested in [0u64, 101] {
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([vec![BTreeMap::from([(
+                        "id".to_string(),
+                        Value::Int(Some(5)),
+                    )])]])
+                    .append_query_results([vec![BTreeMap::from([(
+                        "num_items".to_string(),
+                        Value::BigInt(Some(0)),
+                    )])]])
+                    .append_query_results([Vec::<temps_entities::deployment_tokens::Model>::new()])
+                    .into_connection(),
+            );
+            let state = Arc::new(DeploymentTokenAppState {
+                deployment_token_service: Arc::new(DeploymentTokenService::new(
+                    db,
+                    Arc::new(temps_core::EncryptionService::new_from_password(
+                        "test-only-key",
+                    )),
+                )),
+                audit_service: Arc::new(NoAudit),
+                project_access_checker: None,
+                sensitive_action_authorizer: Arc::new(AllowAll),
+            });
+            let response = list_deployment_tokens(
+                RequireAuth(auth_with(Role::Admin)),
+                State(state),
+                Path(5),
+                Query(ListDeploymentTokensQuery {
+                    page: None,
+                    page_size: Some(requested),
+                }),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), 200, "requested {requested}");
+        }
     }
 }

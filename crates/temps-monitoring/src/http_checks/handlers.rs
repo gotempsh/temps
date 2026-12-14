@@ -148,7 +148,7 @@ pub async fn list(
             .list(
                 project_id,
                 query.page.unwrap_or(1),
-                query.page_size.unwrap_or(20),
+                temps_core::pagination::clamp_page_size(query.page_size),
             )
             .await?,
     ))
@@ -377,7 +377,10 @@ pub async fn history(
                 project_id,
                 env_var_id,
                 query.page.unwrap_or(1),
-                query.page_size.unwrap_or(15),
+                query
+                    .page_size
+                    .unwrap_or(15)
+                    .clamp(1, temps_core::pagination::MAX_PAGE_SIZE),
             )
             .await?,
     ))
@@ -425,7 +428,7 @@ pub async fn secret_history(
                 project_id,
                 secret_id,
                 query.page.unwrap_or(1),
-                query.page_size.unwrap_or(20),
+                temps_core::pagination::clamp_page_size(query.page_size),
             )
             .await?,
     ))
@@ -766,5 +769,29 @@ mod tests {
             serde_json::from_str(&AuditOperation::serialize(&event).unwrap()).unwrap();
         assert_eq!(json["secret_id"], 5);
         assert!(json.get("check_id").is_none());
+    }
+    /// #2435: `page_size=0` is served as one and echoed as one; 101 as 100.
+    #[tokio::test]
+    async fn the_list_serves_and_echoes_the_clamped_page_size() {
+        for (requested, served) in [(0u64, 1u64), (101, 100)] {
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![maplit::btreemap! {
+                    "id" => sea_orm::Value::Int(Some(10)),
+                }]])
+                .append_query_results([[maplit::btreemap! {
+                    "num_items" => sea_orm::Value::BigInt(Some(0)),
+                }]])
+                .append_query_results([Vec::<temps_entities::http_checks::Model>::new()]);
+            let (status, body) = call(
+                db,
+                Some(session(temps_authz::Role::Admin)),
+                "GET",
+                &format!("/projects/10/http-checks?page_size={requested}"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(json["page_size"], served, "requested {requested}");
+        }
     }
 }

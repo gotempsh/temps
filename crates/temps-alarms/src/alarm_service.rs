@@ -1890,7 +1890,7 @@ impl AlarmService {
         page: u64,
         page_size: u64,
     ) -> Result<(Vec<alarms::Model>, u64), AlarmError> {
-        let page_size = std::cmp::min(page_size, 100);
+        let page_size = page_size.clamp(1, temps_core::pagination::MAX_PAGE_SIZE);
 
         let query = alarms::Entity::find()
             .filter(project_id_filter(project_id))

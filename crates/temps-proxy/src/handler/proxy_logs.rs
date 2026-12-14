@@ -327,7 +327,7 @@ pub async fn get_proxy_logs(
     .await?;
 
     let page = query.page.unwrap_or(1);
-    let page_size = std::cmp::min(query.page_size.unwrap_or(20), 100);
+    let page_size = temps_core::pagination::clamp_page_size(query.page_size);
     let start_date = query.start_date.map(|d| d.into());
     let end_date = query.end_date.map(|d| d.into());
     let (logs, total) = service
@@ -1807,6 +1807,48 @@ mod tests {
                 "expected {} in known_agents taxonomy",
                 name
             );
+        }
+    }
+    /// #2435: `page_size=0` is served as one and echoed as one; 101 as 100.
+    #[tokio::test]
+    async fn the_list_serves_and_echoes_the_clamped_page_size() {
+        use axum::response::IntoResponse;
+        use sea_orm::{DatabaseBackend, MockDatabase, Value};
+        use std::collections::BTreeMap;
+        for (requested, served) in [(0u64, 1u64), (101, 100)] {
+            let db = Arc::new(
+                MockDatabase::new(DatabaseBackend::Postgres)
+                    .append_query_results([vec![BTreeMap::from([(
+                        "num_items".to_string(),
+                        Value::BigInt(Some(0)),
+                    )])]])
+                    .append_query_results([Vec::<temps_entities::proxy_logs::Model>::new()])
+                    .into_connection(),
+            );
+            let geoip =
+                Arc::new(temps_geo::GeoIpService::new().expect("mock GeoIpService for tests"));
+            let ip_service = Arc::new(temps_geo::IpAddressService::new(db.clone(), geoip));
+            let state = Arc::new(ProxyLogsState {
+                service: Arc::new(ProxyLogService::new(db, ip_service)),
+                project_access_checker: None,
+            });
+            let response = get_proxy_logs(
+                RequireAuth(test_auth(Role::Admin)),
+                State(state),
+                Query(ProxyLogsQuery {
+                    project_id: Some(1),
+                    page_size: Some(requested),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), 200, "requested {requested}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["page_size"], served, "requested {requested}");
         }
     }
 }

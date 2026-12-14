@@ -94196,10 +94196,16 @@ export type CreateEnvironmentErrors = {
      */
     404: unknown;
     /**
+     * An environment with this name already exists in the project
+     */
+    409: ProblemDetails;
+    /**
      * Internal server error
      */
     500: unknown;
 };
+
+export type CreateEnvironmentError = CreateEnvironmentErrors[keyof CreateEnvironmentErrors];
 
 export type CreateEnvironmentResponses = {
     /**

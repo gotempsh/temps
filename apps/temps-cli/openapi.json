@@ -179703,6 +179703,16 @@
           "404": {
             "description": "Project not found"
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetails"
+                }
+              }
+            },
+            "description": "An environment with this name already exists in the project"
+          },
           "500": {
             "description": "Internal server error"
           }

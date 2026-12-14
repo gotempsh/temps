@@ -378,7 +378,7 @@ pub async fn get_unique_events(
     {
         Ok((events, total)) => {
             let page = query.page.unwrap_or(1);
-            let page_size = query.page_size.unwrap_or(50).min(100);
+            let page_size = query.page_size.unwrap_or(50).clamp(1, 100);
             let response = EventTypesResponse {
                 events: events
                     .into_iter()
@@ -892,6 +892,35 @@ mod funnel_handler_tests {
         assert_eq!(body["page"], 3);
         assert_eq!(body["page_size"], 100, "page_size is clamped to 100");
         assert_eq!(body["items"][0]["steps"][0]["order"], 1);
+    }
+
+    /// #2435: `page_size=0` on the event-type list is served as 1 and reported
+    /// as 1, never echoed back as 0.
+    #[tokio::test]
+    async fn unique_events_reports_the_served_page_size() {
+        for (query, served) in [("0", 1), ("500", 100), ("7", 7)] {
+            let total = std::collections::BTreeMap::from([(
+                "total".to_string(),
+                sea_orm::Value::BigInt(Some(0)),
+            )]);
+            let db = MockDatabase::new(DatabaseBackend::Postgres)
+                .append_query_results([vec![total]])
+                .append_query_results([
+                    Vec::<std::collections::BTreeMap<String, sea_orm::Value>>::new(),
+                ]);
+            let router = configure_routes().with_state(state(db));
+            let response = router
+                .oneshot(request(
+                    "GET",
+                    &format!("/projects/1/events/unique?page_size={query}"),
+                    Some(admin()),
+                ))
+                .await
+                .expect("the router answers");
+            assert_eq!(response.status(), StatusCode::OK, "page_size={query}");
+            let body = body_json(response).await;
+            assert_eq!(body["page_size"], served, "page_size={query}");
+        }
     }
 
     #[tokio::test]

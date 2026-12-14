@@ -1084,7 +1084,7 @@ impl ProxyLogService {
             None,
             filters,
             page.unwrap_or(1),
-            std::cmp::min(page_size.unwrap_or(20), 100),
+            temps_core::pagination::clamp_page_size(page_size),
         )
         .await
     }
