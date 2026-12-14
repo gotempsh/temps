@@ -1621,6 +1621,7 @@ async fn console_local_pass_only_removes_infra_images() {
         &client,
         LocalImagePrunePolicy::default(),
         LocalPrunePasses::InfraOnly,
+        &[],
     )
     .await;
 
@@ -1640,6 +1641,7 @@ async fn local_pruning_fails_closed_when_the_daemon_cannot_be_listed() {
         &client,
         LocalImagePrunePolicy::default(),
         LocalPrunePasses::WorkerNode,
+        &[],
     )
     .await;
 
@@ -2421,4 +2423,46 @@ async fn test_registry_retention_keeps_uploads_serving_and_live_images(
          container's image must all survive"
     );
     Ok(())
+}
+
+/// With the preview gateway off, the console's nightly pass removes the
+/// node sandbox image the gateway's former relay pulled, unless a container
+/// uses it; with the gateway on, it is kept.
+#[tokio::test]
+async fn console_pass_removes_the_unused_node_sandbox_image_only_when_the_gateway_is_off() {
+    use crate::services::local_image_pruning::{
+        tests::local_image, unneeded_infra_repositories, TEMPS_SANDBOX_NODE_REPOSITORY,
+    };
+    let node = || {
+        local_image(
+            "sha256:sandboxnode",
+            1,
+            &[],
+            &[&format!("{TEMPS_SANDBOX_NODE_REPOSITORY}@sha256:node")],
+        )
+    };
+    let run = |containers: Vec<LocalContainer>, gateway_enabled: bool| async move {
+        let docker = Arc::new(RecordingDockerClient::with_inventory(
+            vec![node()],
+            containers,
+        ));
+        let client: Arc<dyn DockerClient> = docker.clone();
+        prune_local_images_without_database(
+            &client,
+            LocalImagePrunePolicy::default(),
+            LocalPrunePasses::InfraOnly,
+            unneeded_infra_repositories(Some(gateway_enabled)),
+        )
+        .await;
+        docker.removed_sorted()
+    };
+
+    assert_eq!(run(vec![], false).await, vec!["sha256:sandboxnode"]);
+    assert!(run(vec![], true).await.is_empty());
+    let sandbox = LocalContainer {
+        image: format!("{TEMPS_SANDBOX_NODE_REPOSITORY}@sha256:node"),
+        image_id: "sha256:sandboxnode".to_string(),
+        is_temps_deployment: false,
+    };
+    assert!(run(vec![sandbox], false).await.is_empty());
 }

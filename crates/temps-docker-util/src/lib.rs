@@ -17,6 +17,8 @@
 //!   work in.
 //! - [`image_removal`]: remove images only when no container, running or
 //!   stopped, was created from them.
+//! - [`image_reference`]: the one spelling image references are compared by,
+//!   as Docker resolves them.
 //! - [`upload`]: stream a tar archive into a container, bounded by a stall
 //!   timeout rather than a total deadline.
 //! - [`image_user`]: resolve an image's `USER` against its own `/etc/passwd`
@@ -37,6 +39,7 @@ pub mod dump_script;
 pub mod error;
 pub mod exec;
 pub mod helper_limits;
+pub mod image_reference;
 pub mod image_removal;
 pub mod image_user;
 pub mod network;
