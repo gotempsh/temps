@@ -534,6 +534,11 @@ impl GitHubPublicProvider {
     /// 308 whose target passes [`checked_rename_target`] for the `original`
     /// request. Anything else is not followed, so the auth header stays
     /// confined to the API host.
+    ///
+    /// This is the first of two layers of token confinement: the target must
+    /// be exactly `/repositories/<id>` (plus the original remainder and query)
+    /// on the API origin. The second layer is [`Self::redirect_hop_request`],
+    /// which re-attaches the token only on an identical scheme, host and port.
     fn rename_redirect_target(
         &self,
         original: &url::Url,
@@ -559,6 +564,10 @@ impl GitHubPublicProvider {
     /// configured token is attached only when `target` is on the API origin
     /// ([`checked_rename_target`] already guarantees it; this keeps the
     /// credential from ever leaving that host even if the check is loosened).
+    ///
+    /// This is the second of two layers of token confinement; the first is the
+    /// exact `/repositories/<id>` target on the API origin chosen by
+    /// [`Self::rename_redirect_target`].
     fn redirect_hop_request(
         &self,
         target: String,
@@ -2393,7 +2402,9 @@ mod tests {
 
         assert!(
             !matches!(result, Ok(Some(_))),
-            "a cross-host redirect must not be followed: {result:?}"
+            "the target check (first layer) must refuse a cross-host redirect; \
+             redirect_hop_request_keeps_headers_and_never_sends_the_token_to_another_host \
+             guards the hop-level check: {result:?}"
         );
         moved.assert_async().await;
         leaked.assert_async().await;
