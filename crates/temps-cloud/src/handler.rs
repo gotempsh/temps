@@ -2032,4 +2032,226 @@ mod tests {
             assert_eq!(row.3, "test");
         }
     }
+
+    /// The backup guards on `PATCH /cloud/features` and `DELETE /cloud`,
+    /// through the real router: a refused request is a 403 problem and is
+    /// never audited, and a qualified administrator gets past every guard.
+    mod backup_guard_routes {
+        use super::*;
+        use axum::body::Body;
+        use axum::http::{header, HeaderMap, Method, Request};
+        use temps_auth::{Permission, Role};
+        use tower::ServiceExt;
+
+        fn cloud_service() -> (tempfile::TempDir, Arc<CloudService>) {
+            let temp = tempfile::tempdir().expect("cloud-link state dir");
+            let db = Arc::new(
+                sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
+            );
+            let link = Arc::new(
+                temps_cloud_client::CloudLink::load_for_loopback_development(
+                    temp.path().to_path_buf(),
+                    "test-agent",
+                ),
+            );
+            let config = Arc::new(temps_config::ConfigService::new(
+                Arc::new(
+                    temps_config::ServerConfig::new(
+                        "127.0.0.1:3000".to_string(),
+                        "postgresql://test".to_string(),
+                        None,
+                        Some("127.0.0.1:8000".to_string()),
+                    )
+                    .expect("ServerConfig::new"),
+                ),
+                db.clone(),
+            ));
+            let encryption = Arc::new(temps_core::EncryptionService::new_from_password(
+                "cloud-handler-test",
+            ));
+            let service = Arc::new(CloudService::new(link, config, db, encryption, true));
+            (temp, service)
+        }
+
+        fn key(grants: &[Permission]) -> temps_auth::AuthContext {
+            temps_auth::AuthContext::new_api_key(
+                test_user(),
+                Some(Role::Admin),
+                Some(grants.to_vec()),
+                "cloud-operator".to_string(),
+                9,
+            )
+        }
+
+        async fn send(
+            method: Method,
+            uri: &str,
+            body: Option<serde_json::Value>,
+            auth: Option<temps_auth::AuthContext>,
+        ) -> (StatusCode, Option<String>, serde_json::Value, Vec<String>) {
+            let (_temp, service) = cloud_service();
+            let audit = RecordingAudit::new(false);
+            let app = cloud_routes(service, audit.clone(), None);
+            let mut request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(
+                    body.map(|body| Body::from(body.to_string()))
+                        .unwrap_or_else(Body::empty),
+                )
+                .expect("request builds");
+            request.extensions_mut().insert(RequestMetadata {
+                ip_address: "203.0.113.10".to_string(),
+                user_agent: "cloud-guard-route-test".to_string(),
+                headers: HeaderMap::new(),
+                visitor_id_cookie: None,
+                session_id_cookie: None,
+                base_url: "http://localhost".to_string(),
+                scheme: "http".to_string(),
+                host: "localhost".to_string(),
+                is_secure: false,
+            });
+            if let Some(auth) = auth {
+                request.extensions_mut().insert(auth);
+            }
+            let response = app.oneshot(request).await.expect("router answers");
+            let status = response.status();
+            let content_type = response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .expect("body");
+            let body = if bytes.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::from_slice(&bytes).expect("JSON body")
+            };
+            (status, content_type, body, audit.recorded())
+        }
+
+        async fn assert_refused(
+            method: Method,
+            uri: &str,
+            body: Option<serde_json::Value>,
+            auth: temps_auth::AuthContext,
+            why: &str,
+        ) {
+            let (status, content_type, body, audited) = send(method, uri, body, Some(auth)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{why}: {body}");
+            assert_eq!(
+                content_type.as_deref(),
+                Some("application/problem+json"),
+                "{why}"
+            );
+            assert!(body["title"].is_string(), "{why}: {body}");
+            assert!(audited.is_empty(), "{why}: a refused request was audited");
+        }
+
+        #[tokio::test]
+        async fn without_a_token_both_routes_are_401() {
+            let disable = Some(serde_json::json!({ "backups_enabled": false }));
+            let (status, ..) = send(Method::PATCH, "/cloud/features", disable, None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            let (status, ..) = send(Method::DELETE, "/cloud", None, None).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+
+        #[tokio::test]
+        async fn switching_cloud_backups_needs_backup_grants_and_an_administrator() {
+            let disable = serde_json::json!({ "backups_enabled": false });
+            let enable = serde_json::json!({ "backups_enabled": true });
+            assert_refused(
+                Method::PATCH,
+                "/cloud/features",
+                Some(disable.clone()),
+                key(&[Permission::SettingsWrite]),
+                "disabling backups with settings:write alone",
+            )
+            .await;
+            assert_refused(
+                Method::PATCH,
+                "/cloud/features",
+                Some(enable),
+                key(&[Permission::SettingsWrite, Permission::BackupsWrite]),
+                "enabling backups without backups:create",
+            )
+            .await;
+            assert_refused(
+                Method::PATCH,
+                "/cloud/features",
+                Some(disable.clone()),
+                principal(Role::User),
+                "a non-administrator holding the grants",
+            )
+            .await;
+
+            // An administrator passes every guard; the empty mock database
+            // then fails the write, which is never a 401 or 403.
+            let (status, _, body, _) = send(
+                Method::PATCH,
+                "/cloud/features",
+                Some(disable),
+                Some(principal(Role::Admin)),
+            )
+            .await;
+            assert!(
+                status != StatusCode::FORBIDDEN && status != StatusCode::UNAUTHORIZED,
+                "an administrator was refused: {status} {body}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_settings_only_key_still_switches_features_other_than_backups() {
+            let (status, _, body, _) = send(
+                Method::PATCH,
+                "/cloud/features",
+                Some(serde_json::json!({ "telemetry_enabled": false })),
+                Some(key(&[Permission::SettingsWrite])),
+            )
+            .await;
+            assert!(
+                status != StatusCode::FORBIDDEN && status != StatusCode::UNAUTHORIZED,
+                "a telemetry-only switch was refused: {status} {body}"
+            );
+        }
+
+        #[tokio::test]
+        async fn disconnecting_needs_backup_write_and_delete_and_an_administrator() {
+            for (grants, why) in [
+                (
+                    vec![Permission::SettingsWrite],
+                    "disconnecting with settings:write alone",
+                ),
+                (
+                    vec![Permission::SettingsWrite, Permission::BackupsWrite],
+                    "disconnecting without backups:delete",
+                ),
+                (
+                    vec![Permission::SettingsWrite, Permission::BackupsDelete],
+                    "disconnecting without backups:write",
+                ),
+            ] {
+                assert_refused(Method::DELETE, "/cloud", None, key(&grants), why).await;
+            }
+            assert_refused(
+                Method::DELETE,
+                "/cloud",
+                None,
+                principal(Role::User),
+                "a non-administrator holding the grants",
+            )
+            .await;
+
+            // An administrator reaches the service, which reports that this
+            // instance is not linked.
+            let (status, _, body, audited) =
+                send(Method::DELETE, "/cloud", None, Some(principal(Role::Admin))).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert!(audited.is_empty(), "a failed disconnect was audited");
+        }
+    }
 }
