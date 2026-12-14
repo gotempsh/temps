@@ -276,6 +276,8 @@ Temps replaces the value of every secret variable with `***` in the build output
 
 Values shorter than 8 characters aren't masked, because masking a value like `true` or `8080` everywhere would make the log unreadable. The build log names any secret it receives with a value that short.
 
+Builds on a worker or a CI runner receive no secret value, but their output and error messages are masked the same way, in case the Dockerfile prints an identical value that isn't secret. That output doesn't say which step printed a line, so a value that another step's output interrupts isn't recognized. If Temps restarts or the deployment ends while a CI runner is still sending output, Temps can no longer mask it: the rest is withheld, and the build log says so.
+
 ---
 
 ## .dockerignore {{ anchor: true, id: 'dockerignore' }}

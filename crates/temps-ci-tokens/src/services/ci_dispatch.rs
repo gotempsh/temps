@@ -12,7 +12,6 @@ use sha2::{Digest, Sha256};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use temps_core::EncryptionService;
 use temps_deployer::{
-    build_log_redaction::BuildLogRedactor,
     build_protocol::{BuildLimits, BuildSpec},
     build_verification::{
         verify_runner_report, DispatchedBuild, ImageDigest, ObservedImage, RunnerReport,
@@ -21,6 +20,8 @@ use temps_deployer::{
     BuilderError,
 };
 use uuid::Uuid;
+
+use super::ci_build_output::{BuildOutputs, OutputError};
 
 #[derive(thiserror::Error, Debug)]
 pub enum CiError {
@@ -136,56 +137,18 @@ impl Drop for ContextGuard {
     }
 }
 
-#[derive(Clone)]
+/// One instance serves the whole process. The deployment job that executes a
+/// build and the routes its runner calls meet in `outputs`, so both must hold
+/// the instance the deployments plugin registers; it is not `Clone` and has no
+/// other production constructor call.
 pub struct CiDispatchService {
     db: Arc<DatabaseConnection>,
     encryption: Arc<EncryptionService>,
     root: PathBuf,
     client: reqwest::Client,
-    redactors: Redactors,
+    outputs: BuildOutputs,
     #[cfg(test)]
     test_origin: Option<String>,
-}
-/// What to mask in each running build's output, which reaches
-/// [`CiDispatchService::append_logs`] apart from [`CiDispatchService::execute`].
-/// Held in memory only: the values include secrets the runner never receives,
-/// and a restart ends every build it interrupts. Bounded by the builds
-/// executing, since each removes its own entry.
-type Redactors = Arc<std::sync::Mutex<std::collections::HashMap<Uuid, BuildLogRedactor>>>;
-/// Forgets a build's redactor when its execution ends, however it ends.
-struct RedactorGuard {
-    redactors: Redactors,
-    id: Uuid,
-}
-impl RedactorGuard {
-    fn register(redactors: &Redactors, id: Uuid, redactor: BuildLogRedactor) -> Self {
-        redactors
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, redactor);
-        Self {
-            redactors: redactors.clone(),
-            id,
-        }
-    }
-}
-impl Drop for RedactorGuard {
-    fn drop(&mut self) {
-        self.redactors
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.id);
-    }
-}
-/// A batch of runner output as one log entry, masked. The runner sends output in
-/// the pieces the build wrote it in, so a value split between two is masked too.
-fn mask_lines(redactor: &BuildLogRedactor, lines: &[String]) -> String {
-    let mut stream = redactor.stream();
-    let mut masked: Vec<String> = lines.iter().map(|line| stream.push(line)).collect();
-    if let Some(last) = masked.last_mut() {
-        last.push_str(&stream.finish());
-    }
-    masked.join("\n")
 }
 impl CiExecutorSettings {
     pub fn validate(&self) -> Result<(), CiError> {
@@ -275,7 +238,7 @@ impl CiDispatchService {
             encryption,
             root: data_dir.join("ci-builds"),
             client,
-            redactors: Redactors::default(),
+            outputs: BuildOutputs::default(),
             #[cfg(test)]
             test_origin: None,
         })
@@ -668,8 +631,7 @@ impl CiDispatchService {
         }
         let id = Uuid::new_v4();
         let callback = request.log_callback;
-        let _redactor =
-            RedactorGuard::register(&self.redactors, id, request.output_secrets.redactor);
+        let output = self.outputs.register(id, request.output_secrets.redactor);
         let (archive, spec) = tokio::task::spawn_blocking(move || {
             temps_deployer::remote::prepare_build_context(&request.request)
         })
@@ -736,9 +698,15 @@ impl CiDispatchService {
         let outcome = self.dispatch_and_wait(id, &config, callback.as_ref()).await;
         let _ = tokio::fs::remove_file(self.context_path(id)).await;
         let result = match outcome {
-            Ok(result) => result,
+            Ok(result) => {
+                output.complete().await;
+                result
+            }
             Err(error) => {
-                self.fail(id, &error.to_string()).await?;
+                // While the values are still known: the error may quote them.
+                let failed = self.fail(id, &error.to_string()).await;
+                output.cut_off().await;
+                failed?;
                 return Err(error.into());
             }
         };
@@ -1110,12 +1078,14 @@ impl CiDispatchService {
                 .await?;
             return Err(CiError::Verification {
                 build_id: id.to_string(),
-                reason: error.to_string(),
+                // Quotes what the runner reported.
+                reason: self.outputs.mask(id, &error.to_string()),
             });
         }
-        if let Some(config) = &mut result.image.config {
-            config.env.clear();
-        }
+        // What the Dockerfile wrote into the image can hold any build argument,
+        // and nothing reads it here: the image is inspected once it is pulled.
+        result.image.config = None;
+        result.image.working_dir = None;
         let transaction = self.db.begin().await?;
         let value = serde_json::to_value(result).map_err(|e| build_error(id, e.to_string()))?;
         let changed = transaction.execute(statement("UPDATE ci_builds SET state = 'complete', result = $2, updated_at = NOW() WHERE id = $1 AND state = 'running' AND expires_at > NOW() AND EXISTS (SELECT 1 FROM deployments WHERE deployments.id = ci_builds.deployment_id AND deployments.state = 'running') AND EXISTS (SELECT 1 FROM deployment_tokens WHERE deployment_tokens.id = ci_builds.token_id AND deployment_tokens.is_active = TRUE AND deployment_tokens.expires_at > NOW())", vec![id.into(), value.into()])).await?.rows_affected();
@@ -1232,7 +1202,7 @@ impl CiDispatchService {
         id: Uuid,
         token: &str,
         logs: temps_deployer::runner_protocol::RunnerLogs,
-        log_service: &temps_deployment_logs::LogService,
+        log_service: &Arc<temps_deployment_logs::LogService>,
     ) -> Result<(), CiError> {
         let build = self.authorize(id, token).await?;
         if logs.lines.len() > 64
@@ -1247,24 +1217,30 @@ impl CiDispatchService {
         }
         let log = Log::find_by_statement(statement("SELECT log_id FROM deployment_jobs WHERE deployment_id = $1 AND job_type = 'BuildImageJob' ORDER BY id LIMIT 1", vec![build.deployment_id.into()])).one(self.db.as_ref()).await?.ok_or_else(|| build_error(id, "Build log does not exist"))?;
         if !logs.lines.is_empty() {
-            let redactor = self
-                .redactors
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&id)
-                .cloned()
-                .unwrap_or_default();
             // One durable write per bounded batch, preserving line breaks in
             // the console while avoiding one archive upload per output line.
-            log_service
-                .log_info(&log.log_id, mask_lines(&redactor, &logs.lines))
-                .await?;
+            self.outputs
+                .append(id, log_service, &log.log_id, logs.lines)
+                .await
+                .map_err(|error| match error {
+                    OutputError::Write(error) => CiError::Io(error),
+                    other => build_error(id, other.to_string()),
+                })?;
         }
         Ok(())
     }
 
-    pub async fn fail(&self, id: Uuid, message: &str) -> Result<(), CiError> {
-        let message: String = message
+    /// Fail a build for the reason its runner gives, which can quote the
+    /// build's secret values.
+    pub async fn fail_from_runner(&self, id: Uuid, message: &str) -> Result<(), CiError> {
+        self.fail(id, &self.outputs.runner_failure(id, message))
+            .await
+    }
+
+    async fn fail(&self, id: Uuid, message: &str) -> Result<(), CiError> {
+        let message: String = self
+            .outputs
+            .mask(id, message)
             .chars()
             .filter(|c| !c.is_control())
             .take(1024)
@@ -1443,7 +1419,7 @@ jobs:
 }
 
 pub struct CiImageBuilder {
-    pub service: CiDispatchService,
+    pub service: Arc<CiDispatchService>,
     pub deployment_id: i32,
     pub target: Arc<dyn temps_deployer::ImageBuilder>,
 }
@@ -1566,7 +1542,8 @@ mod tests {
         Mutex,
     };
     use temps_deployer::{
-        BuildRequest, BuildRequestWithCallback, BuildResult, ImageBuilder, ImageConfig, ImageInfo,
+        build_log_redaction::BuildLogRedactor, BuildRequest, BuildRequestWithCallback, BuildResult,
+        ImageBuilder, ImageConfig, ImageInfo,
     };
 
     fn settings() -> CiExecutorSettings {
@@ -1933,6 +1910,7 @@ mod tests {
             }
         }
         let _server = Stop(server);
+        let service = Arc::new(service);
         let mut config = settings();
         config.identity.subject.clear();
         service.save(config.clone()).await.unwrap();
@@ -2092,7 +2070,9 @@ mod tests {
         };
         assert!(service.context_path(id).is_file());
         assert!(service.claim(id, &jwt).await.is_err());
-        let logs = temps_deployment_logs::LogService::new(root.path().join("logs"));
+        let logs = Arc::new(temps_deployment_logs::LogService::new(
+            root.path().join("logs"),
+        ));
         service
             .append_logs(
                 id,
@@ -2114,6 +2094,20 @@ mod tests {
             entries[0].message,
             "RUN |1 KEY=*** build\nprinted \n*** done"
         );
+        // The next request completes a value this one started.
+        for line in ["split synthetic-sec", "ret-2469, then synth"] {
+            service
+                .append_logs(
+                    id,
+                    &work.token,
+                    temps_deployer::runner_protocol::RunnerLogs {
+                        lines: vec![line.into()],
+                    },
+                    &logs,
+                )
+                .await
+                .unwrap();
+        }
         assert!(service
             .append_logs(
                 id,
@@ -2166,6 +2160,14 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(built.image_name, "app:build");
+        let messages: Vec<String> = logs
+            .get_structured_logs("ci-test-build")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.message)
+            .collect();
+        assert_eq!(messages[1..], ["split ", "***, then ", "synth"]);
         assert_eq!(target.builds.load(Ordering::SeqCst), 0);
         assert_eq!(
             target.pulls.lock().unwrap().as_slice(),

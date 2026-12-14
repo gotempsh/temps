@@ -225,6 +225,8 @@ impl Needles {
 /// Masks one stream of output that arrives in chunks. The end of a chunk that
 /// could be the start of a value is held back until the next chunk (or
 /// [`RedactingStream::finish`]), so it holds at most one value's length.
+/// Cloning it keeps the state to return to when what it released was not stored.
+#[derive(Clone)]
 pub struct RedactingStream {
     redactor: BuildLogRedactor,
     pending: String,
@@ -256,6 +258,24 @@ impl RedactingStream {
         match &self.redactor.needles {
             Some(needles) => needles.scan(&pending, covered, true).0.into_owned(),
             None => pending,
+        }
+    }
+
+    /// Like [`finish`](Self::finish), for output that was cut off rather than
+    /// ended: a build that was stopped, or text its sender truncated. The rest
+    /// of a value may be what is missing, so an end that is the first
+    /// [`MIN_MASKED_SECRET_LEN`] or more characters of one is masked.
+    pub fn finish_cut_off(&mut self) -> String {
+        if !is_maskable(&self.pending) {
+            return self.finish();
+        }
+        self.pending.clear();
+        // Something is covered only when this overlaps a value whose mask is
+        // already out, and overlapping values share one mask.
+        if std::mem::take(&mut self.covered) > 0 {
+            String::new()
+        } else {
+            SECRET_MASK.to_string()
         }
     }
 
@@ -392,6 +412,30 @@ mod tests {
         out.push_str(&stream.push("\n"));
         out.push_str(&stream.finish());
         assert_eq!(out, "***\n");
+    }
+
+    #[test]
+    fn output_that_was_cut_off_does_not_show_the_start_of_a_secret() {
+        let redactor = BuildLogRedactor::new([SECRET, "https://example.test"]);
+        let cut_off = |text: &str| {
+            let mut stream = redactor.stream();
+            let mut out = stream.push(text);
+            out.push_str(&stream.finish_cut_off());
+            assert!(!stream.has_pending());
+            out
+        };
+        assert_eq!(cut_off(&format!("value {}", &SECRET[..21])), "value ***");
+        assert_eq!(cut_off(&format!("value {}", &SECRET[..8])), "value ***");
+        // Too short to tell apart from ordinary text, like a short value.
+        assert_eq!(cut_off(&format!("value {}", &SECRET[..7])), "value s3cr3t-");
+        assert_eq!(cut_off("an ordinary end"), "an ordinary end");
+
+        // The start of a value that overlaps one already masked adds no mask.
+        let redactor = BuildLogRedactor::new(["https://example.test", "example.test:private"]);
+        let mut stream = redactor.stream();
+        let mut out = stream.push("https://example.test:priv");
+        out.push_str(&stream.finish_cut_off());
+        assert_eq!(out, "***");
     }
 
     #[tokio::test]

@@ -38,17 +38,8 @@ impl From<CiError> for Problem {
 }
 /// State of the authenticated CI builder settings routes.
 pub struct CiAdminState {
-    pub db: Arc<temps_database::DbConnection>,
-    pub encryption_service: Arc<temps_core::EncryptionService>,
-    pub data_dir: std::path::PathBuf,
+    pub dispatch: Arc<CiDispatchService>,
     pub audit_service: Arc<dyn temps_core::AuditLogger>,
-}
-fn service(state: &CiAdminState) -> Result<CiDispatchService, CiError> {
-    CiDispatchService::new(
-        state.db.clone(),
-        state.encryption_service.clone(),
-        state.data_dir.clone(),
-    )
 }
 fn bearer(headers: &HeaderMap) -> Result<&str, Problem> {
     headers
@@ -93,7 +84,7 @@ async fn get_settings(
     permission_guard!(auth, SettingsRead);
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
-        Json(service(&state)?.status().await?),
+        Json(state.dispatch.status().await?),
     ))
 }
 #[utoipa::path(put, path = "/settings/ci-builder", tag = "CI builder", operation_id = "set_ci_builder", request_body = CiExecutorSettings,
@@ -104,7 +95,7 @@ async fn save_settings(
     Json(config): Json<CiExecutorSettings>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, SettingsWrite);
-    let service = service(&state)?;
+    let service = &state.dispatch;
     service.save(config).await?;
     audit(
         state.audit_service.as_ref(),
@@ -125,7 +116,7 @@ async fn provision(
     State(state): State<Arc<CiAdminState>>,
 ) -> Result<impl IntoResponse, Problem> {
     permission_guard!(auth, SettingsWrite);
-    service(&state)?.provision().await?;
+    state.dispatch.provision().await?;
     audit(
         state.audit_service.as_ref(),
         auth.user_id(),
@@ -234,7 +225,7 @@ async fn fail(
 ) -> Result<impl IntoResponse, Problem> {
     let service = &state.dispatch;
     service.authorize(id, bearer(&headers)?).await?;
-    service.fail(id, &request.message).await?;
+    service.fail_from_runner(id, &request.message).await?;
     audit(state.audit_service.as_ref(), 0, "runner_failed", Some(id)).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -249,7 +240,7 @@ async fn logs(
 ) -> Result<impl IntoResponse, Problem> {
     state
         .dispatch
-        .append_logs(id, bearer(&headers)?, logs, state.log_service.as_ref())
+        .append_logs(id, bearer(&headers)?, logs, &state.log_service)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -348,12 +339,17 @@ mod tests {
         auth: Option<temps_auth::AuthContext>,
     ) -> StatusCode {
         let state = Arc::new(CiAdminState {
-            db: Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection()),
-            encryption_service: Arc::new(
-                temps_core::EncryptionService::new("01234567890123456789012345678901")
-                    .expect("test encryption key"),
+            dispatch: Arc::new(
+                CiDispatchService::new(
+                    Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection()),
+                    Arc::new(
+                        temps_core::EncryptionService::new("01234567890123456789012345678901")
+                            .expect("test encryption key"),
+                    ),
+                    std::env::temp_dir(),
+                )
+                .expect("CI dispatch service"),
             ),
-            data_dir: std::env::temp_dir(),
             audit_service: Arc::new(NoAudit),
         });
         let mut request = Request::builder()
