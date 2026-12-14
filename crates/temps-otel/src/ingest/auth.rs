@@ -563,7 +563,14 @@ impl OtelAuthService {
                 .await
             {
                 Ok(None) => Ok(()),
-                Ok(Some(grants)) if grants.iter().any(|p| p == "otel:write") => Ok(()),
+                Ok(Some(grants))
+                    if grants.iter().any(|p| {
+                        temps_authz::permissions::Permission::from_str(p)
+                            == Some(temps_authz::permissions::Permission::OtelWrite)
+                    }) =>
+                {
+                    Ok(())
+                }
                 Ok(Some(_)) | Err(_) => Err(OtelError::AuthFailed {
                     reason: format!("Cannot authorize OTel writes to project {project_id}"),
                 }),
@@ -873,6 +880,9 @@ mod tests {
     /// failure. Counts calls so admin-bypass tests can assert it was skipped.
     struct StubChecker {
         allow: Option<bool>,
+        /// What `effective_project_permissions` reports: `Ok(None)` (no
+        /// project-specific grants), `Ok(Some(grants))`, or an error.
+        grants: Result<Option<Vec<String>>, &'static str>,
         calls: std::sync::atomic::AtomicU32,
     }
 
@@ -889,15 +899,31 @@ mod tests {
                 None => Err("checker database unreachable".into()),
             }
         }
+
+        async fn effective_project_permissions(
+            &self,
+            _user_id: i32,
+            _project_id: i32,
+        ) -> Result<Option<Vec<String>>, Box<dyn std::error::Error + Send + Sync>> {
+            self.grants.clone().map_err(Into::into)
+        }
     }
 
     fn service_with_checker(allow: Option<bool>) -> (OtelAuthService, Arc<StubChecker>) {
+        service_with_grants(allow, Ok(None))
+    }
+
+    fn service_with_grants(
+        allow: Option<bool>,
+        grants: Result<Option<Vec<String>>, &'static str>,
+    ) -> (OtelAuthService, Arc<StubChecker>) {
         let db = Arc::new(
             sea_orm::MockDatabase::new(sea_orm::DatabaseBackend::Postgres).into_connection(),
         );
         let svc = OtelAuthService::new(db);
         let checker = Arc::new(StubChecker {
             allow,
+            grants,
             calls: std::sync::atomic::AtomicU32::new(0),
         });
         svc.set_project_access_checker(checker.clone());
@@ -967,6 +993,26 @@ mod tests {
     #[tokio::test]
     async fn checker_infrastructure_failure_is_fail_closed() {
         let (svc, _) = service_with_checker(None); // simulates Err from checker
+        assert!(matches!(
+            svc.check_project_access(1, "user", true, 42).await,
+            Err(OtelError::AuthFailed { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn project_specific_grants_must_include_otel_write() {
+        let grants = |names: &[&str]| Ok(Some(names.iter().map(|n| n.to_string()).collect()));
+
+        let (svc, _) = service_with_grants(Some(true), grants(&["otel:read"]));
+        assert!(matches!(
+            svc.check_project_access(1, "user", true, 42).await,
+            Err(OtelError::AuthFailed { .. })
+        ));
+
+        let (svc, _) = service_with_grants(Some(true), grants(&["otel:write"]));
+        assert!(svc.check_project_access(1, "user", true, 42).await.is_ok());
+
+        let (svc, _) = service_with_grants(Some(true), Err("grant lookup failed"));
         assert!(matches!(
             svc.check_project_access(1, "user", true, 42).await,
             Err(OtelError::AuthFailed { .. })

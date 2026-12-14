@@ -1045,6 +1045,63 @@ async fn test_get_or_create_reuses_permanent_token() {
     );
 }
 
+/// The deployment's OTel exporter authenticates with this token and ingest
+/// requires `events:write`, so a permanent token restricted to other grants
+/// must not be handed to the container. It is skipped, not widened.
+#[tokio::test]
+async fn test_get_or_create_skips_tokens_without_events_write() {
+    let Some((_db, service, project)) = setup_test_env().await else {
+        return;
+    };
+
+    let restricted = service
+        .create_token(
+            project.id,
+            Some(1),
+            CreateDeploymentTokenRequest {
+                name: "read-only analytics".to_string(),
+                environment_id: None,
+                deployment_id: None,
+                permissions: Some(vec!["analytics:read".to_string()]),
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let returned = service
+        .get_or_create_deployment_token(project.id, None, None)
+        .await
+        .unwrap();
+    assert_ne!(
+        returned, restricted.token,
+        "a token without events:write was handed to the deployment"
+    );
+
+    let (_, _, granted) = service.validate_token(&returned).await.unwrap();
+    assert!(granted
+        .iter()
+        .any(|p| p.grants(&DeploymentTokenPermission::EventsWrite)));
+
+    let stored = DeploymentTokenEntity::find_by_id(restricted.id)
+        .one(service.db.as_ref())
+        .await
+        .unwrap()
+        .expect("restricted token must survive");
+    assert_eq!(
+        stored.permissions,
+        Some(serde_json::json!(["analytics:read"])),
+        "the restricted token's grants must be left unchanged"
+    );
+
+    // An events:write token is reused on the next call.
+    let again = service
+        .get_or_create_deployment_token(project.id, None, None)
+        .await
+        .unwrap();
+    assert_eq!(again, returned);
+}
+
 // ── Security: run token revocation ────────────────────────────────────────
 
 /// After `revoke_token_by_id` is called, `validate_token` must reject

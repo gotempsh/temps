@@ -365,6 +365,23 @@ fn require_permissions(
     Ok(())
 }
 
+/// Upper bound on the permanent tokens scanned when choosing one to reuse for
+/// a deployment; a project holds a handful, so this only caps a pathology.
+const MAX_REUSABLE_TOKEN_CANDIDATES: u64 = 100;
+
+/// Whether a stored permission list lets the deployment's exporters write
+/// telemetry (`events:write`, directly or through `*`).
+fn token_grants_events_write(permissions: Option<&serde_json::Value>) -> bool {
+    permissions
+        .and_then(|value| serde_json::from_value::<Vec<String>>(value.clone()).ok())
+        .is_some_and(|grants| {
+            grants
+                .iter()
+                .filter_map(|name| DeploymentTokenPermission::from_str(name))
+                .any(|grant| grant.grants(&DeploymentTokenPermission::EventsWrite))
+        })
+}
+
 pub struct DeploymentTokenService {
     db: Arc<DbConnection>,
     encryption_service: Arc<EncryptionService>,
@@ -905,7 +922,17 @@ impl DeploymentTokenService {
             .order_by_desc(temps_entities::deployment_tokens::Column::EnvironmentId)
             .order_by_desc(temps_entities::deployment_tokens::Column::CreatedAt);
 
-        let existing_token = query.one(self.db.as_ref()).await?;
+        // The deployment's OTel exporter authenticates with this token, and
+        // ingestion requires `events:write`. Skip restricted tokens that lack
+        // it (leaving them untouched) rather than handing the container a
+        // credential the ingest endpoint will reject; a fresh full-access
+        // token is minted below if no candidate qualifies.
+        let existing_token = query
+            .limit(MAX_REUSABLE_TOKEN_CANDIDATES)
+            .all(self.db.as_ref())
+            .await?
+            .into_iter()
+            .find(|token| token_grants_events_write(token.permissions.as_ref()));
 
         if let Some(token_model) = existing_token {
             // Decrypt and return the stored token value
