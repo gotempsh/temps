@@ -4,7 +4,7 @@
 //! Builds that serve BuildKit secret mounts, for `RUN --mount=type=secret`.
 
 use super::build_dns::BuildDnsWatch;
-use super::build_history::report_secret_history_cleanup;
+use super::build_history::SecretHistoryCleanup;
 use super::build_output::BuildOutput;
 use super::image_builder::{docker_build_args, image_labels};
 use super::DockerRuntime;
@@ -568,6 +568,7 @@ impl DockerRuntime {
             status_sender,
         );
 
+        let history_cleanup = SecretHistoryCleanup::new(&request, &output_secrets);
         // Dropping `_cancel_on_drop` (this future being dropped) ends the solve.
         let (_cancel_on_drop, solve) = spawn_solve(
             docker.clone(),
@@ -609,7 +610,7 @@ impl DockerRuntime {
             info!(image = %request.image_name, "Build step timings\n{}", summary.trim_end());
             output.lines(&summary).await;
         }
-        report_secret_history_cleanup(&request, &output_secrets, &mut output).await;
+        history_cleanup.report(&mut output).await;
         if let Err(error_text) = outcome {
             let error_text = output.redact(&error_text).into_owned();
             error!("Build failed: {}", error_text);

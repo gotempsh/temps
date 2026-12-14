@@ -6,7 +6,7 @@
 
 use super::build_dns::BuildDnsWatch;
 use super::build_failure::build_stream_error_text;
-use super::build_history::report_secret_history_cleanup;
+use super::build_history::SecretHistoryCleanup;
 use super::build_limits::describe_build_memory_request;
 use super::build_output::{BuildOutput, StreamKey};
 use super::guards::{combine_extraction_and_cleanup, DockerContainerCleanupGuard};
@@ -909,6 +909,9 @@ impl ImageBuilder for DockerRuntime {
 
         // Execute build using Bollard
         let build_start = self.sample_build_start();
+        let history_cleanup = self
+            .use_buildkit
+            .then(|| SecretHistoryCleanup::new(&request, &output_secrets));
         let mut build_stream = docker.build_image(
             build_options,
             None,
@@ -990,8 +993,8 @@ impl ImageBuilder for DockerRuntime {
             // One deployment log entry per line, like the build output.
             output.lines(&summary).await;
         }
-        if self.use_buildkit {
-            report_secret_history_cleanup(&request, &output_secrets, &mut output).await;
+        if let Some(history_cleanup) = history_cleanup {
+            history_cleanup.report(&mut output).await;
         }
         output.finish().await;
 

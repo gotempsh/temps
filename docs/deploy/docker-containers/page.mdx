@@ -259,12 +259,13 @@ Don't pass a secret as a build argument. Any build argument, whatever stage decl
 A secret your Dockerfile declares with `ARG` only in a stage that doesn't reach the final image (and copies the result out with `COPY --from`) is still passed, so Dockerfiles that work today keep building. The final image doesn't contain it, but the build log warns on every such build, and Temps:
 
 - masks the value in the build output (see below);
-- removes that build's history record from BuildKit when the build ends, whether it succeeded or failed, and says so in the build log.
+- removes that build's history record from BuildKit when the build ends, whether it succeeded, failed or was cancelled, and says so in the build log (for a cancelled build, in the server log).
 
 What can remain:
 
 - The record exists while the build runs, so anyone with access to the build host's Docker daemon can read it until the build ends.
 - Temps reaches BuildKit's history only through the Docker daemon's Unix socket. Over TCP, or if BuildKit refuses the removal, the build log warns that the record is still there and how to remove it with `docker buildx history rm`.
+- If Temps itself stops while a build runs, nothing removes that build's record.
 - A daemon that builds with the legacy builder (no BuildKit) keeps no history record, but keeps intermediate images of earlier stages whose history lists the value.
 
 A secret mount (`RUN --mount=type=secret`) or a runtime variable avoids all of this.

@@ -899,3 +899,76 @@ async fn an_earlier_stage_secret_reaches_no_log_and_no_build_history() {
 async fn a_secret_mount_build_with_an_earlier_stage_secret_reaches_no_log_and_no_build_history() {
     assert_secret_build_arg_leaves_no_trace(true).await;
 }
+
+/// Cancelling a deployment drops the build future, so nothing after the build
+/// runs: the history record has to be removed all the same.
+async fn assert_cancelled_build_leaves_no_history(mounted: bool) {
+    let unique = uuid::Uuid::new_v4().simple().to_string();
+    let value = format!("cancelled-build-secret-{unique}");
+    let mount = if mounted {
+        "--mount=type=secret,id=TOKEN "
+    } else {
+        ""
+    };
+    let dockerfile = format!(
+        "FROM alpine:3.20 AS build\nARG API_KEY\n\
+         RUN {mount}sh -c 'echo step-started && sleep 120'\n\
+         FROM alpine:3.20\nCOPY --from=build /etc/hostname /copied\n"
+    );
+    let Some(fixture) = SecretBuildFixture::new(&dockerfile).await else {
+        return;
+    };
+    let secrets: &[(&str, &str)] = if mounted {
+        &[("TOKEN", "mounted-token-2469")]
+    } else {
+        &[]
+    };
+    let output_secrets = crate::BuildOutputSecrets {
+        redactor: crate::build_log_redaction::BuildLogRedactor::new([value.as_str()]),
+        history_secret_args: vec!["API_KEY".to_string()],
+    };
+    let log_file = fixture.context.path().join("build.log");
+    let build = fixture.build_with(
+        fixture.request(&[("API_KEY", &value)], secrets, Vec::new()),
+        output_secrets,
+    );
+    let step_started = async {
+        while !std::fs::read_to_string(&log_file)
+            .unwrap_or_default()
+            .lines()
+            .any(|line| line.ends_with("step-started"))
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    tokio::select! {
+        (result, logged) = build => panic!("the build should still run: {result:?}\n{logged}"),
+        started = tokio::time::timeout(std::time::Duration::from_secs(60), step_started) => {
+            started.expect("the long step should start");
+        }
+    }
+
+    // The record appears when BuildKit has stopped the step, and then goes: it
+    // is gone for good once none is left well after that.
+    let mut seen = Vec::new();
+    for _ in 0..30 {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        seen = fixture.history_records_with("API_KEY", &value).await;
+    }
+    fixture.remove_history(&seen).await;
+    fixture.cleanup().await;
+    assert!(
+        seen.is_empty(),
+        "BuildKit still lists the cancelled build's secret: {seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_build_leaves_no_secret_in_the_build_history() {
+    assert_cancelled_build_leaves_no_history(false).await;
+}
+
+#[tokio::test]
+async fn a_cancelled_secret_mount_build_leaves_no_secret_in_the_build_history() {
+    assert_cancelled_build_leaves_no_history(true).await;
+}

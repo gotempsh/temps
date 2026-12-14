@@ -8,8 +8,9 @@
 //! provenance attestation that repeats them. A secret passed as a build
 //! argument (declared with `ARG` only in an earlier stage, or opted in through
 //! `.temps.yaml`) would stay readable there until BuildKit expires the record.
-//! After such a build, finished or failed, Temps deletes that build's record
-//! through BuildKit's control API, the same call as `docker buildx history rm`.
+//! After such a build, finished, failed or cancelled, Temps deletes that build's
+//! record through BuildKit's control API, the same call as `docker buildx history
+//! rm`.
 //!
 //! A record is this build's only when an exporter names this build's image
 //! and it holds every secret build argument with exactly the value this build
@@ -28,16 +29,34 @@ use std::time::Duration;
 use temps_docker_util::image_reference::canonical_image_reference;
 use tracing::{info, warn};
 
-/// The whole removal, connecting included.
-const HISTORY_CLEANUP_TIMEOUT: Duration = Duration::from_secs(20);
-/// BuildKit writes the record as the solve ends; look again this many times
-/// when it is not there yet.
-const HISTORY_LOOKUP_ATTEMPTS: u32 = 5;
-const HISTORY_LOOKUP_DELAY: Duration = Duration::from_millis(500);
+/// How long to look for a build's record before giving up.
+#[derive(Debug, Clone, Copy)]
+struct HistoryLookup {
+    /// The whole removal, connecting included.
+    timeout: Duration,
+    /// How many times to look: BuildKit writes the record as the solve ends,
+    /// so it may not be there yet.
+    attempts: u32,
+    delay: Duration,
+}
+
+/// The build ended, so its record is there or about to be.
+const AFTER_BUILD: HistoryLookup = HistoryLookup {
+    timeout: Duration::from_secs(20),
+    attempts: 5,
+    delay: Duration::from_millis(500),
+};
+/// The build was abandoned: BuildKit first has to notice and stop its running
+/// step, which can take its whole stop timeout.
+const AFTER_CANCEL: HistoryLookup = HistoryLookup {
+    timeout: Duration::from_secs(60),
+    attempts: 25,
+    delay: Duration::from_secs(2),
+};
 
 /// What happened to the build's history record.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum HistoryCleanup {
+enum HistoryCleanup {
     /// These records were deleted.
     Removed(Vec<String>),
     /// No record matched (BuildKit may keep no history on this daemon).
@@ -47,7 +66,8 @@ pub(super) enum HistoryCleanup {
 }
 
 /// Whether `record` is the record of the build that exported `image_name`
-/// with these secret build arguments.
+/// with these secret build arguments, complete: BuildKit writes a record again
+/// when its build ends, so deleting one earlier would not last.
 pub(super) fn is_this_builds_record(
     record: &BuildHistoryRecord,
     image_name: &str,
@@ -62,6 +82,7 @@ pub(super) fn is_this_builds_record(
         })
     });
     !secret_args.is_empty()
+        && record.completed_at.is_some()
         && exports_image
         && secret_args.iter().all(|(name, value)| {
             record.frontend_attrs.get(&format!("build-arg:{name}")) == Some(value)
@@ -70,9 +91,10 @@ pub(super) fn is_this_builds_record(
 
 /// Delete the history record of the build that exported `image_name` with
 /// `secret_args` (name and value of each secret build argument passed).
-pub(super) async fn remove_secret_build_history(
+async fn remove_secret_build_history(
     image_name: &str,
     secret_args: &[(String, String)],
+    lookup: HistoryLookup,
 ) -> HistoryCleanup {
     let Some(socket) = docker_unix_socket() else {
         return HistoryCleanup::Failed(
@@ -86,7 +108,7 @@ pub(super) async fn remove_secret_build_history(
             .await
             .map_err(|error| format!("could not connect to BuildKit: {error}"))?;
         let mut control = ControlClient::new(channel);
-        for attempt in 1..=HISTORY_LOOKUP_ATTEMPTS {
+        for attempt in 1..=lookup.attempts {
             let refs = matching_records(&mut control, image_name, secret_args).await?;
             if !refs.is_empty() {
                 for reference in &refs {
@@ -106,18 +128,18 @@ pub(super) async fn remove_secret_build_history(
                 }
                 return Ok(HistoryCleanup::Removed(refs));
             }
-            if attempt < HISTORY_LOOKUP_ATTEMPTS {
-                tokio::time::sleep(HISTORY_LOOKUP_DELAY).await;
+            if attempt < lookup.attempts {
+                tokio::time::sleep(lookup.delay).await;
             }
         }
         Ok(HistoryCleanup::NotFound)
     };
-    match tokio::time::timeout(HISTORY_CLEANUP_TIMEOUT, removal).await {
+    match tokio::time::timeout(lookup.timeout, removal).await {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(reason)) => HistoryCleanup::Failed(reason),
         Err(_) => HistoryCleanup::Failed(format!(
             "BuildKit did not answer within {} seconds",
-            HISTORY_CLEANUP_TIMEOUT.as_secs()
+            lookup.timeout.as_secs()
         )),
     }
 }
@@ -160,7 +182,7 @@ async fn matching_records(
 }
 
 /// The secret build arguments `request` passes, with their values.
-pub(super) fn passed_secret_args(
+fn passed_secret_args(
     request: &BuildRequest,
     secrets: &BuildOutputSecrets,
 ) -> Vec<(String, String)> {
@@ -177,27 +199,97 @@ pub(super) fn passed_secret_args(
         .collect()
 }
 
-/// After a BuildKit build that passed secret build arguments, remove its
-/// history record and say in the build log what happened and, when it could
-/// not be removed, how to remove it.
-pub(super) async fn report_secret_history_cleanup(
-    request: &BuildRequest,
-    secrets: &BuildOutputSecrets,
+/// Owes a BuildKit build the removal of its history record, when it passes
+/// secret build arguments. Create it before the build starts.
+///
+/// [`report`](Self::report) does it once the build ended. Cancelling a
+/// deployment drops the build future instead, so dropping this without
+/// reporting does it from a task of its own.
+pub(super) struct SecretHistoryCleanup {
+    image_name: String,
+    /// Empty when there is nothing to remove.
+    secret_args: Vec<(String, String)>,
+}
+
+impl SecretHistoryCleanup {
+    pub(super) fn new(request: &BuildRequest, secrets: &BuildOutputSecrets) -> Self {
+        Self {
+            image_name: request.image_name.clone(),
+            secret_args: passed_secret_args(request, secrets),
+        }
+    }
+
+    /// Remove the record and say in the build log what happened and, when it
+    /// could not be removed, how to remove it.
+    pub(super) async fn report(mut self, output: &mut BuildOutput) {
+        if self.secret_args.is_empty() {
+            return;
+        }
+        let outcome =
+            remove_secret_build_history(&self.image_name, &self.secret_args, AFTER_BUILD).await;
+        // Done: from here on, dropping this has nothing left to do.
+        let secret_args = std::mem::take(&mut self.secret_args);
+        report_outcome(&self.image_name, &secret_args, outcome, output).await;
+    }
+}
+
+impl Drop for SecretHistoryCleanup {
+    fn drop(&mut self) {
+        let secret_args = std::mem::take(&mut self.secret_args);
+        if secret_args.is_empty() {
+            return;
+        }
+        let image_name = std::mem::take(&mut self.image_name);
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            warn!(
+                image = %image_name,
+                "Could not remove the BuildKit history record of a cancelled build that passed \
+                 secret build arguments: the server is stopping"
+            );
+            return;
+        };
+        // Bounded by `AFTER_CANCEL`; the build's own log is closed by now.
+        runtime.spawn(async move {
+            match remove_secret_build_history(&image_name, &secret_args, AFTER_CANCEL).await {
+                HistoryCleanup::Removed(refs) => info!(
+                    image = %image_name,
+                    records = %refs.join(", "),
+                    "Removed the BuildKit history record of a cancelled build that passed secret \
+                     build arguments"
+                ),
+                // Cancelled before BuildKit started it, or no history is kept.
+                HistoryCleanup::NotFound => info!(
+                    image = %image_name,
+                    "Found no BuildKit history record to remove for a cancelled build that passed \
+                     secret build arguments"
+                ),
+                HistoryCleanup::Failed(reason) => warn!(
+                    image = %image_name,
+                    reason = %reason,
+                    "Could not remove the BuildKit history record of a cancelled build that \
+                     passed secret build arguments; remove it with `docker buildx history rm`"
+                ),
+            }
+        });
+    }
+}
+
+/// Say in the build log and the server log what happened to the record.
+async fn report_outcome(
+    image_name: &str,
+    secret_args: &[(String, String)],
+    outcome: HistoryCleanup,
     output: &mut BuildOutput,
 ) {
-    let secret_args = passed_secret_args(request, secrets);
-    if secret_args.is_empty() {
-        return;
-    }
     let names = secret_args
         .iter()
         .map(|(name, _)| name.as_str())
         .collect::<Vec<_>>()
         .join(", ");
-    match remove_secret_build_history(&request.image_name, &secret_args).await {
+    match outcome {
         HistoryCleanup::Removed(refs) => {
             info!(
-                image = %request.image_name,
+                image = %image_name,
                 records = %refs.join(", "),
                 "Removed the BuildKit history record of a build that passed secret build arguments"
             );
@@ -212,7 +304,7 @@ pub(super) async fn report_secret_history_cleanup(
         }
         HistoryCleanup::NotFound => {
             warn!(
-                image = %request.image_name,
+                image = %image_name,
                 "Found no BuildKit history record to remove for a build that passed secret build arguments"
             );
             output
@@ -228,7 +320,7 @@ pub(super) async fn report_secret_history_cleanup(
         HistoryCleanup::Failed(reason) => {
             let reason = output.redact(&reason).into_owned();
             warn!(
-                image = %request.image_name,
+                image = %image_name,
                 reason = %reason,
                 "Could not remove the BuildKit history record of a build that passed secret build arguments"
             );
@@ -263,6 +355,7 @@ mod tests {
                 r#type: "moby".to_string(),
                 attrs: HashMap::from([("name".to_string(), image.to_string())]),
             }],
+            completed_at: Some(Default::default()),
             ..Default::default()
         }
     }
@@ -356,6 +449,10 @@ mod tests {
         ));
         // A record without the secret argument.
         assert!(!is_this_builds_record(&record(image, &[]), image, &args));
+        // Still running: BuildKit would write the record again.
+        let mut running = record(image, &[("API_KEY", "value-one-123456")]);
+        running.completed_at = None;
+        assert!(!is_this_builds_record(&running, image, &args));
         // Nothing to look for: never a match.
         assert!(!is_this_builds_record(&record(image, &[]), image, &[]));
     }
