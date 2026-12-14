@@ -1161,6 +1161,82 @@ async fn test_get_or_create_skips_tokens_without_events_write() {
     assert_eq!(again, returned);
 }
 
+/// Restricted tokens that sort ahead of an eligible one must not fill the
+/// candidate limit and hide it: eligibility is filtered before the limit.
+#[tokio::test]
+async fn test_get_or_create_finds_eligible_token_behind_many_restricted_ones() {
+    let Some((_db, service, project)) = setup_test_env().await else {
+        return;
+    };
+
+    let eligible = service
+        .create_token(
+            project.id,
+            Some(1),
+            CreateDeploymentTokenRequest {
+                name: "telemetry writer".to_string(),
+                environment_id: None,
+                deployment_id: None,
+                permissions: Some(vec!["events:write".to_string()]),
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+    // Newer, so they are ordered first, and more than the candidate limit.
+    for i in 0..=MAX_REUSABLE_TOKEN_CANDIDATES {
+        service
+            .create_token(
+                project.id,
+                Some(1),
+                CreateDeploymentTokenRequest {
+                    name: format!("read-only {i}"),
+                    environment_id: None,
+                    deployment_id: None,
+                    permissions: Some(vec!["analytics:read".to_string()]),
+                    expires_at: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    let returned = service
+        .get_or_create_deployment_token(project.id, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        returned,
+        eligible.token,
+        "the eligible token behind {} restricted ones must be reused, not a new one minted",
+        MAX_REUSABLE_TOKEN_CANDIDATES + 1
+    );
+}
+
+/// Concurrent deployments of a project with no token race to create the
+/// default one under the same unique name. Every caller must still get a
+/// usable token: the losers retry and reuse the winner's.
+#[tokio::test]
+async fn test_concurrent_get_or_create_all_receive_a_token() {
+    let Some((_db, service, project)) = setup_test_env().await else {
+        return;
+    };
+
+    let call = || service.get_or_create_deployment_token(project.id, None, None);
+    let (a, b, c, d, e, f) = tokio::join!(call(), call(), call(), call(), call(), call());
+    let tokens = [a, b, c, d, e, f]
+        .into_iter()
+        .map(|result| result.expect("every concurrent deployment must receive a token"))
+        .collect::<Vec<_>>();
+
+    for token in &tokens {
+        let (_, _, granted) = service.validate_token(token).await.unwrap();
+        assert!(granted
+            .iter()
+            .any(|p| p.grants(&DeploymentTokenPermission::EventsWrite)));
+    }
+}
+
 // ── Security: run token revocation ────────────────────────────────────────
 
 /// After `revoke_token_by_id` is called, `validate_token` must reject

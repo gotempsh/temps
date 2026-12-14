@@ -10,6 +10,7 @@
 use axum::http::StatusCode;
 use chrono::Utc;
 use rand::RngExt;
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
     QuerySelect, Set, TransactionTrait,
@@ -368,6 +369,10 @@ fn require_permissions(
 /// Upper bound on the permanent tokens scanned when choosing one to reuse for
 /// a deployment; a project holds a handful, so this only caps a pathology.
 const MAX_REUSABLE_TOKEN_CANDIDATES: u64 = 100;
+
+/// Attempts at reusing or creating a deployment token when concurrent
+/// deployments race on the unique token name.
+const MAX_TOKEN_CREATE_ATTEMPTS: u32 = 3;
 
 /// Whether a stored permission list lets the deployment's exporters write
 /// telemetry (`events:write`, directly or through `*`).
@@ -889,6 +894,42 @@ impl DeploymentTokenService {
         environment_id: Option<i32>,
         deployment_id: Option<i32>,
     ) -> Result<String, DeploymentTokenServiceError> {
+        // Choosing a free name and inserting it are not atomic, so concurrent
+        // deployments of one project can collide on the unique
+        // `(project_id, name)` index. Start over on that conflict: the winner's
+        // token is then reused, or the next free name is taken.
+        let mut attempt = 1;
+        loop {
+            match self
+                .reuse_or_create_deployment_token(project_id, environment_id, deployment_id)
+                .await
+            {
+                Err(DeploymentTokenServiceError::DatabaseError(error))
+                    if attempt < MAX_TOKEN_CREATE_ATTEMPTS
+                        && matches!(
+                            error.sql_err(),
+                            Some(sea_orm::SqlErr::UniqueConstraintViolation(_))
+                        ) =>
+                {
+                    tracing::warn!(
+                        project_id,
+                        environment_id,
+                        attempt,
+                        "Deployment token creation raced another deployment; retrying"
+                    );
+                    attempt += 1;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    async fn reuse_or_create_deployment_token(
+        &self,
+        project_id: i32,
+        environment_id: Option<i32>,
+        deployment_id: Option<i32>,
+    ) -> Result<String, DeploymentTokenServiceError> {
         // First, try to find an existing active token for this project/environment
         let mut query = DeploymentTokenEntity::find()
             .filter(temps_entities::deployment_tokens::Column::ProjectId.eq(project_id))
@@ -939,8 +980,19 @@ impl DeploymentTokenService {
         // ingestion requires `events:write`. Skip restricted tokens that lack
         // it (leaving them untouched) rather than handing the container a
         // credential the ingest endpoint will reject; a fresh full-access
-        // token is minted below if no candidate qualifies.
+        // token is minted below if no candidate qualifies. The grant is
+        // filtered in SQL, so ineligible tokens cannot fill the candidate
+        // limit; the same check runs again on the rows as a backstop.
         let existing_token = query
+            .filter(
+                sea_orm::Condition::any()
+                    .add(Expr::cust(
+                        r#"deployment_tokens.permissions::jsonb @> '["events:write"]'::jsonb"#,
+                    ))
+                    .add(Expr::cust(
+                        r#"deployment_tokens.permissions::jsonb @> '["*"]'::jsonb"#,
+                    )),
+            )
             .limit(MAX_REUSABLE_TOKEN_CANDIDATES)
             .all(self.db.as_ref())
             .await?
