@@ -1363,6 +1363,17 @@ fn default_page_size() -> i64 {
     20
 }
 
+/// The `(page, page_size)` the per-service backup list serves, which is also
+/// what its body reports: the page within `1..=MAX_PAGE`, the size within
+/// `1..=100`. The service applies the same bounds, so the echo never claims a
+/// size (0, negative or 10 000) that was not used.
+fn clamp_service_backup_page(page: i64, page_size: i64) -> (i64, i64) {
+    (
+        page.clamp(1, temps_core::config::MAX_PAGE as i64),
+        page_size.clamp(1, 100),
+    )
+}
+
 /// List all backups for a specific external service (DB-only, no S3 scan).
 ///
 /// Returns a paginated list of backups that belong to this service.
@@ -1401,17 +1412,18 @@ async fn list_external_service_backups(
     )
     .await?;
 
+    let (page, page_size) = clamp_service_backup_page(params.page, params.page_size);
     let (entries, total) = app_state
         .backup_service
-        .list_external_service_backups(service_id, params.page, params.page_size)
+        .list_external_service_backups(service_id, page, page_size)
         .await
         .map_err(Problem::from)?;
 
     let response = ServiceBackupListResponse {
         backups: entries.into_iter().map(Into::into).collect(),
         total,
-        page: params.page,
-        page_size: params.page_size,
+        page,
+        page_size,
     };
 
     Ok(Json(response))
@@ -3821,6 +3833,15 @@ async fn list_backup_alerts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2435: the per-service backup list reports the page it served.
+    #[test]
+    fn service_backup_list_echoes_the_served_page() {
+        assert_eq!(clamp_service_backup_page(1, 0), (1, 1));
+        assert_eq!(clamp_service_backup_page(0, -5), (1, 1));
+        assert_eq!(clamp_service_backup_page(2, 10_000), (2, 100));
+        assert_eq!(clamp_service_backup_page(3, 25), (3, 25));
+    }
 
     /// A pass without a service tells MongoDB, Redis and MariaDB users it
     /// covers their backups, and sends only PostgreSQL users to the check
