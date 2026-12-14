@@ -1861,6 +1861,15 @@ WHERE project.id = $2
                             .add(deployments::Column::Id.gt(deployment.id)),
                     ),
             )
+            // A failed deployment that never planned a job never ran, so it
+            // supersedes nothing. This is how a Git push refused for a project
+            // that only an instance administrator may deploy is recorded: it
+            // must not stop the administrator's deployment from taking the
+            // route. A generation that planned jobs still counts.
+            .filter(sea_orm::sea_query::Expr::cust(
+                "NOT (deployments.state = 'failed' AND NOT EXISTS \
+                 (SELECT 1 FROM deployment_jobs WHERE deployment_jobs.deployment_id = deployments.id))",
+            ))
             .order_by_desc(deployments::Column::CreatedAt)
             .order_by_desc(deployments::Column::Id)
             .one(transaction)
@@ -4166,6 +4175,50 @@ mod teardown_tests {
             .unwrap()
             .unwrap();
         assert_eq!(newer.state, "pending");
+    }
+
+    /// A newer failed deployment with no jobs, such as a refused Git push to
+    /// a project only an instance administrator may deploy, never ran and
+    /// must not stop a running deployment from taking the route.
+    #[tokio::test]
+    async fn test_promote_if_latest_ignores_a_newer_failed_deployment_without_jobs() {
+        let test_db = match TestDatabase::with_migrations().await {
+            Ok(db) => db,
+            Err(_) => {
+                println!("Postgres not available, skipping");
+                return;
+            }
+        };
+        let db = test_db.connection_arc();
+        let (project, environment) = seed_project_env(&db).await;
+        let running =
+            insert_deployment(&db, project.id, environment.id, "admin-deploy", "running").await;
+        let refused =
+            insert_deployment(&db, project.id, environment.id, "refused-push", "failed").await;
+        let job = make_job(db.clone(), running.id, Arc::new(RecordingDeployer::new()));
+
+        assert!(job
+            .promote_if_latest(running.id)
+            .await
+            .expect("promotion check"));
+
+        let environment = environments::Entity::find_by_id(environment.id)
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            environment.current_deployment_id,
+            Some(running.id),
+            "the running deployment takes the route despite the refused push {}",
+            refused.id
+        );
+        let running = deployments::Entity::find_by_id(running.id)
+            .one(db.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(running.state, "running");
     }
 
     #[tokio::test]
