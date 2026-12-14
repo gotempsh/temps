@@ -2864,7 +2864,9 @@ impl Analytics for AnalyticsService {
                 AnalyticsError::SessionNotFound(format!("Session not found for id: {}", session_id))
             })?;
 
-        let limit_val = bounded_limit(limit, 100, 1000) as u64;
+        // A paginator needs a real page: `limit=0` would trip its non-zero
+        // page-size assertion and divide `offset / limit` by zero.
+        let limit_val = bounded_limit(limit, 100, 1000).max(1) as u64;
         let offset_val = bounded_offset(offset) as u64;
 
         // Build query with filters using proxy_logs

@@ -3503,3 +3503,49 @@ fn limit_and_offset_are_bounded_before_reaching_sql() {
     assert_eq!(bounded_offset(Some(i32::MIN)), 0);
     assert_eq!(bounded_offset(Some(40)), 40);
 }
+
+/// #2436: `limit=0` on the session logs fed a zero page size to the paginator
+/// and divided the offset by it. The page is served as one row at most.
+#[tokio::test]
+async fn session_logs_with_a_zero_limit_does_not_panic() {
+    use sea_orm::{DatabaseBackend, MockDatabase, Value};
+    use std::collections::BTreeMap;
+    let now = chrono::Utc::now();
+    let session = temps_entities::request_sessions::Model {
+        id: 5,
+        session_id: "session".to_string(),
+        started_at: now,
+        last_accessed_at: now,
+        ip_address: None,
+        user_agent: None,
+        referrer: None,
+        data: "{}".to_string(),
+        visitor_id: None,
+        utm_source: None,
+        utm_medium: None,
+        utm_campaign: None,
+        utm_content: None,
+        utm_term: None,
+        channel: None,
+        referrer_hostname: None,
+    };
+    let db = MockDatabase::new(DatabaseBackend::Postgres)
+        .append_query_results([vec![session]])
+        .append_query_results([vec![BTreeMap::from([(
+            "num_items".to_string(),
+            Value::BigInt(Some(0)),
+        )])]])
+        .append_query_results([Vec::<temps_entities::proxy_logs::Model>::new()])
+        .into_connection();
+    let crypto =
+        Arc::new(temps_core::CookieCrypto::new("test_key_32_bytes_long_for_tests").unwrap());
+    let service = AnalyticsService::new(Arc::new(db), crypto);
+
+    let response = service
+        .get_session_logs(5, 1, None, None, None, None, Some(0), Some(0), None)
+        .await
+        .expect("limit=0 is served, not rejected")
+        .expect("the session exists");
+    assert_eq!(response.limit, 1);
+    assert!(response.logs.is_empty());
+}
