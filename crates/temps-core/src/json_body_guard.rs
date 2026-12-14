@@ -17,7 +17,7 @@
 
 use axum::{
     body::{Body, Bytes},
-    extract::{MatchedPath, Request},
+    extract::{MatchedPath, OriginalUri, Request},
     http::{header, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -187,13 +187,17 @@ fn display_path(path: &str) -> String {
 /// Double-encoded `%2500` decodes once to the literal characters `%00` (not a
 /// NUL byte) and is allowed through untouched.
 pub async fn reject_nul_in_url(request: Request, next: Next) -> Response {
-    let path = request.uri().path();
-    if let Some(seg_idx) = path
+    let full_path = request
+        .extensions()
+        .get::<OriginalUri>()
+        .map(|uri| uri.0.path())
+        .unwrap_or_else(|| request.uri().path());
+    if let Some(seg_idx) = full_path
         .trim_start_matches('/')
         .split('/')
         .position(percent_contains_nul)
     {
-        let param = matched_path_param(&request, path, seg_idx).unwrap_or_else(|| "path".into());
+        let param = matched_path_param(&request, seg_idx).unwrap_or_else(|| "path".into());
         return url_nul_problem("Path parameter", &param);
     }
 
@@ -283,27 +287,22 @@ fn decode_query_key(raw: &str) -> String {
     }
 }
 
-fn matched_path_param(request: &Request, path: &str, seg_idx: usize) -> Option<String> {
+fn matched_path_param(request: &Request, seg_idx: usize) -> Option<String> {
     let matched = request.extensions().get::<MatchedPath>()?.as_str();
-    let path_segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     let matched_segs: Vec<&str> = matched.trim_start_matches('/').split('/').collect();
 
-    // Support both top-level and nested routers (where `MatchedPath` includes
-    // the mount prefix stripped from `request.uri().path()`).
+    // `seg_idx` is indexed into `OriginalUri` (when present, e.g. under
+    // `Router::nest`), which aligns from index 0 with `MatchedPath` regardless
+    // of wildcard expansion.
     let template = if let Some(wild_pos) = matched_segs
         .iter()
         .position(|s| s.starts_with("{*") || s.starts_with('*'))
     {
-        let prefix_len = matched_segs.len().saturating_sub(path_segs.len());
-        let target = prefix_len + seg_idx;
-        if target >= wild_pos {
+        if seg_idx >= wild_pos {
             matched_segs[wild_pos]
         } else {
-            matched_segs.get(target).copied()?
+            matched_segs.get(seg_idx).copied()?
         }
-    } else if matched_segs.len() >= path_segs.len() {
-        let offset = matched_segs.len() - path_segs.len();
-        matched_segs.get(offset + seg_idx).copied()?
     } else {
         matched_segs.get(seg_idx).copied()?
     };
@@ -595,5 +594,57 @@ mod tests {
         assert!(!percent_contains_nul("abc%ZZdef"));
         assert!(!percent_contains_nul("abc%0"));
         assert!(percent_contains_nul("abc%25%00def"));
+    }
+
+    #[tokio::test]
+    async fn nested_wildcard_route_names_wildcard_param_accurately() {
+        use axum::{extract::Path, routing::get};
+
+        let inner = Router::new()
+            .route(
+                "/blob/{project_id}/{*path}",
+                get(|Path((id, path)): Path<(String, String)>| async move {
+                    Json(serde_json::json!({"id": id, "path": path}))
+                }),
+            )
+            .layer(axum::middleware::from_fn(reject_nul_in_url));
+        let nested = Router::new().nest("/api", inner);
+
+        // NUL in wildcard tail (where stripped path and MatchedPath both have 4 segments)
+        let resp = nested
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/blob/1/a%00/b")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("router answers");
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(body["field"], "path");
+
+        // NUL in the preceding path parameter still names `project_id`
+        let resp2 = nested
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/blob/1%00/a/b")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("router answers");
+        assert_eq!(resp2.status(), StatusCode::BAD_REQUEST);
+        let bytes2 = axum::body::to_bytes(resp2.into_body(), 64 * 1024)
+            .await
+            .expect("body");
+        let body2: serde_json::Value = serde_json::from_slice(&bytes2).expect("json");
+        assert_eq!(body2["field"], "project_id");
     }
 }
