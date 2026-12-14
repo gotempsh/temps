@@ -66693,6 +66693,10 @@
           "auto_upgrade": {
             "type": "boolean"
           },
+          "enabled": {
+            "description": "Whether Temps runs the shared preview gateway. Read-only here: it is\nchanged through `PATCH /preview-gateway/settings`, and a generic\n`PUT /settings` keeps the stored value.",
+            "type": "boolean"
+          },
           "host_port": {
             "format": "int32",
             "minimum": 0,
@@ -66706,6 +66710,7 @@
           }
         },
         "required": [
+          "enabled",
           "image",
           "host_port",
           "auto_upgrade",

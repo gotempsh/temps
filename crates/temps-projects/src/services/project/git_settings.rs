@@ -547,6 +547,14 @@ impl ProjectService {
                 .filter(environments::Column::DeletedAt.is_null())
                 .exec(&txn)
                 .await?;
+        } else {
+            production_branch::follow_project_branch(
+                &txn,
+                project_id,
+                &locked_project.main_branch,
+                &main_branch,
+            )
+            .await?;
         }
 
         let ports_changed =

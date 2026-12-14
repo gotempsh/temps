@@ -333,6 +333,28 @@ pub fn dockerfile_build_arg_names(contents: &str) -> Option<BTreeSet<String>> {
     Some(names)
 }
 
+/// The names a Dockerfile really declares with `ARG` (or `ONBUILD ARG`), in
+/// any stage or before the first `FROM`, or `None` when that cannot be read.
+///
+/// Unlike [`dockerfile_build_arg_names`], heredoc bodies are read as the data
+/// they are: `ARG API_KEY` inside `COPY <<EOF` declares nothing. Use it when
+/// a missing name is the safe side, such as deciding that a value need not be
+/// passed at all (#2408). A declaration naming a variable reference, or a
+/// heredoc that never ends, returns `None`.
+pub fn dockerfile_declared_arg_names(contents: &str) -> Option<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    let mut instructions = DockerfileInstructions::new(contents);
+    while let Some(instruction) = instructions.next_instruction() {
+        if let Some(declared) = declared_arg_names(&instruction) {
+            names.extend(declared?);
+        }
+        if !instructions.skip_heredocs(&instruction) {
+            return None;
+        }
+    }
+    Some(names)
+}
+
 /// The `ARG` names whose values Docker keeps in the metadata of the image a
 /// Dockerfile produces: those declared in its final stage and in the chain of
 /// stages that stage is built `FROM`. `None` when that cannot be determined.
@@ -1203,6 +1225,32 @@ mod tests {
         assert_eq!(
             final_image_args("ARG VERSION\nFROM alpine:$VERSION\nARG VERSION\n"),
             Some(vec!["VERSION".to_string()])
+        );
+    }
+
+    #[test]
+    fn declared_arg_names_ignore_heredoc_bodies() {
+        let names = |contents: &str| {
+            dockerfile_declared_arg_names(contents)
+                .map(|names| names.into_iter().collect::<Vec<_>>())
+        };
+        // #2408: copied text is not a declaration.
+        assert_eq!(
+            names("# syntax=docker/dockerfile:1\nFROM scratch\nCOPY <<EOF /example.txt\nARG API_KEY\nEOF\n"),
+            Some(vec![])
+        );
+        // Real declarations around a heredoc still count, global ones included.
+        assert_eq!(
+            names("ARG BASE\nFROM alpine AS build\nRUN <<-EOF\n\tARG INSIDE\n\tEOF\nARG TOKEN\nFROM build\n"),
+            Some(vec!["BASE".to_string(), "TOKEN".to_string()])
+        );
+        assert_eq!(names("FROM alpine\nRUN <<EOF\nnever ends\n"), None);
+        assert_eq!(names("FROM alpine\nARG $NAME\n"), None);
+        // The over-approximating reader still counts the heredoc line.
+        assert_eq!(
+            dockerfile_build_arg_names("FROM scratch\nCOPY <<EOF /f\nARG API_KEY\nEOF\n")
+                .map(|names| names.into_iter().collect::<Vec<_>>()),
+            Some(vec!["API_KEY".to_string()])
         );
     }
 

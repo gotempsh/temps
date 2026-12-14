@@ -145,9 +145,9 @@ pub fn parse_trusted_private_network(entry: &str) -> Result<IpNet, UrlValidation
 /// The eligibility rules are the instance-wide ones: the address must lie in
 /// one of the private-by-allocation [`TRUSTABLE_RANGES`], and a cloud metadata
 /// endpoint is never eligible -- even where it sits inside such a range
-/// (Alibaba's `100.100.100.200` in `100.64.0.0/10`, AWS's `fd00:ec2::254` in
-/// `fc00::/7`). An IPv4-mapped IPv6 address is canonicalised to its IPv4 form,
-/// which is what the returned address is.
+/// (Alibaba's `100.100.100.200` in `100.64.0.0/10`, AWS's `fd00:ec2::254` and
+/// Google Cloud's `fd20:ce::254` in `fc00::/7`). An IPv4-mapped IPv6 address
+/// is returned in its canonical IPv4 form.
 pub fn validate_trustable_private_host(ip: IpAddr) -> Result<IpAddr, UrlValidationError> {
     let canonical = match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
@@ -243,8 +243,8 @@ fn is_trusted_with(ip: IpAddr, trusted: &[IpNet]) -> bool {
 
 fn validate_outbound_ip_with(ip: IpAddr, trusted: &[IpNet]) -> Result<(), UrlValidationError> {
     // `is_trusted_with` never trusts a metadata endpoint (Alibaba's
-    // 100.100.100.200 sits inside 100.64.0.0/10, AWS's fd00:ec2::254 inside
-    // fc00::/7), so those fall through to the strict classifiers below, which
+    // 100.100.100.200 sits inside 100.64.0.0/10, AWS and Google Cloud's IPv6
+    // metadata addresses sit inside fc00::/7). The strict classifiers below
     // reject them. IPv4-mapped IPv6 is handled the same way on both paths.
     if is_trusted_with(ip, trusted) {
         return Ok(());
@@ -281,7 +281,7 @@ fn validate_localhost_name_with(
 /// - Blocks private IP ranges (RFC 1918)
 /// - Blocks loopback addresses (127.0.0.0/8, ::1)
 /// - Blocks link-local addresses (169.254.0.0/16, fe80::/10)
-/// - Blocks cloud metadata services (169.254.169.254, fd00:ec2::254)
+/// - Blocks cloud metadata services (169.254.169.254, fd00:ec2::254, fd20:ce::254)
 /// - Blocks multicast, broadcast, and special-use addresses
 /// - For domains, resolves DNS and validates all resolved IPs
 ///
@@ -520,7 +520,7 @@ pub fn validate_ipv4(ip: &Ipv4Addr) -> Result<(), UrlValidationError> {
 /// - Unique local addresses (fc00::/7)
 /// - Multicast (ff00::/8)
 /// - Unspecified (::)
-/// - IPv6 cloud metadata (fd00:ec2::254 for AWS)
+/// - IPv6 cloud metadata (fd00:ec2::254 for AWS, fd20:ce::254 for Google Cloud)
 pub fn validate_ipv6(ip: &Ipv6Addr) -> Result<(), UrlValidationError> {
     // IPv4-compatible and IPv4-mapped IPv6 addresses are routed through the
     // embedded IPv4 destination by operating systems. Validate that embedded
@@ -530,7 +530,7 @@ pub fn validate_ipv6(ip: &Ipv6Addr) -> Result<(), UrlValidationError> {
         return validate_ipv4(&ipv4);
     }
 
-    // Check for cloud metadata (AWS IPv6)
+    // Check cloud metadata before classifying other private addresses.
     if is_cloud_metadata_ipv6(ip) {
         return Err(UrlValidationError::CloudMetadata);
     }
@@ -606,22 +606,13 @@ fn is_cloud_metadata_ipv4(ip: &Ipv4Addr) -> bool {
     false
 }
 
-/// Checks if an IPv6 address is a cloud metadata service
-///
-/// Blocks:
-/// - fd00:ec2::254 (AWS IPv6 metadata)
+/// AWS and [Google Cloud](https://cloud.google.com/compute/docs/metadata/overview)
+/// use metadata endpoints inside the IPv6 unique local range.
 fn is_cloud_metadata_ipv6(ip: &Ipv6Addr) -> bool {
-    let segments = ip.segments();
-
-    // AWS IPv6 metadata service (fd00:ec2::254)
-    if segments[0] == 0xfd00 && segments[1] == 0x0ec2 && segments[7] == 0x0254 {
-        // Check if middle segments are all zero
-        if segments[2..7].iter().all(|&s| s == 0) {
-            return true;
-        }
-    }
-
-    false
+    matches!(
+        ip.segments(),
+        [0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254] | [0xfd20, 0xce, 0, 0, 0, 0, 0, 0x254]
+    )
 }
 
 /// Checks if an IPv6 address is link-local (fe80::/10)
@@ -1363,7 +1354,12 @@ mod trusted_private_network_tests {
 
     #[test]
     fn single_host_trust_never_accepts_metadata_link_local_or_public() {
-        for host in ["100.100.100.200", "fd00:ec2::254", "::ffff:169.254.169.254"] {
+        for host in [
+            "100.100.100.200",
+            "fd00:ec2::254",
+            "fd20:ce::254",
+            "::ffff:169.254.169.254",
+        ] {
             let ip: IpAddr = host.parse().unwrap();
             assert!(
                 matches!(
@@ -1493,6 +1489,7 @@ mod trusted_private_network_tests {
         for ip in [
             "100.100.100.200".parse::<IpAddr>().unwrap(),
             "fd00:ec2::254".parse::<IpAddr>().unwrap(),
+            "fd20:ce::254".parse::<IpAddr>().unwrap(),
             "::ffff:169.254.169.254".parse::<IpAddr>().unwrap(),
         ] {
             assert!(
@@ -1504,6 +1501,17 @@ mod trusted_private_network_tests {
             );
         }
         assert!(validate_outbound_ip_with("100.101.102.103".parse().unwrap(), &trusted).is_ok());
+    }
+
+    #[test]
+    fn google_metadata_exclusion_is_exact_within_a_trusted_ipv6_network() {
+        let trusted = nets(&["fd20:ce::/32"]);
+        assert!(matches!(
+            validate_external_url_with("https://[fd20:ce::254]/", &trusted),
+            Err(UrlValidationError::CloudMetadata)
+        ));
+        assert!(validate_external_url_with("https://[fd20:ce::255]/", &trusted).is_ok());
+        assert!(validate_external_url_with("https://[fd20:ce:1::254]/", &trusted).is_ok());
     }
 
     #[test]

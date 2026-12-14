@@ -49,6 +49,7 @@ source "$HOME/.temps-dev/slot-<N>.env"
 cd "$TEMPS_ROOT/crates/temps-cli" && \
   RUST_BACKTRACE=full \
   TEMPS_LOG_FORMAT=full \
+  TEMPS_DATABASE_URL="$TEMPS_DATABASE_URL" \
   TEMPS_DATA_DIR="$TEMPS_DATA_DIR" \
   TEMPS_ADMIN_EMAIL="$TEMPS_ADMIN_EMAIL" \
   TEMPS_ADMIN_PASSWORD_FILE="$TEMPS_ADMIN_PASSWORD_FILE" \
@@ -58,7 +59,6 @@ cd "$TEMPS_ROOT/crates/temps-cli" && \
     serve \
     --role=console \
     --disable-https-redirect \
-    --database-url="$TEMPS_DATABASE_URL" \
     --address=127.0.0.1:$TEMPS_PARKED_PORT \
     --proxy-address=127.0.0.1:$TEMPS_HTTP_PORT \
     --proxy-tls-address=127.0.0.1:$TEMPS_TLS_PORT \
@@ -84,13 +84,13 @@ source "$HOME/.temps-dev/slot-<N>.env"
 cd "$TEMPS_ROOT/crates/temps-cli" && \
   RUST_BACKTRACE=full \
   TEMPS_LOG_FORMAT=full \
+  TEMPS_DATABASE_URL="$TEMPS_DATABASE_URL" \
   TEMPS_DATA_DIR="$TEMPS_DATA_DIR" \
   TEMPS_DISABLE_HTTPS_REDIRECT=true \
   TEMPS_TELEMETRY=0 \
   nohup "$TEMPS_ROOT/target/fast/temps" \
     proxy \
     --disable-https-redirect \
-    --database-url="$TEMPS_DATABASE_URL" \
     --address=127.0.0.1:$TEMPS_HTTP_PORT \
     --tls-address=127.0.0.1:$TEMPS_TLS_PORT \
     --console-address=127.0.0.1:$TEMPS_CONSOLE_PORT \

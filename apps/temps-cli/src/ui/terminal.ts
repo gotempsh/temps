@@ -35,3 +35,8 @@ export function sanitizeTerminalText(value: unknown): string {
   // and identifiers even though they do not alter the underlying byte order.
   return text.replace(/[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, '')
 }
+
+/** Quotes a value for a POSIX shell when it holds anything beyond safe characters. */
+export function shellQuote(value: string): string {
+  return /^[A-Za-z0-9_\-./:=@%+,]+$/.test(value) ? value : `'${value.replaceAll("'", `'\\''`)}'`
+}

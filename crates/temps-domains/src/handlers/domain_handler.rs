@@ -1202,27 +1202,18 @@ async fn check_domain_status(
         auth.user_id()
     );
 
-    use crate::tls::models::CertificateFilter;
-
-    // Get all certificates and find the one with matching ID
-    let certificates = app_state
-        .repository
-        .list_certificates(CertificateFilter::default())
-        .await?;
-
-    // Find the certificate by converting to domain response and matching ID
-    let domain_responses: Vec<DomainResponse> =
-        certificates.into_iter().map(DomainResponse::from).collect();
-
-    let domain_db = domain_responses
-        .into_iter()
-        .find(|d| d.id == domain)
-        .ok_or_else(|| {
-            ErrorBuilder::new(StatusCode::NOT_FOUND)
-                .title("Domain not found")
-                .detail(format!("Domain with ID {} not found", domain))
-                .build()
+    // Look the row up by primary key, as `get_domain_by_id` does. Listing
+    // certificates and matching on the converted `id` never matched: a
+    // certificate has no id, so the conversion reports 0.
+    let domain_db = app_state
+        .domain_service
+        .get_domain_by_id(domain)
+        .await
+        .map_err(|e| {
+            error!("Failed to get status for domain ID {}: {}", domain, e);
+            e
         })?;
+    let domain_db = domain_status_response(domain, domain_db)?;
 
     info!(
         "Domain status retrieved successfully. ID: {}, Domain: {}, Status: {}",
@@ -1230,6 +1221,20 @@ async fn check_domain_status(
     );
 
     Ok((StatusCode::OK, Json(domain_db)))
+}
+
+/// The status payload for the domain row with primary key `domain_id`, or the
+/// 404 that names the id when the row does not exist.
+fn domain_status_response(
+    domain_id: i32,
+    domain: Option<temps_entities::domains::Model>,
+) -> Result<DomainResponse, Problem> {
+    domain.map(DomainResponse::from).ok_or_else(|| {
+        ErrorBuilder::new(StatusCode::NOT_FOUND)
+            .title("Domain not found")
+            .detail(format!("Domain with ID {} not found", domain_id))
+            .build()
+    })
 }
 
 /// Finalize ACME order for a domain
@@ -4079,6 +4084,45 @@ pub fn configure_routes() -> Router<Arc<DomainAppState>> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn domain_status_reports_the_row_id_and_status() {
+        let now = chrono::Utc::now();
+        let row = temps_entities::domains::Model {
+            id: 7,
+            domain: "app.example.com".into(),
+            certificate: None,
+            private_key: None,
+            expiration_time: None,
+            last_renewed: None,
+            status: "active".into(),
+            dns_challenge_token: None,
+            dns_challenge_value: None,
+            http_challenge_token: None,
+            http_challenge_key_authorization: None,
+            last_error: None,
+            last_error_type: None,
+            is_wildcard: false,
+            verification_method: "http-01".into(),
+            on_demand_backoff_until: None,
+            on_demand_failure_streak: 0,
+            on_demand_last_failure_at: None,
+            failure_cause: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let response = domain_status_response(7, Some(row)).expect("existing domain");
+        assert_eq!(response.id, 7, "must carry the row's primary key, not 0");
+        assert_eq!(response.status, "active");
+    }
+
+    #[test]
+    fn domain_status_for_missing_row_is_404_naming_the_id() {
+        let Err(problem) = domain_status_response(99, None) else {
+            panic!("a missing domain must be a 404");
+        };
+        assert_eq!(problem.status_code, StatusCode::NOT_FOUND);
+    }
     #[test]
     fn certificate_settings_document_typed_errors() {
         use utoipa::OpenApi;

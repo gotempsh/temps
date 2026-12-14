@@ -6,6 +6,7 @@ import type {
   AiHarnessState,
   AiHarnessStatusResponse,
 } from '@/api/client'
+import { parseInstanceOrigin, shellQuote } from './agent-handoff'
 
 export const AI_HARNESS_KEY_NAME = 'Temps AI harness'
 /**
@@ -180,18 +181,6 @@ export function describeHarnessConnection(
   }
 }
 
-function normalizeOrigin(origin: string): string {
-  return origin.replace(/\/+$/, '')
-}
-
-function contextName(origin: string): string {
-  try {
-    return new URL(origin).hostname.replace(/[^a-z0-9-]+/gi, '-') || 'temps'
-  } catch {
-    return 'temps'
-  }
-}
-
 /**
  * Secret-safe commands for connecting an external AI harness to Temps.
  * The API key is read without terminal echo and referenced through a shell
@@ -209,9 +198,20 @@ function contextName(origin: string): string {
  * - a subshell, so the key never reaches the user's shell and the traps that
  *   restore the saved terminal settings on exit or Ctrl-C end with it.
  */
-export function buildAiHarnessCommands(origin: string): AiHarnessCommands {
-  const instanceOrigin = normalizeOrigin(origin)
-  const context = contextName(instanceOrigin)
+export function buildAiHarnessCommands(
+  origin: string
+): AiHarnessCommands | null {
+  const instanceOrigin = parseInstanceOrigin(origin)
+  if (!instanceOrigin) return null
+  const { hostname } = new URL(instanceOrigin)
+  // URL hosts can contain punctuation that has meaning in a shell. Accept
+  // conventional names and IP literals, then quote the complete argument
+  // (including the brackets around IPv6 addresses).
+  if (!/^[a-z0-9._-]+$/i.test(hostname) && !hostname.startsWith('[')) {
+    return null
+  }
+  const context =
+    hostname.replace(/[^a-z0-9-]+/gi, '-').replace(/^-+|-+$/g, '') || 'temps'
   const cli = `bunx @temps-sdk/cli@${TEMPS_CLI_VERSION}`
 
   return {
@@ -225,7 +225,7 @@ export function buildAiHarnessCommands(origin: string): AiHarnessCommands {
       "  printf 'Temps API key: '; stty -echo 2>/dev/null",
       '  IFS= read -r TEMPS_API_KEY; restore_tty; echo',
       '  if [ -n "$TEMPS_API_KEY" ]; then',
-      `    ${cli} login ${instanceOrigin} --api-key "$TEMPS_API_KEY" --context ${context}`,
+      `    ${cli} login ${shellQuote(instanceOrigin)} --api-key "$TEMPS_API_KEY" --context ${context}`,
       '  else',
       "    echo 'No API key entered; the CLI was not logged in.' >&2",
       '  fi',

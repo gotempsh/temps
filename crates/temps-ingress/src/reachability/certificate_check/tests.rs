@@ -75,6 +75,7 @@ fn stored(status: &str, served: bool, expires_in_days: Option<i64>) -> StoredCer
         // Long ago: nothing is being issued unless a test says so.
         updated_at: now() - Duration::days(30),
         failure: None,
+        lists_base_name: false,
     }
 }
 
@@ -631,7 +632,7 @@ async fn when_custom_domains_were_added_is_read_in_one_query_or_none() {
 }
 
 #[test]
-fn the_rows_read_are_each_name_and_the_wildcard_covering_it() {
+fn the_rows_read_are_each_name_and_the_wildcards_that_can_serve_it() {
     assert_eq!(
         names_to_read(&[
             "shop.example.com".to_string(),
@@ -640,11 +641,80 @@ fn the_rows_read_are_each_name_and_the_wildcard_covering_it() {
         ]),
         [
             "*.example.com",
+            "*.shop.example.com",
+            "*.www.example.com",
             "localhost",
             "shop.example.com",
             "www.example.com"
         ]
     );
+}
+
+/// #2407: the proxy serves a name from the wildcard named after it when that
+/// certificate lists the name (Temps orders `*.example.com` with
+/// `example.com`), so the address is reachable without a certificate of its
+/// own; a wildcard that does not list it leaves it uncovered.
+#[test]
+fn a_wildcard_that_lists_its_base_name_covers_it() {
+    let mut listing = stored("active", true, Some(60));
+    listing.lists_base_name = true;
+    let covered = verdict_with(&[("*.shop.example.com", listing.clone())]);
+    assert_eq!(covered, direct(AddressSource::CustomDomain));
+
+    let omitting = verdict_with(&[("*.shop.example.com", stored("active", true, Some(60)))]);
+    assert_eq!(omitting.state, ReachState::NotReachable);
+    assert_eq!(omitting.reason, "No certificate covers shop.example.com.");
+
+    // A covering wildcard that cannot answer leaves the base-name one to
+    // answer, as in the proxy.
+    let keyless = stored("failed", false, None);
+    let facts = CertificateFacts::for_host(
+        HOST,
+        &rows(&[("*.example.com", keyless), ("*.shop.example.com", listing)]),
+    );
+    assert!(facts.wildcard.as_ref().is_some_and(|row| row.served));
+}
+
+/// The proxy serves a stored exact row before the base-name wildcard, so an
+/// expired exact certificate is what visitors get even when a valid wildcard
+/// lists the name: the address is judged by the exact one.
+#[test]
+fn a_base_name_wildcard_does_not_hide_an_expired_exact_certificate() {
+    let expired = stored("active", true, Some(-3));
+    let mut listing = stored("active", true, Some(60));
+    listing.lists_base_name = true;
+    let both = verdict_with(&[
+        (HOST, expired.clone()),
+        ("*.shop.example.com", listing.clone()),
+    ]);
+    assert_eq!(both, verdict_with(&[(HOST, expired)]));
+    assert_ne!(both.state, ReachState::Reachable);
+
+    // With no servable exact row, the wildcard still answers.
+    let keyless = stored("failed", false, None);
+    let facts = CertificateFacts::for_host(
+        HOST,
+        &rows(&[(HOST, keyless), ("*.shop.example.com", listing)]),
+    );
+    assert!(facts.wildcard.is_some());
+}
+
+/// A worker is never sent a wildcard key, so a base-name wildcard does not
+/// cover an address a worker serves.
+#[test]
+fn a_base_name_wildcard_does_not_cover_an_address_on_a_worker() {
+    let mut listing = stored("active", true, Some(60));
+    listing.lists_base_name = true;
+    let there = judge_all(
+        vec![(on_the_worker(AddressSource::CustomDomain), at_the_worker())],
+        &OWN_TLS,
+        &listeners(),
+        &rows(&[("*.shop.example.com", listing)]),
+        &HashMap::new(),
+        now(),
+    )
+    .remove(0);
+    assert_eq!(there.state, ReachState::NotReachable);
 }
 
 #[test]
@@ -1034,12 +1104,52 @@ async fn stored_certificates_say_which_rows_can_be_served() {
         model.insert(db.as_ref()).await.expect("a domain row");
     }
 
+    // Base-name wildcards: one whose certificate lists the base name, one
+    // whose certificate does not.
+    let certificate_for = |names: &[&str]| {
+        let sans: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+        let ca = temps_core::node_pki::generate_cluster_ca().expect("cluster CA");
+        let csr = temps_core::node_pki::generate_node_keypair_csr(names[0], &sans).expect("csr");
+        temps_core::node_pki::sign_node_csr(&ca.cert_pem, &ca.key_pem, &csr.csr_pem, &sans)
+            .expect("sign")
+            .cert_pem
+    };
+    let listing = certificate_for(&["*.shop.example.com", "shop.example.com"]);
+    let omitting = certificate_for(&["*.www.example.com"]);
+    for model in [
+        row("*.shop.example.com", Some(&listing), Some("KEY")),
+        row("*.www.example.com", Some(&omitting), Some("KEY")),
+    ] {
+        model.insert(db.as_ref()).await.expect("a domain row");
+    }
+    let base_names = stored_certificates(
+        db.as_ref(),
+        &[
+            "shop.example.com".to_string(),
+            "www.example.com".to_string(),
+        ],
+    )
+    .await
+    .expect("read");
+    let lists = |name: &str| {
+        base_names
+            .iter()
+            .find(|(row, _)| row == name)
+            .map(|(_, row)| row.lists_base_name)
+    };
+    assert_eq!(lists("*.shop.example.com"), Some(true));
+    assert_eq!(lists("*.www.example.com"), Some(false));
+    assert_eq!(lists("shop.example.com"), Some(false));
+
     let mut rows = stored_certificates(db.as_ref(), &["shop.example.com".to_string()])
         .await
         .expect("read");
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     let names: Vec<&str> = rows.iter().map(|(name, _)| name.as_str()).collect();
-    assert_eq!(names, ["*.example.com", "shop.example.com"]);
+    assert_eq!(
+        names,
+        ["*.example.com", "*.shop.example.com", "shop.example.com"]
+    );
     assert!(!rows[0].1.served, "a certificate without its key");
     assert!(rows[1].1.served);
     assert_eq!(rows[1].1.expires, Some(expires));

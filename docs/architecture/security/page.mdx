@@ -112,11 +112,11 @@ API keys can be created with a custom role instead of inheriting a full account 
 ### Encryption
 - **Encrypted Storage** - Sensitive data encrypted at rest
 - **Encrypted Transit** - All data encrypted in transit (TLS)
-- **Encrypted Secrets** - Environment variables marked as secret are encrypted at rest (AES-256-GCM); non-secret variables are stored as plaintext
+- **Environment Variables** - Temps encrypts both regular and secret values with AES-256-GCM when you create or update them.
 - **Secure Key Management** - Keys stored securely
 
 ### What's Encrypted
-- Environment variable values, when marked as secret
+- Environment variable values. The API masks regular values in listings and requires permission to reveal them. Temps logs each reveal. Marked secrets are write-only in the API, even for administrators.
 - Managed service credentials (database passwords, S3 keys)
 - TLS certificate private keys
 - API keys and tokens (hashed, not decryptable)

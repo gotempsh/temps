@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import chalk from 'chalk'
+import { sanitizeTerminalText } from './terminal.js'
 import { isQuietMode } from './spinner.js'
 import { EXIT_FAILURE, markFailed } from '../utils/exit-status.js'
 
@@ -94,19 +95,22 @@ export function newline(): void {
 export function header(title: string): void {
   if (isQuietMode()) return
   console.log()
-  console.log(colors.bold(title))
-  console.log(colors.muted('─'.repeat(Math.min(title.length + 4, 60))))
+  const safeTitle = sanitizeTerminalText(title)
+  console.log(colors.bold(safeTitle))
+  console.log(colors.muted('─'.repeat(Math.min(safeTitle.length + 4, 60))))
 }
 
 export function keyValue(key: string, value: string | number | boolean | null | undefined): void {
   if (isQuietMode()) return
-  const displayValue = value === null || value === undefined ? colors.muted('not set') : String(value)
-  console.log(`  ${colors.muted(key + ':')} ${displayValue}`)
+  const displayValue = value === null || value === undefined
+    ? colors.muted('not set')
+    : sanitizeTerminalText(value)
+  console.log(`  ${colors.muted(sanitizeTerminalText(key) + ':')} ${displayValue}`)
 }
 
 export function list(items: string[], prefix = icons.bullet): void {
   if (isQuietMode()) return
-  items.forEach((item) => console.log(`  ${prefix} ${item}`))
+  items.forEach((item) => console.log(`  ${prefix} ${sanitizeTerminalText(item)}`))
 }
 
 export function box(content: string, title?: string): void {

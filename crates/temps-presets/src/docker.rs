@@ -66,9 +66,9 @@ impl Preset for DockerfilePreset {
             .unwrap_or_else(|_| "# No Dockerfile found".to_string());
 
         // Add build variables if present
-        if let Some(vars) = config.build_vars {
-            let build_vars_section = vars
-                .iter()
+        if config.build_vars.is_some() || config.build_secrets.is_some() {
+            let build_vars_section = config
+                .arg_names()
                 .map(|var| format!("ARG {}", var))
                 .collect::<Vec<_>>()
                 .join("\n");

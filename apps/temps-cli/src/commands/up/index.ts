@@ -20,7 +20,7 @@ import {
 } from '../../api/sdk.gen.js'
 import type { ProjectResponse, EnvironmentResponse } from '../../api/types.gen.js'
 import { watchDeployment } from '../../lib/deployment-watcher.jsx'
-import { waitForTriggeredDeployment } from '../../lib/find-triggered-deployment.js'
+import { readDeploymentBaseline, waitForTriggeredDeployment } from '../../lib/find-triggered-deployment.js'
 
 export interface EnvironmentSelection {
   environmentId: number | undefined
@@ -272,17 +272,18 @@ async function up(projectArg: string | undefined, options: UpOptions): Promise<v
     )
     newline()
 
-    // Snapshot the pre-trigger latest id so we don't latch onto a prior deploy.
-    // trigger-pipeline only enqueues a job; the new row appears asynchronously.
-    const { data: baselineList } = await getProjectDeployments({
-      client,
-      path: { id: project.id },
-      query: {
-        per_page: 1,
-        ...(environmentId ? { environment_id: environmentId } : {}),
-      },
-    })
-    const afterId = baselineList?.deployments?.[0]?.id ?? 0
+    const afterId = options.wait === false
+      ? null
+      : await readDeploymentBaseline(() =>
+          getProjectDeployments({
+            client,
+            path: { id: project.id },
+            query: {
+              per_page: 1,
+              ...(environmentId ? { environment_id: environmentId } : {}),
+            },
+          }),
+        )
 
     // Trigger the pipeline
     startSpinner('Starting deployment...')
@@ -312,6 +313,12 @@ async function up(projectArg: string | undefined, options: UpOptions): Promise<v
       if (options.wait === false) {
         newline()
         info('Deployment running in background')
+        info(`Check status: ${colors.muted('bunx @temps-sdk/cli status')}`)
+        return
+      }
+
+      if (afterId === null) {
+        warning('Could not read the deployment history before triggering. Skipping automatic tracking.')
         info(`Check status: ${colors.muted('bunx @temps-sdk/cli status')}`)
         return
       }

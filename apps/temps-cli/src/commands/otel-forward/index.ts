@@ -7,6 +7,7 @@ import { setupClient, client, getErrorMessage } from '../../lib/api-client.js'
 import type { ProblemDetails } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
 import { printTable, statusBadge, type TableColumn } from '../../ui/table.js'
+import { sanitizeTerminalText } from '../../ui/terminal.js'
 import { promptConfirm } from '../../ui/prompts.js'
 import {
   newline, header, icons, json, colors, success, info, warning,
@@ -202,7 +203,7 @@ function destinationErrorMessage(response: Response | undefined, error: unknown)
   if (response?.status === 404) {
     return OTEL_FORWARD_UNAVAILABLE_MESSAGE
   }
-  return sanitizeTextForOutput(getErrorMessage(error))
+  return sanitizeTerminalText(sanitizeTextForOutput(getErrorMessage(error)))
 }
 
 function throwDestinationError(response: Response | undefined, error: unknown): never {
@@ -740,7 +741,7 @@ async function createDestinationAction(options: CreateOptions): Promise<void> {
     return
   }
 
-  const destination = await withSpinner(`Creating OTel forwarding destination "${options.name}"...`, async () => {
+  const destination = await withSpinner(`Creating OTel forwarding destination "${sanitizeTerminalText(options.name)}"...`, async () => {
     const { data, error, response } = await client.post<DestinationResponse, ProblemDetails>({
       url: 'ee/otel-forward/destinations',
       body,
@@ -756,7 +757,7 @@ async function createDestinationAction(options: CreateOptions): Promise<void> {
     return
   }
 
-  success(`OTel forwarding destination "${destination.name}" created`)
+  success(`OTel forwarding destination "${sanitizeTerminalText(destination.name)}" created`)
   printDestinationDetails(destination)
 }
 
@@ -857,7 +858,7 @@ async function removeDestinationAction(id: string, options: { force?: boolean; y
 
   if (!skipConfirmation) {
     const confirmed = await promptConfirm({
-      message: `Remove OTel forwarding destination "${destination.name}" (${destination.vendor_preset})?`,
+      message: `Remove OTel forwarding destination "${sanitizeTerminalText(destination.name)}" (${sanitizeTerminalText(destination.vendor_preset)})?`,
       default: false,
     })
     if (!confirmed) {
@@ -913,7 +914,7 @@ async function testDestinationAction(id: string, options: { json?: boolean }): P
   } else {
     warning(`Test delivery failed${statusSuffix}`)
     if (safeResult.error) {
-      warning(safeResult.error)
+      warning(sanitizeTerminalText(safeResult.error))
     }
   }
   newline()
@@ -988,7 +989,7 @@ async function createInstanceDefaultAction(options: CreateInstanceDefaultOptions
   }
 
   const instanceDefault = await withSpinner(
-    `Creating instance default forwarding destination "${options.name}"...`,
+    `Creating instance default forwarding destination "${sanitizeTerminalText(options.name)}"...`,
     async () => {
       const { data, error, response } = await client.post<InstanceDefaultResponse, ProblemDetails>({
         url: 'ee/otel-forward/instance-defaults',
@@ -1006,7 +1007,7 @@ async function createInstanceDefaultAction(options: CreateInstanceDefaultOptions
     return
   }
 
-  success(`Instance default forwarding destination "${instanceDefault.name}" created`)
+  success(`Instance default forwarding destination "${sanitizeTerminalText(instanceDefault.name)}" created`)
   printInstanceDefaultDetails(instanceDefault)
 }
 
@@ -1111,7 +1112,7 @@ async function removeInstanceDefaultAction(id: string, options: { force?: boolea
   if (!skipConfirmation) {
     const confirmed = await promptConfirm({
       message:
-        `Remove instance default "${instanceDefault.name}" (${instanceDefault.vendor_preset})? ` +
+        `Remove instance default "${sanitizeTerminalText(instanceDefault.name)}" (${sanitizeTerminalText(instanceDefault.vendor_preset)})? ` +
         'Any project with no destinations of its own will stop receiving forwarded telemetry.',
       default: false,
     })
@@ -1168,7 +1169,7 @@ async function testInstanceDefaultAction(id: string, options: { json?: boolean }
   } else {
     warning(`Test delivery failed${statusSuffix}`)
     if (safeResult.error) {
-      warning(safeResult.error)
+      warning(sanitizeTerminalText(safeResult.error))
     }
   }
   newline()

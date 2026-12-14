@@ -195,6 +195,21 @@ impl GitProviderManager {
             token: pat_token.clone(),
         };
 
+        // Get the actual GitHub username using the PAT
+        let provider_service = GitProviderFactory::create_provider(
+            GitProviderType::GitHub,
+            auth_method.clone(),
+            Some("https://api.github.com".to_string()),
+            Some("https://api.github.com".to_string()),
+            self.db.clone(),
+        )
+        .await?;
+
+        // Get user info to determine the actual account name
+        let user_info = provider_service.get_user(&pat_token).await?;
+
+        // Create the provider row only after the credential is accepted, so a
+        // rejected token leaves nothing behind.
         let provider = self
             .create_provider(
                 name,
@@ -206,19 +221,6 @@ impl GitProviderManager {
                 false,
             )
             .await?;
-
-        // Get the actual GitHub username using the PAT
-        let provider_service = GitProviderFactory::create_provider(
-            GitProviderType::GitHub,
-            auth_method,
-            Some("https://api.github.com".to_string()),
-            Some("https://api.github.com".to_string()),
-            self.db.clone(),
-        )
-        .await?;
-
-        // Get user info to determine the actual account name
-        let user_info = provider_service.get_user(&pat_token).await?;
 
         // Create a connection for this PAT with the actual username
         let connection = self
@@ -267,6 +269,20 @@ impl GitProviderManager {
             .map(|url| format!("{}/api/v4", url))
             .unwrap_or_else(|| "https://gitlab.com/api/v4".to_string());
 
+        // Get the actual GitLab username using the PAT
+        let provider_service = GitProviderFactory::create_provider(
+            GitProviderType::GitLab,
+            auth_method.clone(),
+            base_url.clone(),
+            Some(api_url.clone()),
+            self.db.clone(),
+        )
+        .await?;
+
+        let user_info = provider_service.get_user(&pat_token).await?;
+
+        // Create the provider row only after the credential is accepted, so a
+        // rejected token leaves nothing behind.
         let provider = self
             .create_provider(
                 name,
@@ -280,18 +296,6 @@ impl GitProviderManager {
                 false,
             )
             .await?;
-
-        // Get the actual GitLab username using the PAT
-        let provider_service = GitProviderFactory::create_provider(
-            GitProviderType::GitLab,
-            auth_method,
-            base_url,
-            Some(api_url),
-            self.db.clone(),
-        )
-        .await?;
-
-        let user_info = provider_service.get_user(&pat_token).await?;
 
         // Create a connection for this PAT with the actual username
         let connection = self
@@ -354,6 +358,20 @@ impl GitProviderManager {
 
         let api_url = format!("{}/api/v1", base_url.trim_end_matches('/'));
 
+        // Resolve the Gitea username via the PAT before creating the connection.
+        let provider_service = GitProviderFactory::create_provider(
+            GitProviderType::Gitea,
+            auth_method.clone(),
+            Some(base_url.clone()),
+            Some(api_url.clone()),
+            self.db.clone(),
+        )
+        .await?;
+
+        let user_info = provider_service.get_user(&pat_token).await?;
+
+        // Create the provider row only after the credential is accepted, so a
+        // rejected token leaves nothing behind.
         let provider = self
             .create_provider(
                 name,
@@ -365,18 +383,6 @@ impl GitProviderManager {
                 false,
             )
             .await?;
-
-        // Resolve the Gitea username via the PAT before creating the connection.
-        let provider_service = GitProviderFactory::create_provider(
-            GitProviderType::Gitea,
-            auth_method,
-            Some(base_url),
-            Some(api_url),
-            self.db.clone(),
-        )
-        .await?;
-
-        let user_info = provider_service.get_user(&pat_token).await?;
 
         let connection = self
             .create_connection(
@@ -933,6 +939,45 @@ mod tests {
     use super::*;
     use crate::services::git_provider_manager::test_support::*;
     use temps_test_utils::TestDatabase;
+
+    /// Regression: a PAT the provider rejects (here: an unreachable host, so
+    /// the identity lookup fails) must not leave a provider row behind. The
+    /// mock database has no result queued for an INSERT, so an insert before
+    /// the credential check would surface as a database error instead.
+    #[tokio::test]
+    async fn rejected_pat_does_not_insert_a_provider_row() {
+        use sea_orm::{DatabaseBackend, MockDatabase};
+
+        let encryption = Arc::new(
+            temps_core::EncryptionService::new(
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            )
+            .unwrap(),
+        );
+        let db = Arc::new(MockDatabase::new(DatabaseBackend::Postgres).into_connection());
+        let manager = GitProviderManager::new(
+            db.clone(),
+            encryption,
+            Arc::new(MockJobQueue),
+            create_test_config_service(db.clone()),
+            Arc::new(temps_core::NoopAuditLogger),
+        );
+
+        let error = manager
+            .create_gitea_pat_provider(
+                "bad".to_string(),
+                "rejected-token".to_string(),
+                1,
+                "https://gitea.invalid".to_string(),
+            )
+            .await
+            .expect_err("an unreachable host cannot accept the token");
+
+        assert!(
+            !matches!(error, GitProviderManagerError::DatabaseError(_)),
+            "the credential must be checked before the provider is inserted: {error:?}"
+        );
+    }
 
     /// Regression: a provider whose only connection belongs to another user (or
     /// to nobody, or is deactivated) used to be permanently undeletable — the

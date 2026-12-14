@@ -4,6 +4,7 @@
 import { test, expect, describe } from 'bun:test'
 import {
   commitMatches,
+  readDeploymentBaseline,
   selectTriggeredDeployment,
   waitForTriggeredDeployment,
   type DeploymentCandidate,
@@ -18,6 +19,27 @@ const deployments: DeploymentCandidate[] = [
   { id: 341, commit_hash: OLD_COMMIT },
   { id: 300, commit_hash: OTHER_COMMIT },
 ]
+
+describe('readDeploymentBaseline', () => {
+  test('uses zero only for a successful empty snapshot', async () => {
+    expect(await readDeploymentBaseline(async () => ({ data: { deployments: [] } }))).toBe(0)
+    expect(await readDeploymentBaseline(async () => ({ data: { deployments } }))).toBe(352)
+  })
+
+  test('a failed or malformed snapshot cannot authorize tracking prior deployments', async () => {
+    expect(await readDeploymentBaseline(async () => ({ error: 'unavailable' }))).toBeNull()
+    expect(await readDeploymentBaseline(async () => ({}))).toBeNull()
+    const invalid = { data: { deployments: [{ id: 0 }] } }
+    expect(await readDeploymentBaseline(async () => invalid)).toBeNull()
+  })
+
+  test('a rejected lookup leaves the trigger free to proceed without tracking', async () => {
+    const baseline = await readDeploymentBaseline(async () => {
+      throw new Error('unavailable')
+    })
+    expect(baseline).toBeNull()
+  })
+})
 
 describe('commitMatches', () => {
   test('accepts empty requested commit', () => {
@@ -60,7 +82,7 @@ describe('selectTriggeredDeployment', () => {
     ).toBeNull()
   })
 
-  test('without a baseline (first deploy) accepts the newest row', () => {
+  test('with a confirmed empty history (first deploy) accepts the newest row', () => {
     expect(selectTriggeredDeployment(deployments, { afterId: 0 })?.id).toBe(352)
   })
 

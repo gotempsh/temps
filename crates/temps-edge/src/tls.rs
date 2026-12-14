@@ -30,6 +30,27 @@ struct CertEntry {
     key_der: Vec<u8>,
     /// SHA-256 fingerprint for change detection
     fingerprint: String,
+    /// For a wildcard entry (`*.example.com`): whether its certificate also
+    /// lists the base name (`example.com`), which Temps orders it with. Read
+    /// once when the entry is parsed, so a handshake never parses a
+    /// certificate. Always false for an exact entry.
+    lists_base_name: bool,
+}
+
+impl CertEntry {
+    fn new(domain: &str, certs_der: Vec<Vec<u8>>, key_der: Vec<u8>, fingerprint: String) -> Self {
+        let lists_base_name = domain.strip_prefix("*.").is_some_and(|base| {
+            certs_der
+                .first()
+                .is_some_and(|leaf| temps_core::certificate_names::der_lists_dns_name(leaf, base))
+        });
+        Self {
+            certs_der,
+            key_der,
+            fingerprint,
+            lists_base_name,
+        }
+    }
 }
 
 /// Thread-safe in-memory certificate store for the edge proxy.
@@ -128,11 +149,12 @@ impl EdgeCertStore {
                     );
                     parsed.push((
                         bundle.domain.clone(),
-                        Arc::new(CertEntry {
+                        Arc::new(CertEntry::new(
+                            &bundle.domain,
                             certs_der,
                             key_der,
-                            fingerprint: bundle.fingerprint.clone(),
-                        }),
+                            bundle.fingerprint.clone(),
+                        )),
                     ));
                 }
                 Err(e) => {
@@ -156,7 +178,12 @@ impl EdgeCertStore {
         parsed.len()
     }
 
-    /// Look up a certificate by SNI hostname (exact match, then wildcard fallback).
+    /// Look up a certificate by SNI hostname: exact match, then the
+    /// one-label wildcard covering it, then the wildcard named after the SNI
+    /// itself when its certificate lists the SNI (`example.com` from
+    /// `*.example.com`, which Temps orders with its base name). The same
+    /// order as the control plane's proxy
+    /// (`temps_entities::domains::wildcard_covering`, `base_name_wildcard`).
     fn lookup(&self, sni: &str) -> Option<Arc<CertEntry>> {
         let store = self.inner.load();
 
@@ -165,9 +192,20 @@ impl EdgeCertStore {
             return Some(Arc::clone(entry));
         }
 
+        let (label, parent) = sni.split_once('.')?;
         // Wildcard fallback: app.example.com -> *.example.com
-        let (_, parent) = sni.split_once('.')?;
-        store.get(&format!("*.{}", parent)).cloned()
+        if let Some(entry) = store.get(&format!("*.{}", parent)) {
+            return Some(Arc::clone(entry));
+        }
+
+        // Base-name wildcard: example.com -> *.example.com, only when listed.
+        if label.is_empty() || label == "*" || parent.is_empty() {
+            return None;
+        }
+        store
+            .get(&format!("*.{}", sni))
+            .filter(|entry| entry.lists_base_name)
+            .cloned()
     }
 
     /// Number of certificates in the store.
@@ -335,6 +373,7 @@ mod tests {
                     certs_der: vec![vec![1, 2, 3]],
                     key_der: vec![4, 5, 6],
                     fingerprint: fingerprint.to_string(),
+                    lists_base_name: false,
                 }),
             );
             next
@@ -354,6 +393,81 @@ mod tests {
         // Single-level only, and no match for a dotless name.
         assert!(store.lookup("a.b.example.com").is_none());
         assert!(store.lookup("localhost").is_none());
+    }
+
+    /// A certificate for `names` as DER, signed by a throwaway cluster CA.
+    fn der_for(names: &[&str]) -> Vec<u8> {
+        use rustls::pki_types::pem::PemObject;
+        let sans: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+        let ca = temps_core::node_pki::generate_cluster_ca().expect("cluster CA");
+        let csr = temps_core::node_pki::generate_node_keypair_csr(names[0], &sans).expect("csr");
+        let leaf =
+            temps_core::node_pki::sign_node_csr(&ca.cert_pem, &ca.key_pem, &csr.csr_pem, &sans)
+                .expect("sign leaf");
+        rustls::pki_types::CertificateDer::from_pem_slice(leaf.cert_pem.as_bytes())
+            .expect("leaf DER")
+            .to_vec()
+    }
+
+    fn insert_parsed(store: &EdgeCertStore, domain: &str, names: &[&str], fingerprint: &str) {
+        let entry = Arc::new(CertEntry::new(
+            domain,
+            vec![der_for(names)],
+            vec![4, 5, 6],
+            fingerprint.to_string(),
+        ));
+        store.inner.rcu(|current| {
+            let mut next = HashMap::clone(current);
+            next.insert(domain.to_string(), Arc::clone(&entry));
+            next
+        });
+    }
+
+    /// #2407: the apex is served from the wildcard certificate that lists it.
+    #[test]
+    fn test_lookup_serves_the_base_name_a_wildcard_lists() {
+        let store = EdgeCertStore::new();
+        insert_parsed(
+            &store,
+            "*.example.com",
+            &["*.example.com", "example.com"],
+            "wildcard",
+        );
+
+        assert_eq!(store.lookup("example.com").unwrap().fingerprint, "wildcard");
+        assert_eq!(
+            store.lookup("app.example.com").unwrap().fingerprint,
+            "wildcard"
+        );
+        assert!(store.lookup("example.org").is_none());
+    }
+
+    /// An imported wildcard that does not list its base name never serves it.
+    #[test]
+    fn test_lookup_skips_a_base_name_the_wildcard_omits() {
+        let store = EdgeCertStore::new();
+        insert_parsed(&store, "*.example.com", &["*.example.com"], "wildcard");
+
+        assert!(store.lookup("example.com").is_none());
+        assert_eq!(
+            store.lookup("app.example.com").unwrap().fingerprint,
+            "wildcard"
+        );
+    }
+
+    /// An exact entry for the apex wins over its base-name wildcard.
+    #[test]
+    fn test_exact_apex_wins_over_the_base_name_wildcard() {
+        let store = EdgeCertStore::new();
+        insert_parsed(
+            &store,
+            "*.example.com",
+            &["*.example.com", "example.com"],
+            "wildcard",
+        );
+        insert_for_test(&store, "example.com", "exact");
+
+        assert_eq!(store.lookup("example.com").unwrap().fingerprint, "exact");
     }
 
     #[test]
@@ -441,6 +555,7 @@ mod tests {
                     .secret_der()
                     .to_vec(),
                 fingerprint: "test".to_string(),
+                lists_base_name: false,
             }),
         )])));
 

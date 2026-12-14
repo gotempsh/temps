@@ -25,6 +25,7 @@ import {
 } from '../../api/sdk.gen.js'
 import type { BlobResponse, EnableBlobRequest, ListBlobsResponse } from '../../api/types.gen.js'
 import { withSpinner } from '../../ui/spinner.js'
+import { shellQuote } from '../../ui/terminal.js'
 import { promptConfirm } from '../../ui/prompts.js'
 import { printTable, type TableColumn } from '../../ui/table.js'
 import { newline, header, icons, json, colors, success, info, warning, keyValue, formatRelativeTime, failure, cancelled } from '../../ui/output.js'
@@ -272,10 +273,7 @@ async function listAction(prefix: string | undefined, options: ListOptions): Pro
   newline()
 }
 
-/** Quotes a value for a POSIX shell when it holds anything beyond safe characters. */
-export function shellQuote(value: string): string {
-  return /^[A-Za-z0-9_\-./:=@%+,]+$/.test(value) ? value : `'${value.replaceAll("'", `'\\''`)}'`
-}
+export { shellQuote }
 
 /**
  * The `blob list` command that fetches the next page with the same project,
