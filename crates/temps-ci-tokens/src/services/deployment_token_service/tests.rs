@@ -1211,6 +1211,14 @@ async fn test_get_or_create_finds_eligible_token_behind_many_restricted_ones() {
         "the eligible token behind {} restricted ones must be reused, not a new one minted",
         MAX_REUSABLE_TOKEN_CANDIDATES + 1
     );
+    let returned_again = service
+        .get_or_create_deployment_token(project.id, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        returned_again, eligible.token,
+        "a second deployment must get the same token, not a newly minted one"
+    );
 }
 
 /// A permanent token stored with the long `full_access` name grants
