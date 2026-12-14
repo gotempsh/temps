@@ -388,6 +388,13 @@ fn legacy_deployment_asset_scope(
 }
 
 /// How long the stored `external_tls` read for the console override is reused.
+///
+/// This is a deliberate staleness window: `external_tls` is written by the
+/// separate `temps setup` process, so the proxy cannot be told when it
+/// changes and cannot invalidate the value on write. After a setup rerun that
+/// switches it, a console request may be decided on the old value for up to
+/// this long. The shorter the window, the more database reads on the (rare)
+/// plain-HTTP console path; 30 s keeps that to a couple per minute.
 const EXTERNAL_TLS_RECHECK_MS: u64 = 30_000;
 
 /// Whether a stored-`external_tls` read from `checked_ms` (0 = never) can
