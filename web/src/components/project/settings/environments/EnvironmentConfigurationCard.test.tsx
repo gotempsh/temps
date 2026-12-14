@@ -586,8 +586,10 @@ function renderSecurity(
   mockApi({
     'GET /internal/nodes': () => jsonResponse({ nodes: [] }),
     'PUT /projects/1/environments/1/settings': async (request) => {
-      sent.push(await request.json())
-      return jsonResponse(environment)
+      const body = await request.json()
+      sent.push(body)
+      // Like the server, the answer holds what is stored now.
+      return jsonResponse(environmentWith(1, body.security ?? security))
     },
   })
   const client = new QueryClient({
@@ -685,8 +687,9 @@ test('a changed environment switch keeps the stored lists and never sends the pa
     },
     { rateLimiting: { enabled: true } }
   )
-  // The older shared switch, off, withheld the service's limits here.
-  expect(limits()).toBe('Off')
+  // The older shared switch, off, withheld the service's limits here but not
+  // the instance's, which is none of the three choices.
+  expect(limits()).toBeUndefined()
   choose('Rate limiting', 'On')
   save()
   await waitFor(() => expect(sent).toHaveLength(1))
@@ -700,6 +703,47 @@ test('a changed environment switch keeps the stored lists and never sends the pa
     },
   })
   expect(sent[0].password).toBeNull()
+})
+
+test('a second save before the refetch can undo the first one', async () => {
+  const { sent, limits, choose, save } = renderSecurity(undefined)
+  choose('Rate limiting', 'Off')
+  save()
+  await waitFor(() => expect(sent).toHaveLength(1))
+  await waitFor(() => expect(limits()).toBe('Off'))
+
+  // `environment` is still the one from before the first save.
+  choose('Rate limiting', 'Inherit from service')
+  await waitFor(() => {
+    if (sent.length === 1) save()
+    expect(sent).toHaveLength(2)
+  })
+  expect(sent[1].security).toEqual({})
+})
+
+test('headers cannot go back to inheriting while rate limiting uses the older switch', async () => {
+  const { view, sent, limits, choose, save } = renderSecurity(
+    { enabled: false },
+    { rateLimiting: { enabled: true } }
+  )
+  expect(
+    view.getByText(/limits are not applied here, only the global ones/)
+  ).toBeTruthy()
+  choose('Security headers', 'Inherit from service')
+  save()
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  })
+  // Saving would have lifted or replaced the limits without being asked to.
+  expect(sent).toHaveLength(0)
+
+  choose('Rate limiting', 'Off')
+  expect(limits()).toBe('Off')
+  save()
+  await waitFor(() => expect(sent).toHaveLength(1))
+  expect(sent[0].security).toEqual({
+    rateLimiting: { enabled: false, whitelistIps: [], blacklistIps: [] },
+  })
 })
 
 test('another environment shows its own switches', () => {

@@ -209,6 +209,66 @@ test('a second save before the refetch keeps what the first one changed', async 
   })
 })
 
+test('a failed save stays unsaved, so saving again sends it', async () => {
+  const sent: unknown[] = []
+  mockApi({
+    'PATCH /projects/7/deployment-config': async (request) => {
+      const { security } = await request.json()
+      sent.push(security)
+      return sent.length === 1
+        ? jsonResponse({ title: 'Unavailable' }, 503)
+        : jsonResponse(withSecurity(security))
+    },
+  })
+  const view = renderSettings()
+  const save = view.getByRole('button', { name: /^Save/ }) as HTMLButtonElement
+
+  choose(view, HEADERS, 'On')
+  clickSave(view)
+  await waitFor(() => expect(sent).toHaveLength(1))
+  await waitFor(() => expect(save.disabled).toBe(false))
+  expect(view.getByText('You have unsaved changes')).toBeTruthy()
+
+  clickSave(view)
+  await waitFor(() => expect(sent).toHaveLength(2))
+  expect(sent[1]).toEqual({ headers: { enabled: true } })
+  await waitFor(() => expect(view.getByText('All changes saved')).toBeTruthy())
+})
+
+test('a change made while a save is on its way stays and is unsaved', async () => {
+  let finish!: () => void
+  const pending = new Promise<void>((resolve) => {
+    finish = resolve
+  })
+  const sent: unknown[] = []
+  mockApi({
+    'PATCH /projects/7/deployment-config': async (request) => {
+      const { security } = await request.json()
+      sent.push(security)
+      if (sent.length === 1) await pending
+      return jsonResponse(withSecurity(security))
+    },
+  })
+  const view = renderSettings()
+  const save = view.getByRole('button', { name: /^Save/ }) as HTMLButtonElement
+
+  choose(view, HEADERS, 'On')
+  clickSave(view)
+  await waitFor(() => expect(sent).toHaveLength(1))
+  choose(view, LIMITS, 'Off')
+  finish()
+  await waitFor(() => expect(save.disabled).toBe(false))
+  expect(shown(view, HEADERS)).toBe('On')
+  expect(shown(view, LIMITS)).toBe('Off')
+
+  clickSave(view)
+  await waitFor(() => expect(sent).toHaveLength(2))
+  expect(sent[1]).toEqual({
+    headers: { enabled: true },
+    rateLimiting: { enabled: false, whitelistIps: [], blacklistIps: [] },
+  })
+})
+
 test('switching to another project shows its own switches', () => {
   const view = renderSettings(
     withSecurity({

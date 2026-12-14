@@ -4,16 +4,18 @@
 import { describe, expect, test } from 'bun:test'
 import type { SecurityConfig } from '@/api/client'
 import {
+  needsRateLimitChoice,
   securityToForm,
   securityToPayload,
   type FeatureSwitch,
+  type RateLimitState,
   type SecurityFormValues,
 } from './security-features'
 
 const states = (
   stored: SecurityConfig | undefined,
   parent?: SecurityConfig
-): [FeatureSwitch, FeatureSwitch] => {
+): [FeatureSwitch, RateLimitState] => {
   const form = securityToForm(stored, parent)
   return [form.headers.state, form.rateLimiting.state]
 }
@@ -70,9 +72,9 @@ describe('securityToForm', () => {
     ])
   })
 
-  test("an environment's shared off reads as off where the service limits", () => {
+  test("an environment's shared off is no choice of its own where the service limits", () => {
     const old = { enabled: false, rateLimiting: {} }
-    expect(states(old, { rateLimiting: { enabled: true } })[1]).toBe('off')
+    expect(states(old, { rateLimiting: { enabled: true } })[1]).toBe('instance')
     expect(states(old, { rateLimiting: { enabled: false } })[1]).toBe('inherit')
     expect(states(old, undefined)[1]).toBe('inherit')
   })
@@ -161,6 +163,32 @@ describe('securityToPayload', () => {
       headers: { enabled: true, preset: 'strict' },
     })
     expect(states(limitsInherit)).toEqual(['on', 'inherit'])
+  })
+
+  test("an environment's shared off stays until rate limiting gets a choice", () => {
+    const stored = { enabled: false } satisfies SecurityConfig
+    const baseline = securityToForm(stored, {
+      rateLimiting: { enabled: true },
+    })
+    const changed = (headers: FeatureSwitch, rateLimiting: RateLimitState) => ({
+      headers: { ...baseline.headers, state: headers },
+      rateLimiting: { ...baseline.rateLimiting, state: rateLimiting },
+    })
+    // Another choice for the headers leaves the limits as they are.
+    expect(
+      securityToPayload(stored, baseline, changed('on', 'instance'))
+    ).toEqual({ enabled: false, headers: { enabled: true } })
+    expect(needsRateLimitChoice(changed('on', 'instance'))).toBe(false)
+    // Inheriting them needs the shared switch gone, which the limits still use.
+    expect(needsRateLimitChoice(changed('inherit', 'instance'))).toBe(true)
+    expect(needsRateLimitChoice(changed('inherit', 'inherit'))).toBe(false)
+    expect(
+      securityToPayload(stored, baseline, changed('off', 'inherit'))
+    ).toEqual({ headers: { enabled: false } })
+    expect(securityToPayload(stored, baseline, changed('off', 'off'))).toEqual({
+      enabled: false,
+      rateLimiting: { enabled: false, whitelistIps: [], blacklistIps: [] },
+    })
   })
 
   test('only "custom" keeps header values, so a preset or inherit applies', () => {

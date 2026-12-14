@@ -136,10 +136,13 @@ impl SecurityConfig {
 )]
 #[serde(rename_all = "camelCase")]
 pub struct SecurityHeadersConfig {
-    /// Whether security headers are added. Absent inherits: an environment
-    /// from its project, a project from the instance. `true` with no preset
+    /// Whether a project's security headers are added. `true` with no preset
     /// and no header of its own uses the instance's headers; `false` adds
-    /// none, even when the instance does.
+    /// none, even when the instance does. When absent, the older shared
+    /// `security.enabled` decides if it is set. Otherwise the project inherits
+    /// from the instance if `headers` is absent too, gets the headers set
+    /// here, and gets none from an empty `headers` object. An environment's
+    /// headers are stored but not applied: the proxy uses the project's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
 
@@ -185,10 +188,12 @@ impl SecurityHeadersConfig {
 )]
 #[serde(rename_all = "camelCase")]
 pub struct RateLimitConfig {
-    /// Whether these rate limits apply. Absent inherits: an environment from
-    /// its project, a project from the instance. `true` replaces the instance
-    /// limits, and a limit left unset uses the instance's number. `false`
-    /// lifts the instance limits too; the instance blacklist still applies.
+    /// Whether these rate limits apply. `true` replaces the instance limits,
+    /// and a limit left unset uses the instance's number. `false` lifts the
+    /// instance limits too; the instance blacklist still applies. When absent,
+    /// the older shared `security.enabled` decides if it is set: `true` applies
+    /// these limits and `false` leaves only the instance's. Otherwise an
+    /// environment inherits from its project and a project from the instance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
 

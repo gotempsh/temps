@@ -256,7 +256,7 @@ curl -X PATCH "https://your-temps-instance.com/api/projects/{project_id}/deploym
 
 </CodeGroup>
 
-A project's security headers are **On**, **Off** or **Inherit from global**. On with no preset uses the global headers; Off adds none, even when the global headers are on. Rate limiting has the same three choices in its own switch (`security.rateLimiting.enabled`), and changing one never changes the other.
+A project's security headers are **On**, **Off** or **Inherit from global**. On uses the project's preset. Header values of its own replace the preset and the global headers as a whole; with neither, On uses the global headers. Off adds none, even when the global headers are on. Rate limiting has the same three choices in its own switch (`security.rateLimiting.enabled`), and changing one never changes the other.
 
 ---
 

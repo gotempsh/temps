@@ -35,6 +35,7 @@ import {
 import { ComposePlacementPanel } from './ComposePlacementPanel'
 import { FeatureSwitchControl } from '../FeatureSwitchControl'
 import {
+  needsRateLimitChoice,
   securityToForm,
   securityToPayload,
   type SecurityFormValues,
@@ -250,7 +251,16 @@ export function EnvironmentConfigurationCard({
     security: null as SecurityFormValues | null,
   })
 
-  const storedSecurity = environment.deployment_config?.security
+  // What the server holds, which a save builds on: the last save's answer
+  // until the refetch brings a newer environment, so a second save made before
+  // that is compared with the first one and not with what came before it.
+  const [saved, setSaved] = useState<{
+    over: EnvironmentResponse
+    updated: EnvironmentResponse
+  }>()
+  const storedSecurity = (
+    saved?.over === environment ? saved.updated : environment
+  ).deployment_config?.security
   const storedSecurityForm = securityToForm(
     storedSecurity,
     project.deployment_config?.security
@@ -377,6 +387,7 @@ export function EnvironmentConfigurationCard({
       environmentId: environmentId.current,
       revision: { ...routingRevision.current },
       healthDrafts: healthForm.getValues(),
+      security: formData.security,
     }),
     onSuccess: (updated, _variables, submitted) => {
       if (submitted?.environmentId === environmentId.current) {
@@ -396,6 +407,13 @@ export function EnvironmentConfigurationCard({
             healthForm.setValue(field, current[field], { shouldDirty: true })
           }
         }
+        setSaved({ over: environment, updated })
+        // Saved, so no longer a change, unless it was edited again meanwhile.
+        setFormData((previous) =>
+          previous.security === submitted.security
+            ? { ...previous, security: null }
+            : previous
+        )
       }
       toast.success('Environment configuration updated successfully')
       if (updated.placement_warning) {
@@ -459,6 +477,14 @@ export function EnvironmentConfigurationCard({
     setStopTimeoutError(stopTimeoutError)
     if (stopTimeoutError) {
       toast.error('Check the stop timeout', { description: stopTimeoutError })
+      return
+    }
+
+    if (needsRateLimitChoice(security)) {
+      toast.error('Choose Inherit, Off or On for rate limiting', {
+        description:
+          'Security headers can only go back to inheriting once rate limiting has a setting of its own.',
+      })
       return
     }
 
@@ -1568,7 +1594,11 @@ export function EnvironmentConfigurationCard({
             <div className="p-3 border rounded-lg">
               <FeatureSwitchControl
                 label="Rate limiting"
-                description="Limit requests per IP address"
+                description={
+                  security.rateLimiting.state === 'instance'
+                    ? "The service's limits are not applied here, only the global ones"
+                    : 'Limit requests per IP address'
+                }
                 value={security.rateLimiting.state}
                 onChange={(state) => setRateLimiting({ state })}
                 inheritLabel="Inherit from service"

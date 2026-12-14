@@ -14,6 +14,13 @@ import type { SecurityConfig, SecurityHeadersConfig } from '@/api/client'
 /** 'inherit' is "not set": the level above decides. */
 export type FeatureSwitch = 'inherit' | 'on' | 'off'
 
+/**
+ * 'instance' is what the older shared `false` left on an environment whose
+ * service limits requests: not the service's limits, but still the instance's.
+ * No switch position says that, so none is shown as chosen.
+ */
+export type RateLimitState = FeatureSwitch | 'instance'
+
 export interface SecurityFormValues {
   headers: {
     state: FeatureSwitch
@@ -25,7 +32,7 @@ export interface SecurityFormValues {
     referrerPolicy: string
   }
   rateLimiting: {
-    state: FeatureSwitch
+    state: RateLimitState
     maxRequestsPerMinute?: number
     maxRequestsPerHour?: number
     whitelistIps: string[]
@@ -58,7 +65,7 @@ function headersState(security: SecurityConfig): FeatureSwitch {
 function rateLimitState(
   security: SecurityConfig,
   parent: SecurityConfig | null | undefined
-): FeatureSwitch {
+): RateLimitState {
   const own = security.rateLimiting?.enabled
   if (own != null) return fromFlag(own)
   const parentState = parent ? rateLimitState(parent, null) : 'inherit'
@@ -66,10 +73,9 @@ function rateLimitState(
     return security.rateLimiting || parent?.rateLimiting ? 'on' : 'inherit'
   }
   // The shared `false` only withheld the limits set here and above, never the
-  // instance's. That is "off" only where there were limits above to withhold.
-  if (security.enabled === false) {
-    return parentState === 'on' ? 'off' : 'inherit'
-  }
+  // instance's. That differs from inheriting only where there were limits
+  // above to withhold.
+  if (security.enabled === false && parentState === 'on') return 'instance'
   return 'inherit'
 }
 
@@ -132,7 +138,7 @@ function rateLimitConfig({
   state,
   ...limits
 }: SecurityFormValues['rateLimiting']): SecurityConfig['rateLimiting'] {
-  if (state === 'inherit') return undefined
+  if (state === 'inherit' || state === 'instance') return undefined
   return {
     enabled: state === 'on',
     maxRequestsPerMinute: limit(limits.maxRequestsPerMinute),
@@ -143,6 +149,14 @@ function rateLimitConfig({
 }
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
+
+/**
+ * Whether saving needs a choice for rate limiting first. Headers can only go
+ * back to inheriting once the older shared switch is gone, and nothing else
+ * can store the 'instance' state it stands for.
+ */
+export const needsRateLimitChoice = (form: SecurityFormValues) =>
+  form.headers.state === 'inherit' && form.rateLimiting.state === 'instance'
 
 /**
  * The `security` to save, or undefined when the form changed neither feature,
@@ -158,10 +172,9 @@ export function securityToPayload(
   const headers = headersConfig(form.headers)
   const rateLimiting = rateLimitConfig(form.rateLimiting)
   const headersChanged = !same(headers, headersConfig(baseline.headers))
-  const rateLimitChanged = !same(
-    rateLimiting,
-    rateLimitConfig(baseline.rateLimiting)
-  )
+  const rateLimitChanged =
+    form.rateLimiting.state !== baseline.rateLimiting.state ||
+    !same(rateLimiting, rateLimitConfig(baseline.rateLimiting))
   if (!headersChanged && !rateLimitChanged) return undefined
 
   const next: SecurityConfig = { ...stored }
@@ -172,7 +185,7 @@ export function securityToPayload(
   // The other feature may still be reading it, so write down what it said.
   const inherits =
     (headersChanged && !headers) || (rateLimitChanged && !rateLimiting)
-  if (inherits && next.enabled != null) {
+  if (inherits && next.enabled != null && !needsRateLimitChoice(form)) {
     delete next.enabled
     if (
       !headersChanged &&

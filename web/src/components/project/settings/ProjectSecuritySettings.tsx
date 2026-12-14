@@ -93,6 +93,7 @@ export function ProjectSecuritySettings({
     control,
     register,
     handleSubmit,
+    getValues,
     setValue,
     reset,
     formState: { isDirty, isSubmitting, defaultValues },
@@ -179,16 +180,18 @@ export function ProjectSecuritySettings({
           data.vulnerability_scanning_enabled
       }
       if (Object.keys(projectSettings).length > 0) {
-        await toast.promise(
-          updateProjectSettings.mutateAsync({
-            path: { project_id: project.id },
-            body: projectSettings,
-          }),
-          {
-            loading: 'Updating service settings...',
-            success: 'Service settings updated successfully',
-          }
-        )
+        await toast
+          .promise(
+            updateProjectSettings.mutateAsync({
+              path: { project_id: project.id },
+              body: projectSettings,
+            }),
+            {
+              loading: 'Updating service settings...',
+              success: 'Service settings updated successfully',
+            }
+          )
+          .unwrap()
       }
 
       // Left out unless the form changed it: saving anything else must not
@@ -199,28 +202,37 @@ export function ProjectSecuritySettings({
         data.security
       )
       if (security) {
-        await toast.promise(
-          updateDeploymentConfig.mutateAsync({
-            path: { project_id: project.id },
-            body: { security },
-          }),
-          {
-            loading: 'Updating security configuration...',
-            success: 'Security configuration updated successfully',
-          }
-        )
+        await toast
+          .promise(
+            updateDeploymentConfig.mutateAsync({
+              path: { project_id: project.id },
+              body: { security },
+            }),
+            {
+              loading: 'Updating security configuration...',
+              success: 'Security configuration updated successfully',
+            }
+          )
+          .unwrap()
       }
 
       // What was just saved is the new baseline: Save goes back to disabled.
       // Not when the page has moved on to another project meanwhile.
       if (syncedProjectId.current === project.id) {
         if (security) setSaved({ over: project, security })
+        const edited = getValues()
         reset(data)
+        // Keep what was changed while the save was on its way.
+        if (JSON.stringify(edited) !== JSON.stringify(data)) {
+          reset(edited, { keepDefaultValues: true })
+        }
       }
-      refetch()
     } catch (error) {
-      // Error already handled by toast.promise
+      // The mutations' `meta.errorTitle` already told the user. The form keeps
+      // the change as unsaved, so it can be saved again.
       console.error('Failed to update settings:', error)
+    } finally {
+      refetch()
     }
   }
 
